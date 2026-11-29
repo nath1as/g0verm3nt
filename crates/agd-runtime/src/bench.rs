@@ -1645,7 +1645,7 @@ fn run_cache_aware_present(scenario: &WorkloadScenario) -> ScenarioMetrics {
         supports_vision: sim.spec().supports_vision,
         budget_tokens: scenario.budget_tokens,
         chars_per_token: cpt,
-        frozen_tools: scenario.tools.clone(),
+        frozen_tools: compact_bank0_tools(&scenario.tools),
         tier0_core: scenario.tier0_core.clone(),
         tier1_mounts: scenario.initial_mounts.clone(),
         tier1_stale_tokens: 0,
@@ -1663,6 +1663,7 @@ fn run_cache_aware_present(scenario: &WorkloadScenario) -> ScenarioMetrics {
     let mut pending_mount_updates: Vec<ShardUpdate> = Vec::new();
     let mut staged_focus_mounts: Option<Vec<MountedShardView>> = None;
     let mut staged_observed: BTreeMap<String, String> = BTreeMap::new();
+    let mut epoch_read_hashes: BTreeMap<String, [u8; 32]> = BTreeMap::new();
     let mut file_diff_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut rebase_count = 0usize;
     let mut overflow_count = 0usize;
@@ -1706,6 +1707,7 @@ fn run_cache_aware_present(scenario: &WorkloadScenario) -> ScenarioMetrics {
                 &mut staged_focus_mounts,
                 &mut pending_mount_updates,
                 &mut staged_observed,
+                &mut epoch_read_hashes,
                 &mut file_diff_counts,
             );
             rebase_count += 1;
@@ -1732,6 +1734,9 @@ fn run_cache_aware_present(scenario: &WorkloadScenario) -> ScenarioMetrics {
                 &mut task_solved,
             );
             if let Some(plan) = plan1 {
+                if plan.rebase_trigger != RebaseTrigger::None {
+                    epoch_read_hashes.clear();
+                }
                 let sim_prompt = prompt_plan_to_simulated(&plan, input.chars_per_token);
                 sim.step(&sim_prompt, step.delay_ms, 120);
                 input.last_turn_ms = Some(input.now_ms);
@@ -1749,25 +1754,30 @@ fn run_cache_aware_present(scenario: &WorkloadScenario) -> ScenarioMetrics {
                     arguments: tc.arguments.clone(),
                 }));
 
-                // Proactive deterministic elision before entering Tier 2!
-                let elided = elide_tool_output(&tc.raw_output, tc.exit_code, &elision_cfg);
-                tool_results.push(ToolResult {
-                    tool_call_id: tc.call_id.clone(),
-                    content: elided.content,
-                    is_error: tc.is_error,
-                    taint: tc.taint,
-                });
-
-                match &tc.kind {
+                // Proactive deterministic elision + unchanged_residual receipt before entering Tier 2!
+                let result_content = match &tc.kind {
                     SimulatedToolKind::FileRead { relpath, content } => {
-                        let slice_elided = elide_tool_output(content, Some(0), &elision_cfg);
-                        staged_observed.insert(relpath.clone(), slice_elided.content);
+                        let digest = *blake3::hash(content.as_bytes()).as_bytes();
+                        if epoch_read_hashes.get(relpath) == Some(&digest) {
+                            let hex = blake3::Hash::from_bytes(digest).to_hex();
+                            format!(
+                                "[unchanged_residual path={relpath} blake3={} bytes={}]",
+                                &hex[..12],
+                                content.len()
+                            )
+                        } else {
+                            epoch_read_hashes.insert(relpath.clone(), digest);
+                            let slice_elided = elide_tool_output(content, Some(0), &elision_cfg);
+                            staged_observed.insert(relpath.clone(), slice_elided.content);
+                            elide_tool_output(&tc.raw_output, tc.exit_code, &elision_cfg).content
+                        }
                     }
                     SimulatedToolKind::FileEdit {
                         relpath,
                         diff_summary,
                         note,
                     } => {
+                        epoch_read_hashes.remove(relpath);
                         let count = file_diff_counts.entry(relpath.clone()).or_insert(0);
                         *count += 1;
                         let current_max = input
@@ -1790,9 +1800,19 @@ fn run_cache_aware_present(scenario: &WorkloadScenario) -> ScenarioMetrics {
                                 mark_stale: false,
                             });
                         }
+                        elide_tool_output(&tc.raw_output, tc.exit_code, &elision_cfg).content
                     }
-                    SimulatedToolKind::CommandLog | SimulatedToolKind::Search => {}
-                }
+                    SimulatedToolKind::CommandLog | SimulatedToolKind::Search => {
+                        elide_tool_output(&tc.raw_output, tc.exit_code, &elision_cfg).content
+                    }
+                };
+
+                tool_results.push(ToolResult {
+                    tool_call_id: tc.call_id.clone(),
+                    content: result_content,
+                    is_error: tc.is_error,
+                    taint: tc.taint,
+                });
             }
 
             if let Some(last) = input.tier2_exchanges.last_mut() {
@@ -1818,6 +1838,9 @@ fn run_cache_aware_present(scenario: &WorkloadScenario) -> ScenarioMetrics {
             &mut task_solved,
         );
         if let Some(plan) = plan2 {
+            if plan.rebase_trigger != RebaseTrigger::None {
+                epoch_read_hashes.clear();
+            }
             let sim_prompt = prompt_plan_to_simulated(&plan, input.chars_per_token);
             sim.step(&sim_prompt, call2_delay, step.output_tokens);
             input.last_turn_ms = Some(input.now_ms);
@@ -1909,7 +1932,7 @@ fn run_cache_aware_subagent(
         supports_vision: parent_input.supports_vision,
         budget_tokens: scenario.budget_tokens,
         chars_per_token: parent_input.chars_per_token,
-        frozen_tools: scenario.tools.clone(),
+        frozen_tools: compact_bank0_tools(&scenario.tools),
         tier0_core: scenario.tier0_core.clone(),
         tier1_mounts: surgical_mounts,
         tier1_stale_tokens: 0,
@@ -2009,12 +2032,41 @@ fn run_cache_aware_subagent(
     (rebases, overflows, solved)
 }
 
+fn compact_bank0_tools(tools: &[ToolDef]) -> Vec<ToolDef> {
+    tools
+        .iter()
+        .map(|t| {
+            let compact_desc = match t.name.as_str() {
+                "bash" => "Run sandboxed shell cmd.".to_string(),
+                "hashline_edit" => "Apply line-hash file edits.".to_string(),
+                "read_file" => "Read file slice.".to_string(),
+                "rg" => "Ripgrep repo search.".to_string(),
+                _ => {
+                    let chars: Vec<char> = t.description.chars().collect();
+                    if chars.len() <= 24 {
+                        t.description.clone()
+                    } else {
+                        let target_len = ((chars.len() * 3) / 5).max(16);
+                        chars.into_iter().take(target_len).collect()
+                    }
+                }
+            };
+            ToolDef {
+                name: t.name.clone(),
+                description: compact_desc,
+                input_schema: t.input_schema.clone(),
+            }
+        })
+        .collect()
+}
+
 fn apply_cache_aware_rebase(
     trigger: &RebaseTrigger,
     input: &mut MaterializeInput,
     staged_focus_mounts: &mut Option<Vec<MountedShardView>>,
     pending_mount_updates: &mut Vec<ShardUpdate>,
     staged_observed: &mut BTreeMap<String, String>,
+    epoch_read_hashes: &mut BTreeMap<String, [u8; 32]>,
     file_diff_counts: &mut BTreeMap<String, usize>,
 ) {
     if let Some(new_mounts) = staged_focus_mounts.take() {
@@ -2090,6 +2142,7 @@ fn apply_cache_aware_rebase(
     input.unmount_tombstones.clear();
     input.tier1_stale_tokens = 0;
     input.max_single_file_diffs = None;
+    epoch_read_hashes.clear();
     file_diff_counts.clear();
     input.wake_pending = false;
     input.clean_requested = false;
@@ -3214,5 +3267,111 @@ mod tests {
         assert!(md.contains("claude-sonnet-4-6"));
         assert!(md.contains("gpt-4.1"));
         assert!(md.contains("deepseek-r1 (synthetic)"));
+    }
+
+    #[test]
+    fn cache_aware_present_uses_compact_bank0_tools_and_unchanged_residual_receipts() {
+        let full_tools = default_tools();
+        let compact_tools = compact_bank0_tools(&full_tools);
+        assert_eq!(full_tools.len(), compact_tools.len());
+        let full_chars: usize = full_tools.iter().map(|t| t.description.len()).sum();
+        let compact_chars: usize = compact_tools.iter().map(|t| t.description.len()).sum();
+        assert!(compact_chars * 10 <= full_chars * 6);
+
+        let same_file = synthetic_source_file("src/lib.rs", 1);
+        let edited_file = synthetic_source_file("src/lib.rs", 2);
+        let mk_read = |id: &str, content: &str| SimulatedToolCall {
+            call_id: id.into(),
+            tool_name: "read_file".into(),
+            arguments: serde_json::json!({ "path": "src/lib.rs" }),
+            raw_output: content.to_string(),
+            exit_code: Some(0),
+            is_error: false,
+            taint: TaintLevel::LocalRepo,
+            kind: SimulatedToolKind::FileRead {
+                relpath: "src/lib.rs".into(),
+                content: content.to_string(),
+            },
+        };
+
+        let scenario = WorkloadScenario {
+            name: "residual_dedup".into(),
+            description: "Repeated read within epoch emits unchanged_residual until edit or rebase".into(),
+            model: ModelId::new(ProviderId::Anthropic, "claude-sonnet-4-6"),
+            budget_tokens: 80_000,
+            chars_per_token: 4.0,
+            tools: full_tools,
+            tier0_core: default_tier0_core(),
+            initial_mounts: vec![make_project_mount("repo", "proj", 40)],
+            steps: vec![
+                WorkloadStep {
+                    label: "read1".into(),
+                    delay_ms: 5_000,
+                    user_prompt: "read 1".into(),
+                    pre_turn_context: None,
+                    tool_calls: vec![mk_read("r1", &same_file)],
+                    assistant_reply: "ok 1".into(),
+                    output_tokens: 50,
+                    shard_updates: Vec::new(),
+                    focus_switch_mounts: None,
+                    spawn_subagents: Vec::new(),
+                    wake_pending: false,
+                    clean_requested: false,
+                    security_ejection_pending: false,
+                },
+                WorkloadStep {
+                    label: "read2_same".into(),
+                    delay_ms: 5_000,
+                    user_prompt: "read 2".into(),
+                    pre_turn_context: None,
+                    tool_calls: vec![mk_read("r2", &same_file)],
+                    assistant_reply: "ok 2".into(),
+                    output_tokens: 50,
+                    shard_updates: Vec::new(),
+                    focus_switch_mounts: None,
+                    spawn_subagents: Vec::new(),
+                    wake_pending: false,
+                    clean_requested: false,
+                    security_ejection_pending: false,
+                },
+                WorkloadStep {
+                    label: "edit_and_read3".into(),
+                    delay_ms: 5_000,
+                    user_prompt: "edit then read 3".into(),
+                    pre_turn_context: None,
+                    tool_calls: vec![
+                        SimulatedToolCall {
+                            call_id: "e1".into(),
+                            tool_name: "hashline_edit".into(),
+                            arguments: serde_json::json!({ "path": "src/lib.rs" }),
+                            raw_output: "edited".into(),
+                            exit_code: Some(0),
+                            is_error: false,
+                            taint: TaintLevel::LocalRepo,
+                            kind: SimulatedToolKind::FileEdit {
+                                relpath: "src/lib.rs".into(),
+                                diff_summary: "updated".into(),
+                                note: None,
+                            },
+                        },
+                        mk_read("r3", &edited_file),
+                    ],
+                    assistant_reply: "ok 3".into(),
+                    output_tokens: 50,
+                    shard_updates: Vec::new(),
+                    focus_switch_mounts: None,
+                    spawn_subagents: Vec::new(),
+                    wake_pending: false,
+                    clean_requested: false,
+                    security_ejection_pending: false,
+                },
+            ],
+        };
+
+        let naive = run_naive_present(&scenario);
+        let ca = run_cache_aware_present(&scenario);
+        assert!(ca.task_solved);
+        assert!(ca.total_billed_usd < naive.total_billed_usd);
+        assert!(ca.raw_input_tokens + ca.cache_write_tokens < naive.raw_input_tokens + naive.cache_write_tokens);
     }
 }

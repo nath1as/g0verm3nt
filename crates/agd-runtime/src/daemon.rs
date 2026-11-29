@@ -1838,7 +1838,7 @@ impl DaemonHost {
 
         let m5_suite = M5ToolSuite::new(&cfg.workspace_root, backend.clone())
             .with_sandbox_runner(Arc::clone(&sandbox_runner));
-        m5_suite.register_into(&mut registry);
+        m5_suite.register_banked_into(&mut registry);
 
         let live_for_escalation = Arc::clone(&live_stream);
         let events_for_escalation = Arc::clone(&ipc_state.events);
@@ -1871,7 +1871,7 @@ impl DaemonHost {
         if let Some(transport) = &cfg.transport_override {
             orch_suite = orch_suite.with_transport(Arc::clone(transport));
         }
-        orch_suite.register_into(&mut registry);
+        orch_suite.register_banked_into(&mut registry);
 
         let desktop = Arc::new(DesktopController::with_defaults(
             policy_config.desktop_allowlist.clone(),
@@ -1905,6 +1905,7 @@ impl DaemonHost {
         }
         save_pin_registry(&cfg.store_dir, &pin_registry);
         registry = registry.with_pin_registry(pin_registry);
+        registry.pin_server_deferred_tools("builtin");
 
         let engine = TurnEngine::new(
             Arc::clone(&router),

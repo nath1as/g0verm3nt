@@ -12,7 +12,7 @@
 //! - [`TOOL_BASH`] (`bash`) — `/bin/sh -c` execution via [`SandboxedRunner`] with durable
 //!   `Planned` -> `Observed` / `Indeterminate` [`ActionReceipt`] tracking in `ShardId::Continuum`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -51,6 +51,12 @@ pub const TOOL_BASH: &str = "bash";
 const DEFAULT_BASH_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_SEARCH_MAX_MATCHES: usize = 100;
 const HASHLINE_CONTEXT_RADIUS: usize = 4;
+const POST_EDIT_CONTEXT_RADIUS: usize = 2;
+const POST_EDIT_MAX_WINDOW_LINES: usize = 24;
+const AUTO_FOLD_LINE_THRESHOLD: usize = 160;
+const AUTO_FOLD_HEAD_LINES: usize = 60;
+const AUTO_FOLD_MAX_SYMBOLS: usize = 80;
+const AUTO_FOLD_SYMBOL_MAX_CHARS: usize = 80;
 
 /// Policy classifier for path-addressed filesystem tools (`fs_read`, `fs_write`,
 /// `fs_edit_hashline`, `search_code`).
@@ -192,12 +198,16 @@ impl ToolPolicyClassifier for BashToolClassifier {
     }
 }
 
+type EpochReadKey = (String, Option<usize>, Option<usize>, bool);
+type EpochReadCache = Arc<Mutex<BTreeMap<EpochReadKey, String>>>;
+
 /// Complete built-in computer-wide tool suite bound to a workspace and shared Continuum backend.
 pub struct BuiltInToolSuite<B: ContinuumBackend + Send + 'static> {
     workspace_root: PathBuf,
     backend: SharedBackend<B>,
     diff_tracker: Arc<Mutex<TurnDiffTracker>>,
     pending_reread: Arc<Mutex<BTreeSet<String>>>,
+    epoch_read_cache: EpochReadCache,
     sandbox_runner: Arc<SandboxedRunner>,
     default_sandbox: SandboxProfile,
     receipt_seq: Arc<AtomicU64>,
@@ -212,6 +222,7 @@ impl<B: ContinuumBackend + Send + 'static> Clone for BuiltInToolSuite<B> {
             backend: self.backend.clone(),
             diff_tracker: Arc::clone(&self.diff_tracker),
             pending_reread: Arc::clone(&self.pending_reread),
+            epoch_read_cache: Arc::clone(&self.epoch_read_cache),
             sandbox_runner: Arc::clone(&self.sandbox_runner),
             default_sandbox: self.default_sandbox,
             receipt_seq: Arc::clone(&self.receipt_seq),
@@ -239,6 +250,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             backend,
             diff_tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
             pending_reread: Arc::new(Mutex::new(BTreeSet::new())),
+            epoch_read_cache: Arc::new(Mutex::new(BTreeMap::new())),
             sandbox_runner: Arc::new(SandboxedRunner::probe()),
             default_sandbox: SandboxProfile::HostFull,
             receipt_seq: Arc::new(AtomicU64::new(1)),
@@ -492,7 +504,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         let lines: Vec<&str> = content.lines().collect();
         let total_lines = lines.len();
 
-        let (slice_label, rendered) = if total_lines == 0 {
+        let (slice_label, range_bounds) = if total_lines == 0 {
             if let Some(start) = parsed.start_line
                 && start > 0
             {
@@ -505,7 +517,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 return Ok(RawToolOutput::err("line numbers are 1-based (>= 1)")
                     .with_taint(TaintLevel::LocalRepo));
             }
-            (None, String::new())
+            (None, None)
         } else {
             let start = parsed.start_line.unwrap_or(1);
             if start == 0 {
@@ -528,25 +540,66 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
 
             let slice = if parsed.start_line.is_some() || parsed.end_line.is_some() {
                 Some(format!("{start}..={end}"))
+            } else if !parsed.force_full && total_lines > AUTO_FOLD_LINE_THRESHOLD {
+                Some(format!(
+                    "fold:1..={}/{}",
+                    AUTO_FOLD_HEAD_LINES.min(total_lines),
+                    total_lines
+                ))
             } else {
                 None
             };
+            (slice, Some((start, end)))
+        };
 
-            let slice_lines = &lines[(start - 1)..end];
-            let formatted = if parsed.hashlines {
-                slice_lines
-                    .iter()
-                    .enumerate()
-                    .map(|(offset, line)| {
-                        let line_no = start + offset;
-                        format!("{line_no}:{} | {line}", line_hash(line))
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            } else {
-                slice_lines.join("\n")
+        let epoch_empty = {
+            let tracker = self
+                .diff_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            tracker.tracked_paths().is_empty()
+        };
+        let cache_key = (
+            relpath.clone(),
+            parsed.start_line,
+            parsed.end_line,
+            parsed.hashlines,
+        );
+        let residual_hit = {
+            let mut cache = self
+                .epoch_read_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if epoch_empty {
+                cache.clear();
+            }
+            !parsed.force_full && cache.get(&cache_key).is_some_and(|h| h == &fp.blake3_hex)
+        };
+
+        let rendered = if residual_hit {
+            let short_hash = &fp.blake3_hex[..12.min(fp.blake3_hex.len())];
+            format!(
+                "[unchanged_residual] {relpath} (blake3={short_hash}, {total_lines} lines) is unchanged since earlier fs_read in this epoch; reuse prior line hashes or pass force_full=true."
+            )
+        } else {
+            let body = match range_bounds {
+                None => String::new(),
+                Some(_)
+                    if parsed.start_line.is_none()
+                        && parsed.end_line.is_none()
+                        && !parsed.force_full
+                        && total_lines > AUTO_FOLD_LINE_THRESHOLD =>
+                {
+                    render_auto_fold(&relpath, &lines, parsed.hashlines)
+                }
+                Some((start, end)) => render_line_slice(&lines, start, end, parsed.hashlines),
             };
-            (slice, formatted)
+            let mut cache = self
+                .epoch_read_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.insert(cache_key, fp.blake3_hex.clone());
+            body
         };
 
         // Record observation in TurnDiffTracker without resetting existing epoch baselines.
@@ -693,6 +746,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             let tracker_content = existed_before.then(|| parsed.content.clone());
             tracker.record_tool_edit(relpath.clone(), new_fp, tracker_content);
         }
+        self.invalidate_epoch_read_paths(&[relpath.as_str()]);
 
         let bytes_written = parsed.content.len();
         let lines_written = parsed.content.lines().count();
@@ -810,15 +864,34 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             if tracker.baseline_fingerprint(&relpath).is_none() {
                 tracker.record_baseline(relpath.clone(), live_fp, Some(current_content.clone()));
             }
-            tracker.record_tool_edit(relpath.clone(), new_fp, Some(updated_content.clone()));
+            tracker.record_tool_edit(relpath.clone(), new_fp.clone(), Some(updated_content.clone()));
         }
+        self.invalidate_epoch_read_paths(&[relpath.as_str()]);
 
         let old_lines = current_content.lines().count();
         let new_lines = updated_content.lines().count();
         let edit_count = converted_edits.len();
-        let summary = format!(
-            "applied {edit_count} hashline edit(s) to {relpath} ({old_lines} -> {new_lines} lines)"
+        let short_hash = &new_fp.blake3_hex[..12.min(new_fp.blake3_hex.len())];
+        let header = format!(
+            "applied {edit_count} hashline edit(s) to {relpath} ({old_lines} -> {new_lines} lines) [blake3={short_hash}]"
         );
+        let (echoed_window, single_window) =
+            format_post_edit_hashlines(&updated_content, &converted_edits);
+        if let Some((win_start, win_end)) = single_window {
+            let mut cache = self
+                .epoch_read_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.insert(
+                (relpath.clone(), Some(win_start), Some(win_end), true),
+                new_fp.blake3_hex,
+            );
+        }
+        let summary = if echoed_window.is_empty() {
+            header
+        } else {
+            format!("{header}\n{echoed_window}")
+        };
         let notice = format!(
             "fs_edit_hashline: {edit_count} edit(s) on {relpath} ({old_lines} -> {new_lines} lines)"
         );
@@ -926,6 +999,8 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             }
             changed_relpaths.push(relpath);
         }
+        let invalidated: Vec<&str> = changed_relpaths.iter().map(String::as_str).collect();
+        self.invalidate_epoch_read_paths(&invalidated);
 
         let joined = changed_relpaths.join(", ");
         let summary = format!(
@@ -1390,6 +1465,14 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         });
         Some(RawToolOutput::err(text))
     }
+
+    fn invalidate_epoch_read_paths(&self, relpaths: &[&str]) {
+        let mut cache = self
+            .epoch_read_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.retain(|(p, _, _, _), _| !relpaths.contains(&p.as_str()));
+    }
 }
 
 impl<B: ContinuumBackend + Send + 'static> ToolExecutor for BuiltInToolSuite<B> {
@@ -1423,14 +1506,15 @@ impl<B: ContinuumBackend + Send + 'static> ToolExecutor for BuiltInToolSuite<B> 
 fn fs_read_def() -> ToolDef {
     ToolDef {
         name: TOOL_FS_READ.into(),
-        description: "Read a UTF-8 file from disk with optional 1-based inclusive line slicing and content-verified hashlines.".into(),
+        description: "Read a UTF-8 file with optional 1-based line slicing and hashlines (large reads auto-fold unless force_full=true).".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "path": { "type": "string" },
                 "start_line": { "type": "integer", "minimum": 1 },
                 "end_line": { "type": "integer", "minimum": 1 },
-                "hashlines": { "type": "boolean", "default": true }
+                "hashlines": { "type": "boolean", "default": true },
+                "force_full": { "type": "boolean" }
             },
             "required": ["path"]
         }),
@@ -1440,7 +1524,7 @@ fn fs_read_def() -> ToolDef {
 fn fs_write_def() -> ToolDef {
     ToolDef {
         name: TOOL_FS_WRITE.into(),
-        description: "Write or overwrite a file on disk, blocking credential paths and checking TurnDiffTracker for external drift.".into(),
+        description: "Write or overwrite a workspace file, guarding credential paths and external drift.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -1456,7 +1540,7 @@ fn fs_write_def() -> ToolDef {
 fn fs_edit_hashline_def() -> ToolDef {
     ToolDef {
         name: TOOL_FS_EDIT_HASHLINE.into(),
-        description: "Atomically apply hash-verified line edits to a file, returning fresh surrounding hashlines on stale hashes.".into(),
+        description: "Apply hash-verified line edits atomically, echoing updated surrounding hashlines.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -1485,7 +1569,7 @@ fn fs_edit_hashline_def() -> ToolDef {
 fn apply_patch_def() -> ToolDef {
     ToolDef {
         name: TOOL_APPLY_PATCH.into(),
-        description: "Validate and apply a unified diff patch via git apply --check and git apply.".into(),
+        description: "Validate and apply a unified diff patch via git apply.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -1500,7 +1584,7 @@ fn apply_patch_def() -> ToolDef {
 fn search_code_def() -> ToolDef {
     ToolDef {
         name: TOOL_SEARCH_CODE.into(),
-        description: "Search live workspace files for a text/regex pattern using rg or pure-Rust fallback.".into(),
+        description: "Search workspace files for a pattern.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -1516,7 +1600,7 @@ fn search_code_def() -> ToolDef {
 fn bash_def() -> ToolDef {
     ToolDef {
         name: TOOL_BASH.into(),
-        description: "Execute a shell command via /bin/sh -c under SandboxedRunner with durable ActionReceipt tracking.".into(),
+        description: "Run a shell command in the sandbox.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -1550,6 +1634,8 @@ struct FsReadArgs {
     end_line: Option<usize>,
     #[serde(default = "default_true")]
     hashlines: bool,
+    #[serde(default)]
+    force_full: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1765,41 +1851,95 @@ async fn read_live_fingerprint(path: &Path) -> std::io::Result<(FileFingerprint,
     Ok((FileFingerprint::from_bytes(&bytes, mtime_ns), bytes))
 }
 
-fn format_surrounding_hashlines(content: &str, edits: &[HashlineEdit]) -> String {
-    let lines: Vec<&str> = content.lines().collect();
-    if lines.is_empty() {
-        return "(file is empty: 0 lines)".to_string();
-    }
-    let total = lines.len();
-    let mut windows: Vec<(usize, usize)> = Vec::new();
+const AUTO_FOLD_SYMBOL_PREFIXES: &[&str] = &[
+    "pub fn ",
+    "pub async fn ",
+    "fn ",
+    "async fn ",
+    "pub struct ",
+    "struct ",
+    "pub enum ",
+    "enum ",
+    "pub trait ",
+    "trait ",
+    "impl ",
+    "impl<",
+    "def ",
+    "async def ",
+    "class ",
+    "export function ",
+    "export async function ",
+    "export class ",
+    "function ",
+];
 
-    for edit in edits {
-        let (a_start, a_end) = match edit {
-            HashlineEdit::ReplaceRange {
-                start_line,
-                end_line,
-                ..
-            }
-            | HashlineEdit::DeleteRange {
-                start_line,
-                end_line,
-                ..
-            } => (*start_line, *end_line),
-            HashlineEdit::InsertAfter { line, .. } => (*line, *line),
-        };
-        let clamped_start = a_start.clamp(1, total);
-        let clamped_end = a_end.clamp(1, total).max(clamped_start);
-        let lo = clamped_start.saturating_sub(HASHLINE_CONTEXT_RADIUS).max(1);
-        let hi = clamped_end.saturating_add(HASHLINE_CONTEXT_RADIUS).min(total);
-        match windows.last_mut() {
-            Some((_, prev_hi)) if lo <= *prev_hi + 1 => {
-                *prev_hi = (*prev_hi).max(hi);
-            }
-            _ => windows.push((lo, hi)),
+fn render_line_slice(lines: &[&str], start: usize, end: usize, hashlines: bool) -> String {
+    let slice = &lines[(start - 1)..end];
+    if hashlines {
+        slice
+            .iter()
+            .enumerate()
+            .map(|(offset, line)| {
+                let line_no = start + offset;
+                format!("{line_no}:{} | {line}", line_hash(line))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        slice.join("\n")
+    }
+}
+
+fn render_auto_fold(relpath: &str, lines: &[&str], hashlines: bool) -> String {
+    let total_lines = lines.len();
+    let head_end = AUTO_FOLD_HEAD_LINES.min(total_lines);
+    let head_rendered = render_line_slice(lines, 1, head_end, hashlines);
+
+    let mut symbol_entries = Vec::new();
+    for (idx, line) in lines.iter().enumerate().skip(head_end) {
+        let trimmed = line.trim();
+        if !AUTO_FOLD_SYMBOL_PREFIXES
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix))
+        {
+            continue;
+        }
+        let line_no = idx + 1;
+        let truncated: String = trimmed.chars().take(AUTO_FOLD_SYMBOL_MAX_CHARS).collect();
+        symbol_entries.push(format!("L{line_no}:{} | {truncated}", line_hash(line)));
+        if symbol_entries.len() >= AUTO_FOLD_MAX_SYMBOLS {
+            break;
         }
     }
 
+    let symbol_block = if symbol_entries.is_empty() {
+        "(no structural symbol headers detected)".to_string()
+    } else {
+        symbol_entries.join("\n")
+    };
+
+    format!(
+        "{head_rendered}\n\n[auto_fold_index: {relpath} has {total_lines} lines; showing fold 1..={head_end} + symbol index]\n{symbol_block}\n[use fs_read(path=\"{relpath}\", start_line=N, end_line=M) for a target window, or force_full=true for all {total_lines} lines]"
+    )
+}
+
+fn merge_clamped_windows(
+    spans: impl IntoIterator<Item = (usize, usize)>,
+    total: usize,
+    radius: usize,
+) -> Vec<(usize, usize)> {
+    let mut windows: Vec<(usize, usize)> = spans
+        .into_iter()
+        .map(|(a_start, a_end)| {
+            let clamped_start = a_start.clamp(1, total);
+            let clamped_end = a_end.clamp(1, total).max(clamped_start);
+            let lo = clamped_start.saturating_sub(radius).max(1);
+            let hi = clamped_end.saturating_add(radius).min(total);
+            (lo, hi)
+        })
+        .collect();
     windows.sort_by_key(|w| w.0);
+
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(windows.len());
     for (lo, hi) in windows {
         match merged.last_mut() {
@@ -1809,21 +1949,146 @@ fn format_surrounding_hashlines(content: &str, edits: &[HashlineEdit]) -> String
             _ => merged.push((lo, hi)),
         }
     }
+    merged
+}
 
+fn render_merged_hashline_windows(
+    lines: &[&str],
+    merged: &[(usize, usize)],
+    max_lines: Option<usize>,
+) -> (String, Option<(usize, usize)>) {
+    let mut remaining = max_lines.unwrap_or(usize::MAX);
     let mut sections = Vec::with_capacity(merged.len());
-    for (lo, hi) in merged {
-        let block = lines[(lo - 1)..hi]
-            .iter()
-            .enumerate()
-            .map(|(idx, line)| {
-                let lno = lo + idx;
-                format!("{lno}:{} | {line}", line_hash(line))
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        sections.push(block);
+    let mut single_bounds = None;
+    let mut truncated = false;
+
+    for &(lo, hi) in merged {
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        let win_len = hi - lo + 1;
+        let take_len = win_len.min(remaining);
+        let actual_hi = lo + take_len - 1;
+        if take_len < win_len {
+            truncated = true;
+        }
+        sections.push(render_line_slice(lines, lo, actual_hi, true));
+        remaining -= take_len;
+        single_bounds = if sections.len() == 1 && !truncated {
+            Some((lo, actual_hi))
+        } else {
+            None
+        };
     }
-    sections.join("\n...\n")
+
+    let single_window = if merged.len() == 1 && !truncated {
+        single_bounds
+    } else {
+        None
+    };
+    (sections.join("\n...\n"), single_window)
+}
+
+fn post_edit_spans(edits: &[HashlineEdit]) -> Vec<(usize, usize)> {
+    let mut keyed: Vec<(usize, usize, bool, usize)> = edits
+        .iter()
+        .enumerate()
+        .map(|(idx, edit)| match edit {
+            HashlineEdit::ReplaceRange {
+                start_line,
+                end_line,
+                ..
+            }
+            | HashlineEdit::DeleteRange {
+                start_line,
+                end_line,
+                ..
+            } => (*start_line, *end_line, false, idx),
+            HashlineEdit::InsertAfter { line, .. } => (*line, *line, true, idx),
+        })
+        .collect();
+    keyed.sort_by_key(|&(s, e, ins, _)| (s, e, ins));
+
+    let mut delta: isize = 0;
+    let mut out = Vec::with_capacity(keyed.len());
+    for (_, _, _, idx) in keyed {
+        match &edits[idx] {
+            HashlineEdit::ReplaceRange {
+                start_line,
+                end_line,
+                replacement,
+                ..
+            } => {
+                let new_start = (*start_line as isize + delta).max(1) as usize;
+                let old_len = end_line.saturating_sub(*start_line) + 1;
+                let new_len = replacement.len();
+                let new_end = if new_len == 0 {
+                    new_start
+                } else {
+                    new_start + new_len - 1
+                };
+                delta += new_len as isize - old_len as isize;
+                out.push((new_start, new_end));
+            }
+            HashlineEdit::DeleteRange {
+                start_line,
+                end_line,
+                ..
+            } => {
+                let new_start = (*start_line as isize + delta).max(1) as usize;
+                let old_len = end_line.saturating_sub(*start_line) + 1;
+                delta -= old_len as isize;
+                out.push((new_start, new_start));
+            }
+            HashlineEdit::InsertAfter {
+                line,
+                lines: new_lines,
+                ..
+            } => {
+                let new_start = (*line as isize + delta).max(1) as usize;
+                let new_end = new_start + new_lines.len();
+                delta += new_lines.len() as isize;
+                out.push((new_start, new_end));
+            }
+        }
+    }
+    out
+}
+
+fn format_post_edit_hashlines(
+    updated_content: &str,
+    edits: &[HashlineEdit],
+) -> (String, Option<(usize, usize)>) {
+    let lines: Vec<&str> = updated_content.lines().collect();
+    if lines.is_empty() {
+        return (String::new(), None);
+    }
+    let spans = post_edit_spans(edits);
+    let merged = merge_clamped_windows(spans, lines.len(), POST_EDIT_CONTEXT_RADIUS);
+    render_merged_hashline_windows(&lines, &merged, Some(POST_EDIT_MAX_WINDOW_LINES))
+}
+
+fn format_surrounding_hashlines(content: &str, edits: &[HashlineEdit]) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return "(file is empty: 0 lines)".to_string();
+    }
+    let spans = edits.iter().map(|edit| match edit {
+        HashlineEdit::ReplaceRange {
+            start_line,
+            end_line,
+            ..
+        }
+        | HashlineEdit::DeleteRange {
+            start_line,
+            end_line,
+            ..
+        } => (*start_line, *end_line),
+        HashlineEdit::InsertAfter { line, .. } => (*line, *line),
+    });
+    let merged = merge_clamped_windows(spans, lines.len(), HASHLINE_CONTEXT_RADIUS);
+    render_merged_hashline_windows(&lines, &merged, None).0
 }
 
 /// Extract touched file paths from unified diff headers while skipping hunk bodies.
@@ -2842,5 +3107,284 @@ mod tests {
             bash_clf.classify(TOOL_BASH, &json!({ "command": "echo ok" })),
             (ActionCategory::HostShell, "echo ok".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn fs_read_returns_unchanged_residual_on_repeat_and_invalidates_after_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let file_path = ws.join("src/mod.rs");
+        std::fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+        std::fs::write(&file_path, "one\ntwo\nthree\nfour\nfive\nsix\n").unwrap();
+
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = Arc::new(
+            BuiltInToolSuite::new(ws, backend).with_sandbox_capabilities(host_full_caps()),
+        );
+        let ctx = continuum_ctx();
+
+        // 1. Initial full read returns all lines.
+        let r1 = suite
+            .execute(TOOL_FS_READ, json!({ "path": "src/mod.rs" }), &ctx)
+            .await
+            .unwrap();
+        assert!(!r1.is_error);
+        assert!(r1.content.starts_with("1:"));
+        assert!(r1.content.contains("6:"));
+
+        // 2. Repeat read in the same epoch returns 1-line residual.
+        let r2 = suite
+            .execute(TOOL_FS_READ, json!({ "path": "src/mod.rs" }), &ctx)
+            .await
+            .unwrap();
+        assert!(!r2.is_error);
+        assert!(r2.content.starts_with("[unchanged_residual] src/mod.rs"));
+        assert!(r2.content.contains("6 lines)"));
+        assert_eq!(r2.content.lines().count(), 1);
+
+        // 3. force_full=true bypasses the residual cache.
+        let r_force = suite
+            .execute(
+                TOOL_FS_READ,
+                json!({ "path": "src/mod.rs", "force_full": true }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!r_force.is_error);
+        assert!(r_force.content.starts_with("1:"));
+        assert!(r_force.content.contains("6:"));
+
+        // 4. Sliced read caches independently per (path, start, end, hashlines).
+        let s1 = suite
+            .execute(
+                TOOL_FS_READ,
+                json!({ "path": "src/mod.rs", "start_line": 2, "end_line": 3 }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!s1.is_error);
+        assert!(s1.content.starts_with("2:"));
+
+        let s2 = suite
+            .execute(
+                TOOL_FS_READ,
+                json!({ "path": "src/mod.rs", "start_line": 2, "end_line": 3 }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!s2.is_error);
+        assert!(s2.content.starts_with("[unchanged_residual] src/mod.rs"));
+
+        // 5. Editing via fs_edit_hashline invalidates cached reads for src/mod.rs.
+        let edit_res = suite
+            .execute(
+                TOOL_FS_EDIT_HASHLINE,
+                json!({
+                    "path": "src/mod.rs",
+                    "edits": [{
+                        "start_line": 3,
+                        "start_hash": line_hash("three"),
+                        "replacement": "three_edited"
+                    }]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!edit_res.is_error, "edit failed: {}", edit_res.content);
+
+        let r_after_edit = suite
+            .execute(TOOL_FS_READ, json!({ "path": "src/mod.rs" }), &ctx)
+            .await
+            .unwrap();
+        assert!(!r_after_edit.is_error);
+        assert!(r_after_edit.content.contains("three_edited"));
+        assert!(!r_after_edit.content.contains("[unchanged_residual]"));
+
+        // 6. Writing via fs_write invalidates cached reads for src/mod.rs.
+        let r_cached_again = suite
+            .execute(TOOL_FS_READ, json!({ "path": "src/mod.rs" }), &ctx)
+            .await
+            .unwrap();
+        assert!(r_cached_again.content.starts_with("[unchanged_residual]"));
+
+        let write_res = suite
+            .execute(
+                TOOL_FS_WRITE,
+                json!({ "path": "src/mod.rs", "content": "rewritten_a\nrewritten_b\n" }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!write_res.is_error);
+
+        let r_after_write = suite
+            .execute(TOOL_FS_READ, json!({ "path": "src/mod.rs" }), &ctx)
+            .await
+            .unwrap();
+        assert!(r_after_write.content.contains("rewritten_a"));
+        assert!(!r_after_write.content.contains("[unchanged_residual]"));
+
+        // 7. Resetting epoch on TurnDiffTracker clears epoch_read_cache.
+        let r_cached_pre_reset = suite
+            .execute(TOOL_FS_READ, json!({ "path": "src/mod.rs" }), &ctx)
+            .await
+            .unwrap();
+        assert!(r_cached_pre_reset.content.starts_with("[unchanged_residual]"));
+
+        suite.diff_tracker().lock().unwrap().reset_epoch();
+        let r_post_reset = suite
+            .execute(TOOL_FS_READ, json!({ "path": "src/mod.rs" }), &ctx)
+            .await
+            .unwrap();
+        assert!(r_post_reset.content.contains("rewritten_a"));
+        assert!(!r_post_reset.content.contains("[unchanged_residual]"));
+    }
+
+    #[tokio::test]
+    async fn fs_edit_hashline_echoes_updated_hashlines_and_auto_folds_large_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let file_path = ws.join("src/big.rs");
+        std::fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+
+        let mut lines = Vec::new();
+        for i in 1..=210 {
+            if i == 180 {
+                lines.push("pub fn target_worker() {".to_string());
+            } else if i == 195 {
+                lines.push("pub async fn helper_async() {}".to_string());
+            } else {
+                lines.push(format!("// padding line {i}"));
+            }
+        }
+        std::fs::write(&file_path, lines.join("\n") + "\n").unwrap();
+
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = Arc::new(
+            BuiltInToolSuite::new(ws, backend.clone()).with_sandbox_capabilities(host_full_caps()),
+        );
+        let ctx = continuum_ctx();
+
+        // 1. Unbounded fs_read on >160 line file returns 60-line fold + symbol index.
+        let fold_out = suite
+            .execute(TOOL_FS_READ, json!({ "path": "src/big.rs" }), &ctx)
+            .await
+            .unwrap();
+        assert!(!fold_out.is_error);
+        assert!(fold_out.content.contains("1:"));
+        assert!(fold_out.content.contains("60:"));
+        assert!(!fold_out.content.contains("\n61:"));
+        assert!(
+            fold_out
+                .content
+                .contains("[auto_fold_index: src/big.rs has 210 lines; showing fold 1..=60 + symbol index]")
+        );
+        let expected_sym_180 = format!(
+            "L180:{} | pub fn target_worker() {{",
+            line_hash("pub fn target_worker() {")
+        );
+        let expected_sym_195 = format!(
+            "L195:{} | pub async fn helper_async() {{}}",
+            line_hash("pub async fn helper_async() {}")
+        );
+        assert!(
+            fold_out.content.contains(&expected_sym_180),
+            "missing 180 symbol in:\n{}",
+            fold_out.content
+        );
+        assert!(
+            fold_out.content.contains(&expected_sym_195),
+            "missing 195 symbol in:\n{}",
+            fold_out.content
+        );
+
+        let proj_shard = ShardId::Project(suite.project_id().await);
+        let obs_fact = backend
+            .get(&proj_shard, &keys::observed("src/big.rs"), &Prop::Json)
+            .unwrap()
+            .expect("ObservedFile fact recorded");
+        let observed: ObservedFile = serde_json::from_slice(&obs_fact.value).unwrap();
+        assert_eq!(observed.slice.as_deref(), Some("fold:1..=60/210"));
+
+        // 2. force_full=true returns all 210 lines without auto-folding.
+        let full_out = suite
+            .execute(
+                TOOL_FS_READ,
+                json!({ "path": "src/big.rs", "force_full": true }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!full_out.is_error);
+        assert!(!full_out.content.contains("[auto_fold_index"));
+        assert!(full_out.content.contains("180:"));
+        assert!(full_out.content.contains("210:"));
+
+        // 3. Sliced read returns the requested target window without auto-folding.
+        let slice_out = suite
+            .execute(
+                TOOL_FS_READ,
+                json!({ "path": "src/big.rs", "start_line": 178, "end_line": 184 }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!slice_out.is_error);
+        assert!(!slice_out.content.contains("[auto_fold_index"));
+        assert!(slice_out.content.starts_with("178:"));
+        assert!(slice_out.content.contains("184:"));
+
+        // 4. fs_edit_hashline echoes updated ±2 surrounding hashlines + blake3.
+        let edit1 = suite
+            .execute(
+                TOOL_FS_EDIT_HASHLINE,
+                json!({
+                    "path": "src/big.rs",
+                    "edits": [{
+                        "start_line": 180,
+                        "start_hash": line_hash("pub fn target_worker() {"),
+                        "replacement": "pub fn target_worker_v2() {"
+                    }]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!edit1.is_error, "edit1 failed: {}", edit1.content);
+        let mut edit1_lines = edit1.content.lines();
+        let header = edit1_lines.next().unwrap();
+        assert!(
+            header.starts_with("applied 1 hashline edit(s) to src/big.rs (210 -> 210 lines) [blake3="),
+            "unexpected header: {header}"
+        );
+        let echoed: Vec<&str> = edit1_lines.collect();
+        assert_eq!(echoed.len(), 5); // lines 178..=182
+        let (lno, new_hash, body) = parse_hashline(echoed[2]);
+        assert_eq!(lno, 180);
+        assert_eq!(body, "pub fn target_worker_v2() {");
+        assert_eq!(new_hash, line_hash("pub fn target_worker_v2() {"));
+
+        // 5. Follow-up edit succeeds immediately using the echoed hash with 0 extra fs_read calls.
+        let edit2 = suite
+            .execute(
+                TOOL_FS_EDIT_HASHLINE,
+                json!({
+                    "path": "src/big.rs",
+                    "edits": [{
+                        "start_line": 180,
+                        "start_hash": new_hash,
+                        "replacement": "pub fn target_worker_v3() {"
+                    }]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!edit2.is_error, "edit2 failed: {}", edit2.content);
+        assert!(edit2.content.contains("pub fn target_worker_v3() {"));
     }
 }

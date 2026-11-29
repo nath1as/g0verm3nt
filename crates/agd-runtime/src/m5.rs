@@ -20,8 +20,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use agd_core::backend::{ContinuumBackend, RecallHit};
 use agd_core::policy::{ActionCategory, SandboxProfile, is_credential_path};
 use agd_core::schema::{
-    ActionReceipt, ContentBlock, CoreError, Prop, ReceiptStatus, ShardId, StreamExchange, ToolDef,
-    TurnOutcome, keys,
+    ActionReceipt, ContentBlock, CoreError, Prop, ReceiptStatus, ShardId, StreamExchange,
+    TaintLevel, ToolDef, TurnOutcome, keys,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -30,8 +30,9 @@ use tokio::process::Command;
 use walkdir::{DirEntry, WalkDir};
 
 use crate::engine::{
-    CoreToolSpec, EngineError, EngineFuture, RawToolOutput, Result as EngineResult, SharedBackend,
-    ToolExecutionContext, ToolExecutor, ToolPolicyClassifier, ToolRegistry,
+    CoreToolSpec, DeferredToolSpec, EngineError, EngineFuture, RawToolOutput,
+    Result as EngineResult, SharedBackend, ToolExecutionContext, ToolExecutor, ToolPolicyClassifier,
+    ToolRegistry,
 };
 use crate::sandbox::{RunRequest, SandboxCapabilities, SandboxCommandSpec, SandboxedRunner};
 use crate::worktree::{DirtyWorktree, WorktreeManager, is_excluded_untracked};
@@ -222,6 +223,35 @@ impl<B: ContinuumBackend + Send + 'static> M5ToolSuite<B> {
         for spec in shared.core_tool_specs() {
             registry.register_core_tool(spec);
         }
+    }
+
+    /// Register `shard_recall` as a Bank-0 core tool and `preview_edit` as a pre-pinned
+    /// Bank-1 `"builtin"` deferred tool.
+    pub fn register_banked_into(&self, registry: &mut ToolRegistry) {
+        let shared = Arc::new(self.clone());
+        let executor: Arc<dyn ToolExecutor> = shared as Arc<dyn ToolExecutor>;
+
+        registry.register_core_tool(
+            CoreToolSpec::new(
+                shard_recall_def(),
+                ActionCategory::Read,
+                Arc::clone(&executor),
+            )
+            .with_target_keys(["shard"])
+            .with_classifier(Arc::new(ShardRecallClassifier)),
+        );
+
+        registry.register_deferred_tool(
+            DeferredToolSpec::new(
+                "builtin",
+                preview_edit_def(),
+                ActionCategory::WorktreeTest,
+                executor,
+            )
+            .with_default_taint(TaintLevel::TrustedUser)
+            .with_classifier(Arc::new(PreviewEditClassifier)),
+        );
+        let _ = registry.pin_deferred_tool("builtin:preview_edit");
     }
 
     async fn exec_preview_edit(
@@ -919,7 +949,7 @@ fn merge_consolidated_digest(existing: &str, new_lines: &[String], max_bytes: us
 fn preview_edit_def() -> ToolDef {
     ToolDef {
         name: TOOL_PREVIEW_EDIT.into(),
-        description: "Speculatively apply edits or a unified diff patch inside an isolated ephemeral worktree and optionally run verify_cmd without mutating the live workspace.".into(),
+        description: "Test edits/patch + verify_cmd in ephemeral worktree without mutating workspace.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -946,7 +976,7 @@ fn preview_edit_def() -> ToolDef {
 fn shard_recall_def() -> ToolDef {
     ToolDef {
         name: TOOL_SHARD_RECALL.into(),
-        description: "Search across mounted or unmounted Continuum shards using similarity recall without invalidating the active prompt prefix.".into(),
+        description: "Similarity search across shards without invalidating prefix cache.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -1914,5 +1944,68 @@ mod tests {
             backend.head_time(&ShardId::Continuum).unwrap(),
             continuum_head_before
         );
+    }
+
+    #[tokio::test]
+    async fn register_banked_into_places_preview_edit_in_pinned_bank1_and_allows_direct_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::write(ws.join("note.txt"), "before\n").unwrap();
+
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = M5ToolSuite::new(ws, backend.clone()).with_sandbox_capabilities(host_full_caps());
+
+        let mut registry = ToolRegistry::new();
+        suite.register_banked_into(&mut registry);
+
+        let frozen_names: Vec<String> = registry.frozen_tools().into_iter().map(|t| t.name).collect();
+        assert!(frozen_names.contains(&TOOL_SHARD_RECALL.to_string()));
+        assert!(!frozen_names.contains(&TOOL_PREVIEW_EDIT.to_string()));
+
+        let dispatcher = ToolDispatcher::new(
+            registry,
+            PolicyConfig::default_personal(),
+            SecretRedactor::new(&[]),
+            ElisionConfig::default(),
+        );
+        let search = dispatcher.dispatch_tool_search(
+            &Principal::Continuum,
+            None,
+            TaintLevel::TrustedUser,
+            &ToolCall {
+                id: "tc-search-m5".into(),
+                name: crate::engine::TOOL_SEARCH.into(),
+                arguments: json!({ "query": "preview_edit" }),
+            },
+        );
+        assert!(!search.is_error);
+        assert!(search.content.contains("builtin:preview_edit"));
+
+        let mut mut_backend = backend.clone();
+        let mut receipt_seq = 1;
+        let mut tool_log_seq = 1;
+        let outcome = dispatcher
+            .dispatch_call(
+                &mut mut_backend,
+                &ShardId::Continuum,
+                &Principal::Continuum,
+                None,
+                TaintLevel::TrustedUser,
+                1_000,
+                &mut receipt_seq,
+                &mut tool_log_seq,
+                &ToolCall {
+                    id: "tc-direct-preview".into(),
+                    name: TOOL_PREVIEW_EDIT.into(),
+                    arguments: json!({
+                        "edits": [{ "path": "note.txt", "old_text": "before", "new_text": "after" }]
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!outcome.result.is_error, "{}", outcome.result.content);
+        assert_eq!(outcome.result.taint, TaintLevel::TrustedUser);
+        assert_eq!(std::fs::read_to_string(ws.join("note.txt")).unwrap(), "before\n");
     }
 }

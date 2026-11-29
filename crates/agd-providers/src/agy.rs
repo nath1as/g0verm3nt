@@ -5,18 +5,23 @@
 //! or scraping credentials, while preserving deterministic Tier 0 -> Tier 1 -> Tier 2
 //! prompt prefix ordering for server-side implicit prefix caching.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use agd_core::edit::FileFingerprint;
 use agd_core::pricing::UsageReport;
-use agd_core::resolve::PromptPlan;
+use agd_core::resolve::{PromptPlan, SystemBlock};
 use agd_core::schema::{ContentBlock, MessageRole, ToolCall, ToolDef, canonical_json_bytes};
+use agd_core::wire::WireMessage;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex;
 
 use crate::types::{
     DialectResponse, GenerateOptions, HttpRequest, HttpTransport, ProviderDialect, ProviderError,
@@ -92,16 +97,45 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+const MAX_RESIDENT_SESSIONS: usize = 2;
+
 /// Provider dialect backed by the headless `agy` streaming NDJSON protocol.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone)]
 pub struct AgyCliDialect {
     config: AgyConfig,
+    persistent_session: bool,
+    sessions: Arc<Mutex<Vec<ResidentAgySession>>>,
+}
+
+impl std::fmt::Debug for AgyCliDialect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgyCliDialect")
+            .field("config", &self.config)
+            .field("persistent_session", &self.persistent_session)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for AgyCliDialect {
+    fn default() -> Self {
+        Self::new(AgyConfig::default())
+    }
 }
 
 impl AgyCliDialect {
-    /// Construct a new [`AgyCliDialect`] from `config`.
+    /// Construct a new [`AgyCliDialect`] from `config` with persistent sessions enabled by default.
     pub fn new(config: AgyConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            persistent_session: true,
+            sessions: Arc::new(Mutex::new(Vec::with_capacity(MAX_RESIDENT_SESSIONS))),
+        }
+    }
+
+    /// Enable or disable keeping a resident `agy` subprocess warm across turns.
+    pub fn with_persistent_session(mut self, enabled: bool) -> Self {
+        self.persistent_session = enabled;
+        self
     }
 
     /// Inspect the active [`AgyConfig`].
@@ -113,7 +147,14 @@ impl AgyCliDialect {
 /// Render a prefix-stable prompt envelope with deterministic Tier 0 -> Tier 1 -> Tier 2 ordering.
 pub fn render_agy_prompt_envelope(plan: &PromptPlan) -> String {
     let mut out = String::with_capacity(4096);
+    render_header_prefix(&plan.system_blocks, &plan.tools, &mut out);
+    out.push_str("\n<conversation_history>\n");
+    render_messages(&plan.messages, &mut out);
+    out.push_str("</conversation_history>");
+    out
+}
 
+fn render_header_prefix(system_blocks: &[SystemBlock], tools: &[ToolDef], out: &mut String) {
     out.push_str(
         "[HARNESS_PROTOCOL]\n\
          You are acting strictly as the stateless LLM inference engine for agathodaemon.\n\
@@ -123,7 +164,7 @@ pub fn render_agy_prompt_envelope(plan: &PromptPlan) -> String {
     );
 
     out.push_str("<system_instructions>\n");
-    for (idx, block) in plan.system_blocks.iter().enumerate() {
+    for (idx, block) in system_blocks.iter().enumerate() {
         if idx > 0 {
             out.push_str("\n\n");
         }
@@ -131,22 +172,64 @@ pub fn render_agy_prompt_envelope(plan: &PromptPlan) -> String {
     }
     out.push_str("\n</system_instructions>\n");
 
-    if !plan.tools.is_empty() {
+    if !tools.is_empty() {
         out.push_str("\n<available_agd_tools>\n");
-        for (idx, tool) in plan.tools.iter().enumerate() {
+        for (idx, tool) in tools.iter().enumerate() {
             if idx > 0 {
                 out.push('\n');
             }
-            out.push_str(&serialize_tool_def_deterministic(tool));
+            out.push_str(&format_tool_signature(tool));
         }
         out.push_str("\n</available_agd_tools>\n");
     }
+}
 
-    out.push_str("\n<conversation_history>\n");
-    for msg in &plan.messages {
+fn format_tool_signature(tool: &ToolDef) -> String {
+    let mut params_rendered = Vec::new();
+    if let Value::Object(schema) = &tool.input_schema {
+        let required: BTreeSet<&str> = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+
+        if let Some(Value::Object(props)) = schema.get("properties") {
+            let mut keys: Vec<&String> = props.keys().collect();
+            keys.sort_by_key(|k| (!required.contains(k.as_str()), k.as_str()));
+            for key in keys {
+                let ty = props[key]
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("any");
+                if required.contains(key.as_str()) {
+                    params_rendered.push(format!("{key}: {ty}"));
+                } else {
+                    params_rendered.push(format!("{key}?: {ty}"));
+                }
+            }
+        }
+    }
+
+    let desc = tool
+        .description
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let params = params_rendered.join(", ");
+    if desc.is_empty() {
+        format!("- {}({params})", tool.name)
+    } else {
+        format!("- {}({params}) — {desc}", tool.name)
+    }
+}
+
+fn render_messages(messages: &[WireMessage], out: &mut String) {
+    for msg in messages {
         match msg.role {
-            MessageRole::User => render_user_blocks(&msg.blocks, &mut out),
-            MessageRole::Assistant => render_assistant_blocks(&msg.blocks, &mut out),
+            MessageRole::User => render_user_blocks(&msg.blocks, out),
+            MessageRole::Assistant => render_assistant_blocks(&msg.blocks, out),
             MessageRole::System => {
                 for block in &msg.blocks {
                     if let ContentBlock::Text { text } = block {
@@ -167,17 +250,6 @@ pub fn render_agy_prompt_envelope(plan: &PromptPlan) -> String {
             }
         }
     }
-    out.push_str("</conversation_history>");
-
-    out
-}
-
-fn serialize_tool_def_deterministic(tool: &ToolDef) -> String {
-    let name_json = serde_json::to_string(&tool.name).unwrap_or_else(|_| "\"\"".to_string());
-    let desc_json = serde_json::to_string(&tool.description).unwrap_or_else(|_| "\"\"".to_string());
-    let schema_json = String::from_utf8(canonical_json_bytes(&tool.input_schema))
-        .unwrap_or_else(|_| "{}".to_string());
-    format!("{{\"name\":{name_json},\"description\":{desc_json},\"input_schema\":{schema_json}}}")
 }
 
 fn render_user_blocks(blocks: &[ContentBlock], out: &mut String) {
@@ -466,6 +538,332 @@ impl Drop for SandboxTempDir {
     }
 }
 
+struct ResidentAgySession {
+    agy_bin: String,
+    clean_conversations: bool,
+    model: String,
+    effort: Option<String>,
+    tools_hash: [u8; 32],
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    stderr_task: Option<tokio::task::JoinHandle<String>>,
+    _temp_dir: SandboxTempDir,
+    conversation_id: String,
+    synced_prefix_hash: [u8; 32],
+    synced_msg_count: usize,
+    prev_result_input_tokens: u64,
+    prev_result_output_tokens: u64,
+    prev_result_thinking_tokens: u64,
+}
+
+impl ResidentAgySession {
+    async fn shutdown_and_clean(mut self) {
+        let _ = self.stdin.shutdown().await;
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+        let cid = std::mem::take(&mut self.conversation_id);
+        cleanup_conversation(&self.agy_bin, self.clean_conversations, &cid).await;
+    }
+
+    async fn finish_and_collect_error(
+        mut self,
+        fallback_err: Option<ProviderError>,
+    ) -> ProviderError {
+        let _ = self.stdin.shutdown().await;
+        let status = self.child.wait().await.ok();
+        let stderr_text = match self.stderr_task.take() {
+            Some(task) => task.await.unwrap_or_default(),
+            None => String::new(),
+        };
+        let cid = std::mem::take(&mut self.conversation_id);
+        cleanup_conversation(&self.agy_bin, self.clean_conversations, &cid).await;
+
+        if let Some(err) = fallback_err {
+            if stderr_text.is_empty() {
+                return err;
+            }
+            return ProviderError::Transport(format!("{err}: {stderr_text}"));
+        }
+        if let Some(exit_status) = status
+            && !exit_status.success()
+        {
+            let detail = if stderr_text.is_empty() {
+                format!("exit status {exit_status}")
+            } else {
+                format!("exit status {exit_status}: {stderr_text}")
+            };
+            return ProviderError::Transport(format!("agy failed ({detail})"));
+        }
+        ProviderError::Transport("agy exited before emitting result".into())
+    }
+}
+
+impl Drop for ResidentAgySession {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+        if self.clean_conversations && !self.conversation_id.is_empty() {
+            let _ = std::process::Command::new(&self.agy_bin)
+                .args(["conversations", "clean", "--yes", &self.conversation_id])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+fn normalize_effort(effort: Option<&str>) -> Option<String> {
+    effort
+        .map(str::trim)
+        .filter(|eff| matches!(*eff, "low" | "medium" | "high" | "xhigh" | "max"))
+        .map(str::to_string)
+}
+
+fn compute_tools_hash(tools: &[ToolDef]) -> [u8; 32] {
+    let mut rendered = String::new();
+    for (idx, tool) in tools.iter().enumerate() {
+        if idx > 0 {
+            rendered.push('\n');
+        }
+        rendered.push_str(&format_tool_signature(tool));
+    }
+    let hex = FileFingerprint::from_bytes(rendered.as_bytes(), 0).blake3_hex;
+    decode_hex_32(&hex)
+}
+
+fn compute_prefix_hash(
+    system_blocks: &[SystemBlock],
+    tools: &[ToolDef],
+    messages: &[WireMessage],
+) -> [u8; 32] {
+    // Hash the exact rendered header + message prefix so rolling `cache_breakpoint` markers
+    // (`BP3`) never invalidate a warm `agy` stream whose rendered text is unchanged.
+    let mut rendered = String::with_capacity(4096);
+    render_header_prefix(system_blocks, tools, &mut rendered);
+    rendered.push_str("\n---AGD_MSG_BOUNDARY---\n");
+    render_messages(messages, &mut rendered);
+    let hex = FileFingerprint::from_bytes(rendered.as_bytes(), 0).blake3_hex;
+    decode_hex_32(&hex)
+}
+
+fn decode_hex_32(hex: &str) -> [u8; 32] {
+    let mut out = [0_u8; 32];
+    let bytes = hex.as_bytes();
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(bytes.get(idx * 2).copied().unwrap_or(b'0'));
+        let lo = hex_nibble(bytes.get(idx * 2 + 1).copied().unwrap_or(b'0'));
+        *slot = (hi << 4) | lo;
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => 0,
+    }
+}
+
+struct SpawnedAgy {
+    temp_dir: SandboxTempDir,
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    stderr_task: tokio::task::JoinHandle<String>,
+}
+
+fn spawn_agy_process(
+    bin: &str,
+    sandbox: bool,
+    model: &str,
+    effort: Option<&str>,
+) -> Result<SpawnedAgy> {
+    let temp_dir = SandboxTempDir::create().map_err(|err| {
+        ProviderError::Transport(format!("failed to create agy sandbox dir: {err}"))
+    })?;
+
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(temp_dir.path())
+        .arg("--disable-slash-commands");
+    if sandbox {
+        cmd.arg("--sandbox");
+    }
+    if let Some(eff) = effort {
+        cmd.arg("--effort").arg(eff);
+    }
+    cmd.arg("--model")
+        .arg(model)
+        .arg("--input-format")
+        .arg("stream-json")
+        .arg("--output-format")
+        .arg("stream-json")
+        .arg("--print=")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env("AGD_NO_HOOKS", "1");
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| ProviderError::Transport(format!("failed to spawn `{bin}`: {err}")))?;
+
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| ProviderError::Transport("missing agy stdin pipe".into()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| ProviderError::Transport("missing agy stdout pipe".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| ProviderError::Transport("missing agy stderr pipe".into()))?;
+    let stderr_task = tokio::spawn(read_bounded_stderr(stderr));
+
+    Ok(SpawnedAgy {
+        temp_dir,
+        child,
+        stdin,
+        stdout: BufReader::new(stdout),
+        stderr_task,
+    })
+}
+
+enum PersistentTurnOutcome {
+    Success(Box<AgyStreamState>),
+    ResultError(ProviderError),
+    TimedOut,
+    IoOrEof(Option<ProviderError>),
+}
+
+async fn run_persistent_turn(
+    sess: &mut ResidentAgySession,
+    content: &str,
+    timeout_dur: Duration,
+    on_event: &mut (dyn FnMut(StreamEvent) + Send),
+) -> PersistentTurnOutcome {
+    let mut state = AgyStreamState {
+        conversation_id: sess.conversation_id.clone(),
+        prev_result_input_tokens: sess.prev_result_input_tokens,
+        prev_result_output_tokens: sess.prev_result_output_tokens,
+        prev_result_thinking_tokens: sess.prev_result_thinking_tokens,
+        ..AgyStreamState::default()
+    };
+
+    let mut input_line = match serde_json::to_string(&json!({
+        "event": "user",
+        "message": { "content": content }
+    })) {
+        Ok(s) => s,
+        Err(err) => return PersistentTurnOutcome::IoOrEof(Some(err.into())),
+    };
+    input_line.push('\n');
+
+    let io_outcome = tokio::time::timeout(timeout_dur, async {
+        sess.stdin
+            .write_all(input_line.as_bytes())
+            .await
+            .map_err(|err| ProviderError::Transport(format!("agy stdin write failed: {err}")))?;
+        sess.stdin
+            .flush()
+            .await
+            .map_err(|err| ProviderError::Transport(format!("agy stdin flush failed: {err}")))?;
+
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = sess
+                .stdout
+                .read_line(&mut line)
+                .await
+                .map_err(|err| ProviderError::Transport(format!("failed reading agy stdout: {err}")))?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            state.handle_line(trimmed, on_event)?;
+            if state.saw_result {
+                break;
+            }
+        }
+        Ok::<_, ProviderError>(())
+    })
+    .await;
+
+    if !state.conversation_id.is_empty() {
+        sess.conversation_id = state.conversation_id.clone();
+    }
+
+    let Ok(inner) = io_outcome else {
+        return PersistentTurnOutcome::TimedOut;
+    };
+
+    if let Err(err) = inner {
+        return PersistentTurnOutcome::IoOrEof(Some(err));
+    }
+
+    if let Some(err) = state.result_error {
+        return PersistentTurnOutcome::ResultError(err);
+    }
+
+    if !state.saw_result {
+        return PersistentTurnOutcome::IoOrEof(None);
+    }
+
+    state.tag_filter.finish(&mut |text| {
+        if !text.is_empty() {
+            on_event(StreamEvent::TextDelta { text });
+        }
+    });
+
+    sess.prev_result_input_tokens = state.prev_result_input_tokens;
+    sess.prev_result_output_tokens = state.prev_result_output_tokens;
+    sess.prev_result_thinking_tokens = state.prev_result_thinking_tokens;
+
+    PersistentTurnOutcome::Success(Box::new(state))
+}
+
+fn finalize_response(
+    started: Instant,
+    state: AgyStreamState,
+    on_event: &mut (dyn FnMut(StreamEvent) + Send),
+) -> DialectResponse {
+    let (blocks, stop_reason) = parse_agy_response_blocks(&state.assembled_text);
+    for block in &blocks {
+        if let ContentBlock::ToolUse(call) = block {
+            on_event(StreamEvent::ToolUseCompleted { call: call.clone() });
+        }
+    }
+
+    let mut usage = state.usage;
+    usage.latency_ms = elapsed_ms(started);
+
+    on_event(StreamEvent::Usage { usage });
+    on_event(StreamEvent::Finished {
+        stop_reason: stop_reason.clone(),
+    });
+
+    DialectResponse {
+        blocks,
+        stop_reason,
+        usage,
+    }
+}
+
 impl ProviderDialect for AgyCliDialect {
     fn build_request(
         &self,
@@ -517,156 +915,300 @@ impl ProviderDialect for AgyCliDialect {
                 ));
             }
 
-            let temp_dir = SandboxTempDir::create().map_err(|err| {
-                ProviderError::Transport(format!("failed to create agy sandbox dir: {err}"))
-            })?;
-
-            let mut cmd = Command::new(bin);
-            cmd.current_dir(temp_dir.path())
-                .arg("--disable-slash-commands");
-            if self.config.sandbox {
-                cmd.arg("--sandbox");
-            }
-            if let Some(eff) = opts.reasoning_effort.as_deref().map(str::trim)
-                && matches!(eff, "low" | "medium" | "high" | "xhigh" | "max")
-            {
-                cmd.arg("--effort").arg(eff);
-            }
-            cmd.arg("--model")
-                .arg(model)
-                .arg("--input-format")
-                .arg("stream-json")
-                .arg("--output-format")
-                .arg("stream-json")
-                .arg("--print=")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .env("AGD_NO_HOOKS", "1");
-
-            let mut child = cmd.spawn().map_err(|err| {
-                ProviderError::Transport(format!("failed to spawn `{bin}`: {err}"))
-            })?;
-
-            let mut stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| ProviderError::Transport("missing agy stdin pipe".into()))?;
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| ProviderError::Transport("missing agy stdout pipe".into()))?;
-            let stderr = child
-                .stderr
-                .take()
-                .ok_or_else(|| ProviderError::Transport("missing agy stderr pipe".into()))?;
-
-            let stderr_task = tokio::spawn(read_bounded_stderr(stderr));
-
-            let envelope = render_agy_prompt_envelope(plan);
-            let mut input_line = serde_json::to_string(&json!({
-                "event": "user",
-                "message": { "content": envelope }
-            }))?;
-            input_line.push('\n');
-
-            stdin
-                .write_all(input_line.as_bytes())
-                .await
-                .map_err(|err| ProviderError::Transport(format!("agy stdin write failed: {err}")))?;
-            stdin
-                .flush()
-                .await
-                .map_err(|err| ProviderError::Transport(format!("agy stdin flush failed: {err}")))?;
-            stdin
-                .shutdown()
-                .await
-                .map_err(|err| ProviderError::Transport(format!("agy stdin close failed: {err}")))?;
-            drop(stdin);
-
+            let effort = normalize_effort(opts.reasoning_effort.as_deref());
             let timeout_dur = Duration::from_millis(opts.timeout_ms.max(1_000));
-            let mut state = AgyStreamState::default();
 
-            let io_outcome = tokio::time::timeout(timeout_dur, async {
-                let mut lines = BufReader::new(stdout).lines();
-                while let Some(line) = lines.next_line().await.map_err(|err| {
-                    ProviderError::Transport(format!("failed reading agy stdout: {err}"))
-                })? {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
+            if !self.persistent_session {
+                let drained: Vec<ResidentAgySession> = {
+                    let mut guard = self.sessions.lock().await;
+                    guard.drain(..).collect()
+                };
+                for old_sess in drained {
+                    old_sess.shutdown_and_clean().await;
+                }
+                return run_oneshot_agy(
+                    started,
+                    bin,
+                    self.config.sandbox,
+                    self.config.clean_conversations,
+                    model,
+                    effort.as_deref(),
+                    plan,
+                    timeout_dur,
+                    on_event,
+                )
+                .await;
+            }
+
+            let tools_hash = compute_tools_hash(&plan.tools);
+            let mut dead_or_stale: Vec<ResidentAgySession> = Vec::new();
+            let matched = {
+                let mut guard = self.sessions.lock().await;
+                let mut i = 0;
+                while i < guard.len() {
+                    if !matches!(guard[i].child.try_wait(), Ok(None)) {
+                        dead_or_stale.push(guard.remove(i));
+                    } else {
+                        i += 1;
                     }
-                    state.handle_line(trimmed, on_event)?;
                 }
-                let status = child.wait().await.map_err(|err| {
-                    ProviderError::Transport(format!("failed waiting for agy exit: {err}"))
-                })?;
-                Ok::<_, ProviderError>(status)
-            })
-            .await;
 
-            state.tag_filter.finish(&mut |text| {
-                if !text.is_empty() {
-                    on_event(StreamEvent::TextDelta { text });
+                let mut found_idx = None;
+                for (idx, sess) in guard.iter().enumerate().rev() {
+                    if sess.model == model
+                        && sess.effort == effort
+                        && plan.messages.len() > sess.synced_msg_count
+                        && compute_prefix_hash(
+                            &plan.system_blocks,
+                            &plan.tools,
+                            &plan.messages[..sess.synced_msg_count],
+                        ) == sess.synced_prefix_hash
+                    {
+                        found_idx = Some(idx);
+                        break;
+                    }
                 }
-            });
 
-            let status = match io_outcome {
-                Ok(res) => res,
-                Err(_) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    cleanup_conversation(bin, self.config.clean_conversations, &state.conversation_id)
-                        .await;
-                    return Err(ProviderError::Transport(format!(
-                        "agy call timed out after {}ms",
-                        timeout_dur.as_millis()
-                    )));
+                if let Some(idx) = found_idx {
+                    Some(guard.remove(idx))
+                } else {
+                    // If an existing session shares the same toolset (e.g. Continuum rebase),
+                    // retire it immediately while keeping any distinct subagent/Continuum slot warm.
+                    if let Some(stale_idx) = guard.iter().position(|s| s.tools_hash == tools_hash) {
+                        dead_or_stale.push(guard.remove(stale_idx));
+                    } else if guard.len() >= MAX_RESIDENT_SESSIONS {
+                        dead_or_stale.push(guard.remove(0));
+                    }
+                    None
                 }
             };
 
-            let stderr_text = stderr_task.await.unwrap_or_default();
-
-            cleanup_conversation(bin, self.config.clean_conversations, &state.conversation_id)
-                .await;
-
-            if let Some(err) = state.result_error {
-                return Err(err);
+            for old_sess in dead_or_stale {
+                old_sess.shutdown_and_clean().await;
             }
 
-            let exit_status = status?;
-            if !state.saw_result && !exit_status.success() {
-                let detail = if stderr_text.is_empty() {
-                    format!("exit status {exit_status}")
+            // Try reusing warm resident session for a delta turn (without holding the pool lock).
+            if let Some(mut sess) = matched {
+                let delta_start =
+                    if plan.messages[sess.synced_msg_count].role == MessageRole::Assistant {
+                        sess.synced_msg_count + 1
+                    } else {
+                        sess.synced_msg_count
+                    };
+                let mut delta_buf = String::new();
+                render_messages(&plan.messages[delta_start..], &mut delta_buf);
+                let delta_trimmed = delta_buf.trim_end_matches('\n');
+
+                if !delta_trimmed.is_empty() {
+                    match run_persistent_turn(&mut sess, delta_trimmed, timeout_dur, on_event).await
+                    {
+                        PersistentTurnOutcome::Success(state) => {
+                            sess.synced_msg_count = plan.messages.len();
+                            sess.synced_prefix_hash = compute_prefix_hash(
+                                &plan.system_blocks,
+                                &plan.tools,
+                                &plan.messages,
+                            );
+                            let evicted = {
+                                let mut guard = self.sessions.lock().await;
+                                let ev = if guard.len() >= MAX_RESIDENT_SESSIONS {
+                                    Some(guard.remove(0))
+                                } else {
+                                    None
+                                };
+                                guard.push(sess);
+                                ev
+                            };
+                            if let Some(old_sess) = evicted {
+                                old_sess.shutdown_and_clean().await;
+                            }
+                            return Ok(finalize_response(started, *state, on_event));
+                        }
+                        PersistentTurnOutcome::ResultError(err) => {
+                            sess.shutdown_and_clean().await;
+                            return Err(err);
+                        }
+                        PersistentTurnOutcome::TimedOut => {
+                            sess.shutdown_and_clean().await;
+                            return Err(ProviderError::Transport(format!(
+                                "agy call timed out after {}ms",
+                                timeout_dur.as_millis()
+                            )));
+                        }
+                        PersistentTurnOutcome::IoOrEof(_) => {
+                            // Transient EOF / pipe error on delta send: clean up and fall back once.
+                            sess.shutdown_and_clean().await;
+                        }
+                    }
                 } else {
-                    format!("exit status {exit_status}: {stderr_text}")
-                };
-                return Err(ProviderError::Transport(format!("agy failed ({detail})")));
-            }
-
-            let (blocks, stop_reason) = parse_agy_response_blocks(&state.assembled_text);
-            for block in &blocks {
-                if let ContentBlock::ToolUse(call) = block {
-                    on_event(StreamEvent::ToolUseCompleted { call: call.clone() });
+                    sess.shutdown_and_clean().await;
                 }
             }
 
-            let mut usage = state.usage;
-            usage.latency_ms = elapsed_ms(started);
+            // Fresh persistent session with full envelope.
+            let spawned = spawn_agy_process(bin, self.config.sandbox, model, effort.as_deref())?;
+            let mut sess = ResidentAgySession {
+                agy_bin: bin.to_string(),
+                clean_conversations: self.config.clean_conversations,
+                model: model.to_string(),
+                effort,
+                tools_hash,
+                child: spawned.child,
+                stdin: spawned.stdin,
+                stdout: spawned.stdout,
+                stderr_task: Some(spawned.stderr_task),
+                _temp_dir: spawned.temp_dir,
+                conversation_id: String::new(),
+                synced_prefix_hash: [0_u8; 32],
+                synced_msg_count: 0,
+                prev_result_input_tokens: 0,
+                prev_result_output_tokens: 0,
+                prev_result_thinking_tokens: 0,
+            };
 
-            on_event(StreamEvent::Usage { usage });
-            on_event(StreamEvent::Finished {
-                stop_reason: stop_reason.clone(),
-            });
-
-            Ok(DialectResponse {
-                blocks,
-                stop_reason,
-                usage,
-            })
+            let envelope = render_agy_prompt_envelope(plan);
+            match run_persistent_turn(&mut sess, &envelope, timeout_dur, on_event).await {
+                PersistentTurnOutcome::Success(state) => {
+                    sess.synced_msg_count = plan.messages.len();
+                    sess.synced_prefix_hash =
+                        compute_prefix_hash(&plan.system_blocks, &plan.tools, &plan.messages);
+                    let evicted = {
+                        let mut guard = self.sessions.lock().await;
+                        let ev = if guard.len() >= MAX_RESIDENT_SESSIONS {
+                            Some(guard.remove(0))
+                        } else {
+                            None
+                        };
+                        guard.push(sess);
+                        ev
+                    };
+                    if let Some(old_sess) = evicted {
+                        old_sess.shutdown_and_clean().await;
+                    }
+                    Ok(finalize_response(started, *state, on_event))
+                }
+                PersistentTurnOutcome::ResultError(err) => {
+                    sess.shutdown_and_clean().await;
+                    Err(err)
+                }
+                PersistentTurnOutcome::TimedOut => {
+                    sess.shutdown_and_clean().await;
+                    Err(ProviderError::Transport(format!(
+                        "agy call timed out after {}ms",
+                        timeout_dur.as_millis()
+                    )))
+                }
+                PersistentTurnOutcome::IoOrEof(err_opt) => {
+                    Err(sess.finish_and_collect_error(err_opt).await)
+                }
+            }
         })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_oneshot_agy(
+    started: Instant,
+    bin: &str,
+    sandbox: bool,
+    clean_conversations: bool,
+    model: &str,
+    effort: Option<&str>,
+    plan: &PromptPlan,
+    timeout_dur: Duration,
+    on_event: &mut (dyn FnMut(StreamEvent) + Send),
+) -> Result<DialectResponse> {
+    let spawned = spawn_agy_process(bin, sandbox, model, effort)?;
+    let _temp_dir = spawned.temp_dir;
+    let mut child = spawned.child;
+    let mut stdin = spawned.stdin;
+    let mut stdout = spawned.stdout;
+    let stderr_task = spawned.stderr_task;
+
+    let envelope = render_agy_prompt_envelope(plan);
+    let mut input_line = serde_json::to_string(&json!({
+        "event": "user",
+        "message": { "content": envelope }
+    }))?;
+    input_line.push('\n');
+
+    stdin
+        .write_all(input_line.as_bytes())
+        .await
+        .map_err(|err| ProviderError::Transport(format!("agy stdin write failed: {err}")))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|err| ProviderError::Transport(format!("agy stdin flush failed: {err}")))?;
+    stdin
+        .shutdown()
+        .await
+        .map_err(|err| ProviderError::Transport(format!("agy stdin close failed: {err}")))?;
+    drop(stdin);
+
+    let mut state = AgyStreamState::default();
+    let io_outcome = tokio::time::timeout(timeout_dur, async {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = stdout
+                .read_line(&mut line)
+                .await
+                .map_err(|err| ProviderError::Transport(format!("failed reading agy stdout: {err}")))?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            state.handle_line(trimmed, on_event)?;
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|err| ProviderError::Transport(format!("failed waiting for agy exit: {err}")))?;
+        Ok::<_, ProviderError>(status)
+    })
+    .await;
+
+    state.tag_filter.finish(&mut |text| {
+        if !text.is_empty() {
+            on_event(StreamEvent::TextDelta { text });
+        }
+    });
+
+    let status = match io_outcome {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            cleanup_conversation(bin, clean_conversations, &state.conversation_id).await;
+            return Err(ProviderError::Transport(format!(
+                "agy call timed out after {}ms",
+                timeout_dur.as_millis()
+            )));
+        }
+    };
+
+    let stderr_text = stderr_task.await.unwrap_or_default();
+    cleanup_conversation(bin, clean_conversations, &state.conversation_id).await;
+
+    if let Some(err) = state.result_error {
+        return Err(err);
+    }
+
+    let exit_status = status?;
+    if !state.saw_result && !exit_status.success() {
+        let detail = if stderr_text.is_empty() {
+            format!("exit status {exit_status}")
+        } else {
+            format!("exit status {exit_status}: {stderr_text}")
+        };
+        return Err(ProviderError::Transport(format!("agy failed ({detail})")));
+    }
+
+    Ok(finalize_response(started, state, on_event))
 }
 
 #[derive(Default)]
@@ -677,6 +1219,13 @@ struct AgyStreamState {
     usage: UsageReport,
     saw_result: bool,
     result_error: Option<ProviderError>,
+    turn_step_input: u64,
+    turn_step_cache_read: u64,
+    turn_step_output: u64,
+    turn_step_thinking: u64,
+    prev_result_input_tokens: u64,
+    prev_result_output_tokens: u64,
+    prev_result_thinking_tokens: u64,
 }
 
 impl AgyStreamState {
@@ -717,6 +1266,20 @@ impl AgyStreamState {
                         }
                     });
                 }
+                if let Some(u) = su.get("usage").or_else(|| value.get("usage")) {
+                    self.turn_step_input +=
+                        u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    self.turn_step_cache_read += u
+                        .get("cache_read_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    self.turn_step_output +=
+                        u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    self.turn_step_thinking += u
+                        .get("thinking_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                }
             }
             Some("result") => {
                 self.saw_result = true;
@@ -750,19 +1313,54 @@ impl AgyStreamState {
                     });
                 }
 
-                if let Some(u) = res.get("usage") {
-                    if let Some(v) = u.get("input_tokens").and_then(Value::as_u64) {
-                        self.usage.input_tokens = v;
-                    }
-                    if let Some(v) = u.get("cache_read_tokens").and_then(Value::as_u64) {
-                        self.usage.cached_input_tokens = v;
-                    }
-                    if let Some(v) = u.get("output_tokens").and_then(Value::as_u64) {
-                        self.usage.output_tokens = v;
-                    }
-                    if let Some(v) = u.get("thinking_tokens").and_then(Value::as_u64) {
-                        self.usage.reasoning_tokens = v;
-                    }
+                let res_usage = res.get("usage").or_else(|| value.get("usage"));
+                let res_input = res_usage
+                    .and_then(|u| u.get("input_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let res_cache_read = res_usage
+                    .and_then(|u| u.get("cache_read_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let res_output = res_usage
+                    .and_then(|u| u.get("output_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let res_thinking = res_usage
+                    .and_then(|u| u.get("thinking_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+
+                let delta_input = if self.turn_step_input > 0 {
+                    self.turn_step_input
+                } else {
+                    res_input.saturating_sub(self.prev_result_input_tokens)
+                };
+                let delta_cached = if self.turn_step_cache_read > 0 {
+                    self.turn_step_cache_read
+                } else {
+                    res_cache_read
+                };
+                let delta_output = if self.turn_step_output > 0 {
+                    self.turn_step_output
+                } else {
+                    res_output.saturating_sub(self.prev_result_output_tokens)
+                };
+                let delta_thinking = if self.turn_step_thinking > 0 {
+                    self.turn_step_thinking
+                } else {
+                    res_thinking.saturating_sub(self.prev_result_thinking_tokens)
+                };
+
+                self.usage.input_tokens = delta_input;
+                self.usage.cached_input_tokens = delta_cached;
+                self.usage.output_tokens = delta_output;
+                self.usage.reasoning_tokens = delta_thinking;
+
+                if res_usage.is_some() {
+                    self.prev_result_input_tokens = res_input;
+                    self.prev_result_output_tokens = res_output;
+                    self.prev_result_thinking_tokens = res_thinking;
                 }
             }
             _ => {}
@@ -1007,6 +1605,7 @@ print(json.dumps({{
             ]
         );
 
+        drop(dialect);
         let clean_args = std::fs::read_to_string(&clean_log).expect("cleanup invoked");
         assert_eq!(clean_args, "conversations clean --yes conv-12345");
     }
@@ -1100,6 +1699,9 @@ print(json.dumps({
 
         let envelope = render_agy_prompt_envelope(&plan);
         assert!(envelope.contains("<available_agd_tools>"));
+        assert!(envelope.contains("- read_file(path?: string) — Read a file"));
+        assert!(envelope.contains("- list_dir() — List directory"));
+        assert!(!envelope.contains("\"input_schema\""));
         assert!(envelope.contains("[image attachment omitted on CLI text bridge]"));
         assert!(envelope.contains("<agd_tool_result id=\"prev_1\" is_error=\"false\">\nCargo.toml\ncrates/\n</agd_tool_result>"));
 
@@ -1240,5 +1842,293 @@ print(json.dumps({
             ProviderError::Transport(msg) => assert!(msg.contains("backend unavailable")),
             other => panic!("unexpected error variant: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn persistent_session_reuses_process_sends_delta_and_resets_on_rebase() {
+        let dir = SandboxTempDir::create().expect("temp dir");
+        let calls_log = dir.path().join("calls.jsonl");
+        let clean_log = dir.path().join("clean.log");
+
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+
+if len(sys.argv) >= 2 and sys.argv[1] == "conversations":
+    with open({clean_log:?}, "a") as f:
+        f.write(" ".join(sys.argv[1:]) + "\n")
+    sys.exit(0)
+
+pid = os.getpid()
+cid = f"conv-{{pid}}"
+turn = 0
+
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    turn += 1
+    payload = json.loads(line)
+    with open({calls_log:?}, "a") as f:
+        f.write(json.dumps({{"pid": pid, "turn": turn, "content": payload["message"]["content"]}}) + "\n")
+
+    if turn == 1:
+        print(json.dumps({{"event": "init", "conversation_id": cid}}), flush=True)
+        print(json.dumps({{
+            "event": "step_update",
+            "step_update": {{
+                "step_type": "agent_response",
+                "text_delta": "<agd_tool_call>{{\"id\":\"tc_1\",\"name\":\"fs_read\",\"arguments\":{{\"path\":\"src/lib.rs\"}}}}</agd_tool_call>",
+                "usage": {{"input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 20, "thinking_tokens": 5}}
+            }}
+        }}), flush=True)
+        print(json.dumps({{
+            "event": "result",
+            "result": {{
+                "conversation_id": cid,
+                "status": "OK",
+                "usage": {{"input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 20, "thinking_tokens": 5}}
+            }}
+        }}), flush=True)
+    elif turn == 2:
+        # Turn 2: no init event; step_update carries per-turn usage, result carries cumulative usage.
+        print(json.dumps({{
+            "event": "step_update",
+            "step_update": {{
+                "step_type": "agent_response",
+                "text_delta": "Read completed.",
+                "usage": {{"input_tokens": 18, "cache_read_tokens": 95, "output_tokens": 12, "thinking_tokens": 2}}
+            }}
+        }}), flush=True)
+        print(json.dumps({{
+            "event": "result",
+            "result": {{
+                "conversation_id": cid,
+                "status": "OK",
+                "usage": {{"input_tokens": 118, "cache_read_tokens": 95, "output_tokens": 32, "thinking_tokens": 7}}
+            }}
+        }}), flush=True)
+    else:
+        # Turn 3 (if ever reached): no step_update.usage -> tests cumulative result.usage subtraction fallback.
+        print(json.dumps({{
+            "event": "step_update",
+            "step_update": {{"step_type": "agent_response", "text_delta": "Followup ok."}}
+        }}), flush=True)
+        print(json.dumps({{
+            "event": "result",
+            "result": {{
+                "conversation_id": cid,
+                "status": "OK",
+                "usage": {{"input_tokens": 140, "cache_read_tokens": 110, "output_tokens": 40, "thinking_tokens": 10}}
+            }}
+        }}), flush=True)
+"#,
+            clean_log = clean_log.display().to_string(),
+            calls_log = calls_log.display().to_string(),
+        );
+
+        let bin = write_mock_agy_script(dir.path(), "mock_agy_persist", &script);
+        let dialect = AgyCliDialect::new(AgyConfig {
+            agy_bin: bin.to_string_lossy().into_owned(),
+            sandbox: true,
+            clean_conversations: true,
+        });
+        assert!(dialect.persistent_session);
+
+        let fs_read_tool = ToolDef {
+            name: "fs_read".into(),
+            description: "Read file slice with hashline digests.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "start_line": { "type": "integer" },
+                    "end_line": { "type": "integer" },
+                    "hashlines": { "type": "boolean" },
+                    "force_full": { "type": "boolean" }
+                },
+                "required": ["path"]
+            }),
+        };
+
+        let mut plan = sample_plan(
+            vec![fs_read_tool],
+            vec![WireMessage::new(
+                MessageRole::User,
+                vec![ContentBlock::Text {
+                    text: "Read src/lib.rs".into(),
+                }],
+            )],
+        );
+
+        let envelope_t1 = render_agy_prompt_envelope(&plan);
+        assert!(envelope_t1.contains(
+            "- fs_read(path: string, end_line?: integer, force_full?: boolean, hashlines?: boolean, start_line?: integer) — Read file slice with hashline digests."
+        ));
+
+        // Call 1: spawns PID #1 with full envelope.
+        let r1 = dialect
+            .generate(
+                &MockTransport::default(),
+                "gemini-3-flash",
+                &plan,
+                &GenerateOptions::default(),
+                &mut |_| {},
+            )
+            .await
+            .expect("call 1");
+        assert_eq!(r1.stop_reason, StopReason::ToolUse);
+        assert_eq!(r1.usage.input_tokens, 100);
+        assert_eq!(r1.usage.output_tokens, 20);
+        assert_eq!(r1.usage.reasoning_tokens, 5);
+
+        // Call 2: append assistant tool call + user tool result -> reuses PID #1 with delta only.
+        plan.messages.push(WireMessage::new(
+            MessageRole::Assistant,
+            vec![ContentBlock::ToolUse(ToolCall {
+                id: "tc_1".into(),
+                name: "fs_read".into(),
+                arguments: json!({"path": "src/lib.rs"}),
+            })],
+        ));
+        plan.messages.push(WireMessage::new(
+            MessageRole::User,
+            vec![ContentBlock::ToolResult(ToolResult {
+                tool_call_id: "tc_1".into(),
+                content: "1:abcd | pub fn demo() {}".into(),
+                is_error: false,
+                taint: TaintLevel::LocalRepo,
+            })],
+        ));
+
+        plan.messages[1].cache_breakpoint = Some(agd_core::wire::CacheBreakpoint::RollingTier2);
+
+        let r2 = dialect
+            .generate(
+                &MockTransport::default(),
+                "gemini-3-flash",
+                &plan,
+                &GenerateOptions::default(),
+                &mut |_| {},
+            )
+            .await
+            .expect("call 2");
+        assert_eq!(r2.stop_reason, StopReason::EndTurn);
+        assert_eq!(
+            r2.blocks,
+            vec![ContentBlock::Text {
+                text: "Read completed.".into()
+            }]
+        );
+        assert_eq!(r2.usage.input_tokens, 18);
+        assert_eq!(r2.usage.cached_input_tokens, 95);
+        assert_eq!(r2.usage.output_tokens, 12);
+        assert_eq!(r2.usage.reasoning_tokens, 2);
+
+        // Interleave a subagent call with distinct toolset -> uses slot 2 without evicting PID #1.
+        let subagent_plan = sample_plan(
+            Vec::new(),
+            vec![WireMessage::new(
+                MessageRole::User,
+                vec![ContentBlock::Text {
+                    text: "Audit invariants".into(),
+                }],
+            )],
+        );
+        let _r_sub = dialect
+            .generate(
+                &MockTransport::default(),
+                "gemini-3-flash",
+                &subagent_plan,
+                &GenerateOptions::default(),
+                &mut |_| {},
+            )
+            .await
+            .expect("subagent call");
+
+        // Call 2b: roll BP3 forward (mutating `messages[1].cache_breakpoint = None`) and verify
+        // PID #1 is STILL reused and cumulative result subtraction remains exact!
+        plan.messages[1].cache_breakpoint = None;
+        plan.messages.push(WireMessage::new(
+            MessageRole::Assistant,
+            vec![ContentBlock::Text {
+                text: "Read completed.".into(),
+            }],
+        ));
+        plan.messages[3].cache_breakpoint = Some(agd_core::wire::CacheBreakpoint::RollingTier2);
+        plan.messages.push(WireMessage::new(
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Thanks".into(),
+            }],
+        ));
+        let r2b = dialect
+            .generate(
+                &MockTransport::default(),
+                "gemini-3-flash",
+                &plan,
+                &GenerateOptions::default(),
+                &mut |_| {},
+            )
+            .await
+            .expect("call 2b");
+        assert_eq!(r2b.usage.input_tokens, 22);
+        assert_eq!(r2b.usage.cached_input_tokens, 110);
+        assert_eq!(r2b.usage.output_tokens, 8);
+        assert_eq!(r2b.usage.reasoning_tokens, 3);
+
+        // Call 3: modify system_blocks (simulating epoch rebase) -> cleans old conv & spawns PID #2.
+        plan.system_blocks[1].text = "Tier 1 shard (rebased)".into();
+        let r3 = dialect
+            .generate(
+                &MockTransport::default(),
+                "gemini-3-flash",
+                &plan,
+                &GenerateOptions::default(),
+                &mut |_| {},
+            )
+            .await
+            .expect("call 3");
+        assert_eq!(r3.stop_reason, StopReason::ToolUse);
+
+        let recorded: Vec<Value> = std::fs::read_to_string(&calls_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(recorded.len(), 5);
+
+        let pid1 = recorded[0]["pid"].as_u64().unwrap();
+        let pid2 = recorded[1]["pid"].as_u64().unwrap();
+        let pid_sub = recorded[2]["pid"].as_u64().unwrap();
+        let pid2b = recorded[3]["pid"].as_u64().unwrap();
+        let pid3 = recorded[4]["pid"].as_u64().unwrap();
+
+        assert_eq!(pid1, pid2);
+        assert_ne!(pid1, pid_sub);
+        assert_eq!(pid1, pid2b);
+        assert_ne!(pid1, pid3);
+
+        let c1 = recorded[0]["content"].as_str().unwrap();
+        let c2 = recorded[1]["content"].as_str().unwrap();
+        let c2b = recorded[3]["content"].as_str().unwrap();
+        let c3 = recorded[4]["content"].as_str().unwrap();
+
+        assert!(c1.contains("<system_instructions>"));
+        assert!(!c2.contains("<system_instructions>"));
+        assert!(!c2.contains("<available_agd_tools>"));
+        assert!(!c2.contains("<agd_tool_call>"));
+        assert!(c2.contains("<agd_tool_result id=\"tc_1\" is_error=\"false\">"));
+        assert!(c2b.contains("<user>\nThanks\n</user>"));
+        assert!(!c2b.contains("Read completed."));
+        assert!(c3.contains("<system_instructions>"));
+        assert!(c3.contains("Tier 1 shard (rebased)"));
+
+        let cleans_before_drop = std::fs::read_to_string(&clean_log).unwrap();
+        assert!(cleans_before_drop.contains(&format!("conversations clean --yes conv-{pid1}")));
+
+        drop(dialect);
+        let cleans_after_drop = std::fs::read_to_string(&clean_log).unwrap();
+        assert!(cleans_after_drop.contains(&format!("conversations clean --yes conv-{pid3}")));
     }
 }

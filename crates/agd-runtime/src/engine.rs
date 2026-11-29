@@ -620,6 +620,19 @@ impl ToolRegistry {
         Ok(self.pin_tool(&entry.server_id, &entry.def))
     }
 
+    /// Pin every registered deferred tool belonging to `server_id` (e.g., Bank-1 `"builtin"` tools).
+    pub fn pin_server_deferred_tools(&self, server_id: &str) -> Vec<String> {
+        let mut digests = Vec::new();
+        for tool_id in &self.deferred_order {
+            if let Some(entry) = self.deferred_entries.get(tool_id)
+                && entry.server_id == server_id
+            {
+                digests.push(self.pin_tool(&entry.server_id, &entry.def));
+            }
+        }
+        digests
+    }
+
     /// Remove a discovery pin from [`McpPinRegistry`].
     pub fn unpin_tool(&self, server_id: &str, tool_name: &str) -> Option<String> {
         let mut pins = self.pins.lock().unwrap_or_else(|e| e.into_inner());
@@ -896,7 +909,7 @@ fn builtin_continuum_tool_defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: TOOL_SHARD_MOUNT.into(),
-            description: "Mount a time-pinned shard (project:<id>, topic:<id>, external:<id>, agent:<id>, swarm:<id>) into Tier 1.".into(),
+            description: "Mount time-pinned shard (project/topic/external/agent/swarm) into Tier 1.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -909,7 +922,7 @@ fn builtin_continuum_tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: TOOL_SHARD_UNMOUNT.into(),
-            description: "Unmount a mounted shard from Tier 1 and record an epoch tombstone.".into(),
+            description: "Unmount Tier 1 shard (records tombstone).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -920,7 +933,7 @@ fn builtin_continuum_tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: TOOL_SHARD_REFRESH.into(),
-            description: "Advance a mounted shard's pinned time to its current head in O(1).".into(),
+            description: "Advance mounted shard pin to head.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -931,7 +944,7 @@ fn builtin_continuum_tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: TOOL_CONTEXT_EJECT.into(),
-            description: "Non-destructively eject an entry or mount from active Present while preserving History.".into(),
+            description: "Eject key/mount from Present (keeps History).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -944,7 +957,7 @@ fn builtin_continuum_tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: TOOL_SEARCH.into(),
-            description: "Search deferred MCP/desktop tools (verifying discovery SHA/BLAKE3 pins before admitting schemas).".into(),
+            description: "Search pinned Bank-1 (preview_edit, swarm_run, intention_set, intention_list, intention_cancel) & MCP/desktop tools.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -957,7 +970,7 @@ fn builtin_continuum_tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: TOOL_CALL_DEFERRED.into(),
-            description: "Invoke a discovered deferred tool by tool_id with JSON arguments.".into(),
+            description: "Invoke deferred tool by tool_id.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1207,7 +1220,38 @@ impl ToolDispatcher {
             }
         };
 
-        // Check MCP discovery pin BEFORE running call_deferred (prevents bypassing tool_search).
+        self.dispatch_deferred_entry(
+            backend,
+            owner_shard,
+            principal,
+            role,
+            taint,
+            now_ms,
+            receipt_seq,
+            tool_log_seq,
+            &call.id,
+            &entry,
+            inner_args,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_deferred_entry<B: ContinuumBackend>(
+        &self,
+        backend: &mut B,
+        owner_shard: &ShardId,
+        principal: &Principal,
+        role: Option<AgentRole>,
+        taint: TaintLevel,
+        now_ms: u64,
+        receipt_seq: &mut u64,
+        tool_log_seq: &mut u64,
+        tool_call_id: &str,
+        entry: &RegisteredDeferredTool,
+        inner_args: Value,
+    ) -> Result<DispatchedToolOutcome> {
+        // Check MCP discovery pin BEFORE executing deferred tools (prevents bypassing tool_search).
         let pin_check = {
             let pins = self.registry.pins.lock().unwrap_or_else(|e| e.into_inner());
             pins.check_discovery(&entry.server_id, &entry.def)
@@ -1226,14 +1270,14 @@ impl ToolDispatcher {
             && let Err(pin_req) = self.registry.check_or_approve_pin(
                 principal.clone(),
                 taint,
-                &entry,
+                entry,
                 &pin_check,
                 self.approval_handler.as_deref(),
             )
         {
             let verdict = pin_check.to_verdict(&entry.server_id, &entry.def.name);
             let mut rejected = format_rejection_feedback(&pin_req, &verdict, Some(&note));
-            rejected.tool_call_id = call.id.clone();
+            rejected.tool_call_id = tool_call_id.to_string();
             return Ok(DispatchedToolOutcome::from_result(rejected));
         }
 
@@ -1251,7 +1295,7 @@ impl ToolDispatcher {
             return Ok(DispatchedToolOutcome::from_result(
                 inline_capability_rejection(
                     principal,
-                    &call.id,
+                    tool_call_id,
                     &entry.tool_id,
                     category,
                     &target,
@@ -1271,7 +1315,7 @@ impl ToolDispatcher {
         let sandbox = match self.evaluate_and_resolve_approval(&req) {
             Ok(sb) => sb,
             Err(mut rejected) => {
-                rejected.tool_call_id = call.id.clone();
+                rejected.tool_call_id = tool_call_id.to_string();
                 return Ok(DispatchedToolOutcome::from_result(rejected));
             }
         };
@@ -1284,7 +1328,7 @@ impl ToolDispatcher {
             now_ms,
             receipt_seq,
             tool_log_seq,
-            &call.id,
+            tool_call_id,
             &entry.tool_id,
             &entry.def.name,
             &target,
@@ -1311,6 +1355,26 @@ impl ToolDispatcher {
         call: &ToolCall,
     ) -> Result<DispatchedToolOutcome> {
         let Some(entry) = self.registry.core_entries.get(tool_name).cloned() else {
+            if let Ok(deferred) = self.registry.resolve_deferred(tool_name)
+                && deferred.server_id == "builtin"
+            {
+                let entry = deferred.clone();
+                return self
+                    .dispatch_deferred_entry(
+                        backend,
+                        owner_shard,
+                        principal,
+                        role,
+                        taint,
+                        now_ms,
+                        receipt_seq,
+                        tool_log_seq,
+                        &call.id,
+                        &entry,
+                        call.arguments.clone(),
+                    )
+                    .await;
+            }
             // Even for unknown tools, enforce non-recursion / role capability guards cleanly.
             if let Some(r) = role
                 && let Err(reason) = r.check_tool(tool_name, ActionCategory::Other)
@@ -2940,7 +3004,12 @@ impl AgentRole {
         let base = name.rsplit(':').next().unwrap_or(name);
         matches!(
             base,
-            "agent_spawn" | "swarm_spawn" | "spawn_subagent" | "spawn_swarm"
+            "agent_spawn"
+                | "swarm_spawn"
+                | "spawn_subagent"
+                | "spawn_swarm"
+                | "subagent_spawn"
+                | "swarm_run"
         )
     }
 
@@ -3015,6 +3084,21 @@ pub struct SubagentBudget {
     pub max_steps: usize,
 }
 
+impl SubagentBudget {
+    /// Default execution budget tailored to `role` (`explore`/`plan` stay surgical at 5 steps).
+    pub fn default_for_role(role: AgentRole) -> Self {
+        let max_steps = match role {
+            AgentRole::Explore | AgentRole::Plan => 5,
+            AgentRole::Coder | AgentRole::Desktop | AgentRole::Verifier => 8,
+        };
+        Self {
+            max_tokens: 64_000,
+            max_wall_ms: 60_000,
+            max_steps,
+        }
+    }
+}
+
 impl Default for SubagentBudget {
     fn default() -> Self {
         Self {
@@ -3086,7 +3170,7 @@ impl SubagentSpec {
             role,
             task: task.into(),
             model_alias: model_alias.into(),
-            budget: SubagentBudget::default(),
+            budget: SubagentBudget::default_for_role(role),
             shard_cuts: Vec::new(),
             tier0_core: Vec::new(),
             compact_result_max_bytes: DEFAULT_COMPACT_RESULT_MAX_BYTES,
@@ -4609,5 +4693,176 @@ mod tests {
                 .iter()
                 .any(|f| f.key == keys::stream(1))
         );
+    }
+
+    #[tokio::test]
+    async fn builtin_bank1_deferred_tools_omitted_from_frozen_discoverable_and_directly_callable() {
+        let mut registry = ToolRegistry::new();
+        let def = ToolDef {
+            name: "preview_edit".into(),
+            description: "Speculative worktree verification.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } }
+            }),
+        };
+
+        struct FixedPathClassifier;
+        impl ToolPolicyClassifier for FixedPathClassifier {
+            fn classify(&self, _tool_name: &str, args: &Value) -> (ActionCategory, String) {
+                let target = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("preview_edit")
+                    .to_string();
+                (ActionCategory::WorktreeTest, target)
+            }
+        }
+
+        let tool_id = registry.register_deferred_tool(
+            DeferredToolSpec::new(
+                "builtin",
+                def,
+                ActionCategory::WorktreeTest,
+                Arc::new(FnToolExecutor(
+                    |name: String, args: Value, _ctx: ToolExecutionContext| async move {
+                        let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+                        Ok(RawToolOutput::ok(format!(
+                            "ran {name} on {path} secret=sk-ant-api03-abcdef1234567890XYZ"
+                        )))
+                    },
+                )),
+            )
+            .with_default_taint(TaintLevel::TrustedUser)
+            .with_classifier(Arc::new(FixedPathClassifier)),
+        );
+        assert_eq!(tool_id, "builtin:preview_edit");
+        registry.pin_deferred_tool(&tool_id).unwrap();
+
+        // Non-builtin deferred tool should NOT be directly callable by bare name.
+        let mcp_def = ToolDef {
+            name: "mcp_ping".into(),
+            description: "External MCP ping.".into(),
+            input_schema: json!({ "type": "object" }),
+        };
+        let mcp_id = registry.register_deferred_tool(DeferredToolSpec::new(
+            "remote",
+            mcp_def,
+            ActionCategory::Read,
+            Arc::new(FnToolExecutor(|_, _, _| async {
+                Ok(RawToolOutput::ok("pong"))
+            })),
+        ));
+        registry.pin_deferred_tool(&mcp_id).unwrap();
+
+        // 1. Omitted from frozen_tools(), while tool_search mentions Bank-1 tools.
+        let frozen_names: Vec<String> = registry.frozen_tools().into_iter().map(|t| t.name).collect();
+        assert!(!frozen_names.contains(&"preview_edit".to_string()));
+        assert!(!frozen_names.contains(&"builtin:preview_edit".to_string()));
+        let search_def = registry
+            .frozen_tools()
+            .into_iter()
+            .find(|t| t.name == TOOL_SEARCH)
+            .unwrap();
+        assert!(search_def.description.contains("preview_edit"));
+
+        // 2. Discoverable via tool_search.
+        let dispatcher = ToolDispatcher::new(
+            registry,
+            PolicyConfig::default_personal(),
+            SecretRedactor::new(&[]),
+            ElisionConfig::default(),
+        );
+        let search_res = dispatcher.dispatch_tool_search(
+            &Principal::Continuum,
+            None,
+            TaintLevel::TrustedUser,
+            &ToolCall {
+                id: "tc_search".into(),
+                name: TOOL_SEARCH.into(),
+                arguments: json!({ "query": "preview_edit" }),
+            },
+        );
+        assert!(!search_res.is_error);
+        assert!(search_res.content.contains("builtin:preview_edit"));
+
+        let mut backend = InMemoryBackend::new();
+        let mut receipt_seq = 1;
+        let mut tool_log_seq = 1;
+
+        // 3. Direct call by bare name succeeds with policy classifier + redaction + TrustedUser taint.
+        let direct = dispatcher
+            .dispatch_call(
+                &mut backend,
+                &ShardId::Continuum,
+                &Principal::Continuum,
+                None,
+                TaintLevel::TrustedUser,
+                1_000,
+                &mut receipt_seq,
+                &mut tool_log_seq,
+                &ToolCall {
+                    id: "tc_direct".into(),
+                    name: "preview_edit".into(),
+                    arguments: json!({ "path": "src/lib.rs" }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!direct.result.is_error);
+        assert_eq!(direct.result.taint, TaintLevel::TrustedUser);
+        assert!(direct.result.content.contains("ran preview_edit on src/lib.rs"));
+        assert!(direct.result.content.contains("[REDACTED:anthropic_key]"));
+        assert!(!direct.result.content.contains("sk-ant-api03-"));
+
+        // 4. Policy enforcement rejects credential path targets via classifier on direct call.
+        let denied = dispatcher
+            .dispatch_call(
+                &mut backend,
+                &ShardId::Continuum,
+                &Principal::Continuum,
+                None,
+                TaintLevel::TrustedUser,
+                1_001,
+                &mut receipt_seq,
+                &mut tool_log_seq,
+                &ToolCall {
+                    id: "tc_denied".into(),
+                    name: "preview_edit".into(),
+                    arguments: json!({ "path": "~/.ssh/id_rsa" }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(denied.result.is_error);
+        assert!(denied.result.content.contains("policy_denied"));
+
+        // 5. Non-builtin deferred tools cannot bypass call_deferred via bare name.
+        let direct_mcp = dispatcher
+            .dispatch_call(
+                &mut backend,
+                &ShardId::Continuum,
+                &Principal::Continuum,
+                None,
+                TaintLevel::TrustedUser,
+                1_002,
+                &mut receipt_seq,
+                &mut tool_log_seq,
+                &ToolCall {
+                    id: "tc_mcp_direct".into(),
+                    name: "mcp_ping".into(),
+                    arguments: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(direct_mcp.result.is_error);
+        assert!(direct_mcp.result.content.contains("unknown tool"));
+
+        // 6. Verify SubagentBudget::default_for_role tightens Explore/Plan to 5 steps.
+        assert_eq!(SubagentBudget::default_for_role(AgentRole::Explore).max_steps, 5);
+        assert_eq!(SubagentBudget::default_for_role(AgentRole::Plan).max_steps, 5);
+        assert_eq!(SubagentBudget::default_for_role(AgentRole::Coder).max_steps, 8);
+        assert_eq!(SubagentBudget::default_for_role(AgentRole::Verifier).max_steps, 8);
     }
 }

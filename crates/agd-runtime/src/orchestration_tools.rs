@@ -35,10 +35,11 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::engine::{
-    AgentRole, ApprovalHandler, CoreToolSpec, EngineError, EngineFuture, RawToolOutput,
-    Result as EngineResult, ShardCut, SharedBackend, SubagentBudget, SubagentReport, SubagentSpec,
-    SwarmBudget, SwarmCoordinator, SwarmReport, SwarmSpec, ToolDispatcher, ToolExecutionContext,
-    ToolExecutor, ToolPolicyClassifier, ToolRegistry, TurnEngineConfig, spawn_subagent,
+    AgentRole, ApprovalHandler, CoreToolSpec, DeferredToolSpec, EngineError, EngineFuture,
+    RawToolOutput, Result as EngineResult, ShardCut, SharedBackend, SubagentBudget, SubagentReport,
+    SubagentSpec, SwarmBudget, SwarmCoordinator, SwarmReport, SwarmSpec, ToolDispatcher,
+    ToolExecutionContext, ToolExecutor, ToolPolicyClassifier, ToolRegistry, TurnEngineConfig,
+    spawn_subagent,
 };
 use crate::sandbox::{SandboxCapabilities, SandboxedRunner};
 use crate::scheduler::{Intention, IntentionScheduler};
@@ -54,7 +55,6 @@ pub const TOOL_INTENTION_CANCEL: &str = "intention_cancel";
 pub const TOOL_SUBAGENT_SPAWN: &str = "subagent_spawn";
 pub const TOOL_SWARM_RUN: &str = "swarm_run";
 
-const DEFAULT_SUBAGENT_MAX_STEPS: usize = 8;
 const DEFAULT_SUBAGENT_MAX_TOKENS: u64 = 32_000;
 const DEFAULT_SUBAGENT_MAX_WALL_MS: u64 = 120_000;
 const DEFAULT_SWARM_MAX_CONCURRENCY: usize = 4;
@@ -415,6 +415,80 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
         }
     }
 
+    /// Register Bank-0 core tools (`shard_write`, `subagent_spawn`) and pre-pinned Bank-1
+    /// `"builtin"` deferred tools (`intention_set`, `intention_list`, `intention_cancel`, `swarm_run`).
+    pub fn register_banked_into(&self, registry: &mut ToolRegistry) {
+        let shared = Arc::new(self.clone());
+        let executor: Arc<dyn ToolExecutor> = shared as Arc<dyn ToolExecutor>;
+
+        // Bank-0 core tools kept hot in `PromptPlan.tools`.
+        registry.register_core_tool(
+            CoreToolSpec::new(
+                shard_write_def(),
+                ActionCategory::WorktreeEdit,
+                Arc::clone(&executor),
+            )
+            .with_target_keys(["shard", "key"])
+            .with_classifier(Arc::new(ShardWriteClassifier)),
+        );
+        registry.register_core_tool(
+            CoreToolSpec::new(
+                subagent_spawn_def(),
+                ActionCategory::Read,
+                Arc::clone(&executor),
+            )
+            .with_target_keys(["id"])
+            .with_classifier(Arc::new(SubagentToolClassifier)),
+        );
+
+        // Bank-1 `"builtin"` deferred tools discovered via `tool_search` or called directly.
+        let deferred_specs = [
+            DeferredToolSpec::new(
+                "builtin",
+                intention_set_def(),
+                ActionCategory::IntentionSet,
+                Arc::clone(&executor),
+            )
+            .with_default_taint(TaintLevel::TrustedUser)
+            .with_target_keys(["id"]),
+            DeferredToolSpec::new(
+                "builtin",
+                intention_list_def(),
+                ActionCategory::Read,
+                Arc::clone(&executor),
+            )
+            .with_default_taint(TaintLevel::TrustedUser),
+            DeferredToolSpec::new(
+                "builtin",
+                intention_cancel_def(),
+                ActionCategory::IntentionSet,
+                Arc::clone(&executor),
+            )
+            .with_default_taint(TaintLevel::TrustedUser)
+            .with_target_keys(["id"]),
+            DeferredToolSpec::new(
+                "builtin",
+                swarm_run_def(),
+                ActionCategory::Read,
+                executor,
+            )
+            .with_default_taint(TaintLevel::TrustedUser)
+            .with_target_keys(["swarm_id"])
+            .with_classifier(Arc::new(SwarmToolClassifier)),
+        ];
+        for spec in deferred_specs {
+            registry.register_deferred_tool(spec);
+        }
+        for name in [
+            TOOL_INTENTION_SET,
+            TOOL_INTENTION_LIST,
+            TOOL_INTENTION_CANCEL,
+            TOOL_SWARM_RUN,
+        ] {
+            let _ = registry.pin_deferred_tool(&format!("builtin:{name}"));
+        }
+    }
+
     async fn exec_shard_write(&self, args: Value) -> EngineResult<RawToolOutput> {
         let parsed: ShardWriteArgs = match serde_json::from_value(args) {
             Ok(a) => a,
@@ -672,7 +746,10 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             None => self.next_auto_id("sub"),
         };
 
-        if parsed.max_steps == 0 || parsed.max_tokens == 0 || parsed.max_wall_ms == 0 {
+        let max_steps = parsed
+            .max_steps
+            .unwrap_or_else(|| SubagentBudget::default_for_role(role).max_steps);
+        if max_steps == 0 || parsed.max_tokens == 0 || parsed.max_wall_ms == 0 {
             return Ok(RawToolOutput::err(
                 "subagent_spawn budget fields (max_steps, max_tokens, max_wall_ms) must be > 0",
             ));
@@ -700,7 +777,7 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             .with_budget(SubagentBudget {
                 max_tokens: parsed.max_tokens,
                 max_wall_ms: parsed.max_wall_ms,
-                max_steps: parsed.max_steps,
+                max_steps,
             })
             .with_parent_shard(ShardId::Continuum);
         for cut in shard_cuts {
@@ -1023,7 +1100,7 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
                 SubagentBudget {
                     max_tokens: DEFAULT_SUBAGENT_MAX_TOKENS,
                     max_wall_ms: DEFAULT_SUBAGENT_MAX_WALL_MS,
-                    max_steps: DEFAULT_SUBAGENT_MAX_STEPS,
+                    max_steps: SubagentBudget::default_for_role(role).max_steps,
                 },
             );
             for cut in cuts {
@@ -1512,7 +1589,7 @@ struct MixedSwarmInput<'a> {
 fn shard_write_def() -> ToolDef {
     ToolDef {
         name: TOOL_SHARD_WRITE.into(),
-        description: "Persist durable semantic memory (notes, decisions, summaries, refs) into a project:<id> or topic:<slug> shard.".into(),
+        description: "Write durable memory into project:<id> or topic:<slug> shard.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -1530,7 +1607,7 @@ fn shard_write_def() -> ToolDef {
 fn intention_set_def() -> ToolDef {
     ToolDef {
         name: TOOL_INTENTION_SET.into(),
-        description: "Schedule a durable one-shot (delay_secs) or recurring (every_secs) autonomous Continuum intention.".into(),
+        description: "Schedule one-shot (delay_secs) or recurring (every_secs) intention.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -1548,7 +1625,7 @@ fn intention_set_def() -> ToolDef {
 fn intention_list_def() -> ToolDef {
     ToolDef {
         name: TOOL_INTENTION_LIST.into(),
-        description: "List all active scheduled Continuum intentions.".into(),
+        description: "List active intentions.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {}
@@ -1559,7 +1636,7 @@ fn intention_list_def() -> ToolDef {
 fn intention_cancel_def() -> ToolDef {
     ToolDef {
         name: TOOL_INTENTION_CANCEL.into(),
-        description: "Non-destructively cancel an active scheduled Continuum intention by id (preserves History).".into(),
+        description: "Cancel scheduled intention by id.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -1573,7 +1650,7 @@ fn intention_cancel_def() -> ToolDef {
 fn subagent_spawn_def() -> ToolDef {
     ToolDef {
         name: TOOL_SUBAGENT_SPAWN.into(),
-        description: "Spawn an isolated, budgeted, non-recursive child subagent (explore, plan, coder, verifier). Coder subagents run in an isolated dirty-aware git worktree with a 3-way merge gate.".into(),
+        description: "Spawn an isolated subagent (explore/plan/coder/verifier) ONLY when work spans >=3 files or noisy logs (>6k tokens); use fs_read/search_code directly for 1-2 files.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -1582,7 +1659,7 @@ fn subagent_spawn_def() -> ToolDef {
                 "prompt": { "type": "string" },
                 "model": { "type": "string" },
                 "mounts": { "type": "array", "items": { "type": "string" } },
-                "max_steps": { "type": "integer", "minimum": 1, "default": 8 },
+                "max_steps": { "type": "integer", "minimum": 1 },
                 "max_tokens": { "type": "integer", "minimum": 1, "default": 32000 },
                 "max_wall_ms": { "type": "integer", "minimum": 1, "default": 120000 }
             },
@@ -1594,7 +1671,7 @@ fn subagent_spawn_def() -> ToolDef {
 fn swarm_run_def() -> ToolDef {
     ToolDef {
         name: TOOL_SWARM_RUN.into(),
-        description: "Coordinate 1..=8 parallel budgeted subagent workers across swarm:<id> and agent:* shards, isolating coder workers in dirty-aware git worktrees with a serialized 3-way merge gate.".into(),
+        description: "Run 1..=8 parallel budgeted workers across swarm:<id>/agent:* shards (coder worktrees auto-merge).".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -1633,10 +1710,6 @@ fn default_prop_text() -> String {
 
 fn default_mode_in_place() -> String {
     "in_place".to_string()
-}
-
-fn default_max_steps() -> usize {
-    DEFAULT_SUBAGENT_MAX_STEPS
 }
 
 fn default_max_tokens() -> u64 {
@@ -1689,8 +1762,8 @@ struct SubagentSpawnArgs {
     model: Option<String>,
     #[serde(default)]
     mounts: Vec<String>,
-    #[serde(default = "default_max_steps")]
-    max_steps: usize,
+    #[serde(default)]
+    max_steps: Option<usize>,
     #[serde(default = "default_max_tokens")]
     max_tokens: u64,
     #[serde(default = "default_max_wall_ms")]
@@ -3167,5 +3240,97 @@ mod tests {
         );
         assert!(!wt_root.join("sw-coders__alpha").exists());
         assert!(!wt_root.join("sw-coders__beta").exists());
+    }
+
+    #[tokio::test]
+    async fn register_banked_into_splits_bank0_core_and_pinned_bank1_builtin_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let scheduler = Arc::new(Mutex::new(IntentionScheduler::new()));
+        let transport = Arc::new(MockTransport::new());
+        let router = anthropic_router(transport);
+        let suite = OrchestrationToolSuite::new(dir.path(), backend.clone(), scheduler, router, "sonnet")
+            .with_sandbox_capabilities(test_caps());
+
+        let mut registry = ToolRegistry::new();
+        suite.register_banked_into(&mut registry);
+
+        let frozen_names: Vec<String> = registry.frozen_tools().into_iter().map(|t| t.name).collect();
+        assert!(frozen_names.contains(&TOOL_SHARD_WRITE.to_string()));
+        assert!(frozen_names.contains(&TOOL_SUBAGENT_SPAWN.to_string()));
+        assert!(!frozen_names.contains(&TOOL_INTENTION_SET.to_string()));
+        assert!(!frozen_names.contains(&TOOL_INTENTION_LIST.to_string()));
+        assert!(!frozen_names.contains(&TOOL_INTENTION_CANCEL.to_string()));
+        assert!(!frozen_names.contains(&TOOL_SWARM_RUN.to_string()));
+
+        // Verify crossover guidance in subagent_spawn description.
+        let spawn_def = registry
+            .frozen_tools()
+            .into_iter()
+            .find(|t| t.name == TOOL_SUBAGENT_SPAWN)
+            .unwrap();
+        assert!(spawn_def.description.contains(">=3 files"));
+
+        // Bank-1 tools are pre-pinned and discoverable via tool_search.
+        let policy = PolicyConfig {
+            rules: vec![PolicyRule {
+                principal: "*".into(),
+                tool: "*".into(),
+                target: "*".into(),
+                min_taint: None,
+                categories: Some(vec![ActionCategory::IntentionSet, ActionCategory::Read]),
+                verdict: RuleVerdict::Allow,
+            }],
+            desktop_allowlist: agd_core::policy::DesktopAllowlist::default(),
+        };
+        let dispatcher = ToolDispatcher::new(
+            registry,
+            policy,
+            SecretRedactor::new(&[]),
+            ElisionConfig::default(),
+        );
+        let search = dispatcher.dispatch_tool_search(
+            &Principal::Continuum,
+            None,
+            TaintLevel::TrustedUser,
+            &ToolCall {
+                id: "tc-search-orch".into(),
+                name: crate::engine::TOOL_SEARCH.into(),
+                arguments: json!({ "query": "intention" }),
+            },
+        );
+        assert!(!search.is_error);
+        assert!(search.content.contains("builtin:intention_set"));
+        assert!(search.content.contains("builtin:intention_list"));
+        assert!(search.content.contains("builtin:intention_cancel"));
+
+        // Directly calling a Bank-1 builtin tool by bare name succeeds!
+        let mut mut_backend = backend.clone();
+        let mut receipt_seq = 1;
+        let mut tool_log_seq = 1;
+        let direct_set = dispatcher
+            .dispatch_call(
+                &mut mut_backend,
+                &ShardId::Continuum,
+                &Principal::Continuum,
+                None,
+                TaintLevel::TrustedUser,
+                1_000,
+                &mut receipt_seq,
+                &mut tool_log_seq,
+                &ToolCall {
+                    id: "tc-direct-int".into(),
+                    name: TOOL_INTENTION_SET.into(),
+                    arguments: json!({
+                        "id": "bank1-check",
+                        "prompt": "check",
+                        "delay_secs": 10
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!direct_set.result.is_error, "{}", direct_set.result.content);
+        assert_eq!(direct_set.result.taint, TaintLevel::TrustedUser);
     }
 }
