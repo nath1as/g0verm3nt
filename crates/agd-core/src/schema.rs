@@ -189,6 +189,7 @@ pub enum ProviderId {
     Gemini,
     Synthetic,
     Local,
+    Agy,
 }
 
 /// Exact `(provider, model)` pin used for reasoning-block compatibility and cache epochs.

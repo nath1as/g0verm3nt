@@ -2252,8 +2252,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
     params: TurnLoopParams,
     poll_steer: &mut impl FnMut() -> Option<String>,
 ) -> Result<TurnReport> {
-    let (_, resolved_model) = router.resolve_alias(&params.model_alias)?;
-    let target_model = resolved_model.clone();
+    let (_, target_model) = router.resolve_alias(&params.model_alias)?;
     let cache_spec = ProviderCacheSpec::for_model(&target_model);
     let supports_vision = config.supports_vision.unwrap_or(cache_spec.supports_vision);
     let frozen_tools = dispatcher.frozen_tools_for_role(params.agent_role);

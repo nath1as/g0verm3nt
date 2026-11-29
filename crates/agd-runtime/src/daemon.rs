@@ -589,7 +589,7 @@ impl InferHandler for RouterInferHandler {
         Box::pin(async move {
             let alias = self.resolve_effective_alias(&req.model_alias);
             let model_id = match self.router.resolve_alias(&alias) {
-                Ok((_, id)) => id.clone(),
+                Ok((_, id)) => id,
                 Err(err) => return Err(IpcError::InferFailed(err.to_string())),
             };
 
@@ -686,6 +686,7 @@ fn format_model_id(model: &ModelId) -> String {
         ProviderId::Gemini => "gemini",
         ProviderId::Synthetic => "synthetic",
         ProviderId::Local => "local",
+        ProviderId::Agy => "agy",
     };
     format!("{prefix}:{}", model.model)
 }
@@ -1202,6 +1203,7 @@ fn resolve_initial_model_alias(router: &ModelRouter, configured: &str) -> String
     }
     for candidate in [
         "default",
+        "agy",
         "local",
         "local:default",
         "sonnet",

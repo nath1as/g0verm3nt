@@ -406,33 +406,47 @@ impl ModelRouter {
         self.endpoints.get(endpoint_id).map(|e| &e.slot_pool)
     }
 
+    fn resolve_registered(&self, alias: &str) -> Result<(&RegisteredEndpoint, ModelId)> {
+        if let Some(target) = self.aliases.get(alias) {
+            let registered = self.endpoints.get(&target.endpoint_id).ok_or_else(|| {
+                ProviderError::InvalidConfig(format!(
+                    "alias `{alias}` points to unregistered endpoint `{}`",
+                    target.endpoint_id
+                ))
+            })?;
+            return Ok((registered, target.model.clone()));
+        }
+
+        if let Some((prefix, model_name)) = alias.split_once(':') {
+            let endpoint_key = match prefix.trim().to_ascii_lowercase().as_str() {
+                "syn" => "synthetic".to_string(),
+                other => other.to_string(),
+            };
+            let clean_model = model_name.trim();
+            if !clean_model.is_empty()
+                && let Some(registered) = self.endpoints.get(&endpoint_key)
+            {
+                return Ok((
+                    registered,
+                    ModelId::new(registered.profile.provider, clean_model),
+                ));
+            }
+        }
+
+        Err(ProviderError::InvalidConfig(format!(
+            "unknown model alias `{alias}`"
+        )))
+    }
+
     /// Resolve `alias` to its registered `(EndpointProfile, ModelId)`.
-    pub fn resolve_alias(&self, alias: &str) -> Result<(&EndpointProfile, &ModelId)> {
-        let target = self
-            .aliases
-            .get(alias)
-            .ok_or_else(|| ProviderError::InvalidConfig(format!("unknown model alias `{alias}`")))?;
-        let registered = self.endpoints.get(&target.endpoint_id).ok_or_else(|| {
-            ProviderError::InvalidConfig(format!(
-                "alias `{alias}` points to unregistered endpoint `{}`",
-                target.endpoint_id
-            ))
-        })?;
-        Ok((&registered.profile, &target.model))
+    pub fn resolve_alias(&self, alias: &str) -> Result<(&EndpointProfile, ModelId)> {
+        let (registered, model) = self.resolve_registered(alias)?;
+        Ok((&registered.profile, model))
     }
 
     /// Acquire the endpoint's [`LocalSlotGuard`] for `alias` and `role`.
     pub async fn acquire_slot(&self, alias: &str, role: CallerRole) -> Result<LocalSlotGuard> {
-        let target = self
-            .aliases
-            .get(alias)
-            .ok_or_else(|| ProviderError::InvalidConfig(format!("unknown model alias `{alias}`")))?;
-        let registered = self.endpoints.get(&target.endpoint_id).ok_or_else(|| {
-            ProviderError::InvalidConfig(format!(
-                "alias `{alias}` points to unregistered endpoint `{}`",
-                target.endpoint_id
-            ))
-        })?;
+        let (registered, _) = self.resolve_registered(alias)?;
         registered.slot_pool.acquire(role).await
     }
 
@@ -462,16 +476,7 @@ impl ModelRouter {
         opts: &GenerateOptions,
         on_event: &mut (dyn FnMut(StreamEvent) + Send),
     ) -> Result<DialectResponse> {
-        let target = self
-            .aliases
-            .get(alias)
-            .ok_or_else(|| ProviderError::InvalidConfig(format!("unknown model alias `{alias}`")))?;
-        let registered = self.endpoints.get(&target.endpoint_id).ok_or_else(|| {
-            ProviderError::InvalidConfig(format!(
-                "alias `{alias}` points to unregistered endpoint `{}`",
-                target.endpoint_id
-            ))
-        })?;
+        let (registered, target_model) = self.resolve_registered(alias)?;
 
         let slot_guard = registered.slot_pool.acquire(role).await?;
         let mut effective_opts = opts.clone();
@@ -486,7 +491,7 @@ impl ModelRouter {
             .dialect
             .generate(
                 transport,
-                &target.model.model,
+                &target_model.model,
                 plan,
                 &effective_opts,
                 on_event,
@@ -499,7 +504,7 @@ impl ModelRouter {
         let response = stream_result?;
         {
             let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-            ledger.record(&target.model, response.usage);
+            ledger.record(&target_model, response.usage);
         }
 
         Ok(response)
