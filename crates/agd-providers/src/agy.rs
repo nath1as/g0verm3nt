@@ -30,8 +30,12 @@ use crate::types::{
 
 const OPEN_TOOL_TAG: &str = "<agd_tool_call>";
 const CLOSE_TOOL_TAG: &str = "</agd_tool_call>";
+/// Opening tag for a conditional turn-completion summary attached to a verified tool batch.
+pub const OPEN_COMMIT_TAG: &str = "<agd_commit_if_ok>";
+/// Closing tag for a conditional turn-completion summary attached to a verified tool batch.
+pub const CLOSE_COMMIT_TAG: &str = "</agd_commit_if_ok>";
 const MAX_STDERR_BYTES: usize = 64 * 1024;
-const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+const CLEANUP_TIMEOUT: Duration = Duration::from_millis(60);
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -168,11 +172,11 @@ fn append_conversation_history(messages: &[WireMessage], out: &mut String) {
 fn render_header_prefix(system_blocks: &[SystemBlock], tools: &[ToolDef], out: &mut String) {
     out.push_str(
         "[HARNESS_PROTOCOL]\n\
-         You are acting strictly as the stateless LLM inference engine for agathodaemon.\n\
-         NEVER invoke any Antigravity built-in tools; your working directory is an empty sandbox.\n\
-         If <available_agd_tools> is present and you want agathodaemon to execute tools, emit one <agd_tool_call>{\"id\":\"call_1\",\"name\":\"<tool_name>\",\"arguments\":{...}}</agd_tool_call> block per call (using ONLY tool names from <available_agd_tools> and valid JSON object arguments) and stop immediately so agathodaemon returns <agd_tool_result>.\n\
-         BATCHING RULE: Batch all independent reads, searches, recalls, edits (use `verify_cmd` on edits to run tests inline in the same step!), and `shard_write` calls together as multiple <agd_tool_call> blocks in a SINGLE response to minimize round-trips.\n\
-         Otherwise, write your normal assistant reply directly without <agd_tool_call> tags.\n\n",
+         You are the stateless LLM inference engine for agathodaemon. NEVER invoke Antigravity built-in tools; your cwd is an empty sandbox.\n\
+         To execute tools, emit <agd_tool_call>{\"id\":\"c1\",\"name\":\"<tool>\",\"arguments\":{...}}</agd_tool_call> blocks (ONLY tools from <available_agd_tools>) and stop.\n\
+         ZERO-PROSE RULE: On tool-calling steps, output ZERO prose before, between, or after tags — start character 0 with <agd_tool_call>. If <pre_hydrated_files> already gives L:hash lines for a file, edit it directly with fs_edit_hashline (using compact {\"span\":\"L:hash\",\"new\":\"...\"} and verify_cmd) without calling fs_read first.\n\
+         BATCHING RULE & CONDITIONAL YIELD: Batch all independent calls in ONE response. When a batch of verified edits (with verify_cmd) and/or shard_write will finish the user's request if verify_cmd exits 0, append <agd_commit_if_ok>concise 1-2 sentence summary</agd_commit_if_ok> right after the <agd_tool_call> blocks; agathodaemon commits it immediately on exit 0 (saving a round-trip) or discards it if verify_cmd fails.\n\
+         Otherwise reply concisely without tags.\n\n",
     );
 
     out.push_str("<system_instructions>\n");
@@ -290,6 +294,10 @@ fn render_assistant_blocks(blocks: &[ContentBlock], out: &mut String) {
     for block in blocks {
         match block {
             ContentBlock::Text { text } => {
+                let trimmed = text.trim();
+                if trimmed.starts_with(OPEN_COMMIT_TAG) && trimmed.ends_with(CLOSE_COMMIT_TAG) {
+                    continue;
+                }
                 if !text.is_empty() {
                     if !rendered.is_empty() {
                         rendered.push('\n');
@@ -320,41 +328,79 @@ fn render_assistant_blocks(blocks: &[ContentBlock], out: &mut String) {
     }
 }
 
-/// Parse `<agd_tool_call>...</agd_tool_call>` blocks and surrounding prose into normalized blocks.
+/// Parse `<agd_tool_call>...</agd_tool_call>` blocks, `<agd_commit_if_ok>...</agd_commit_if_ok>` summaries, and surrounding prose into normalized blocks.
 pub fn parse_agy_response_blocks(raw: &str) -> (Vec<ContentBlock>, StopReason) {
     let mut blocks = Vec::new();
     let mut saw_tool_use = false;
+    let mut commit_summaries: Vec<String> = Vec::new();
     let mut next_call_idx: usize = 1;
     let mut cursor = 0;
 
     while cursor < raw.len() {
         let rest = &raw[cursor..];
-        let Some(rel_start) = rest.find(OPEN_TOOL_TAG) else {
+        let next_tool = rest.find(OPEN_TOOL_TAG).map(|idx| (idx, false));
+        let next_commit = rest.find(OPEN_COMMIT_TAG).map(|idx| (idx, true));
+        let next = match (next_tool, next_commit) {
+            (Some(t), Some(c)) => Some(if t.0 <= c.0 { t } else { c }),
+            (Some(t), None) => Some(t),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        };
+
+        let Some((rel_start, is_commit)) = next else {
             push_trimmed_text(&mut blocks, rest);
             break;
         };
 
         let abs_start = cursor + rel_start;
-        let after_open = abs_start + OPEN_TOOL_TAG.len();
-        let Some(rel_end) = raw[after_open..].find(CLOSE_TOOL_TAG) else {
-            push_trimmed_text(&mut blocks, rest);
-            break;
-        };
+        if is_commit {
+            let after_open = abs_start + OPEN_COMMIT_TAG.len();
+            let Some(rel_end) = raw[after_open..].find(CLOSE_COMMIT_TAG) else {
+                push_trimmed_text(&mut blocks, &raw[cursor..abs_start]);
+                cursor = after_open;
+                continue;
+            };
 
-        let abs_end = after_open + rel_end;
-        let inner = &raw[after_open..abs_end];
-
-        if let Some(call) = parse_tool_call_payload(inner, next_call_idx) {
             push_trimmed_text(&mut blocks, &raw[cursor..abs_start]);
-            next_call_idx += 1;
-            saw_tool_use = true;
-            blocks.push(ContentBlock::ToolUse(call));
+            let abs_end = after_open + rel_end;
+            let trimmed_summary = raw[after_open..abs_end].trim();
+            if !trimmed_summary.is_empty() {
+                commit_summaries.push(trimmed_summary.to_string());
+            }
+            cursor = abs_end + CLOSE_COMMIT_TAG.len();
         } else {
-            let span_end = abs_end + CLOSE_TOOL_TAG.len();
-            push_trimmed_text(&mut blocks, &raw[cursor..span_end]);
-        }
+            let after_open = abs_start + OPEN_TOOL_TAG.len();
+            let Some(rel_end) = raw[after_open..].find(CLOSE_TOOL_TAG) else {
+                push_trimmed_text(&mut blocks, rest);
+                break;
+            };
 
-        cursor = abs_end + CLOSE_TOOL_TAG.len();
+            let abs_end = after_open + rel_end;
+            let inner = &raw[after_open..abs_end];
+
+            if let Some(call) = parse_tool_call_payload(inner, next_call_idx) {
+                push_trimmed_text(&mut blocks, &raw[cursor..abs_start]);
+                next_call_idx += 1;
+                saw_tool_use = true;
+                blocks.push(ContentBlock::ToolUse(call));
+            } else {
+                let span_end = abs_end + CLOSE_TOOL_TAG.len();
+                push_trimmed_text(&mut blocks, &raw[cursor..span_end]);
+            }
+
+            cursor = abs_end + CLOSE_TOOL_TAG.len();
+        }
+    }
+
+    if !commit_summaries.is_empty() {
+        let joined = commit_summaries.join("\n");
+        if saw_tool_use {
+            blocks.push(ContentBlock::Text {
+                text: format!("{OPEN_COMMIT_TAG}{joined}{CLOSE_COMMIT_TAG}"),
+            });
+        } else {
+            push_trimmed_text(&mut blocks, &joined);
+        }
     }
 
     let stop_reason = if saw_tool_use {
@@ -437,10 +483,11 @@ fn strip_optional_code_fence(raw: &str) -> &str {
     s
 }
 
-/// Streaming filter holding back `<agd_tool_call>...</agd_tool_call>` spans from live `TextDelta`.
+/// Streaming filter holding back `<agd_tool_call>...</agd_tool_call>` and
+/// `<agd_commit_if_ok>...</agd_commit_if_ok>` spans from live `TextDelta`.
 #[derive(Debug, Default)]
 struct StreamingTagFilter {
-    in_tag: bool,
+    active_close_tag: Option<&'static str>,
     buf: String,
 }
 
@@ -452,13 +499,13 @@ impl StreamingTagFilter {
         self.buf.push_str(chunk);
 
         loop {
-            if self.in_tag {
-                if let Some(idx) = self.buf.find(CLOSE_TOOL_TAG) {
-                    self.buf.drain(..idx + CLOSE_TOOL_TAG.len());
-                    self.in_tag = false;
+            if let Some(close_tag) = self.active_close_tag {
+                if let Some(idx) = self.buf.find(close_tag) {
+                    self.buf.drain(..idx + close_tag.len());
+                    self.active_close_tag = None;
                     continue;
                 }
-                let keep_from = self.buf.len().saturating_sub(CLOSE_TOOL_TAG.len() - 1);
+                let keep_from = self.buf.len().saturating_sub(close_tag.len() - 1);
                 let mut boundary = keep_from;
                 while boundary < self.buf.len() && !self.buf.is_char_boundary(boundary) {
                     boundary += 1;
@@ -467,15 +514,22 @@ impl StreamingTagFilter {
                     self.buf.drain(..boundary);
                 }
                 break;
-            } else if let Some(idx) = self.buf.find(OPEN_TOOL_TAG) {
+            } else if let Some((idx, open_tag, close_tag)) = [
+                (OPEN_TOOL_TAG, CLOSE_TOOL_TAG),
+                (OPEN_COMMIT_TAG, CLOSE_COMMIT_TAG),
+            ]
+            .into_iter()
+            .filter_map(|(open, close)| self.buf.find(open).map(|idx| (idx, open, close)))
+            .min_by_key(|(idx, _, _)| *idx)
+            {
                 if idx > 0 {
                     emit(self.buf[..idx].to_string());
                 }
-                self.buf.drain(..idx + OPEN_TOOL_TAG.len());
-                self.in_tag = true;
+                self.buf.drain(..idx + open_tag.len());
+                self.active_close_tag = Some(close_tag);
             } else if let Some(lt_pos) = self.buf.rfind('<') {
                 let tail = &self.buf[lt_pos..];
-                if OPEN_TOOL_TAG.starts_with(tail) {
+                if OPEN_TOOL_TAG.starts_with(tail) || OPEN_COMMIT_TAG.starts_with(tail) {
                     if lt_pos > 0 {
                         emit(self.buf[..lt_pos].to_string());
                         self.buf.drain(..lt_pos);
@@ -494,7 +548,7 @@ impl StreamingTagFilter {
     }
 
     fn finish(&mut self, emit: &mut impl FnMut(String)) {
-        if !self.in_tag && !self.buf.is_empty() {
+        if self.active_close_tag.is_none() && !self.buf.is_empty() {
             emit(std::mem::take(&mut self.buf));
         }
         self.buf.clear();
@@ -620,13 +674,31 @@ impl Drop for ResidentAgySession {
         if let Some(task) = self.stderr_task.take() {
             task.abort();
         }
-        if self.clean_conversations && !self.conversation_id.is_empty() {
-            let _ = std::process::Command::new(&self.agy_bin)
+        if self.clean_conversations
+            && !self.conversation_id.is_empty()
+            && let Ok(mut child) = std::process::Command::new(&self.agy_bin)
                 .args(["conversations", "clean", "--yes", &self.conversation_id])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
+                .spawn()
+        {
+            let mut reaped = false;
+            for attempt in 0..=6 {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => {
+                        reaped = true;
+                        break;
+                    }
+                    Ok(None) if attempt < 6 => std::thread::sleep(Duration::from_millis(10)),
+                    Ok(None) => {}
+                }
+            }
+            if !reaped {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
         }
     }
 }
@@ -1477,13 +1549,24 @@ async fn cleanup_conversation(bin: &str, enabled: bool, conversation_id: &str) {
     if !enabled || conversation_id.is_empty() {
         return;
     }
-    let mut cmd = Command::new(bin);
-    cmd.args(["conversations", "clean", "--yes", conversation_id])
+    let Ok(mut child) = Command::new(bin)
+        .args(["conversations", "clean", "--yes", conversation_id])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let _ = tokio::time::timeout(CLEANUP_TIMEOUT, cmd.status()).await;
+        .spawn()
+    else {
+        return;
+    };
+
+    if tokio::time::timeout(CLEANUP_TIMEOUT, child.wait())
+        .await
+        .is_err()
+    {
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+    }
 }
 
 #[cfg(test)]
@@ -2219,5 +2302,62 @@ while True:
         drop(dialect);
         let cleans_after_drop = std::fs::read_to_string(&clean_log).unwrap();
         assert!(cleans_after_drop.contains(&format!("conversations clean --yes conv-{pid3}")));
+    }
+
+    #[test]
+    fn parses_and_filters_commit_if_ok_without_streaming_leak() {
+        let chunks = [
+            "<agd_tool_",
+            "call>{\"id\":\"c1\",\"name\":\"fs_edit_hashline\",\"arguments\":{\"path\":\"src/lib.rs\"}}</agd_tool_",
+            "call><agd_commit_",
+            "if_ok>Fixed and ",
+            "verified.</agd_commit_if",
+            "_ok>",
+        ];
+
+        let mut filter = StreamingTagFilter::default();
+        let mut streamed = String::new();
+        for chunk in chunks {
+            filter.push(chunk, &mut |delta| streamed.push_str(&delta));
+        }
+        filter.finish(&mut |delta| streamed.push_str(&delta));
+        assert!(
+            streamed.is_empty(),
+            "expected zero streamed prose for tool+commit batch, got {streamed:?}"
+        );
+
+        let raw = chunks.concat();
+        let (blocks, stop_reason) = parse_agy_response_blocks(&raw);
+        assert_eq!(stop_reason, StopReason::ToolUse);
+        assert_eq!(
+            blocks,
+            vec![
+                ContentBlock::ToolUse(ToolCall {
+                    id: "c1".into(),
+                    name: "fs_edit_hashline".into(),
+                    arguments: json!({"path": "src/lib.rs"}),
+                }),
+                ContentBlock::Text {
+                    text: format!("{OPEN_COMMIT_TAG}Fixed and verified.{CLOSE_COMMIT_TAG}"),
+                },
+            ]
+        );
+
+        let mut rendered = String::new();
+        render_assistant_blocks(&blocks, &mut rendered);
+        assert!(!rendered.contains(OPEN_COMMIT_TAG));
+        assert!(!rendered.contains("Fixed and verified."));
+        assert!(rendered.contains("fs_edit_hashline"));
+
+        // Ensure standalone `<agd_commit_if_ok>` without tool calls falls back to plain prose.
+        let (prose_only_blocks, prose_stop) =
+            parse_agy_response_blocks("<agd_commit_if_ok>Fixed and verified.</agd_commit_if_ok>");
+        assert_eq!(prose_stop, StopReason::EndTurn);
+        assert_eq!(
+            prose_only_blocks,
+            vec![ContentBlock::Text {
+                text: "Fixed and verified.".into(),
+            }]
+        );
     }
 }

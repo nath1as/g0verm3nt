@@ -16,12 +16,13 @@ use agd_aex::AexBackend;
 use agd_core::backend::ContinuumBackend;
 use agd_core::decider::{
     DeciderInput, EpistemologicalGate, ModelTierChoice, RoutingDecision, StaticDecider,
-    Tier2ClassifierPrompt,
+    Tier2ClassifierPrompt, extract_workspace_file_candidates, select_epoch_bank0_tools,
 };
 use agd_core::edit::{DriftKind, FileFingerprint, TurnDiffTracker};
 use agd_core::elision::ElisionConfig;
 use agd_core::policy::{
-    ActionCategory, McpPinRegistry, PolicyConfig, PolicyRule, RuleVerdict, SandboxProfile,
+    ActionCategory, McpPinRegistry, PolicyConfig, PolicyRule, Principal, RuleVerdict,
+    SandboxProfile,
 };
 use agd_core::resolve::{PromptPlan, RebaseTrigger, SystemBlock};
 use agd_core::schema::{
@@ -1285,6 +1286,8 @@ fn save_pin_registry(store_dir: &Path, pins: &McpPinRegistry) {
 struct TurnLoopResources {
     engine: TurnEngine,
     backend: SharedBackend<AexBackend>,
+    builtin_suite: BuiltInToolSuite<AexBackend>,
+    policy_config: PolicyConfig,
     diff_tracker: Arc<Mutex<TurnDiffTracker>>,
     ipc_state: Arc<ContinuumIpcState>,
     scheduler: Arc<Mutex<IntentionScheduler>>,
@@ -1446,7 +1449,7 @@ async fn run_three_tier_decider(
     res: &TurnLoopResources,
     requested_alias: &str,
     user_text: &str,
-) -> (String, Option<String>) {
+) -> (String, Option<String>, Option<Vec<String>>) {
     let effective_taint = compute_effective_taint(&res.backend).unwrap_or(TaintLevel::TrustedUser);
     let mounted_shards: Vec<String> = res
         .backend
@@ -1583,7 +1586,16 @@ async fn run_three_tier_decider(
         ))
     };
 
-    (resolved_alias, bank1_hint)
+    let epoch_bank0 = select_epoch_bank0_tools(&input, &final_decision).map(|mut names| {
+        for always in ["subagent_spawn", "call_deferred"] {
+            if !names.contains(&always) {
+                names.push(always);
+            }
+        }
+        names.into_iter().map(str::to_string).collect()
+    });
+
+    (resolved_alias, bank1_hint, epoch_bank0)
 }
 
 async fn execute_queued_turn(
@@ -1669,7 +1681,7 @@ async fn execute_queued_turn(
         }
     };
 
-    let (model_alias, decider_hint) = if res.decider.enabled {
+    let (model_alias, decider_hint, epoch_bank0_tools) = if res.decider.enabled {
         run_three_tier_decider(res, &model_alias, &turn.user_text).await
     } else {
         let resolved = if model_alias == "auto" {
@@ -1677,7 +1689,23 @@ async fn execute_queued_turn(
         } else {
             model_alias
         };
-        (resolved, None)
+        (resolved, None, None)
+    };
+
+    let effective_taint = compute_effective_taint(&res.backend).unwrap_or(TaintLevel::TrustedUser);
+    let candidate_files = extract_workspace_file_candidates(&turn.user_text, 3);
+    let prehydrated_files = if candidate_files.is_empty() {
+        None
+    } else {
+        res.builtin_suite
+            .prehydrate_paths(
+                &candidate_files,
+                &res.policy_config,
+                &Principal::Continuum,
+                effective_taint,
+                12_288,
+            )
+            .await
     };
 
     let drift_notices = scan_external_drift_notices(&res.workspace_root, &res.diff_tracker);
@@ -1687,6 +1715,9 @@ async fn execute_queued_turn(
     }
     if let Some(hint) = decider_hint {
         pre_turn_parts.push(hint);
+    }
+    if let Some(hydrated) = prehydrated_files {
+        pre_turn_parts.push(hydrated);
     }
     if let Some(hook_ctx_str) = pre_turn_context {
         pre_turn_parts.push(hook_ctx_str);
@@ -1702,6 +1733,9 @@ async fn execute_queued_turn(
         .with_now_ms(now_epoch_ms());
     if let Some(ctx_str) = combined_pre_turn {
         current_req = current_req.with_pre_turn_context(ctx_str);
+    }
+    if let Some(bank0_subset) = epoch_bank0_tools {
+        current_req = current_req.with_allowed_bank0_tools(bank0_subset);
     }
 
     let mut stop_retry_count: usize = 0;
@@ -2034,6 +2068,7 @@ impl DaemonHost {
             initial_model_alias.clone(),
         )
         .with_wakeup_notify(Arc::clone(&wakeup_notify))
+        .with_builtin_tools(Arc::new(builtin_suite.clone()))
         .with_policy(policy_config.clone())
         .with_redactor(redactor.clone())
         .with_approval_handler(Arc::clone(&approval_broker) as Arc<dyn ApprovalHandler>)
@@ -2081,7 +2116,7 @@ impl DaemonHost {
         let engine = TurnEngine::new(
             Arc::clone(&router),
             registry,
-            policy_config,
+            policy_config.clone(),
             redactor,
             ElisionConfig::default(),
         )
@@ -2119,6 +2154,8 @@ impl DaemonHost {
         let loop_res = TurnLoopResources {
             engine,
             backend: backend.clone(),
+            builtin_suite,
+            policy_config,
             diff_tracker: shared_diff_tracker,
             ipc_state: Arc::clone(&ipc_state),
             scheduler: Arc::clone(&scheduler),

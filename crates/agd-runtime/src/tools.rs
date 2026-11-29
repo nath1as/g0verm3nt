@@ -22,10 +22,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agd_core::backend::ContinuumBackend;
 use agd_core::edit::{
-    DriftKind, FileFingerprint, HashlineEdit, TurnDiffTracker, apply_hashline_edits, line_hash,
+    DriftKind, FileFingerprint, HashlineEdit, TurnDiffTracker, apply_hashline_edits,
+    format_hashlines, line_hash,
 };
 use agd_core::elision::{ElisionConfig, elide_tool_output};
-use agd_core::policy::{ActionCategory, SandboxProfile, is_credential_path};
+use agd_core::policy::{
+    ActionCategory, PolicyConfig, PolicyRequest, PolicyVerdict, Principal, SandboxProfile,
+    is_credential_path,
+};
 use agd_core::schema::{
     ActionReceipt, CoreError, ObservedFile, Prop, ReceiptStatus, ShardId, TaintLevel, ToolDef,
     keys,
@@ -1640,6 +1644,144 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             .unwrap_or_else(|e| e.into_inner());
         cache.retain(|(p, _, _, _), _| !relpaths.contains(&p.as_str()));
     }
+
+    /// Pre-hydrate up to 3 small readable workspace files into `<pre_hydrated_files>` XML
+    /// while updating [`TurnDiffTracker`] and the epoch residual read cache.
+    pub async fn prehydrate_paths(
+        &self,
+        candidate_paths: &[String],
+        policy: &PolicyConfig,
+        principal: &Principal,
+        taint: TaintLevel,
+        max_total_bytes: usize,
+    ) -> Option<String> {
+        let epoch_empty = {
+            let tracker = self
+                .diff_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            tracker.tracked_paths().is_empty()
+        };
+        if epoch_empty {
+            let mut cache = self
+                .epoch_read_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.clear();
+        }
+
+        if candidate_paths.is_empty() || max_total_bytes == 0 {
+            return None;
+        }
+
+        let mut seen_relpaths = BTreeSet::new();
+        let mut blocks = Vec::new();
+        let mut total_bytes: usize = 0;
+
+        for raw_path in candidate_paths {
+            if blocks.len() >= 3 {
+                break;
+            }
+            let Ok(resolved) = self.resolve_and_guard_path(raw_path).await else {
+                continue;
+            };
+            let Ok(meta) = tokio::fs::metadata(&resolved).await else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > 32_768 {
+                continue;
+            }
+            let verdict = policy.evaluate(&PolicyRequest {
+                principal: principal.clone(),
+                tool: TOOL_FS_READ.to_string(),
+                category: ActionCategory::Read,
+                target: resolved.to_string_lossy().into_owned(),
+                taint,
+            });
+            if !matches!(verdict, PolicyVerdict::Allow) {
+                continue;
+            }
+            let Ok(bytes) = tokio::fs::read(&resolved).await else {
+                continue;
+            };
+            let Ok(content) = String::from_utf8(bytes.clone()) else {
+                continue;
+            };
+
+            let relpath = self.relpath_for(&resolved).await;
+            if !seen_relpaths.insert(relpath.clone()) {
+                continue;
+            }
+            let mtime_ns = metadata_mtime_ns(&meta);
+            let fp = FileFingerprint::from_bytes(&bytes, mtime_ns);
+            let cache_key = (relpath.clone(), None, None, true);
+            {
+                let cache = self
+                    .epoch_read_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if cache.get(&cache_key) == Some(&fp.blake3_hex) {
+                    continue;
+                }
+            }
+
+            let all_lines: Vec<&str> = content.lines().collect();
+            let total_lines = all_lines.len();
+            let rendered = if total_lines > AUTO_FOLD_LINE_THRESHOLD {
+                render_auto_fold(&relpath, &all_lines, true)
+            } else {
+                format_hashlines(&content, 1)
+            };
+
+            if !blocks.is_empty() && total_bytes.saturating_add(rendered.len()) > max_total_bytes {
+                continue;
+            }
+            if blocks.is_empty() && rendered.len() > max_total_bytes {
+                continue;
+            }
+
+            {
+                let mut tracker = self
+                    .diff_tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if tracker.baseline_fingerprint(&relpath).is_none() {
+                    tracker.record_baseline(relpath.clone(), fp.clone(), Some(content));
+                } else {
+                    let _ = tracker.check_external_drift(&relpath, Some(fp.clone()));
+                }
+            }
+            {
+                let mut pending = self
+                    .pending_reread
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                pending.remove(&relpath);
+            }
+            {
+                let mut cache = self
+                    .epoch_read_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cache.insert(cache_key, fp.blake3_hex.clone());
+            }
+
+            total_bytes = total_bytes.saturating_add(rendered.len());
+            let short_hash = &fp.blake3_hex[..12.min(fp.blake3_hex.len())];
+            blocks.push(format!(
+                "<pre_hydrated_file path=\"{relpath}\" blake3=\"{short_hash}\" lines=\"{total_lines}\">\n{rendered}\n</pre_hydrated_file>"
+            ));
+        }
+
+        if blocks.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "<pre_hydrated_files>\n{}\n</pre_hydrated_files>",
+                blocks.join("\n")
+            ))
+        }
+    }
 }
 
 impl<B: ContinuumBackend + Send + 'static> ToolExecutor for BuiltInToolSuite<B> {
@@ -1716,7 +1858,7 @@ fn fs_write_def() -> ToolDef {
 fn fs_edit_hashline_def() -> ToolDef {
     ToolDef {
         name: TOOL_FS_EDIT_HASHLINE.into(),
-        description: "Edit lines anchored by L:hash digests; echoes updated hunk and runs optional verify_cmd.".into(),
+        description: "Edit lines via compact edits [{\"span\":\"L:hash\"|\"L1:h1..L2:h2\",\"new\":\"...\"}] (or insert_after/legacy fields); echoes updated hunk and runs optional verify_cmd.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -1727,13 +1869,16 @@ fn fs_edit_hashline_def() -> ToolDef {
                     "items": {
                         "type": "object",
                         "properties": {
+                            "span": { "type": "string" },
+                            "new": { "type": ["string", "array", "null"] },
+                            "insert_after": { "type": "string" },
+                            "op": { "type": "string" },
                             "start_line": { "type": "integer", "minimum": 1 },
                             "start_hash": { "type": "string" },
                             "end_line": { "type": "integer", "minimum": 1 },
                             "end_hash": { "type": "string" },
-                            "replacement": { "type": "string" }
-                        },
-                        "required": ["start_line", "start_hash", "replacement"]
+                            "replacement": { "type": ["string", "array"] }
+                        }
                     }
                 },
                 "verify_cmd": { "type": "string" }
@@ -1844,56 +1989,203 @@ enum ReplacementInput {
 impl ReplacementInput {
     fn to_lines(&self) -> Vec<String> {
         match self {
-            Self::Text(s) => s.lines().map(str::to_string).collect(),
+            Self::Text(s) => {
+                if s.is_empty() {
+                    return Vec::new();
+                }
+                let stripped = s
+                    .strip_suffix("\r\n")
+                    .or_else(|| s.strip_suffix('\n'))
+                    .unwrap_or(s);
+                stripped
+                    .split('\n')
+                    .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+                    .collect()
+            }
             Self::Lines(lines) => lines.clone(),
         }
     }
+}
+
+#[derive(Debug, Default)]
+enum OptionalField<T> {
+    #[default]
+    Missing,
+    Null,
+    Value(T),
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for OptionalField<T> {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match Option::<T>::deserialize(deserializer)? {
+            Some(v) => Ok(Self::Value(v)),
+            None => Ok(Self::Null),
+        }
+    }
+}
+
+fn parse_line_anchor(raw: &str) -> std::result::Result<(usize, String), String> {
+    let trimmed = raw.trim();
+    let (line_str, hash_str) = trimmed
+        .split_once(':')
+        .ok_or_else(|| format!("invalid hashline anchor '{trimmed}'; expected 'LINE:HASH'"))?;
+    let line: usize = line_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid line number in anchor '{trimmed}'"))?;
+    if line == 0 {
+        return Err(format!("line number in anchor '{trimmed}' must be >= 1"));
+    }
+    let hash = hash_str.trim();
+    if hash.is_empty() {
+        return Err(format!("missing line hash in anchor '{trimmed}'"));
+    }
+    Ok((line, hash.to_string()))
+}
+
+fn parse_span_spec(raw: &str) -> std::result::Result<(usize, String, usize, String), String> {
+    let trimmed = raw.trim();
+    let range_parts = trimmed
+        .split_once("..=")
+        .or_else(|| trimmed.split_once(".."))
+        .or_else(|| trimmed.split_once('-'));
+    if let Some((start_raw, end_raw)) = range_parts {
+        let (sl, sh) = parse_line_anchor(start_raw)?;
+        let (el, eh) = parse_line_anchor(end_raw)?;
+        Ok((sl, sh, el, eh))
+    } else {
+        let (sl, sh) = parse_line_anchor(trimmed)?;
+        Ok((sl, sh.clone(), sl, sh))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CompactEditArgs {
+    #[serde(default)]
+    op: Option<String>,
+    #[serde(default, alias = "anchor")]
+    span: Option<String>,
+    #[serde(default)]
+    insert_after: Option<String>,
+    #[serde(default)]
+    start_line: Option<usize>,
+    #[serde(default)]
+    start_hash: Option<String>,
+    #[serde(default)]
+    end_line: Option<usize>,
+    #[serde(default)]
+    end_hash: Option<String>,
+    #[serde(default)]
+    line: Option<usize>,
+    #[serde(default)]
+    hash: Option<String>,
+    #[serde(default, alias = "replacement", alias = "lines")]
+    new: OptionalField<ReplacementInput>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum EditArgItem {
     Explicit(HashlineEdit),
-    Compact {
-        start_line: usize,
-        start_hash: String,
-        #[serde(default)]
-        end_line: Option<usize>,
-        #[serde(default)]
-        end_hash: Option<String>,
-        replacement: ReplacementInput,
-    },
+    Compact(CompactEditArgs),
 }
 
 impl EditArgItem {
     fn to_hashline_edit(&self) -> std::result::Result<HashlineEdit, String> {
         match self {
             Self::Explicit(edit) => Ok(edit.clone()),
-            Self::Compact {
-                start_line,
-                start_hash,
-                end_line,
-                end_hash,
-                replacement,
-            } => {
-                let effective_end_line = end_line.unwrap_or(*start_line);
-                let effective_end_hash = match end_hash {
-                    Some(h) => h.clone(),
-                    None if effective_end_line == *start_line => start_hash.clone(),
-                    None => {
-                        return Err(
-                            "end_hash is required when end_line differs from start_line"
-                                .to_string(),
-                        );
-                    }
+            Self::Compact(compact) => {
+                let op_norm = compact
+                    .op
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase());
+                let is_delete_op = matches!(
+                    op_norm.as_deref(),
+                    Some("delete" | "delete_range")
+                );
+
+                if let Some(insert_raw) = &compact.insert_after {
+                    let (line, hash) = parse_line_anchor(insert_raw)?;
+                    let lines = match &compact.new {
+                        OptionalField::Value(r) => r.to_lines(),
+                        OptionalField::Null => Vec::new(),
+                        OptionalField::Missing => {
+                            return Err("insert_after requires 'new' or 'replacement'".to_string());
+                        }
+                    };
+                    return Ok(HashlineEdit::InsertAfter { line, hash, lines });
+                }
+
+                if op_norm.as_deref() == Some("insert_after")
+                    && let (Some(line), Some(hash)) = (compact.line, &compact.hash)
+                {
+                    let lines = match &compact.new {
+                        OptionalField::Value(r) => r.to_lines(),
+                        OptionalField::Null => Vec::new(),
+                        OptionalField::Missing => {
+                            return Err("insert_after requires 'new' or 'lines'".to_string());
+                        }
+                    };
+                    return Ok(HashlineEdit::InsertAfter {
+                        line,
+                        hash: hash.clone(),
+                        lines,
+                    });
+                }
+
+                let (start_line, start_hash, end_line, end_hash) = if let Some(span) = &compact.span
+                {
+                    parse_span_spec(span)?
+                } else if let (Some(sl), Some(sh)) = (compact.start_line, &compact.start_hash) {
+                    let el = compact.end_line.unwrap_or(sl);
+                    let eh = match &compact.end_hash {
+                        Some(h) => h.clone(),
+                        None if el == sl => sh.clone(),
+                        None => {
+                            return Err(
+                                "end_hash is required when end_line differs from start_line"
+                                    .to_string(),
+                            );
+                        }
+                    };
+                    (sl, sh.clone(), el, eh)
+                } else {
+                    return Err(
+                        "edit requires 'span', 'insert_after', or ('start_line', 'start_hash')"
+                            .to_string(),
+                    );
                 };
-                Ok(HashlineEdit::ReplaceRange {
-                    start_line: *start_line,
-                    start_hash: start_hash.clone(),
-                    end_line: effective_end_line,
-                    end_hash: effective_end_hash,
-                    replacement: replacement.to_lines(),
-                })
+
+                if is_delete_op {
+                    return Ok(HashlineEdit::DeleteRange {
+                        start_line,
+                        start_hash,
+                        end_line,
+                        end_hash,
+                    });
+                }
+
+                match &compact.new {
+                    OptionalField::Null => Ok(HashlineEdit::DeleteRange {
+                        start_line,
+                        start_hash,
+                        end_line,
+                        end_hash,
+                    }),
+                    OptionalField::Value(replacement) => Ok(HashlineEdit::ReplaceRange {
+                        start_line,
+                        start_hash,
+                        end_line,
+                        end_hash,
+                        replacement: replacement.to_lines(),
+                    }),
+                    OptionalField::Missing => {
+                        Err("edit requires 'new' or 'replacement' (or op='delete')".to_string())
+                    }
+                }
             }
         }
     }
@@ -3645,5 +3937,107 @@ mod tests {
         assert!(!write_res.is_error);
         assert!(write_res.content.contains("[verify_cmd exit=2]"));
         assert!(write_res.content.contains("fail-msg"));
+    }
+
+    #[tokio::test]
+    async fn compact_span_new_hashline_edits_and_insert_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(
+            ws.join("src/sample.rs"),
+            "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\n",
+        )
+        .unwrap();
+
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = BuiltInToolSuite::new(ws, backend);
+        let ctx = continuum_ctx();
+
+        let out = suite
+            .execute(
+                TOOL_FS_EDIT_HASHLINE,
+                json!({
+                    "path": "src/sample.rs",
+                    "edits": [
+                        {
+                            "insert_after": format!("1:{}", line_hash("alpha")),
+                            "new": "alpha_plus\n"
+                        },
+                        {
+                            "span": format!("2:{}", line_hash("beta")),
+                            "new": "beta_v2"
+                        },
+                        {
+                            "span": format!("3:{}..4:{}", line_hash("gamma"), line_hash("delta")),
+                            "new": "gamma_v2\ndelta_v2"
+                        },
+                        {
+                            "span": format!("5:{}", line_hash("epsilon")),
+                            "new": null
+                        },
+                        {
+                            "span": format!("6:{}", line_hash("zeta")),
+                            "new": ""
+                        }
+                    ]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "compact edit failed: {}", out.content);
+
+        let updated = std::fs::read_to_string(ws.join("src/sample.rs")).unwrap();
+        assert_eq!(
+            updated,
+            "alpha\nalpha_plus\nbeta_v2\ngamma_v2\ndelta_v2\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn prehydrate_paths_hydrates_caches_and_enforces_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        std::fs::write(ws.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+        std::fs::write(ws.join(".env"), "SECRET=123\n").unwrap();
+
+        let diff_tracker = Arc::new(Mutex::new(TurnDiffTracker::new()));
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = BuiltInToolSuite::new(ws, backend).with_diff_tracker(Arc::clone(&diff_tracker));
+        let policy = PolicyConfig::default_personal();
+        let principal = Principal::Subagent("explore".to_string());
+
+        let candidates = vec![
+            "src/a.rs".to_string(),
+            ".env".to_string(),
+            "missing.rs".to_string(),
+            "src/b.rs".to_string(),
+        ];
+
+        let first = suite
+            .prehydrate_paths(&candidates, &policy, &principal, TaintLevel::TrustedUser, 8_192)
+            .await
+            .expect("should hydrate readable files");
+        assert!(first.starts_with("<pre_hydrated_files>"));
+        assert!(first.contains("path=\"src/a.rs\""));
+        assert!(first.contains("path=\"src/b.rs\""));
+        assert!(!first.contains(".env"));
+        assert!(!first.contains("SECRET=123"));
+
+        // Second call in the same epoch skips already-cached files.
+        let second = suite
+            .prehydrate_paths(&candidates, &policy, &principal, TaintLevel::TrustedUser, 8_192)
+            .await;
+        assert!(second.is_none(), "expected epoch cache hit to skip re-hydration");
+
+        // Resetting epoch clears tracked_paths and allows re-hydration.
+        diff_tracker.lock().unwrap().reset_epoch();
+        let third = suite
+            .prehydrate_paths(&candidates, &policy, &principal, TaintLevel::TrustedUser, 8_192)
+            .await;
+        assert!(third.is_some());
     }
 }

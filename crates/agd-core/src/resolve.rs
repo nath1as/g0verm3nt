@@ -5,6 +5,7 @@
 //! breakpoints (BP 1, BP 2, Rolling BP 3), scoped taint, 3-trigger rebase evaluation,
 //! and reactive `413` / `ContextOverflow` recalibration + shrinking.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,7 @@ pub enum RebaseTrigger {
     HardContextMargin,
     HardFileDiffDrift { path: String, count: usize },
     HysteresisWaste { stale_ratio: f64 },
+    Hysteresis { stale_tokens: usize, threshold_tokens: usize },
 }
 
 impl RebaseTrigger {
@@ -426,8 +428,138 @@ impl Resolve {
             }
         }
 
+        // 4. Provider-price Ski-Rental optimal rebase over dead Tier 2 tokens.
+        let dead_tier2 = estimate_dead_tier2_tokens(&input.tier2_exchanges, cpt);
+        if dead_tier2 >= 2_048 {
+            let pricing = crate::pricing::ModelPricing::for_model(&input.target_model);
+            let cache_ratio = if pricing.input_per_mtok_usd > 0.0 {
+                (pricing.cached_input_per_mtok_usd / pricing.input_per_mtok_usd).clamp(0.05, 1.0)
+            } else {
+                0.1
+            };
+            let live_tokens = estimated_tokens.saturating_sub(dead_tier2);
+            if 6.0 * (dead_tier2 as f64) * cache_ratio
+                > (live_tokens as f64) * (1.0 - cache_ratio)
+            {
+                return RebaseTrigger::Hysteresis {
+                    stale_tokens: dead_tier2,
+                    threshold_tokens: 2_048,
+                };
+            }
+        }
+
         RebaseTrigger::None
     }
+}
+
+fn normalize_tier2_path(raw: &str) -> String {
+    let trimmed = raw.trim().replace('\\', "/");
+    let mut rel = trimmed.as_str();
+    while let Some(rest) = rel.strip_prefix("./") {
+        rel = rest;
+    }
+    rel.to_string()
+}
+
+fn collect_edit_targets(tool_name: &str, args: &serde_json::Value) -> Vec<String> {
+    match tool_name {
+        "fs_write" | "fs_edit_hashline" => args
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .map(normalize_tier2_path)
+            .filter(|s| !s.is_empty())
+            .into_iter()
+            .collect(),
+        "apply_patch" => {
+            let cwd = args
+                .get("cwd")
+                .and_then(serde_json::Value::as_str)
+                .map(normalize_tier2_path)
+                .filter(|s| !s.is_empty() && s != ".");
+            let mut paths = Vec::new();
+            if let Some(patch) = args.get("patch").and_then(serde_json::Value::as_str) {
+                for line in patch.lines() {
+                    if let Some(rest) = line.strip_prefix("+++ ") {
+                        let raw = rest.split('\t').next().unwrap_or(rest).trim();
+                        let unquoted = raw.trim_matches('"');
+                        if unquoted.is_empty() || unquoted == "/dev/null" {
+                            continue;
+                        }
+                        let stripped = unquoted.strip_prefix("b/").unwrap_or(unquoted);
+                        let norm = normalize_tier2_path(stripped);
+                        if norm.is_empty() {
+                            continue;
+                        }
+                        if let Some(prefix) = &cwd {
+                            paths.push(format!("{}/{}", prefix.trim_end_matches('/'), norm));
+                        } else {
+                            paths.push(norm);
+                        }
+                    }
+                }
+            }
+            paths
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn estimate_dead_tier2_tokens(exchanges: &[StreamExchange], cpt: f64) -> usize {
+    let mut edited_paths: HashSet<String> = HashSet::new();
+    let mut dead_tokens = 0usize;
+    let total = exchanges.len();
+
+    for (ex_idx, ex) in exchanges.iter().enumerate().rev() {
+        let is_newest_exchange = ex_idx + 1 == total;
+        for step in ex.steps.iter().rev() {
+            let calls: Vec<&crate::schema::ToolCall> = step
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::ToolUse(call) => Some(call),
+                    _ => None,
+                })
+                .collect();
+
+            for call in calls.into_iter().rev() {
+                let Some(tr) = step
+                    .tool_results
+                    .iter()
+                    .find(|tr| tr.tool_call_id == call.id)
+                else {
+                    continue;
+                };
+                if tr.is_error {
+                    continue;
+                }
+
+                if call.name == "fs_read"
+                    && !tr.content.starts_with("[superseded_read")
+                    && !tr.content.starts_with("[unchanged_residual]")
+                    && let Some(raw_path) =
+                        call.arguments.get("path").and_then(serde_json::Value::as_str)
+                {
+                    let norm = normalize_tier2_path(raw_path);
+                    if !norm.is_empty() && edited_paths.contains(&norm) {
+                        dead_tokens += estimate_tokens_str(&tr.content, cpt);
+                    }
+                } else if call.name == "bash"
+                    && !is_newest_exchange
+                    && tr.content.starts_with("[exit_code: 0]")
+                    && tr.content.len() > 200
+                    && !tr.content.starts_with("[exit_code: 0] [archived")
+                {
+                    dead_tokens += estimate_tokens_str(&tr.content, cpt);
+                }
+
+                for path in collect_edit_targets(&call.name, &call.arguments) {
+                    edited_paths.insert(path);
+                }
+            }
+        }
+    }
+
+    dead_tokens
 }
 
 fn sanitize_chars_per_token(cpt: f64) -> f64 {
@@ -994,5 +1126,113 @@ mod tests {
             .unwrap_err();
         assert!((tiny_budget.chars_per_token - 1.5).abs() < 1e-6);
         assert!(matches!(err, CoreError::BudgetExceeded { .. }));
+    }
+
+    fn tool_exchange(
+        seq: u64,
+        call_id: &str,
+        tool_name: &str,
+        arguments: serde_json::Value,
+        result_content: String,
+        is_error: bool,
+    ) -> StreamExchange {
+        StreamExchange {
+            seq,
+            source: InputSource::InteractiveUser,
+            user_text: format!("step {seq}"),
+            pre_turn_context: None,
+            images: Vec::new(),
+            taint: TaintLevel::LocalRepo,
+            steps: vec![AssistantStep {
+                model: sonnet(),
+                blocks: vec![ContentBlock::ToolUse(ToolCall {
+                    id: call_id.to_string(),
+                    name: tool_name.to_string(),
+                    arguments,
+                })],
+                tool_results: vec![ToolResult {
+                    tool_call_id: call_id.to_string(),
+                    content: result_content,
+                    is_error,
+                    taint: TaintLevel::LocalRepo,
+                }],
+                post_tool_notices: Vec::new(),
+            }],
+            outcome: TurnOutcome::Completed,
+            timestamp_ms: 90_000 + seq,
+        }
+    }
+
+    #[test]
+    fn ski_rental_rebase_triggers_when_superseded_reads_exceed_breakeven() {
+        let resolve = Resolve::default();
+        let mut input = base_input();
+        input.budget_tokens = 200_000;
+        input.tier0_core = vec![("identity".into(), "x".repeat(400))];
+        input.tier1_mounts = Vec::new();
+
+        // Superseded `fs_read` of ~3,000 tokens (12,000 chars @ 4 chars/token) plus an older
+        // passing `bash` log of ~1,000 tokens (4,000 chars), followed by an `apply_patch` edit.
+        // Total dead Tier 2 ~= 4,000 tokens (>= 2,048), while live tokens are ~200.
+        // On Anthropic Sonnet (cache_ratio = 0.10): 6 * 4000 * 0.10 = 2400 > 200 * 0.90 = 180.
+        input.tier2_exchanges = vec![
+            tool_exchange(
+                1,
+                "c1",
+                "fs_read",
+                serde_json::json!({ "path": "src/parser.rs" }),
+                "a".repeat(12_000),
+                false,
+            ),
+            tool_exchange(
+                2,
+                "c2",
+                "bash",
+                serde_json::json!({ "command": "cargo test" }),
+                format!("[exit_code: 0]\n{}", "ok\n".repeat(1_330)),
+                false,
+            ),
+            tool_exchange(
+                3,
+                "c3",
+                "apply_patch",
+                serde_json::json!({
+                    "patch": "--- a/src/parser.rs\n+++ b/src/parser.rs\n@@ -1 +1 @@\n-old\n+new\n"
+                }),
+                "patched".to_string(),
+                false,
+            ),
+        ];
+
+        let trigger = resolve.evaluate_rebase(&input);
+        assert!(
+            matches!(
+                trigger,
+                RebaseTrigger::Hysteresis {
+                    stale_tokens,
+                    threshold_tokens: 2_048,
+                } if stale_tokens >= 3_900
+            ),
+            "expected Hysteresis trigger, got {trigger:?}"
+        );
+        assert!(trigger.needs_rebase());
+        assert!(!trigger.is_hard());
+        assert!(!trigger.is_free());
+
+        // When live prefix is much larger than dead Tier 2 (below Anthropic breakeven), do not rebase.
+        input.tier0_core = vec![("identity".into(), "x".repeat(40_000))]; // ~10,000 live tokens
+        assert_eq!(resolve.evaluate_rebase(&input), RebaseTrigger::None);
+
+        // On OpenAI gpt-4o (cache_ratio = 0.50), the higher cached-input rate shifts breakeven lower:
+        // 6 * 4000 * 0.50 = 12000 > 10000 * 0.50 = 5000 -> triggers rebase.
+        input.target_model = ModelId::new(ProviderId::OpenAi, "gpt-4o");
+        input.last_model = Some(input.target_model.clone());
+        assert!(matches!(
+            resolve.evaluate_rebase(&input),
+            RebaseTrigger::Hysteresis {
+                threshold_tokens: 2_048,
+                ..
+            }
+        ));
     }
 }

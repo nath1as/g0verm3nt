@@ -439,6 +439,201 @@ fn extract_distinct_file_refs(text: &str) -> Vec<String> {
     refs
 }
 
+/// Extract up to `max_files` distinct, clean workspace-relative file paths mentioned in `text`,
+/// preserving first-seen order.
+pub fn extract_workspace_file_candidates(text: &str, max_files: usize) -> Vec<String> {
+    if max_files == 0 {
+        return Vec::new();
+    }
+
+    let mut candidates = Vec::new();
+    for raw_tok in text.split_whitespace() {
+        let mut tok = raw_tok.trim();
+        loop {
+            let next = tok
+                .trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        '`' | '\''
+                            | '"'
+                            | '('
+                            | ')'
+                            | '['
+                            | ']'
+                            | '{'
+                            | '}'
+                            | ','
+                            | ';'
+                            | '?'
+                            | '!'
+                            | ':'
+                    )
+                })
+                .trim_end_matches('.');
+            if next.len() == tok.len() {
+                break;
+            }
+            tok = next;
+        }
+        if tok.is_empty() || tok.contains("://") {
+            continue;
+        }
+
+        // Strip optional `:line` / `:line:col` numeric suffixes.
+        if let Some((head, tail)) = tok.split_once(':')
+            && !tail.is_empty()
+            && tail
+                .split(':')
+                .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+        {
+            tok = head;
+        }
+
+        while let Some(rest) = tok.strip_prefix("./") {
+            tok = rest;
+        }
+
+        if is_clean_workspace_file_candidate(tok)
+            && !candidates.iter().any(|existing| existing == tok)
+        {
+            candidates.push(tok.to_string());
+            if candidates.len() >= max_files {
+                break;
+            }
+        }
+    }
+    candidates
+}
+
+fn is_clean_workspace_file_candidate(tok: &str) -> bool {
+    if tok.is_empty()
+        || tok.starts_with('/')
+        || tok.starts_with('~')
+        || tok.contains("://")
+        || tok.contains('*')
+        || tok.contains('?')
+    {
+        return false;
+    }
+    if tok.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+
+    let lower = tok.to_ascii_lowercase();
+    if ["project:", "topic:", "external:", "agent:", "swarm:"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return false;
+    }
+
+    if crate::policy::is_credential_path(tok) {
+        return false;
+    }
+    let segments: Vec<&str> = lower.split('/').filter(|seg| !seg.is_empty()).collect();
+    if segments
+        .iter()
+        .any(|seg| *seg == ".env" || seg.starts_with(".env.") || *seg == ".ssh")
+    {
+        return false;
+    }
+    let file_name = segments.last().copied().unwrap_or("");
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name == "id_rsa"
+        || file_name.starts_with("id_rsa.")
+        || file_name.contains("credentials")
+        || file_name.ends_with(".pem")
+        || file_name.ends_with(".key")
+    {
+        return false;
+    }
+
+    if tok.contains('/') {
+        return !file_name.ends_with('.')
+            && file_name.contains('.')
+            && file_name.chars().any(|c| c.is_ascii_alphanumeric())
+            && tok.chars().any(|c| c.is_ascii_alphabetic());
+    }
+
+    const COMMON_EXTS: &[&str] = &[
+        ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".c", ".h", ".cpp", ".toml", ".json",
+        ".yaml", ".yml", ".md", ".sh", ".sql",
+    ];
+    COMMON_EXTS
+        .iter()
+        .any(|ext| lower.ends_with(ext) && tok.len() > ext.len())
+}
+
+/// Select the lean Micro-Bank-0 core coding tool subset for the epoch, or return `None` to keep
+/// the full 15-tool Bank-0 when shard/mount/eject/MCP/desktop/patch keywords appear.
+pub fn select_epoch_bank0_tools(
+    input: &DeciderInput,
+    decision: &RoutingDecision,
+) -> Option<Vec<&'static str>> {
+    let lower = input.user_text.to_ascii_lowercase();
+    let needs_full_bank0 = lower.contains("apply_patch")
+        || lower.contains("unified diff")
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| {
+                matches!(
+                    tok,
+                    "mount"
+                        | "mounts"
+                        | "mounted"
+                        | "mounting"
+                        | "unmount"
+                        | "unmounts"
+                        | "unmounted"
+                        | "unmounting"
+                        | "refresh"
+                        | "refreshes"
+                        | "refreshed"
+                        | "refreshing"
+                        | "eject"
+                        | "ejects"
+                        | "ejected"
+                        | "ejecting"
+                        | "mcp"
+                        | "deferred"
+                        | "window"
+                        | "windows"
+                        | "desktop"
+                        | "desktops"
+                        | "click"
+                        | "clicks"
+                        | "clicked"
+                        | "clicking"
+                )
+            });
+
+    if needs_full_bank0 {
+        return None;
+    }
+
+    let mut tools = vec![
+        "fs_read",
+        "fs_edit_hashline",
+        "fs_write",
+        "search_code",
+        "bash",
+        "shard_write",
+        "shard_recall",
+        "tool_search",
+    ];
+    if matches!(
+        decision.strategy,
+        ExecutionStrategy::DelegateExplore | ExecutionStrategy::DelegateSwarm
+    ) || lower.contains("subagent")
+    {
+        tools.push("subagent_spawn");
+    }
+
+    Some(tools)
+}
+
 fn is_path_like_token(tok: &str) -> bool {
     if tok.is_empty() || tok.starts_with("http://") || tok.starts_with("https://") {
         return false;
@@ -692,5 +887,95 @@ mod tests {
         assert_eq!(gated_low.model_tier, ModelTierChoice::Standard);
         assert_eq!(gated_low.strategy, ExecutionStrategy::BatchEditVerify);
         assert_eq!(gated_low.decided_by, DeciderTier::EpistemologicalGateTier3);
+    }
+
+    #[test]
+    fn extract_workspace_file_candidates_strips_and_filters() {
+        let text = "Inspect `repo_alpha/parser.py:12`, (\"src/lib.rs:42:5\"), Cargo.toml; \
+                    ignore https://example.com/app.rs, /etc/passwd, ~/notes.md, ../escape.rs, \
+                    src/*.rs, project:repo-1, topic:design.md, external:web.json, \
+                    .env, config/.env.local, .ssh/id_rsa, aws/credentials.json, certs/tls.pem, \
+                    keys/app.key, and/or, crates/agd-core, and repeat `repo_alpha/parser.py:99` \
+                    plus schema.sql.";
+
+        let got = extract_workspace_file_candidates(text, 10);
+        assert_eq!(
+            got,
+            vec![
+                "repo_alpha/parser.py".to_string(),
+                "src/lib.rs".to_string(),
+                "Cargo.toml".to_string(),
+                "schema.sql".to_string(),
+            ]
+        );
+
+        let capped = extract_workspace_file_candidates(text, 2);
+        assert_eq!(
+            capped,
+            vec!["repo_alpha/parser.py".to_string(), "src/lib.rs".to_string()]
+        );
+        assert!(extract_workspace_file_candidates("src/lib.rs", 0).is_empty());
+    }
+
+    #[test]
+    fn select_epoch_bank0_tools_returns_micro_set_or_none_on_keywords() {
+        let coding_input = base_input("fix the bug in src/amount.rs and run tests");
+        let batch_decision = RoutingDecision {
+            model_tier: ModelTierChoice::Fast,
+            strategy: ExecutionStrategy::BatchEditVerify,
+            mount_shards: Vec::new(),
+            activate_bank1_tools: Vec::new(),
+            confidence_bps: 8_500,
+            decided_by: DeciderTier::StaticTier1,
+            needs_tier2_probe: false,
+            rationale: "bugfix".to_string(),
+        };
+        let micro = select_epoch_bank0_tools(&coding_input, &batch_decision)
+            .expect("normal coding prompt should use micro bank0");
+        assert_eq!(
+            micro,
+            vec![
+                "fs_read",
+                "fs_edit_hashline",
+                "fs_write",
+                "search_code",
+                "bash",
+                "shard_write",
+                "shard_recall",
+                "tool_search",
+            ]
+        );
+
+        let mut explore_decision = batch_decision.clone();
+        explore_decision.strategy = ExecutionStrategy::DelegateExplore;
+        let with_subagent = select_epoch_bank0_tools(&coding_input, &explore_decision)
+            .expect("explore strategy should include subagent_spawn");
+        assert!(with_subagent.contains(&"subagent_spawn"));
+
+        let subagent_prompt = base_input("spawn a subagent to check parser.py");
+        let with_kw_subagent = select_epoch_bank0_tools(&subagent_prompt, &batch_decision)
+            .expect("explicit subagent keyword should include subagent_spawn");
+        assert!(with_kw_subagent.contains(&"subagent_spawn"));
+
+        for kw_prompt in [
+            "mount the project shard first",
+            "unmount topic:old",
+            "refresh mounted context",
+            "eject untrusted shard",
+            "call the mcp server",
+            "check deferred tools",
+            "focus the editor window",
+            "take a desktop screenshot",
+            "click the submit button",
+            "edit with apply_patch",
+            "apply this unified diff",
+        ] {
+            let input = base_input(kw_prompt);
+            assert_eq!(
+                select_epoch_bank0_tools(&input, &batch_decision),
+                None,
+                "expected full bank0 for prompt: {kw_prompt}"
+            );
+        }
     }
 }

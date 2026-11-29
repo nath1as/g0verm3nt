@@ -16,9 +16,10 @@
 //!   `swarm:<id>` shards.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agd_core::backend::{ContinuumBackend, MountRecord, RecallHit, StoredFact};
@@ -1181,6 +1182,284 @@ impl ToolDispatcher {
         }
     }
 
+    /// Execute a slice of [`ToolCall`]s, running contiguous parallel-read-safe core tool slices
+    /// (`>= 2` calls with `Allow` or `Sandbox` policy verdicts) concurrently via [`poll_all_futures`]
+    /// while preserving exact receipt/tool-log ordering and `poll_steer` checkpoints between segments.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_batch<B: ContinuumBackend>(
+        &self,
+        backend: &mut B,
+        owner_shard: &ShardId,
+        principal: &Principal,
+        role: Option<AgentRole>,
+        initial_taint: TaintLevel,
+        now_ms: u64,
+        receipt_seq: &mut u64,
+        tool_log_seq: &mut u64,
+        tool_calls: &[ToolCall],
+        poll_steer: &mut impl FnMut() -> Option<String>,
+    ) -> Result<BatchDispatchOutcome> {
+        let mut outcomes = Vec::with_capacity(tool_calls.len());
+        let mut running_taint = initial_taint;
+        let mut idx = 0;
+
+        while idx < tool_calls.len() {
+            if tool_calls.len() >= 2 && is_parallel_read_call(&tool_calls[idx]) {
+                let mut end = idx + 1;
+                while end < tool_calls.len() && is_parallel_read_call(&tool_calls[end]) {
+                    end += 1;
+                }
+                let slice = &tool_calls[idx..end];
+                if slice.len() >= 2
+                    && self.can_parallelize_slice(slice, principal, role, running_taint)
+                {
+                    let slice_outcomes = self
+                        .dispatch_parallel_core_slice(
+                            backend,
+                            owner_shard,
+                            principal,
+                            running_taint,
+                            now_ms,
+                            receipt_seq,
+                            tool_log_seq,
+                            slice,
+                        )
+                        .await?;
+                    for outcome in slice_outcomes {
+                        running_taint = running_taint.join(outcome.result.taint);
+                        outcomes.push(outcome);
+                    }
+                    idx = end;
+                    if let Some(steer_msg) = poll_steer() {
+                        push_cancelled_by_steer(&tool_calls[idx..], &mut outcomes);
+                        return Ok(BatchDispatchOutcome {
+                            outcomes,
+                            final_taint: running_taint,
+                            pending_steer: Some(steer_msg),
+                        });
+                    }
+                    continue;
+                }
+            }
+
+            let outcome = self
+                .dispatch_call(
+                    backend,
+                    owner_shard,
+                    principal,
+                    role,
+                    running_taint,
+                    now_ms,
+                    receipt_seq,
+                    tool_log_seq,
+                    &tool_calls[idx],
+                )
+                .await?;
+            running_taint = running_taint.join(outcome.result.taint);
+            outcomes.push(outcome);
+            idx += 1;
+
+            if let Some(steer_msg) = poll_steer() {
+                push_cancelled_by_steer(&tool_calls[idx..], &mut outcomes);
+                return Ok(BatchDispatchOutcome {
+                    outcomes,
+                    final_taint: running_taint,
+                    pending_steer: Some(steer_msg),
+                });
+            }
+        }
+
+        Ok(BatchDispatchOutcome {
+            outcomes,
+            final_taint: running_taint,
+            pending_steer: None,
+        })
+    }
+
+    fn can_parallelize_slice(
+        &self,
+        slice: &[ToolCall],
+        principal: &Principal,
+        role: Option<AgentRole>,
+        taint: TaintLevel,
+    ) -> bool {
+        for call in slice {
+            let Some(entry) = self.registry.core_entries.get(call.name.as_str()) else {
+                return false;
+            };
+            let (category, target) = classify_tool_invocation(
+                &call.name,
+                entry.category,
+                &entry.target_keys,
+                entry.classifier.as_deref(),
+                &call.arguments,
+            );
+            if let Some(r) = role
+                && r.check_tool(&call.name, category).is_err()
+            {
+                return false;
+            }
+            let req = PolicyRequest {
+                principal: principal.clone(),
+                taint,
+                tool: call.name.clone(),
+                category,
+                target,
+            };
+            if !matches!(
+                self.policy.evaluate(&req),
+                PolicyVerdict::Allow | PolicyVerdict::Sandbox(_)
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_parallel_core_slice<B: ContinuumBackend>(
+        &self,
+        backend: &mut B,
+        owner_shard: &ShardId,
+        principal: &Principal,
+        taint: TaintLevel,
+        now_ms: u64,
+        receipt_seq: &mut u64,
+        tool_log_seq: &mut u64,
+        slice: &[ToolCall],
+    ) -> Result<Vec<DispatchedToolOutcome>> {
+        let mut prepared = Vec::with_capacity(slice.len());
+        for call in slice {
+            let entry = self
+                .registry
+                .core_entries
+                .get(call.name.as_str())
+                .ok_or_else(|| EngineError::Tool {
+                    tool: call.name.clone(),
+                    message: format!("missing core tool entry '{}'", call.name),
+                })?;
+            let (category, target) = classify_tool_invocation(
+                &call.name,
+                entry.category,
+                &entry.target_keys,
+                entry.classifier.as_deref(),
+                &call.arguments,
+            );
+            let req = PolicyRequest {
+                principal: principal.clone(),
+                taint,
+                tool: call.name.clone(),
+                category,
+                target: target.clone(),
+            };
+            let sandbox = match self.policy.evaluate(&req) {
+                PolicyVerdict::Allow => None,
+                PolicyVerdict::Sandbox(profile) => Some(profile),
+                other => {
+                    return Err(EngineError::Tool {
+                        tool: call.name.clone(),
+                        message: format!("unexpected policy verdict in parallel batch: {other:?}"),
+                    });
+                }
+            };
+
+            let rseq = *receipt_seq;
+            *receipt_seq += 1;
+            let receipt_key = keys::receipt(rseq);
+            let receipt = ActionReceipt {
+                seq: rseq,
+                tool_call_id: call.id.clone(),
+                principal: principal.to_string(),
+                tool: call.name.clone(),
+                target,
+                taint,
+                status: ReceiptStatus::Planned { pgid: None },
+                timestamp_ms: now_ms,
+            };
+            let planned_bytes = serde_json::to_vec(&receipt)?;
+            backend.put_in_place(owner_shard, &receipt_key, Prop::Json, &planned_bytes)?;
+
+            prepared.push(PreparedParallelCall {
+                call,
+                executor: Arc::clone(&entry.executor),
+                ctx: ToolExecutionContext {
+                    principal: principal.clone(),
+                    taint,
+                    sandbox,
+                    tool_call_id: call.id.clone(),
+                },
+                receipt_key,
+                receipt,
+            });
+        }
+
+        let exec_results = {
+            let futs: Vec<EngineFuture<'_, Result<RawToolOutput>>> = prepared
+                .iter()
+                .map(|item| {
+                    item.executor
+                        .execute(&item.call.name, item.call.arguments.clone(), &item.ctx)
+                })
+                .collect();
+            poll_all_futures(futs).await
+        };
+
+        let mut raw_outputs = Vec::with_capacity(prepared.len());
+        let mut first_err: Option<EngineError> = None;
+        for (mut item, exec_res) in prepared.into_iter().zip(exec_results) {
+            match exec_res {
+                Ok(out) => {
+                    item.receipt.status = ReceiptStatus::Observed {
+                        exit_code: out.exit_code,
+                    };
+                    let obs_bytes = serde_json::to_vec(&item.receipt)?;
+                    backend.put_in_place(owner_shard, &item.receipt_key, Prop::Json, &obs_bytes)?;
+                    raw_outputs.push((item.call.id.clone(), out));
+                }
+                Err(err) => {
+                    item.receipt.status = ReceiptStatus::Indeterminate {
+                        reason: err.to_string(),
+                    };
+                    let ind_bytes = serde_json::to_vec(&item.receipt)?;
+                    backend.put_in_place(owner_shard, &item.receipt_key, Prop::Json, &ind_bytes)?;
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+
+        let mut outcomes = Vec::with_capacity(raw_outputs.len());
+        for (tool_call_id, raw) in raw_outputs {
+            let redacted = self.redactor.redact(&raw.content);
+            let tseq = *tool_log_seq;
+            *tool_log_seq += 1;
+            let tool_key = format!("tools/{tseq:020}");
+            backend.append(owner_shard, &tool_key, Prop::Raw, redacted.text.as_bytes())?;
+
+            let elided = elide_tool_output(&redacted.text, raw.exit_code, &self.elision);
+            let mut notices = Vec::with_capacity(raw.notices.len());
+            for notice in &raw.notices {
+                notices.push(self.redactor.redact(notice).text);
+            }
+            outcomes.push(DispatchedToolOutcome {
+                result: ToolResult {
+                    tool_call_id,
+                    content: elided.content,
+                    is_error: raw.is_error,
+                    taint: raw.taint,
+                },
+                notices,
+                unmount_tombstone: None,
+                security_ejection_pending: false,
+            });
+        }
+        Ok(outcomes)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_call_deferred<B: ContinuumBackend>(
         &self,
@@ -1805,6 +2084,7 @@ impl ToolDispatcher {
 }
 
 /// Output of a single dispatched tool call along with any post-tool notices or rebase signals.
+#[derive(Debug, Clone)]
 pub struct DispatchedToolOutcome {
     pub result: ToolResult,
     pub notices: Vec<String>,
@@ -1938,6 +2218,76 @@ fn parse_prop(raw: &str) -> Prop {
     }
 }
 
+/// Result of dispatching a full step batch of [`ToolCall`]s.
+#[derive(Debug, Clone)]
+pub struct BatchDispatchOutcome {
+    pub outcomes: Vec<DispatchedToolOutcome>,
+    pub final_taint: TaintLevel,
+    pub pending_steer: Option<String>,
+}
+
+struct PreparedParallelCall<'a> {
+    call: &'a ToolCall,
+    executor: Arc<dyn ToolExecutor>,
+    ctx: ToolExecutionContext,
+    receipt_key: String,
+    receipt: ActionReceipt,
+}
+
+fn is_parallel_read_call(call: &ToolCall) -> bool {
+    match call.name.as_str() {
+        "fs_read" | "search_code" | "shard_recall" => true,
+        "subagent_spawn" => call
+            .arguments
+            .get("role")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .is_some_and(|r| matches!(r.as_str(), "explore" | "plan")),
+        _ => false,
+    }
+}
+
+fn push_cancelled_by_steer(remaining: &[ToolCall], outcomes: &mut Vec<DispatchedToolOutcome>) {
+    for call in remaining {
+        outcomes.push(DispatchedToolOutcome::from_result(ToolResult {
+            tool_call_id: call.id.clone(),
+            content: "[cancelled_by_steer]".to_string(),
+            is_error: true,
+            taint: TaintLevel::TrustedUser,
+        }));
+    }
+}
+
+async fn poll_all_futures<'a, T>(mut futs: Vec<EngineFuture<'a, T>>) -> Vec<T> {
+    let mut results: Vec<Option<T>> = (0..futs.len()).map(|_| None).collect();
+    poll_fn(|cx| {
+        let mut any_pending = false;
+        for (idx, fut) in futs.iter_mut().enumerate() {
+            if results[idx].is_some() {
+                continue;
+            }
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(val) => {
+                    results[idx] = Some(val);
+                }
+                Poll::Pending => {
+                    any_pending = true;
+                }
+            }
+        }
+        if any_pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+    results
+        .into_iter()
+        .map(|opt| opt.expect("all futures resolved"))
+        .collect()
+}
+
 /// Persisted epoch metadata stored under `harness/epoch_state` (outside Tier 0/1/2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct EpochState {
@@ -1955,6 +2305,8 @@ struct EpochState {
     wake_pending: bool,
     focus_switched: bool,
     clean_requested: bool,
+    #[serde(default)]
+    epoch_bank0_tools: Option<Vec<String>>,
 }
 
 impl Default for EpochState {
@@ -1974,6 +2326,7 @@ impl Default for EpochState {
             wake_pending: false,
             focus_switched: false,
             clean_requested: false,
+            epoch_bank0_tools: None,
         }
     }
 }
@@ -2041,6 +2394,7 @@ pub struct TurnRequest {
     pub images: Vec<ImageAttachment>,
     pub now_ms: Option<u64>,
     pub event_tx: Option<mpsc::UnboundedSender<StreamEvent>>,
+    pub allowed_bank0_tools: Option<Vec<String>>,
 }
 
 impl TurnRequest {
@@ -2053,6 +2407,7 @@ impl TurnRequest {
             images: Vec::new(),
             now_ms: None,
             event_tx: None,
+            allowed_bank0_tools: None,
         }
     }
 
@@ -2078,6 +2433,11 @@ impl TurnRequest {
 
     pub fn with_event_tx(mut self, tx: mpsc::UnboundedSender<StreamEvent>) -> Self {
         self.event_tx = Some(tx);
+        self
+    }
+
+    pub fn with_allowed_bank0_tools(mut self, names: Vec<String>) -> Self {
+        self.allowed_bank0_tools = Some(names);
         self
     }
 }
@@ -2219,6 +2579,7 @@ impl TurnEngine {
             extra_tier0: Vec::new(),
             generate_options: self.config.generate_options.clone(),
             event_tx: req.event_tx,
+            allowed_bank0_tools: req.allowed_bank0_tools,
         };
 
         execute_turn_loop(
@@ -2262,6 +2623,7 @@ impl TurnEngine {
                 images: Vec::new(),
                 now_ms: now_ms.map(|t| t + 1),
                 event_tx,
+                allowed_bank0_tools: None,
             };
         }
         Ok(reports)
@@ -2302,6 +2664,105 @@ struct TurnLoopParams {
     extra_tier0: Vec<(String, String)>,
     generate_options: GenerateOptions,
     event_tx: Option<mpsc::UnboundedSender<StreamEvent>>,
+    allowed_bank0_tools: Option<Vec<String>>,
+}
+
+fn apply_bank0_filter(base: Vec<ToolDef>, allow: Option<&[String]>) -> Vec<ToolDef> {
+    let Some(allow_names) = allow else {
+        return base;
+    };
+    if allow_names.is_empty() {
+        return base;
+    }
+    let filtered: Vec<ToolDef> = base
+        .iter()
+        .filter(|def| allow_names.iter().any(|name| name == &def.name))
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        base
+    } else {
+        filtered
+    }
+}
+
+fn extract_and_strip_commit_if_ok(blocks: &mut Vec<ContentBlock>) -> Option<String> {
+    let mut extracted: Option<String> = None;
+    blocks.retain(|block| {
+        if let ContentBlock::Text { text } = block {
+            let trimmed = text.trim();
+            if let Some(rest) = trimmed.strip_prefix("<agd_commit_if_ok>")
+                && let Some(inner) = rest.strip_suffix("</agd_commit_if_ok>")
+            {
+                let summary = inner.trim();
+                if !summary.is_empty() {
+                    extracted = Some(summary.to_string());
+                }
+                return false;
+            }
+        }
+        true
+    });
+    extracted
+}
+
+fn can_commit_if_ok(
+    tool_calls: &[ToolCall],
+    step_results: &[ToolResult],
+    steered: bool,
+    security_ejection_pending: bool,
+) -> bool {
+    if steered || security_ejection_pending || tool_calls.is_empty() {
+        return false;
+    }
+    if step_results.len() != tool_calls.len() {
+        return false;
+    }
+    if step_results.iter().any(|tr| tr.is_error) {
+        return false;
+    }
+    if step_results.iter().any(|tr| {
+        tr.content.contains("[verify_cmd exit=") && !tr.content.contains("[verify_cmd exit=0]")
+    }) {
+        return false;
+    }
+
+    let mut has_code_edit = false;
+    let mut has_verified_edit = false;
+    for call in tool_calls {
+        let eligible = matches!(
+            call.name.as_str(),
+            "fs_edit_hashline"
+                | "fs_write"
+                | "apply_patch"
+                | "shard_write"
+                | "shard_mount"
+                | "shard_unmount"
+                | "shard_refresh"
+                | "context_eject"
+                | "intention_set"
+                | "intention_cancel"
+        );
+        if !eligible {
+            return false;
+        }
+        if matches!(
+            call.name.as_str(),
+            "fs_edit_hashline" | "fs_write" | "apply_patch"
+        ) {
+            has_code_edit = true;
+            if call
+                .arguments
+                .get("verify_cmd")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                has_verified_edit = true;
+            }
+        }
+    }
+
+    !has_code_edit || has_verified_edit
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2319,10 +2780,18 @@ async fn execute_turn_loop<B: ContinuumBackend>(
     let (_, target_model) = router.resolve_alias(&params.model_alias)?;
     let cache_spec = ProviderCacheSpec::for_model(&target_model);
     let supports_vision = config.supports_vision.unwrap_or(cache_spec.supports_vision);
-    let frozen_tools = dispatcher.frozen_tools_for_role(params.agent_role);
-    let frozen_tools_count = frozen_tools.len();
+    let base_frozen_tools = dispatcher.frozen_tools_for_role(params.agent_role);
 
     let mut epoch_state = load_epoch_state(backend, &params.owner_shard)?;
+    if let Some(allow) = &params.allowed_bank0_tools
+        && epoch_state.epoch_bank0_tools.is_none()
+        && load_tier2_exchanges(backend, &params.owner_shard)?.is_empty()
+    {
+        epoch_state.epoch_bank0_tools = Some(allow.clone());
+    }
+    let mut frozen_tools =
+        apply_bank0_filter(base_frozen_tools.clone(), epoch_state.epoch_bank0_tools.as_deref());
+    let mut frozen_tools_count = frozen_tools.len();
     let turn_now_ms = params.now_ms.unwrap_or_else(current_time_ms);
     let seq = epoch_state.next_stream_seq;
     epoch_state.next_stream_seq += 1;
@@ -2401,6 +2870,14 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                 config,
                 diff_tracker.as_deref_mut(),
             )?;
+            if let Some(allow) = &params.allowed_bank0_tools {
+                epoch_state.epoch_bank0_tools = Some(allow.clone());
+            }
+            frozen_tools = apply_bank0_filter(
+                base_frozen_tools.clone(),
+                epoch_state.epoch_bank0_tools.as_deref(),
+            );
+            frozen_tools_count = frozen_tools.len();
             rebased_trigger = Some(trigger);
             mat_input = build_materialize_input(
                 backend,
@@ -2567,21 +3044,13 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             }
         };
 
-        let Some(response) = response else {
+        let Some(mut response) = response else {
             // Wall-time budget exhausted while awaiting provider stream.
             break;
         };
 
         total_usage.accumulate(&response.usage);
         total_tokens_used = total_tokens_used.saturating_add(response.usage.total_tokens());
-
-        for block in &response.blocks {
-            if let ContentBlock::Text { text } = block
-                && !text.is_empty()
-            {
-                final_text = text.clone();
-            }
-        }
 
         let tool_calls: Vec<ToolCall> = response
             .blocks
@@ -2593,6 +3062,13 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             .collect();
 
         if tool_calls.is_empty() {
+            for block in &response.blocks {
+                if let ContentBlock::Text { text } = block
+                    && !text.is_empty()
+                {
+                    final_text = text.clone();
+                }
+            }
             current_exchange.steps.push(AssistantStep {
                 model: target_model.clone(),
                 blocks: response.blocks,
@@ -2601,6 +3077,16 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             });
             current_exchange.outcome = TurnOutcome::Completed;
             break;
+        }
+
+        let commit_if_ok = extract_and_strip_commit_if_ok(&mut response.blocks);
+        final_text.clear();
+        for block in &response.blocks {
+            if let ContentBlock::Text { text } = block
+                && !text.is_empty()
+            {
+                final_text = text.clone();
+            }
         }
 
         // Assistant emitted ToolUse calls: pin model across the open tool loop.
@@ -2632,28 +3118,25 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             break;
         }
 
-        let mut step_results = Vec::with_capacity(tool_calls.len());
+        let batch = dispatcher
+            .dispatch_batch(
+                backend,
+                &params.owner_shard,
+                &params.principal,
+                params.agent_role,
+                plan.effective_taint,
+                turn_now_ms,
+                &mut epoch_state.next_receipt_seq,
+                &mut epoch_state.next_tool_log_seq,
+                &tool_calls,
+                poll_steer,
+            )
+            .await?;
+
+        last_effective_taint = batch.final_taint;
+        let mut step_results = Vec::with_capacity(batch.outcomes.len());
         let mut step_notices = Vec::new();
-        let mut running_taint = plan.effective_taint;
-        let mut steered = false;
-
-        for (idx, call) in tool_calls.iter().enumerate() {
-            let outcome = dispatcher
-                .dispatch_call(
-                    backend,
-                    &params.owner_shard,
-                    &params.principal,
-                    params.agent_role,
-                    running_taint,
-                    turn_now_ms,
-                    &mut epoch_state.next_receipt_seq,
-                    &mut epoch_state.next_tool_log_seq,
-                    call,
-                )
-                .await?;
-
-            running_taint = running_taint.join(outcome.result.taint);
-            last_effective_taint = running_taint;
+        for outcome in batch.outcomes {
             step_results.push(outcome.result);
             step_notices.extend(outcome.notices);
             if let Some(tomb) = outcome.unmount_tombstone {
@@ -2662,20 +3145,42 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             if outcome.security_ejection_pending {
                 epoch_state.security_ejection_pending = true;
             }
+        }
+        let steered = batch.pending_steer.is_some();
+        if let Some(steer_msg) = batch.pending_steer {
+            pending_steer = Some(steer_msg);
+        }
 
-            if let Some(steer_msg) = poll_steer() {
-                for remaining in &tool_calls[idx + 1..] {
-                    step_results.push(ToolResult {
-                        tool_call_id: remaining.id.clone(),
-                        content: "[cancelled_by_steer]".to_string(),
-                        is_error: true,
-                        taint: TaintLevel::TrustedUser,
-                    });
-                }
-                pending_steer = Some(steer_msg);
-                steered = true;
-                break;
+        if let Some(summary) = commit_if_ok
+            && can_commit_if_ok(
+                &tool_calls,
+                &step_results,
+                steered,
+                epoch_state.security_ejection_pending,
+            )
+        {
+            current_exchange.steps.push(AssistantStep {
+                model: target_model.clone(),
+                blocks: response.blocks,
+                tool_results: step_results,
+                post_tool_notices: step_notices,
+            });
+            if let Some(tx) = &params.event_tx {
+                let _ = tx.send(StreamEvent::TextDelta {
+                    text: summary.clone(),
+                });
             }
+            current_exchange.steps.push(AssistantStep {
+                model: target_model.clone(),
+                blocks: vec![ContentBlock::Text {
+                    text: summary.clone(),
+                }],
+                tool_results: Vec::new(),
+                post_tool_notices: Vec::new(),
+            });
+            final_text = summary;
+            current_exchange.outcome = TurnOutcome::Completed;
+            break;
         }
 
         current_exchange.steps.push(AssistantStep {
@@ -2956,6 +3461,7 @@ fn rebase_epoch<B: ContinuumBackend>(
     epoch_state.wake_pending = false;
     epoch_state.focus_switched = false;
     epoch_state.clean_requested = false;
+    epoch_state.epoch_bank0_tools = None;
     if let Some(tracker) = diff_tracker {
         tracker.reset_epoch();
     }
@@ -3434,11 +3940,22 @@ pub async fn spawn_subagent<B: ContinuumBackend>(
     );
     if spec.role == AgentRole::Explore {
         role_instruction.push_str(
-            " Batch ALL needed fs_read/search_code calls together in step 1, then return a concise final answer immediately in step 2 without extra tool calls.",
+            " If <pre_hydrated_files> already answers the task, reply immediately in step 1 with ZERO tool calls; otherwise batch ALL needed fs_read/search_code calls together in step 1, then return a concise final answer immediately in step 2 without extra tool calls.",
         );
     }
     let mut extra_tier0 = vec![("subagent_role".to_string(), role_instruction)];
     extra_tier0.extend(spec.tier0_core.clone());
+
+    let mut generate_options = spec
+        .generate_options
+        .unwrap_or_else(|| config.generate_options.clone());
+    if spec.role == AgentRole::Explore {
+        generate_options.max_output_tokens = if generate_options.max_output_tokens == 0 {
+            320
+        } else {
+            generate_options.max_output_tokens.min(320)
+        };
+    }
 
     let params = TurnLoopParams {
         owner_shard: agent_shard.clone(),
@@ -3454,10 +3971,9 @@ pub async fn spawn_subagent<B: ContinuumBackend>(
         budget: spec.budget,
         shard_prefix_filters: prefix_filters,
         extra_tier0,
-        generate_options: spec
-            .generate_options
-            .unwrap_or_else(|| config.generate_options.clone()),
+        generate_options,
         event_tx: None,
+        allowed_bank0_tools: None,
     };
 
     let mut no_steer = || None;
@@ -5222,5 +5738,391 @@ mod tests {
             orig_ex1.steps[0].tool_results[0].content,
             "1:abc | pub fn old_fn() {}\n"
         );
+    }
+
+    fn sse_text_and_tool_call_response(
+        text: &str,
+        call_id: &str,
+        tool_name: &str,
+        args: Value,
+    ) -> Vec<String> {
+        let escaped_text = serde_json::to_string(text).unwrap();
+        let tool_block = json!({
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {
+                "type": "tool_use",
+                "id": call_id,
+                "name": tool_name,
+                "input": args
+            }
+        });
+        vec![
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_combo\",\"model\":\"claude-sonnet-4-6\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":60,\"cache_read_input_tokens\":30,\"cache_creation_input_tokens\":0,\"output_tokens\":0}}}\n\n".to_string(),
+            format!(
+                "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":{escaped_text}}}}}\n\n"
+            ),
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n".to_string(),
+            format!("event: content_block_start\ndata: {tool_block}\n\n"),
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n".to_string(),
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":25}}\n\n".to_string(),
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(),
+        ]
+    }
+
+    #[tokio::test]
+    async fn commit_if_ok_commits_on_verify_exit_zero_and_loops_on_exit_one() {
+        let mut registry = ToolRegistry::new();
+        registry.register_core_tool(
+            CoreToolSpec::new(
+                ToolDef {
+                    name: "fs_edit_hashline".into(),
+                    description: "Mock edit tool".into(),
+                    input_schema: json!({ "type": "object" }),
+                },
+                ActionCategory::WorktreeEdit,
+                Arc::new(FnToolExecutor(
+                    |_tool: String, args: Value, _ctx: ToolExecutionContext| async move {
+                        let cmd = args
+                            .get("verify_cmd")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if cmd == "pass" {
+                            Ok(RawToolOutput::ok(
+                                "applied 1 hashline edit(s) to src/lib.rs\n[verify_cmd exit=0]\nOK",
+                            ))
+                        } else {
+                            Ok(RawToolOutput::ok(
+                                "applied 1 hashline edit(s) to src/lib.rs\n[verify_cmd exit=1]\nFAIL",
+                            ))
+                        }
+                    },
+                )),
+            )
+            .with_target_keys(["path"]),
+        );
+
+        let policy_allow = PolicyConfig {
+            rules: vec![agd_core::policy::PolicyRule {
+                principal: "*".into(),
+                tool: "*".into(),
+                target: "*".into(),
+                min_taint: None,
+                categories: None,
+                verdict: agd_core::policy::RuleVerdict::Allow,
+            }],
+            desktop_allowlist: agd_core::policy::DesktopAllowlist::default(),
+        };
+
+        // Case A: verify_cmd exits 0 -> commits in 1 LLM call, strips <agd_commit_if_ok> tag.
+        let transport_ok = Arc::new(MockTransport::new());
+        transport_ok.push_sse_chunks(sse_text_and_tool_call_response(
+            "<agd_commit_if_ok>Patched lib.rs and tests pass.</agd_commit_if_ok>",
+            "tc_ok",
+            "fs_edit_hashline",
+            json!({ "path": "src/lib.rs", "verify_cmd": "pass" }),
+        ));
+        let mut engine_ok = TurnEngine::new(
+            anthropic_router(Arc::clone(&transport_ok)),
+            registry,
+            policy_allow.clone(),
+            SecretRedactor::new(&[]),
+            ElisionConfig::default(),
+        );
+        let mut backend_ok = InMemoryBackend::new();
+        let report_ok = engine_ok
+            .run_turn(
+                &mut backend_ok,
+                TurnRequest::new("sonnet", "patch lib.rs").with_now_ms(10_000),
+                || None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(report_ok.outcome, TurnOutcome::Completed);
+        assert_eq!(report_ok.final_text, "Patched lib.rs and tests pass.");
+        assert_eq!(report_ok.steps_executed, 2);
+        assert_eq!(engine_ok.router.ledger().lock().unwrap().call_count(), 1);
+        let step0_json = serde_json::to_string(&report_ok.exchange.steps[0]).unwrap();
+        assert!(!step0_json.contains("<agd_commit_if_ok>"));
+
+        // Case B: verify_cmd exits 1 -> discards summary, strips tag, loops to LLM step 2.
+        let mut registry_b = ToolRegistry::new();
+        registry_b.register_core_tool(
+            CoreToolSpec::new(
+                ToolDef {
+                    name: "fs_edit_hashline".into(),
+                    description: "Mock edit tool".into(),
+                    input_schema: json!({ "type": "object" }),
+                },
+                ActionCategory::WorktreeEdit,
+                Arc::new(FnToolExecutor(
+                    |_tool: String, _args: Value, _ctx: ToolExecutionContext| async move {
+                        Ok(RawToolOutput::ok(
+                            "applied 1 hashline edit(s) to src/lib.rs\n[verify_cmd exit=1]\nFAIL",
+                        ))
+                    },
+                )),
+            )
+            .with_target_keys(["path"]),
+        );
+        let transport_fail = Arc::new(MockTransport::new());
+        transport_fail.push_sse_chunks(sse_text_and_tool_call_response(
+            "<agd_commit_if_ok>Premature summary</agd_commit_if_ok>",
+            "tc_fail",
+            "fs_edit_hashline",
+            json!({ "path": "src/lib.rs", "verify_cmd": "fail" }),
+        ));
+        transport_fail.push_sse_chunks(sse_text_response("Observed verify failure; fixed."));
+        let mut engine_fail = TurnEngine::new(
+            anthropic_router(Arc::clone(&transport_fail)),
+            registry_b,
+            policy_allow.clone(),
+            SecretRedactor::new(&[]),
+            ElisionConfig::default(),
+        );
+        let mut backend_fail = InMemoryBackend::new();
+        let report_fail = engine_fail
+            .run_turn(
+                &mut backend_fail,
+                TurnRequest::new("sonnet", "patch lib.rs").with_now_ms(20_000),
+                || None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(report_fail.outcome, TurnOutcome::Completed);
+        assert_eq!(report_fail.final_text, "Observed verify failure; fixed.");
+        assert_eq!(engine_fail.router.ledger().lock().unwrap().call_count(), 2);
+        let stored_fail = serde_json::to_string(&report_fail.exchange).unwrap();
+        assert!(!stored_fail.contains("<agd_commit_if_ok>"));
+        assert!(!stored_fail.contains("Premature summary"));
+
+        // Case C: soundness gate rejects unverified code edits and non-effector reads.
+        assert!(!can_commit_if_ok(
+            &[ToolCall {
+                id: "1".into(),
+                name: "fs_edit_hashline".into(),
+                arguments: json!({ "path": "src/lib.rs" }),
+            }],
+            &[ToolResult {
+                tool_call_id: "1".into(),
+                content: "applied".into(),
+                is_error: false,
+                taint: TaintLevel::LocalRepo,
+            }],
+            false,
+            false,
+        ));
+        assert!(!can_commit_if_ok(
+            &[ToolCall {
+                id: "2".into(),
+                name: "fs_read".into(),
+                arguments: json!({ "path": "src/lib.rs" }),
+            }],
+            &[ToolResult {
+                tool_call_id: "2".into(),
+                content: "1:abcd | x".into(),
+                is_error: false,
+                taint: TaintLevel::LocalRepo,
+            }],
+            false,
+            false,
+        ));
+    }
+
+    #[tokio::test]
+    async fn dispatch_batch_runs_parallel_read_slice_concurrently() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let barrier_c = Arc::clone(&barrier);
+        let mut registry = ToolRegistry::new();
+        registry.register_core_tool(
+            CoreToolSpec::new(
+                ToolDef {
+                    name: "fs_read".into(),
+                    description: "Mock read".into(),
+                    input_schema: json!({ "type": "object" }),
+                },
+                ActionCategory::Read,
+                Arc::new(FnToolExecutor(
+                    move |_tool: String, args: Value, _ctx: ToolExecutionContext| {
+                        let b = Arc::clone(&barrier_c);
+                        async move {
+                            // A 2-party barrier only resolves if both fs_read calls are polled concurrently!
+                            b.wait().await;
+                            let path = args["path"].as_str().unwrap_or("");
+                            Ok(
+                                RawToolOutput::ok(format!("read:{path}"))
+                                    .with_taint(TaintLevel::LocalRepo),
+                            )
+                        }
+                    },
+                )),
+            )
+            .with_target_keys(["path"]),
+        );
+        registry.register_core_tool(
+            CoreToolSpec::new(
+                ToolDef {
+                    name: "fs_write".into(),
+                    description: "Mock write".into(),
+                    input_schema: json!({ "type": "object" }),
+                },
+                ActionCategory::WorktreeEdit,
+                Arc::new(FnToolExecutor(
+                    |_tool: String, args: Value, _ctx: ToolExecutionContext| async move {
+                        let path = args["path"].as_str().unwrap_or("");
+                        Ok(RawToolOutput::ok(format!("wrote:{path}")))
+                    },
+                )),
+            )
+            .with_target_keys(["path"]),
+        );
+
+        let policy_allow = PolicyConfig {
+            rules: vec![agd_core::policy::PolicyRule {
+                principal: "*".into(),
+                tool: "*".into(),
+                target: "*".into(),
+                min_taint: None,
+                categories: None,
+                verdict: agd_core::policy::RuleVerdict::Allow,
+            }],
+            desktop_allowlist: agd_core::policy::DesktopAllowlist::default(),
+        };
+        let dispatcher = ToolDispatcher::new(
+            registry,
+            policy_allow,
+            SecretRedactor::new(&[]),
+            ElisionConfig::default(),
+        );
+        let mut backend = InMemoryBackend::new();
+        let mut receipt_seq = 1;
+        let mut tool_log_seq = 1;
+        let calls = vec![
+            ToolCall {
+                id: "r1".into(),
+                name: "fs_read".into(),
+                arguments: json!({ "path": "a.rs" }),
+            },
+            ToolCall {
+                id: "r2".into(),
+                name: "fs_read".into(),
+                arguments: json!({ "path": "b.rs" }),
+            },
+            ToolCall {
+                id: "w1".into(),
+                name: "fs_write".into(),
+                arguments: json!({ "path": "c.rs", "content": "ok" }),
+            },
+        ];
+
+        let batch = tokio::time::timeout(
+            Duration::from_secs(3),
+            dispatcher.dispatch_batch(
+                &mut backend,
+                &ShardId::Continuum,
+                &Principal::Continuum,
+                None,
+                TaintLevel::TrustedUser,
+                1_000,
+                &mut receipt_seq,
+                &mut tool_log_seq,
+                &calls,
+                &mut || None,
+            ),
+        )
+        .await
+        .expect("parallel reads must not deadlock")
+        .unwrap();
+
+        assert_eq!(batch.outcomes.len(), 3);
+        assert_eq!(batch.outcomes[0].result.tool_call_id, "r1");
+        assert_eq!(batch.outcomes[0].result.content, "read:a.rs");
+        assert_eq!(batch.outcomes[1].result.tool_call_id, "r2");
+        assert_eq!(batch.outcomes[1].result.content, "read:b.rs");
+        assert_eq!(batch.outcomes[2].result.tool_call_id, "w1");
+        assert_eq!(batch.outcomes[2].result.content, "wrote:c.rs");
+        assert_eq!(receipt_seq, 4);
+        assert_eq!(tool_log_seq, 4);
+        assert_eq!(batch.final_taint, TaintLevel::LocalRepo);
+    }
+
+    #[tokio::test]
+    async fn epoch_bank0_tools_freezes_subset_per_epoch_and_dispatches_unadvertised_core() {
+        let mut registry = ToolRegistry::new();
+        for (name, cat) in [
+            ("fs_read", ActionCategory::Read),
+            ("fs_write", ActionCategory::WorktreeEdit),
+        ] {
+            registry.register_core_tool(
+                CoreToolSpec::new(
+                    ToolDef {
+                        name: name.into(),
+                        description: format!("Tool {name}"),
+                        input_schema: json!({ "type": "object" }),
+                    },
+                    cat,
+                    Arc::new(FnToolExecutor(
+                        move |tool: String, _args: Value, _ctx: ToolExecutionContext| async move {
+                            Ok(RawToolOutput::ok(format!("ran:{tool}")))
+                        },
+                    )),
+                )
+                .with_target_keys(["path"]),
+            );
+        }
+
+        let transport = Arc::new(MockTransport::new());
+        transport.push_sse_chunks(sse_tool_calls_response(&[(
+            "tc_unadv",
+            "fs_write",
+            json!({ "path": "out.txt" }),
+        )]));
+        transport.push_sse_chunks(sse_text_response("Turn 1 done."));
+        transport.push_sse_chunks(sse_text_response("Turn 2 done."));
+
+        let policy_allow = PolicyConfig {
+            rules: vec![agd_core::policy::PolicyRule {
+                principal: "*".into(),
+                tool: "*".into(),
+                target: "*".into(),
+                min_taint: None,
+                categories: None,
+                verdict: agd_core::policy::RuleVerdict::Allow,
+            }],
+            desktop_allowlist: agd_core::policy::DesktopAllowlist::default(),
+        };
+        let mut engine = TurnEngine::new(
+            anthropic_router(Arc::clone(&transport)),
+            registry,
+            policy_allow,
+            SecretRedactor::new(&[]),
+            ElisionConfig::default(),
+        );
+        let mut backend = InMemoryBackend::new();
+
+        let r1 = engine
+            .run_turn(
+                &mut backend,
+                TurnRequest::new("sonnet", "turn 1")
+                    .with_now_ms(10_000)
+                    .with_allowed_bank0_tools(vec!["fs_read".into()]),
+                || None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.frozen_tools_count, 1);
+        assert_eq!(r1.exchange.steps[0].tool_results[0].content, "ran:fs_write");
+
+        let r2 = engine
+            .run_turn(
+                &mut backend,
+                TurnRequest::new("sonnet", "turn 2").with_now_ms(11_000),
+                || None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.frozen_tools_count, 1);
     }
 }

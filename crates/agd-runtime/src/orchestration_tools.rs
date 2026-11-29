@@ -195,6 +195,7 @@ pub struct OrchestrationToolSuite<B: ContinuumBackend + Send + 'static> {
     worktree_manager: Option<WorktreeManager>,
     worktree_root: Option<PathBuf>,
     escalation_sink: Option<EscalationSink>,
+    builtin_tools: Option<Arc<BuiltInToolSuite<B>>>,
     receipt_seq: Arc<AtomicU64>,
     next_id_seq: Arc<AtomicU64>,
 }
@@ -220,6 +221,7 @@ impl<B: ContinuumBackend + Send + 'static> Clone for OrchestrationToolSuite<B> {
             worktree_manager: self.worktree_manager.clone(),
             worktree_root: self.worktree_root.clone(),
             escalation_sink: self.escalation_sink.clone(),
+            builtin_tools: self.builtin_tools.clone(),
             receipt_seq: Arc::clone(&self.receipt_seq),
             next_id_seq: Arc::clone(&self.next_id_seq),
         }
@@ -236,6 +238,7 @@ impl<B: ContinuumBackend + Send + 'static> fmt::Debug for OrchestrationToolSuite
             .field("has_worktree_manager", &self.worktree_manager.is_some())
             .field("worktree_root", &self.worktree_root)
             .field("has_escalation_sink", &self.escalation_sink.is_some())
+            .field("has_builtin_tools", &self.builtin_tools.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -269,6 +272,7 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             worktree_manager: Some(WorktreeManager::new()),
             worktree_root: None,
             escalation_sink: None,
+            builtin_tools: None,
             receipt_seq: Arc::new(AtomicU64::new(1)),
             next_id_seq: Arc::new(AtomicU64::new(1)),
         }
@@ -346,6 +350,11 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
 
     pub fn with_escalation_sink(mut self, sink: EscalationSink) -> Self {
         self.escalation_sink = Some(sink);
+        self
+    }
+
+    pub fn with_builtin_tools(mut self, suite: Arc<BuiltInToolSuite<B>>) -> Self {
+        self.builtin_tools = Some(suite);
         self
     }
 
@@ -579,7 +588,7 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             "time": time,
             "bytes": parsed.content.len(),
         });
-        let text = serde_json::to_string_pretty(&payload)?;
+        let text = serde_json::to_string(&payload)?;
         Ok(RawToolOutput::ok(text))
     }
 
@@ -647,7 +656,7 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             "scheduled": true,
             "intention": intention,
         });
-        let text = serde_json::to_string_pretty(&payload)?;
+        let text = serde_json::to_string(&payload)?;
         Ok(RawToolOutput::ok(text))
     }
 
@@ -660,7 +669,7 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             "count": intentions.len(),
             "intentions": intentions,
         });
-        let text = serde_json::to_string_pretty(&payload)?;
+        let text = serde_json::to_string(&payload)?;
         Ok(RawToolOutput::ok(text))
     }
 
@@ -695,7 +704,7 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             "id": id,
             "removed": removed,
         });
-        let text = serde_json::to_string_pretty(&payload)?;
+        let text = serde_json::to_string(&payload)?;
         Ok(RawToolOutput::ok(text))
     }
 
@@ -782,6 +791,21 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             .with_parent_shard(ShardId::Continuum);
         for cut in shard_cuts {
             spec = spec.with_shard_cut(cut);
+        }
+
+        if matches!(
+            role,
+            AgentRole::Explore | AgentRole::Plan | AgentRole::Verifier
+        ) && let Some(suite) = &self.builtin_tools
+        {
+            let paths = extract_simple_paths(&spec.task, 3);
+            if !paths.is_empty()
+                && let Some(hydrated) = suite
+                    .prehydrate_paths(&paths, &self.policy, &role.principal(), ctx.taint, 8_192)
+                    .await
+            {
+                spec.task = format!("{hydrated}\n\n{}", spec.task);
+            }
         }
 
         if role == AgentRole::Coder {
@@ -1836,6 +1860,38 @@ fn validate_semantic_key(key: &str) -> std::result::Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn extract_simple_paths(text: &str, max_paths: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.split_whitespace() {
+        let token = raw
+            .trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | ':'))
+            .trim_end_matches('.');
+        if token.is_empty()
+            || token.starts_with('/')
+            || token.starts_with('~')
+            || token.starts_with('-')
+            || token.contains("://")
+            || token.contains("..")
+            || !token
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
+        {
+            continue;
+        }
+        let has_slash = token.contains('/') && !token.ends_with('/');
+        let has_ext = token.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty() && !ext.is_empty() && ext.chars().any(|c| c.is_ascii_alphabetic())
+        });
+        if (has_slash || has_ext) && !out.iter().any(|p| p == token) {
+            out.push(token.to_string());
+            if out.len() >= max_paths {
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn validate_identifier(label: &str, value: &str) -> std::result::Result<(), String> {
