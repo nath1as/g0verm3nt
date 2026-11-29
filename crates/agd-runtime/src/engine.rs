@@ -15,7 +15,7 @@
 //!   budgeted, non-recursive subagent and multi-worker swarm execution over `agent:<id>` and
 //!   `swarm:<id>` shards.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -2922,21 +2922,13 @@ fn rebase_epoch<B: ContinuumBackend>(
             continue;
         }
 
-        // Collapse epoch deltas and bulky completed tool outputs in Present.
+        // Collapse epoch deltas and cross-model reasoning blocks in Present.
         ex.pre_turn_context = None;
         for step in &mut ex.steps {
             step.post_tool_notices.clear();
             if &step.model != target_model {
                 step.blocks
                     .retain(|b| !matches!(b, ContentBlock::Reasoning(_)));
-            }
-            for tr in &mut step.tool_results {
-                if tr.content.len() > config.rebase_compact_tool_bytes {
-                    tr.content = format!(
-                        "[compacted on rebase; {} bytes archived in History]",
-                        tr.content.len()
-                    );
-                }
             }
         }
         kept.push(ex);
@@ -2948,7 +2940,9 @@ fn rebase_epoch<B: ContinuumBackend>(
     for ex in &kept[..retain_start] {
         backend.eject(owner_shard, &keys::stream(ex.seq), &Prop::Json)?;
     }
-    for ex in &kept[retain_start..] {
+    let retained = &mut kept[retain_start..];
+    apply_observation_masking(retained, config.rebase_compact_tool_bytes);
+    for ex in retained {
         let bytes = serde_json::to_vec(ex)?;
         backend.put_in_place(owner_shard, &keys::stream(ex.seq), Prop::Json, &bytes)?;
     }
@@ -2967,6 +2961,172 @@ fn rebase_epoch<B: ContinuumBackend>(
     }
     save_epoch_state(backend, owner_shard, epoch_state)?;
     Ok(())
+}
+
+fn normalize_rebase_path(raw: &str) -> String {
+    let trimmed = raw.trim().replace('\\', "/");
+    let mut rel = trimmed.as_str();
+    while let Some(rest) = rel.strip_prefix("./") {
+        rel = rest;
+    }
+    rel.to_string()
+}
+
+fn extract_edit_targets(tool_name: &str, args: &Value) -> Vec<String> {
+    match tool_name {
+        "fs_write" | "fs_edit_hashline" => args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(normalize_rebase_path)
+            .filter(|s| !s.is_empty())
+            .into_iter()
+            .collect(),
+        "apply_patch" => {
+            let cwd = args
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(normalize_rebase_path)
+                .filter(|s| !s.is_empty() && s != ".");
+            let mut paths = Vec::new();
+            if let Some(patch) = args.get("patch").and_then(Value::as_str) {
+                for line in patch.lines() {
+                    if let Some(rest) = line.strip_prefix("+++ ") {
+                        let raw = rest.split('\t').next().unwrap_or(rest).trim();
+                        let unquoted = raw.trim_matches('"');
+                        if unquoted.is_empty() || unquoted == "/dev/null" {
+                            continue;
+                        }
+                        let stripped = unquoted.strip_prefix("b/").unwrap_or(unquoted);
+                        let norm = normalize_rebase_path(stripped);
+                        if norm.is_empty() {
+                            continue;
+                        }
+                        if let Some(prefix) = &cwd {
+                            paths.push(format!("{}/{}", prefix.trim_end_matches('/'), norm));
+                        } else {
+                            paths.push(norm);
+                        }
+                    }
+                }
+            }
+            paths
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn has_bash_error_markers(content: &str) -> bool {
+    if content.contains("error[")
+        || content.contains("error:")
+        || content.contains("Error:")
+        || content.contains("ERROR")
+        || content.contains("FAILED")
+        || content.contains("[FAIL]")
+        || content.contains("panicked at")
+        || content.contains("Traceback")
+        || content.contains("AssertionError")
+        || content.contains("timed_out: true")
+        || content.contains("cancelled: true")
+    {
+        return true;
+    }
+    for prefix in ["exit_code: ", "[exit_code: "] {
+        if let Some(rest) = content.strip_prefix(prefix) {
+            let code_tok = rest
+                .split(|c: char| !c.is_ascii_digit() && c != '-')
+                .next()
+                .unwrap_or("");
+            if !code_tok.is_empty() && code_tok != "0" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn compact_passing_bash_output(content: &str) -> String {
+    let last_line = content
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && *line != "[exit_code: 0]" && *line != "exit_code: 0");
+    match last_line {
+        Some(line) => {
+            let capped: String = line.chars().take(160).collect();
+            format!("[exit_code: 0] [archived passing command output in History]\n{capped}")
+        }
+        None => "[exit_code: 0] [archived passing command output in History]".to_string(),
+    }
+}
+
+/// Apply Observation Masking to retained Tier 2 exchanges strictly during `rebase_epoch`:
+/// masks earlier `fs_read` outputs superseded by later edits and compacts older passing
+/// `bash` logs down to their exit status + trailing summary line.
+fn apply_observation_masking(retained: &mut [StreamExchange], compact_tool_bytes: usize) {
+    let mut edited_paths: BTreeSet<String> = BTreeSet::new();
+    let total_retained = retained.len();
+
+    for (ex_idx, ex) in retained.iter_mut().enumerate().rev() {
+        let is_newest_exchange = ex_idx + 1 == total_retained;
+        for step in ex.steps.iter_mut().rev() {
+            let calls: Vec<ToolCall> = step
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::ToolUse(call) => Some(call.clone()),
+                    _ => None,
+                })
+                .collect();
+
+            let mut masked_result_indices: HashSet<usize> = HashSet::new();
+            for call in calls.iter().rev() {
+                let Some(tr_idx) = step
+                    .tool_results
+                    .iter()
+                    .position(|tr| tr.tool_call_id == call.id)
+                else {
+                    continue;
+                };
+                let tr = &mut step.tool_results[tr_idx];
+
+                if call.name == "fs_read"
+                    && !tr.is_error
+                    && let Some(raw_path) = call.arguments.get("path").and_then(Value::as_str)
+                {
+                    let norm = normalize_rebase_path(raw_path);
+                    if !norm.is_empty() && edited_paths.contains(&norm) {
+                        tr.content = format!(
+                            "[superseded_read path={norm}; file modified later in session]"
+                        );
+                        masked_result_indices.insert(tr_idx);
+                    }
+                } else if call.name == "bash"
+                    && !is_newest_exchange
+                    && !tr.is_error
+                    && (tr.content.starts_with("[exit_code: 0]")
+                        || (tr.content.len() > 200 && !has_bash_error_markers(&tr.content)))
+                {
+                    tr.content = compact_passing_bash_output(&tr.content);
+                    masked_result_indices.insert(tr_idx);
+                }
+
+                if !tr.is_error {
+                    for path in extract_edit_targets(&call.name, &call.arguments) {
+                        edited_paths.insert(path);
+                    }
+                }
+            }
+
+            for (idx, tr) in step.tool_results.iter_mut().enumerate() {
+                if !masked_result_indices.contains(&idx) && tr.content.len() > compact_tool_bytes {
+                    tr.content = format!(
+                        "[compacted on rebase; {} bytes archived in History]",
+                        tr.content.len()
+                    );
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -3085,10 +3245,11 @@ pub struct SubagentBudget {
 }
 
 impl SubagentBudget {
-    /// Default execution budget tailored to `role` (`explore`/`plan` stay surgical at 5 steps).
+    /// Default execution budget tailored to `role` (`explore`: 3 steps, `plan`: 4 steps, others: 8).
     pub fn default_for_role(role: AgentRole) -> Self {
         let max_steps = match role {
-            AgentRole::Explore | AgentRole::Plan => 5,
+            AgentRole::Explore => 3,
+            AgentRole::Plan => 4,
             AgentRole::Coder | AgentRole::Desktop | AgentRole::Verifier => 8,
         };
         Self {
@@ -3267,13 +3428,16 @@ pub async fn spawn_subagent<B: ContinuumBackend>(
         }
     }
 
-    let mut extra_tier0 = vec![(
-        "subagent_role".to_string(),
-        format!(
-            "You are an isolated '{}' subagent (non-recursive). Stay strictly within your mounted shard cuts and role permissions.",
-            spec.role.as_str()
-        ),
-    )];
+    let mut role_instruction = format!(
+        "You are an isolated '{}' subagent (non-recursive). Stay strictly within your mounted shard cuts and role permissions.",
+        spec.role.as_str()
+    );
+    if spec.role == AgentRole::Explore {
+        role_instruction.push_str(
+            " Batch ALL needed fs_read/search_code calls together in step 1, then return a concise final answer immediately in step 2 without extra tool calls.",
+        );
+    }
+    let mut extra_tier0 = vec![("subagent_role".to_string(), role_instruction)];
     extra_tier0.extend(spec.tier0_core.clone());
 
     let params = TurnLoopParams {
@@ -4859,10 +5023,204 @@ mod tests {
         assert!(direct_mcp.result.is_error);
         assert!(direct_mcp.result.content.contains("unknown tool"));
 
-        // 6. Verify SubagentBudget::default_for_role tightens Explore/Plan to 5 steps.
-        assert_eq!(SubagentBudget::default_for_role(AgentRole::Explore).max_steps, 5);
-        assert_eq!(SubagentBudget::default_for_role(AgentRole::Plan).max_steps, 5);
+        // 6. Verify SubagentBudget::default_for_role tightens Explore to 3 and Plan to 4 steps.
+        assert_eq!(SubagentBudget::default_for_role(AgentRole::Explore).max_steps, 3);
+        assert_eq!(SubagentBudget::default_for_role(AgentRole::Plan).max_steps, 4);
         assert_eq!(SubagentBudget::default_for_role(AgentRole::Coder).max_steps, 8);
         assert_eq!(SubagentBudget::default_for_role(AgentRole::Verifier).max_steps, 8);
+    }
+
+    #[tokio::test]
+    async fn rebase_masks_superseded_reads_and_passing_bash_logs() {
+        let mut backend = InMemoryBackend::new();
+        let shard = ShardId::Continuum;
+
+        // Exchange 1 (older): reads src/lib.rs + src/unchanged.rs, runs passing bash + failing bash.
+        let ex1 = StreamExchange {
+            seq: 1,
+            source: InputSource::InteractiveUser,
+            user_text: "inspect lib and run tests".into(),
+            pre_turn_context: None,
+            images: Vec::new(),
+            taint: TaintLevel::LocalRepo,
+            steps: vec![AssistantStep {
+                model: sonnet_model(),
+                blocks: vec![
+                    ContentBlock::ToolUse(ToolCall {
+                        id: "r_superseded".into(),
+                        name: "fs_read".into(),
+                        arguments: json!({ "path": "src/lib.rs" }),
+                    }),
+                    ContentBlock::ToolUse(ToolCall {
+                        id: "r_unchanged".into(),
+                        name: "fs_read".into(),
+                        arguments: json!({ "path": "src/unchanged.rs" }),
+                    }),
+                    ContentBlock::ToolUse(ToolCall {
+                        id: "b_pass".into(),
+                        name: "bash".into(),
+                        arguments: json!({ "command": "cargo test" }),
+                    }),
+                    ContentBlock::ToolUse(ToolCall {
+                        id: "b_fail".into(),
+                        name: "bash".into(),
+                        arguments: json!({ "command": "cargo check" }),
+                    }),
+                ],
+                tool_results: vec![
+                    ToolResult {
+                        tool_call_id: "r_superseded".into(),
+                        content: "1:abc | pub fn old_fn() {}\n".into(),
+                        is_error: false,
+                        taint: TaintLevel::LocalRepo,
+                    },
+                    ToolResult {
+                        tool_call_id: "r_unchanged".into(),
+                        content: "1:def | pub const UNCHANGED: u32 = 7;\n".into(),
+                        is_error: false,
+                        taint: TaintLevel::LocalRepo,
+                    },
+                    ToolResult {
+                        tool_call_id: "b_pass".into(),
+                        content: "[exit_code: 0]\nrunning 450 tests\nSUMMARY: 450/450 passed\n".into(),
+                        is_error: false,
+                        taint: TaintLevel::LocalRepo,
+                    },
+                    ToolResult {
+                        tool_call_id: "b_fail".into(),
+                        content: "exit_code: 1\nerror[E0425]: cannot find value `x`\n".into(),
+                        is_error: true,
+                        taint: TaintLevel::LocalRepo,
+                    },
+                ],
+                post_tool_notices: Vec::new(),
+            }],
+            outcome: TurnOutcome::Completed,
+            timestamp_ms: 1_000,
+        };
+
+        // Exchange 2 (newest): edits src/lib.rs, then reads src/lib.rs again, plus recent bash.
+        let ex2 = StreamExchange {
+            seq: 2,
+            source: InputSource::InteractiveUser,
+            user_text: "edit lib and verify".into(),
+            pre_turn_context: None,
+            images: Vec::new(),
+            taint: TaintLevel::LocalRepo,
+            steps: vec![
+                AssistantStep {
+                    model: sonnet_model(),
+                    blocks: vec![ContentBlock::ToolUse(ToolCall {
+                        id: "e_lib".into(),
+                        name: "fs_edit_hashline".into(),
+                        arguments: json!({ "path": "src/lib.rs", "edits": [] }),
+                    })],
+                    tool_results: vec![ToolResult {
+                        tool_call_id: "e_lib".into(),
+                        content: "applied 1 hashline edit(s) to src/lib.rs".into(),
+                        is_error: false,
+                        taint: TaintLevel::LocalRepo,
+                    }],
+                    post_tool_notices: Vec::new(),
+                },
+                AssistantStep {
+                    model: sonnet_model(),
+                    blocks: vec![
+                        ContentBlock::ToolUse(ToolCall {
+                            id: "r_latest".into(),
+                            name: "fs_read".into(),
+                            arguments: json!({ "path": "src/lib.rs" }),
+                        }),
+                        ContentBlock::ToolUse(ToolCall {
+                            id: "b_recent".into(),
+                            name: "bash".into(),
+                            arguments: json!({ "command": "echo recent" }),
+                        }),
+                    ],
+                    tool_results: vec![
+                        ToolResult {
+                            tool_call_id: "r_latest".into(),
+                            content: "1:xyz | pub fn new_fn() {}\n".into(),
+                            is_error: false,
+                            taint: TaintLevel::LocalRepo,
+                        },
+                        ToolResult {
+                            tool_call_id: "b_recent".into(),
+                            content: "[exit_code: 0]\nRECENT_BASH_OK\n".into(),
+                            is_error: false,
+                            taint: TaintLevel::LocalRepo,
+                        },
+                    ],
+                    post_tool_notices: Vec::new(),
+                },
+            ],
+            outcome: TurnOutcome::Completed,
+            timestamp_ms: 2_000,
+        };
+
+        backend
+            .put_in_place(&shard, &keys::stream(1), Prop::Json, &serde_json::to_vec(&ex1).unwrap())
+            .unwrap();
+        backend
+            .put_in_place(&shard, &keys::stream(2), Prop::Json, &serde_json::to_vec(&ex2).unwrap())
+            .unwrap();
+
+        let mut epoch_state = EpochState::default();
+        let target_model = sonnet_model();
+        let cfg = TurnEngineConfig::default();
+
+        rebase_epoch(
+            &mut backend,
+            &shard,
+            &mut epoch_state,
+            &RebaseTrigger::FreeTtlExpired,
+            &target_model,
+            &cfg,
+            None,
+        )
+        .unwrap();
+
+        let rebased1: StreamExchange = serde_json::from_slice(
+            &backend.get(&shard, &keys::stream(1), &Prop::Json).unwrap().unwrap().value,
+        )
+        .unwrap();
+        assert_eq!(
+            rebased1.steps[0].tool_results[0].content,
+            "[superseded_read path=src/lib.rs; file modified later in session]"
+        );
+        assert_eq!(
+            rebased1.steps[0].tool_results[1].content,
+            "1:def | pub const UNCHANGED: u32 = 7;\n"
+        );
+        assert_eq!(
+            rebased1.steps[0].tool_results[2].content,
+            "[exit_code: 0] [archived passing command output in History]\nSUMMARY: 450/450 passed"
+        );
+        assert!(rebased1.steps[0].tool_results[3].content.contains("error[E0425]"));
+
+        let rebased2: StreamExchange = serde_json::from_slice(
+            &backend.get(&shard, &keys::stream(2), &Prop::Json).unwrap().unwrap().value,
+        )
+        .unwrap();
+        assert_eq!(
+            rebased2.steps[1].tool_results[0].content,
+            "1:xyz | pub fn new_fn() {}\n"
+        );
+        assert_eq!(
+            rebased2.steps[1].tool_results[1].content,
+            "[exit_code: 0]\nRECENT_BASH_OK\n"
+        );
+
+        // Full unmasked exchange 1 remains preserved in append-only History.
+        let history_ex1 = backend
+            .history(&shard)
+            .iter()
+            .find(|f| f.key == keys::stream(1))
+            .unwrap();
+        let orig_ex1: StreamExchange = serde_json::from_slice(&history_ex1.value).unwrap();
+        assert_eq!(
+            orig_ex1.steps[0].tool_results[0].content,
+            "1:abc | pub fn old_fn() {}\n"
+        );
     }
 }

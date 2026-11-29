@@ -148,18 +148,30 @@ impl AgyCliDialect {
 pub fn render_agy_prompt_envelope(plan: &PromptPlan) -> String {
     let mut out = String::with_capacity(4096);
     render_header_prefix(&plan.system_blocks, &plan.tools, &mut out);
-    out.push_str("\n<conversation_history>\n");
-    render_messages(&plan.messages, &mut out);
-    out.push_str("</conversation_history>");
+    out.push('\n');
+    append_conversation_history(&plan.messages, &mut out);
     out
+}
+
+fn render_conversation_history(messages: &[WireMessage]) -> String {
+    let mut out = String::with_capacity(1024);
+    append_conversation_history(messages, &mut out);
+    out
+}
+
+fn append_conversation_history(messages: &[WireMessage], out: &mut String) {
+    out.push_str("<conversation_history>\n");
+    render_messages(messages, out);
+    out.push_str("</conversation_history>");
 }
 
 fn render_header_prefix(system_blocks: &[SystemBlock], tools: &[ToolDef], out: &mut String) {
     out.push_str(
         "[HARNESS_PROTOCOL]\n\
          You are acting strictly as the stateless LLM inference engine for agathodaemon.\n\
-         NEVER invoke any Antigravity built-in tools (read_file, view_file, list_dir, grep_search, find_by_name, run_command, write_to_file, replace_file_content, search_web, etc.); your working directory is an empty sandbox.\n\
-         If <available_agd_tools> is present and you want agathodaemon to execute one or more tools, emit one <agd_tool_call>{\"id\":\"call_1\",\"name\":\"<tool_name>\",\"arguments\":{...}}</agd_tool_call> block per tool call (using ONLY tool names listed in <available_agd_tools> and valid JSON object arguments) and stop immediately so agathodaemon executes them and supplies <agd_tool_result> in the next step.\n\
+         NEVER invoke any Antigravity built-in tools; your working directory is an empty sandbox.\n\
+         If <available_agd_tools> is present and you want agathodaemon to execute tools, emit one <agd_tool_call>{\"id\":\"call_1\",\"name\":\"<tool_name>\",\"arguments\":{...}}</agd_tool_call> block per call (using ONLY tool names from <available_agd_tools> and valid JSON object arguments) and stop immediately so agathodaemon returns <agd_tool_result>.\n\
+         BATCHING RULE: Batch all independent reads, searches, recalls, edits (use `verify_cmd` on edits to run tests inline in the same step!), and `shard_write` calls together as multiple <agd_tool_call> blocks in a SINGLE response to minimize round-trips.\n\
          Otherwise, write your normal assistant reply directly without <agd_tool_call> tags.\n\n",
     );
 
@@ -681,14 +693,46 @@ struct SpawnedAgy {
     stderr_task: tokio::task::JoinHandle<String>,
 }
 
+fn write_minimal_agent_profile(
+    sandbox_root: &Path,
+    header_markdown: &str,
+) -> std::io::Result<()> {
+    // Create an empty `.git` boundary so `agy` stops hierarchical customization discovery here.
+    std::fs::create_dir_all(sandbox_root.join(".git"))?;
+    let agents_dir = sandbox_root.join(".agents").join("agents");
+    std::fs::create_dir_all(&agents_dir)?;
+
+    let body = if header_markdown.trim().is_empty() {
+        "You are a concise stateless inference engine.\n"
+    } else {
+        header_markdown
+    };
+    let content = format!(
+        "---\n\
+         name: agd-infer\n\
+         description: Stateless inference engine for agathodaemon.\n\
+         mainAgent: true\n\
+         subagent: false\n\
+         tools: []\n\
+         skills: []\n\
+         ---\n\
+         {body}"
+    );
+    std::fs::write(agents_dir.join("agd-infer.md"), content)
+}
+
 fn spawn_agy_process(
     bin: &str,
     sandbox: bool,
     model: &str,
     effort: Option<&str>,
+    header_markdown: &str,
 ) -> Result<SpawnedAgy> {
     let temp_dir = SandboxTempDir::create().map_err(|err| {
         ProviderError::Transport(format!("failed to create agy sandbox dir: {err}"))
+    })?;
+    write_minimal_agent_profile(temp_dir.path(), header_markdown).map_err(|err| {
+        ProviderError::Transport(format!("failed to write agy agent profile: {err}"))
     })?;
 
     let mut cmd = Command::new(bin);
@@ -700,7 +744,9 @@ fn spawn_agy_process(
     if let Some(eff) = effort {
         cmd.arg("--effort").arg(eff);
     }
-    cmd.arg("--model")
+    cmd.arg("--agent")
+        .arg("agd-infer")
+        .arg("--model")
         .arg(model)
         .arg("--input-format")
         .arg("stream-json")
@@ -1045,8 +1091,17 @@ impl ProviderDialect for AgyCliDialect {
                 }
             }
 
-            // Fresh persistent session with full envelope.
-            let spawned = spawn_agy_process(bin, self.config.sandbox, model, effort.as_deref())?;
+            // Fresh persistent session: header prefix goes into `.agents/agents/agd-infer.md`,
+            // while Turn 1 stdin carries only `<conversation_history>`.
+            let mut header_markdown = String::with_capacity(2048);
+            render_header_prefix(&plan.system_blocks, &plan.tools, &mut header_markdown);
+            let spawned = spawn_agy_process(
+                bin,
+                self.config.sandbox,
+                model,
+                effort.as_deref(),
+                &header_markdown,
+            )?;
             let mut sess = ResidentAgySession {
                 agy_bin: bin.to_string(),
                 clean_conversations: self.config.clean_conversations,
@@ -1066,8 +1121,8 @@ impl ProviderDialect for AgyCliDialect {
                 prev_result_thinking_tokens: 0,
             };
 
-            let envelope = render_agy_prompt_envelope(plan);
-            match run_persistent_turn(&mut sess, &envelope, timeout_dur, on_event).await {
+            let turn1_content = render_conversation_history(&plan.messages);
+            match run_persistent_turn(&mut sess, &turn1_content, timeout_dur, on_event).await {
                 PersistentTurnOutcome::Success(state) => {
                     sess.synced_msg_count = plan.messages.len();
                     sess.synced_prefix_hash =
@@ -1118,17 +1173,19 @@ async fn run_oneshot_agy(
     timeout_dur: Duration,
     on_event: &mut (dyn FnMut(StreamEvent) + Send),
 ) -> Result<DialectResponse> {
-    let spawned = spawn_agy_process(bin, sandbox, model, effort)?;
+    let mut header_markdown = String::with_capacity(2048);
+    render_header_prefix(&plan.system_blocks, &plan.tools, &mut header_markdown);
+    let spawned = spawn_agy_process(bin, sandbox, model, effort, &header_markdown)?;
     let _temp_dir = spawned.temp_dir;
     let mut child = spawned.child;
     let mut stdin = spawned.stdin;
     let mut stdout = spawned.stdout;
     let stderr_task = spawned.stderr_task;
 
-    let envelope = render_agy_prompt_envelope(plan);
+    let turn1_content = render_conversation_history(&plan.messages);
     let mut input_line = serde_json::to_string(&json!({
         "event": "user",
-        "message": { "content": envelope }
+        "message": { "content": turn1_content }
     }))?;
     input_line.push('\n');
 
@@ -1479,15 +1536,20 @@ mod tests {
         let stdin_log = dir.path().join("stdin.json");
         let clean_log = dir.path().join("clean.log");
         let args_log = dir.path().join("args.log");
+        let agent_log = dir.path().join("agent.md");
 
         let script = format!(
             r#"#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 
 if len(sys.argv) >= 2 and sys.argv[1] == "conversations":
     with open({clean_log:?}, "w") as f:
         f.write(" ".join(sys.argv[1:]))
     sys.exit(0)
+
+assert os.path.isdir(".git"), "expected .git workspace boundary"
+with open(os.path.join(".agents", "agents", "agd-infer.md")) as af, open({agent_log:?}, "w") as out_af:
+    out_af.write(af.read())
 
 with open({args_log:?}, "w") as f:
     f.write("\n".join(sys.argv[1:]))
@@ -1514,6 +1576,7 @@ print(json.dumps({{
 }}), flush=True)
 "#,
             clean_log = clean_log.display().to_string(),
+            agent_log = agent_log.display().to_string(),
             args_log = args_log.display().to_string(),
             stdin_log = stdin_log.display().to_string(),
         );
@@ -1581,10 +1644,18 @@ print(json.dumps({{
         let sent: Value = serde_json::from_str(&std::fs::read_to_string(&stdin_log).unwrap())
             .expect("valid stdin ndjson");
         assert_eq!(sent["event"], "user");
-        assert!(sent["message"]["content"]
-            .as_str()
-            .unwrap()
-            .contains("[HARNESS_PROTOCOL]"));
+        let sent_content = sent["message"]["content"].as_str().unwrap();
+        assert!(sent_content.contains("<conversation_history>"));
+        assert!(sent_content.contains("Say hello"));
+        assert!(!sent_content.contains("[HARNESS_PROTOCOL]"));
+
+        let agent_md = std::fs::read_to_string(&agent_log).unwrap();
+        assert!(agent_md.contains("name: agd-infer"));
+        assert!(agent_md.contains("tools: []"));
+        assert!(agent_md.contains("skills: []"));
+        assert!(agent_md.contains("[HARNESS_PROTOCOL]"));
+        assert!(agent_md.contains("BATCHING RULE"));
+        assert!(agent_md.contains("<system_instructions>"));
 
         let recorded_args = std::fs::read_to_string(&args_log).unwrap();
         let args_lines: Vec<&str> = recorded_args.lines().collect();
@@ -1595,6 +1666,8 @@ print(json.dumps({{
                 "--sandbox",
                 "--effort",
                 "medium",
+                "--agent",
+                "agd-infer",
                 "--model",
                 "gemini-3-flash",
                 "--input-format",
@@ -1869,8 +1942,10 @@ while True:
         break
     turn += 1
     payload = json.loads(line)
+    with open(os.path.join(".agents", "agents", "agd-infer.md")) as af:
+        agent_md = af.read()
     with open({calls_log:?}, "a") as f:
-        f.write(json.dumps({{"pid": pid, "turn": turn, "content": payload["message"]["content"]}}) + "\n")
+        f.write(json.dumps({{"pid": pid, "turn": turn, "content": payload["message"]["content"], "agent_md": agent_md}}) + "\n")
 
     if turn == 1:
         print(json.dumps({{"event": "init", "conversation_id": cid}}), flush=True)
@@ -2109,20 +2184,34 @@ while True:
         assert_eq!(pid1, pid2b);
         assert_ne!(pid1, pid3);
 
+        let agent1 = recorded[0]["agent_md"].as_str().unwrap();
+        let agent3 = recorded[4]["agent_md"].as_str().unwrap();
+        assert!(agent1.contains("tools: []"));
+        assert!(agent1.contains("skills: []"));
+        assert!(agent1.contains("<system_instructions>"));
+        assert!(agent1.contains("<available_agd_tools>"));
+        assert!(agent1.contains("BATCHING RULE"));
+        assert!(agent3.contains("Tier 1 shard (rebased)"));
+
         let c1 = recorded[0]["content"].as_str().unwrap();
         let c2 = recorded[1]["content"].as_str().unwrap();
         let c2b = recorded[3]["content"].as_str().unwrap();
         let c3 = recorded[4]["content"].as_str().unwrap();
 
-        assert!(c1.contains("<system_instructions>"));
+        assert!(c1.contains("<conversation_history>"));
+        assert!(c1.contains("Read src/lib.rs"));
+        assert!(!c1.contains("<available_agd_tools>"));
+        assert!(!c1.contains("<system_instructions>"));
         assert!(!c2.contains("<system_instructions>"));
         assert!(!c2.contains("<available_agd_tools>"));
         assert!(!c2.contains("<agd_tool_call>"));
         assert!(c2.contains("<agd_tool_result id=\"tc_1\" is_error=\"false\">"));
         assert!(c2b.contains("<user>\nThanks\n</user>"));
         assert!(!c2b.contains("Read completed."));
-        assert!(c3.contains("<system_instructions>"));
-        assert!(c3.contains("Tier 1 shard (rebased)"));
+        assert!(c3.contains("<conversation_history>"));
+        assert!(c3.contains("Thanks"));
+        assert!(!c3.contains("<system_instructions>"));
+        assert!(!c3.contains("<available_agd_tools>"));
 
         let cleans_before_drop = std::fs::read_to_string(&clean_log).unwrap();
         assert!(cleans_before_drop.contains(&format!("conversations clean --yes conv-{pid1}")));

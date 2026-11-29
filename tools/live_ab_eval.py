@@ -301,6 +301,32 @@ def compute_equivalent_costs(
     return results
 
 
+def compute_wire_costs(
+    input_tokens: int,
+    cache_read_tokens: int,
+    output_tokens: int,
+) -> dict[str, dict[str, Any]]:
+    """Compute actual provider wire USD directly on uncached + cached + output tokens."""
+    uncached = max(0, int(input_tokens))
+    cached = max(0, int(cache_read_tokens))
+    out_toks = max(0, int(output_tokens))
+
+    results: dict[str, dict[str, Any]] = {}
+    for model_name, rates in MODEL_PRICING_PER_MTOK.items():
+        wire_usd = (
+            (uncached / 1_000_000.0) * rates["input"]
+            + (cached / 1_000_000.0) * rates["cached"]
+            + (out_toks / 1_000_000.0) * rates["output"]
+        )
+        results[model_name] = {
+            "wire_cost_usd": round(wire_usd, 6),
+            "input_tokens": uncached,
+            "cache_read_tokens": cached,
+            "output_tokens": out_toks,
+        }
+    return results
+
+
 def _init_git_repo(repo_dir: Path, files: dict[str, str], commit_msg: str) -> Path:
     """Create a clean git repository committed at HEAD with local git identity."""
     repo_dir.mkdir(parents=True, exist_ok=True)
@@ -469,6 +495,7 @@ def call_agy_streaming(
     model: str,
     prompt_text: str,
     timeout_sec: int = 180,
+    minimal_agent: bool = False,
 ) -> dict[str, Any]:
     """Invoke `agy` over headless NDJSON stdin/stdout and clean up conversation."""
     clean_model = model.split(":", 1)[1] if model.startswith("agy:") else model
@@ -490,14 +517,36 @@ def call_agy_streaming(
             agy_bin,
             "--disable-slash-commands",
             "--sandbox",
-            "--model",
-            clean_model,
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--print=",
         ]
+        if minimal_agent:
+            sbx_root = Path(sbx_dir)
+            (sbx_root / ".git").mkdir(exist_ok=True)
+            agents_dir = sbx_root / ".agents" / "agents"
+            agents_dir.mkdir(parents=True, exist_ok=True)
+            (agents_dir / "agd-infer.md").write_text(
+                "---\n"
+                "name: agd-infer\n"
+                "description: Stateless inference engine for agathodaemon.\n"
+                "mainAgent: true\n"
+                "subagent: false\n"
+                "tools: []\n"
+                "skills: []\n"
+                "---\n"
+                "You are a concise stateless inference engine.\n",
+                encoding="utf-8",
+            )
+            cmd.extend(["--agent", "agd-infer"])
+        cmd.extend(
+            [
+                "--model",
+                clean_model,
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--print=",
+            ]
+        )
         env = os.environ.copy()
         env["AGD_NO_HOOKS"] = "1"
         payload = json.dumps({"event": "user", "message": {"content": prompt_text}}) + "\n"
@@ -577,13 +626,32 @@ def call_agy_streaming(
 
 
 def calibrate_agy_wrapper(agy_bin: str, model: str, timeout_sec: int = 120) -> dict[str, Any]:
-    """Measure constant `agy` wrapper prompt tokens using a minimal `Reply OK` call."""
-    resp = call_agy_streaming(agy_bin=agy_bin, model=model, prompt_text="Reply OK", timeout_sec=timeout_sec)
+    """Measure constant `agy` wrapper prompt tokens for both default and `--agent agd-infer`."""
+    resp = call_agy_streaming(
+        agy_bin=agy_bin,
+        model=model,
+        prompt_text="Reply OK",
+        timeout_sec=timeout_sec,
+        minimal_agent=False,
+    )
     usage = resp["usage"]
     baseline = int(usage["input_tokens"]) + int(usage["cache_read_tokens"])
+
+    agd_resp = call_agy_streaming(
+        agy_bin=agy_bin,
+        model=model,
+        prompt_text="Reply OK",
+        timeout_sec=timeout_sec,
+        minimal_agent=True,
+    )
+    agd_usage = agd_resp["usage"]
+    agd_baseline = int(agd_usage["input_tokens"]) + int(agd_usage["cache_read_tokens"])
+
     return {
         "wrapper_baseline_tokens": baseline,
+        "agd_wrapper_baseline_tokens": agd_baseline,
         "calibration_usage": usage,
+        "agd_calibration_usage": agd_usage,
         "reply_preview": resp["text"].strip()[:80],
     }
 
@@ -813,12 +881,18 @@ def run_linear_arm(
         cache_read_tokens=totals.cache_read_tokens,
         gross_prompt_tokens=totals.gross_prompt_tokens,
     )
+    wire_costs = compute_wire_costs(
+        input_tokens=totals.input_tokens,
+        cache_read_tokens=totals.cache_read_tokens,
+        output_tokens=totals.output_tokens,
+    )
     return {
         "arm": "A_LinearTranscript",
         "usage": asdict(totals),
         "wall_ms": wall_ms,
         "verification": verification,
         "equivalent_costs_usd": costs,
+        "wire_costs_usd": wire_costs,
         "stage_replies": {
             "stage_1": stage1_reply,
             "stage_2": stage2_reply,
@@ -1075,12 +1149,18 @@ def run_agd_arm(
         cache_read_tokens=totals.cache_read_tokens,
         gross_prompt_tokens=totals.gross_prompt_tokens,
     )
+    wire_costs = compute_wire_costs(
+        input_tokens=totals.input_tokens,
+        cache_read_tokens=totals.cache_read_tokens,
+        output_tokens=totals.output_tokens,
+    )
     return {
         "arm": "B_CacheAwarePresent",
         "usage": asdict(totals),
         "wall_ms": wall_ms,
         "verification": verification,
         "equivalent_costs_usd": costs,
+        "wire_costs_usd": wire_costs,
         "daemon_status": final_status,
     }
 
@@ -1091,6 +1171,8 @@ def format_markdown_report(report: dict[str, Any]) -> str:
     b = report["arm_b"]
     ua = a["usage"]
     ub = b["usage"]
+    cal = report["calibration"]
+    agd_base = cal.get("agd_wrapper_baseline_tokens", cal["wrapper_baseline_tokens"])
 
     def _pct_delta(base_val: float, new_val: float) -> str:
         if base_val <= 0:
@@ -1102,7 +1184,8 @@ def format_markdown_report(report: dict[str, Any]) -> str:
         "# Live Head-to-Head A/B Evaluation Report",
         "",
         f"- **Model:** `{report['model']}`",
-        f"- **Calibration Wrapper Baseline:** `{report['calibration']['wrapper_baseline_tokens']}` tokens/call",
+        f"- **Calibration Wrapper Baseline (Default `agy` / Arm A):** `{cal['wrapper_baseline_tokens']}` tokens/call",
+        f"- **Calibration Wrapper Baseline (`--agent agd-infer` / Arm B):** `{agd_base}` tokens/call",
         "",
         "## Workload & Token Telemetry",
         "",
@@ -1130,6 +1213,22 @@ def format_markdown_report(report: dict[str, Any]) -> str:
         lines.append(
             f"| `{model_name}` | ${ca:.6f} | ${cb:.6f} | {_pct_delta(ca, cb)} |"
         )
+    if "wire_costs_usd" in a and "wire_costs_usd" in b:
+        lines.extend(
+            [
+                "",
+                "## Actual Provider Wire Cost (USD on Raw Uncached + Cached + Output Tokens)",
+                "",
+                "| Reference Model | Arm A Wire (USD) | Arm B Wire (USD) | Wire Savings |",
+                "| --- | ---: | ---: | ---: |",
+            ]
+        )
+        for model_name in MODEL_PRICING_PER_MTOK:
+            wa = a["wire_costs_usd"][model_name]["wire_cost_usd"]
+            wb = b["wire_costs_usd"][model_name]["wire_cost_usd"]
+            lines.append(
+                f"| `{model_name}` | ${wa:.6f} | ${wb:.6f} | {_pct_delta(wa, wb)} |"
+            )
     return "\n".join(lines)
 
 
@@ -1160,7 +1259,8 @@ def run_ab_evaluation(
 ) -> dict[str, Any]:
     """Execute calibration, Arm A, and Arm B end-to-end on fresh isolated workspaces."""
     calibration = calibrate_agy_wrapper(agy_bin=agy_bin, model=model, timeout_sec=timeout_sec)
-    baseline = calibration["wrapper_baseline_tokens"]
+    baseline_a = calibration["wrapper_baseline_tokens"]
+    baseline_b = calibration.get("agd_wrapper_baseline_tokens", baseline_a)
 
     with tempfile.TemporaryDirectory(prefix="ab_eval_ws_") as tmp_dir:
         tmp_path = Path(tmp_dir)
@@ -1173,7 +1273,7 @@ def run_ab_evaluation(
             agy_bin=agy_bin,
             model=model,
             workspace_root=ws_a,
-            wrapper_baseline_tokens=baseline,
+            wrapper_baseline_tokens=baseline_a,
             max_turns_per_stage=max_turns_per_stage,
             timeout_sec=timeout_sec,
         )
@@ -1183,7 +1283,7 @@ def run_ab_evaluation(
             agy_bin=agy_bin,
             model=model,
             workspace_root=ws_b,
-            wrapper_baseline_tokens=baseline,
+            wrapper_baseline_tokens=baseline_b,
             timeout_sec=timeout_sec,
         )
 

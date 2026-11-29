@@ -14,6 +14,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agd_aex::AexBackend;
 use agd_core::backend::ContinuumBackend;
+use agd_core::decider::{
+    DeciderInput, EpistemologicalGate, ModelTierChoice, RoutingDecision, StaticDecider,
+    Tier2ClassifierPrompt,
+};
 use agd_core::edit::{DriftKind, FileFingerprint, TurnDiffTracker};
 use agd_core::elision::ElisionConfig;
 use agd_core::policy::{
@@ -31,7 +35,7 @@ use thiserror::Error;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::config::{AgdConfig, ConfigError};
+use crate::config::{AgdConfig, ConfigError, DeciderConfig};
 use crate::desktop::DesktopController;
 use crate::engine::{
     ApprovalDecision, ApprovalHandler, EngineError, SharedBackend, ToolRegistry, TurnEngine,
@@ -803,6 +807,7 @@ impl DaemonControlHandler {
                     ));
                 }
                 if let Some(alias) = &model_alias
+                    && alias != "auto"
                     && let Err(err) = self.router.resolve_alias(alias)
                 {
                     return Err(("invalid_model".into(), err.to_string()));
@@ -1289,6 +1294,8 @@ struct TurnLoopResources {
     active_model: Arc<RwLock<String>>,
     active_workers: Arc<AtomicUsize>,
     pending_clean_rebase: Arc<AtomicBool>,
+    decider: DeciderConfig,
+    fallback_model_alias: String,
     daily_budget_usd: Option<f64>,
     idle_grace_ms: u64,
     hook_runner: HookRunner,
@@ -1435,6 +1442,150 @@ async fn run_continuum_loop(mut res: TurnLoopResources) {
     }
 }
 
+async fn run_three_tier_decider(
+    res: &TurnLoopResources,
+    requested_alias: &str,
+    user_text: &str,
+) -> (String, Option<String>) {
+    let effective_taint = compute_effective_taint(&res.backend).unwrap_or(TaintLevel::TrustedUser);
+    let mounted_shards: Vec<String> = res
+        .backend
+        .mounts(&ShardId::Continuum)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| m.target.slug())
+        .collect();
+    let recall_candidates: Vec<(String, u16)> = res
+        .backend
+        .recall_similar(user_text, None, 4)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|hit| (hit.shard.slug(), hit.score.min(10_000) as u16))
+        .collect();
+
+    let input = DeciderInput {
+        user_text: user_text.to_string(),
+        effective_taint,
+        mounted_shards,
+        recall_candidates,
+        estimated_context_tokens: 0,
+    };
+
+    // Tier 1: zero-token deterministic feature decider.
+    let mut candidate: RoutingDecision = StaticDecider::evaluate(&input);
+
+    // Tier 2: non-generating constrained classifier side-call (`max_tokens = 64`, `temperature = 0.0`)
+    // invoked ONLY when Tier 1 flags ambiguity (`needs_tier2_probe`) and `router_model` is configured.
+    if candidate.needs_tier2_probe
+        && let Some(router_alias) = res
+            .decider
+            .router_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && res.engine.router.resolve_alias(router_alias).is_ok()
+    {
+        let (sys_prompt, user_payload) = Tier2ClassifierPrompt::build_classifier_prompt(&input);
+        let plan = PromptPlan {
+            tools: Vec::new(),
+            system_blocks: vec![SystemBlock {
+                text: sys_prompt,
+                cache_breakpoint: None,
+            }],
+            messages: vec![WireMessage::new(
+                MessageRole::User,
+                vec![ContentBlock::Text { text: user_payload }],
+            )],
+            estimated_tokens: 0,
+            effective_taint,
+            rebase_trigger: RebaseTrigger::None,
+            manifest: String::new(),
+            bp1_active: false,
+            bp2_active: false,
+            bp3_message_index: None,
+        };
+        let opts = GenerateOptions {
+            max_output_tokens: 64,
+            temperature: Some(0.0),
+            reasoning_effort: Some("low".to_string()),
+            timeout_ms: 15_000,
+            ..GenerateOptions::default()
+        };
+        let call_res = match res.engine.transport.as_deref() {
+            Some(t) => {
+                res.engine
+                    .router
+                    .generate_with_transport(
+                        t,
+                        router_alias,
+                        CallerRole::SideCallOrSubagent,
+                        &plan,
+                        &opts,
+                        &mut |_| {},
+                    )
+                    .await
+            }
+            None => {
+                res.engine
+                    .router
+                    .generate(
+                        router_alias,
+                        CallerRole::SideCallOrSubagent,
+                        &plan,
+                        &opts,
+                        &mut |_| {},
+                    )
+                    .await
+            }
+        };
+        if let Ok(resp) = call_res {
+            let raw_text: String = resp
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if let Some(parsed) = Tier2ClassifierPrompt::parse_tier2_choice(&raw_text, &candidate) {
+                candidate = parsed;
+            }
+        }
+    }
+
+    // Tier 3: epistemological taint-safety & expected-loss crossover gate.
+    let final_decision = EpistemologicalGate::apply(&input, candidate);
+
+    // Resolve model alias only when `requested_alias == "auto"` so explicit user model choices
+    // keep warm intra-epoch session affinity intact.
+    let resolved_alias = if requested_alias == "auto" {
+        let tier_candidate = match final_decision.model_tier {
+            ModelTierChoice::Fast => res.decider.fast_model.as_deref(),
+            ModelTierChoice::Standard => None,
+            ModelTierChoice::Deep => res.decider.deep_model.as_deref(),
+        };
+        tier_candidate
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && res.engine.router.resolve_alias(s).is_ok())
+            .map(str::to_string)
+            .unwrap_or_else(|| res.fallback_model_alias.clone())
+    } else {
+        requested_alias.to_string()
+    };
+
+    let bank1_hint = if final_decision.activate_bank1_tools.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "[decider_bank1_active: {} directly callable without tool_search]",
+            final_decision.activate_bank1_tools.join(", ")
+        ))
+    };
+
+    (resolved_alias, bank1_hint)
+}
+
 async fn execute_queued_turn(
     res: &mut TurnLoopResources,
     turn: QueuedTurn,
@@ -1518,12 +1669,32 @@ async fn execute_queued_turn(
         }
     };
 
+    let (model_alias, decider_hint) = if res.decider.enabled {
+        run_three_tier_decider(res, &model_alias, &turn.user_text).await
+    } else {
+        let resolved = if model_alias == "auto" {
+            res.fallback_model_alias.clone()
+        } else {
+            model_alias
+        };
+        (resolved, None)
+    };
+
     let drift_notices = scan_external_drift_notices(&res.workspace_root, &res.diff_tracker);
-    let combined_pre_turn = match (drift_notices, pre_turn_context) {
-        (Some(drift), Some(hook_ctx_str)) => Some(format!("{drift}\n\n{hook_ctx_str}")),
-        (Some(drift), None) => Some(drift),
-        (None, Some(hook_ctx_str)) => Some(hook_ctx_str),
-        (None, None) => None,
+    let mut pre_turn_parts = Vec::new();
+    if let Some(drift) = drift_notices {
+        pre_turn_parts.push(drift);
+    }
+    if let Some(hint) = decider_hint {
+        pre_turn_parts.push(hint);
+    }
+    if let Some(hook_ctx_str) = pre_turn_context {
+        pre_turn_parts.push(hook_ctx_str);
+    }
+    let combined_pre_turn = if pre_turn_parts.is_empty() {
+        None
+    } else {
+        Some(pre_turn_parts.join("\n\n"))
     };
 
     let mut current_req = TurnRequest::new(model_alias.clone(), turn.user_text)
@@ -1957,6 +2128,8 @@ impl DaemonHost {
             active_model: Arc::clone(&active_model),
             active_workers: Arc::clone(&active_workers),
             pending_clean_rebase: Arc::clone(&pending_clean_rebase),
+            decider: agd_config.decider.clone(),
+            fallback_model_alias: initial_model_alias.clone(),
             daily_budget_usd: agd_config.daily_budget_usd,
             idle_grace_ms: agd_config.idle_sleep_grace_ms,
             hook_runner: hook_runner.clone(),

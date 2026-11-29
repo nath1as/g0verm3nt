@@ -292,6 +292,10 @@ fn collect_prefixed_tokens(input: &str, spans: &mut Vec<Span>) {
     let mut i = 0;
 
     while i < bytes.len() {
+        if !bytes[i].is_ascii() || !input.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
         let at_boundary = i == 0 || !is_ident_byte(bytes[i - 1]);
         if !at_boundary {
             i += 1;
@@ -765,5 +769,14 @@ fn calculate_observability_threshold_metric() {{}}
         assert_eq!(res.count, 0, "unexpected redactions: {:?}", res);
         assert_eq!(res.text, input);
         assert!(res.kinds.is_empty());
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_punctuation_and_emoji_without_panicking() {
+        let redactor = SecretRedactor::new(&[]);
+        let input = "lines 1–450 — half-open window (now – window, now] … 🦀sk-ant-api03-abcdef1234567890XYZ–done";
+        let res = redactor.redact(input);
+        assert_eq!(res.count, 1);
+        assert!(res.text.contains("🦀[REDACTED:anthropic_key]–done"));
     }
 }

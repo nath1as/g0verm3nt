@@ -24,6 +24,7 @@ use agd_core::backend::ContinuumBackend;
 use agd_core::edit::{
     DriftKind, FileFingerprint, HashlineEdit, TurnDiffTracker, apply_hashline_edits, line_hash,
 };
+use agd_core::elision::{ElisionConfig, elide_tool_output};
 use agd_core::policy::{ActionCategory, SandboxProfile, is_credential_path};
 use agd_core::schema::{
     ActionReceipt, CoreError, ObservedFile, Prop, ReceiptStatus, ShardId, TaintLevel, ToolDef,
@@ -38,7 +39,9 @@ use crate::engine::{
     CoreToolSpec, EngineError, EngineFuture, RawToolOutput, Result as EngineResult, SharedBackend,
     ToolExecutionContext, ToolExecutor, ToolPolicyClassifier, ToolRegistry,
 };
-use crate::sandbox::{RunRequest, SandboxCapabilities, SandboxCommandSpec, SandboxedRunner};
+use crate::sandbox::{
+    CommandOutput, RunRequest, SandboxCapabilities, SandboxCommandSpec, SandboxedRunner,
+};
 use crate::worktree::{SearchOutput, git_common_dir_id, live_search};
 
 pub const TOOL_FS_READ: &str = "fs_read";
@@ -178,6 +181,37 @@ impl ToolPolicyClassifier for PatchToolClassifier {
             ActionCategory::WorktreeEdit,
             base_dir.to_string_lossy().into_owned(),
         )
+    }
+}
+
+/// Policy classifier wrapper for edit tools (`fs_write`, `fs_edit_hashline`, `apply_patch`)
+/// that upgrades [`ActionCategory::WorktreeEdit`] to [`ActionCategory::WorktreeTest`] when a
+/// non-empty `verify_cmd` is provided, while preserving `CredentialPath` / `CoreProtected`.
+#[derive(Clone)]
+pub struct EditWithOptionalVerifyClassifier {
+    inner: Arc<dyn ToolPolicyClassifier>,
+}
+
+impl EditWithOptionalVerifyClassifier {
+    /// Wrap an edit tool classifier so optional `verify_cmd` is gated as `WorktreeTest`.
+    pub fn new(inner: Arc<dyn ToolPolicyClassifier>) -> Self {
+        Self { inner }
+    }
+}
+
+impl ToolPolicyClassifier for EditWithOptionalVerifyClassifier {
+    fn classify(&self, tool_name: &str, args: &Value) -> (ActionCategory, String) {
+        let (category, target) = self.inner.classify(tool_name, args);
+        if category == ActionCategory::WorktreeEdit
+            && args
+                .get("verify_cmd")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            (ActionCategory::WorktreeTest, target)
+        } else {
+            (category, target)
+        }
     }
 }
 
@@ -387,31 +421,37 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 Arc::clone(&executor),
             )
             .with_target_keys(["path"])
-            .with_classifier(Arc::new(PathToolClassifier::new(
-                &self.workspace_root,
-                ActionCategory::WorktreeEdit,
-                vec!["path"],
-                false,
-            ))),
+            .with_classifier(Arc::new(EditWithOptionalVerifyClassifier::new(Arc::new(
+                PathToolClassifier::new(
+                    &self.workspace_root,
+                    ActionCategory::WorktreeEdit,
+                    vec!["path"],
+                    false,
+                ),
+            )))),
             CoreToolSpec::new(
                 fs_edit_hashline_def(),
                 ActionCategory::WorktreeEdit,
                 Arc::clone(&executor),
             )
             .with_target_keys(["path"])
-            .with_classifier(Arc::new(PathToolClassifier::new(
-                &self.workspace_root,
-                ActionCategory::WorktreeEdit,
-                vec!["path"],
-                false,
-            ))),
+            .with_classifier(Arc::new(EditWithOptionalVerifyClassifier::new(Arc::new(
+                PathToolClassifier::new(
+                    &self.workspace_root,
+                    ActionCategory::WorktreeEdit,
+                    vec!["path"],
+                    false,
+                ),
+            )))),
             CoreToolSpec::new(
                 apply_patch_def(),
                 ActionCategory::WorktreeEdit,
                 Arc::clone(&executor),
             )
             .with_target_keys(["cwd"])
-            .with_classifier(Arc::new(PatchToolClassifier::new(&self.workspace_root))),
+            .with_classifier(Arc::new(EditWithOptionalVerifyClassifier::new(Arc::new(
+                PatchToolClassifier::new(&self.workspace_root),
+            )))),
             CoreToolSpec::new(
                 search_code_def(),
                 ActionCategory::Read,
@@ -643,7 +683,11 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         Ok(RawToolOutput::ok(rendered).with_taint(TaintLevel::LocalRepo))
     }
 
-    async fn exec_fs_write(&self, args: Value) -> EngineResult<RawToolOutput> {
+    async fn exec_fs_write(
+        &self,
+        args: Value,
+        ctx: &ToolExecutionContext,
+    ) -> EngineResult<RawToolOutput> {
         let parsed: FsWriteArgs = match serde_json::from_value(args) {
             Ok(a) => a,
             Err(err) => {
@@ -751,14 +795,24 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         let bytes_written = parsed.content.len();
         let lines_written = parsed.content.lines().count();
         let verb = if existed_before { "wrote" } else { "created" };
-        let summary = format!("{verb} {relpath} ({bytes_written} bytes, {lines_written} lines)");
+        let mut summary = format!("{verb} {relpath} ({bytes_written} bytes, {lines_written} lines)");
+        if let Some((exit_code, verify_out)) = self
+            .run_inline_verify(parsed.verify_cmd.as_deref(), ctx)
+            .await?
+        {
+            summary.push_str(&format!("\n[verify_cmd exit={exit_code}]\n{verify_out}"));
+        }
         let notice =
             format!("fs_write: {verb} {relpath} ({bytes_written} bytes, {lines_written} lines)");
 
         Ok(RawToolOutput::ok(summary).with_notice(notice))
     }
 
-    async fn exec_fs_edit_hashline(&self, args: Value) -> EngineResult<RawToolOutput> {
+    async fn exec_fs_edit_hashline(
+        &self,
+        args: Value,
+        ctx: &ToolExecutionContext,
+    ) -> EngineResult<RawToolOutput> {
         let parsed: FsEditHashlineArgs = match serde_json::from_value(args) {
             Ok(a) => a,
             Err(err) => {
@@ -887,11 +941,17 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 new_fp.blake3_hex,
             );
         }
-        let summary = if echoed_window.is_empty() {
+        let mut summary = if echoed_window.is_empty() {
             header
         } else {
             format!("{header}\n{echoed_window}")
         };
+        if let Some((exit_code, verify_out)) = self
+            .run_inline_verify(parsed.verify_cmd.as_deref(), ctx)
+            .await?
+        {
+            summary.push_str(&format!("\n[verify_cmd exit={exit_code}]\n{verify_out}"));
+        }
         let notice = format!(
             "fs_edit_hashline: {edit_count} edit(s) on {relpath} ({old_lines} -> {new_lines} lines)"
         );
@@ -899,7 +959,11 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         Ok(RawToolOutput::ok(summary).with_notice(notice))
     }
 
-    async fn exec_apply_patch(&self, args: Value) -> EngineResult<RawToolOutput> {
+    async fn exec_apply_patch(
+        &self,
+        args: Value,
+        ctx: &ToolExecutionContext,
+    ) -> EngineResult<RawToolOutput> {
         let parsed: ApplyPatchArgs = match serde_json::from_value(args) {
             Ok(a) => a,
             Err(err) => {
@@ -1003,10 +1067,16 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         self.invalidate_epoch_read_paths(&invalidated);
 
         let joined = changed_relpaths.join(", ");
-        let summary = format!(
+        let mut summary = format!(
             "applied patch cleanly to {} file(s): {joined}",
             changed_relpaths.len()
         );
+        if let Some((exit_code, verify_out)) = self
+            .run_inline_verify(parsed.verify_cmd.as_deref(), ctx)
+            .await?
+        {
+            summary.push_str(&format!("\n[verify_cmd exit={exit_code}]\n{verify_out}"));
+        }
         let notice = format!(
             "apply_patch: modified {} file(s): {joined}",
             changed_relpaths.len()
@@ -1162,95 +1232,34 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         }
 
         let profile = ctx.sandbox.unwrap_or(self.default_sandbox);
-        let mut spec = SandboxCommandSpec::new("/bin/sh", &effective_cwd, profile);
-        spec.args = vec!["-c".to_string(), parsed.command.clone()];
-        spec.worktree_dir = Some(normalize_lexical(&self.workspace_root));
-
-        let seq = self.allocate_receipt_seq()?;
-        let receipt_key = keys::receipt(seq);
-
-        // Persist durable Planned receipt in ShardId::Continuum BEFORE spawning.
-        let initial_planned = ActionReceipt {
-            seq,
-            tool_call_id: ctx.tool_call_id.clone(),
-            principal: ctx.principal.to_string(),
-            tool: TOOL_BASH.to_string(),
-            target: parsed.command.clone(),
-            taint: ctx.taint,
-            status: ReceiptStatus::Planned { pgid: None },
-            timestamp_ms: now_millis(),
-        };
-        self.persist_continuum_receipt(&receipt_key, &initial_planned)?;
-
-        let mut req = RunRequest::new(
-            seq,
-            ctx.tool_call_id.clone(),
-            ctx.principal.to_string(),
-            TOOL_BASH,
-            parsed.command.clone(),
-            ctx.taint,
-            spec,
-        );
-        req.timeout = parsed
+        let timeout = parsed
             .timeout_ms
             .map(Duration::from_millis)
             .unwrap_or(self.default_timeout);
+        let outcome = self
+            .run_sandboxed_shell(
+                TOOL_BASH,
+                &parsed.command,
+                &effective_cwd,
+                profile,
+                timeout,
+                ctx,
+            )
+            .await?;
 
-        let backend_for_planned = self.backend.clone();
-        let receipt_key_for_planned = receipt_key.clone();
-        let planned_persist_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let planned_persist_err_c = Arc::clone(&planned_persist_err);
-
-        let run_res = self
-            .sandbox_runner
-            .run_with_receipt(req, move |planned_with_pgid| {
-                if let Ok(bytes) = serde_json::to_vec(&planned_with_pgid) {
-                    let mut b = backend_for_planned.clone();
-                    if let Err(err) =
-                        b.put_in_place(&ShardId::Continuum, &receipt_key_for_planned, Prop::Json, &bytes)
-                    {
-                        let mut g = planned_persist_err_c
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        *g = Some(err.to_string());
-                    }
-                }
-            })
-            .await;
-
-        if let Some(err_msg) = planned_persist_err
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            return Err(EngineError::Core(CoreError::Backend(err_msg)));
-        }
-
-        let (output, final_receipt) = match run_res {
-            Ok(pair) => pair,
-            Err(err) => {
-                let ind_receipt = ActionReceipt {
-                    seq,
-                    tool_call_id: ctx.tool_call_id.clone(),
-                    principal: ctx.principal.to_string(),
-                    tool: TOOL_BASH.to_string(),
-                    target: parsed.command,
-                    taint: ctx.taint,
-                    status: ReceiptStatus::Indeterminate {
-                        reason: err.to_string(),
-                    },
-                    timestamp_ms: now_millis(),
-                };
-                self.persist_continuum_receipt(&receipt_key, &ind_receipt)?;
+        let (receipt_key, output) = match outcome {
+            ShellOutcome::Finished {
+                receipt_key,
+                output,
+            } => (receipt_key, output),
+            ShellOutcome::SpawnFailed(err_msg) => {
                 return Ok(
-                    RawToolOutput::err(format!("bash failed to spawn: {err}"))
+                    RawToolOutput::err(format!("bash failed to spawn: {err_msg}"))
                         .with_exit_code(None)
                         .with_taint(ctx.taint),
                 );
             }
         };
-
-        self.persist_continuum_receipt(&receipt_key, &final_receipt)?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1301,6 +1310,164 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             ));
         }
         Ok(raw_out)
+    }
+
+    async fn run_inline_verify(
+        &self,
+        verify_cmd: Option<&str>,
+        ctx: &ToolExecutionContext,
+    ) -> EngineResult<Option<(i32, String)>> {
+        let Some(cmd) = verify_cmd.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+
+        let effective_cwd = normalize_lexical(&self.workspace_root);
+        let effective_sandbox = match ctx.sandbox {
+            Some(SandboxProfile::HostFull) | None => self.default_sandbox,
+            Some(other) => other,
+        };
+        let outcome = self
+            .run_sandboxed_shell(
+                "verify_cmd",
+                cmd,
+                &effective_cwd,
+                effective_sandbox,
+                self.default_timeout,
+                ctx,
+            )
+            .await?;
+
+        let output = match outcome {
+            ShellOutcome::Finished { output, .. } => output,
+            ShellOutcome::SpawnFailed(err_msg) => {
+                return Ok(Some((1, format!("verify_cmd failed to spawn: {err_msg}"))));
+            }
+        };
+
+        let exit_code = output.exit_code.unwrap_or(1);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut combined = String::new();
+        if output.timed_out {
+            combined.push_str(&format!(
+                "timed_out: true (limit {} ms)\n",
+                u64::try_from(self.default_timeout.as_millis()).unwrap_or(DEFAULT_BASH_TIMEOUT_MS)
+            ));
+        } else if output.cancelled {
+            combined.push_str("cancelled: true\n");
+        }
+        if !stdout.is_empty() {
+            combined.push_str(&stdout);
+        }
+        if !stderr.is_empty() {
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str("[stderr]\n");
+            combined.push_str(&stderr);
+        }
+        let elided = elide_tool_output(&combined, Some(exit_code), &ElisionConfig::default());
+        Ok(Some((exit_code, elided.content)))
+    }
+
+    async fn run_sandboxed_shell(
+        &self,
+        tool_label: &str,
+        command: &str,
+        cwd: &Path,
+        profile: SandboxProfile,
+        timeout: Duration,
+        ctx: &ToolExecutionContext,
+    ) -> EngineResult<ShellOutcome> {
+        let mut spec = SandboxCommandSpec::new("/bin/sh", cwd, profile);
+        spec.args = vec!["-c".to_string(), command.to_string()];
+        spec.worktree_dir = Some(normalize_lexical(&self.workspace_root));
+
+        let seq = self.allocate_receipt_seq()?;
+        let receipt_key = keys::receipt(seq);
+
+        // Persist durable Planned receipt in ShardId::Continuum BEFORE spawning.
+        let initial_planned = ActionReceipt {
+            seq,
+            tool_call_id: ctx.tool_call_id.clone(),
+            principal: ctx.principal.to_string(),
+            tool: tool_label.to_string(),
+            target: command.to_string(),
+            taint: ctx.taint,
+            status: ReceiptStatus::Planned { pgid: None },
+            timestamp_ms: now_millis(),
+        };
+        self.persist_continuum_receipt(&receipt_key, &initial_planned)?;
+
+        let mut req = RunRequest::new(
+            seq,
+            ctx.tool_call_id.clone(),
+            ctx.principal.to_string(),
+            tool_label,
+            command.to_string(),
+            ctx.taint,
+            spec,
+        );
+        req.timeout = timeout;
+
+        let backend_for_planned = self.backend.clone();
+        let receipt_key_for_planned = receipt_key.clone();
+        let planned_persist_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let planned_persist_err_c = Arc::clone(&planned_persist_err);
+
+        let run_res = self
+            .sandbox_runner
+            .run_with_receipt(req, move |planned_with_pgid| {
+                if let Ok(bytes) = serde_json::to_vec(&planned_with_pgid) {
+                    let mut b = backend_for_planned.clone();
+                    if let Err(err) = b.put_in_place(
+                        &ShardId::Continuum,
+                        &receipt_key_for_planned,
+                        Prop::Json,
+                        &bytes,
+                    ) {
+                        let mut g = planned_persist_err_c
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *g = Some(err.to_string());
+                    }
+                }
+            })
+            .await;
+
+        if let Some(err_msg) = planned_persist_err
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            return Err(EngineError::Core(CoreError::Backend(err_msg)));
+        }
+
+        let (output, final_receipt) = match run_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                let ind_receipt = ActionReceipt {
+                    seq,
+                    tool_call_id: ctx.tool_call_id.clone(),
+                    principal: ctx.principal.to_string(),
+                    tool: tool_label.to_string(),
+                    target: command.to_string(),
+                    taint: ctx.taint,
+                    status: ReceiptStatus::Indeterminate {
+                        reason: err.to_string(),
+                    },
+                    timestamp_ms: now_millis(),
+                };
+                self.persist_continuum_receipt(&receipt_key, &ind_receipt)?;
+                return Ok(ShellOutcome::SpawnFailed(err.to_string()));
+            }
+        };
+
+        self.persist_continuum_receipt(&receipt_key, &final_receipt)?;
+        Ok(ShellOutcome::Finished {
+            receipt_key,
+            output,
+        })
     }
 
     fn allocate_receipt_seq(&self) -> EngineResult<u64> {
@@ -1485,9 +1652,9 @@ impl<B: ContinuumBackend + Send + 'static> ToolExecutor for BuiltInToolSuite<B> 
         Box::pin(async move {
             match tool_name {
                 TOOL_FS_READ => self.exec_fs_read(args).await,
-                TOOL_FS_WRITE => self.exec_fs_write(args).await,
-                TOOL_FS_EDIT_HASHLINE => self.exec_fs_edit_hashline(args).await,
-                TOOL_APPLY_PATCH => self.exec_apply_patch(args).await,
+                TOOL_FS_WRITE => self.exec_fs_write(args, ctx).await,
+                TOOL_FS_EDIT_HASHLINE => self.exec_fs_edit_hashline(args, ctx).await,
+                TOOL_APPLY_PATCH => self.exec_apply_patch(args, ctx).await,
                 TOOL_SEARCH_CODE => self.exec_search_code(args).await,
                 TOOL_BASH => self.exec_bash(args, ctx).await,
                 other => Err(EngineError::Tool {
@@ -1497,6 +1664,14 @@ impl<B: ContinuumBackend + Send + 'static> ToolExecutor for BuiltInToolSuite<B> 
             }
         })
     }
+}
+
+enum ShellOutcome {
+    Finished {
+        receipt_key: String,
+        output: CommandOutput,
+    },
+    SpawnFailed(String),
 }
 
 // ============================================================================
@@ -1524,13 +1699,14 @@ fn fs_read_def() -> ToolDef {
 fn fs_write_def() -> ToolDef {
     ToolDef {
         name: TOOL_FS_WRITE.into(),
-        description: "Write or overwrite a workspace file, guarding credential paths and external drift.".into(),
+        description: "Write UTF-8 file relative to workspace; runs optional verify_cmd.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "path": { "type": "string" },
                 "content": { "type": "string" },
-                "overwrite": { "type": "boolean", "default": true }
+                "overwrite": { "type": "boolean", "default": true },
+                "verify_cmd": { "type": "string" }
             },
             "required": ["path", "content"]
         }),
@@ -1540,7 +1716,7 @@ fn fs_write_def() -> ToolDef {
 fn fs_edit_hashline_def() -> ToolDef {
     ToolDef {
         name: TOOL_FS_EDIT_HASHLINE.into(),
-        description: "Apply hash-verified line edits atomically, echoing updated surrounding hashlines.".into(),
+        description: "Edit lines anchored by L:hash digests; echoes updated hunk and runs optional verify_cmd.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -1559,7 +1735,8 @@ fn fs_edit_hashline_def() -> ToolDef {
                         },
                         "required": ["start_line", "start_hash", "replacement"]
                     }
-                }
+                },
+                "verify_cmd": { "type": "string" }
             },
             "required": ["path", "edits"]
         }),
@@ -1569,12 +1746,13 @@ fn fs_edit_hashline_def() -> ToolDef {
 fn apply_patch_def() -> ToolDef {
     ToolDef {
         name: TOOL_APPLY_PATCH.into(),
-        description: "Validate and apply a unified diff patch via git apply.".into(),
+        description: "Apply unified diff patch cleanly; runs optional verify_cmd.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "patch": { "type": "string" },
-                "cwd": { "type": "string" }
+                "cwd": { "type": "string" },
+                "verify_cmd": { "type": "string" }
             },
             "required": ["patch"]
         }),
@@ -1644,12 +1822,16 @@ struct FsWriteArgs {
     content: String,
     #[serde(default = "default_true")]
     overwrite: bool,
+    #[serde(default)]
+    verify_cmd: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct FsEditHashlineArgs {
     path: String,
     edits: Vec<EditArgItem>,
+    #[serde(default)]
+    verify_cmd: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1722,6 +1904,8 @@ struct ApplyPatchArgs {
     patch: String,
     #[serde(default)]
     cwd: Option<String>,
+    #[serde(default)]
+    verify_cmd: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3386,5 +3570,80 @@ mod tests {
             .unwrap();
         assert!(!edit2.is_error, "edit2 failed: {}", edit2.content);
         assert!(edit2.content.contains("pub fn target_worker_v3() {"));
+    }
+
+    #[tokio::test]
+    async fn edit_tools_execute_inline_verify_cmd_in_single_step() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "pub fn val() -> i32 {\n    1\n}\n").unwrap();
+
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = Arc::new(
+            BuiltInToolSuite::new(ws, backend).with_sandbox_capabilities(host_full_caps()),
+        );
+        let ctx = continuum_ctx();
+
+        // 1. Verify classifier gates verify_cmd as WorktreeTest while preserving CredentialPath.
+        let edit_clf = EditWithOptionalVerifyClassifier::new(Arc::new(PathToolClassifier::new(
+            ws,
+            ActionCategory::WorktreeEdit,
+            vec!["path"],
+            false,
+        )));
+        let (cat_no_verify, _) =
+            edit_clf.classify(TOOL_FS_EDIT_HASHLINE, &json!({ "path": "src/lib.rs" }));
+        assert_eq!(cat_no_verify, ActionCategory::WorktreeEdit);
+        let (cat_with_verify, _) = edit_clf.classify(
+            TOOL_FS_EDIT_HASHLINE,
+            &json!({ "path": "src/lib.rs", "verify_cmd": "echo ok" }),
+        );
+        assert_eq!(cat_with_verify, ActionCategory::WorktreeTest);
+        let (cat_cred, _) = edit_clf.classify(
+            TOOL_FS_WRITE,
+            &json!({ "path": ".env", "verify_cmd": "echo ok" }),
+        );
+        assert_eq!(cat_cred, ActionCategory::CredentialPath);
+
+        // 2. fs_edit_hashline applies edit, echoes updated hashlines, and runs verify_cmd in 1 call.
+        let edit_res = suite
+            .execute(
+                TOOL_FS_EDIT_HASHLINE,
+                json!({
+                    "path": "src/lib.rs",
+                    "edits": [{
+                        "start_line": 2,
+                        "start_hash": line_hash("    1"),
+                        "replacement": "    42"
+                    }],
+                    "verify_cmd": "python3 -c \"print('VERIFY_OK')\""
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!edit_res.is_error, "edit failed: {}", edit_res.content);
+        assert!(edit_res.content.contains("applied 1 hashline edit(s) to src/lib.rs"));
+        assert!(edit_res.content.contains("    42"));
+        assert!(edit_res.content.contains("[verify_cmd exit=0]"));
+        assert!(edit_res.content.contains("VERIFY_OK"));
+
+        // 3. Non-zero verify_cmd still keeps edit is_error=false while reporting exit code.
+        let write_res = suite
+            .execute(
+                TOOL_FS_WRITE,
+                json!({
+                    "path": "src/check.txt",
+                    "content": "hello\n",
+                    "verify_cmd": "printf 'fail-msg' >&2; exit 2"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!write_res.is_error);
+        assert!(write_res.content.contains("[verify_cmd exit=2]"));
+        assert!(write_res.content.contains("fail-msg"));
     }
 }

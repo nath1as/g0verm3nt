@@ -28,11 +28,35 @@ impl Default for ElisionConfig {
     fn default() -> Self {
         Self {
             max_bytes: 8_192,
-            head_lines: 25,
-            tail_lines: 40,
-            max_diagnostic_lines: 40,
+            head_lines: 10,
+            tail_lines: 15,
+            max_diagnostic_lines: 30,
         }
     }
+}
+
+fn looks_like_structured_or_hashline(raw: &str, lines: &[&str]) -> bool {
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return true;
+    }
+    // Hashlined `fs_read` slices start with `<line_no>:<4hex> |` (or `[file:` / `[unchanged_residual]`).
+    if let Some(first) = lines.iter().copied().find(|l| !l.trim().is_empty()) {
+        let f = first.trim_start();
+        if f.starts_with("[unchanged_residual]") || f.starts_with("[file:") {
+            return true;
+        }
+        if let Some((lhs, _)) = f.split_once('|')
+            && let Some((num_part, hash_part)) = lhs.trim().split_once(':')
+            && !num_part.is_empty()
+            && num_part.bytes().all(|b| b.is_ascii_digit())
+            && hash_part.len() >= 4
+            && hash_part.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Result of applying [`elide_tool_output`] to a raw tool output string.
@@ -60,7 +84,14 @@ pub fn elide_tool_output(raw: &str, exit_code: Option<i32>, cfg: &ElisionConfig)
     let lines: Vec<&str> = raw.lines().collect();
     let original_lines = lines.len();
 
-    if original_bytes <= cfg.max_bytes {
+    let is_plain_log = original_lines >= 20 && !looks_like_structured_or_hashline(raw, &lines);
+    let effective_max_bytes = if exit_code == Some(0) && is_plain_log && cfg.max_bytes > 1_536 {
+        1_536
+    } else {
+        cfg.max_bytes
+    };
+
+    if original_bytes <= effective_max_bytes {
         return ElidedOutput {
             content: raw.to_string(),
             was_elided: false,
@@ -71,8 +102,26 @@ pub fn elide_tool_output(raw: &str, exit_code: Option<i32>, cfg: &ElisionConfig)
     }
 
     let nonzero_exit = matches!(exit_code, Some(code) if code != 0);
-    let head_end = cfg.head_lines.min(original_lines);
-    let tail_start = original_lines.saturating_sub(cfg.tail_lines).max(head_end);
+    let (eff_head, eff_tail) = if exit_code == Some(0) {
+        let has_diag = lines.iter().any(|line| is_diagnostic_line(line, false));
+        if has_diag {
+            (cfg.head_lines, cfg.tail_lines)
+        } else {
+            (cfg.head_lines.min(3), cfg.tail_lines.min(5))
+        }
+    } else if nonzero_exit {
+        let has_diag = lines.iter().any(|line| is_diagnostic_line(line, true));
+        if has_diag {
+            (cfg.head_lines.min(4), cfg.tail_lines.min(6))
+        } else {
+            (cfg.head_lines, cfg.tail_lines)
+        }
+    } else {
+        (cfg.head_lines, cfg.tail_lines)
+    };
+
+    let head_end = eff_head.min(original_lines);
+    let tail_start = original_lines.saturating_sub(eff_tail).max(head_end);
 
     let mut diag_indices = Vec::new();
     if cfg.max_diagnostic_lines > 0 && head_end < tail_start {
@@ -118,14 +167,14 @@ pub fn elide_tool_output(raw: &str, exit_code: Option<i32>, cfg: &ElisionConfig)
     }
 
     let mut content = out_parts.join("\n");
-    if content.len() > cfg.max_bytes {
+    if content.len() > effective_max_bytes {
         let (capped, capped_omitted) = fit_within_byte_cap(
             exit_code,
             &lines,
             head_end,
             &diag_indices,
             tail_start,
-            cfg.max_bytes,
+            effective_max_bytes,
         );
         content = capped;
         omitted_lines = capped_omitted;
@@ -150,6 +199,7 @@ fn is_diagnostic_line(line: &str, nonzero_exit: bool) -> bool {
         || line.contains("Error:")
         || line.contains("ERROR")
         || line.contains("FAILED")
+        || line.contains("[FAIL]")
         || line.contains("panicked at")
         || line.contains("Traceback")
         || line.contains("AssertionError")
@@ -407,5 +457,54 @@ mod tests {
         assert!(non_empty.was_elided);
         assert_eq!(non_empty.content, "");
         assert_eq!(non_empty.omitted_lines, 2);
+    }
+
+    #[test]
+    fn green_and_failing_450_line_test_suites_elide_compactly() {
+        let cfg = ElisionConfig::default();
+
+        let mut green_lines: Vec<String> = (1..=450)
+            .map(|i| format!("[PASS] test_case_{i:03} ... ok (padding for log size)"))
+            .collect();
+        green_lines.push("SUMMARY: 450/450 passed".to_string());
+        let green_raw = green_lines.join("\n");
+
+        let green_out = elide_tool_output(&green_raw, Some(0), &cfg);
+        assert!(green_out.was_elided);
+        assert!(
+            green_out.content.len() < 600,
+            "expected green elided output < 600 bytes, got {}",
+            green_out.content.len()
+        );
+        assert!(
+            green_out.content.lines().count() <= 10,
+            "expected green elided output <= 10 lines, got {}",
+            green_out.content.lines().count()
+        );
+        assert!(green_out.content.contains("[exit_code: 0]"));
+        assert!(green_out.content.contains("SUMMARY: 450/450 passed"));
+
+        let mut fail_lines: Vec<String> = Vec::with_capacity(451);
+        for i in 1..=450 {
+            if i == 225 || i == 226 {
+                fail_lines.push(format!("[FAIL] test_case_{i:03} ... assertion failed"));
+            } else {
+                fail_lines.push(format!("[PASS] test_case_{i:03} ... ok (padding for log size)"));
+            }
+        }
+        fail_lines.push("SUMMARY: 448/450 passed, 2 failed".to_string());
+        let fail_raw = fail_lines.join("\n");
+
+        let fail_out = elide_tool_output(&fail_raw, Some(1), &cfg);
+        assert!(fail_out.was_elided);
+        assert!(
+            fail_out.content.len() < 900,
+            "expected failing elided output < 900 bytes, got {}",
+            fail_out.content.len()
+        );
+        assert!(fail_out.content.contains("[exit_code: 1]"));
+        assert!(fail_out.content.contains("[line 225]"));
+        assert!(fail_out.content.contains("[line 226]"));
+        assert!(fail_out.content.contains("SUMMARY"));
     }
 }

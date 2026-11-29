@@ -266,6 +266,32 @@ pub struct ProvidersConfig {
     pub agy: AgyProviderConfig,
 }
 
+/// Adaptive model-routing decider configuration (`[decider]` in `config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeciderConfig {
+    /// Whether adaptive fast/deep decider routing is enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional non-generating Tier-2 classifier model alias (e.g., `"agy-lite"` or `"local"`).
+    pub router_model: Option<String>,
+    /// Optional fast model alias for simple/bounded turns.
+    pub fast_model: Option<String>,
+    /// Optional deep model alias for complex/high-risk turns.
+    pub deep_model: Option<String>,
+}
+
+impl Default for DeciderConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            router_model: None,
+            fast_model: None,
+            deep_model: None,
+        }
+    }
+}
+
 /// Top-level `agathodaemond` runtime configuration (`config.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -279,6 +305,8 @@ pub struct AgdConfig {
     pub idle_sleep_grace_ms: u64,
     #[serde(default)]
     pub providers: ProvidersConfig,
+    #[serde(default)]
+    pub decider: DeciderConfig,
 }
 
 impl Default for AgdConfig {
@@ -289,6 +317,7 @@ impl Default for AgdConfig {
             daily_budget_usd: None,
             idle_sleep_grace_ms: default_idle_sleep_grace_ms(),
             providers: ProvidersConfig::default(),
+            decider: DeciderConfig::default(),
         }
     }
 }
@@ -1068,5 +1097,33 @@ single_slot_allow_eviction = true
             Some("hooks.toml")
         );
         assert_eq!(cfg_path.parent(), hooks_path.parent());
+    }
+
+    #[test]
+    fn decider_config_parses_defaults_and_overrides() {
+        let def = AgdConfig::default();
+        assert!(def.decider.enabled);
+        assert_eq!(def.decider.router_model, None);
+        assert_eq!(def.decider.fast_model, None);
+        assert_eq!(def.decider.deep_model, None);
+
+        let empty_parsed = AgdConfig::from_toml_str("").unwrap();
+        assert_eq!(empty_parsed.decider, DeciderConfig::default());
+
+        let toml_src = r#"
+[decider]
+enabled = false
+router_model = "agy-lite"
+fast_model = "local:qwen3-8b"
+deep_model = "anthropic:claude-opus-4-1"
+"#;
+        let parsed = AgdConfig::from_toml_str(toml_src).unwrap();
+        assert!(!parsed.decider.enabled);
+        assert_eq!(parsed.decider.router_model.as_deref(), Some("agy-lite"));
+        assert_eq!(parsed.decider.fast_model.as_deref(), Some("local:qwen3-8b"));
+        assert_eq!(
+            parsed.decider.deep_model.as_deref(),
+            Some("anthropic:claude-opus-4-1")
+        );
     }
 }

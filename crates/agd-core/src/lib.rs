@@ -8,6 +8,7 @@
 //! and thoroughly unit-testable.
 
 pub mod backend;
+pub mod decider;
 pub mod edit;
 pub mod elision;
 pub mod policy;

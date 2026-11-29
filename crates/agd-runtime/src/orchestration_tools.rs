@@ -1650,7 +1650,7 @@ fn intention_cancel_def() -> ToolDef {
 fn subagent_spawn_def() -> ToolDef {
     ToolDef {
         name: TOOL_SUBAGENT_SPAWN.into(),
-        description: "Spawn an isolated subagent (explore/plan/coder/verifier) ONLY when work spans >=3 files or noisy logs (>6k tokens); use fs_read/search_code directly for 1-2 files.".into(),
+        description: "Spawn an isolated subagent (explore: 3-step batch, plan: 4-step, coder/verifier: 8-step) ONLY when work spans >=3 files or noisy logs (>6k tokens); use fs_read/search_code directly for 1-2 files.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
