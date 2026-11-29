@@ -1,0 +1,20 @@
+[Unit]
+Description=Agathodaemon Personal AI Continuum Daemon
+Documentation=man:agathodaemond(1)
+After=network.target dbus.service
+
+[Service]
+Type=simple
+# ExecStart runs agathodaemond.
+# Recommended invocation with explicit paths:
+# ExecStart=%h/.cargo/bin/agathodaemond --socket %t/agathodaemon/daemon.sock --store %h/.local/share/agathodaemon/store --config %h/.config/agathodaemon/config.toml --policy %h/.config/agathodaemon/policy.toml --hooks %h/.config/agathodaemon/hooks.toml
+ExecStart=%h/.cargo/bin/agathodaemond
+KillMode=control-group
+Restart=on-failure
+RestartSec=2s
+# NoNewPrivileges=false ensures bubblewrap (bwrap) user namespaces continue to work
+# when unprivileged user namespaces are enabled on Linux.
+NoNewPrivileges=false
+
+[Install]
+WantedBy=default.target

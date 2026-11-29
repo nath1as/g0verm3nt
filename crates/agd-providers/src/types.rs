@@ -1,0 +1,557 @@
+//! Shared HTTP/SSE transport, streaming events, and error types for `agd-providers`.
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use bytes::Bytes;
+use futures::Stream;
+use agd_core::pricing::UsageReport;
+use agd_core::schema::{ContentBlock, ReasoningBlob, ToolCall};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+
+/// Unified provider error type, explicitly surfacing `413` / `prompt_too_long` for reactive shrinking.
+#[derive(Debug, Error)]
+pub enum ProviderError {
+    #[error("context window overflow (actual_tokens={actual_tokens:?}): {message}")]
+    ContextOverflow {
+        actual_tokens: Option<usize>,
+        message: String,
+    },
+    #[error("local server slot busy on single-slot endpoint `{endpoint}`")]
+    SlotBusy { endpoint: String },
+    #[error("HTTP status {status}: {body}")]
+    HttpStatus { status: u16, body: String },
+    #[error("transport error: {0}")]
+    Transport(String),
+    #[error("wire decode error: {0}")]
+    Decode(String),
+    #[error("invalid request configuration: {0}")]
+    InvalidConfig(String),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+pub type Result<T> = std::result::Result<T, ProviderError>;
+
+/// Pinned async stream of raw HTTP response chunks.
+pub type BoxByteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>;
+
+/// Helper alias for boxed `Send` futures.
+pub type ProviderFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Per-call inference options layered onto a materialized `PromptPlan`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GenerateOptions {
+    pub max_output_tokens: u32,
+    pub temperature: Option<f32>,
+    /// Thinking / reasoning budget in tokens (Anthropic / Gemini) or effort hint.
+    pub thinking_budget_tokens: Option<u32>,
+    pub reasoning_effort: Option<String>,
+    /// Stable cache routing key for OpenAI Responses API.
+    pub prompt_cache_key: Option<String>,
+    /// Optional explicit KV slot ID for `llama.cpp` (`n_parallel >= 2`).
+    pub local_slot_id: Option<i32>,
+    /// Timeout in milliseconds for the HTTP call.
+    pub timeout_ms: u64,
+}
+
+impl Default for GenerateOptions {
+    fn default() -> Self {
+        Self {
+            max_output_tokens: 8_192,
+            temperature: None,
+            thinking_budget_tokens: None,
+            reasoning_effort: None,
+            prompt_cache_key: None,
+            local_slot_id: None,
+            timeout_ms: 120_000,
+        }
+    }
+}
+
+/// Normalized stop reason across all 4 wire dialects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    EndTurn,
+    ToolUse,
+    MaxTokens,
+    StopSequence,
+    SafetyOrRefusal,
+    Unknown(String),
+}
+
+/// Normalized incremental streaming event emitted while decoding a provider SSE response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StreamEvent {
+    TextDelta { text: String },
+    ReasoningDelta { text: String },
+    ReasoningCompleted { blob: ReasoningBlob },
+    ToolUseCompleted { call: ToolCall },
+    Usage { usage: UsageReport },
+    Finished { stop_reason: StopReason },
+}
+
+/// Assembled final response from a completed streaming or non-streaming dialect call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DialectResponse {
+    pub blocks: Vec<ContentBlock>,
+    pub stop_reason: StopReason,
+    pub usage: UsageReport,
+}
+
+/// Outbound HTTP request built by a wire dialect.
+#[derive(Debug, Clone)]
+pub struct HttpRequest {
+    pub url: String,
+    /// `(header_name, header_value)` — kept out of process `argv` by `CurlTransport`.
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub timeout_ms: u64,
+}
+
+/// Pluggable HTTP/SSE transport so wire dialects are 100% deterministic in offline tests
+/// while using system TLS/HTTP2 in production.
+pub trait HttpTransport: Send + Sync {
+    fn post_stream<'a>(&'a self, req: HttpRequest) -> ProviderFuture<'a, Result<BoxByteStream>>;
+}
+
+/// Production streaming HTTP transport backed by `/usr/bin/curl --config -`.
+///
+/// Passes URL and secret headers (`Authorization`, `x-api-key`) strictly over `stdin` so
+/// credentials NEVER appear in `ps aux` or `/proc/<pid>/cmdline`, and uses `env_clear()`
+/// with minimal locale/proxy-safe environment.
+#[derive(Debug, Clone, Default)]
+pub struct CurlTransport {
+    pub curl_bin: Option<String>,
+}
+
+impl CurlTransport {
+    pub fn new() -> Self {
+        Self { curl_bin: None }
+    }
+
+    fn escape_curl_config_value(val: &str) -> String {
+        let mut out = String::with_capacity(val.len() + 2);
+        out.push('"');
+        for ch in val.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+}
+
+const CURL_STATUS_SENTINEL: &str = "\n__AGD_HTTP_STATUS__:";
+
+impl HttpTransport for CurlTransport {
+    fn post_stream<'a>(&'a self, req: HttpRequest) -> ProviderFuture<'a, Result<BoxByteStream>> {
+        Box::pin(async move {
+            let bin = self.curl_bin.as_deref().unwrap_or("curl");
+            let max_time_secs = (req.timeout_ms.max(1_000) as f64) / 1000.0;
+
+            let mut config = String::new();
+            config.push_str(&format!("url = {}\n", Self::escape_curl_config_value(&req.url)));
+            config.push_str("request = \"POST\"\n");
+            config.push_str("silent\nshow-error\nno-buffer\n");
+            config.push_str(&format!("max-time = {max_time_secs:.3}\n"));
+            config.push_str(&format!(
+                "write-out = {}\n",
+                Self::escape_curl_config_value(&format!("{CURL_STATUS_SENTINEL}%{{http_code}}\n"))
+            ));
+            for (k, v) in &req.headers {
+                config.push_str(&format!(
+                    "header = {}\n",
+                    Self::escape_curl_config_value(&format!("{k}: {v}"))
+                ));
+            }
+
+            let body_file = tempfile_in_mem_or_tmp(&req.body).await?;
+            let body_path_str = body_file
+                .to_str()
+                .ok_or_else(|| ProviderError::Transport("non-utf8 temp body path".into()))?
+                .to_string();
+            config.push_str(&format!(
+                "data-binary = {}\n",
+                Self::escape_curl_config_value(&format!("@{body_path_str}"))
+            ));
+
+            let mut cmd = Command::new(bin);
+            cmd.env_clear();
+            for var in [
+                "PATH",
+                "SSL_CERT_FILE",
+                "SSL_CERT_DIR",
+                "HTTPS_PROXY",
+                "HTTP_PROXY",
+                "NO_PROXY",
+            ] {
+                if let Ok(val) = std::env::var(var) {
+                    cmd.env(var, val);
+                }
+            }
+            cmd.arg("--config")
+                .arg("-")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| ProviderError::Transport(format!("failed to spawn curl: {e}")))?;
+
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(config.as_bytes())
+                    .await
+                    .map_err(|e| ProviderError::Transport(format!("curl stdin write: {e}")))?;
+                drop(stdin);
+            }
+
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| ProviderError::Transport("missing curl stdout".into()))?;
+            let stderr = child
+                .stderr
+                .take()
+                .ok_or_else(|| ProviderError::Transport("missing curl stderr".into()))?;
+
+            let (tx, rx) = mpsc::channel::<Result<Bytes>>(64);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stdout);
+                let mut err_reader = BufReader::new(stderr);
+                let mut line = Vec::new();
+                let mut error_body = Vec::new();
+                let mut status_code: Option<u16> = None;
+
+                loop {
+                    line.clear();
+                    match reader.read_until(b'\n', &mut line).await {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if let Ok(s) = std::str::from_utf8(&line)
+                                && let Some(code_str) =
+                                    s.trim_end().strip_prefix(CURL_STATUS_SENTINEL.trim_start())
+                                && let Ok(code) = code_str.trim().parse::<u16>()
+                            {
+                                status_code = Some(code);
+                                continue;
+                            }
+                            error_body.extend_from_slice(&line);
+                            if tx.send(Ok(Bytes::copy_from_slice(&line))).await.is_err() {
+                                let _ = tokio::fs::remove_file(&body_file).await;
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx
+                                .send(Err(ProviderError::Transport(format!(
+                                    "curl stdout read: {e}"
+                                ))))
+                                .await;
+                            let _ = tokio::fs::remove_file(&body_file).await;
+                            return;
+                        }
+                    }
+                }
+
+                let mut stderr_str = String::new();
+                let _ = tokio::io::AsyncReadExt::read_to_string(&mut err_reader, &mut stderr_str)
+                    .await;
+                let wait_res = child.wait().await;
+                let _ = tokio::fs::remove_file(&body_file).await;
+
+                if let Some(code) = status_code
+                    && code >= 400
+                {
+                    let body_text = String::from_utf8_lossy(&error_body).into_owned();
+                    let err = classify_http_error(code, body_text);
+                    let _ = tx.send(Err(err)).await;
+                    return;
+                }
+
+                if let Ok(exit) = wait_res
+                    && !exit.success()
+                {
+                    let _ = tx
+                        .send(Err(ProviderError::Transport(format!(
+                            "curl exited with {exit}: {}",
+                            stderr_str.trim()
+                        ))))
+                        .await;
+                }
+            });
+
+            let stream = futures::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            });
+            Ok(Box::pin(stream) as BoxByteStream)
+        })
+    }
+}
+
+async fn tempfile_in_mem_or_tmp(bytes: &[u8]) -> Result<std::path::PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let base = if std::path::Path::new("/dev/shm").is_dir() {
+        std::path::PathBuf::from("/dev/shm")
+    } else {
+        std::env::temp_dir()
+    };
+    let path = base.join(format!("agd-req-{pid}-{seq}.bin"));
+    let mut f = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .await
+        .map_err(|e| ProviderError::Transport(format!("create temp request file: {e}")))?;
+    f.write_all(bytes)
+        .await
+        .map_err(|e| ProviderError::Transport(format!("write temp request file: {e}")))?;
+    Ok(path)
+}
+
+/// Classify HTTP error codes, mapping `413` and known context-length error bodies to
+/// [`ProviderError::ContextOverflow`] for reactive Materializer shrinking.
+pub fn classify_http_error(status: u16, body: String) -> ProviderError {
+    let lower = body.to_ascii_lowercase();
+    let is_overflow = status == 413
+        || lower.contains("prompt is too long")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("exceeds the maximum number of tokens")
+        || lower.contains("input token count exceeds");
+    if is_overflow {
+        let actual_tokens = extract_first_token_number(&lower);
+        ProviderError::ContextOverflow {
+            actual_tokens,
+            message: body,
+        }
+    } else {
+        ProviderError::HttpStatus { status, body }
+    }
+}
+
+fn extract_first_token_number(lower: &str) -> Option<usize> {
+    // Look for patterns like "210450 tokens > 200000" or "resulted in 135000 tokens".
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    for window in tokens.windows(2) {
+        if window[1].starts_with("token") {
+            let cleaned: String = window[0].chars().filter(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = cleaned.parse::<usize>()
+                && n > 0
+            {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// Deterministic mock transport recording outbound requests and replaying scripted chunks/errors.
+#[derive(Clone, Default)]
+pub struct MockTransport {
+    recorded: Arc<Mutex<Vec<HttpRequest>>>,
+    responses: Arc<Mutex<VecDeque<Result<Vec<Bytes>>>>>,
+}
+
+impl MockTransport {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_sse_chunks(&self, chunks: impl IntoIterator<Item = impl Into<Bytes>>) {
+        let vec = chunks.into_iter().map(Into::into).collect();
+        self.responses.lock().unwrap().push_back(Ok(vec));
+    }
+
+    pub fn push_error(&self, err: ProviderError) {
+        self.responses.lock().unwrap().push_back(Err(err));
+    }
+
+    pub fn take_recorded(&self) -> Vec<HttpRequest> {
+        std::mem::take(&mut *self.recorded.lock().unwrap())
+    }
+}
+
+impl HttpTransport for MockTransport {
+    fn post_stream<'a>(&'a self, req: HttpRequest) -> ProviderFuture<'a, Result<BoxByteStream>> {
+        self.recorded.lock().unwrap().push(req);
+        let next = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Err(ProviderError::Transport("no scripted mock response".into())));
+        Box::pin(async move {
+            let chunks = next?;
+            let stream = futures::stream::iter(chunks.into_iter().map(Ok));
+            Ok(Box::pin(stream) as BoxByteStream)
+        })
+    }
+}
+
+/// One parsed Server-Sent Events (`text/event-stream`) frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SseFrame {
+    pub event: Option<String>,
+    pub data: String,
+}
+
+/// Incremental byte-chunk SSE parser handling arbitrary chunk splits and `\r\n` / `\n` endings.
+#[derive(Debug, Default)]
+pub struct SseParser {
+    buf: Vec<u8>,
+    cur_event: Option<String>,
+    cur_data: Vec<String>,
+}
+
+impl SseParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed raw bytes and drain any completed SSE frames.
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<SseFrame>> {
+        self.buf.extend_from_slice(chunk);
+        let mut frames = Vec::new();
+
+        while let Some(nl_pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let mut line_bytes: Vec<u8> = self.buf.drain(..=nl_pos).collect();
+            if line_bytes.last() == Some(&b'\n') {
+                line_bytes.pop();
+            }
+            if line_bytes.last() == Some(&b'\r') {
+                line_bytes.pop();
+            }
+
+            if line_bytes.is_empty() {
+                if !self.cur_data.is_empty() || self.cur_event.is_some() {
+                    frames.push(SseFrame {
+                        event: self.cur_event.take(),
+                        data: self.cur_data.join("\n"),
+                    });
+                    self.cur_data.clear();
+                }
+                continue;
+            }
+
+            let line = std::str::from_utf8(&line_bytes)
+                .map_err(|e| ProviderError::Decode(format!("invalid UTF-8 in SSE line: {e}")))?;
+
+            if line.starts_with(':') {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("event:") {
+                self.cur_event = Some(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                self.cur_data
+                    .push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+            }
+        }
+
+        Ok(frames)
+    }
+
+    /// Flush any trailing frame when the stream closes without a final blank line.
+    pub fn finish(&mut self) -> Option<SseFrame> {
+        if !self.buf.is_empty()
+            && let Ok(line) = std::str::from_utf8(&self.buf)
+        {
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if let Some(rest) = trimmed.strip_prefix("data:") {
+                self.cur_data
+                    .push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+            }
+            self.buf.clear();
+        }
+        if !self.cur_data.is_empty() || self.cur_event.is_some() {
+            let data = std::mem::take(&mut self.cur_data).join("\n");
+            Some(SseFrame {
+                event: self.cur_event.take(),
+                data,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Common trait implemented by all four wire dialects.
+pub trait ProviderDialect: Send + Sync {
+    /// Encode a materialized [`agd_core::resolve::PromptPlan`] into an outbound [`HttpRequest`].
+    fn build_request(
+        &self,
+        model: &str,
+        plan: &agd_core::resolve::PromptPlan,
+        opts: &GenerateOptions,
+    ) -> Result<HttpRequest>;
+
+    /// Execute a streaming inference call against `transport`, invoking `on_event` incrementally
+    /// and returning the assembled [`DialectResponse`] with latency filled in.
+    fn generate<'a>(
+        &'a self,
+        transport: &'a dyn HttpTransport,
+        model: &'a str,
+        plan: &'a agd_core::resolve::PromptPlan,
+        opts: &'a GenerateOptions,
+        on_event: &'a mut (dyn FnMut(StreamEvent) + Send),
+    ) -> ProviderFuture<'a, Result<DialectResponse>>;
+}
+
+/// Measure elapsed milliseconds cleanly with saturating u64 conversion.
+pub fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_parser_handles_split_chunks_and_crlf() {
+        let mut p = SseParser::new();
+        assert!(p.push(b"event: content_block_").unwrap().is_empty());
+        let frames = p
+            .push(b"delta\r\ndata: {\"a\":1}\r\ndata: {\"b\":2}\r\n\r\n")
+            .unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].event.as_deref(), Some("content_block_delta"));
+        assert_eq!(frames[0].data, "{\"a\":1}\n{\"b\":2}");
+    }
+
+    #[test]
+    fn classify_http_error_detects_413_and_context_overflow_messages() {
+        let err = classify_http_error(
+            400,
+            r#"{"error":{"message":"prompt is too long: 214500 tokens > 200000 maximum"}}"#.into(),
+        );
+        match err {
+            ProviderError::ContextOverflow { actual_tokens, .. } => {
+                assert_eq!(actual_tokens, Some(214_500));
+            }
+            other => panic!("expected ContextOverflow, got {other:?}"),
+        }
+    }
+}

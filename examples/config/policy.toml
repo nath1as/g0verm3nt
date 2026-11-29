@@ -1,0 +1,80 @@
+# Declarative capability policy configuration (PolicyConfig)
+# Matches crates/agd-core/src/policy.rs exactly.
+
+[desktop_allowlist]
+strict = false
+allowed_classes = [
+    "org.gnome.Nautilus",
+    "Alacritty",
+    "org.wezterm.wezterm"
+]
+denied_classes = [
+    "keepassxc",
+    "1password",
+    "firefox"
+]
+
+[[rules]]
+principal = "*"
+tool = "*"
+target = "~/.ssh/**"
+verdict = { verdict = "deny", reason = "SSH private keys are strictly protected" }
+
+[[rules]]
+principal = "*"
+tool = "*"
+target = "~/.gnupg/**"
+verdict = { verdict = "deny", reason = "GnuPG keyring is strictly protected" }
+
+[[rules]]
+principal = "*"
+tool = "*"
+target = "~/.aws/credentials"
+verdict = { verdict = "deny", reason = "AWS credentials are strictly protected" }
+
+[[rules]]
+principal = "*"
+tool = "*"
+target = "~/.kube/config"
+verdict = { verdict = "deny", reason = "Kubernetes config is strictly protected" }
+
+[[rules]]
+principal = "*"
+tool = "*"
+target = "*"
+categories = ["core_protected"]
+verdict = { verdict = "ask", lane = "now", reason = "protected core path modification requires approval" }
+
+[[rules]]
+principal = "*"
+tool = "*"
+target = "*"
+categories = ["desktop_input"]
+verdict = { verdict = "ask", lane = "now", reason = "desktop input automation requires approval" }
+
+[[rules]]
+principal = "*"
+tool = "*"
+target = "*"
+categories = ["intention_set"]
+verdict = { verdict = "ask", lane = "now", reason = "modifying intention set requires approval" }
+
+[[rules]]
+principal = "*"
+tool = "*"
+target = "*"
+categories = ["worktree_edit", "worktree_test"]
+verdict = { verdict = "sandbox", profile = "worktree_rw_net_disabled" }
+
+[[rules]]
+principal = "*"
+tool = "*"
+target = "*"
+categories = ["read"]
+verdict = "allow"
+
+[[rules]]
+principal = "*"
+tool = "*"
+target = "*"
+verdict = { verdict = "ask", lane = "now", reason = "unclassified action requires human approval" }

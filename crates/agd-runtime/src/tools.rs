@@ -1,0 +1,2846 @@
+//! Built-in computer-wide tool suite for the `agathodaemon` Continuum harness.
+//!
+//! Registers six frozen core tools into [`ToolRegistry`]:
+//! - [`TOOL_FS_READ`] (`fs_read`) — UTF-8 file reading with deterministic hashlines,
+//!   [`ObservedFile`] provenance tracking in `project:<repo_id>`, and [`TurnDiffTracker`] baseline recording.
+//! - [`TOOL_FS_WRITE`] (`fs_write`) — file creation/overwrite with external-drift guards and notices.
+//! - [`TOOL_FS_EDIT_HASHLINE`] (`fs_edit_hashline`) — atomic hash-verified line edits with fresh
+//!   surrounding hashlines on mismatch for 1-turn self-correction.
+//! - [`TOOL_APPLY_PATCH`] (`apply_patch`) — unified diff path validation + `git apply --check` /
+//!   `git apply` under a clean `env_clear()` environment.
+//! - [`TOOL_SEARCH_CODE`] (`search_code`) — live `rg`/`walkdir` code search via [`live_search`].
+//! - [`TOOL_BASH`] (`bash`) — `/bin/sh -c` execution via [`SandboxedRunner`] with durable
+//!   `Planned` -> `Observed` / `Indeterminate` [`ActionReceipt`] tracking in `ShardId::Continuum`.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use agd_core::backend::ContinuumBackend;
+use agd_core::edit::{
+    DriftKind, FileFingerprint, HashlineEdit, TurnDiffTracker, apply_hashline_edits, line_hash,
+};
+use agd_core::policy::{ActionCategory, SandboxProfile, is_credential_path};
+use agd_core::schema::{
+    ActionReceipt, CoreError, ObservedFile, Prop, ReceiptStatus, ShardId, TaintLevel, ToolDef,
+    keys,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+
+use crate::engine::{
+    CoreToolSpec, EngineError, EngineFuture, RawToolOutput, Result as EngineResult, SharedBackend,
+    ToolExecutionContext, ToolExecutor, ToolPolicyClassifier, ToolRegistry,
+};
+use crate::sandbox::{RunRequest, SandboxCapabilities, SandboxCommandSpec, SandboxedRunner};
+use crate::worktree::{SearchOutput, git_common_dir_id, live_search};
+
+pub const TOOL_FS_READ: &str = "fs_read";
+pub const TOOL_FS_WRITE: &str = "fs_write";
+pub const TOOL_FS_EDIT_HASHLINE: &str = "fs_edit_hashline";
+pub const TOOL_APPLY_PATCH: &str = "apply_patch";
+pub const TOOL_SEARCH_CODE: &str = "search_code";
+pub const TOOL_BASH: &str = "bash";
+
+const DEFAULT_BASH_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_SEARCH_MAX_MATCHES: usize = 100;
+const HASHLINE_CONTEXT_RADIUS: usize = 4;
+
+/// Policy classifier for path-addressed filesystem tools (`fs_read`, `fs_write`,
+/// `fs_edit_hashline`, `search_code`).
+#[derive(Debug, Clone)]
+pub struct PathToolClassifier {
+    workspace_root: PathBuf,
+    category: ActionCategory,
+    arg_keys: Vec<&'static str>,
+    default_to_workspace: bool,
+}
+
+impl PathToolClassifier {
+    /// Create a new classifier resolving target path arguments against `workspace_root`.
+    pub fn new(
+        workspace_root: impl Into<PathBuf>,
+        category: ActionCategory,
+        arg_keys: Vec<&'static str>,
+        default_to_workspace: bool,
+    ) -> Self {
+        Self {
+            workspace_root: workspace_root.into(),
+            category,
+            arg_keys,
+            default_to_workspace,
+        }
+    }
+}
+
+impl ToolPolicyClassifier for PathToolClassifier {
+    fn classify(&self, _tool_name: &str, args: &Value) -> (ActionCategory, String) {
+        for key in &self.arg_keys {
+            if let Some(raw) = args.get(*key).and_then(Value::as_str) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    if is_sensitive_path_str(trimmed) {
+                        return (ActionCategory::CredentialPath, trimmed.to_string());
+                    }
+                    let resolved = resolve_lexical_path(&self.workspace_root, trimmed);
+                    let resolved_str = resolved.to_string_lossy().into_owned();
+                    let cat = if is_sensitive_path_str(&resolved_str) {
+                        ActionCategory::CredentialPath
+                    } else {
+                        self.category
+                    };
+                    return (cat, resolved_str);
+                }
+            }
+        }
+        if self.default_to_workspace {
+            (
+                self.category,
+                normalize_lexical(&self.workspace_root)
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        } else {
+            (self.category, "*".to_string())
+        }
+    }
+}
+
+/// Policy classifier for `apply_patch`, inspecting unified diff headers for credential or
+/// `core/*` targets before falling back to the first touched path or `cwd`.
+#[derive(Debug, Clone)]
+pub struct PatchToolClassifier {
+    workspace_root: PathBuf,
+}
+
+impl PatchToolClassifier {
+    /// Create a classifier resolving patch paths relative to `workspace_root`.
+    pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
+        Self {
+            workspace_root: workspace_root.into(),
+        }
+    }
+}
+
+impl ToolPolicyClassifier for PatchToolClassifier {
+    fn classify(&self, _tool_name: &str, args: &Value) -> (ActionCategory, String) {
+        let base_dir = args
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| resolve_lexical_path(&self.workspace_root, raw))
+            .unwrap_or_else(|| normalize_lexical(&self.workspace_root));
+
+        if let Some(patch) = args.get("patch").and_then(Value::as_str) {
+            let touched = extract_patch_paths(patch);
+            let mut first_resolved: Option<String> = None;
+            let mut core_target: Option<String> = None;
+
+            for raw_path in touched {
+                if is_sensitive_path_str(&raw_path) {
+                    return (ActionCategory::CredentialPath, raw_path);
+                }
+                let candidate = resolve_lexical_path(&base_dir, &raw_path);
+                let candidate_str = candidate.to_string_lossy().into_owned();
+                if is_sensitive_path_str(&candidate_str) {
+                    return (ActionCategory::CredentialPath, candidate_str);
+                }
+                if core_target.is_none() && is_core_protected_path(&raw_path, &candidate_str) {
+                    core_target = Some(candidate_str.clone());
+                }
+                if first_resolved.is_none() {
+                    first_resolved = Some(candidate_str);
+                }
+            }
+
+            if let Some(core) = core_target {
+                return (ActionCategory::CoreProtected, core);
+            }
+            if let Some(first) = first_resolved {
+                return (ActionCategory::WorktreeEdit, first);
+            }
+        }
+
+        (
+            ActionCategory::WorktreeEdit,
+            base_dir.to_string_lossy().into_owned(),
+        )
+    }
+}
+
+/// Policy classifier for `bash`, classifying commands under [`ActionCategory::HostShell`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BashToolClassifier;
+
+impl ToolPolicyClassifier for BashToolClassifier {
+    fn classify(&self, _tool_name: &str, args: &Value) -> (ActionCategory, String) {
+        let target = args
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("*")
+            .to_string();
+        (ActionCategory::HostShell, target)
+    }
+}
+
+/// Complete built-in computer-wide tool suite bound to a workspace and shared Continuum backend.
+pub struct BuiltInToolSuite<B: ContinuumBackend + Send + 'static> {
+    workspace_root: PathBuf,
+    backend: SharedBackend<B>,
+    diff_tracker: Arc<Mutex<TurnDiffTracker>>,
+    pending_reread: Arc<Mutex<BTreeSet<String>>>,
+    sandbox_runner: Arc<SandboxedRunner>,
+    default_sandbox: SandboxProfile,
+    receipt_seq: Arc<AtomicU64>,
+    default_timeout: Duration,
+    project_id_cache: Arc<Mutex<Option<String>>>,
+}
+
+impl<B: ContinuumBackend + Send + 'static> Clone for BuiltInToolSuite<B> {
+    fn clone(&self) -> Self {
+        Self {
+            workspace_root: self.workspace_root.clone(),
+            backend: self.backend.clone(),
+            diff_tracker: Arc::clone(&self.diff_tracker),
+            pending_reread: Arc::clone(&self.pending_reread),
+            sandbox_runner: Arc::clone(&self.sandbox_runner),
+            default_sandbox: self.default_sandbox,
+            receipt_seq: Arc::clone(&self.receipt_seq),
+            default_timeout: self.default_timeout,
+            project_id_cache: Arc::clone(&self.project_id_cache),
+        }
+    }
+}
+
+impl<B: ContinuumBackend + Send + 'static> fmt::Debug for BuiltInToolSuite<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BuiltInToolSuite")
+            .field("workspace_root", &self.workspace_root)
+            .field("default_sandbox", &self.default_sandbox)
+            .field("default_timeout", &self.default_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
+    /// Construct a new built-in tool suite rooted at `workspace_root` using `backend`.
+    pub fn new(workspace_root: impl Into<PathBuf>, backend: SharedBackend<B>) -> Self {
+        Self {
+            workspace_root: workspace_root.into(),
+            backend,
+            diff_tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
+            pending_reread: Arc::new(Mutex::new(BTreeSet::new())),
+            sandbox_runner: Arc::new(SandboxedRunner::probe()),
+            default_sandbox: SandboxProfile::HostFull,
+            receipt_seq: Arc::new(AtomicU64::new(1)),
+            default_timeout: Duration::from_millis(DEFAULT_BASH_TIMEOUT_MS),
+            project_id_cache: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Share an external [`TurnDiffTracker`] (e.g. synchronized with `TurnEngine`).
+    pub fn with_diff_tracker(mut self, diff_tracker: Arc<Mutex<TurnDiffTracker>>) -> Self {
+        self.diff_tracker = diff_tracker;
+        self
+    }
+
+    /// Override the [`SandboxedRunner`] used by `bash`.
+    pub fn with_sandbox_runner(mut self, sandbox_runner: Arc<SandboxedRunner>) -> Self {
+        self.sandbox_runner = sandbox_runner;
+        self
+    }
+
+    /// Construct a [`SandboxedRunner`] from explicit [`SandboxCapabilities`].
+    pub fn with_sandbox_capabilities(mut self, caps: SandboxCapabilities) -> Self {
+        self.sandbox_runner = Arc::new(SandboxedRunner::new(caps));
+        self
+    }
+
+    /// Override the fallback [`SandboxProfile`] when `ToolExecutionContext::sandbox` is `None`.
+    pub fn with_default_sandbox(mut self, profile: SandboxProfile) -> Self {
+        self.default_sandbox = profile;
+        self
+    }
+
+    /// Share or initialize the atomic `ActionReceipt` sequence counter.
+    pub fn with_receipt_seq(mut self, receipt_seq: Arc<AtomicU64>) -> Self {
+        self.receipt_seq = receipt_seq;
+        self
+    }
+
+    /// Override the default timeout for `bash` commands when `timeout_ms` is omitted.
+    pub fn with_default_timeout(mut self, timeout: Duration) -> Self {
+        self.default_timeout = timeout;
+        self
+    }
+
+    /// Pre-populate the `project:<repo_id>` identifier used for `ObservedFile` storage.
+    pub fn with_project_id(self, project_id: impl Into<String>) -> Self {
+        let mut guard = self
+            .project_id_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(project_id.into());
+        drop(guard);
+        self
+    }
+
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    pub fn backend(&self) -> &SharedBackend<B> {
+        &self.backend
+    }
+
+    pub fn diff_tracker(&self) -> &Arc<Mutex<TurnDiffTracker>> {
+        &self.diff_tracker
+    }
+
+    pub fn sandbox_runner(&self) -> &Arc<SandboxedRunner> {
+        &self.sandbox_runner
+    }
+
+    pub fn receipt_seq(&self) -> &Arc<AtomicU64> {
+        &self.receipt_seq
+    }
+
+    pub fn default_sandbox(&self) -> SandboxProfile {
+        self.default_sandbox
+    }
+
+    pub fn default_timeout(&self) -> Duration {
+        self.default_timeout
+    }
+
+    /// Resolve and cache the `repo_id` used for `ShardId::Project(repo_id)`.
+    pub async fn project_id(&self) -> String {
+        {
+            let guard = self
+                .project_id_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.as_ref() {
+                return cached.clone();
+            }
+        }
+
+        let computed = match git_common_dir_id(&self.workspace_root).await {
+            Ok(id) => id,
+            Err(_) => {
+                let canon = tokio::fs::canonicalize(&self.workspace_root)
+                    .await
+                    .unwrap_or_else(|_| normalize_lexical(&self.workspace_root));
+                blake3::hash(canon.as_os_str().as_encoded_bytes())
+                    .to_hex()
+                    .to_string()
+            }
+        };
+
+        let mut guard = self
+            .project_id_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get_or_insert_with(|| computed).clone()
+    }
+
+    /// Build [`CoreToolSpec`] descriptors for all six built-in tools backed by `self`.
+    pub fn core_tool_specs(self: &Arc<Self>) -> Vec<CoreToolSpec> {
+        let executor: Arc<dyn ToolExecutor> = Arc::clone(self) as Arc<dyn ToolExecutor>;
+        vec![
+            CoreToolSpec::new(
+                fs_read_def(),
+                ActionCategory::Read,
+                Arc::clone(&executor),
+            )
+            .with_target_keys(["path"])
+            .with_classifier(Arc::new(PathToolClassifier::new(
+                &self.workspace_root,
+                ActionCategory::Read,
+                vec!["path"],
+                false,
+            ))),
+            CoreToolSpec::new(
+                fs_write_def(),
+                ActionCategory::WorktreeEdit,
+                Arc::clone(&executor),
+            )
+            .with_target_keys(["path"])
+            .with_classifier(Arc::new(PathToolClassifier::new(
+                &self.workspace_root,
+                ActionCategory::WorktreeEdit,
+                vec!["path"],
+                false,
+            ))),
+            CoreToolSpec::new(
+                fs_edit_hashline_def(),
+                ActionCategory::WorktreeEdit,
+                Arc::clone(&executor),
+            )
+            .with_target_keys(["path"])
+            .with_classifier(Arc::new(PathToolClassifier::new(
+                &self.workspace_root,
+                ActionCategory::WorktreeEdit,
+                vec!["path"],
+                false,
+            ))),
+            CoreToolSpec::new(
+                apply_patch_def(),
+                ActionCategory::WorktreeEdit,
+                Arc::clone(&executor),
+            )
+            .with_target_keys(["cwd"])
+            .with_classifier(Arc::new(PatchToolClassifier::new(&self.workspace_root))),
+            CoreToolSpec::new(
+                search_code_def(),
+                ActionCategory::Read,
+                Arc::clone(&executor),
+            )
+            .with_target_keys(["path"])
+            .with_classifier(Arc::new(PathToolClassifier::new(
+                &self.workspace_root,
+                ActionCategory::Read,
+                vec!["path"],
+                true,
+            ))),
+            CoreToolSpec::new(bash_def(), ActionCategory::HostShell, executor)
+                .with_target_keys(["command"])
+                .with_classifier(Arc::new(BashToolClassifier)),
+        ]
+    }
+
+    /// Register all six built-in tools into `registry`.
+    pub fn register_into(&self, registry: &mut ToolRegistry) {
+        let shared = Arc::new(self.clone());
+        for spec in shared.core_tool_specs() {
+            registry.register_core_tool(spec);
+        }
+    }
+
+    async fn exec_fs_read(&self, args: Value) -> EngineResult<RawToolOutput> {
+        let parsed: FsReadArgs = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(err) => {
+                return Ok(RawToolOutput::err(format!(
+                    "invalid fs_read arguments: {err}"
+                )));
+            }
+        };
+        if parsed.path.trim().is_empty() {
+            return Ok(RawToolOutput::err("fs_read requires a non-empty 'path'"));
+        }
+
+        let resolved = match self.resolve_and_guard_path(&parsed.path).await {
+            Ok(p) => p,
+            Err(err_msg) => {
+                return Ok(RawToolOutput::err(err_msg).with_taint(TaintLevel::LocalRepo));
+            }
+        };
+
+        let meta = match tokio::fs::metadata(&resolved).await {
+            Ok(m) => m,
+            Err(err) => {
+                return Ok(RawToolOutput::err(format!(
+                    "failed to stat '{}': {err}",
+                    resolved.display()
+                ))
+                .with_taint(TaintLevel::LocalRepo));
+            }
+        };
+        if !meta.is_file() {
+            return Ok(RawToolOutput::err(format!(
+                "path '{}' is not a regular file",
+                resolved.display()
+            ))
+            .with_taint(TaintLevel::LocalRepo));
+        }
+
+        let bytes = match tokio::fs::read(&resolved).await {
+            Ok(b) => b,
+            Err(err) => {
+                return Ok(RawToolOutput::err(format!(
+                    "failed to read '{}': {err}",
+                    resolved.display()
+                ))
+                .with_taint(TaintLevel::LocalRepo));
+            }
+        };
+        let content = match String::from_utf8(bytes.clone()) {
+            Ok(text) => text,
+            Err(_) => {
+                return Ok(RawToolOutput::err(format!(
+                    "file '{}' is not valid UTF-8 text",
+                    resolved.display()
+                ))
+                .with_taint(TaintLevel::LocalRepo));
+            }
+        };
+
+        let relpath = self.relpath_for(&resolved).await;
+        let mtime_ns = metadata_mtime_ns(&meta);
+        let fp = FileFingerprint::from_bytes(&bytes, mtime_ns);
+
+        let lines: Vec<&str> = content.lines().collect();
+        let total_lines = lines.len();
+
+        let (slice_label, rendered) = if total_lines == 0 {
+            if let Some(start) = parsed.start_line
+                && start > 0
+            {
+                return Ok(RawToolOutput::err(format!(
+                    "file '{relpath}' is empty (0 lines); requested start_line {start}"
+                ))
+                .with_taint(TaintLevel::LocalRepo));
+            }
+            if parsed.start_line == Some(0) || parsed.end_line == Some(0) {
+                return Ok(RawToolOutput::err("line numbers are 1-based (>= 1)")
+                    .with_taint(TaintLevel::LocalRepo));
+            }
+            (None, String::new())
+        } else {
+            let start = parsed.start_line.unwrap_or(1);
+            if start == 0 {
+                return Ok(RawToolOutput::err("start_line must be >= 1")
+                    .with_taint(TaintLevel::LocalRepo));
+            }
+            if start > total_lines {
+                return Ok(RawToolOutput::err(format!(
+                    "start_line {start} exceeds file '{relpath}' length ({total_lines} lines)"
+                ))
+                .with_taint(TaintLevel::LocalRepo));
+            }
+            let end = parsed.end_line.unwrap_or(total_lines).min(total_lines);
+            if end < start {
+                return Ok(RawToolOutput::err(format!(
+                    "end_line {end} is less than start_line {start}"
+                ))
+                .with_taint(TaintLevel::LocalRepo));
+            }
+
+            let slice = if parsed.start_line.is_some() || parsed.end_line.is_some() {
+                Some(format!("{start}..={end}"))
+            } else {
+                None
+            };
+
+            let slice_lines = &lines[(start - 1)..end];
+            let formatted = if parsed.hashlines {
+                slice_lines
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, line)| {
+                        let line_no = start + offset;
+                        format!("{line_no}:{} | {line}", line_hash(line))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                slice_lines.join("\n")
+            };
+            (slice, formatted)
+        };
+
+        // Record observation in TurnDiffTracker without resetting existing epoch baselines.
+        {
+            let mut tracker = self
+                .diff_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if tracker.baseline_fingerprint(&relpath).is_none() {
+                tracker.record_baseline(relpath.clone(), fp.clone(), Some(content));
+            } else {
+                let _ = tracker.check_external_drift(&relpath, Some(fp.clone()));
+            }
+        }
+        {
+            let mut pending = self
+                .pending_reread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pending.remove(&relpath);
+        }
+
+        // Persist ObservedFile provenance fact into `ShardId::Project(repo_id)`.
+        let repo_id = self.project_id().await;
+        let observed = ObservedFile {
+            relpath: relpath.clone(),
+            blake3_hex: fp.blake3_hex,
+            mtime_ns: fp.mtime_ns,
+            size: fp.size,
+            slice: slice_label,
+        };
+        let observed_bytes = serde_json::to_vec(&observed)?;
+        let mut backend = self.backend.clone();
+        backend.put_in_place(
+            &ShardId::Project(repo_id),
+            &keys::observed(&relpath),
+            Prop::Json,
+            &observed_bytes,
+        )?;
+
+        Ok(RawToolOutput::ok(rendered).with_taint(TaintLevel::LocalRepo))
+    }
+
+    async fn exec_fs_write(&self, args: Value) -> EngineResult<RawToolOutput> {
+        let parsed: FsWriteArgs = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(err) => {
+                return Ok(RawToolOutput::err(format!(
+                    "invalid fs_write arguments: {err}"
+                )));
+            }
+        };
+        if parsed.path.trim().is_empty() {
+            return Ok(RawToolOutput::err("fs_write requires a non-empty 'path'"));
+        }
+
+        let resolved = match self.resolve_and_guard_path(&parsed.path).await {
+            Ok(p) => p,
+            Err(err_msg) => return Ok(RawToolOutput::err(err_msg)),
+        };
+        let relpath = self.relpath_for(&resolved).await;
+
+        let existed_before = match tokio::fs::symlink_metadata(&resolved).await {
+            Ok(meta) => {
+                if !meta.is_file() {
+                    return Ok(RawToolOutput::err(format!(
+                        "target '{}' exists and is not a regular file",
+                        resolved.display()
+                    )));
+                }
+                true
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                return Ok(RawToolOutput::err(format!(
+                    "failed to stat '{}': {err}",
+                    resolved.display()
+                )));
+            }
+        };
+
+        if existed_before && !parsed.overwrite {
+            return Ok(RawToolOutput::err(format!(
+                "file '{relpath}' already exists and overwrite is false"
+            )));
+        }
+
+        let live_state = if existed_before {
+            match read_live_fingerprint(&resolved).await {
+                Ok(info) => Some(info),
+                Err(err) => {
+                    return Ok(RawToolOutput::err(format!(
+                        "failed to inspect existing file '{relpath}': {err}"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some(drift_err) = self.check_tracked_drift(
+            &relpath,
+            live_state.as_ref().map(|(fp, _)| fp.clone()),
+        ) {
+            return Ok(drift_err);
+        }
+
+        if let Some(parent) = resolved.parent()
+            && let Err(err) = tokio::fs::create_dir_all(parent).await
+        {
+            return Ok(RawToolOutput::err(format!(
+                "failed to create parent directory '{}': {err}",
+                parent.display()
+            )));
+        }
+
+        if let Err(err) = tokio::fs::write(&resolved, parsed.content.as_bytes()).await {
+            return Ok(RawToolOutput::err(format!(
+                "failed to write '{relpath}': {err}"
+            )));
+        }
+
+        let meta = match tokio::fs::metadata(&resolved).await {
+            Ok(m) => m,
+            Err(err) => {
+                return Ok(RawToolOutput::err(format!(
+                    "wrote '{relpath}' but failed to stat updated file: {err}"
+                )));
+            }
+        };
+        let new_fp = FileFingerprint::from_bytes(parsed.content.as_bytes(), metadata_mtime_ns(&meta));
+
+        {
+            let mut tracker = self
+                .diff_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if tracker.baseline_fingerprint(&relpath).is_none()
+                && let Some((old_fp, old_bytes)) = live_state
+            {
+                let old_text = String::from_utf8(old_bytes).ok();
+                tracker.record_baseline(relpath.clone(), old_fp, old_text);
+            }
+            let tracker_content = existed_before.then(|| parsed.content.clone());
+            tracker.record_tool_edit(relpath.clone(), new_fp, tracker_content);
+        }
+
+        let bytes_written = parsed.content.len();
+        let lines_written = parsed.content.lines().count();
+        let verb = if existed_before { "wrote" } else { "created" };
+        let summary = format!("{verb} {relpath} ({bytes_written} bytes, {lines_written} lines)");
+        let notice =
+            format!("fs_write: {verb} {relpath} ({bytes_written} bytes, {lines_written} lines)");
+
+        Ok(RawToolOutput::ok(summary).with_notice(notice))
+    }
+
+    async fn exec_fs_edit_hashline(&self, args: Value) -> EngineResult<RawToolOutput> {
+        let parsed: FsEditHashlineArgs = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(err) => {
+                return Ok(RawToolOutput::err(format!(
+                    "invalid fs_edit_hashline arguments: {err}"
+                )));
+            }
+        };
+        if parsed.path.trim().is_empty() {
+            return Ok(RawToolOutput::err(
+                "fs_edit_hashline requires a non-empty 'path'",
+            ));
+        }
+        if parsed.edits.is_empty() {
+            return Ok(RawToolOutput::err(
+                "fs_edit_hashline requires at least one edit in 'edits'",
+            ));
+        }
+
+        let resolved = match self.resolve_and_guard_path(&parsed.path).await {
+            Ok(p) => p,
+            Err(err_msg) => return Ok(RawToolOutput::err(err_msg)),
+        };
+        let relpath = self.relpath_for(&resolved).await;
+
+        let mut converted_edits = Vec::with_capacity(parsed.edits.len());
+        for (idx, item) in parsed.edits.iter().enumerate() {
+            match item.to_hashline_edit() {
+                Ok(edit) => converted_edits.push(edit),
+                Err(msg) => {
+                    return Ok(RawToolOutput::err(format!(
+                        "invalid edit at index {idx} for '{relpath}': {msg}"
+                    )));
+                }
+            }
+        }
+
+        let live_state = match read_live_fingerprint(&resolved).await {
+            Ok(info) => info,
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    let _ = self.check_tracked_drift(&relpath, None);
+                }
+                return Ok(RawToolOutput::err(format!(
+                    "failed to read '{relpath}': {err}"
+                )));
+            }
+        };
+        let (live_fp, live_bytes) = live_state;
+        let current_content = match String::from_utf8(live_bytes) {
+            Ok(text) => text,
+            Err(_) => {
+                return Ok(RawToolOutput::err(format!(
+                    "file '{relpath}' is not valid UTF-8 text"
+                )));
+            }
+        };
+
+        if let Some(drift_err) = self.check_tracked_drift(&relpath, Some(live_fp.clone())) {
+            return Ok(drift_err);
+        }
+
+        let updated_content = match apply_hashline_edits(&current_content, &converted_edits) {
+            Ok(updated) => updated,
+            Err(CoreError::PatchFailed(reason)) => {
+                let fresh_context =
+                    format_surrounding_hashlines(&current_content, &converted_edits);
+                let payload = json!({
+                    "error": "hashline_patch_failed",
+                    "path": relpath,
+                    "reason": reason,
+                    "fresh_hashlines": fresh_context,
+                    "guidance": "Retry fs_edit_hashline using the fresh line numbers and hashes in fresh_hashlines."
+                });
+                let formatted = serde_json::to_string_pretty(&payload)
+                    .unwrap_or_else(|_| format!("hashline_patch_failed: {reason}\n{fresh_context}"));
+                return Ok(RawToolOutput::err(formatted));
+            }
+            Err(err) => return Err(EngineError::Core(err)),
+        };
+
+        if let Err(err) = tokio::fs::write(&resolved, updated_content.as_bytes()).await {
+            return Ok(RawToolOutput::err(format!(
+                "failed to write updated '{relpath}': {err}"
+            )));
+        }
+
+        let meta = match tokio::fs::metadata(&resolved).await {
+            Ok(m) => m,
+            Err(err) => {
+                return Ok(RawToolOutput::err(format!(
+                    "edited '{relpath}' but failed to stat updated file: {err}"
+                )));
+            }
+        };
+        let new_fp = FileFingerprint::from_bytes(updated_content.as_bytes(), metadata_mtime_ns(&meta));
+
+        {
+            let mut tracker = self
+                .diff_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if tracker.baseline_fingerprint(&relpath).is_none() {
+                tracker.record_baseline(relpath.clone(), live_fp, Some(current_content.clone()));
+            }
+            tracker.record_tool_edit(relpath.clone(), new_fp, Some(updated_content.clone()));
+        }
+
+        let old_lines = current_content.lines().count();
+        let new_lines = updated_content.lines().count();
+        let edit_count = converted_edits.len();
+        let summary = format!(
+            "applied {edit_count} hashline edit(s) to {relpath} ({old_lines} -> {new_lines} lines)"
+        );
+        let notice = format!(
+            "fs_edit_hashline: {edit_count} edit(s) on {relpath} ({old_lines} -> {new_lines} lines)"
+        );
+
+        Ok(RawToolOutput::ok(summary).with_notice(notice))
+    }
+
+    async fn exec_apply_patch(&self, args: Value) -> EngineResult<RawToolOutput> {
+        let parsed: ApplyPatchArgs = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(err) => {
+                return Ok(RawToolOutput::err(format!(
+                    "invalid apply_patch arguments: {err}"
+                )));
+            }
+        };
+        if parsed.patch.trim().is_empty() {
+            return Ok(RawToolOutput::err(
+                "apply_patch requires a non-empty 'patch'",
+            ));
+        }
+
+        let effective_cwd = match parsed.cwd.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                match self.resolve_relative_contained_dir(raw).await {
+                    Ok(dir) => dir,
+                    Err(msg) => return Ok(RawToolOutput::err(msg)),
+                }
+            }
+            _ => normalize_lexical(&self.workspace_root),
+        };
+
+        let touched_paths = extract_patch_paths(&parsed.patch);
+        if touched_paths.is_empty() {
+            return Ok(RawToolOutput::err(
+                "invalid unified diff: no file headers (--- / +++) found",
+            ));
+        }
+
+        let norm_workspace = normalize_lexical(&self.workspace_root);
+        let mut validated_targets = Vec::with_capacity(touched_paths.len());
+
+        for raw_rel in &touched_paths {
+            if let Err(msg) = validate_patch_relpath(raw_rel, &effective_cwd, &norm_workspace).await
+            {
+                return Ok(RawToolOutput::err(msg));
+            }
+            let target_abs = normalize_lexical(&effective_cwd.join(raw_rel));
+            let relpath = self.relpath_for(&target_abs).await;
+            let pre_state = read_live_fingerprint(&target_abs).await.ok();
+            if let Some(drift_err) = self.check_tracked_drift(
+                &relpath,
+                pre_state.as_ref().map(|(fp, _)| fp.clone()),
+            ) {
+                return Ok(drift_err);
+            }
+            validated_targets.push((target_abs, relpath, pre_state));
+        }
+
+        if let Err(err_output) =
+            run_git_apply(&effective_cwd, &["apply", "--check"], parsed.patch.as_bytes()).await
+        {
+            return Ok(err_output);
+        }
+
+        if let Err(err_output) =
+            run_git_apply(&effective_cwd, &["apply"], parsed.patch.as_bytes()).await
+        {
+            return Ok(err_output);
+        }
+
+        let mut changed_relpaths = Vec::with_capacity(validated_targets.len());
+        for (target_abs, relpath, pre_state) in validated_targets {
+            let post_state = read_live_fingerprint(&target_abs).await.ok();
+            {
+                let mut tracker = self
+                    .diff_tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if tracker.baseline_fingerprint(&relpath).is_none()
+                    && let Some((old_fp, old_bytes)) = pre_state
+                {
+                    tracker.record_baseline(
+                        relpath.clone(),
+                        old_fp,
+                        String::from_utf8(old_bytes).ok(),
+                    );
+                }
+                match post_state {
+                    Some((new_fp, new_bytes)) => {
+                        tracker.record_tool_edit(
+                            relpath.clone(),
+                            new_fp,
+                            String::from_utf8(new_bytes).ok(),
+                        );
+                    }
+                    None => {
+                        tracker.record_tool_edit(
+                            relpath.clone(),
+                            FileFingerprint::from_bytes(&[], 0),
+                            Some(String::new()),
+                        );
+                    }
+                }
+            }
+            changed_relpaths.push(relpath);
+        }
+
+        let joined = changed_relpaths.join(", ");
+        let summary = format!(
+            "applied patch cleanly to {} file(s): {joined}",
+            changed_relpaths.len()
+        );
+        let notice = format!(
+            "apply_patch: modified {} file(s): {joined}",
+            changed_relpaths.len()
+        );
+        Ok(RawToolOutput::ok(summary).with_notice(notice))
+    }
+
+    async fn exec_search_code(&self, args: Value) -> EngineResult<RawToolOutput> {
+        let parsed: SearchCodeArgs = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(err) => {
+                return Ok(RawToolOutput::err(format!(
+                    "invalid search_code arguments: {err}"
+                )));
+            }
+        };
+        if parsed.pattern.is_empty() {
+            return Ok(RawToolOutput::err(
+                "search_code requires a non-empty 'pattern'",
+            ));
+        }
+
+        let target = match parsed.path.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => match self.resolve_and_guard_path(raw).await {
+                Ok(p) => p,
+                Err(msg) => return Ok(RawToolOutput::err(msg).with_taint(TaintLevel::LocalRepo)),
+            },
+            _ => normalize_lexical(&self.workspace_root),
+        };
+
+        let meta = match tokio::fs::metadata(&target).await {
+            Ok(m) => m,
+            Err(err) => {
+                return Ok(RawToolOutput::err(format!(
+                    "failed to stat search path '{}': {err}",
+                    target.display()
+                ))
+                .with_taint(TaintLevel::LocalRepo));
+            }
+        };
+
+        if meta.is_file() {
+            let content = match tokio::fs::read_to_string(&target).await {
+                Ok(s) => s,
+                Err(err) => {
+                    return Ok(RawToolOutput::err(format!(
+                        "failed to read '{}': {err}",
+                        target.display()
+                    ))
+                    .with_taint(TaintLevel::LocalRepo));
+                }
+            };
+            let rel = self.relpath_for(&target).await;
+            let mut lines = Vec::new();
+            let mut truncated = false;
+            for (idx, line) in content.lines().enumerate() {
+                if line.contains(&parsed.pattern) {
+                    if lines.len() >= parsed.max_matches {
+                        truncated = true;
+                        break;
+                    }
+                    lines.push(format!("{rel}:{}: {line}", idx + 1));
+                }
+            }
+            if lines.is_empty() {
+                return Ok(RawToolOutput::ok("No matches found.").with_taint(TaintLevel::LocalRepo));
+            }
+            if truncated {
+                lines.push(format!(
+                    "[truncated at {} matches; refine pattern or path]",
+                    parsed.max_matches
+                ));
+            }
+            return Ok(RawToolOutput::ok(lines.join("\n")).with_taint(TaintLevel::LocalRepo));
+        }
+
+        let search_out: SearchOutput =
+            match live_search(&target, &parsed.pattern, parsed.max_matches).await {
+                Ok(out) => out,
+                Err(err) => {
+                    return Ok(RawToolOutput::err(format!("search_code failed: {err}"))
+                        .with_taint(TaintLevel::LocalRepo));
+                }
+            };
+
+        let norm_ws = normalize_lexical(&self.workspace_root);
+        let norm_target = normalize_lexical(&target);
+        let prefix = norm_target.strip_prefix(&norm_ws).ok();
+
+        let mut lines = Vec::with_capacity(search_out.matches.len() + 1);
+        for m in &search_out.matches {
+            let display_path = match prefix {
+                Some(p) if !p.as_os_str().is_empty() => p.join(&m.path),
+                Some(_) => m.path.clone(),
+                None => norm_target.join(&m.path),
+            };
+            let display_str = display_path.to_string_lossy().replace('\\', "/");
+            if is_sensitive_path_str(&display_str) {
+                continue;
+            }
+            lines.push(format!("{display_str}:{}: {}", m.line_number, m.line));
+        }
+
+        if lines.is_empty() {
+            return Ok(RawToolOutput::ok("No matches found.").with_taint(TaintLevel::LocalRepo));
+        }
+        if search_out.truncated {
+            lines.push(format!(
+                "[truncated at {} matches; refine pattern or path]",
+                parsed.max_matches
+            ));
+        }
+
+        Ok(RawToolOutput::ok(lines.join("\n")).with_taint(TaintLevel::LocalRepo))
+    }
+
+    async fn exec_bash(
+        &self,
+        args: Value,
+        ctx: &ToolExecutionContext,
+    ) -> EngineResult<RawToolOutput> {
+        let parsed: BashArgs = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(err) => {
+                return Ok(RawToolOutput::err(format!("invalid bash arguments: {err}")));
+            }
+        };
+        if parsed.command.trim().is_empty() {
+            return Ok(RawToolOutput::err("bash requires a non-empty 'command'"));
+        }
+
+        let effective_cwd = match parsed.cwd.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => match self.resolve_and_guard_path(raw).await {
+                Ok(p) => p,
+                Err(msg) => return Ok(RawToolOutput::err(msg)),
+            },
+            _ => normalize_lexical(&self.workspace_root),
+        };
+        match tokio::fs::metadata(&effective_cwd).await {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => {
+                return Ok(RawToolOutput::err(format!(
+                    "bash cwd '{}' is not a directory",
+                    effective_cwd.display()
+                )));
+            }
+            Err(err) => {
+                return Ok(RawToolOutput::err(format!(
+                    "bash cwd '{}' does not exist: {err}",
+                    effective_cwd.display()
+                )));
+            }
+        }
+
+        let profile = ctx.sandbox.unwrap_or(self.default_sandbox);
+        let mut spec = SandboxCommandSpec::new("/bin/sh", &effective_cwd, profile);
+        spec.args = vec!["-c".to_string(), parsed.command.clone()];
+        spec.worktree_dir = Some(normalize_lexical(&self.workspace_root));
+
+        let seq = self.allocate_receipt_seq()?;
+        let receipt_key = keys::receipt(seq);
+
+        // Persist durable Planned receipt in ShardId::Continuum BEFORE spawning.
+        let initial_planned = ActionReceipt {
+            seq,
+            tool_call_id: ctx.tool_call_id.clone(),
+            principal: ctx.principal.to_string(),
+            tool: TOOL_BASH.to_string(),
+            target: parsed.command.clone(),
+            taint: ctx.taint,
+            status: ReceiptStatus::Planned { pgid: None },
+            timestamp_ms: now_millis(),
+        };
+        self.persist_continuum_receipt(&receipt_key, &initial_planned)?;
+
+        let mut req = RunRequest::new(
+            seq,
+            ctx.tool_call_id.clone(),
+            ctx.principal.to_string(),
+            TOOL_BASH,
+            parsed.command.clone(),
+            ctx.taint,
+            spec,
+        );
+        req.timeout = parsed
+            .timeout_ms
+            .map(Duration::from_millis)
+            .unwrap_or(self.default_timeout);
+
+        let backend_for_planned = self.backend.clone();
+        let receipt_key_for_planned = receipt_key.clone();
+        let planned_persist_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let planned_persist_err_c = Arc::clone(&planned_persist_err);
+
+        let run_res = self
+            .sandbox_runner
+            .run_with_receipt(req, move |planned_with_pgid| {
+                if let Ok(bytes) = serde_json::to_vec(&planned_with_pgid) {
+                    let mut b = backend_for_planned.clone();
+                    if let Err(err) =
+                        b.put_in_place(&ShardId::Continuum, &receipt_key_for_planned, Prop::Json, &bytes)
+                    {
+                        let mut g = planned_persist_err_c
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *g = Some(err.to_string());
+                    }
+                }
+            })
+            .await;
+
+        if let Some(err_msg) = planned_persist_err
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            return Err(EngineError::Core(CoreError::Backend(err_msg)));
+        }
+
+        let (output, final_receipt) = match run_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                let ind_receipt = ActionReceipt {
+                    seq,
+                    tool_call_id: ctx.tool_call_id.clone(),
+                    principal: ctx.principal.to_string(),
+                    tool: TOOL_BASH.to_string(),
+                    target: parsed.command,
+                    taint: ctx.taint,
+                    status: ReceiptStatus::Indeterminate {
+                        reason: err.to_string(),
+                    },
+                    timestamp_ms: now_millis(),
+                };
+                self.persist_continuum_receipt(&receipt_key, &ind_receipt)?;
+                return Ok(
+                    RawToolOutput::err(format!("bash failed to spawn: {err}"))
+                        .with_exit_code(None)
+                        .with_taint(ctx.taint),
+                );
+            }
+        };
+
+        self.persist_continuum_receipt(&receipt_key, &final_receipt)?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut sections = Vec::new();
+        if output.timed_out {
+            sections.push(format!(
+                "timed_out: true (limit {} ms)",
+                parsed
+                    .timeout_ms
+                    .unwrap_or_else(|| u64::try_from(self.default_timeout.as_millis()).unwrap_or(DEFAULT_BASH_TIMEOUT_MS))
+            ));
+        } else if output.cancelled {
+            sections.push("cancelled: true".to_string());
+        }
+        match output.exit_code {
+            Some(code) => sections.push(format!("exit_code: {code}")),
+            None => sections.push("exit_code: none".to_string()),
+        }
+
+        if !stdout.is_empty() {
+            let trunc = if output.stdout_truncated {
+                " [truncated]"
+            } else {
+                ""
+            };
+            sections.push(format!("stdout{trunc}:\n{stdout}"));
+        }
+        if !stderr.is_empty() {
+            let trunc = if output.stderr_truncated {
+                " [truncated]"
+            } else {
+                ""
+            };
+            sections.push(format!("stderr{trunc}:\n{stderr}"));
+        }
+
+        let is_error = output.timed_out || output.cancelled || output.exit_code != Some(0);
+        let mut raw_out = RawToolOutput {
+            content: sections.join("\n"),
+            is_error,
+            exit_code: output.exit_code,
+            taint: ctx.taint,
+            notices: Vec::new(),
+        };
+        if output.timed_out {
+            raw_out.notices.push(format!(
+                "bash command timed out (receipt {receipt_key} marked Indeterminate)"
+            ));
+        }
+        Ok(raw_out)
+    }
+
+    fn allocate_receipt_seq(&self) -> EngineResult<u64> {
+        let guard = self
+            .backend
+            .inner()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        loop {
+            let seq = self.receipt_seq.fetch_add(1, Ordering::SeqCst);
+            if guard
+                .get(&ShardId::Continuum, &keys::receipt(seq), &Prop::Json)?
+                .is_none()
+            {
+                return Ok(seq);
+            }
+        }
+    }
+
+    fn persist_continuum_receipt(&self, key: &str, receipt: &ActionReceipt) -> EngineResult<()> {
+        let bytes = serde_json::to_vec(receipt)?;
+        let mut backend = self.backend.clone();
+        backend.put_in_place(&ShardId::Continuum, key, Prop::Json, &bytes)?;
+        Ok(())
+    }
+
+    async fn resolve_and_guard_path(&self, raw: &str) -> std::result::Result<PathBuf, String> {
+        let trimmed = raw.trim();
+        if is_sensitive_path_str(trimmed) {
+            return Err(format!("access to credential path '{trimmed}' is blocked"));
+        }
+
+        let resolved = resolve_lexical_path(&self.workspace_root, trimmed);
+        let resolved_str = resolved.to_string_lossy();
+        if is_sensitive_path_str(&resolved_str) {
+            return Err(format!("access to credential path '{trimmed}' is blocked"));
+        }
+
+        if let Some(canon) = canonicalize_nearest_existing(&resolved).await {
+            let canon_str = canon.to_string_lossy();
+            if is_sensitive_path_str(&canon_str) {
+                return Err(format!("access to credential path '{trimmed}' is blocked"));
+            }
+        }
+
+        Ok(resolved)
+    }
+
+    async fn resolve_relative_contained_dir(
+        &self,
+        raw: &str,
+    ) -> std::result::Result<PathBuf, String> {
+        let resolved = self.resolve_and_guard_path(raw).await?;
+        let candidate_path = expand_tilde(raw.trim());
+        if candidate_path.is_relative() {
+            let norm_ws = normalize_lexical(&self.workspace_root);
+            if !resolved.starts_with(&norm_ws) {
+                return Err(format!(
+                    "relative path '{raw}' escapes workspace root '{}'",
+                    self.workspace_root.display()
+                ));
+            }
+        }
+        Ok(resolved)
+    }
+
+    async fn relpath_for(&self, resolved: &Path) -> String {
+        let norm_ws = normalize_lexical(&self.workspace_root);
+        let norm_target = normalize_lexical(resolved);
+        if let Ok(rel) = norm_target.strip_prefix(&norm_ws) {
+            let s = rel.to_string_lossy().replace('\\', "/");
+            return if s.is_empty() { ".".to_string() } else { s };
+        }
+
+        if let (Ok(canon_ws), Some(canon_target)) = (
+            tokio::fs::canonicalize(&self.workspace_root).await,
+            canonicalize_nearest_existing(resolved).await,
+        ) && let Ok(rel) = canon_target.strip_prefix(&canon_ws)
+        {
+            let s = rel.to_string_lossy().replace('\\', "/");
+            return if s.is_empty() { ".".to_string() } else { s };
+        }
+
+        norm_target
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_string()
+    }
+
+    fn check_tracked_drift(
+        &self,
+        relpath: &str,
+        live_fp: Option<FileFingerprint>,
+    ) -> Option<RawToolOutput> {
+        let is_tracked = {
+            let tracker = self
+                .diff_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            tracker.baseline_fingerprint(relpath).is_some()
+        };
+
+        if !is_tracked {
+            let mut pending = self
+                .pending_reread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pending.remove(relpath);
+            return None;
+        }
+
+        let already_pending = {
+            let pending = self
+                .pending_reread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pending.contains(relpath)
+        };
+
+        let drift = {
+            let mut tracker = self
+                .diff_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            tracker.check_external_drift(relpath, live_fp)
+        };
+
+        if !already_pending && drift == DriftKind::Unchanged {
+            return None;
+        }
+
+        {
+            let mut pending = self
+                .pending_reread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pending.insert(relpath.to_string());
+        }
+
+        let detail = match drift {
+            DriftKind::ModifiedExternally { old_hash, new_hash } => {
+                format!("modified externally (old_hash={old_hash}, new_hash={new_hash})")
+            }
+            DriftKind::DeletedExternally => "deleted externally since last observation".to_string(),
+            DriftKind::CreatedExternally => "recreated externally since last observation".to_string(),
+            DriftKind::Unchanged => {
+                "previously drifted externally and has not been re-read yet".to_string()
+            }
+        };
+
+        let payload = json!({
+            "error": "external_drift_detected",
+            "path": relpath,
+            "detail": detail,
+            "guidance": format!("File '{relpath}' changed on disk since your last read/edit. Call fs_read on '{relpath}' first before modifying it.")
+        });
+        let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| {
+            format!(
+                "external_drift_detected on '{relpath}': {detail}; call fs_read first before modifying it."
+            )
+        });
+        Some(RawToolOutput::err(text))
+    }
+}
+
+impl<B: ContinuumBackend + Send + 'static> ToolExecutor for BuiltInToolSuite<B> {
+    fn execute<'a>(
+        &'a self,
+        tool_name: &'a str,
+        args: Value,
+        ctx: &'a ToolExecutionContext,
+    ) -> EngineFuture<'a, EngineResult<RawToolOutput>> {
+        Box::pin(async move {
+            match tool_name {
+                TOOL_FS_READ => self.exec_fs_read(args).await,
+                TOOL_FS_WRITE => self.exec_fs_write(args).await,
+                TOOL_FS_EDIT_HASHLINE => self.exec_fs_edit_hashline(args).await,
+                TOOL_APPLY_PATCH => self.exec_apply_patch(args).await,
+                TOOL_SEARCH_CODE => self.exec_search_code(args).await,
+                TOOL_BASH => self.exec_bash(args, ctx).await,
+                other => Err(EngineError::Tool {
+                    tool: other.to_string(),
+                    message: format!("unknown built-in tool '{other}'"),
+                }),
+            }
+        })
+    }
+}
+
+// ============================================================================
+// Tool Schema Definitions (Frozen PromptPlan.tools)
+// ============================================================================
+
+fn fs_read_def() -> ToolDef {
+    ToolDef {
+        name: TOOL_FS_READ.into(),
+        description: "Read a UTF-8 file from disk with optional 1-based inclusive line slicing and content-verified hashlines.".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "start_line": { "type": "integer", "minimum": 1 },
+                "end_line": { "type": "integer", "minimum": 1 },
+                "hashlines": { "type": "boolean", "default": true }
+            },
+            "required": ["path"]
+        }),
+    }
+}
+
+fn fs_write_def() -> ToolDef {
+    ToolDef {
+        name: TOOL_FS_WRITE.into(),
+        description: "Write or overwrite a file on disk, blocking credential paths and checking TurnDiffTracker for external drift.".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "content": { "type": "string" },
+                "overwrite": { "type": "boolean", "default": true }
+            },
+            "required": ["path", "content"]
+        }),
+    }
+}
+
+fn fs_edit_hashline_def() -> ToolDef {
+    ToolDef {
+        name: TOOL_FS_EDIT_HASHLINE.into(),
+        description: "Atomically apply hash-verified line edits to a file, returning fresh surrounding hashlines on stale hashes.".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "edits": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "start_line": { "type": "integer", "minimum": 1 },
+                            "start_hash": { "type": "string" },
+                            "end_line": { "type": "integer", "minimum": 1 },
+                            "end_hash": { "type": "string" },
+                            "replacement": { "type": "string" }
+                        },
+                        "required": ["start_line", "start_hash", "replacement"]
+                    }
+                }
+            },
+            "required": ["path", "edits"]
+        }),
+    }
+}
+
+fn apply_patch_def() -> ToolDef {
+    ToolDef {
+        name: TOOL_APPLY_PATCH.into(),
+        description: "Validate and apply a unified diff patch via git apply --check and git apply.".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "patch": { "type": "string" },
+                "cwd": { "type": "string" }
+            },
+            "required": ["patch"]
+        }),
+    }
+}
+
+fn search_code_def() -> ToolDef {
+    ToolDef {
+        name: TOOL_SEARCH_CODE.into(),
+        description: "Search live workspace files for a text/regex pattern using rg or pure-Rust fallback.".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "pattern": { "type": "string" },
+                "path": { "type": "string" },
+                "max_matches": { "type": "integer", "minimum": 1, "default": 100 }
+            },
+            "required": ["pattern"]
+        }),
+    }
+}
+
+fn bash_def() -> ToolDef {
+    ToolDef {
+        name: TOOL_BASH.into(),
+        description: "Execute a shell command via /bin/sh -c under SandboxedRunner with durable ActionReceipt tracking.".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "command": { "type": "string" },
+                "cwd": { "type": "string" },
+                "timeout_ms": { "type": "integer", "minimum": 1, "default": 30000 }
+            },
+            "required": ["command"]
+        }),
+    }
+}
+
+// ============================================================================
+// Argument Deserialization Types
+// ============================================================================
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_matches() -> usize {
+    DEFAULT_SEARCH_MAX_MATCHES
+}
+
+#[derive(Debug, Deserialize)]
+struct FsReadArgs {
+    path: String,
+    #[serde(default)]
+    start_line: Option<usize>,
+    #[serde(default)]
+    end_line: Option<usize>,
+    #[serde(default = "default_true")]
+    hashlines: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct FsWriteArgs {
+    path: String,
+    content: String,
+    #[serde(default = "default_true")]
+    overwrite: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct FsEditHashlineArgs {
+    path: String,
+    edits: Vec<EditArgItem>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ReplacementInput {
+    Text(String),
+    Lines(Vec<String>),
+}
+
+impl ReplacementInput {
+    fn to_lines(&self) -> Vec<String> {
+        match self {
+            Self::Text(s) => s.lines().map(str::to_string).collect(),
+            Self::Lines(lines) => lines.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum EditArgItem {
+    Explicit(HashlineEdit),
+    Compact {
+        start_line: usize,
+        start_hash: String,
+        #[serde(default)]
+        end_line: Option<usize>,
+        #[serde(default)]
+        end_hash: Option<String>,
+        replacement: ReplacementInput,
+    },
+}
+
+impl EditArgItem {
+    fn to_hashline_edit(&self) -> std::result::Result<HashlineEdit, String> {
+        match self {
+            Self::Explicit(edit) => Ok(edit.clone()),
+            Self::Compact {
+                start_line,
+                start_hash,
+                end_line,
+                end_hash,
+                replacement,
+            } => {
+                let effective_end_line = end_line.unwrap_or(*start_line);
+                let effective_end_hash = match end_hash {
+                    Some(h) => h.clone(),
+                    None if effective_end_line == *start_line => start_hash.clone(),
+                    None => {
+                        return Err(
+                            "end_hash is required when end_line differs from start_line"
+                                .to_string(),
+                        );
+                    }
+                };
+                Ok(HashlineEdit::ReplaceRange {
+                    start_line: *start_line,
+                    start_hash: start_hash.clone(),
+                    end_line: effective_end_line,
+                    end_hash: effective_end_hash,
+                    replacement: replacement.to_lines(),
+                })
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ApplyPatchArgs {
+    patch: String,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchCodeArgs {
+    pattern: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default = "default_max_matches")]
+    max_matches: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct BashArgs {
+    command: String,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+// ============================================================================
+// Helpers: Paths, Credentials, Patch Headers, Git Apply, Hashline Context
+// ============================================================================
+
+/// Check whether `path` is a protected credential path via [`is_credential_path`] or `.env` secret files.
+fn is_sensitive_path_str(path: &str) -> bool {
+    if is_credential_path(path) {
+        return true;
+    }
+    let normalized = path.trim().replace('\\', "/").to_ascii_lowercase();
+    normalized.split('/').any(|seg| {
+        !seg.is_empty() && seg != "." && (seg == ".env" || seg.starts_with(".env."))
+    })
+}
+
+fn is_core_protected_path(raw_rel: &str, resolved_str: &str) -> bool {
+    for candidate in [raw_rel, resolved_str] {
+        let norm = candidate.trim().replace('\\', "/");
+        if norm == "core" || norm.starts_with("core/") || norm.contains("/core/") {
+            return true;
+        }
+    }
+    false
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if raw == "~"
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home);
+    }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+fn resolve_lexical_path(base: &Path, raw: &str) -> PathBuf {
+    let candidate = expand_tilde(raw.trim());
+    let joined = if candidate.is_absolute() {
+        candidate
+    } else {
+        base.join(candidate)
+    };
+    normalize_lexical(&joined)
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::ParentDir | Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    out.push(component.as_os_str());
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+async fn canonicalize_nearest_existing(path: &Path) -> Option<PathBuf> {
+    let mut current = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match tokio::fs::canonicalize(&current).await {
+            Ok(mut canon) => {
+                for seg in tail.into_iter().rev() {
+                    canon.push(seg);
+                }
+                return Some(canon);
+            }
+            Err(_) => {
+                let name = current.file_name()?.to_os_string();
+                tail.push(name);
+                if !current.pop() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+fn metadata_mtime_ns(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+async fn read_live_fingerprint(path: &Path) -> std::io::Result<(FileFingerprint, Vec<u8>)> {
+    let meta = tokio::fs::metadata(path).await?;
+    let bytes = tokio::fs::read(path).await?;
+    let mtime_ns = metadata_mtime_ns(&meta);
+    Ok((FileFingerprint::from_bytes(&bytes, mtime_ns), bytes))
+}
+
+fn format_surrounding_hashlines(content: &str, edits: &[HashlineEdit]) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return "(file is empty: 0 lines)".to_string();
+    }
+    let total = lines.len();
+    let mut windows: Vec<(usize, usize)> = Vec::new();
+
+    for edit in edits {
+        let (a_start, a_end) = match edit {
+            HashlineEdit::ReplaceRange {
+                start_line,
+                end_line,
+                ..
+            }
+            | HashlineEdit::DeleteRange {
+                start_line,
+                end_line,
+                ..
+            } => (*start_line, *end_line),
+            HashlineEdit::InsertAfter { line, .. } => (*line, *line),
+        };
+        let clamped_start = a_start.clamp(1, total);
+        let clamped_end = a_end.clamp(1, total).max(clamped_start);
+        let lo = clamped_start.saturating_sub(HASHLINE_CONTEXT_RADIUS).max(1);
+        let hi = clamped_end.saturating_add(HASHLINE_CONTEXT_RADIUS).min(total);
+        match windows.last_mut() {
+            Some((_, prev_hi)) if lo <= *prev_hi + 1 => {
+                *prev_hi = (*prev_hi).max(hi);
+            }
+            _ => windows.push((lo, hi)),
+        }
+    }
+
+    windows.sort_by_key(|w| w.0);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(windows.len());
+    for (lo, hi) in windows {
+        match merged.last_mut() {
+            Some((_, prev_hi)) if lo <= *prev_hi + 1 => {
+                *prev_hi = (*prev_hi).max(hi);
+            }
+            _ => merged.push((lo, hi)),
+        }
+    }
+
+    let mut sections = Vec::with_capacity(merged.len());
+    for (lo, hi) in merged {
+        let block = lines[(lo - 1)..hi]
+            .iter()
+            .enumerate()
+            .map(|(idx, line)| {
+                let lno = lo + idx;
+                format!("{lno}:{} | {line}", line_hash(line))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        sections.push(block);
+    }
+    sections.join("\n...\n")
+}
+
+/// Extract touched file paths from unified diff headers while skipping hunk bodies.
+fn extract_patch_paths(patch: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut old_rem = 0usize;
+    let mut new_rem = 0usize;
+    let mut in_hunk = false;
+
+    for raw_line in patch.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+
+        if in_hunk {
+            if line.starts_with(' ') || line.is_empty() {
+                old_rem = old_rem.saturating_sub(1);
+                new_rem = new_rem.saturating_sub(1);
+            } else if line.starts_with('-') {
+                old_rem = old_rem.saturating_sub(1);
+            } else if line.starts_with('+') {
+                new_rem = new_rem.saturating_sub(1);
+            } else if line.starts_with('\\') {
+                // `\ No newline at end of file` does not consume hunk line counters.
+            } else {
+                // Unexpected header / next diff section terminated the hunk early.
+                in_hunk = false;
+            }
+
+            if in_hunk && old_rem == 0 && new_rem == 0 {
+                in_hunk = false;
+            }
+            if in_hunk {
+                continue;
+            }
+        }
+
+        if let Some((o_cnt, n_cnt)) = parse_hunk_header_counts(line) {
+            old_rem = o_cnt;
+            new_rem = n_cnt;
+            in_hunk = old_rem > 0 || new_rem > 0;
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            for candidate in parse_diff_git_paths(rest) {
+                if seen.insert(candidate.clone()) {
+                    paths.push(candidate);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            if let Some(clean) = normalize_diff_header_path(rest, "a/")
+                && seen.insert(clean.clone())
+            {
+                paths.push(clean);
+            }
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            if let Some(clean) = normalize_diff_header_path(rest, "b/")
+                && seen.insert(clean.clone())
+            {
+                paths.push(clean);
+            }
+        } else if let Some(rest) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("rename to "))
+            .or_else(|| line.strip_prefix("copy from "))
+            .or_else(|| line.strip_prefix("copy to "))
+            && let Some(clean) = normalize_diff_header_path(rest, "")
+            && seen.insert(clean.clone())
+        {
+            paths.push(clean);
+        }
+    }
+
+    paths
+}
+
+fn parse_hunk_header_counts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let end_marker = rest.find(" @@")?;
+    let spans = &rest[..end_marker];
+    let (old_part, new_part) = spans.split_once(" +")?;
+    let old_count = parse_hunk_span_count(old_part)?;
+    let new_count = parse_hunk_span_count(new_part)?;
+    Some((old_count, new_count))
+}
+
+fn parse_hunk_span_count(span: &str) -> Option<usize> {
+    match span.split_once(',') {
+        Some((_, count)) => count.trim().parse::<usize>().ok(),
+        None => Some(1),
+    }
+}
+
+fn parse_diff_git_paths(rest: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let trimmed = rest.trim();
+    if trimmed.starts_with('"') {
+        let mut chars = trimmed.char_indices();
+        let mut segments = Vec::new();
+        while let Some((idx, ch)) = chars.next() {
+            if ch == '"' {
+                let mut escaped = false;
+                let mut end_idx = None;
+                for (j, c) in chars.by_ref() {
+                    if escaped {
+                        escaped = false;
+                        continue;
+                    }
+                    if c == '\\' {
+                        escaped = true;
+                        continue;
+                    }
+                    if c == '"' {
+                        end_idx = Some(j + 1);
+                        break;
+                    }
+                }
+                if let Some(end) = end_idx {
+                    segments.push(trimmed[idx..end].to_string());
+                }
+            }
+        }
+        for (idx, seg) in segments.into_iter().enumerate() {
+            let prefix = if idx == 0 { "a/" } else { "b/" };
+            if let Some(p) = normalize_diff_header_path(&seg, prefix) {
+                out.push(p);
+            }
+        }
+        return out;
+    }
+
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() == 2 {
+        if let Some(p) = normalize_diff_header_path(parts[0], "a/") {
+            out.push(p);
+        }
+        if let Some(p) = normalize_diff_header_path(parts[1], "b/") {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn normalize_diff_header_path(raw: &str, expected_prefix: &str) -> Option<String> {
+    let no_timestamp = raw.split('\t').next().unwrap_or(raw).trim();
+    if no_timestamp.is_empty() || no_timestamp == "/dev/null" {
+        return None;
+    }
+
+    let unquoted = if no_timestamp.starts_with('"') && no_timestamp.ends_with('"') && no_timestamp.len() >= 2 {
+        unescape_c_quoted(&no_timestamp[1..no_timestamp.len() - 1])
+    } else {
+        no_timestamp.to_string()
+    };
+
+    if unquoted == "/dev/null" {
+        return None;
+    }
+
+    let stripped = if !expected_prefix.is_empty() {
+        unquoted
+            .strip_prefix(expected_prefix)
+            .or_else(|| unquoted.strip_prefix("a/"))
+            .or_else(|| unquoted.strip_prefix("b/"))
+            .unwrap_or(&unquoted)
+    } else {
+        unquoted.as_str()
+    };
+
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+fn unescape_c_quoted(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+async fn validate_patch_relpath(
+    raw_rel: &str,
+    effective_cwd: &Path,
+    norm_workspace: &Path,
+) -> std::result::Result<(), String> {
+    if raw_rel.is_empty() || raw_rel.contains('\0') {
+        return Err(format!("invalid patch path '{raw_rel}'"));
+    }
+    if is_sensitive_path_str(raw_rel) {
+        return Err(format!("blocked credential path in patch: '{raw_rel}'"));
+    }
+
+    let p = Path::new(raw_rel);
+    if p.is_absolute() {
+        return Err(format!(
+            "patch path '{raw_rel}' must be relative, not absolute"
+        ));
+    }
+    for comp in p.components() {
+        if matches!(comp, Component::ParentDir | Component::RootDir | Component::Prefix(_)) {
+            return Err(format!(
+                "patch path '{raw_rel}' contains disallowed traversal component"
+            ));
+        }
+    }
+
+    let joined = normalize_lexical(&effective_cwd.join(p));
+    if !joined.starts_with(norm_workspace) {
+        return Err(format!(
+            "patch path '{raw_rel}' escapes workspace root '{}'",
+            norm_workspace.display()
+        ));
+    }
+    let joined_str = joined.to_string_lossy();
+    if is_sensitive_path_str(&joined_str) {
+        return Err(format!("blocked credential path in patch: '{raw_rel}'"));
+    }
+
+    if let Some(canon) = canonicalize_nearest_existing(&joined).await {
+        let canon_str = canon.to_string_lossy();
+        if is_sensitive_path_str(&canon_str) {
+            return Err(format!("blocked credential path in patch: '{raw_rel}'"));
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_git_apply(
+    cwd: &Path,
+    args: &[&str],
+    patch_bytes: &[u8],
+) -> std::result::Result<(), RawToolOutput> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(cwd);
+    cmd.args(args);
+    cmd.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    cmd.stdin(Stdio::piped());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|err| {
+        RawToolOutput::err(format!("failed to spawn 'git {}': {err}", args.join(" ")))
+    })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(err) = stdin.write_all(patch_bytes).await {
+            return Err(RawToolOutput::err(format!(
+                "failed to write patch to 'git {}': {err}",
+                args.join(" ")
+            )));
+        }
+        let _ = stdin.shutdown().await;
+    }
+
+    let out = child.wait_with_output().await.map_err(|err| {
+        RawToolOutput::err(format!("failed to wait on 'git {}': {err}", args.join(" ")))
+    })?;
+
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let code = out.status.code();
+        let payload = json!({
+            "error": "git_apply_failed",
+            "command": format!("git {}", args.join(" ")),
+            "exit_code": code,
+            "stderr": stderr,
+            "stdout": stdout,
+        });
+        let msg = serde_json::to_string_pretty(&payload)
+            .unwrap_or_else(|_| format!("git {} failed: {stderr}", args.join(" ")));
+        Err(RawToolOutput::err(msg).with_exit_code(code))
+    }
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agd_core::backend::InMemoryBackend;
+    use agd_core::elision::ElisionConfig;
+    use agd_core::policy::{PolicyConfig, Principal};
+    use agd_core::redact::SecretRedactor;
+    use agd_core::schema::ToolCall;
+
+    use crate::engine::{ApprovalDecision, FnApprovalHandler, ToolDispatcher};
+
+    fn continuum_ctx() -> ToolExecutionContext {
+        ToolExecutionContext {
+            principal: Principal::Continuum,
+            taint: TaintLevel::TrustedUser,
+            sandbox: None,
+            tool_call_id: "tc-1".to_string(),
+        }
+    }
+
+    fn host_full_caps() -> SandboxCapabilities {
+        SandboxCapabilities {
+            bwrap_path: None,
+            bwrap_available: false,
+            bwrap_error: Some("test container without user namespaces".to_string()),
+            landlock_lsm_enabled: false,
+            landlock_abi: None,
+        }
+    }
+
+    async fn run_git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .await
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn parse_hashline(line: &str) -> (usize, String, String) {
+        let (prefix, body) = line.split_once(" | ").expect("hashline separator");
+        let (lno_str, hash) = prefix.split_once(':').expect("line:hash separator");
+        (
+            lno_str.parse::<usize>().expect("valid line number"),
+            hash.to_string(),
+            body.to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn fs_read_sliced_and_fs_edit_hashline_roundtrip_plus_stale_and_drift_detection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let file_path = ws.join("src/lib.rs");
+        std::fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file_path,
+            "line_one\nline_two\nline_three\nline_four\nline_five\n",
+        )
+        .unwrap();
+
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = Arc::new(
+            BuiltInToolSuite::new(ws, backend.clone()).with_sandbox_capabilities(host_full_caps()),
+        );
+        let ctx = continuum_ctx();
+
+        // 1. Full read records ObservedFile in Project shard + baseline in TurnDiffTracker.
+        let full_out = suite
+            .execute(TOOL_FS_READ, json!({ "path": "src/lib.rs" }), &ctx)
+            .await
+            .unwrap();
+        assert!(!full_out.is_error);
+        assert_eq!(full_out.taint, TaintLevel::LocalRepo);
+        assert!(full_out.content.starts_with("1:"));
+        assert!(full_out.content.contains("5:"));
+
+        let proj_shard = ShardId::Project(suite.project_id().await);
+        let obs_fact = backend
+            .get(&proj_shard, &keys::observed("src/lib.rs"), &Prop::Json)
+            .unwrap()
+            .expect("ObservedFile fact recorded");
+        let observed: ObservedFile = serde_json::from_slice(&obs_fact.value).unwrap();
+        assert_eq!(observed.relpath, "src/lib.rs");
+        assert_eq!(observed.slice, None);
+
+        // 2. Sliced read produces exact 1-based line numbers + hashes matching full file!
+        let slice_out = suite
+            .execute(
+                TOOL_FS_READ,
+                json!({ "path": "src/lib.rs", "start_line": 3, "end_line": 4 }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!slice_out.is_error);
+        let slice_lines: Vec<&str> = slice_out.content.lines().collect();
+        assert_eq!(slice_lines.len(), 2);
+        let (l3_no, l3_hash, l3_text) = parse_hashline(slice_lines[0]);
+        let (l4_no, l4_hash, l4_text) = parse_hashline(slice_lines[1]);
+        assert_eq!((l3_no, l3_text.as_str()), (3, "line_three"));
+        assert_eq!((l4_no, l4_text.as_str()), (4, "line_four"));
+        assert_eq!(l3_hash, line_hash("line_three"));
+        assert_eq!(l4_hash, line_hash("line_four"));
+
+        // 3. Edit using the sliced line numbers and hashes succeeds atomically!
+        let edit_out = suite
+            .execute(
+                TOOL_FS_EDIT_HASHLINE,
+                json!({
+                    "path": "src/lib.rs",
+                    "edits": [{
+                        "start_line": l3_no,
+                        "start_hash": l3_hash,
+                        "end_line": l4_no,
+                        "end_hash": l4_hash,
+                        "replacement": "replaced_3\nreplaced_4"
+                    }]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!edit_out.is_error, "unexpected error: {}", edit_out.content);
+        assert!(!edit_out.notices.is_empty());
+        let after_edit = std::fs::read_to_string(&file_path).unwrap();
+        assert_eq!(
+            after_edit,
+            "line_one\nline_two\nreplaced_3\nreplaced_4\nline_five\n"
+        );
+        assert_eq!(
+            suite.diff_tracker().lock().unwrap().max_edit_count(),
+            Some(("src/lib.rs".to_string(), 1))
+        );
+
+        // 4. Stale-hash rejection returns fresh surrounding hashlines for 1-turn self-correction.
+        let stale_out = suite
+            .execute(
+                TOOL_FS_EDIT_HASHLINE,
+                json!({
+                    "path": "src/lib.rs",
+                    "edits": [{
+                        "start_line": 3,
+                        "start_hash": "0000",
+                        "replacement": "nope"
+                    }]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(stale_out.is_error);
+        let stale_json: Value = serde_json::from_str(&stale_out.content).unwrap();
+        assert_eq!(stale_json["error"], "hashline_patch_failed");
+        let fresh = stale_json["fresh_hashlines"].as_str().unwrap();
+        let expected_fresh_l3 = format!("3:{} | replaced_3", line_hash("replaced_3"));
+        assert!(fresh.contains(&expected_fresh_l3), "fresh={fresh}");
+
+        // 5. External drift detection blocks both fs_edit_hashline and fs_write until re-read!
+        std::fs::write(
+            &file_path,
+            "external_change\nline_two\nreplaced_3\nreplaced_4\nline_five\n",
+        )
+        .unwrap();
+
+        let drift_edit = suite
+            .execute(
+                TOOL_FS_EDIT_HASHLINE,
+                json!({
+                    "path": "src/lib.rs",
+                    "edits": [{
+                        "start_line": 3,
+                        "start_hash": line_hash("replaced_3"),
+                        "replacement": "should_block"
+                    }]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(drift_edit.is_error);
+        assert!(drift_edit.content.contains("external_drift_detected"));
+
+        let drift_write = suite
+            .execute(
+                TOOL_FS_WRITE,
+                json!({ "path": "src/lib.rs", "content": "overwrite_blocked\n" }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(drift_write.is_error);
+        assert!(drift_write.content.contains("external_drift_detected"));
+
+        // Re-reading clears the drift requirement and allows subsequent writes.
+        let reread = suite
+            .execute(TOOL_FS_READ, json!({ "path": "src/lib.rs" }), &ctx)
+            .await
+            .unwrap();
+        assert!(!reread.is_error);
+
+        let write_ok = suite
+            .execute(
+                TOOL_FS_WRITE,
+                json!({ "path": "src/lib.rs", "content": "clean_overwrite\n" }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!write_ok.is_error, "unexpected error: {}", write_ok.content);
+        assert!(!write_ok.notices.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "clean_overwrite\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn blocks_credential_paths_on_fs_read_and_fs_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::write(ws.join(".env"), "API_KEY=secret-123\n").unwrap();
+
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = Arc::new(
+            BuiltInToolSuite::new(ws, backend).with_sandbox_capabilities(host_full_caps()),
+        );
+        let ctx = continuum_ctx();
+
+        for path in ["~/.ssh/id_rsa", ".env", ".aws/credentials", "sub/.env.local"] {
+            let read_res = suite
+                .execute(TOOL_FS_READ, json!({ "path": path }), &ctx)
+                .await
+                .unwrap();
+            assert!(read_res.is_error, "fs_read should block {path}");
+            assert!(read_res.content.contains("credential path"));
+
+            let write_res = suite
+                .execute(
+                    TOOL_FS_WRITE,
+                    json!({ "path": path, "content": "pwned" }),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert!(write_res.is_error, "fs_write should block {path}");
+            assert!(write_res.content.contains("credential path"));
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_patch_applies_valid_diff_and_rejects_malformed_or_conflicting_patches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        run_git(repo, &["init"]).await;
+        run_git(repo, &["config", "user.email", "test@agd.local"]).await;
+        run_git(repo, &["config", "user.name", "agd test"]).await;
+        std::fs::write(repo.join("alpha.txt"), "one\ntwo\nthree\n").unwrap();
+        run_git(repo, &["add", "alpha.txt"]).await;
+        run_git(repo, &["commit", "-m", "init"]).await;
+
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = Arc::new(
+            BuiltInToolSuite::new(repo, backend).with_sandbox_capabilities(host_full_caps()),
+        );
+        let ctx = continuum_ctx();
+
+        let valid_patch = "\
+--- a/alpha.txt
++++ b/alpha.txt
+@@ -1,3 +1,4 @@
+ one
+-two
++two_updated
++two_extra
+ three
+";
+        let ok_res = suite
+            .execute(TOOL_APPLY_PATCH, json!({ "patch": valid_patch }), &ctx)
+            .await
+            .unwrap();
+        assert!(!ok_res.is_error, "patch failed: {}", ok_res.content);
+        assert!(!ok_res.notices.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(repo.join("alpha.txt")).unwrap(),
+            "one\ntwo_updated\ntwo_extra\nthree\n"
+        );
+        assert_eq!(
+            suite.diff_tracker().lock().unwrap().max_edit_count(),
+            Some(("alpha.txt".to_string(), 1))
+        );
+
+        // Conflicting / stale patch is rejected cleanly without mutating alpha.txt.
+        let conflict_patch = "\
+--- a/alpha.txt
++++ b/alpha.txt
+@@ -1,3 +1,3 @@
+ one
+-wrong_line
++bad
+ three
+";
+        let conflict_res = suite
+            .execute(TOOL_APPLY_PATCH, json!({ "patch": conflict_patch }), &ctx)
+            .await
+            .unwrap();
+        assert!(conflict_res.is_error);
+        assert!(conflict_res.content.contains("git_apply_failed"));
+        assert_eq!(
+            std::fs::read_to_string(repo.join("alpha.txt")).unwrap(),
+            "one\ntwo_updated\ntwo_extra\nthree\n"
+        );
+
+        // Traversal and credential-path patches are rejected before spawning git.
+        let traversal_patch = "\
+--- a/../escape.txt
++++ b/../escape.txt
+@@ -1 +1 @@
+-a
++b
+";
+        let trav_res = suite
+            .execute(TOOL_APPLY_PATCH, json!({ "patch": traversal_patch }), &ctx)
+            .await
+            .unwrap();
+        assert!(trav_res.is_error);
+        assert!(trav_res.content.contains("traversal"));
+
+        // Malformed patch with no headers is rejected cleanly.
+        let malformed_res = suite
+            .execute(TOOL_APPLY_PATCH, json!({ "patch": "not a diff\n" }), &ctx)
+            .await
+            .unwrap();
+        assert!(malformed_res.is_error);
+    }
+
+    #[tokio::test]
+    async fn search_code_finds_matches_across_nested_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("src/nested")).unwrap();
+        std::fs::write(ws.join("src/main.rs"), "fn main() {\n    needle_alpha();\n}\n").unwrap();
+        std::fs::write(
+            ws.join("src/nested/mod.rs"),
+            "pub fn needle_alpha() -> u32 {\n    42\n}\n",
+        )
+        .unwrap();
+
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = Arc::new(
+            BuiltInToolSuite::new(ws, backend).with_sandbox_capabilities(host_full_caps()),
+        );
+        let ctx = continuum_ctx();
+
+        let res = suite
+            .execute(
+                TOOL_SEARCH_CODE,
+                json!({ "pattern": "needle_alpha" }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "search failed: {}", res.content);
+        assert_eq!(res.taint, TaintLevel::LocalRepo);
+        assert!(res.content.contains("src/main.rs:2: "));
+        assert!(res.content.contains("src/nested/mod.rs:1: "));
+
+        let trunc_res = suite
+            .execute(
+                TOOL_SEARCH_CODE,
+                json!({ "pattern": "needle_alpha", "max_matches": 1 }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!trunc_res.is_error);
+        assert!(trunc_res.content.contains("truncated"));
+    }
+
+    #[tokio::test]
+    async fn bash_executes_host_full_and_persists_planned_to_observed_and_indeterminate_receipts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let raw_backend = Arc::new(Mutex::new(InMemoryBackend::new()));
+        let backend = SharedBackend::from_arc(Arc::clone(&raw_backend));
+
+        let suite = Arc::new(
+            BuiltInToolSuite::new(ws, backend.clone())
+                .with_sandbox_capabilities(host_full_caps())
+                .with_default_sandbox(SandboxProfile::HostFull),
+        );
+
+        let ctx1 = ToolExecutionContext {
+            principal: Principal::Continuum,
+            taint: TaintLevel::TrustedUser,
+            sandbox: Some(SandboxProfile::HostFull),
+            tool_call_id: "tc-bash-ok".to_string(),
+        };
+        let ok_res = suite
+            .execute(
+                TOOL_BASH,
+                json!({ "command": "printf 'hello-agd'; printf 'warn-msg' >&2" }),
+                &ctx1,
+            )
+            .await
+            .unwrap();
+        assert!(!ok_res.is_error, "bash failed: {}", ok_res.content);
+        assert_eq!(ok_res.exit_code, Some(0));
+        assert!(ok_res.content.contains("hello-agd"));
+        assert!(ok_res.content.contains("warn-msg"));
+
+        let ctx2 = ToolExecutionContext {
+            principal: Principal::Continuum,
+            taint: TaintLevel::TrustedUser,
+            sandbox: Some(SandboxProfile::HostFull),
+            tool_call_id: "tc-bash-timeout".to_string(),
+        };
+        let timeout_res = suite
+            .execute(
+                TOOL_BASH,
+                json!({ "command": "sleep 10", "timeout_ms": 150 }),
+                &ctx2,
+            )
+            .await
+            .unwrap();
+        assert!(timeout_res.is_error);
+        assert!(timeout_res.content.contains("timed_out: true"));
+
+        let b = raw_backend.lock().unwrap();
+        let history = b.history(&ShardId::Continuum);
+
+        let r1_statuses: Vec<ReceiptStatus> = history
+            .iter()
+            .filter(|f| f.key == keys::receipt(1))
+            .map(|f| serde_json::from_slice::<ActionReceipt>(&f.value).unwrap().status)
+            .collect();
+        assert!(r1_statuses.len() >= 2);
+        assert!(matches!(r1_statuses[0], ReceiptStatus::Planned { .. }));
+        assert_eq!(
+            r1_statuses.last().unwrap(),
+            &ReceiptStatus::Observed { exit_code: Some(0) }
+        );
+
+        let r2_statuses: Vec<ReceiptStatus> = history
+            .iter()
+            .filter(|f| f.key == keys::receipt(2))
+            .map(|f| serde_json::from_slice::<ActionReceipt>(&f.value).unwrap().status)
+            .collect();
+        assert!(r2_statuses.len() >= 2);
+        assert!(matches!(r2_statuses[0], ReceiptStatus::Planned { .. }));
+        assert!(matches!(
+            r2_statuses.last().unwrap(),
+            ReceiptStatus::Indeterminate { reason } if reason.contains("timed out")
+        ));
+    }
+
+    #[tokio::test]
+    async fn registers_into_tool_registry_and_dispatches_via_tool_dispatcher_with_policy_redaction_elision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+
+        let mut bulky_lines = vec![
+            "fn secret_holder() {".to_string(),
+            "  let tok = \"sk-ant-api03-abcdef1234567890XYZ\";".to_string(),
+            "  let custom = \"super_secret_daemon_token_98765\";".to_string(),
+        ];
+        for idx in 0..40 {
+            bulky_lines.push(format!("  let pad_{idx} = \"normal workspace padding line\";"));
+        }
+        bulky_lines.push("error: trailing diagnostic line".to_string());
+        std::fs::write(ws.join("src/secret.rs"), bulky_lines.join("\n")).unwrap();
+
+        let mut backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = BuiltInToolSuite::new(ws, backend.clone())
+            .with_sandbox_capabilities(host_full_caps())
+            .with_default_sandbox(SandboxProfile::HostFull);
+
+        let mut registry = ToolRegistry::new();
+        suite.register_into(&mut registry);
+
+        let frozen_names: Vec<String> = registry
+            .frozen_tools()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        for name in [
+            TOOL_FS_READ,
+            TOOL_FS_WRITE,
+            TOOL_FS_EDIT_HASHLINE,
+            TOOL_APPLY_PATCH,
+            TOOL_SEARCH_CODE,
+            TOOL_BASH,
+        ] {
+            assert!(frozen_names.contains(&name.to_string()), "missing {name}");
+        }
+
+        let policy = PolicyConfig::from_toml(
+            r#"
+            [[rules]]
+            principal = "*"
+            tool = "*"
+            target = "*"
+            categories = ["credential_path"]
+            verdict = "deny"
+            reason = "credential paths denied"
+
+            [[rules]]
+            principal = "*"
+            tool = "*"
+            target = "*"
+            categories = ["host_shell"]
+            verdict = "ask"
+            lane = "now"
+            reason = "shell approval required"
+
+            [[rules]]
+            principal = "*"
+            tool = "*"
+            target = "*"
+            categories = ["worktree_edit"]
+            verdict = "allow"
+
+            [[rules]]
+            principal = "*"
+            tool = "*"
+            target = "*"
+            categories = ["read"]
+            verdict = "allow"
+            "#,
+        )
+        .unwrap();
+
+        let redactor = SecretRedactor::new(&["super_secret_daemon_token_98765".to_string()]);
+        let elision = ElisionConfig {
+            max_bytes: 340,
+            head_lines: 4,
+            tail_lines: 4,
+            max_diagnostic_lines: 5,
+        };
+        let dispatcher = ToolDispatcher::new(registry, policy, redactor, elision)
+            .with_approval_handler(Arc::new(FnApprovalHandler(
+                |req: &agd_core::policy::PolicyRequest, _: &agd_core::policy::PolicyVerdict| {
+                    if req.tool == TOOL_BASH && req.target.starts_with("printf") {
+                        ApprovalDecision::Approve
+                    } else {
+                        ApprovalDecision::Reject {
+                            note: Some("unapproved shell command".to_string()),
+                        }
+                    }
+                },
+            )));
+
+        let mut receipt_seq = 100_u64;
+        let mut tool_log_seq = 1_u64;
+
+        // 1. fs_read runs -> redacted before History & elided for Present.
+        let read_outcome = dispatcher
+            .dispatch_call(
+                &mut backend,
+                &ShardId::Continuum,
+                &Principal::Continuum,
+                None,
+                TaintLevel::TrustedUser,
+                1_000,
+                &mut receipt_seq,
+                &mut tool_log_seq,
+                &ToolCall {
+                    id: "c-read".into(),
+                    name: TOOL_FS_READ.into(),
+                    arguments: json!({ "path": "src/secret.rs" }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!read_outcome.result.is_error);
+        assert_eq!(read_outcome.result.taint, TaintLevel::LocalRepo);
+        assert!(read_outcome.result.content.len() <= 340);
+        assert!(!read_outcome.result.content.contains("sk-ant-api03-"));
+        assert!(!read_outcome.result.content.contains("super_secret_daemon_token_98765"));
+
+        // 2. Credential path blocked at PolicyConfig layer before executor runs.
+        let cred_outcome = dispatcher
+            .dispatch_call(
+                &mut backend,
+                &ShardId::Continuum,
+                &Principal::Continuum,
+                None,
+                TaintLevel::TrustedUser,
+                1_001,
+                &mut receipt_seq,
+                &mut tool_log_seq,
+                &ToolCall {
+                    id: "c-cred".into(),
+                    name: TOOL_FS_READ.into(),
+                    arguments: json!({ "path": "~/.ssh/id_rsa" }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(cred_outcome.result.is_error);
+        assert!(cred_outcome.result.content.contains("policy_denied"));
+
+        // 3. fs_write dispatches cleanly and emits post-tool notice.
+        let write_outcome = dispatcher
+            .dispatch_call(
+                &mut backend,
+                &ShardId::Continuum,
+                &Principal::Continuum,
+                None,
+                TaintLevel::TrustedUser,
+                1_002,
+                &mut receipt_seq,
+                &mut tool_log_seq,
+                &ToolCall {
+                    id: "c-write".into(),
+                    name: TOOL_FS_WRITE.into(),
+                    arguments: json!({ "path": "notes/out.txt", "content": "hello\nworld\n" }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!write_outcome.result.is_error);
+        assert_eq!(write_outcome.notices.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(ws.join("notes/out.txt")).unwrap(),
+            "hello\nworld\n"
+        );
+
+        // 4. Approved bash runs cleanly; unapproved bash gets inline approval rejection.
+        let bash_ok = dispatcher
+            .dispatch_call(
+                &mut backend,
+                &ShardId::Continuum,
+                &Principal::Continuum,
+                None,
+                TaintLevel::TrustedUser,
+                1_003,
+                &mut receipt_seq,
+                &mut tool_log_seq,
+                &ToolCall {
+                    id: "c-bash-ok".into(),
+                    name: TOOL_BASH.into(),
+                    arguments: json!({ "command": "printf 'dispatched-ok'" }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!bash_ok.result.is_error);
+        assert!(bash_ok.result.content.contains("dispatched-ok"));
+
+        let bash_rej = dispatcher
+            .dispatch_call(
+                &mut backend,
+                &ShardId::Continuum,
+                &Principal::Continuum,
+                None,
+                TaintLevel::TrustedUser,
+                1_004,
+                &mut receipt_seq,
+                &mut tool_log_seq,
+                &ToolCall {
+                    id: "c-bash-rej".into(),
+                    name: TOOL_BASH.into(),
+                    arguments: json!({ "command": "rm -rf /tmp/nope" }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(bash_rej.result.is_error);
+        assert!(bash_rej.result.content.contains("approval_rejected"));
+        assert!(bash_rej.result.content.contains("unapproved shell command"));
+
+        // 5. Verify policy classifiers directly.
+        let path_clf = PathToolClassifier::new(ws, ActionCategory::Read, vec!["path"], false);
+        assert_eq!(
+            path_clf.classify(TOOL_FS_READ, &json!({ "path": "src/secret.rs" })),
+            (
+                ActionCategory::Read,
+                ws.join("src/secret.rs").to_string_lossy().into_owned()
+            )
+        );
+        assert_eq!(
+            path_clf.classify(TOOL_FS_READ, &json!({ "path": ".env" })),
+            (ActionCategory::CredentialPath, ".env".to_string())
+        );
+
+        let patch_clf = PatchToolClassifier::new(ws);
+        let (patch_cat, patch_target) = patch_clf.classify(
+            TOOL_APPLY_PATCH,
+            &json!({ "patch": "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b\n" }),
+        );
+        assert_eq!(patch_cat, ActionCategory::WorktreeEdit);
+        assert_eq!(
+            patch_target,
+            ws.join("src/lib.rs").to_string_lossy().into_owned()
+        );
+
+        let bash_clf = BashToolClassifier;
+        assert_eq!(
+            bash_clf.classify(TOOL_BASH, &json!({ "command": "echo ok" })),
+            (ActionCategory::HostShell, "echo ok".to_string())
+        );
+    }
+}

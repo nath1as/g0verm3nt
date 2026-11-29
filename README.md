@@ -1,35 +1,48 @@
-# Government
+# agathodaemon
 
-Government is an experimental local runtime for evidence-backed changes to agent composition. This checkout currently implements an offline CLI, deterministic fake model, durable run events in SQLite, cancellation, saved-run inspection, command receipts, a checked graph fragment (`id`, exact `call`, `wire`, `seq`, `route`, `guard`, and bounded `retry`), immutable in-memory graph definitions with exact catalogue manifests, serializable execution frames, and atomic SQLite persistence for graph operation intents and observations.
+A lean, personal, computer-wide AI **Continuum** harness in Rust, built on [`aexistence`](../aeXistence) (`cnt` → `aex`).
 
-The formal scope is in [plan.md](plan.md). The lean, gate-driven delivery order is in [docs/lean-execution-plan.md](docs/lean-execution-plan.md).
+Instead of disposable, project-bound chat sessions, **`agathodaemon`** runs a single always-on local daemon (`agathodaemond`) backed by `aexistence`'s **Present / History / Future** ontology:
 
-## Commands
+- **Present** = fluid working context composed dynamically from mounted project, topic, external, and subagent/swarm shards (disk + `.git` remain the source of truth for live repo files).
+- **History** = immutable, lossless, content-addressed record of everything that ever happened.
+- **Future** = open reusable deterministic derivations tracked via `standing` (`given` / `current` / `stale`).
+- **Cache-Aware Materializer (`Resolve`)** = projects the fluid `Present` into frozen `tools[]` + Tier 0 frozen core → Tier 1 time-pinned mounted shards → Tier 2 epoch-immutable append-only tail with rolling BP 3 and 3-trigger rebasing, minimizing both raw tokens and billed KV-cache cost (**7.06× cheaper** than linear transcript / naive fluid context on `agd bench`).
+- **Providers (`agd-providers`)** = 4 clean streaming wire dialects covering Anthropic, OpenAI (`/v1/responses`), Gemini, Synthetic (`Kimi`, `DeepSeek`, `GLM`, `syn:*`), and Local (`llama.cpp`, `vLLM`, `SGLang`, `Ollama`, `Exo`) with slot-0 pinning (`MultiSlot`) and fail-fast single-slot guards.
+- **Generic Extension Surface** = configurable lifecycle hooks (`Wake`, `PreTurn`, pure `Stop` vetoes, `PostYield`, `Sleep` + crash-safe epoch-rotated JSONL mirror), lock-free `agd infer --no-hooks` (`AGD_NO_HOOKS=1`), and durable scheduled `Intention`s with zero-token-cost Rest.
+- **Protected Kernel & Computer Access** = declarative `policy.toml` capability rules, scoped `TaintLevel` attenuation + `/clean`, 3-tier precision secret redactor, fail-closed Linux `bwrap`/Landlock sandboxing, durable pre-dispatch receipts, `hashline`/`apply_patch`, `rg`+`git` dirty-aware worktrees + 3-way merge gate, JSON-RPC 2.0 stdio MCP client (discovery digest pinning), and `computer-use-linux` AT-SPI desktop control with active-window allowlists.
+- **Interface (`agd` / `agathodaemond`)** = `0600` Unix-socket daemon (`SO_PEERCRED` UID verified) + flicker-free differential ANSI 3-lane TUI (`Now` / `Next` / `Ambient` attention lanes, `steer` / `followUp` queues) + CLI (`agd`).
 
-```text
-bun install
-bun run check
-bun run demo
-bun run src/cli/main.ts --state-dir /tmp/government-normalization-demo normalization-demo --json
-bun run run fake-task --json
-bun run run fake-task --cancel-after-ms 1 --json
-bun run runs --json
-bun run inspect <run-id> --json
-bun run src/cli/main.ts --state-dir /tmp/government-provider-smoke provider-smoke --model gpt-6-astra --provider-timeout-ms 60000 --json
-bun run src/cli/main.ts --state-dir /tmp/government-provider-smoke inspect attempt <attempt-id> --json
-bun run src/cli/main.ts --state-dir /tmp/government-m3 m3-refactor m3/harness-default@1 m3/typescript-refactor/trim-prefix@1 --model gpt-6-astra --provider-timeout-ms 60000 --json
-bun run src/cli/main.ts --state-dir /tmp/government-m3 inspect evaluation <evaluation-id> --json
-bun run src/cli/main.ts --state-dir /tmp/government-m3 m3-cohort-record m3/development-pilot@1 <evaluation-id> --json
-bun run src/cli/main.ts --state-dir /tmp/government-m3 inspect m3-cohort m3/development-pilot@1 --json
-bun run src/cli/main.ts --state-dir /tmp/government-m3 m3-development-report m3/development-comparison@1 --json
+## Quick Start
+
+```bash
+# Run empirical A/B/C prefix-cache & billed-USD benchmark
+cargo run -p agd-cli -- bench
+
+# Start the Continuum daemon (backed natively by aexistence Store<StdDir> + LRU ShardPool)
+cargo run -p agd-cli --bin agathodaemond
+
+# Attach the 3-lane differential terminal UI (Ctrl-C detaches without stopping the daemon)
+cargo run -p agd-cli -- tui
+
+# Lock-free headless inference (safe to call from inside lifecycle hooks)
+cargo run -p agd-cli -- infer --no-hooks --model sonnet "Summarize git diff"
+
+# Query live Continuum status, shards, approvals, and USD cost ledger
+cargo run -p agd-cli -- status
 ```
 
-The default state directory is `.government/`. Pass `--state-dir <path>` before the command to select another local state directory.
+## Configuration & Data Paths (XDG)
 
-The runtime has an offline normalization mutation demonstration with durable graph frames, owned child runs, evidence, receipts, a head transition, restart inspection, and revoked-support rejection. It remains a bounded fixture rather than a general executor or provider integration. The fake model is a deterministic, cancellable boundary used to exercise durable terminal outcomes.
+- `~/.config/agathodaemon/config.toml` — Default model, token/USD budgets, provider endpoints & slot policies (`AGD_MODEL`, `AGD_LOCAL_URL`).
+- `~/.config/agathodaemon/policy.toml` — Declarative capability rules, sandbox profiles, and desktop window-class allowlists.
+- `~/.config/agathodaemon/hooks.toml` — Generic `Wake`, `PreTurn`, `Stop`, `PostYield`, and `Sleep` lifecycle hooks.
+- `~/.config/agathodaemon/mcp.toml` — Deferred stdio MCP servers pinned via `McpPinRegistry`.
+- `~/.local/share/agathodaemon/store/` — Continuum store directory + synchronized `mirror/` JSONL transcripts.
+- `$XDG_RUNTIME_DIR/agathodaemon/daemon.sock` & `daemon.lock` — `0600` Unix socket & exclusive `flock` daemon lock.
 
-`provider-smoke` is an opt-in live Codex transport check. It creates a disposable read-only work directory, records the provider attempt before dispatch, and retains its bounded terminal JSONL artifact. An interrupted call stays indeterminate and is never replayed automatically. It records token counts when the CLI exposes them, while monetary cost and Codex's internal model-call count remain unknown.
+## Documents
 
-`m3-refactor [variant-ref] [task-ref]` is a separate opt-in live coding experiment for a pinned TypeScript fixture. It accepts only a canonical restricted JSON patch, evaluates it in a fresh Bubblewrap workspace, and records the source, patch, evaluator/profile hashes, output, outcome, and provider attempt under one run. A malformed artifact or unsuccessful evaluation produces a visible failed run; it does not establish coding success. `m3-development-report` assembles the frozen development cohort and applies its checked-in selection rule; it never calls a provider.
-
-`m3-cohort-record` derives a comparison observation from an existing evaluated run. It cannot supply a manual success result, token total, or cost: the row retains the completed provider attempt's exact usage artifact and terminal fingerprint.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — Complete 5-crate Rust architecture (v3), Continuum data model, Cache-Aware Materializer, Wire State Machine, generic hook surface, kernel policy, and M0–M5 delivery roadmap.
+- [docs/aexistence-requirements.md](docs/aexistence-requirements.md) — Universal library requirements brief (v3) for `/home/nathias/Code/aeXistence`.
+- [docs/continuous-self.md](docs/continuous-self.md) — Reference design note on persistent rest, intentions, and core guards.

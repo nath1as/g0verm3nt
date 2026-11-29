@@ -1,0 +1,240 @@
+# agathodaemon — Architecture (v3)
+
+*A lean, personal, computer-wide AI **Continuum** harness in Rust, built on `aexistence` (`cnt` → `aex`).*
+
+---
+
+## 1. Core Thesis
+
+Conventional agent harnesses are bound to one repository and a disposable linear chat session. As sessions grow, transcripts bloat, attention degrades, compaction destroys exact state, and long-lived external agents or personas have to fight session boundaries with brittle scripts, JSONL scrapers, and hardcoded CLI subprocesses.
+
+**`agathodaemon`** replaces ephemeral sessions with a **single lifelong Continuum** running as a personal local daemon (`agathodaemond`) on your Linux machine:
+
+- **History** (in `aexistence`) is the immutable, content-addressed record of everything that ever happened: turns, elided raw outputs, observed file slices, receipts, and subagent traces.
+- **Present** (in `aexistence`) is the **active context window**: a fluid, non-destructive working set composed from mounted shards (`link`s) and active facts, projected through a **cache-aware materializer** so fluidity never destroys LLM KV prefix caching.
+- **Future** (in `aexistence`) tracks open reusable computations and staleness (`standing`: `given` / `current` / `stale`).
+- **Generic Extension Surface:** Clean lifecycle hooks (`Wake`, `PreTurn`, pure `Stop` vetoes, `PostYield`, `Sleep`), a headless provider endpoint (`agd infer --no-hooks`), and scheduled event triggers allow external personas, simulations, or automation layers to drive the Continuum cleanly without coupling them into the harness itself.
+- **Subagents & Swarms** run as isolated, budgeted child `Present`s ("hands") with surgical context cuts and explicit capability boundaries.
+
+---
+
+## 2. Design Principles (Personal, Lean, Empirically Grounded)
+
+Built for **single-user personal use** with agent-assisted development — keep only what earns its complexity:
+
+1. **Rust directly on `aexistence` (edition 2024, Rust 1.100+):** Direct use of `Store<StdDir>`, `FileTrace::set_similar` (delta storage), `set_compressed` (zstd), `enable_mapping`, native `compute_all` thread pools, and `cnt-sync-net`.
+2. **Single `aexistence` boundary (`agd-aex`):** Isolates all `cnt` imports behind one synchronous adapter crate so the upcoming `cnt` → `aex`/`aexistence` rename and brief updates touch one place.
+3. **Cache-aware fluidity without wire bugs:** Freeze `tools[]` for each cache epoch, keep Tier 2 strictly epoch-immutable append-only with rolling BP 3, respect provider-signed reasoning blocks, enforce a strict `tool_use`/`tool_result` Wire State Machine, and rebase on TTL expiry / Wake / hard thresholds rather than speculative math.
+4. **Disk + `.git` stay the source of truth for live repositories:** Never mirror mutable working trees into append-only `aexistence`. Store only observed file pointers/slices (provenance) and durable semantic memory in `project:<repo_id>`, and search live files directly on disk (`rg` + `git`).
+5. **Proactive deterministic elision (`arXiv:2609.20804`):** Agents rarely invoke tools to fetch back elided raw stdout (zero accuracy gain). Deterministically trim noisy tool outputs in Rust before they bloat `Present`, archiving verbatim outputs in `History` for audit and cross-task provenance.
+6. **Strict Deterministic vs. Stochastic Split (`THEORY-PROPER` Assumption R):**
+   - **Deterministic operators** (pure derivations over facts already inside `aexistence`, e.g., shard index/summary derivations, sketches) run as `aexistence` derivations (`compute` / `compute_all`).
+   - **External / stochastic actions** (LLM turns, shell commands, test runs against live disk, GUI, MCP) run outside `aexistence` `compute` as receipted external actions (`Planned` / `Observed` / `Indeterminate`), pinning `(provider, model, params, nonce)` on LLM calls and **always persisting values** (never `remake` or `never_kept`).
+7. **Prove the thesis early (`tokenbench.app` discipline):** Run an end-to-end A/B/C benchmark (billed USD, KV cache hit %, wall time, solve rate) at **M2** before building heavier surfaces (TUI, Swarms, MCP, AT-SPI desktop).
+8. **Terminal-first, zero-cost Rest:** Always-on Unix-socket daemon (`agathodaemond`) + `ratatui` TUI + CLI (`agd`). No desktop/web UI. Idle Continuum costs zero tokens.
+
+---
+
+## 3. Lean 5-Crate Workspace Layout
+
+```text
+agathodaemon/
+├── Cargo.toml                      # Rust workspace (edition 2024, resolver 3)
+├── ARCHITECTURE.md                 # This document
+├── docs/
+│   ├── aexistence-requirements.md  # Universal library requirements brief for aeXistence
+│   └── continuous-self.md          # Reference design note on persistent rest/intentions/core guards
+├── tools/                          # Evaluation scripts (SWE-bench smoke)
+└── crates/
+    ├── agd-aex/                    # Sole synchronous `aexistence` (`cnt` -> `aex`) adapter:
+    │                               #   Store<StdDir>, LRU ShardPool (tracking 6–8 + 3S FDs),
+    │                               #   re-applying set_similar/set_compressed/enable_mapping
+    │                               #   on open/post-first-write, ContinuumHistories
+    ├── agd-core/                   # Pure, zero-IO domain crate:
+    │                               #   Shard schemas, Focus locks, TaintLevel provenance,
+    │                               #   `policy.toml` evaluator, 3-tier precision secret redactor,
+    │                               #   Wire State Machine, Tier 0/1/2 Materializer (`Resolve`),
+    │                               #   3-trigger rebase, deterministic elision, TurnDiff state,
+    │                               #   provider cache specs, Aperture lanes (`Now`/`Next`/`Ambient`)
+    ├── agd-providers/              # 4 HTTP/SSE wire dialects + cost ledger (depends on agd-core):
+    │                               #   AnthropicDialect       (Anthropic, Synthetic /anthropic/v1)
+    │                               #   OpenAiResponsesDialect (OpenAI /v1/responses)
+    │                               #   ChatCompletionsDialect (Local llama.cpp/vLLM/Ollama/Exo, Synthetic /openai/v1)
+    │                               #   GeminiDialect          (Gemini implicit caching)
+    │                               #   ModelRouter, reasoning-block handling, exact token/USD ledger
+    ├── agd-runtime/                # Continuum Daemon (`agathodaemond`) & Linux Effectors:
+    │                               #   Tokio async runtime + `agd-aex` (`Store<StdDir>` + `ShardPool`)
+    │                               #   Linux `bwrap`/Landlock (fail-closed), `env_clear()`,
+    │                               #   `PR_SET_CHILD_SUBREAPER` PGID cleanup, durable receipts
+    │                               #   Core tools: `bash`, `fs_read`/`fs_write`, `fs_edit_hashline`,
+    │                               #   `apply_patch`, `search_code` (`rg`+`walkdir`)
+    │                               #   JSON-RPC 2.0 stdio MCP client (discovery digest pinning),
+    │                               #   `computer-use-linux` AT-SPI desktop (window-class gate)
+    │                               #   Hook runner (Wake, PreTurn, Stop, PostYield, Sleep + JSONL mirror)
+    │                               #   `agd infer --no-hooks` IPC endpoint, Subagents/Swarms,
+    │                               #   dirty-aware git worktrees + 3-way merge gate,
+    │                               #   Intentions / scheduled triggers + zero-cost Rest + ApprovalBroker,
+    │                               #   Unix socket IPC (`0600` + `SO_PEERCRED` + `daemon.lock`)
+    └── agd-cli/                    # `agd` & `agathodaemond` binaries: differential 3-lane ANSI TUI,
+                                    #   one-shot CLI, `agd infer`, intentions, shard & daemon control
+```
+
+---
+
+## 4. Continuum Data Model over `aexistence`
+
+All Histories live in one `Store<StdDir>` (default `~/.local/share/agathodaemon/store/`). Because an open `FileTrace` holds **`6–8 + 3S` OS file descriptors** (`S` = sealed-segment count), `agd-aex` owns an explicit **LRU `ShardPool`** that drops idle handles when refcounts reach zero and re-applies `set_similar` / `set_compressed` / `enable_mapping` on every open/re-open (since `cnt-trace` currently keeps those flags in memory, not in `MANIFEST`).
+
+### 4.1 Shard Topology
+
+| Shard | Role | Key Schema | Notes |
+|---|---|---|---|
+| **Root `continuum`** | Single-writer lifelong Present | `core/*`, `harness/*`, `mounts/<name>`, `stream/<u64_be>`, `intentions/<id>`, `receipts/<u64_be>`, `registry/<slug>` | `text` (`set_similar`), `json` (`set_compressed`), `raw` (provider reasoning/blobs, `set_compressed`), `LINK` |
+| **`project:<repo_id>`** | Keyed by **canonical git common-dir** (shared across worktrees) | `meta/*`, `observed/<relpath>`, `decisions/<u64_be>`, `notes/<qualified_symbol>` | **No repo mirroring.** Stores observed file pointers (`blake3`, `mtime`, `size`, observed slices) + durable semantic memory tagged with `last_seen_file_hash` |
+| **`topic:<slug>`** | Cross-project research, specs, personal threads | `brief`, `notes/<id>`, `decisions/<u64_be>`, `refs/<id>` | `text` (`set_similar`), `summary` (derived), `json` (`set_compressed`) |
+| **`external:<source>`** | Quarantined untrusted inputs (MCP/web/AT-SPI) | `items/<u64_be>` | Tagged `TaintLevel::UntrustedExternal`; never auto-promoted to trusted memory |
+| **`agent:<id>`** | Isolated subagent execution | `task`, `stream/<u64_be>`, `tools/<u64_be>`, `result` | Raw tool logs (`raw`) prunable after completion; compact `result` merges/links back |
+| **`swarm:<id>`** | Multi-worker coordination | `goal`, `board/<u64_be>`, `workers/<name>` (`LINK` → `agent:*`), `summary` | Coordinated under parent budget + serialized 3-way merge gate |
+
+> **No transient OS telemetry in `History`:** Live OS state (`procs`, `windows`, `atspi` trees) is queried **ephemerally on demand** and never polled into append-only `History`. Only explicit tool-observed snapshots are recorded with retention limits.
+
+### 4.2 Modeling Rules
+
+- **Explicit chronological keys:** Big-endian zero-padded keys (`stream/0000000000000042`) because `aexistence` operators are time-blind. Single-History tail reads use `Order::TimeDesc` on `Present::request` (O(N), stopping immediately on `max_facts`/`max_bytes`).
+- **Mutable keys always use `arise_in_place`:** Ensures each shard's `Present` holds at most 1 active point per `(key, prop)` for mutable metadata (`meta/*`, `brief`, `observed/*`), avoiding duplicate historical versions inside views.
+- **Disjoint raw vs. derived properties:** Raw inputs use `text`/`raw`; derived outputs use `summary`/`map` so cuts never self-close and `standing` stays exact.
+- **Compute inside the shard:** Reusable derivations run inside their own shard `Present`; `continuum` pulls updates in O(1) via `Present::refresh(mount_key, others)`.
+- **Focus Locks:** Mounted shards or keys marked `pin = true` are exempt from automatic eviction/compaction.
+- **Derivations for `Sketches`:** Because `Sketches::nearest` indexes operator derivations (not plain `arise` facts), any shard/topic summary meant for semantic recall is emitted through a deterministic `index_shard` derivation.
+
+---
+
+## 5. Generic Lifecycle Hooks & External Driver Interface
+
+`agathodaemon` stays completely agnostic of any specific persona, simulation, or external driver, exposing four clean, configurable extension primitives (`~/.config/agathodaemon/hooks.toml`):
+
+1. **Tier-Safe Lifecycle Hooks (JSON stdin/stdout protocol, Claude-Code-hook compatible):**
+   - **`Wake` / `SessionStart`:** Runs startup hook(s) to populate/refresh **Tier 0** (`core/*`, subject to `policy.toml` for `principal = "hook:<name>"`) and triggers a clean **Tier 0+1+2 Rebase**, keeping Tier 0 cache-frozen between wakes.
+   - **`PreTurn` (`UserPromptSubmit`):** Passes `{ prompt, continuum_id, transcript_path }` to configured pre-turn hook(s). Returned `additionalContext` (size-capped, omitted when unchanged) attaches as an **epoch-immutable append-only delta** on that turn's `user` boundary in Tier 2 — keeping Rolling BP 3 100% intact across turns and clearing/collapsing only on Rebase.
+   - **Pure `Stop` Veto Hooks vs. Side-Effecting `PostYield` Hooks:**
+     - `Stop` fires **strictly** on normal final yield (`!has_tool_use && normal_end_turn`), never vetoing `steer`, `halt`, or `budget_exhausted`.
+     - `Stop` hooks are pure/idempotent checks short-circuiting on the first `{"decision": "block", "reason": "..."}` (bounded by `max_stop_retries`; `stop_hook_active: true` on retry; `suppressOutput` controls hook stdout visibility only).
+     - The blocked draft `A_draft` is persisted in `History` (`outcome = BlockedByStop`), marked provisional in TUI until `Stop` passes, and kept as `[A_draft, user(reason)]` in Tier 2 until Rebase so BP 3 stays warm and the model sees why it was redirected.
+     - **`PostYield`** hooks (side-effecting loggers, notifications, external state commits) run **once** after all `Stop` vetoes pass.
+   - **`ClientDetach` ≠ `Sleep` ≠ `SessionEnd`:** Closing a TUI client (`ClientDetach`) is a no-op on the Continuum. `Sleep` (`ContinuumIdle`) fires **strictly** when `open_tool_calls == 0 && pending_now_approvals == 0 && active_workers == 0`, preventing mid-tool-loop rebases or races. `SessionEnd` runs only on daemon shutdown.
+   - **Hook Trust & Failure Semantics:** Every hook runs with `env_clear()`, `PR_SET_CHILD_SUBREAPER` PGID tracking, stdout/timeout caps, and a configured `max_taint` ceiling (`effective = max(hook.max_taint, json.taint)`). Exit `0` parses JSON; exit `2` supplies a blocking `Stop` reason on stderr; crashes/timeouts/bad JSON default to `warn_and_continue` (or `fail_closed` → escalate to `Now`, never silent infinite retry).
+2. **Synchronized Epoch-Rotated JSONL Exchange Mirror:**
+   When hooks are enabled, `continuum` `stream/*` remains the **sole source of truth** with a persisted `jsonl_synced_seq` cursor. Before invoking any hook with `transcript_path` (and on startup recovery), `agd-runtime` truncates any partial trailing JSONL line and catches up from `jsonl_synced_seq` (marking subagents `isSidechain: true` and preserving `tool_use` blocks). The mirror rotates per Wake-to-Sleep epoch so hooks never scan multi-year GB files.
+3. **Lock-Free Headless Inference Endpoint (`agd infer --no-hooks`):**
+   Exposes `agd infer --no-hooks --model <alias> [--system-file ...] [--json]` over the Unix socket (setting a recursion-guard env var and bypassing all hooks). It **never acquires `turn_mutex` or `continuum`'s `Present`** (recording cost telemetry via non-blocking queue), eliminating any possibility of deadlock when called from inside a `PreTurn`/`Stop`/`Sleep` hook.
+4. **External Event Triggers & Scratch-Scoped Runs:**
+   - Supports non-interactive event/cron prompt submission (`agd send --source <tag> ...`) with source attribution distinct from interactive user input.
+   - Supports isolated `intention:<id>` / `agent:<id>` child `Present`s with optional non-persisted `scratch` output and custom path-protection rules in `policy.toml`.
+
+---
+
+## 6. Cache-Aware Materializer (`Resolve`) & Wire State Machine
+
+### 6.1 Prompt Layout & Cache Breakpoints
+
+```text
+[tools[]]          FROZEN for cache epoch (~6–8 core tools + `tool_search` + `call_deferred(tool_id, args)`)
+[system / Tier 0]  Frozen core identity (`core/` / Wake hook), preferences          ──► CACHE BP 1 (if ≥ min_tokens)
+[Tier 1]           Time-pinned mounted shards (`project:*` meta/decisions/notes,    ──► CACHE BP 2
+                   `topic:*` brief/decisions/notes, promoted `observed/*` slices)
+[Tier 2]           Epoch-immutable append-only tail: exchange-atomic `stream/*`,    ──► ROLLING CACHE BP 3
+                   `PreTurn` deltas, `TurnDiff` / external-drift notices,           (penultimate turn boundary)
+                   unmount tombstones, newly read file slices, compact Manifest
+```
+
+- **Frozen `tools[]` (Uniform Across All 4 Dialects):** `tool_search` returns deferred MCP/desktop schemas as plain `tool_result` text in Tier 2, invoked through one stable `call_deferred(tool_id, args)` tool in `tools[]`. `tools[]` never mutates mid-epoch.
+- **Rolling BP 3 on Tier 2:** Eliminates $O(T^2)$ uncached re-reads on multi-turn tool loops (Anthropic gives 4 breakpoints: BP 1 = Tier 0 if ≥1,024–4,096 tokens, BP 2 = Tier 1, BP 3 = penultimate turn in Tier 2). Because every item appended to Tier 2 is **epoch-immutable**, BP 3 stays warm across turns and retries.
+- **Wire State Machine Invariants (`agd-core`):**
+  - Strictly enforces `user`/`assistant` alternation and `tool_use`↔`tool_result` ID pairing.
+  - On mid-batch `steer` (`Enter`) or daemon crash recovery, synthesizes `"cancelled_by_steer"` / `"indeterminate_after_crash"` `tool_result` blocks for every unfulfilled `tool_use_id`.
+  - Folds Tier 2 diffs, external-drift notices, and manifest deltas strictly at valid post-tool-result / `user` boundaries — never between `assistant(tool_use)` and `user(tool_result)`.
+  - **Reasoning Blocks:** Pins `(provider, model)` across any open tool-use loop. Stores provider reasoning blobs (`thinking.signature`, OpenAI `encrypted_content`, Gemini `thought_signature`) tagged by `(provider, model)` in `raw`, and cleanly strips/collapses them at completed turn boundaries on model switch or rebase.
+  - **Multimodal & `413` Recovery:** Keeps only the latest 1–2 turn screenshots in `Present` (auto-dropped on rebase after text summary), downgrades images to text captions when routing to text-only models, and runs a reactive `ContextOverflow` emergency shrink-and-rebase retry calibrated from provider token counts.
+
+### 6.2 Three-Trigger Rebase Policy
+Rebase always rewrites **Tier 1 + Tier 2** (promoting active `observed/*` slices, dropping completed bulky tool dumps, old `PreTurn` deltas, folded `TurnDiff`s, blocked drafts, and unmount tombstones). `Wake` rewrites **Tier 0 + Tier 1 + Tier 2**.
+1. **Free Rebase:** Automatically whenever `now - last_turn_at > provider_cache_ttl` (e.g., 5 min on Anthropic), or on explicit focus switch / model switch / `Wake` hook / `/clean`.
+2. **Immediate Hard Rebase:** On security/poison ejection, context-window margin pressure, or when a single file accumulates `>K` sequential Tier 2 diffs.
+3. **Empirical Hysteresis:** Mid-TTL, rebase only when stale/tombstoned Tier 1 content exceeds `~35–40%` of Tier 1 size (avoiding unprofitable `1.25×` cache-write churn).
+
+### 6.3 Proactive Deterministic Elision (`arXiv:2609.20804`)
+Large raw stdout/stderr and file dumps are archived verbatim in `History` immediately, while Tier 2 receives a deterministically structured slice (exit code, head/tail lines, matched error/diagnostic lines, file/line pointers). Completed bulky tool outputs drop cleanly on Rebase without LLM summarization.
+
+---
+
+## 7. Providers & Model Router (`agd-providers`)
+
+Four clean wire dialects covering all 5 provider families:
+
+| Dialect | Providers | Caching & Execution Rules |
+|---|---|---|
+| **`AnthropicDialect`** | Anthropic, Synthetic (`/anthropic/v1`) | Explicit `cache_control` (BP 1/2/rolling BP 3), min-token check, signed `thinking` preservation; per-endpoint capability flags for Synthetic |
+| **`OpenAiResponsesDialect`** | OpenAI (`/v1/responses`) | Automatic prefix caching + `prompt_cache_key`, `encrypted_content` reasoning handling |
+| **`ChatCompletionsDialect`** | Local (`llama.cpp`, `vLLM`, `SGLang`, `Ollama`, `Exo`), Synthetic (`/openai/v1` — Kimi K3.1-Pro, DeepSeek, GLM, `syn:*`) | Byte-identical Tier 0+1 prefix; HTTP slot locks release immediately on stream end (never held across hooks/tools); slot pinning (`id_slot`) requires `n_parallel >= 2` (slot 0 = continuum, 1+ = infer/subagents), while `n_parallel == 1` fails fast (`SlotBusy`) or explicitly opts into KV eviction; global Tier-0 reuse on `vLLM`/`SGLang` applies strictly when `(tools[], Tier 0)` match verbatim |
+| **`GeminiDialect`** | Gemini | Implicit prefix caching only (no explicit `cachedContents` hourly storage billing that breaks zero-cost Rest); `thought_signature` preservation |
+
+Every call records exact `input_tokens`, `cached_input_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`, `latency_ms`, and estimated USD cost. Frontier bash-capable models receive a lean tool set; smaller/local models can opt into structured planning scaffolds (`arXiv:2609.20804`).
+
+---
+
+## 8. Protected Kernel, Customizable Access & Computer Tools
+
+### 8.1 Declarative Capability Policy (`~/.config/agathodaemon/policy.toml`)
+Highly customizable rule chain evaluated in `agd-core` top-to-bottom per `(principal, taint, tool, target)`:
+- **Principals:** `continuum`, `hook:<name>`, `subagent:<role>`, `swarm:<id>`, `intention:<id>`, `mcp:<server>`.
+- **Verdicts:** `allow`, `sandbox(profile)`, `ask(lane="now")`, `deny(reason)` (plus optional `classify(system1_policy)` once Tier 2+3 classifiers land in M5; defaults to `ask(lane="now")` until backed).
+- **Usable, Scoped Monotone `TaintLevel` (`TrustedUser` | `LocalRepo` | `UntrustedExternal`):**
+  - `turn_taint` is computed strictly over **currently materialized prompt tokens (Tier 1+2)**, never `History`.
+  - Under `UntrustedExternal`: local worktree edits (`hashline`/`apply_patch`) and `cargo test` remain permitted **inside `worktree-rw + net-disabled` sandbox** (with credentials `/dev/null`-mounted) to avoid approval fatigue; **egress, `host-full`, credential paths, protected `core/*` paths, AT-SPI input, and `intention_set`** are unconditionally attenuated to `ask(lane="now")` or `deny`.
+  - Untrusted ingestion (`web_fetch`, untrusted `mcp:*`) can run in a quarantined read-only subagent or stage into `external:<source>`. One command **`/clean`** unmounts `external:*` and performs a hard Tier 1+2 rebase to drop tainted tokens from `Present` while preserving `History`.
+- **Inline Rejection Feedback (`Copilot CLI`):** Denied actions return the policy/user reason inline as a `tool_result` so the model adapts cleanly.
+
+### 8.2 Sandboxing, Precision Secret Redaction & Operational Safety
+- **Linux Sandboxing (`bwrap` / Landlock):** Probe `bwrap` (`userns` / Ubuntu AppArmor check) and Landlock ABI on startup; **fail closed** (never silently fall back to unsandboxed host execution). Profiles: `readonly`, `worktree-rw`, `net-disabled`, `host-full`.
+- **Secrets & Environment Hygiene:**
+  - `env_clear()` + strict allowlist on *all* spawned children (tools, hooks, MCP servers). LLM API keys stay in OS keyring / daemon memory, never in child `environ`.
+  - Default-deny / `/dev/null` bind-mounts in sandboxes for `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, and browser auth profiles unless explicitly approved via `Now`.
+  - **3-Tier Precision Secret Redactor (Zero Hash Corruption):** Runs pre-History and pre-Provider using: (1) known structured token prefixes/PEMs (`sk-ant-`, `ghp_`, `AKIA`, `-----BEGIN .* PRIVATE KEY-----`, `Authorization: Bearer`, URL `user:pass@`), (2) exact-match Aho-Corasick trie over daemon-held env/keyring secrets (100% precision), and (3) entropy **only** next to credential key-context (`api_key=`, `token:`, `.env`) with explicit exclusions for pure hex `[0-9a-fA-F]{32,128}`, UUIDs, `sha256-`/`blake3:`, and `checksum =`.
+- **MCP Discovery Pinning:** Verify `(server, tool_name, sha256(description + inputSchema))` **at discovery / `tool_search` time** before admitting any tool description into Tier 2 (stopping description-level prompt-injection rug-pulls before `call_deferred` is ever invoked).
+- **Durable Receipts & Crash Recovery:**
+  - Every external action records a `Planned` receipt (including child **PGID**) before dispatch, updated to `Observed` or `Indeterminate`.
+  - Daemon sets `PR_SET_CHILD_SUBREAPER`, holds `daemon.lock` (`flock` + PID), enforces `0600` + `SO_PEERCRED` UID match on the Unix socket, kills orphan PGIDs on shutdown/crash, reconciles unresolved `Planned` receipts into `Indeterminate` `tool_result`s, and catches up/truncates the JSONL mirror on startup.
+
+### 8.3 Computer-Wide Tools in v1 (`agd-runtime`)
+1. **Shell & Process Runner:** Sandbox-profile aware, streaming bounded output, PGID cancellation.
+2. **Filesystem, `hashline` / `apply_patch` & External-Drift `TurnDiffTracker`:** Short content hashes per line (`42:f1`) auto-reject stale edits. `TurnDiffTracker` diffs `(turn_epoch_baseline, live_disk)` via `(mtime, size, blake3)` before `PreTurn` and after mutating `bash` commands so external IDE/`cargo fmt` edits never cause silent drift.
+3. **Live Disk Search (`rg` + `git`):** Fast `ripgrep` + `git status`/`diff` directly against the active working tree or worktree.
+4. **MCP Client (`rmcp` over Tokio):** Stdio & Streamable HTTP with discovery SHA-256 pinning and `tool_search` / `call_deferred`.
+5. **Linux Desktop / GUI Control (`agent-sh/computer-use-linux` in v1):** Managed stdio MCP server using **AT-SPI semantic accessibility trees** + compositor-aware window targeting + **single-round-trip post-action verification** + visual safety indicator. **Safety default:** runs inside `agent-workspace-linux` (isolated hidden desktop) or strict **window-class allowlist** (default-deny terminals, auth browsers, password managers, `agd` TUI).
+
+---
+
+## 9. Subagents, Swarms, Concurrency & TUI
+
+- **Blocking `aex` Actor + Readers:** `agd-runtime` owns a single dedicated blocking actor thread holding all single-writer `Present<Stored<StdDir>>` handles, batching non-critical raw writes (`fsync` strictly on `Planned` receipts and turn commits). Once `aexistence` adds read-only `ReadPresent` over `(&Snapshot, &dyn TraceRead)` (Brief #3), concurrent Tokio tasks will also query consistent multi-shard `Reader` snapshots directly.
+- **Isolated Subagents & Dirty-Aware Git Worktrees:**
+  - Subagents run in isolated `agent:<id>` child `Present`s with minimal shard cuts, typed non-recursive roles (`explore`, `plan`, `coder`, `desktop`, `verifier`), and strict token/wall-time budgets.
+  - Coding subagents get isolated git worktrees initialized from **`git diff --binary HEAD`** (capturing staged + unstaged + binary edits) plus allowlisted untracked files (explicitly excluding `.env`/keys), using `sccache` or CoW `reflink` `target/` pre-seeding to avoid `.cargo-lock` serialization or multi-GB duplicate builds. Non-git directories serialize or use CoW workspaces.
+  - Completed changes pass through a serialized **3-way merge gate** `(base_snapshot_tree, live_parent_tree, subagent_tree)` (escalating conflicts to `Now` instead of clobbering a dirty main tree).
+- **`ratatui` TUI (`agd`):**
+  - **Three Attention Lanes (`aperture`):** `Now` (blocking approvals, escalations, conflicts), `Next` (completed subagent/swarm outputs), `Ambient` (mounted shards, `standing`, active workers, KV cache hit %, billed USD).
+  - **Two-Queue Steering (`Pi`):** `Enter` = `steer` (cancels remaining queued tool calls with synthetic `cancelled_by_steer` results after the current tool finishes); `Alt+Enter` = `followUp` (runs after active loop finishes).
+  - Detach-safe with bounded active-turn ring buffer replay on reconnect.
+
+---
+
+## 10. Re-Sequenced Delivery Roadmap (Prove Early, Stay Lean)
+
+| Milestone | Scope | Gate / Proof |
+|---|---|---|
+| **M0 — Workspace & `agd-aex`** | 5-crate Cargo workspace scaffold, `agd-aex` `Store<StdDir>` + LRU `ShardPool` (re-applying `set_similar`/`set_compressed`/`enable_mapping`), `continuum` + lightweight `project:<repo_id>` + `agent:<id>`. | Unit + crash/restart + FD-bound tests pass against local `aeXistence`. |
+| **M1 — Materializer, Core Providers & Hook Runner** | `agd-core` Wire State Machine + Tier 0/1/2 Materializer (epoch-immutable Tier 2, rolling BP 3, 3-trigger rebase, deterministic elision, reasoning-block handling, `TurnDiff` drift checks); `AnthropicDialect` + `ChatCompletionsDialect` (Local + Synthetic); 4 core tools (`bash`, `hashline`/`apply_patch`, `rg`, continuum tools); generic hook runner (`Wake`, `PreTurn`, `Stop` vs `PostYield`, `Sleep`, synchronized JSONL mirror) + lock-free `agd infer --no-hooks`. | End-to-end headless turn + hook chain passing with verified `cache_read` hits, zero BP 3 busting across turns, and zero HTTP 400s on `steer`/crash/blocked `Stop`. |
+| **M2 — Empirical A/B/C Benchmark (Early!)** | Headless evaluation harness comparing **(A)** linear transcript vs. **(B)** naive `Present` vs. **(C)** Cache-Aware `Present` on multi-file coding + long-horizon continuity tasks. | Measured whole-run billed USD, KV cache hit %, latency, and solve rate validate `Resolve` before building heavier surfaces. |
+| **M3 — Daemon, Protected Kernel, Remaining Providers & TUI** | `agathodaemond` (`daemon.lock`, `SO_PEERCRED`, `PR_SET_CHILD_SUBREAPER`, receipts), `policy.toml` + scoped `TaintLevel` + `/clean` + 3-tier secret redactor + fail-closed `bwrap`/Landlock, `OpenAiResponsesDialect` + `GeminiDialect`, and `ratatui` TUI (`Now`/`Next`/`Ambient`, `steer`/`followUp`). | Daily-driver TUI + daemon surviving `SIGKILL` recovery with clean policy enforcement and zero hash-corrupting redaction false positives. |
+| **M4 — Subagents/Swarms, MCP, Desktop v1 & Intentions** | Isolated `agent:*`/`swarm:*` child `Present`s + dirty-aware git worktrees (`git diff --binary HEAD`, 3-way merge gate, CoW/`sccache`), `rmcp` MCP client (discovery SHA-256 pinning + `tool_search`/`call_deferred`), `computer-use-linux` AT-SPI desktop (isolated desktop + window allowlists), external event triggers / Intentions scheduler + zero-cost Rest. | Parallel swarm + live MCP + AT-SPI desktop action running cleanly under `policy.toml`. |
+| **M5 — Phase 2 Extensions (Data-Driven Only)** | 3-tier System-1 calibrated classifier (`strands-decider`/Jev + Henning gate), `Sketches` derivation recall (if cross-month eval needs it), idle `FrontierMemory` dreaming consolidation, `gortex`-style `preview_edit` in `Future`, `harness2` budgeted self-evolution. | Only built where M2–M4 telemetry demonstrates clear value. |

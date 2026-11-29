@@ -1,0 +1,21 @@
+# MCP configuration (McpConfig — supports both stdio and Streamable HTTP servers)
+# Matches crates/agd-runtime/src/mcp.rs exactly.
+# Enabled flags default to false here so the template parses without spawning servers.
+
+[servers.filesystem]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/workspace"]
+timeout_ms = 30000
+enabled = false
+
+[servers.computer_use]
+command = "computer-use-linux"
+args = ["--display", ":99"]
+timeout_ms = 30000
+enabled = false
+
+[servers.remote_docs]
+url = "https://mcp.example.com/v1"
+bearer_token_env = "MCP_REMOTE_DOCS_TOKEN"
+timeout_ms = 30000
+enabled = false

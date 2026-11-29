@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/agd-aex",
+    "crates/agd-core",
+    "crates/agd-providers",
+    "crates/agd-runtime",
+    "crates/agd-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+agd-aex = { path = "crates/agd-aex" }
+agd-core = { path = "crates/agd-core" }
+agd-providers = { path = "crates/agd-providers" }
+agd-runtime = { path = "crates/agd-runtime" }
+aho-corasick = "1.1.5"
+blake3 = "1.8.7"
+bytes = "1.12.2"
+clap = { version = "4.6.9", features = ["derive"] }
+cnt = { path = "../aeXistence/cnt" }
+futures = "0.3.34"
+libc = "0.2.191"
+rustix = { version = "1.1.6", features = ["fs"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["net", "rt", "rt-multi-thread", "time", "io-util", "io-std", "sync", "macros", "process", "fs"] }
+toml = "0.9.12"
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+walkdir = "2.5.1"
+
+[profile.dev.package.blake3]
+opt-level = 3

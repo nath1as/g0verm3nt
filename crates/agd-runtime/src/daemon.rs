@@ -1,0 +1,2813 @@
+//! Live `agathodaemond` Continuum Daemon Host (`ARCHITECTURE.md` §5, §8, §9).
+//!
+//! Coordinates single-instance `daemon.lock`, durable [`AexBackend`] (`Store<StdDir>` + LRU `ShardPool`), lifecycle hooks,
+//! epoch-rotated [`JsonlExchangeMirror`], [`IntentionScheduler`], zero-cost [`IdleRestTracker`],
+//! [`ApprovalBroker`], built-in + deferred MCP/desktop tools, lock-free `agd infer --no-hooks`,
+//! and unified Unix-socket IPC control.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use agd_aex::AexBackend;
+use agd_core::backend::ContinuumBackend;
+use agd_core::edit::{DriftKind, FileFingerprint, TurnDiffTracker};
+use agd_core::elision::ElisionConfig;
+use agd_core::policy::{
+    ActionCategory, McpPinRegistry, PolicyConfig, PolicyRule, RuleVerdict, SandboxProfile,
+};
+use agd_core::resolve::{PromptPlan, RebaseTrigger, SystemBlock};
+use agd_core::schema::{
+    ActionReceipt, AttentionLane, ContentBlock, CoreError, InputSource, MessageRole, ModelId, Prop,
+    ProviderId, ReceiptStatus, ShardId, StreamExchange, TaintLevel, TurnOutcome, keys,
+};
+use agd_core::wire::WireMessage;
+use agd_providers::router::CallerRole;
+use agd_providers::{GenerateOptions, HttpTransport, ModelRouter, ProviderError, StreamEvent};
+use thiserror::Error;
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::JoinHandle;
+
+use crate::config::{AgdConfig, ConfigError};
+use crate::desktop::DesktopController;
+use crate::engine::{
+    ApprovalDecision, ApprovalHandler, EngineError, SharedBackend, ToolRegistry, TurnEngine,
+    TurnEngineConfig, TurnRequest,
+};
+use crate::hooks::{
+    HookContext, HookError, HookRunner, HooksConfig, JsonlExchangeMirror, can_fire_stop,
+};
+use crate::ipc::{
+    CleanReport, ContinuumIpcState, ControlFuture, ControlHandler, DaemonLock,
+    DaemonStatusSnapshot, InferFuture, InferHandler, InferRequest, InferResponse, IpcError,
+    IpcRequest, IpcResponse, IpcServerConfig, IpcShardSummary, StreamSnapshotData,
+    SubmitQueueMode, TurnEventKind, UnixIpcServer,
+};
+use crate::mcp::{McpClient, McpConfig, discover_and_verify_any};
+use crate::orchestration_tools::OrchestrationToolSuite;
+use crate::sandbox::SandboxedRunner;
+use crate::scheduler::{ApprovalBroker, IdleAction, IdleRestTracker, IntentionScheduler};
+use crate::tools::BuiltInToolSuite;
+
+const DEFAULT_EVENT_RING_CAPACITY: usize = 512;
+const DEFAULT_MAX_COMMITTED_LINES: usize = 1000;
+const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 300;
+const MCP_PINS_FILE: &str = "mcp_pins.json";
+
+/// Errors returned while booting, running, or shutting down [`DaemonHost`].
+#[derive(Debug, Error)]
+pub enum DaemonError {
+    #[error("IPC error: {0}")]
+    Ipc(#[from] IpcError),
+    #[error("core error: {0}")]
+    Core(#[from] CoreError),
+    #[error("configuration error: {0}")]
+    Config(#[from] ConfigError),
+    #[error("hooks error: {0}")]
+    Hooks(#[from] HookError),
+    #[error("engine error: {0}")]
+    Engine(#[from] EngineError),
+    #[error("provider error: {0}")]
+    Provider(#[from] ProviderError),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T> = std::result::Result<T, DaemonError>;
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn sibling_lock_path(socket_path: &Path) -> PathBuf {
+    match socket_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("daemon.lock"),
+        _ => PathBuf::from("daemon.lock"),
+    }
+}
+
+/// Startup configuration for [`DaemonHost`].
+#[derive(Clone)]
+pub struct DaemonHostConfig {
+    pub socket_path: PathBuf,
+    pub lock_path: PathBuf,
+    pub store_dir: PathBuf,
+    pub workspace_root: PathBuf,
+    pub config_path: Option<PathBuf>,
+    pub policy_path: Option<PathBuf>,
+    pub hooks_path: Option<PathBuf>,
+    pub mcp_path: Option<PathBuf>,
+    pub continuum_id: String,
+    pub agd_config: Option<AgdConfig>,
+    pub policy_config: Option<PolicyConfig>,
+    pub hooks_config: Option<HooksConfig>,
+    pub router_override: Option<Arc<ModelRouter>>,
+    pub transport_override: Option<Arc<dyn HttpTransport>>,
+    pub approval_timeout: Duration,
+    pub event_ring_capacity: usize,
+}
+
+impl fmt::Debug for DaemonHostConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonHostConfig")
+            .field("socket_path", &self.socket_path)
+            .field("lock_path", &self.lock_path)
+            .field("store_dir", &self.store_dir)
+            .field("workspace_root", &self.workspace_root)
+            .field("config_path", &self.config_path)
+            .field("policy_path", &self.policy_path)
+            .field("hooks_path", &self.hooks_path)
+            .field("mcp_path", &self.mcp_path)
+            .field("continuum_id", &self.continuum_id)
+            .field("has_router_override", &self.router_override.is_some())
+            .field("has_transport_override", &self.transport_override.is_some())
+            .field("approval_timeout", &self.approval_timeout)
+            .field("event_ring_capacity", &self.event_ring_capacity)
+            .finish()
+    }
+}
+
+impl DaemonHostConfig {
+    /// Construct a minimal configuration suitable for tests or explicit wiring.
+    ///
+    /// Does not automatically read host XDG files unless `*_path` fields are set.
+    pub fn new(socket_path: impl Into<PathBuf>, store_dir: impl Into<PathBuf>) -> Self {
+        let socket_path = socket_path.into();
+        let lock_path = sibling_lock_path(&socket_path);
+        let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Self {
+            socket_path,
+            lock_path,
+            store_dir: store_dir.into(),
+            workspace_root,
+            config_path: None,
+            policy_path: None,
+            hooks_path: None,
+            mcp_path: None,
+            continuum_id: "continuum".to_string(),
+            agd_config: None,
+            policy_config: None,
+            hooks_config: None,
+            router_override: None,
+            transport_override: None,
+            approval_timeout: Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS),
+            event_ring_capacity: DEFAULT_EVENT_RING_CAPACITY,
+        }
+    }
+
+    pub fn with_workspace_root(mut self, workspace_root: impl Into<PathBuf>) -> Self {
+        self.workspace_root = workspace_root.into();
+        self
+    }
+
+    pub fn with_lock_path(mut self, lock_path: impl Into<PathBuf>) -> Self {
+        self.lock_path = lock_path.into();
+        self
+    }
+
+    pub fn with_config_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config_path = Some(path.into());
+        self
+    }
+
+    pub fn with_policy_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.policy_path = Some(path.into());
+        self
+    }
+
+    pub fn with_hooks_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.hooks_path = Some(path.into());
+        self
+    }
+
+    pub fn with_mcp_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.mcp_path = Some(path.into());
+        self
+    }
+
+    pub fn with_agd_config(mut self, cfg: AgdConfig) -> Self {
+        self.agd_config = Some(cfg);
+        self
+    }
+
+    pub fn with_policy_config(mut self, policy: PolicyConfig) -> Self {
+        self.policy_config = Some(policy);
+        self
+    }
+
+    pub fn with_hooks_config(mut self, hooks: HooksConfig) -> Self {
+        self.hooks_config = Some(hooks);
+        self
+    }
+
+    pub fn with_router_override(mut self, router: Arc<ModelRouter>) -> Self {
+        self.router_override = Some(router);
+        self
+    }
+
+    pub fn with_transport_override(mut self, transport: Arc<dyn HttpTransport>) -> Self {
+        self.transport_override = Some(transport);
+        self
+    }
+
+    pub fn with_approval_timeout(mut self, timeout: Duration) -> Self {
+        self.approval_timeout = timeout;
+        self
+    }
+}
+
+/// Sensible personal default policy used when `policy.toml` is absent on disk.
+///
+/// Denies credential paths and `core_protected` writes, asks (`Now`) on `desktop_input` /
+/// `network_egress` / `intention_set` / `mcp_discovery`, allows `read`, sandboxes
+/// `worktree_edit`/`worktree_test` when `bwrap` is available (otherwise `Allow`), and uses
+/// `Sandbox(HostFull)` for `host_shell` while preserving `UntrustedExternal` attenuation in
+/// [`PolicyConfig::evaluate`].
+pub fn default_daemon_policy(bwrap_available: bool) -> PolicyConfig {
+    let mut rules = Vec::new();
+
+    rules.push(PolicyRule {
+        principal: "*".to_string(),
+        tool: "*".to_string(),
+        target: "*".to_string(),
+        min_taint: None,
+        categories: Some(vec![ActionCategory::CredentialPath]),
+        verdict: RuleVerdict::Deny {
+            reason: "credential paths are denied by default".to_string(),
+        },
+    });
+
+    for pattern in [
+        "**/.ssh",
+        "**/.ssh/**",
+        "~/.ssh",
+        "~/.ssh/**",
+        "**/.gnupg",
+        "**/.gnupg/**",
+        "~/.gnupg",
+        "~/.gnupg/**",
+        "**/.aws",
+        "**/.aws/**",
+        "~/.aws",
+        "~/.aws/**",
+        "**/.kube",
+        "**/.kube/**",
+        "~/.kube",
+        "~/.kube/**",
+        "**/.docker/config.json",
+        "~/.docker/config.json",
+        "**/credentials",
+        "**/.credentials",
+        "**/credentials.json",
+        "**/credentials.toml",
+        "**/credentials.yaml",
+        "**/credentials.yml",
+        "**/application_default_credentials.json",
+        "**/cookies.sqlite*",
+        "**/logins.json",
+        "**/key4.db",
+        "**/cert9.db",
+        "**/Cookies",
+        "**/Login Data*",
+    ] {
+        rules.push(PolicyRule {
+            principal: "*".to_string(),
+            tool: "*".to_string(),
+            target: pattern.to_string(),
+            min_taint: None,
+            categories: None,
+            verdict: RuleVerdict::Deny {
+                reason: format!("protected credential path '{pattern}' is denied by default"),
+            },
+        });
+    }
+
+    rules.push(PolicyRule {
+        principal: "*".to_string(),
+        tool: "*".to_string(),
+        target: "*".to_string(),
+        min_taint: None,
+        categories: Some(vec![ActionCategory::CoreProtected]),
+        verdict: RuleVerdict::Deny {
+            reason: "protected core/* writes are denied by default".to_string(),
+        },
+    });
+
+    for (category, reason) in [
+        (
+            ActionCategory::DesktopInput,
+            "desktop input requires approval",
+        ),
+        (
+            ActionCategory::NetworkEgress,
+            "network egress requires approval",
+        ),
+        (
+            ActionCategory::IntentionSet,
+            "modifying intentions requires approval",
+        ),
+        (
+            ActionCategory::McpDiscovery,
+            "MCP tool discovery requires approval",
+        ),
+    ] {
+        rules.push(PolicyRule {
+            principal: "*".to_string(),
+            tool: "*".to_string(),
+            target: "*".to_string(),
+            min_taint: None,
+            categories: Some(vec![category]),
+            verdict: RuleVerdict::Ask {
+                lane: AttentionLane::Now,
+                reason: reason.to_string(),
+            },
+        });
+    }
+
+    rules.push(PolicyRule {
+        principal: "*".to_string(),
+        tool: "*".to_string(),
+        target: "*".to_string(),
+        min_taint: None,
+        categories: Some(vec![
+            ActionCategory::WorktreeEdit,
+            ActionCategory::WorktreeTest,
+        ]),
+        verdict: if bwrap_available {
+            RuleVerdict::Sandbox(SandboxProfile::WorktreeRwNetDisabled)
+        } else {
+            RuleVerdict::Allow
+        },
+    });
+
+    rules.push(PolicyRule {
+        principal: "*".to_string(),
+        tool: "*".to_string(),
+        target: "*".to_string(),
+        min_taint: None,
+        categories: Some(vec![ActionCategory::HostShell]),
+        verdict: RuleVerdict::Sandbox(SandboxProfile::HostFull),
+    });
+
+    rules.push(PolicyRule {
+        principal: "*".to_string(),
+        tool: "*".to_string(),
+        target: "*".to_string(),
+        min_taint: None,
+        categories: Some(vec![ActionCategory::Read]),
+        verdict: RuleVerdict::Allow,
+    });
+
+    rules.push(PolicyRule {
+        principal: "*".to_string(),
+        tool: "*".to_string(),
+        target: "*".to_string(),
+        min_taint: None,
+        categories: None,
+        verdict: RuleVerdict::Ask {
+            lane: AttentionLane::Now,
+            reason: "unclassified action requires approval".to_string(),
+        },
+    });
+
+    PolicyConfig {
+        rules,
+        desktop_allowlist: agd_core::policy::DesktopAllowlist::default(),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct QueuedTurn {
+    source: InputSource,
+    user_text: String,
+    model_alias: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct TurnMailbox {
+    turn_active: bool,
+    prompts: VecDeque<QueuedTurn>,
+}
+
+#[derive(Debug, Default)]
+struct LiveStreamInner {
+    committed_lines: Vec<String>,
+    provisional_buffer: String,
+    latest_event_id: Option<u64>,
+}
+
+/// Synchronized live display stream + sequenced event recorder (`TurnEventRingBuffer`).
+#[derive(Debug)]
+struct LiveStreamTracker {
+    max_committed_lines: usize,
+    inner: Mutex<LiveStreamInner>,
+}
+
+impl LiveStreamTracker {
+    fn new(max_committed_lines: usize, initial_lines: Vec<String>) -> Self {
+        let mut lines = initial_lines;
+        if lines.len() > max_committed_lines {
+            let excess = lines.len() - max_committed_lines;
+            lines.drain(..excess);
+        }
+        Self {
+            max_committed_lines,
+            inner: Mutex::new(LiveStreamInner {
+                committed_lines: lines,
+                provisional_buffer: String::new(),
+                latest_event_id: None,
+            }),
+        }
+    }
+
+    fn push_committed_line_locked(&self, inner: &mut LiveStreamInner, line: String) {
+        inner.committed_lines.push(line);
+        if inner.committed_lines.len() > self.max_committed_lines {
+            let excess = inner.committed_lines.len() - self.max_committed_lines;
+            inner.committed_lines.drain(..excess);
+        }
+    }
+
+    fn flush_provisional_locked(&self, inner: &mut LiveStreamInner) {
+        if inner.provisional_buffer.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut inner.provisional_buffer);
+        for line in text.split('\n') {
+            self.push_committed_line_locked(inner, line.to_string());
+        }
+    }
+
+    fn push_user_line(&self, text: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.flush_provisional_locked(&mut inner);
+        for (idx, line) in text.split('\n').enumerate() {
+            let formatted = if idx == 0 {
+                format!("User: {line}")
+            } else {
+                format!("  {line}")
+            };
+            self.push_committed_line_locked(&mut inner, formatted);
+        }
+    }
+
+    fn record_event(
+        &self,
+        events: &crate::ipc::TurnEventRingBuffer,
+        kind: TurnEventKind,
+    ) -> crate::ipc::SequencedTurnEvent {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ev = events.push(kind);
+        inner.latest_event_id = Some(ev.event_id);
+
+        match &ev.kind {
+            TurnEventKind::TurnStarted { .. } | TurnEventKind::ReasoningDelta { .. } => {}
+            TurnEventKind::TextDelta { text } => {
+                inner.provisional_buffer.push_str(text);
+            }
+            TurnEventKind::ToolCallStarted {
+                tool_call_id,
+                tool_name,
+            } => {
+                self.flush_provisional_locked(&mut inner);
+                self.push_committed_line_locked(
+                    &mut inner,
+                    format!("[tool] {tool_name} ({tool_call_id})"),
+                );
+            }
+            TurnEventKind::ToolCallFinished {
+                tool_call_id,
+                is_error,
+            } => {
+                if *is_error {
+                    self.push_committed_line_locked(
+                        &mut inner,
+                        format!("[tool_err] {tool_call_id}"),
+                    );
+                }
+            }
+            TurnEventKind::StopBlocked {
+                reason,
+                retry_count,
+            } => {
+                inner.provisional_buffer.clear();
+                self.push_committed_line_locked(
+                    &mut inner,
+                    format!("[stop_blocked #{retry_count}] {reason}"),
+                );
+            }
+            TurnEventKind::SteerInjected { message } => {
+                self.flush_provisional_locked(&mut inner);
+                self.push_committed_line_locked(&mut inner, format!("[steer] {message}"));
+            }
+            TurnEventKind::AttentionUpdate { lane, summary } => {
+                self.push_committed_line_locked(&mut inner, format!("[{lane:?}] {summary}"));
+            }
+            TurnEventKind::TurnFinished { outcome } => {
+                self.flush_provisional_locked(&mut inner);
+                if !matches!(outcome, TurnOutcome::Completed) {
+                    self.push_committed_line_locked(&mut inner, format!("[turn] {outcome:?}"));
+                }
+            }
+        }
+
+        ev
+    }
+
+    fn ensure_final_text_recorded(&self, final_text: &str) {
+        if final_text.trim().is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.provisional_buffer.is_empty()
+            && !inner
+                .committed_lines
+                .iter()
+                .rev()
+                .take(4)
+                .any(|l| l.contains(final_text.lines().next().unwrap_or("")))
+        {
+            for line in final_text.split('\n') {
+                self.push_committed_line_locked(&mut inner, line.to_string());
+            }
+        }
+    }
+
+    fn clear_provisional(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.provisional_buffer.clear();
+    }
+
+    fn snapshot(&self) -> (Vec<String>, String, Option<u64>) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            inner.committed_lines.clone(),
+            inner.provisional_buffer.clone(),
+            inner.latest_event_id,
+        )
+    }
+}
+
+/// Lock-free headless inference handler (`agd infer --no-hooks`) bypassing `turn_mutex`,
+/// hooks, and `ShardId::Continuum`.
+struct RouterInferHandler {
+    router: Arc<ModelRouter>,
+    fallback_alias: String,
+}
+
+impl RouterInferHandler {
+    fn resolve_effective_alias(&self, requested: &str) -> String {
+        if self.router.resolve_alias(requested).is_ok() {
+            return requested.to_string();
+        }
+        if requested == "default" {
+            return self.fallback_alias.clone();
+        }
+        if let Some(short) = requested.split_once(':').and_then(|(p, m)| match p {
+            "anthropic" if m.contains("sonnet") => Some("sonnet"),
+            "anthropic" if m.contains("opus") => Some("opus"),
+            "anthropic" if m.contains("haiku") => Some("haiku"),
+            "local" if m == "default" => Some("local"),
+            _ => None,
+        }) && self.router.resolve_alias(short).is_ok()
+        {
+            return short.to_string();
+        }
+        requested.to_string()
+    }
+}
+
+impl InferHandler for RouterInferHandler {
+    fn infer<'a>(&'a self, req: InferRequest) -> InferFuture<'a> {
+        Box::pin(async move {
+            let alias = self.resolve_effective_alias(&req.model_alias);
+            let model_id = match self.router.resolve_alias(&alias) {
+                Ok((_, id)) => id.clone(),
+                Err(err) => return Err(IpcError::InferFailed(err.to_string())),
+            };
+
+            let mut system_blocks = Vec::new();
+            if let Some(sys) = req
+                .system_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                system_blocks.push(SystemBlock {
+                    text: sys.to_string(),
+                    cache_breakpoint: None,
+                });
+            }
+
+            let plan = PromptPlan {
+                tools: Vec::new(),
+                system_blocks,
+                messages: vec![WireMessage::new(
+                    MessageRole::User,
+                    vec![ContentBlock::Text { text: req.prompt }],
+                )],
+                estimated_tokens: 0,
+                effective_taint: TaintLevel::TrustedUser,
+                rebase_trigger: RebaseTrigger::None,
+                manifest: String::new(),
+                bp1_active: false,
+                bp2_active: false,
+                bp3_message_index: None,
+            };
+
+            let mut opts = GenerateOptions::default();
+            if let Some(max_tokens) = req.max_output_tokens {
+                opts.max_output_tokens = max_tokens;
+            }
+            if let Some(temp) = req.temperature {
+                opts.temperature = Some(temp);
+            }
+
+            let response = self
+                .router
+                .generate(
+                    &alias,
+                    CallerRole::SideCallOrSubagent,
+                    &plan,
+                    &opts,
+                    &mut |_| {},
+                )
+                .await
+                .map_err(|err| IpcError::InferFailed(err.to_string()))?;
+
+            let mut output_text = String::new();
+            for block in &response.blocks {
+                if let ContentBlock::Text { text } = block {
+                    output_text.push_str(text);
+                }
+            }
+
+            let json_output = if req.json_mode {
+                parse_json_lenient(&output_text)
+            } else {
+                None
+            };
+
+            Ok(InferResponse {
+                model: format_model_id(&model_id),
+                output_text,
+                json_output,
+                usage: response.usage,
+                no_hooks_enforced: true,
+            })
+        })
+    }
+}
+
+fn parse_json_lenient(raw: &str) -> Option<serde_json::Value> {
+    let trimmed = raw.trim();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return Some(val);
+    }
+    let stripped = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|s| s.strip_suffix("```"))
+        .map(str::trim)?;
+    serde_json::from_str::<serde_json::Value>(stripped).ok()
+}
+
+fn format_model_id(model: &ModelId) -> String {
+    let prefix = match model.provider {
+        ProviderId::Anthropic => "anthropic",
+        ProviderId::OpenAi => "openai",
+        ProviderId::Gemini => "gemini",
+        ProviderId::Synthetic => "synthetic",
+        ProviderId::Local => "local",
+    };
+    format!("{prefix}:{}", model.model)
+}
+
+#[derive(Clone)]
+struct DaemonControlHandler {
+    ipc_state: Arc<ContinuumIpcState>,
+    backend: SharedBackend<AexBackend>,
+    router: Arc<ModelRouter>,
+    scheduler: Arc<Mutex<IntentionScheduler>>,
+    approval_broker: Arc<ApprovalBroker>,
+    mailbox: Arc<Mutex<TurnMailbox>>,
+    live_stream: Arc<LiveStreamTracker>,
+    active_model: Arc<RwLock<String>>,
+    active_workers: Arc<AtomicUsize>,
+    pending_clean_rebase: Arc<AtomicBool>,
+    wakeup_notify: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl DaemonControlHandler {
+    fn build_status(&self) -> Result<DaemonStatusSnapshot> {
+        let continuum_idle = self.ipc_state.is_continuum_idle();
+        let active_model = self
+            .active_model
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        let (total_billed_usd, kv_cache_hit_pct) = {
+            let ledger = self
+                .router
+                .ledger()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (
+                ledger.total_cost_usd(),
+                (ledger.total_usage().cache_hit_ratio() * 100.0).clamp(0.0, 100.0),
+            )
+        };
+
+        let pending_approvals = self.approval_broker.pending();
+        let queued_steers = self.ipc_state.steering.steer_len();
+        let queued_follow_ups = self.ipc_state.steering.follow_up_len();
+        let active_workers = self.active_workers.load(Ordering::Acquire);
+        let intentions_count = self
+            .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list()
+            .len();
+
+        let shards = list_ipc_shards(&self.backend)?;
+        let effective_taint = compute_effective_taint(&self.backend)?;
+
+        Ok(DaemonStatusSnapshot {
+            continuum_idle,
+            active_model,
+            effective_taint,
+            kv_cache_hit_pct,
+            total_billed_usd,
+            active_workers,
+            pending_approvals,
+            queued_steers,
+            queued_follow_ups,
+            shards,
+            intentions_count,
+            sleep_triggers: self.ipc_state.sleep_triggers(),
+        })
+    }
+
+    fn handle_sync(&self, req: IpcRequest) -> std::result::Result<IpcResponse, (String, String)> {
+        match req {
+            IpcRequest::Steer { message } => {
+                if message.trim().is_empty() {
+                    return Err(("invalid_request".into(), "steer message cannot be empty".into()));
+                }
+                self.ipc_state.steering.push_steer(message);
+                Ok(IpcResponse::Ack {
+                    accepted: true,
+                    detail: Some("steered".into()),
+                })
+            }
+            IpcRequest::FollowUp { message } => {
+                if message.trim().is_empty() {
+                    return Err((
+                        "invalid_request".into(),
+                        "follow_up message cannot be empty".into(),
+                    ));
+                }
+                self.ipc_state.steering.push_follow_up(message);
+                self.wakeup_notify.notify_one();
+                Ok(IpcResponse::Ack {
+                    accepted: true,
+                    detail: Some("follow_up_queued".into()),
+                })
+            }
+            IpcRequest::SubmitPrompt {
+                source,
+                mode,
+                message,
+                model_alias,
+            } => {
+                if message.trim().is_empty() {
+                    return Err((
+                        "invalid_request".into(),
+                        "prompt message cannot be empty".into(),
+                    ));
+                }
+                if let Some(alias) = &model_alias
+                    && let Err(err) = self.router.resolve_alias(alias)
+                {
+                    return Err(("invalid_model".into(), err.to_string()));
+                }
+
+                let detail = match mode {
+                    SubmitQueueMode::StartOrSteer | SubmitQueueMode::Steer => {
+                        let mut mb = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
+                        if mb.turn_active {
+                            self.ipc_state.steering.push_steer(message);
+                            "steered"
+                        } else {
+                            mb.prompts.push_back(QueuedTurn {
+                                source: parse_input_source(&source),
+                                user_text: message,
+                                model_alias,
+                            });
+                            drop(mb);
+                            self.wakeup_notify.notify_one();
+                            "queued"
+                        }
+                    }
+                    SubmitQueueMode::FollowUp => {
+                        let tagged = if source == "tui" || source == "cli" {
+                            message
+                        } else {
+                            format!("[{source}] {message}")
+                        };
+                        self.ipc_state.steering.push_follow_up(tagged);
+                        self.wakeup_notify.notify_one();
+                        "follow_up_queued"
+                    }
+                };
+
+                Ok(IpcResponse::Ack {
+                    accepted: true,
+                    detail: Some(detail.to_string()),
+                })
+            }
+            IpcRequest::Clean => {
+                let mut b = self.backend.clone();
+                let mounts = b
+                    .mounts(&ShardId::Continuum)
+                    .map_err(|e| ("backend_error".into(), e.to_string()))?;
+                let mut unmounted_external = Vec::new();
+                for mount in mounts {
+                    if matches!(mount.target, ShardId::External(_)) {
+                        b.unmount(&ShardId::Continuum, &mount.mount_name)
+                            .map_err(|e| ("backend_error".into(), e.to_string()))?;
+                        unmounted_external.push(mount.mount_name);
+                    }
+                }
+
+                let stream_facts = b
+                    .list_prefix(&ShardId::Continuum, "stream/", usize::MAX)
+                    .map_err(|e| ("backend_error".into(), e.to_string()))?;
+                for fact in stream_facts {
+                    if fact.prop != Prop::Json || keys::parse_stream(&fact.key).is_none() {
+                        continue;
+                    }
+                    if let Ok(ex) = serde_json::from_slice::<StreamExchange>(&fact.value)
+                        && exchange_has_untrusted_taint(&ex)
+                    {
+                        b.eject(&ShardId::Continuum, &fact.key, &Prop::Json)
+                            .map_err(|e| ("backend_error".into(), e.to_string()))?;
+                    }
+                }
+
+                self.pending_clean_rebase.store(true, Ordering::Release);
+                let effective_taint = compute_effective_taint(&self.backend)
+                    .map_err(|e| ("backend_error".into(), e.to_string()))?;
+
+                Ok(IpcResponse::Clean(CleanReport {
+                    unmounted_external,
+                    effective_taint,
+                    rebased: true,
+                }))
+            }
+            IpcRequest::ShardMount {
+                shard,
+                mount_name,
+                pinned,
+            } => {
+                if shard == ShardId::Continuum {
+                    return Err((
+                        "invalid_request".into(),
+                        "cannot self-mount continuum shard".into(),
+                    ));
+                }
+                let name = mount_name
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| shard.slug().replace(':', "_"));
+                let mut b = self.backend.clone();
+                let head = b
+                    .head_time(&shard)
+                    .map_err(|e| ("backend_error".into(), e.to_string()))?;
+                b.mount(&ShardId::Continuum, &name, &shard, head, pinned)
+                    .map_err(|e| ("backend_error".into(), e.to_string()))?;
+                Ok(IpcResponse::Ack {
+                    accepted: true,
+                    detail: Some(format!(
+                        "mounted '{name}' -> {} at t={head} (pinned={pinned})",
+                        shard.slug()
+                    )),
+                })
+            }
+            IpcRequest::ShardUnmount { target } => {
+                let mut b = self.backend.clone();
+                let mounts = b
+                    .mounts(&ShardId::Continuum)
+                    .map_err(|e| ("backend_error".into(), e.to_string()))?;
+                let matched = mounts
+                    .into_iter()
+                    .find(|m| m.mount_name == target || m.target.slug() == target);
+                let Some(mount) = matched else {
+                    return Err(("not_found".into(), format!("mount '{target}' not found")));
+                };
+                b.unmount(&ShardId::Continuum, &mount.mount_name)
+                    .map_err(|e| ("backend_error".into(), e.to_string()))?;
+                Ok(IpcResponse::Ack {
+                    accepted: true,
+                    detail: Some(format!(
+                        "unmounted '{}' ({})",
+                        mount.mount_name,
+                        mount.target.slug()
+                    )),
+                })
+            }
+            IpcRequest::ShardRefresh { target } => {
+                let mut b = self.backend.clone();
+                let mounts = b
+                    .mounts(&ShardId::Continuum)
+                    .map_err(|e| ("backend_error".into(), e.to_string()))?;
+                if let Some(tgt) = target {
+                    let matched = mounts
+                        .into_iter()
+                        .find(|m| m.mount_name == tgt || m.target.slug() == tgt);
+                    let Some(mount) = matched else {
+                        return Err(("not_found".into(), format!("mount '{tgt}' not found")));
+                    };
+                    let _ = b
+                        .inner()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .compute_shard_catalog(&mount.target);
+                    b.refresh_mount(&ShardId::Continuum, &mount.mount_name)
+                        .map_err(|e| ("backend_error".into(), e.to_string()))?;
+                    Ok(IpcResponse::Ack {
+                        accepted: true,
+                        detail: Some(format!("refreshed mount '{}'", mount.mount_name)),
+                    })
+                } else {
+                    let count = mounts.len();
+                    for mount in mounts {
+                        let _ = b
+                            .inner()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .compute_shard_catalog(&mount.target);
+                        b.refresh_mount(&ShardId::Continuum, &mount.mount_name)
+                            .map_err(|e| ("backend_error".into(), e.to_string()))?;
+                    }
+                    Ok(IpcResponse::Ack {
+                        accepted: true,
+                        detail: Some(format!("refreshed {count} mount(s)")),
+                    })
+                }
+            }
+            IpcRequest::ShardList => {
+                let shards = list_ipc_shards(&self.backend)
+                    .map_err(|e| ("backend_error".into(), e.to_string()))?;
+                Ok(IpcResponse::ShardList { shards })
+            }
+            IpcRequest::Status => {
+                let status = self
+                    .build_status()
+                    .map_err(|e| ("status_error".into(), e.to_string()))?;
+                Ok(IpcResponse::Status(status))
+            }
+            IpcRequest::ResolveApproval { id, approve, note } => {
+                let decision = if approve {
+                    match note.filter(|n| !n.trim().is_empty()) {
+                        Some(n) => ApprovalDecision::ApproveWithNote(n),
+                        None => ApprovalDecision::Approve,
+                    }
+                } else {
+                    ApprovalDecision::Reject { note }
+                };
+                if self.approval_broker.resolve(&id, decision) {
+                    Ok(IpcResponse::Ack {
+                        accepted: true,
+                        detail: Some(format!(
+                            "{} approval '{id}'",
+                            if approve { "approved" } else { "denied" }
+                        )),
+                    })
+                } else {
+                    Err((
+                        "not_found".into(),
+                        format!("pending approval '{id}' not found"),
+                    ))
+                }
+            }
+            IpcRequest::IntentionAdd { intention } => {
+                if intention.id.trim().is_empty() {
+                    return Err(("invalid_request".into(), "intention id cannot be empty".into()));
+                }
+                let id = intention.id.clone();
+                {
+                    let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut b = self.backend.clone();
+                    sched
+                        .upsert(&mut b, intention)
+                        .map_err(|e| ("backend_error".into(), e.to_string()))?;
+                }
+                self.wakeup_notify.notify_one();
+                Ok(IpcResponse::Ack {
+                    accepted: true,
+                    detail: Some(format!("scheduled intention '{id}'")),
+                })
+            }
+            IpcRequest::IntentionList => {
+                let intentions = self
+                    .scheduler
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .list();
+                Ok(IpcResponse::IntentionList { intentions })
+            }
+            IpcRequest::IntentionCancel { id } => {
+                let removed = {
+                    let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut b = self.backend.clone();
+                    sched
+                        .cancel(&mut b, &id)
+                        .map_err(|e| ("backend_error".into(), e.to_string()))?
+                };
+                if removed {
+                    self.wakeup_notify.notify_one();
+                    Ok(IpcResponse::Ack {
+                        accepted: true,
+                        detail: Some(format!("cancelled intention '{id}'")),
+                    })
+                } else {
+                    Err(("not_found".into(), format!("intention '{id}' not found")))
+                }
+            }
+            IpcRequest::StreamSnapshot => {
+                let (committed_lines, provisional_buffer, latest_event_id) =
+                    self.live_stream.snapshot();
+                let status = self
+                    .build_status()
+                    .map_err(|e| ("status_error".into(), e.to_string()))?;
+                Ok(IpcResponse::StreamSnapshot(StreamSnapshotData {
+                    committed_lines,
+                    provisional_buffer,
+                    status,
+                    latest_event_id,
+                }))
+            }
+            IpcRequest::Shutdown => {
+                let _ = self.shutdown_tx.send(true);
+                self.wakeup_notify.notify_waiters();
+                Ok(IpcResponse::Ack {
+                    accepted: true,
+                    detail: Some("shutting down".into()),
+                })
+            }
+            other => Err((
+                "unsupported".into(),
+                format!("unexpected control request: {other:?}"),
+            )),
+        }
+    }
+}
+
+impl ControlHandler for DaemonControlHandler {
+    fn handle<'a>(&'a self, req: IpcRequest) -> ControlFuture<'a> {
+        Box::pin(async move {
+            Ok(match self.handle_sync(req) {
+                Ok(resp) => resp,
+                Err((code, message)) => IpcResponse::Error { code, message },
+            })
+        })
+    }
+}
+
+fn parse_input_source(source: &str) -> InputSource {
+    let trimmed = source.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("tui")
+        || trimmed.eq_ignore_ascii_case("cli")
+        || trimmed.eq_ignore_ascii_case("interactive")
+    {
+        InputSource::InteractiveUser
+    } else if let Some(id) = trimmed.strip_prefix("intention:") {
+        InputSource::Intention { id: id.to_string() }
+    } else {
+        InputSource::ExternalEvent {
+            tag: trimmed.to_string(),
+        }
+    }
+}
+
+fn list_ipc_shards(backend: &SharedBackend<AexBackend>) -> Result<Vec<IpcShardSummary>> {
+    let mut mounts = backend.mounts(&ShardId::Continuum)?;
+    mounts.sort_by(|a, b| a.mount_name.cmp(&b.mount_name));
+    let mut out = Vec::with_capacity(mounts.len());
+    for m in mounts {
+        let stale = backend.is_mount_stale(&m)?;
+        let taint = m.target.default_taint();
+        out.push(IpcShardSummary {
+            mount_name: m.mount_name,
+            shard: m.target,
+            pinned_time: m.pinned_time,
+            pinned: m.pinned,
+            stale,
+            taint,
+        });
+    }
+    Ok(out)
+}
+
+fn exchange_has_untrusted_taint(ex: &StreamExchange) -> bool {
+    ex.taint == TaintLevel::UntrustedExternal
+        || ex.steps.iter().any(|s| {
+            s.tool_results
+                .iter()
+                .any(|tr| tr.taint == TaintLevel::UntrustedExternal)
+        })
+}
+
+fn compute_effective_taint(backend: &SharedBackend<AexBackend>) -> Result<TaintLevel> {
+    let mut taint = TaintLevel::TrustedUser;
+    for m in backend.mounts(&ShardId::Continuum)? {
+        taint = taint.join(m.target.default_taint());
+    }
+    for fact in backend.list_prefix(&ShardId::Continuum, "stream/", usize::MAX)? {
+        if fact.prop != Prop::Json || keys::parse_stream(&fact.key).is_none() {
+            continue;
+        }
+        if let Ok(ex) = serde_json::from_slice::<StreamExchange>(&fact.value) {
+            taint = taint.join(ex.taint);
+            for step in &ex.steps {
+                for tr in &step.tool_results {
+                    taint = taint.join(tr.taint);
+                }
+            }
+        }
+    }
+    Ok(taint)
+}
+
+fn load_sorted_stream_exchanges(backend: &SharedBackend<AexBackend>) -> Result<Vec<StreamExchange>> {
+    let facts = backend.list_prefix(&ShardId::Continuum, "stream/", usize::MAX)?;
+    let mut exchanges = Vec::new();
+    for fact in facts {
+        if fact.prop != Prop::Json || keys::parse_stream(&fact.key).is_none() {
+            continue;
+        }
+        let ex: StreamExchange = serde_json::from_slice(&fact.value)
+            .map_err(|e| CoreError::Backend(format!("corrupt stream exchange '{}': {e}", fact.key)))?;
+        exchanges.push(ex);
+    }
+    exchanges.sort_by_key(|ex| ex.seq);
+    Ok(exchanges)
+}
+
+fn exchanges_to_display_lines(exchanges: &[StreamExchange]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for ex in exchanges {
+        for (idx, line) in ex.user_text.split('\n').enumerate() {
+            if idx == 0 {
+                lines.push(format!("User: {line}"));
+            } else {
+                lines.push(format!("  {line}"));
+            }
+        }
+        for step in &ex.steps {
+            for block in &step.blocks {
+                match block {
+                    ContentBlock::Text { text } => {
+                        for line in text.split('\n') {
+                            lines.push(line.to_string());
+                        }
+                    }
+                    ContentBlock::ToolUse(call) => {
+                        lines.push(format!("[tool] {} ({})", call.name, call.id));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !matches!(ex.outcome, TurnOutcome::Completed) {
+            lines.push(format!("[turn] {:?}", ex.outcome));
+        }
+    }
+    lines
+}
+
+fn resolve_initial_model_alias(router: &ModelRouter, configured: &str) -> String {
+    if router.resolve_alias(configured).is_ok() {
+        return configured.to_string();
+    }
+    for candidate in [
+        "default",
+        "local",
+        "local:default",
+        "sonnet",
+        "opus",
+        "haiku",
+        "gpt-4o",
+        "gpt-4.1",
+        "gemini",
+    ] {
+        if router.resolve_alias(candidate).is_ok() {
+            return candidate.to_string();
+        }
+    }
+    configured.to_string()
+}
+
+fn load_policy_or_default(
+    explicit: Option<PolicyConfig>,
+    path: Option<&Path>,
+    bwrap_available: bool,
+) -> Result<PolicyConfig> {
+    if let Some(p) = explicit {
+        return Ok(p);
+    }
+    let Some(p) = path else {
+        return Ok(default_daemon_policy(bwrap_available));
+    };
+    match std::fs::read_to_string(p) {
+        Ok(raw) => Ok(PolicyConfig::from_toml(&raw)?),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(default_daemon_policy(bwrap_available))
+        }
+        Err(err) => Err(DaemonError::Io(err)),
+    }
+}
+
+fn load_mcp_config_or_default(path: Option<&Path>) -> McpConfig {
+    let Some(p) = path else {
+        return McpConfig::default();
+    };
+    if !p.exists() {
+        return McpConfig::default();
+    }
+    match McpConfig::load(p) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tracing::warn!(path = %p.display(), error = %err, "failed to load mcp.toml; continuing without MCP servers");
+            McpConfig::default()
+        }
+    }
+}
+
+fn load_pin_registry(store_dir: &Path) -> McpPinRegistry {
+    let path = store_dir.join(MCP_PINS_FILE);
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => McpPinRegistry::new(),
+    }
+}
+
+fn save_pin_registry(store_dir: &Path, pins: &McpPinRegistry) {
+    let path = store_dir.join(MCP_PINS_FILE);
+    if let Ok(bytes) = serde_json::to_vec_pretty(pins) {
+        let _ = std::fs::write(&path, bytes);
+    }
+}
+
+struct TurnLoopResources {
+    engine: TurnEngine,
+    backend: SharedBackend<AexBackend>,
+    diff_tracker: Arc<Mutex<TurnDiffTracker>>,
+    ipc_state: Arc<ContinuumIpcState>,
+    scheduler: Arc<Mutex<IntentionScheduler>>,
+    approval_broker: Arc<ApprovalBroker>,
+    mailbox: Arc<Mutex<TurnMailbox>>,
+    live_stream: Arc<LiveStreamTracker>,
+    active_model: Arc<RwLock<String>>,
+    active_workers: Arc<AtomicUsize>,
+    pending_clean_rebase: Arc<AtomicBool>,
+    daily_budget_usd: Option<f64>,
+    idle_grace_ms: u64,
+    hook_runner: HookRunner,
+    mirror: JsonlExchangeMirror,
+    continuum_id: String,
+    workspace_root: PathBuf,
+    wakeup_notify: Arc<Notify>,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+async fn run_continuum_loop(mut res: TurnLoopResources) {
+    let mut idle_tracker = IdleRestTracker::new(res.idle_grace_ms);
+    let mut prev_pre_turn: Option<String> = None;
+
+    loop {
+        if *res.shutdown_rx.borrow() {
+            break;
+        }
+
+        // 1. Collect any scheduled intentions due now.
+        {
+            let now_ms = now_epoch_ms();
+            let mut sched = res.scheduler.lock().unwrap_or_else(|e| e.into_inner());
+            let mut b = res.backend.clone();
+            if let Err(err) = sched.collect_due(&mut b, now_ms, &res.ipc_state.steering) {
+                tracing::warn!(error = %err, "failed collecting due intentions");
+            }
+        }
+
+        // 2. Pop next prompt or follow-up under mailbox lock.
+        let next_turn = {
+            let mut mb = res.mailbox.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prompt) = mb.prompts.pop_front() {
+                mb.turn_active = true;
+                res.ipc_state.set_continuum_idle(false);
+                Some(prompt)
+            } else if let Some(follow_up) = res.ipc_state.steering.pop_follow_up() {
+                mb.turn_active = true;
+                res.ipc_state.set_continuum_idle(false);
+                Some(QueuedTurn {
+                    source: InputSource::InteractiveUser,
+                    user_text: follow_up,
+                    model_alias: None,
+                })
+            } else if let Some(steer) = res.ipc_state.steering.take_steer() {
+                mb.turn_active = true;
+                res.ipc_state.set_continuum_idle(false);
+                Some(QueuedTurn {
+                    source: InputSource::InteractiveUser,
+                    user_text: steer,
+                    model_alias: None,
+                })
+            } else {
+                mb.turn_active = false;
+                res.ipc_state.set_continuum_idle(true);
+                None
+            }
+        };
+
+        if let Some(turn) = next_turn {
+            idle_tracker.mark_active();
+            execute_queued_turn(&mut res, turn, &mut prev_pre_turn).await;
+            continue;
+        }
+
+        // 3. Idle & zero-cost rest evaluation.
+        let now_ms = now_epoch_ms();
+        let next_intention_ms = {
+            let sched = res.scheduler.lock().unwrap_or_else(|e| e.into_inner());
+            sched.next_deadline_ms()
+        };
+        let pending_approvals = res.approval_broker.pending_count();
+        let pending_follow_ups = res.ipc_state.steering.follow_up_len();
+        let active_workers = res.active_workers.load(Ordering::Acquire);
+        let idle_action = idle_tracker.poll_idle_with_approvals(
+            now_ms,
+            false,
+            pending_approvals,
+            active_workers,
+            pending_follow_ups,
+        );
+
+        if idle_action == IdleAction::FireSleepNow {
+            let sleep_ctx = HookContext::new(&res.continuum_id)
+                .with_cwd(&res.workspace_root)
+                .with_transcript_path(res.mirror.active_epoch_path());
+            match res
+                .hook_runner
+                .run_sleep(&sleep_ctx, 0, pending_approvals, active_workers)
+                .await
+            {
+                Ok(out) if !out.skipped_not_idle => {
+                    res.ipc_state.record_sleep_trigger();
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "Sleep hook failed");
+                }
+            }
+        }
+
+        let next_idle_ms = match idle_action {
+            IdleAction::WaitUntilMs(t) => Some(t),
+            _ => None,
+        };
+        let wake_at_ms = match (next_intention_ms, next_idle_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        match wake_at_ms {
+            Some(target_ms) => {
+                let wait_ms = target_ms.saturating_sub(now_epoch_ms());
+                tokio::select! {
+                    _ = res.wakeup_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                    changed = res.shutdown_rx.changed() => {
+                        if changed.is_err() || *res.shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+            None => {
+                // True zero-cost rest: zero timers, zero polling, zero CPU, zero LLM calls.
+                tokio::select! {
+                    _ = res.wakeup_notify.notified() => {}
+                    changed = res.shutdown_rx.changed() => {
+                        if changed.is_err() || *res.shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn execute_queued_turn(
+    res: &mut TurnLoopResources,
+    turn: QueuedTurn,
+    prev_pre_turn: &mut Option<String>,
+) {
+    let model_alias = match turn.model_alias {
+        Some(alias) => {
+            *res.active_model.write().unwrap_or_else(|e| e.into_inner()) = alias.clone();
+            alias
+        }
+        None => res
+            .active_model
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+    };
+
+    if let Some(limit) = res.daily_budget_usd {
+        let exceeded = res
+            .engine
+            .router
+            .ledger()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .exceeds_usd_budget(limit);
+        if exceeded {
+            res.live_stream.record_event(
+                &res.ipc_state.events,
+                TurnEventKind::AttentionUpdate {
+                    lane: AttentionLane::Now,
+                    summary: format!("daily USD budget (${limit:.2}) exceeded; turn skipped"),
+                },
+            );
+            finish_turn_mailbox_state(res);
+            return;
+        }
+    }
+
+    if res.pending_clean_rebase.swap(false, Ordering::AcqRel) {
+        res.diff_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_epoch();
+        let mut b = res.backend.clone();
+        if let Err(err) = res.engine.request_clean(&mut b) {
+            tracing::warn!(error = %err, "failed flagging clean rebase on TurnEngine");
+        }
+    }
+
+    res.live_stream.push_user_line(&turn.user_text);
+
+    let mirror_path = res.mirror.active_epoch_path();
+    let hook_ctx = HookContext::new(&res.continuum_id)
+        .with_cwd(&res.workspace_root)
+        .with_transcript_path(&mirror_path);
+
+    let pre_turn_context = match res
+        .hook_runner
+        .run_pre_turn(&hook_ctx, &turn.user_text, prev_pre_turn.as_deref())
+        .await
+    {
+        Ok(out) => {
+            if let Some(ctx_str) = &out.additional_context {
+                *prev_pre_turn = Some(ctx_str.clone());
+            }
+            out.additional_context
+        }
+        Err(err) => {
+            res.live_stream.record_event(
+                &res.ipc_state.events,
+                TurnEventKind::AttentionUpdate {
+                    lane: err.attention_lane(),
+                    summary: format!("PreTurn hook error: {err}"),
+                },
+            );
+            if matches!(err, HookError::FailClosed { .. }) {
+                finish_turn_mailbox_state(res);
+                return;
+            }
+            None
+        }
+    };
+
+    let drift_notices = scan_external_drift_notices(&res.workspace_root, &res.diff_tracker);
+    let combined_pre_turn = match (drift_notices, pre_turn_context) {
+        (Some(drift), Some(hook_ctx_str)) => Some(format!("{drift}\n\n{hook_ctx_str}")),
+        (Some(drift), None) => Some(drift),
+        (None, Some(hook_ctx_str)) => Some(hook_ctx_str),
+        (None, None) => None,
+    };
+
+    let mut current_req = TurnRequest::new(model_alias.clone(), turn.user_text)
+        .with_source(turn.source)
+        .with_now_ms(now_epoch_ms());
+    if let Some(ctx_str) = combined_pre_turn {
+        current_req = current_req.with_pre_turn_context(ctx_str);
+    }
+
+    let mut stop_retry_count: usize = 0;
+    let mut any_rebased = false;
+    let mut final_outcome = TurnOutcome::Completed;
+    let mut final_reply_for_post_yield: Option<String> = None;
+
+    loop {
+        let expected_seq = res
+            .backend
+            .list_prefix_rev(&ShardId::Continuum, "stream/", 1)
+            .ok()
+            .and_then(|v| v.first().and_then(|f| keys::parse_stream(&f.key)))
+            .unwrap_or(0)
+            .saturating_add(1);
+
+        res.live_stream.record_event(
+            &res.ipc_state.events,
+            TurnEventKind::TurnStarted {
+                exchange_seq: expected_seq,
+            },
+        );
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<StreamEvent>();
+        let req_with_tx = current_req.clone().with_event_tx(ev_tx);
+
+        let live_for_stream = Arc::clone(&res.live_stream);
+        let events_for_stream = Arc::clone(&res.ipc_state.events);
+        let stream_task = tokio::spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    StreamEvent::TextDelta { text } => {
+                        live_for_stream.record_event(
+                            &events_for_stream,
+                            TurnEventKind::TextDelta { text },
+                        );
+                    }
+                    StreamEvent::ReasoningDelta { text } => {
+                        live_for_stream.record_event(
+                            &events_for_stream,
+                            TurnEventKind::ReasoningDelta { text },
+                        );
+                    }
+                    StreamEvent::ToolUseCompleted { call } => {
+                        live_for_stream.record_event(
+                            &events_for_stream,
+                            TurnEventKind::ToolCallStarted {
+                                tool_call_id: call.id,
+                                tool_name: call.name,
+                            },
+                        );
+                    }
+                    StreamEvent::ReasoningCompleted { .. }
+                    | StreamEvent::Usage { .. }
+                    | StreamEvent::Finished { .. } => {}
+                }
+            }
+        });
+
+        let ipc_for_steer = Arc::clone(&res.ipc_state);
+        let live_for_steer = Arc::clone(&res.live_stream);
+        let mut backend_for_turn = res.backend.clone();
+        let turn_res = res
+            .engine
+            .run_turn_with_steer(&mut backend_for_turn, req_with_tx, move || {
+                let msg = ipc_for_steer.steering.take_steer()?;
+                live_for_steer.record_event(
+                    &ipc_for_steer.events,
+                    TurnEventKind::SteerInjected {
+                        message: msg.clone(),
+                    },
+                );
+                Some(msg)
+            })
+            .await;
+
+        let _ = stream_task.await;
+
+        let reports = match turn_res {
+            Ok(r) => r,
+            Err(err) => {
+                res.live_stream.record_event(
+                    &res.ipc_state.events,
+                    TurnEventKind::AttentionUpdate {
+                        lane: AttentionLane::Now,
+                        summary: format!("turn error: {err}"),
+                    },
+                );
+                final_outcome = TurnOutcome::InterruptedByCrash;
+                break;
+            }
+        };
+
+        if reports.iter().any(|r| r.rebased.is_some()) {
+            any_rebased = true;
+        }
+
+        let Some(last_report) = reports.last() else {
+            break;
+        };
+        final_outcome = last_report.outcome.clone();
+        res.live_stream
+            .ensure_final_text_recorded(&last_report.final_text);
+
+        let has_tool_use = last_report.exchange.steps.last().is_some_and(|step| {
+            step.blocks
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolUse(_)))
+        });
+
+        if can_fire_stop(has_tool_use, &last_report.outcome) {
+            match res
+                .hook_runner
+                .run_stop(
+                    &hook_ctx,
+                    has_tool_use,
+                    &last_report.outcome,
+                    stop_retry_count,
+                    Some(&last_report.final_text),
+                )
+                .await
+            {
+                Ok(stop_res) => {
+                    if let agd_core::schema::HookVerdict::Block {
+                        reason,
+                        suppress_output,
+                    } = stop_res.verdict
+                    {
+                        stop_retry_count += 1;
+                        if suppress_output {
+                            res.live_stream.clear_provisional();
+                        }
+                        res.live_stream.record_event(
+                            &res.ipc_state.events,
+                            TurnEventKind::StopBlocked {
+                                reason: reason.clone(),
+                                retry_count: stop_retry_count,
+                            },
+                        );
+
+                        // Mark blocked exchange outcome in backend before retrying.
+                        let mut blocked_ex = last_report.exchange.clone();
+                        blocked_ex.outcome = TurnOutcome::BlockedByStop {
+                            reason: reason.clone(),
+                        };
+                        if let Ok(bytes) = serde_json::to_vec(&blocked_ex) {
+                            let mut b = res.backend.clone();
+                            let _ = b.put_in_place(
+                                &ShardId::Continuum,
+                                &keys::stream(blocked_ex.seq),
+                                Prop::Json,
+                                &bytes,
+                            );
+                        }
+
+                        current_req = TurnRequest::new(
+                            model_alias.clone(),
+                            format!("Address stop hook feedback: {reason}"),
+                        )
+                        .with_source(InputSource::HookRetry)
+                        .with_now_ms(now_epoch_ms());
+                        continue;
+                    }
+                }
+                Err(err) => {
+                    res.live_stream.record_event(
+                        &res.ipc_state.events,
+                        TurnEventKind::AttentionUpdate {
+                            lane: err.attention_lane(),
+                            summary: format!("Stop hook error: {err}"),
+                        },
+                    );
+                }
+            }
+        }
+
+        final_reply_for_post_yield = Some(last_report.final_text.clone());
+        break;
+    }
+
+    if matches!(final_outcome, TurnOutcome::Completed)
+        && let Err(err) = res
+            .hook_runner
+            .run_post_yield(&hook_ctx, final_reply_for_post_yield.as_deref())
+            .await
+    {
+        res.live_stream.record_event(
+            &res.ipc_state.events,
+            TurnEventKind::AttentionUpdate {
+                lane: err.attention_lane(),
+                summary: format!("PostYield hook error: {err}"),
+            },
+        );
+    }
+
+    if any_rebased && let Err(err) = res.mirror.rotate_epoch() {
+        tracing::warn!(error = %err, "failed rotating JSONL mirror epoch after rebase");
+    }
+
+    match load_sorted_stream_exchanges(&res.backend) {
+        Ok(exchanges) => {
+            if let Err(err) = res.mirror.recover_and_sync(&exchanges, &res.continuum_id) {
+                tracing::warn!(error = %err, "failed syncing JSONL exchange mirror");
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "failed loading stream exchanges for mirror sync");
+        }
+    }
+
+    res.live_stream.record_event(
+        &res.ipc_state.events,
+        TurnEventKind::TurnFinished {
+            outcome: final_outcome,
+        },
+    );
+
+    finish_turn_mailbox_state(res);
+}
+
+fn finish_turn_mailbox_state(res: &TurnLoopResources) {
+    let has_more_queued = {
+        let mut mb = res.mailbox.lock().unwrap_or_else(|e| e.into_inner());
+        mb.turn_active = false;
+        !mb.prompts.is_empty()
+            || res.ipc_state.steering.has_steer()
+            || res.ipc_state.steering.follow_up_len() > 0
+    };
+    if !has_more_queued {
+        res.ipc_state.set_continuum_idle(true);
+    }
+}
+
+/// Live `agathodaemond` Continuum daemon host factory.
+#[derive(Debug, Default)]
+pub struct DaemonHost;
+
+impl DaemonHost {
+    /// Start `agathodaemond` end-to-end: lock acquisition, durable backend, hooks/mirror,
+    /// tools/MCP/desktop registration, Continuum event loop, and `0600` Unix IPC server.
+    pub async fn start(cfg: DaemonHostConfig) -> Result<RunningDaemon> {
+        let _ = crate::sandbox::enable_child_subreaper();
+
+        // 1. Single-daemon exclusive flock.
+        let lock = DaemonLock::acquire(&cfg.lock_path, &cfg.socket_path)?;
+
+        // 2. Native aexistence Store<StdDir> + LRU ShardPool backend + crash receipt reconciliation.
+        let mut backend = SharedBackend::new(AexBackend::open(&cfg.store_dir)?);
+        let reconciled_receipts_on_boot = reconcile_planned_receipts_on_boot(&mut backend)?;
+
+        // 3. Config, policy, hooks, redactor, router.
+        let agd_config = match cfg.agd_config {
+            Some(c) => c,
+            None => AgdConfig::load_from_path_or_default(cfg.config_path.as_deref())?,
+        };
+        let sandbox_runner = Arc::new(SandboxedRunner::probe());
+        let bwrap_available = sandbox_runner.capabilities.bwrap_available;
+        let policy_config =
+            load_policy_or_default(cfg.policy_config, cfg.policy_path.as_deref(), bwrap_available)?;
+        let hooks_config = match cfg.hooks_config {
+            Some(h) => h,
+            None => match &cfg.hooks_path {
+                Some(p) => HooksConfig::load_or_default(p)?,
+                None => HooksConfig::default(),
+            },
+        };
+        let redactor = agd_config.build_secret_redactor();
+        let router = if let Some(r) = cfg.router_override {
+            r
+        } else if let Some(transport) = cfg.transport_override.clone() {
+            Arc::new(agd_config.build_model_router(transport))
+        } else {
+            Arc::new(agd_config.build_live_model_router())
+        };
+
+        let initial_model_alias = resolve_initial_model_alias(&router, &agd_config.default_model);
+
+        // 4. JsonlExchangeMirror, IntentionScheduler, IPC state & wakeup channels.
+        let mut mirror = JsonlExchangeMirror::open(cfg.store_dir.join("mirror"))?;
+        let existing_exchanges = load_sorted_stream_exchanges(&backend)?;
+        let mirror_path = mirror.recover_and_sync(&existing_exchanges, &cfg.continuum_id)?;
+        let initial_lines = exchanges_to_display_lines(&existing_exchanges);
+
+        let mut scheduler_inner = IntentionScheduler::new();
+        scheduler_inner.load_from_backend(&backend)?;
+        let scheduler = Arc::new(Mutex::new(scheduler_inner));
+
+        let ipc_state = Arc::new(ContinuumIpcState::new(cfg.event_ring_capacity.max(16)));
+        let live_stream = Arc::new(LiveStreamTracker::new(
+            DEFAULT_MAX_COMMITTED_LINES,
+            initial_lines,
+        ));
+        let wakeup_notify = Arc::new(Notify::new());
+        let shared_diff_tracker = Arc::new(Mutex::new(TurnDiffTracker::new()));
+
+        // 5. Approval broker, built-in tools, orchestration tools, desktop & MCP servers.
+        let approval_broker = Arc::new(ApprovalBroker::new(cfg.approval_timeout));
+        let mut pin_registry = load_pin_registry(&cfg.store_dir);
+        let mut registry = ToolRegistry::new();
+
+        let builtin_suite = BuiltInToolSuite::new(&cfg.workspace_root, backend.clone())
+            .with_diff_tracker(Arc::clone(&shared_diff_tracker))
+            .with_sandbox_runner(Arc::clone(&sandbox_runner));
+        builtin_suite.register_into(&mut registry);
+
+        let live_for_escalation = Arc::clone(&live_stream);
+        let events_for_escalation = Arc::clone(&ipc_state.events);
+        let escalation_sink = Arc::new(move |wt_path: String, conflict_files: Vec<String>| {
+            live_for_escalation.record_event(
+                &events_for_escalation,
+                TurnEventKind::AttentionUpdate {
+                    lane: AttentionLane::Now,
+                    summary: format!(
+                        "3-way worktree merge conflict in {wt_path}: {}",
+                        conflict_files.join(", ")
+                    ),
+                },
+            );
+        });
+
+        let mut orch_suite = OrchestrationToolSuite::new(
+            &cfg.workspace_root,
+            backend.clone(),
+            Arc::clone(&scheduler),
+            Arc::clone(&router),
+            initial_model_alias.clone(),
+        )
+        .with_wakeup_notify(Arc::clone(&wakeup_notify))
+        .with_policy(policy_config.clone())
+        .with_redactor(redactor.clone())
+        .with_approval_handler(Arc::clone(&approval_broker) as Arc<dyn ApprovalHandler>)
+        .with_sandbox_runner(sandbox_runner)
+        .with_escalation_sink(escalation_sink);
+        if let Some(transport) = &cfg.transport_override {
+            orch_suite = orch_suite.with_transport(Arc::clone(transport));
+        }
+        orch_suite.register_into(&mut registry);
+
+        let desktop = Arc::new(DesktopController::with_defaults(
+            policy_config.desktop_allowlist.clone(),
+            None,
+        ));
+        registry.register_deferred_tool(desktop.deferred_tool_spec());
+
+        let mcp_config = load_mcp_config_or_default(cfg.mcp_path.as_deref());
+        let mut mcp_clients = Vec::new();
+        for (server_id, server_cfg) in mcp_config.enabled_servers() {
+            match McpClient::connect(server_id, server_cfg).await {
+                Ok(client) => {
+                    match discover_and_verify_any(server_id, &client, &mut pin_registry, true).await
+                    {
+                        Ok(specs) => {
+                            for spec in specs {
+                                registry.register_deferred_tool(spec);
+                            }
+                            mcp_clients.push(client);
+                        }
+                        Err(err) => {
+                            tracing::warn!(server = server_id, error = %err, "optional MCP server discovery failed; continuing");
+                            let _ = client.shutdown().await;
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(server = server_id, error = %err, "optional MCP server failed to connect; continuing");
+                }
+            }
+        }
+        save_pin_registry(&cfg.store_dir, &pin_registry);
+        registry = registry.with_pin_registry(pin_registry);
+
+        let engine = TurnEngine::new(
+            Arc::clone(&router),
+            registry,
+            policy_config,
+            redactor,
+            ElisionConfig::default(),
+        )
+        .with_approval_handler(Arc::clone(&approval_broker) as Arc<dyn ApprovalHandler>)
+        .with_config(TurnEngineConfig {
+            budget_tokens: agd_config.budget_tokens,
+            ..TurnEngineConfig::default()
+        });
+
+        // 6. Run HookRunner::run_wake.
+        let hook_runner = HookRunner::new(hooks_config);
+        let wake_ctx = HookContext::new(&cfg.continuum_id)
+            .with_cwd(&cfg.workspace_root)
+            .with_transcript_path(&mirror_path);
+        let wake_out = hook_runner.run_wake(&wake_ctx).await?;
+        for (name, text) in &wake_out.core_sections {
+            backend.put_in_place(
+                &ShardId::Continuum,
+                &keys::core(name),
+                Prop::Text,
+                text.as_bytes(),
+            )?;
+        }
+        if wake_out.trigger_rebase || !wake_out.core_sections.is_empty() {
+            engine.request_wake(&mut backend)?;
+        }
+
+        // 7. Spawn Continuum Event & Zero-Cost Rest Loop.
+        let mailbox = Arc::new(Mutex::new(TurnMailbox::default()));
+        let active_model = Arc::new(RwLock::new(initial_model_alias.clone()));
+        let active_workers = Arc::new(AtomicUsize::new(0));
+        let pending_clean_rebase = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let loop_res = TurnLoopResources {
+            engine,
+            backend: backend.clone(),
+            diff_tracker: shared_diff_tracker,
+            ipc_state: Arc::clone(&ipc_state),
+            scheduler: Arc::clone(&scheduler),
+            approval_broker: Arc::clone(&approval_broker),
+            mailbox: Arc::clone(&mailbox),
+            live_stream: Arc::clone(&live_stream),
+            active_model: Arc::clone(&active_model),
+            active_workers: Arc::clone(&active_workers),
+            pending_clean_rebase: Arc::clone(&pending_clean_rebase),
+            daily_budget_usd: agd_config.daily_budget_usd,
+            idle_grace_ms: agd_config.idle_sleep_grace_ms,
+            hook_runner: hook_runner.clone(),
+            mirror,
+            continuum_id: cfg.continuum_id.clone(),
+            workspace_root: cfg.workspace_root.clone(),
+            wakeup_notify: Arc::clone(&wakeup_notify),
+            shutdown_rx: shutdown_rx.clone(),
+        };
+        let loop_handle = tokio::spawn(run_continuum_loop(loop_res));
+
+        // 9. Bind UnixIpcServer with lock-free InferHandler + DaemonControlHandler.
+        let infer_handler = Arc::new(RouterInferHandler {
+            router: Arc::clone(&router),
+            fallback_alias: initial_model_alias,
+        });
+        let control_handler = Arc::new(DaemonControlHandler {
+            ipc_state: Arc::clone(&ipc_state),
+            backend: backend.clone(),
+            router: Arc::clone(&router),
+            scheduler: Arc::clone(&scheduler),
+            approval_broker: Arc::clone(&approval_broker),
+            mailbox: Arc::clone(&mailbox),
+            live_stream: Arc::clone(&live_stream),
+            active_model,
+            active_workers,
+            pending_clean_rebase,
+            wakeup_notify: Arc::clone(&wakeup_notify),
+            shutdown_tx: shutdown_tx.clone(),
+        });
+
+        let ipc_server = UnixIpcServer::bind_with_control(
+            IpcServerConfig::new(&cfg.socket_path),
+            ipc_state,
+            infer_handler,
+            control_handler,
+        )
+        .await?;
+
+        Ok(RunningDaemon {
+            socket_path: cfg.socket_path,
+            lock: Some(lock),
+            ipc_server: Some(ipc_server),
+            loop_handle: Some(loop_handle),
+            shutdown_tx,
+            shutdown_rx,
+            wakeup_notify,
+            approval_broker,
+            backend,
+            hook_runner,
+            continuum_id: cfg.continuum_id,
+            workspace_root: cfg.workspace_root,
+            mirror_path,
+            mcp_clients,
+            reconciled_receipts_on_boot,
+        })
+    }
+}
+
+fn reconcile_planned_receipts_on_boot<B: ContinuumBackend>(backend: &mut B) -> Result<usize> {
+    let facts = backend.list_prefix(&ShardId::Continuum, "receipts/", usize::MAX)?;
+    let mut reconciled = 0usize;
+    for fact in facts {
+        if fact.prop != Prop::Json {
+            continue;
+        }
+        let Ok(mut receipt) = serde_json::from_slice::<ActionReceipt>(&fact.value) else {
+            continue;
+        };
+        if let ReceiptStatus::Planned { pgid } = receipt.status {
+            receipt.status = ReceiptStatus::Indeterminate {
+                reason: format!("daemon restarted while action was in flight (pgid={pgid:?})"),
+            };
+            let encoded = serde_json::to_vec(&receipt).map_err(CoreError::from)?;
+            backend.put_in_place(&ShardId::Continuum, &fact.key, Prop::Json, &encoded)?;
+            reconciled += 1;
+        }
+    }
+    Ok(reconciled)
+}
+
+fn compute_live_file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    Some(FileFingerprint::from_bytes(&bytes, mtime_ns))
+}
+
+fn scan_external_drift_notices(
+    workspace_root: &Path,
+    diff_tracker: &Arc<Mutex<TurnDiffTracker>>,
+) -> Option<String> {
+    let paths = {
+        let guard = diff_tracker.lock().unwrap_or_else(|e| e.into_inner());
+        guard.tracked_paths()
+    };
+    if paths.is_empty() {
+        return None;
+    }
+    let mut notices = Vec::new();
+    for rel in paths {
+        let candidate = Path::new(&rel);
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            workspace_root.join(candidate)
+        };
+        let live_fp = compute_live_file_fingerprint(&resolved);
+        let drift = {
+            let mut guard = diff_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            guard.check_external_drift(&rel, live_fp)
+        };
+        match drift {
+            DriftKind::Unchanged => {}
+            DriftKind::ModifiedExternally { .. } => {
+                notices.push(format!(
+                    "[external_drift] '{rel}' was modified externally outside the harness; re-read with fs_read before editing."
+                ));
+            }
+            DriftKind::DeletedExternally => {
+                notices.push(format!(
+                    "[external_drift] '{rel}' was deleted externally outside the harness."
+                ));
+            }
+            DriftKind::CreatedExternally => {
+                notices.push(format!(
+                    "[external_drift] '{rel}' was created externally outside the harness."
+                ));
+            }
+        }
+    }
+    if notices.is_empty() {
+        None
+    } else {
+        Some(notices.join("\n"))
+    }
+}
+
+/// Handle to a running `agathodaemond` Continuum daemon instance.
+pub struct RunningDaemon {
+    socket_path: PathBuf,
+    lock: Option<DaemonLock>,
+    ipc_server: Option<UnixIpcServer>,
+    loop_handle: Option<JoinHandle<()>>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+    wakeup_notify: Arc<Notify>,
+    approval_broker: Arc<ApprovalBroker>,
+    backend: SharedBackend<AexBackend>,
+    hook_runner: HookRunner,
+    continuum_id: String,
+    workspace_root: PathBuf,
+    mirror_path: PathBuf,
+    mcp_clients: Vec<McpClient>,
+    reconciled_receipts_on_boot: usize,
+}
+
+impl RunningDaemon {
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Number of orphaned `Planned` receipts reconciled into `Indeterminate` on daemon boot.
+    pub fn reconciled_receipts_on_boot(&self) -> usize {
+        self.reconciled_receipts_on_boot
+    }
+
+    /// Wait until IPC `Shutdown` (or an internal shutdown trigger) is signalled.
+    pub async fn wait_for_ipc_shutdown(&self) {
+        let mut rx = self.shutdown_rx.clone();
+        loop {
+            if *rx.borrow() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Await IPC `Shutdown` and then perform graceful teardown.
+    pub async fn wait_for_shutdown(self) -> Result<()> {
+        self.wait_for_ipc_shutdown().await;
+        self.shutdown().await
+    }
+
+    /// Gracefully cancel pending approvals, stop the background Continuum loop, run
+    /// `SessionEnd` hooks, shut down MCP clients & IPC server, flush storage, and release `DaemonLock`.
+    pub async fn shutdown(mut self) -> Result<()> {
+        let _ = self.shutdown_tx.send(true);
+        self.wakeup_notify.notify_waiters();
+        self.approval_broker.cancel_all();
+
+        if let Some(handle) = self.loop_handle.take() {
+            let _ = handle.await;
+        }
+
+        let end_ctx = HookContext::new(&self.continuum_id)
+            .with_cwd(&self.workspace_root)
+            .with_transcript_path(&self.mirror_path);
+        if let Err(err) = self.hook_runner.run_session_end(&end_ctx).await {
+            tracing::warn!(error = %err, "SessionEnd hook failed during shutdown");
+        }
+
+        for client in self.mcp_clients.drain(..) {
+            let _ = client.shutdown().await;
+        }
+
+        if let Some(server) = self.ipc_server.take() {
+            server.shutdown().await;
+        }
+
+        {
+            let guard = self
+                .backend
+                .inner()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.flush()?;
+        }
+
+        drop(self.lock.take());
+        Ok(())
+    }
+}
+
+impl Drop for RunningDaemon {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        self.wakeup_notify.notify_waiters();
+        self.approval_broker.cancel_all();
+        if let Some(handle) = self.loop_handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scheduler::Intention;
+    use agd_core::policy::{PolicyRequest, PolicyVerdict};
+    use agd_providers::MockTransport;
+    use serde_json::json;
+
+    fn anthropic_test_config() -> AgdConfig {
+        let mut cfg = AgdConfig {
+            default_model: "anthropic:claude-sonnet-4-5".to_string(),
+            idle_sleep_grace_ms: 60_000,
+            ..AgdConfig::default()
+        };
+        cfg.providers.anthropic.api_key = Some("sk-ant-test-daemon-secret-123456".to_string());
+        cfg
+    }
+
+    fn sse_text_chunks(text: &str) -> Vec<String> {
+        let escaped = serde_json::to_string(text).unwrap();
+        vec![
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude-sonnet-4-5\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":60,\"cache_read_input_tokens\":20,\"cache_creation_input_tokens\":0,\"output_tokens\":0}}}\n\n".to_string(),
+            format!(
+                "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":{escaped}}}}}\n\n"
+            ),
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n".to_string(),
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":12}}\n\n".to_string(),
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(),
+        ]
+    }
+
+    fn sse_tool_call_chunks(id: &str, name: &str, args: serde_json::Value) -> Vec<String> {
+        let block = json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+                "type": "tool_use",
+                "id": id,
+                "name": name,
+                "input": args
+            }
+        });
+        vec![
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_tool\",\"model\":\"claude-sonnet-4-5\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":10,\"cache_creation_input_tokens\":0,\"output_tokens\":0}}}\n\n".to_string(),
+            format!("event: content_block_start\ndata: {block}\n\n"),
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n".to_string(),
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":20}}\n\n".to_string(),
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(),
+        ]
+    }
+
+    #[test]
+    fn default_daemon_policy_enforces_personal_safety_and_taint_attenuation() {
+        let policy = default_daemon_policy(false);
+
+        let cred_req = PolicyRequest {
+            principal: agd_core::policy::Principal::Continuum,
+            taint: TaintLevel::TrustedUser,
+            tool: "fs_read".into(),
+            category: ActionCategory::Read,
+            target: "~/.ssh/id_rsa".into(),
+        };
+        assert!(matches!(policy.evaluate(&cred_req), PolicyVerdict::Deny { .. }));
+
+        let core_req = PolicyRequest {
+            principal: agd_core::policy::Principal::Continuum,
+            taint: TaintLevel::TrustedUser,
+            tool: "fs_write".into(),
+            category: ActionCategory::CoreProtected,
+            target: "core/identity".into(),
+        };
+        assert!(matches!(policy.evaluate(&core_req), PolicyVerdict::Deny { .. }));
+
+        let desktop_req = PolicyRequest {
+            principal: agd_core::policy::Principal::Continuum,
+            taint: TaintLevel::TrustedUser,
+            tool: "desktop:computer_use".into(),
+            category: ActionCategory::DesktopInput,
+            target: "button".into(),
+        };
+        assert!(matches!(
+            policy.evaluate(&desktop_req),
+            PolicyVerdict::Ask {
+                lane: AttentionLane::Now,
+                ..
+            }
+        ));
+
+        let trusted_bash = PolicyRequest {
+            principal: agd_core::policy::Principal::Continuum,
+            taint: TaintLevel::TrustedUser,
+            tool: "bash".into(),
+            category: ActionCategory::HostShell,
+            target: "cargo test".into(),
+        };
+        assert_eq!(
+            policy.evaluate(&trusted_bash),
+            PolicyVerdict::Sandbox(SandboxProfile::HostFull)
+        );
+
+        let untrusted_bash = PolicyRequest {
+            taint: TaintLevel::UntrustedExternal,
+            ..trusted_bash
+        };
+        assert!(matches!(
+            policy.evaluate(&untrusted_bash),
+            PolicyVerdict::Ask {
+                lane: AttentionLane::Now,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_end_to_end_turn_shard_clean_and_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("run/agathodaemond.sock");
+        let store_dir = dir.path().join("store");
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let transport = Arc::new(MockTransport::new());
+        transport.push_sse_chunks(sse_text_chunks("Continuum live reply OK."));
+
+        let cfg = DaemonHostConfig::new(&sock_path, &store_dir)
+            .with_workspace_root(&workspace)
+            .with_agd_config(anthropic_test_config())
+            .with_transport_override(transport.clone());
+
+        let daemon = DaemonHost::start(cfg).await.unwrap();
+        let mut client = crate::ipc::UnixIpcClient::connect(&sock_path).await.unwrap();
+
+        let st0 = client.status().await.unwrap();
+        assert!(st0.continuum_idle);
+        assert_eq!(st0.effective_taint, TaintLevel::TrustedUser);
+
+        client
+            .shard_mount(
+                ShardId::External("untrusted-feed".into()),
+                Some("feed".into()),
+                false,
+            )
+            .await
+            .unwrap();
+        let st1 = client.status().await.unwrap();
+        assert_eq!(st1.effective_taint, TaintLevel::UntrustedExternal);
+        assert_eq!(st1.shards.len(), 1);
+
+        let clean = client.clean().await.unwrap();
+        assert_eq!(clean.unmounted_external, vec!["feed".to_string()]);
+        assert_eq!(clean.effective_taint, TaintLevel::TrustedUser);
+        assert!(clean.rebased);
+        assert!(client.shard_list().await.unwrap().is_empty());
+
+        client
+            .submit_prompt("cli", SubmitQueueMode::StartOrSteer, "hello continuum", None)
+            .await
+            .unwrap();
+
+        let snap = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let s = client.stream_snapshot().await.unwrap();
+                if s.status.continuum_idle
+                    && s.committed_lines
+                        .iter()
+                        .any(|l| l.contains("Continuum live reply OK."))
+                {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("turn should complete and hydrate StreamSnapshot");
+
+        assert!(snap.status.total_billed_usd > 0.0);
+        assert!(
+            snap.committed_lines
+                .iter()
+                .any(|l| l.contains("hello continuum"))
+        );
+
+        let mirror = JsonlExchangeMirror::open(store_dir.join("mirror")).unwrap();
+        let jsonl = std::fs::read_to_string(mirror.active_epoch_path()).unwrap();
+        assert!(jsonl.contains("hello continuum"));
+        assert!(jsonl.contains("Continuum live reply OK."));
+
+        client.shutdown_daemon().await.unwrap();
+        drop(client);
+        daemon.wait_for_shutdown().await.unwrap();
+
+        // Restart second DaemonHost on the same store_dir and verify history survived.
+        let cfg2 = DaemonHostConfig::new(&sock_path, &store_dir)
+            .with_workspace_root(&workspace)
+            .with_agd_config(anthropic_test_config())
+            .with_transport_override(Arc::new(MockTransport::new()));
+        let daemon2 = DaemonHost::start(cfg2).await.unwrap();
+        let mut client2 = crate::ipc::UnixIpcClient::connect(&sock_path).await.unwrap();
+
+        let snap2 = client2.stream_snapshot().await.unwrap();
+        assert!(
+            snap2
+                .committed_lines
+                .iter()
+                .any(|l| l.contains("hello continuum")),
+            "persisted user prompt should survive daemon restart"
+        );
+        assert!(
+            snap2
+                .committed_lines
+                .iter()
+                .any(|l| l.contains("Continuum live reply OK.")),
+            "persisted assistant reply should survive daemon restart"
+        );
+
+        drop(client2);
+        daemon2.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_infer_and_approval_while_turn_blocked_on_now_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("run/agathodaemond.sock");
+        let store_dir = dir.path().join("store");
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let mut policy = default_daemon_policy(false);
+        policy.rules.insert(
+            0,
+            PolicyRule {
+                principal: "*".to_string(),
+                tool: "bash".to_string(),
+                target: "*".to_string(),
+                min_taint: None,
+                categories: Some(vec![ActionCategory::HostShell]),
+                verdict: RuleVerdict::Ask {
+                    lane: AttentionLane::Now,
+                    reason: "confirm bash execution".to_string(),
+                },
+            },
+        );
+
+        let transport = Arc::new(MockTransport::new());
+        transport.push_sse_chunks(sse_tool_call_chunks(
+            "tc_bash_1",
+            "bash",
+            json!({ "command": "echo approved-ok" }),
+        ));
+
+        let cfg = DaemonHostConfig::new(&sock_path, &store_dir)
+            .with_workspace_root(&workspace)
+            .with_agd_config(anthropic_test_config())
+            .with_policy_config(policy)
+            .with_transport_override(transport.clone())
+            .with_approval_timeout(Duration::from_secs(15));
+
+        let daemon = DaemonHost::start(cfg).await.unwrap();
+        let mut client = crate::ipc::UnixIpcClient::connect(&sock_path).await.unwrap();
+
+        client
+            .submit_prompt("tui", SubmitQueueMode::StartOrSteer, "run approved command", None)
+            .await
+            .unwrap();
+
+        // Wait until the active turn is blocked inside ApprovalBroker waiting for Now-lane approval.
+        let pending_id = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let st = client.status().await.unwrap();
+                if let Some(first) = st.pending_approvals.first() {
+                    assert!(!st.continuum_idle);
+                    assert_eq!(first.category, ActionCategory::HostShell);
+                    assert!(first.target.contains("approved-ok"));
+                    break first.id.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("turn should pause on Now-lane bash approval");
+
+        // While the turn is actively blocked on ApprovalBroker:
+        // (a) lock-free `agd infer --no-hooks` completes immediately without blocking on turn_mutex!
+        transport.push_sse_chunks(sse_text_chunks("headless infer ok"));
+        let infer_resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.infer(InferRequest {
+                model_alias: "sonnet".into(),
+                system_prompt: Some("classify".into()),
+                prompt: "ping".into(),
+                json_mode: false,
+                no_hooks: false,
+                max_output_tokens: Some(64),
+                temperature: Some(0.0),
+            }),
+        )
+        .await
+        .expect("lock-free infer must complete immediately while turn is blocked")
+        .unwrap();
+        assert!(infer_resp.no_hooks_enforced);
+        assert_eq!(infer_resp.output_text, "headless infer ok");
+
+        // (b) status() still reports 1 pending Now approval without deadlocking!
+        let mid_status = client.status().await.unwrap();
+        assert_eq!(mid_status.pending_approvals.len(), 1);
+        assert!(!mid_status.continuum_idle);
+
+        // (c) Queue Step 2 model completion and approve the blocked bash tool call!
+        transport.push_sse_chunks(sse_text_chunks("command output confirmed: approved-ok"));
+        client
+            .resolve_approval(&pending_id, true, None)
+            .await
+            .unwrap();
+
+        let final_snap = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let s = client.stream_snapshot().await.unwrap();
+                if s.status.continuum_idle
+                    && s.committed_lines
+                        .iter()
+                        .any(|l| l.contains("command output confirmed: approved-ok"))
+                {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("turn should finish cleanly after approval");
+
+        assert!(final_snap.status.pending_approvals.is_empty());
+
+        // Verify the bash tool actually executed `echo approved-ok` and fed stdout to Step 2.
+        let recorded = transport.take_recorded();
+        assert_eq!(recorded.len(), 3);
+        let step2_body = String::from_utf8_lossy(&recorded[2].body);
+        assert!(
+            step2_body.contains("approved-ok"),
+            "Step 2 LLM prompt must contain bash stdout 'approved-ok', got: {step2_body}"
+        );
+
+        drop(client);
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hooks_intentions_stop_retry_and_idle_sleep_lifecycle() {
+        use crate::hooks::HookEntry;
+        use agd_core::schema::HookEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("run/agathodaemond.sock");
+        let store_dir = dir.path().join("store");
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let hook_log = dir.path().join("hook_events.log");
+        let stop_marker = dir.path().join("stop_once.marker");
+        let log_q = hook_log.to_string_lossy().replace('\'', "'\\''");
+        let marker_q = stop_marker.to_string_lossy().replace('\'', "'\\''");
+
+        let stop_script = format!(
+            "if [ ! -f '{marker_q}' ]; then : > '{marker_q}'; printf '{{\"decision\":\"block\",\"reason\":\"verify output\",\"suppressOutput\":true}}\\n'; else printf '{{\"decision\":\"allow\"}}\\n'; fi"
+        );
+        let hooks = HooksConfig {
+            hooks: vec![
+                HookEntry {
+                    name: "wake_core".into(),
+                    event: HookEvent::Wake,
+                    command: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        "printf '{\"core\":\"Always be thorough.\"}\\n'".into(),
+                    ],
+                    timeout_ms: 5_000,
+                    max_stdout_bytes: 64 * 1024,
+                    max_taint: TaintLevel::TrustedUser,
+                    fail_closed: false,
+                },
+                HookEntry {
+                    name: "stop_gate".into(),
+                    event: HookEvent::Stop,
+                    command: vec!["/bin/sh".into(), "-c".into(), stop_script],
+                    timeout_ms: 5_000,
+                    max_stdout_bytes: 64 * 1024,
+                    max_taint: TaintLevel::TrustedUser,
+                    fail_closed: false,
+                },
+                HookEntry {
+                    name: "post_yield_log".into(),
+                    event: HookEvent::PostYield,
+                    command: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        format!("printf 'post_yield\\n' >> '{log_q}' && printf '{{}}\\n'"),
+                    ],
+                    timeout_ms: 5_000,
+                    max_stdout_bytes: 64 * 1024,
+                    max_taint: TaintLevel::TrustedUser,
+                    fail_closed: false,
+                },
+                HookEntry {
+                    name: "sleep_log".into(),
+                    event: HookEvent::Sleep,
+                    command: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        format!("printf 'sleep\\n' >> '{log_q}' && printf '{{}}\\n'"),
+                    ],
+                    timeout_ms: 5_000,
+                    max_stdout_bytes: 64 * 1024,
+                    max_taint: TaintLevel::TrustedUser,
+                    fail_closed: false,
+                },
+            ],
+            max_stop_retries: 2,
+            max_pre_turn_context_bytes: 16 * 1024,
+        };
+
+        let mut agd_cfg = anthropic_test_config();
+        agd_cfg.idle_sleep_grace_ms = 50;
+
+        let transport = Arc::new(MockTransport::new());
+        transport.push_sse_chunks(sse_text_chunks("first attempt blocked"));
+        transport.push_sse_chunks(sse_text_chunks("verified final reply"));
+
+        let cfg = DaemonHostConfig::new(&sock_path, &store_dir)
+            .with_workspace_root(&workspace)
+            .with_agd_config(agd_cfg)
+            .with_hooks_config(hooks)
+            .with_transport_override(transport.clone());
+
+        let daemon = DaemonHost::start(cfg).await.unwrap();
+        let mut client = crate::ipc::UnixIpcClient::connect(&sock_path).await.unwrap();
+
+        // Schedule an immediate one-shot intention so it wakes the Continuum loop right away.
+        let now_ms = now_epoch_ms();
+        client
+            .intention_add(Intention::once("cron-1", "run scheduled check", now_ms, now_ms))
+            .await
+            .unwrap();
+
+        let snap = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let s = client.stream_snapshot().await.unwrap();
+                if s.status.continuum_idle
+                    && s.status.sleep_triggers >= 1
+                    && s.committed_lines
+                        .iter()
+                        .any(|l| l.contains("verified final reply"))
+                {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("intention + stop retry + post_yield + idle sleep should complete");
+
+        assert!(
+            snap.committed_lines
+                .iter()
+                .any(|l| l.contains("[stop_blocked #1] verify output"))
+        );
+        assert_eq!(snap.status.intentions_count, 0);
+        assert_eq!(snap.status.sleep_triggers, 1);
+
+        let hook_events = std::fs::read_to_string(&hook_log).unwrap();
+        assert_eq!(hook_events.matches("post_yield").count(), 1);
+        assert_eq!(hook_events.matches("sleep").count(), 1);
+
+        let recorded = transport.take_recorded();
+        assert_eq!(recorded.len(), 2);
+        let first_body = String::from_utf8_lossy(&recorded[0].body);
+        assert!(first_body.contains("Always be thorough."));
+        assert!(first_body.contains("run scheduled check"));
+
+        drop(client);
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn crash_receipt_reconciliation_and_pre_turn_external_drift_injection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_dir = tmp.path().join("store");
+        let workspace = tmp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let tracked_file = workspace.join("note.txt");
+        std::fs::write(&tracked_file, "initial line\n").unwrap();
+
+        // Plant an orphaned Planned receipt simulating a prior SIGKILL crash.
+        {
+            let mut raw_store = AexBackend::open(&store_dir).unwrap();
+            let orphan = ActionReceipt {
+                seq: 42,
+                tool_call_id: "tc_orphan".into(),
+                principal: "continuum".into(),
+                tool: "bash".into(),
+                target: "sleep 999".into(),
+                taint: TaintLevel::TrustedUser,
+                status: ReceiptStatus::Planned { pgid: Some(99999) },
+                timestamp_ms: 1_000,
+            };
+            raw_store
+                .put_in_place(
+                    &ShardId::Continuum,
+                    &keys::receipt(42),
+                    Prop::Json,
+                    &serde_json::to_vec(&orphan).unwrap(),
+                )
+                .unwrap();
+            raw_store.flush().unwrap();
+        }
+
+        let transport = Arc::new(MockTransport::new());
+        // Turn 1: call fs_read on note.txt -> reply "read done"
+        transport.push_sse_chunks(sse_tool_call_chunks(
+            "tc_read_1",
+            "fs_read",
+            json!({"path": "note.txt"}),
+        ));
+        transport.push_sse_chunks(sse_text_chunks("read done"));
+        // Turn 2 (after external edit on disk): reply "saw external drift"
+        transport.push_sse_chunks(sse_text_chunks("saw external drift"));
+
+        let sock_path = tmp.path().join("drift.sock");
+        let cfg = DaemonHostConfig::new(&sock_path, &store_dir)
+            .with_workspace_root(&workspace)
+            .with_agd_config(anthropic_test_config())
+            .with_transport_override(transport.clone());
+
+        let daemon = DaemonHost::start(cfg).await.unwrap();
+        assert_eq!(daemon.reconciled_receipts_on_boot(), 1);
+
+        // Verify the orphaned receipt is now Indeterminate in Continuum Present!
+        let reconciled_fact = daemon
+            .backend
+            .get(&ShardId::Continuum, &keys::receipt(42), &Prop::Json)
+            .unwrap()
+            .unwrap();
+        let reconciled_receipt: ActionReceipt =
+            serde_json::from_slice(&reconciled_fact.value).unwrap();
+        assert!(matches!(
+            reconciled_receipt.status,
+            ReceiptStatus::Indeterminate { reason } if reason.contains("99999")
+        ));
+
+        let mut client = crate::ipc::UnixIpcClient::connect(&sock_path).await.unwrap();
+        client
+            .submit_prompt("test", SubmitQueueMode::StartOrSteer, "read note.txt", None)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let s = client.stream_snapshot().await.unwrap();
+                if s.status.continuum_idle
+                    && s.committed_lines.iter().any(|l| l.contains("read done"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Externally modify note.txt outside the harness!
+        std::fs::write(&tracked_file, "externally edited by user IDE\n").unwrap();
+
+        client
+            .submit_prompt("test", SubmitQueueMode::StartOrSteer, "continue work", None)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let s = client.stream_snapshot().await.unwrap();
+                if s.status.continuum_idle
+                    && s.committed_lines
+                        .iter()
+                        .any(|l| l.contains("saw external drift"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let recorded = transport.take_recorded();
+        assert_eq!(recorded.len(), 3);
+        let third_body = String::from_utf8_lossy(&recorded[2].body);
+        assert!(
+            third_body.contains("[external_drift]") && third_body.contains("note.txt"),
+            "expected [external_drift] notice in pre-turn prompt, got: {third_body}"
+        );
+
+        drop(client);
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn example_config_templates_parse_cleanly() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let cfg_dir = repo_root.join("examples").join("config");
+
+        let raw_cfg = std::fs::read_to_string(cfg_dir.join("config.toml")).unwrap();
+        let parsed_cfg = AgdConfig::from_toml_str(&raw_cfg).unwrap();
+        assert_eq!(parsed_cfg.providers.local.n_parallel, 2);
+
+        let raw_pol = std::fs::read_to_string(cfg_dir.join("policy.toml")).unwrap();
+        let parsed_pol = PolicyConfig::from_toml(&raw_pol).unwrap();
+        assert!(!parsed_pol.rules.is_empty());
+
+        let raw_hooks = std::fs::read_to_string(cfg_dir.join("hooks.toml")).unwrap();
+        let parsed_hooks = HooksConfig::from_toml_str(&raw_hooks).unwrap();
+        assert!(!parsed_hooks.hooks.is_empty());
+
+        let raw_mcp = std::fs::read_to_string(cfg_dir.join("mcp.toml")).unwrap();
+        let parsed_mcp = McpConfig::from_toml(&raw_mcp).unwrap();
+        assert!(parsed_mcp.servers.contains_key("remote_docs"));
+        assert!(parsed_mcp.servers["remote_docs"].is_http());
+    }
+}

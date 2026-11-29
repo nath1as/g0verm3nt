@@ -1,0 +1,17 @@
+[package]
+name = "agd-aex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sole synchronous aexistence (cnt -> aex) Store<StdDir> and LRU ShardPool adapter for agathodaemon"
+
+[dependencies]
+agd-core.workspace = true
+blake3.workspace = true
+cnt.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,998 @@
+//! Cache-Aware Materializer (`Resolve`) for Tier 0 / Tier 1 / Tier 2 prompts.
+//!
+//! Projects frozen `tools[]`, Tier 0 core identity, time-pinned Tier 1 mounted shards,
+//! and epoch-immutable Tier 2 exchanges into a [`PromptPlan`] with explicit cache
+//! breakpoints (BP 1, BP 2, Rolling BP 3), scoped taint, 3-trigger rebase evaluation,
+//! and reactive `413` / `ContextOverflow` recalibration + shrinking.
+
+use std::fmt::Write as _;
+
+use serde::{Deserialize, Serialize};
+
+use crate::schema::{
+    ContentBlock, CoreError, ImageAttachment, MessageRole, ModelId, MountedShardView, Prop,
+    Result, StreamExchange, TaintLevel, ToolDef,
+};
+use crate::wire::{
+    CacheBreakpoint, WireMessage, WireOptions, project_exchanges, validate_wire_messages,
+};
+
+const DEFAULT_RECENT_IMAGE_EXCHANGES: usize = 2;
+const MIN_CHARS_PER_TOKEN: f64 = 1.5;
+const MAX_CHARS_PER_TOKEN: f64 = 6.0;
+
+/// Policy parameters governing KV-cache breakpoint gating and rebase hysteresis.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CachePolicy {
+    pub min_tier0_tokens: usize,
+    pub min_tier1_tokens: usize,
+    pub provider_ttl_ms: u64,
+    pub supports_explicit_breakpoints: bool,
+    pub supports_rolling_bp3: bool,
+    pub waste_rebase_ratio: f64,
+    pub max_file_diffs_before_rebase: usize,
+}
+
+impl Default for CachePolicy {
+    fn default() -> Self {
+        Self {
+            min_tier0_tokens: 1024,
+            min_tier1_tokens: 1024,
+            provider_ttl_ms: 300_000,
+            supports_explicit_breakpoints: true,
+            supports_rolling_bp3: true,
+            waste_rebase_ratio: 0.35,
+            max_file_diffs_before_rebase: 5,
+        }
+    }
+}
+
+/// Three-trigger rebase classification: Free (zero-waste), Hard (mandatory), Hysteresis (churn-bounded).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RebaseTrigger {
+    None,
+    FreeTtlExpired,
+    FreeWake,
+    FreeFocusSwitch,
+    FreeModelSwitch,
+    FreeClean,
+    HardSecurityEjection,
+    HardContextMargin,
+    HardFileDiffDrift { path: String, count: usize },
+    HysteresisWaste { stale_ratio: f64 },
+}
+
+impl RebaseTrigger {
+    /// Whether any rebase is recommended or required.
+    pub fn needs_rebase(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Whether this trigger represents an immediate hard rebase.
+    pub fn is_hard(&self) -> bool {
+        matches!(
+            self,
+            Self::HardSecurityEjection
+                | Self::HardContextMargin
+                | Self::HardFileDiffDrift { .. }
+        )
+    }
+
+    /// Whether this trigger represents a free rebase (already invalidated or zero-cost).
+    pub fn is_free(&self) -> bool {
+        matches!(
+            self,
+            Self::FreeTtlExpired
+                | Self::FreeWake
+                | Self::FreeFocusSwitch
+                | Self::FreeModelSwitch
+                | Self::FreeClean
+        )
+    }
+}
+
+/// Snapshot of active Continuum state materialized into a provider-neutral [`PromptPlan`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MaterializeInput {
+    pub now_ms: u64,
+    pub last_turn_ms: Option<u64>,
+    pub target_model: ModelId,
+    pub last_model: Option<ModelId>,
+    pub supports_vision: bool,
+    pub budget_tokens: usize,
+    pub chars_per_token: f64,
+    pub frozen_tools: Vec<ToolDef>,
+    pub tier0_core: Vec<(String, String)>,
+    pub tier1_mounts: Vec<MountedShardView>,
+    pub tier1_stale_tokens: usize,
+    pub max_single_file_diffs: Option<(String, usize)>,
+    pub security_ejection_pending: bool,
+    pub wake_pending: bool,
+    pub focus_switched: bool,
+    pub clean_requested: bool,
+    pub tier2_exchanges: Vec<StreamExchange>,
+    pub unmount_tombstones: Vec<String>,
+    pub partial_gaps: Vec<String>,
+    pub absent_gaps: Vec<String>,
+}
+
+/// System prompt segment with optional KV-cache breakpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemBlock {
+    pub text: String,
+    pub cache_breakpoint: Option<CacheBreakpoint>,
+}
+
+/// Materialized prompt ready for dialect encoding and token/taint accounting.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PromptPlan {
+    pub tools: Vec<ToolDef>,
+    pub system_blocks: Vec<SystemBlock>,
+    pub messages: Vec<WireMessage>,
+    pub estimated_tokens: usize,
+    pub effective_taint: TaintLevel,
+    pub rebase_trigger: RebaseTrigger,
+    pub manifest: String,
+    pub bp1_active: bool,
+    pub bp2_active: bool,
+    pub bp3_message_index: Option<usize>,
+}
+
+/// Alias matching architectural naming (`Resolve` / `Materializer`).
+pub type Materializer = Resolve;
+
+struct MaterializedCore {
+    system_blocks: Vec<SystemBlock>,
+    messages: Vec<WireMessage>,
+    estimated_tokens: usize,
+    manifest: String,
+    tier1_msg_count: usize,
+    bp1_active: bool,
+    bp2_active: bool,
+}
+
+/// Cache-aware prompt materializer implementing Tier 0/1/2 layout and 3-trigger rebase policy.
+#[derive(Debug, Clone, Default)]
+pub struct Resolve {
+    policy: CachePolicy,
+}
+
+impl Resolve {
+    /// Construct a materializer governed by `policy`.
+    pub fn new(policy: CachePolicy) -> Self {
+        Self { policy }
+    }
+
+    /// Inspect the active [`CachePolicy`].
+    pub fn policy(&self) -> &CachePolicy {
+        &self.policy
+    }
+
+    /// Evaluate the 3-trigger rebase policy for `input` without mutating it.
+    pub fn evaluate_rebase(&self, input: &MaterializeInput) -> RebaseTrigger {
+        let cpt = sanitize_chars_per_token(input.chars_per_token);
+        let core = self
+            .build_materialized_core(input, cpt, false)
+            .expect("non-strict wire projection cannot fail");
+        self.evaluate_rebase_with_counts(input, core.estimated_tokens, cpt)
+    }
+
+    /// Project `input` into a cache-aware [`PromptPlan`].
+    pub fn materialize(&self, input: &MaterializeInput) -> Result<PromptPlan> {
+        let cpt = sanitize_chars_per_token(input.chars_per_token);
+        let mut core = self.build_materialized_core(input, cpt, true)?;
+
+        validate_wire_messages(&core.messages)?;
+
+        let tier2_msg_count = core.messages.len() - core.tier1_msg_count;
+        let bp3_message_index = if self.policy.supports_rolling_bp3 && tier2_msg_count >= 3 {
+            let idx = core.messages.len() - 2;
+            core.messages[idx].cache_breakpoint = Some(CacheBreakpoint::RollingTier2);
+            Some(idx)
+        } else {
+            None
+        };
+
+        let effective_taint = compute_materialized_taint(
+            &input.tier1_mounts,
+            &input.tier2_exchanges,
+            &core.messages[core.tier1_msg_count..],
+        );
+
+        let rebase_trigger = self.evaluate_rebase_with_counts(input, core.estimated_tokens, cpt);
+
+        Ok(PromptPlan {
+            tools: input.frozen_tools.clone(),
+            system_blocks: core.system_blocks,
+            messages: core.messages,
+            estimated_tokens: core.estimated_tokens,
+            effective_taint,
+            rebase_trigger,
+            manifest: core.manifest,
+            bp1_active: core.bp1_active,
+            bp2_active: core.bp2_active,
+            bp3_message_index,
+        })
+    }
+
+    fn build_materialized_core(
+        &self,
+        input: &MaterializeInput,
+        cpt: f64,
+        strict_wire: bool,
+    ) -> Result<MaterializedCore> {
+        let tier0_text = render_tier0(&input.tier0_core);
+        let tier0_tokens = estimate_tokens_str(&tier0_text, cpt);
+        let bp1_active = self.policy.supports_explicit_breakpoints
+            && !tier0_text.is_empty()
+            && tier0_tokens >= self.policy.min_tier0_tokens;
+        let system_blocks = if tier0_text.is_empty() {
+            Vec::new()
+        } else {
+            vec![SystemBlock {
+                text: tier0_text,
+                cache_breakpoint: bp1_active.then_some(CacheBreakpoint::Tier0),
+            }]
+        };
+
+        let mut messages = Vec::new();
+        let has_tier1 = !input.tier1_mounts.is_empty();
+        let tier1_text = render_tier1(&input.tier1_mounts);
+        let tier1_tokens = if has_tier1 {
+            estimate_tokens_str(&tier1_text, cpt)
+        } else {
+            0
+        };
+        let bp2_active = self.policy.supports_explicit_breakpoints
+            && has_tier1
+            && tier1_tokens >= self.policy.min_tier1_tokens;
+
+        if has_tier1 {
+            messages.push(WireMessage {
+                role: MessageRole::System,
+                blocks: vec![ContentBlock::Text { text: tier1_text }],
+                cache_breakpoint: bp2_active.then_some(CacheBreakpoint::Tier1),
+            });
+        }
+
+        let mut wire_opts = WireOptions::new(input.target_model.clone());
+        wire_opts.supports_vision = input.supports_vision;
+        wire_opts.max_recent_image_exchanges = DEFAULT_RECENT_IMAGE_EXCHANGES;
+
+        let tier2_msgs = if strict_wire {
+            project_exchanges(&input.tier2_exchanges, &wire_opts)?
+        } else {
+            project_exchanges(&input.tier2_exchanges, &wire_opts).unwrap_or_default()
+        };
+        messages.extend(tier2_msgs);
+
+        let manifest = render_manifest(&input.partial_gaps, &input.absent_gaps);
+        append_epoch_tail_notices(&mut messages, &input.unmount_tombstones, &manifest);
+
+        let tools_tokens: usize = input
+            .frozen_tools
+            .iter()
+            .map(|t| estimate_tool_tokens(t, cpt))
+            .sum();
+        let messages_tokens: usize = messages
+            .iter()
+            .map(|m| estimate_message_tokens(m, cpt))
+            .sum();
+        let estimated_tokens = tools_tokens + tier0_tokens + messages_tokens;
+
+        Ok(MaterializedCore {
+            system_blocks,
+            messages,
+            estimated_tokens,
+            manifest,
+            tier1_msg_count: usize::from(has_tier1),
+            bp1_active,
+            bp2_active,
+        })
+    }
+
+    /// Recover from a provider `413` / `ContextOverflow` error by recalibrating `chars_per_token`,
+    /// evicting oldest Tier 2 exchanges and unpinned non-essential Tier 1 entries down to fit
+    /// `input.budget_tokens`, and marking a hard rebase.
+    pub fn shrink_for_overflow(
+        &self,
+        input: &mut MaterializeInput,
+        actual_tokens: usize,
+        estimated_tokens: usize,
+    ) -> Result<PromptPlan> {
+        let old_cpt = sanitize_chars_per_token(input.chars_per_token);
+        let raw_new_cpt = if actual_tokens > 0 && estimated_tokens > 0 {
+            old_cpt * (estimated_tokens as f64 / actual_tokens as f64)
+        } else if actual_tokens > 0 {
+            MIN_CHARS_PER_TOKEN
+        } else {
+            old_cpt
+        };
+        let new_cpt = raw_new_cpt.clamp(MIN_CHARS_PER_TOKEN, MAX_CHARS_PER_TOKEN);
+        input.chars_per_token = new_cpt;
+
+        // If clamping at `MIN_CHARS_PER_TOKEN` capped the recalibration, preserve the residual
+        // under-estimation factor when checking whether we still risk overflowing the provider.
+        let clamp_residual_scale = if raw_new_cpt > 0.0 && new_cpt > raw_new_cpt {
+            new_cpt / raw_new_cpt
+        } else {
+            1.0
+        };
+
+        let mut plan = self.materialize(input)?;
+        let adjusted_need = |tokens: usize| -> usize {
+            ((tokens as f64) * clamp_residual_scale).ceil() as usize
+        };
+
+        // 1. Drop oldest Tier 2 exchanges (preserving the newest exchange when possible).
+        while adjusted_need(plan.estimated_tokens) > input.budget_tokens
+            && input.tier2_exchanges.len() > 1
+        {
+            input.tier2_exchanges.remove(0);
+            plan = self.materialize(input)?;
+        }
+
+        // 2. Hard rebase clears epoch-immutable Tier 2 tombstones and Tier 1 waste accounting.
+        if adjusted_need(plan.estimated_tokens) > input.budget_tokens
+            && (!input.unmount_tombstones.is_empty() || input.tier1_stale_tokens > 0)
+        {
+            input.unmount_tombstones.clear();
+            input.tier1_stale_tokens = 0;
+            plan = self.materialize(input)?;
+        }
+
+        // 3. Drop unpinned non-essential Tier 1 entries, then unpinned Tier 1 mounts.
+        while adjusted_need(plan.estimated_tokens) > input.budget_tokens
+            && drop_one_unpinned_tier1_entry(&mut input.tier1_mounts)
+        {
+            plan = self.materialize(input)?;
+        }
+
+        if adjusted_need(plan.estimated_tokens) > input.budget_tokens {
+            return Err(CoreError::BudgetExceeded {
+                needed: adjusted_need(plan.estimated_tokens),
+                budget: input.budget_tokens,
+            });
+        }
+
+        // Hard rebase clears stale waste and marks the plan with a hard trigger.
+        input.tier1_stale_tokens = 0;
+        if !plan.rebase_trigger.is_hard() {
+            plan.rebase_trigger = RebaseTrigger::HardContextMargin;
+        }
+        Ok(plan)
+    }
+
+    fn evaluate_rebase_with_counts(
+        &self,
+        input: &MaterializeInput,
+        estimated_tokens: usize,
+        cpt: f64,
+    ) -> RebaseTrigger {
+        // 1. Immediate Hard triggers.
+        if input.security_ejection_pending {
+            return RebaseTrigger::HardSecurityEjection;
+        }
+        if (estimated_tokens as u128) * 100 > (input.budget_tokens as u128) * 85 {
+            return RebaseTrigger::HardContextMargin;
+        }
+        if let Some((path, count)) = &input.max_single_file_diffs
+            && *count > self.policy.max_file_diffs_before_rebase
+        {
+            return RebaseTrigger::HardFileDiffDrift {
+                path: path.clone(),
+                count: *count,
+            };
+        }
+
+        // 2. Free triggers (already expired or explicitly reset).
+        if input.wake_pending {
+            return RebaseTrigger::FreeWake;
+        }
+        if input.clean_requested {
+            return RebaseTrigger::FreeClean;
+        }
+        if input.focus_switched {
+            return RebaseTrigger::FreeFocusSwitch;
+        }
+        if let Some(last_model) = &input.last_model
+            && last_model != &input.target_model
+        {
+            return RebaseTrigger::FreeModelSwitch;
+        }
+        if let Some(last_turn_ms) = input.last_turn_ms
+            && input.now_ms.saturating_sub(last_turn_ms) > self.policy.provider_ttl_ms
+        {
+            return RebaseTrigger::FreeTtlExpired;
+        }
+
+        // 3. Empirical hysteresis over Tier 1 stale/tombstoned waste.
+        let mut active_tier1_tokens = 0usize;
+        let mut stale_mount_tokens = 0usize;
+        for mount in &input.tier1_mounts {
+            let tokens = estimate_tokens_str(&render_mount(mount), cpt);
+            active_tier1_tokens += tokens;
+            if mount.stale {
+                stale_mount_tokens += tokens;
+            }
+        }
+        let total_stale = stale_mount_tokens + input.tier1_stale_tokens;
+        let total_tier1_footprint = active_tier1_tokens + input.tier1_stale_tokens;
+        if total_tier1_footprint > 0 {
+            let stale_ratio = total_stale as f64 / total_tier1_footprint as f64;
+            if stale_ratio >= self.policy.waste_rebase_ratio {
+                return RebaseTrigger::HysteresisWaste { stale_ratio };
+            }
+        }
+
+        RebaseTrigger::None
+    }
+}
+
+fn sanitize_chars_per_token(cpt: f64) -> f64 {
+    if cpt.is_finite() && cpt > 0.0 {
+        cpt.clamp(MIN_CHARS_PER_TOKEN, MAX_CHARS_PER_TOKEN)
+    } else {
+        4.0
+    }
+}
+
+fn ceil_tokens(chars: usize, chars_per_token: f64) -> usize {
+    if chars == 0 {
+        0
+    } else {
+        ((chars as f64) / chars_per_token).ceil() as usize
+    }
+}
+
+fn estimate_tokens_str(text: &str, chars_per_token: f64) -> usize {
+    ceil_tokens(text.chars().count(), chars_per_token)
+}
+
+fn estimate_image_tokens(img: &ImageAttachment) -> usize {
+    if img.width == 0 || img.height == 0 {
+        return 85;
+    }
+    let area = (img.width as usize).saturating_mul(img.height as usize);
+    (area / 750).clamp(85, 1600)
+}
+
+fn estimate_tool_tokens(tool: &ToolDef, chars_per_token: f64) -> usize {
+    let schema_str = tool.input_schema.to_string();
+    let total_chars = tool.name.chars().count()
+        + tool.description.chars().count()
+        + schema_str.chars().count();
+    ceil_tokens(total_chars, chars_per_token)
+}
+
+fn estimate_message_tokens(msg: &WireMessage, chars_per_token: f64) -> usize {
+    msg.blocks
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Text { text } => estimate_tokens_str(text, chars_per_token),
+            ContentBlock::Reasoning(blob) => estimate_tokens_str(&blob.payload, chars_per_token),
+            ContentBlock::ToolUse(call) => {
+                let args = call.arguments.to_string();
+                let chars = call.id.chars().count()
+                    + call.name.chars().count()
+                    + args.chars().count();
+                ceil_tokens(chars, chars_per_token)
+            }
+            ContentBlock::ToolResult(tr) => {
+                let chars = tr.tool_call_id.chars().count() + tr.content.chars().count();
+                ceil_tokens(chars, chars_per_token)
+            }
+            ContentBlock::Image(img) => estimate_image_tokens(img),
+        })
+        .sum()
+}
+
+fn render_tier0(core: &[(String, String)]) -> String {
+    let mut parts = Vec::new();
+    for (key, text) in core {
+        if key.is_empty() && text.is_empty() {
+            continue;
+        }
+        if key.is_empty() {
+            parts.push(text.clone());
+        } else {
+            parts.push(format!("[{key}]\n{text}"));
+        }
+    }
+    parts.join("\n\n")
+}
+
+fn render_mount(mount: &MountedShardView) -> String {
+    let mut out = format!(
+        "[mount:{} shard={} t={}]",
+        mount.mount_name,
+        mount.shard.slug(),
+        mount.pinned_time
+    );
+    for entry in &mount.entries {
+        let _ = write!(
+            out,
+            "\n- {} ({}): {}",
+            entry.key,
+            entry.prop.as_str(),
+            entry.content
+        );
+    }
+    out
+}
+
+fn render_tier1(mounts: &[MountedShardView]) -> String {
+    mounts
+        .iter()
+        .map(render_mount)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn render_manifest(partial_gaps: &[String], absent_gaps: &[String]) -> String {
+    if partial_gaps.is_empty() && absent_gaps.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec!["[manifest]".to_string()];
+    if !partial_gaps.is_empty() {
+        lines.push(format!("partial: {}", partial_gaps.join(", ")));
+    }
+    if !absent_gaps.is_empty() {
+        lines.push(format!("absent: {}", absent_gaps.join(", ")));
+    }
+    lines.join("\n")
+}
+
+fn append_epoch_tail_notices(
+    messages: &mut Vec<WireMessage>,
+    unmount_tombstones: &[String],
+    manifest: &str,
+) {
+    let mut extra_blocks = Vec::new();
+    for tomb in unmount_tombstones {
+        if !tomb.is_empty() {
+            extra_blocks.push(ContentBlock::Text {
+                text: format!("[unmount_tombstone] {tomb}"),
+            });
+        }
+    }
+    if !manifest.is_empty() {
+        extra_blocks.push(ContentBlock::Text {
+            text: manifest.to_string(),
+        });
+    }
+    if extra_blocks.is_empty() {
+        return;
+    }
+
+    match messages.last_mut() {
+        Some(last) if last.role == MessageRole::User => {
+            last.blocks.extend(extra_blocks);
+        }
+        _ => {
+            messages.push(WireMessage::new(MessageRole::User, extra_blocks));
+        }
+    }
+}
+
+fn compute_materialized_taint(
+    tier1_mounts: &[MountedShardView],
+    tier2_exchanges: &[StreamExchange],
+    tier2_messages: &[WireMessage],
+) -> TaintLevel {
+    let mut taint = TaintLevel::TrustedUser;
+    for mount in tier1_mounts {
+        taint = taint.join(mount.taint);
+    }
+    for exchange in tier2_exchanges {
+        taint = taint.join(exchange.taint);
+    }
+    for msg in tier2_messages {
+        for block in &msg.blocks {
+            if let ContentBlock::ToolResult(tr) = block {
+                taint = taint.join(tr.taint);
+            }
+        }
+    }
+    taint
+}
+
+fn drop_one_unpinned_tier1_entry(mounts: &mut Vec<MountedShardView>) -> bool {
+    let Some(idx) = mounts.iter().position(|m| !m.pinned) else {
+        return false;
+    };
+    if mounts[idx].entries.is_empty() {
+        mounts.remove(idx);
+        return true;
+    }
+    // Prefer dropping non-derived / bulky entries before summaries/maps/metadata.
+    let non_essential_pos = mounts[idx]
+        .entries
+        .iter()
+        .position(|e| !e.prop.is_derived() && e.prop != Prop::Meta);
+    let drop_pos = non_essential_pos.unwrap_or(0);
+    mounts[idx].entries.remove(drop_pos);
+    if mounts[idx].entries.is_empty() {
+        mounts.remove(idx);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::{
+        AssistantStep, InputSource, ProviderId, ShardEntry, ShardId, ToolCall, ToolResult,
+        TurnOutcome,
+    };
+
+    fn sonnet() -> ModelId {
+        ModelId::new(ProviderId::Anthropic, "claude-sonnet-4-6")
+    }
+
+    fn base_input() -> MaterializeInput {
+        MaterializeInput {
+            now_ms: 100_000,
+            last_turn_ms: Some(90_000),
+            target_model: sonnet(),
+            last_model: Some(sonnet()),
+            supports_vision: true,
+            budget_tokens: 100_000,
+            chars_per_token: 4.0,
+            frozen_tools: vec![ToolDef {
+                name: "bash".into(),
+                description: "run cmd".into(),
+                input_schema: serde_json::json!({"type": "object"}),
+            }],
+            tier0_core: vec![("identity".into(), "x".repeat(4_200))],
+            tier1_mounts: vec![MountedShardView {
+                mount_name: "repo".into(),
+                shard: ShardId::Project("abc".into()),
+                pinned_time: 5,
+                pinned: false,
+                taint: TaintLevel::LocalRepo,
+                stale: false,
+                entries: vec![ShardEntry {
+                    key: "notes/arch".into(),
+                    prop: Prop::Text,
+                    content: "y".repeat(4_200),
+                    blake3_hex: None,
+                }],
+            }],
+            tier1_stale_tokens: 0,
+            max_single_file_diffs: None,
+            security_ejection_pending: false,
+            wake_pending: false,
+            focus_switched: false,
+            clean_requested: false,
+            tier2_exchanges: Vec::new(),
+            unmount_tombstones: Vec::new(),
+            partial_gaps: Vec::new(),
+            absent_gaps: Vec::new(),
+        }
+    }
+
+    fn text_exchange(seq: u64, user: &str, assistant: Option<&str>, taint: TaintLevel) -> StreamExchange {
+        let mut steps = Vec::new();
+        if let Some(reply) = assistant {
+            steps.push(AssistantStep {
+                model: sonnet(),
+                blocks: vec![ContentBlock::Text {
+                    text: reply.to_string(),
+                }],
+                tool_results: Vec::new(),
+                post_tool_notices: Vec::new(),
+            });
+        }
+        StreamExchange {
+            seq,
+            source: InputSource::InteractiveUser,
+            user_text: user.to_string(),
+            pre_turn_context: None,
+            images: Vec::new(),
+            taint,
+            steps,
+            outcome: TurnOutcome::Completed,
+            timestamp_ms: 90_000 + seq,
+        }
+    }
+
+    #[test]
+    fn three_trigger_rebase_evaluator_covers_hard_free_and_hysteresis() {
+        let resolve = Resolve::default();
+
+        // Baseline: no rebase
+        let mut input = base_input();
+        assert_eq!(resolve.evaluate_rebase(&input), RebaseTrigger::None);
+
+        // Hysteresis waste below threshold -> None; above threshold (0.35) -> HysteresisWaste
+        input.tier1_stale_tokens = 200; // ~200 / (1060 + 200) < 0.35
+        assert_eq!(resolve.evaluate_rebase(&input), RebaseTrigger::None);
+        input.tier1_stale_tokens = 800; // ~800 / (1060 + 800) > 0.35
+        assert!(matches!(
+            resolve.evaluate_rebase(&input),
+            RebaseTrigger::HysteresisWaste { .. }
+        ));
+        input.tier1_stale_tokens = 0;
+
+        // Free triggers
+        input.last_turn_ms = Some(100_000);
+        input.now_ms = 500_000; // > 300_000 TTL
+        assert_eq!(resolve.evaluate_rebase(&input), RebaseTrigger::FreeTtlExpired);
+        input.now_ms = 110_000;
+
+        input.last_model = Some(ModelId::new(ProviderId::OpenAi, "gpt-5"));
+        assert_eq!(resolve.evaluate_rebase(&input), RebaseTrigger::FreeModelSwitch);
+        input.last_model = Some(sonnet());
+
+        input.focus_switched = true;
+        assert_eq!(resolve.evaluate_rebase(&input), RebaseTrigger::FreeFocusSwitch);
+        input.focus_switched = false;
+
+        input.clean_requested = true;
+        assert_eq!(resolve.evaluate_rebase(&input), RebaseTrigger::FreeClean);
+        input.clean_requested = false;
+
+        input.wake_pending = true;
+        assert_eq!(resolve.evaluate_rebase(&input), RebaseTrigger::FreeWake);
+        input.wake_pending = false;
+
+        // Hard triggers take precedence over free triggers
+        input.wake_pending = true;
+        input.max_single_file_diffs = Some(("src/lib.rs".into(), 6));
+        assert_eq!(
+            resolve.evaluate_rebase(&input),
+            RebaseTrigger::HardFileDiffDrift {
+                path: "src/lib.rs".into(),
+                count: 6
+            }
+        );
+
+        input.budget_tokens = 1000; // estimated > 85% of 1000
+        assert_eq!(resolve.evaluate_rebase(&input), RebaseTrigger::HardContextMargin);
+
+        input.security_ejection_pending = true;
+        assert_eq!(
+            resolve.evaluate_rebase(&input),
+            RebaseTrigger::HardSecurityEjection
+        );
+    }
+
+    #[test]
+    fn bp1_and_bp2_gate_on_min_tokens_and_capability() {
+        let resolve = Resolve::default();
+        let mut input = base_input();
+
+        // Below min_tier0_tokens (1024)
+        input.tier0_core = vec![("identity".into(), "short".into())];
+        let plan_small_t0 = resolve.materialize(&input).unwrap();
+        assert!(!plan_small_t0.bp1_active);
+        assert_eq!(plan_small_t0.system_blocks[0].cache_breakpoint, None);
+        assert!(plan_small_t0.bp2_active);
+        assert_eq!(
+            plan_small_t0.messages[0].cache_breakpoint,
+            Some(CacheBreakpoint::Tier1)
+        );
+
+        // Above min_tier0_tokens
+        input.tier0_core = vec![("identity".into(), "x".repeat(4_200))];
+        let plan_big_t0 = resolve.materialize(&input).unwrap();
+        assert!(plan_big_t0.bp1_active);
+        assert_eq!(
+            plan_big_t0.system_blocks[0].cache_breakpoint,
+            Some(CacheBreakpoint::Tier0)
+        );
+
+        // Disabled explicit breakpoints
+        let no_bp_resolve = Resolve::new(CachePolicy {
+            supports_explicit_breakpoints: false,
+            ..CachePolicy::default()
+        });
+        let plan_no_bp = no_bp_resolve.materialize(&input).unwrap();
+        assert!(!plan_no_bp.bp1_active);
+        assert!(!plan_no_bp.bp2_active);
+        assert_eq!(plan_no_bp.system_blocks[0].cache_breakpoint, None);
+        assert_eq!(plan_no_bp.messages[0].cache_breakpoint, None);
+    }
+
+    #[test]
+    fn rolling_bp3_and_epoch_prefix_stability_across_turns() {
+        let resolve = Resolve::default();
+        let mut input = base_input();
+
+        // Turn 1 in progress: [Tier1, U1] -> only 1 Tier 2 msg (<3), no BP 3
+        input
+            .tier2_exchanges
+            .push(text_exchange(1, "hello", None, TaintLevel::TrustedUser));
+        let p1 = resolve.materialize(&input).unwrap();
+        assert_eq!(p1.bp3_message_index, None);
+
+        // Turn 2 starts: [Tier1, U1, A1, U2] -> 3 Tier 2 msgs -> BP 3 on index 2 (A1)
+        input.tier2_exchanges[0] =
+            text_exchange(1, "hello", Some("hi there"), TaintLevel::TrustedUser);
+        input
+            .tier2_exchanges
+            .push(text_exchange(2, "next", None, TaintLevel::TrustedUser));
+        let p2 = resolve.materialize(&input).unwrap();
+        assert_eq!(p2.bp3_message_index, Some(2));
+        assert_eq!(
+            p2.messages[2].cache_breakpoint,
+            Some(CacheBreakpoint::RollingTier2)
+        );
+
+        // Turn 3 starts: [Tier1, U1, A1, U2, A2, U3] -> BP 3 rolls to index 4 (A2)
+        input.tier2_exchanges[1] =
+            text_exchange(2, "next", Some("done"), TaintLevel::TrustedUser);
+        input
+            .tier2_exchanges
+            .push(text_exchange(3, "third", None, TaintLevel::TrustedUser));
+        let p3 = resolve.materialize(&input).unwrap();
+        assert_eq!(p3.bp3_message_index, Some(4));
+        assert_eq!(
+            p3.messages[4].cache_breakpoint,
+            Some(CacheBreakpoint::RollingTier2)
+        );
+        assert_eq!(p3.messages[2].cache_breakpoint, None);
+
+        // Verify Tier 0, Tier 1, and Turn 1..=2 message payloads are byte-identical!
+        assert_eq!(
+            serde_json::to_vec(&p2.tools).unwrap(),
+            serde_json::to_vec(&p3.tools).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_vec(&p2.system_blocks).unwrap(),
+            serde_json::to_vec(&p3.system_blocks).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_vec(&p2.messages[0]).unwrap(),
+            serde_json::to_vec(&p3.messages[0]).unwrap()
+        );
+        for (m2, m3) in p2.messages[1..=3].iter().zip(&p3.messages[1..=3]) {
+            assert_eq!(m2.role, m3.role);
+            assert_eq!(
+                serde_json::to_vec(&m2.blocks).unwrap(),
+                serde_json::to_vec(&m3.blocks).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn effective_taint_is_scoped_strictly_to_materialized_tier1_and_tier2() {
+        let resolve = Resolve::default();
+        let mut input = base_input();
+        input.tier1_mounts[0].taint = TaintLevel::TrustedUser;
+        input.tier2_exchanges.push(StreamExchange {
+            seq: 1,
+            source: InputSource::InteractiveUser,
+            user_text: "fetch web".into(),
+            pre_turn_context: None,
+            images: Vec::new(),
+            taint: TaintLevel::TrustedUser,
+            steps: vec![AssistantStep {
+                model: sonnet(),
+                blocks: vec![ContentBlock::ToolUse(ToolCall {
+                    id: "t1".into(),
+                    name: "fetch".into(),
+                    arguments: serde_json::json!({}),
+                })],
+                tool_results: vec![ToolResult {
+                    tool_call_id: "t1".into(),
+                    content: "untrusted body".into(),
+                    is_error: false,
+                    taint: TaintLevel::UntrustedExternal,
+                }],
+                post_tool_notices: Vec::new(),
+            }],
+            outcome: TurnOutcome::Completed,
+            timestamp_ms: 91_000,
+        });
+
+        let p_tainted = resolve.materialize(&input).unwrap();
+        assert_eq!(p_tainted.effective_taint, TaintLevel::UntrustedExternal);
+
+        // Simulate `/clean` ejecting tainted Tier 2 exchange while History still has it elsewhere.
+        input.tier2_exchanges.clear();
+        let p_clean = resolve.materialize(&input).unwrap();
+        assert_eq!(p_clean.effective_taint, TaintLevel::TrustedUser);
+    }
+
+    #[test]
+    fn reactive_413_shrink_recalibrates_and_preserves_pinned_tier1() {
+        let resolve = Resolve::default();
+        let mut input = base_input();
+        input.tier0_core = vec![("identity".into(), "id".into())];
+        input.tier1_mounts = vec![
+            MountedShardView {
+                mount_name: "pinned_spec".into(),
+                shard: ShardId::Topic("core".into()),
+                pinned_time: 1,
+                pinned: true,
+                taint: TaintLevel::TrustedUser,
+                stale: false,
+                entries: vec![ShardEntry {
+                    key: "brief".into(),
+                    prop: Prop::Summary,
+                    content: "keep me".into(),
+                    blake3_hex: None,
+                }],
+            },
+            MountedShardView {
+                mount_name: "bulky_unpinned".into(),
+                shard: ShardId::Project("repo".into()),
+                pinned_time: 2,
+                pinned: false,
+                taint: TaintLevel::LocalRepo,
+                stale: false,
+                entries: vec![ShardEntry {
+                    key: "raw/log".into(),
+                    prop: Prop::Raw,
+                    content: "z".repeat(4_000),
+                    blake3_hex: None,
+                }],
+            },
+        ];
+        input.tier2_exchanges = vec![
+            text_exchange(1, &"old ".repeat(500), Some("ok"), TaintLevel::TrustedUser),
+            text_exchange(2, "current prompt", None, TaintLevel::TrustedUser),
+        ];
+
+        let initial = resolve.materialize(&input).unwrap();
+        // Set tight budget that forces recalibration + shrinking of oldest Tier 2 & unpinned Tier 1.
+        input.budget_tokens = 250;
+        let actual_tokens = initial.estimated_tokens * 2; // provider reports 2x token density
+
+        let recovered = resolve
+            .shrink_for_overflow(&mut input, actual_tokens, initial.estimated_tokens)
+            .unwrap();
+
+        assert!((input.chars_per_token - 2.0).abs() < 1e-6);
+        assert!(recovered.estimated_tokens <= input.budget_tokens);
+        assert!(recovered.rebase_trigger.is_hard());
+        assert_eq!(input.tier2_exchanges.len(), 1);
+        assert_eq!(input.tier2_exchanges[0].seq, 2);
+        // Pinned mount survives, bulky unpinned mount was evicted.
+        assert_eq!(input.tier1_mounts.len(), 1);
+        assert_eq!(input.tier1_mounts[0].mount_name, "pinned_spec");
+    }
+
+    #[test]
+    fn manifest_tombstones_stale_mount_hysteresis_and_clamp_bounds() {
+        let resolve = Resolve::default();
+        let mut input = base_input();
+        input.tier1_mounts[0].stale = true; // 100% of Tier 1 is stale
+        input.unmount_tombstones = vec!["unmounted topic:old".into()];
+        input.partial_gaps = vec!["src/big.rs (truncated)".into()];
+        input.absent_gaps = vec!["docs/missing.md".into()];
+        input.tier2_exchanges.push(text_exchange(
+            1,
+            "inspect",
+            None,
+            TaintLevel::TrustedUser,
+        ));
+
+        let plan = resolve.materialize(&input).unwrap();
+        assert!(matches!(
+            plan.rebase_trigger,
+            RebaseTrigger::HysteresisWaste { stale_ratio } if stale_ratio >= 0.99
+        ));
+        assert!(plan.manifest.contains("partial: src/big.rs (truncated)"));
+        assert!(plan.manifest.contains("absent: docs/missing.md"));
+        let last_msg = plan.messages.last().unwrap();
+        assert_eq!(last_msg.role, MessageRole::User);
+        assert!(last_msg.blocks.iter().any(|b| matches!(
+            b,
+            ContentBlock::Text { text } if text.contains("[unmount_tombstone] unmounted topic:old")
+        )));
+
+        // Verify chars_per_token clamps safely to [1.5, 6.0] and BudgetExceeded fires when pinned content overflows.
+        let mut tiny_budget = base_input();
+        tiny_budget.tier1_mounts[0].pinned = true;
+        tiny_budget.budget_tokens = 10;
+        let err = resolve
+            .shrink_for_overflow(&mut tiny_budget, 10_000, 1_000)
+            .unwrap_err();
+        assert!((tiny_budget.chars_per_token - 1.5).abs() < 1e-6);
+        assert!(matches!(err, CoreError::BudgetExceeded { .. }));
+    }
+}

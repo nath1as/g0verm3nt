@@ -1,0 +1,26 @@
+[package]
+name = "agd-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "agd CLI, headless infer endpoint, daemon control, and differential 3-lane terminal UI"
+
+[[bin]]
+name = "agd"
+path = "src/main.rs"
+
+[[bin]]
+name = "agathodaemond"
+path = "src/bin/agathodaemond.rs"
+
+[dependencies]
+clap.workspace = true
+agd-core.workspace = true
+agd-providers.workspace = true
+agd-runtime.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+toml.workspace = true
+tracing.workspace = true

@@ -1,0 +1,52 @@
+# Generic lifecycle hook runner configuration (HooksConfig)
+# Matches crates/agd-runtime/src/hooks.rs and agd-core/src/schema.rs exactly.
+
+max_stop_retries = 3
+max_pre_turn_context_bytes = 16384
+
+# Example active hook demonstrating Wake, PreTurn, Stop, PostYield, and Sleep
+# using `agd infer --no-hooks` to prevent recursion.
+[[hooks]]
+name = "workspace-context-injector"
+event = "wake"
+command = ["agd", "infer", "--no-hooks", "--model", "sonnet", "Summarize active git status and open todos for workspace initialization."]
+timeout_ms = 10000
+max_stdout_bytes = 65536
+max_taint = "untrusted_external"
+fail_closed = false
+
+[[hooks]]
+name = "security-taint-pre-turn"
+event = "pre_turn"
+command = ["python3", "-c", "import json, sys; req = json.load(sys.stdin); print(json.dumps({'additionalContext': 'Pre-turn audit check passed.'}))"]
+timeout_ms = 5000
+max_stdout_bytes = 16384
+max_taint = "trusted_user"
+fail_closed = false
+
+[[hooks]]
+name = "stop-quality-veto"
+event = "stop"
+command = ["python3", "-c", "import json, sys; req = json.load(sys.stdin); print(json.dumps({'decision': 'allow'}))"]
+timeout_ms = 5000
+max_stdout_bytes = 16384
+max_taint = "trusted_user"
+fail_closed = false
+
+[[hooks]]
+name = "post-yield-sync"
+event = "post_yield"
+command = ["echo", "turn completed successfully"]
+timeout_ms = 5000
+max_stdout_bytes = 4096
+max_taint = "trusted_user"
+fail_closed = false
+
+[[hooks]]
+name = "idle-sleep-cleanup"
+event = "sleep"
+command = ["echo", "daemon entering idle sleep"]
+timeout_ms = 5000
+max_stdout_bytes = 4096
+max_taint = "trusted_user"
+fail_closed = false

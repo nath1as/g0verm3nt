@@ -1,0 +1,1291 @@
+#![forbid(unsafe_code)]
+#![warn(clippy::all)]
+
+//! Sole synchronous `aexistence` (`cnt` → `aex`) storage adapter for `agathodaemon`.
+//!
+//! Isolates all `cnt` / `cnt-core` / `cnt-trace` imports behind [`agd_core::backend::ContinuumBackend`]
+//! so Wave 34–36 upstream updates (`ReadPresent`, `Stored` pre-write options, `cnt` → `aex` rename)
+//! touch only this crate.
+//!
+//! Key responsibilities (`ARCHITECTURE.md` §4):
+//! - Maps [`ShardId`] deterministically to 32-byte [`aex::HistoryId`] inside one `Store<StdDir>`.
+//! - Bounds open file descriptors (`6–8 + 3S` FDs per open `FileTrace`) via an LRU [`ShardPool`]
+//!   that keeps `ShardId::Continuum` resident and evicts idle child shards cleanly.
+//! - Applies `set_similar` (`text`, `summary`), `set_compressed` (`json`, `raw`), and
+//!   `enable_mapping()` on every open/reopen and immediately after entry 1 creates `FileTrace`.
+//! - Stores shard mounts both as native `aexistence` `LINK` facts (`Present::link_at`) under
+//!   `mounts/<name>/` and structured [`MountRecord`] metadata so composed views and Focus locks
+//!   stay synchronized across restarts.
+
+// Alias upstream crates here so Wave 36 (`cnt` -> `aex`) is a 3-line swap.
+use cnt as aex;
+use cnt::cnt_core as aex_core;
+use cnt::cnt_trace as aex_trace;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
+use aex::{Alone, Ask, Bound, ComputeOptions, Present, Request, Standing};
+use aex_core::{
+    Cut, Error as AexError, Expr, FactIn, HistoryId, Order, PropSet, Region, Trace, TraceRead,
+    ValueState,
+};
+use aex_trace::file::{Durability, FileTrace};
+use aex_trace::io::Dir;
+use aex_trace::io::std::StdDir;
+use aex_trace::store::{Shelf, Store, Stored};
+use agd_core::backend::{ContinuumBackend, FactStanding, MountRecord, StoredFact};
+use agd_core::schema::{CoreError, Prop, Result, ShardId};
+use serde::{Deserialize, Serialize};
+
+/// Subdirectory inside `<store_dir>` holding `STORE`, `STORE.lock`, and `h000001/` traces.
+const AEX_STORE_SUBDIR: &str = "aex";
+
+/// Writer holder tag recorded in `aexistence` lock metadata.
+const WRITER_HOLDER_NAME: &str = "agathodaemond";
+
+/// Internal property storing serialized [`MountRecord`] metadata alongside native `cnt/link` facts.
+const MOUNT_META_PROP: &[u8] = b"agd/mount_meta";
+
+/// Deterministic operator name for shard catalog derivations (`Present::compute_with`).
+const CATALOG_OP: &[u8] = b"agd/shard_catalog/v1";
+
+/// Key where the derived [`ShardCatalog`] JSON fact is stored inside each shard.
+const CATALOG_KEY: &str = "meta/catalog";
+
+/// Internal property storing the derived [`ShardCatalog`] JSON fact.
+const CATALOG_PROP: &[u8] = b"agd/catalog";
+
+/// Default maximum open `Present<Stored<StdDir>>` handles in [`ShardPool`].
+pub const DEFAULT_MAX_OPEN_SHARDS: usize = 32;
+
+/// User-visible property set excluding internal mount/link and derived catalog facts.
+fn user_props() -> PropSet {
+    PropSet::all_but(&[aex::LINK, MOUNT_META_PROP, CATALOG_PROP])
+}
+
+/// Deterministic summary catalog derived from a shard's active user facts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardCatalog {
+    /// Canonical shard slug (`ShardId::slug`).
+    pub shard: String,
+    /// Number of active user facts in the shard's `Present`.
+    pub fact_count: usize,
+    /// Total byte length across all active user fact values.
+    pub total_value_bytes: u64,
+    /// Fact counts grouped by top-level key prefix before `'/'` (or `"(root)"`).
+    pub prefix_counts: BTreeMap<String, usize>,
+}
+
+/// Result of running or reusing a shard catalog derivation via `Present::compute_with`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogComputeReport {
+    /// Derived (or reused) shard catalog.
+    pub catalog: ShardCatalog,
+    /// Whether `aexistence` reused an open execution instead of re-running the operator.
+    pub reused: bool,
+    /// Commit time of the derivation or reuse merge, or `None` when already up to date.
+    pub committed_time: Option<u64>,
+    /// Number of operator evaluations performed (`0` when reused).
+    pub runs: u32,
+}
+
+/// Tally of `aexistence` [`Standing`] classifications across a shard's active `Present`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardStandingReport {
+    /// Facts arisen without origin (base user facts).
+    pub given: usize,
+    /// Derived facts whose origin cut still matches the current `Present`.
+    pub current: usize,
+    /// Derived facts whose origin cut no longer matches the current `Present`.
+    pub stale: usize,
+    /// Derived facts whose openness cannot be decided across unreachable/pruned links.
+    pub unknown: usize,
+}
+
+impl ShardStandingReport {
+    /// Roll up per-fact standing counts into a coarse [`FactStanding`].
+    pub fn overall_standing(&self) -> FactStanding {
+        if self.stale > 0 {
+            FactStanding::Stale
+        } else if self.current > 0 {
+            FactStanding::Current
+        } else {
+            FactStanding::Given
+        }
+    }
+}
+
+/// Configuration for [`AexBackend`] and its [`ShardPool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AexConfig {
+    /// Maximum open `Present<Stored<StdDir>>` writers held simultaneously (`>= 2`).
+    pub max_open_shards: usize,
+    /// Whether to `sync()` the shard's `FileTrace` after each mutation.
+    pub sync_on_write: bool,
+}
+
+impl Default for AexConfig {
+    fn default() -> Self {
+        Self {
+            max_open_shards: DEFAULT_MAX_OPEN_SHARDS,
+            sync_on_write: true,
+        }
+    }
+}
+
+/// Deterministic 32-byte [`HistoryId`] for a canonical [`ShardId`].
+pub fn shard_history_id(shard: &ShardId) -> HistoryId {
+    let tag = format!("agathodaemon/shard/v1:{}", shard.slug());
+    HistoryId(*blake3::hash(tag.as_bytes()).as_bytes())
+}
+
+fn map_aex_err(context: &str, err: AexError) -> CoreError {
+    CoreError::Backend(format!("{context}: {err:?}"))
+}
+
+/// Retry transient `AexError::Invalid("locked")` that can occur on POSIX when a sibling thread
+/// calls `fork()` in the microsecond window between `Stored::files()` dropping its creation lock
+/// and `FileTrace::create_as` re-acquiring `LOCK` before the forked child finishes `execve`.
+fn retry_transient_lock<T>(mut op: impl FnMut() -> aex_core::Result<T>) -> aex_core::Result<T> {
+    let mut tries = 0u32;
+    loop {
+        match op() {
+            Err(AexError::Invalid("locked")) if tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1 << tries.min(5)));
+            }
+            other => return other,
+        }
+    }
+}
+
+fn prop_from_bytes(raw: &[u8]) -> Prop {
+    match std::str::from_utf8(raw).unwrap_or("") {
+        "text" => Prop::Text,
+        "json" => Prop::Json,
+        "raw" => Prop::Raw,
+        "summary" => Prop::Summary,
+        "map" => Prop::Map,
+        "meta" => Prop::Meta,
+        "link" => Prop::Link,
+        other => Prop::Custom(other.to_string()),
+    }
+}
+
+fn mount_link_key(mount_name: &str) -> String {
+    format!("mounts/{mount_name}/")
+}
+
+fn mount_meta_key(mount_name: &str) -> String {
+    format!("mounts/{mount_name}")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedMountMeta {
+    mount_name: String,
+    target: ShardId,
+    pinned_time: u64,
+    pinned: bool,
+}
+
+impl From<&MountRecord> for PersistedMountMeta {
+    fn from(m: &MountRecord) -> Self {
+        Self {
+            mount_name: m.mount_name.clone(),
+            target: m.target.clone(),
+            pinned_time: m.pinned_time,
+            pinned: m.pinned,
+        }
+    }
+}
+
+impl From<PersistedMountMeta> for MountRecord {
+    fn from(m: PersistedMountMeta) -> Self {
+        Self {
+            mount_name: m.mount_name,
+            target: m.target,
+            pinned_time: m.pinned_time,
+            pinned: m.pinned,
+        }
+    }
+}
+
+/// Apply `agathodaemon` storage policies (`set_similar`, `set_compressed`, `enable_mapping`)
+/// whenever a `FileTrace` is initialized or reopened by [`ShardPool`].
+fn configure_file_trace(ft: &mut FileTrace<<StdDir as Shelf>::Sub>, sync_on_write: bool) {
+    ft.set_similar(b"text", true);
+    ft.set_similar(b"summary", true);
+    ft.set_compressed(b"json", true);
+    ft.set_compressed(b"raw", true);
+    ft.set_durability(if sync_on_write {
+        Durability::EveryChange
+    } else {
+        Durability::Os
+    });
+    let _ = ft.enable_mapping();
+}
+
+struct PooledShard {
+    present: Present<Stored<StdDir>>,
+    last_used_tick: u64,
+}
+
+/// LRU pool of open `Present<Stored<StdDir>>` handles bounding open file descriptors.
+struct ShardPool {
+    store: Store<StdDir>,
+    config: AexConfig,
+    tick: u64,
+    open: BTreeMap<ShardId, PooledShard>,
+    evictions: u64,
+}
+
+impl ShardPool {
+    fn new(store: Store<StdDir>, mut config: AexConfig) -> Self {
+        config.max_open_shards = config.max_open_shards.max(2);
+        Self {
+            store,
+            config,
+            tick: 0,
+            open: BTreeMap::new(),
+            evictions: 0,
+        }
+    }
+
+    fn has_persisted_history(&self, id: HistoryId) -> Result<bool> {
+        let all = self
+            .store
+            .histories()
+            .map_err(|e| map_aex_err("Store::histories", e))?;
+        Ok(all.contains(&id))
+    }
+
+    fn evict_one_if_needed(&mut self) {
+        if self.open.len() < self.config.max_open_shards {
+            return;
+        }
+        // Prefer evicting the least-recently-used non-Continuum shard so root stays hot.
+        let candidate = self
+            .open
+            .iter()
+            .filter(|(shard, _)| **shard != ShardId::Continuum)
+            .min_by_key(|(_, entry)| entry.last_used_tick)
+            .map(|(shard, _)| shard.clone())
+            .or_else(|| {
+                self.open
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used_tick)
+                    .map(|(shard, _)| shard.clone())
+            });
+
+        if let Some(victim_shard) = candidate
+            && let Some(mut victim) = self.open.remove(&victim_shard)
+        {
+            let _ = victim.present.trace_mut().sync();
+            self.evictions = self.evictions.saturating_add(1);
+        }
+    }
+
+    /// Borrow an open `Present` only if the shard is already open or exists on disk in `STORE`.
+    /// Never allocates or opens handles for untouched empty shards on read paths.
+    fn get_existing_mut(&mut self, shard: &ShardId) -> Result<Option<&mut Present<Stored<StdDir>>>> {
+        if !self.open.contains_key(shard) {
+            let hid = shard_history_id(shard);
+            if !self.has_persisted_history(hid)? {
+                return Ok(None);
+            }
+            self.open_into_pool(shard.clone(), hid)?;
+        }
+        self.tick = self.tick.saturating_add(1);
+        let tick = self.tick;
+        let entry = self.open.get_mut(shard).expect("just opened shard");
+        entry.last_used_tick = tick;
+        Ok(Some(&mut entry.present))
+    }
+
+    /// Borrow or create an open `Present` for write paths.
+    fn get_or_open_mut(&mut self, shard: &ShardId) -> Result<&mut Present<Stored<StdDir>>> {
+        if !self.open.contains_key(shard) {
+            let hid = shard_history_id(shard);
+            self.open_into_pool(shard.clone(), hid)?;
+        }
+        self.tick = self.tick.saturating_add(1);
+        let tick = self.tick;
+        let entry = self.open.get_mut(shard).expect("just opened shard");
+        entry.last_used_tick = tick;
+        Ok(&mut entry.present)
+    }
+
+    fn open_into_pool(&mut self, shard: ShardId, hid: HistoryId) -> Result<()> {
+        self.evict_one_if_needed();
+        let mut stored = retry_transient_lock(|| self.store.writer(hid, Some(WRITER_HOLDER_NAME)))
+            .map_err(|e| map_aex_err(&format!("Store::writer({})", shard.slug()), e))?;
+        if let Some(ft) = stored.trace_mut() {
+            configure_file_trace(ft, self.config.sync_on_write);
+        }
+        let present = Present::open(stored)
+            .map_err(|e| map_aex_err(&format!("Present::open({})", shard.slug()), e))?;
+        self.tick = self.tick.saturating_add(1);
+        self.open.insert(
+            shard,
+            PooledShard {
+                present,
+                last_used_tick: self.tick,
+            },
+        );
+        Ok(())
+    }
+
+    fn flush_all(&mut self) -> Result<()> {
+        for (shard, entry) in &mut self.open {
+            entry
+                .present
+                .trace_mut()
+                .sync()
+                .map_err(|e| map_aex_err(&format!("Stored::sync({})", shard.slug()), e))?;
+        }
+        self.store
+            .dir()
+            .sync()
+            .map_err(|e| map_aex_err("StdDir::sync", e))?;
+        Ok(())
+    }
+}
+
+/// Native `aexistence`-backed [`ContinuumBackend`] over `Store<StdDir>` and an LRU [`ShardPool`].
+pub struct AexBackend {
+    store_dir: PathBuf,
+    aex_dir: PathBuf,
+    config: AexConfig,
+    pool: Mutex<ShardPool>,
+}
+
+impl std::fmt::Debug for AexBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (open_len, evictions) = self
+            .pool
+            .lock()
+            .map(|g| (g.open.len(), g.evictions))
+            .unwrap_or((0, 0));
+        f.debug_struct("AexBackend")
+            .field("store_dir", &self.store_dir)
+            .field("aex_dir", &self.aex_dir)
+            .field("config", &self.config)
+            .field("open_shards", &open_len)
+            .field("evictions", &evictions)
+            .finish()
+    }
+}
+
+impl AexBackend {
+    /// Open or initialize an `aexistence` store under `<store_dir>/aex` with default [`AexConfig`].
+    pub fn open(store_dir: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_config(store_dir, AexConfig::default())
+    }
+
+    /// Open or initialize an `aexistence` store under `<store_dir>/aex` with custom [`AexConfig`].
+    pub fn open_with_config(store_dir: impl AsRef<Path>, config: AexConfig) -> Result<Self> {
+        let store_dir = store_dir.as_ref().to_path_buf();
+        let aex_dir = store_dir.join(AEX_STORE_SUBDIR);
+        fs::create_dir_all(&aex_dir).map_err(|e| {
+            CoreError::Backend(format!(
+                "failed to create store directory '{}': {e}",
+                aex_dir.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                CoreError::Backend(format!(
+                    "failed to set 0700 permissions on '{}': {e}",
+                    store_dir.display()
+                ))
+            })?;
+            fs::set_permissions(&aex_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                CoreError::Backend(format!(
+                    "failed to set 0700 permissions on '{}': {e}",
+                    aex_dir.display()
+                ))
+            })?;
+        }
+
+        let store = Store::open(StdDir::new(&aex_dir))
+            .map_err(|e| map_aex_err("Store::open", e))?;
+        Ok(Self {
+            store_dir,
+            aex_dir,
+            config,
+            pool: Mutex::new(ShardPool::new(store, config)),
+        })
+    }
+
+    /// Top-level daemon store directory.
+    pub fn store_dir(&self) -> &Path {
+        &self.store_dir
+    }
+
+    /// Inner `Store<StdDir>` directory (`<store_dir>/aex`).
+    pub fn aex_dir(&self) -> &Path {
+        &self.aex_dir
+    }
+
+    /// Number of currently open `Present<Stored<StdDir>>` handles in the pool.
+    pub fn open_shard_count(&self) -> usize {
+        self.pool.lock().unwrap_or_else(|e| e.into_inner()).open.len()
+    }
+
+    /// Total number of LRU handle evictions performed since open.
+    pub fn eviction_count(&self) -> u64 {
+        self.pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .evictions
+    }
+
+    /// Sync all open shard traces and the store directory.
+    pub fn flush(&self) -> Result<()> {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        guard.flush_all()
+    }
+
+    /// Read raw value bytes at `(time, key, prop)` directly from `History` (even after `eject`
+    /// removed the point from active `Present`), proving lossless `History` retention.
+    pub fn read_history_value(
+        &self,
+        shard: &ShardId,
+        time: u64,
+        key: &str,
+        prop: &Prop,
+    ) -> Result<Option<Vec<u8>>> {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(present) = guard.get_existing_mut(shard)? else {
+            return Ok(None);
+        };
+        if time == 0 || time > present.len() {
+            return Ok(None);
+        }
+        match present
+            .trace()
+            .value(time, key.as_bytes(), prop.as_str().as_bytes())
+        {
+            Ok(bytes) => Ok(Some(bytes.into_owned())),
+            Err(AexError::Invalid(_) | AexError::Absent) => Ok(None),
+            Err(err) => Err(map_aex_err("TraceRead::value", err)),
+        }
+    }
+
+    /// Inspect native `aexistence` `cnt/link` `LINK` facts currently active on `parent`.
+    pub fn native_links(&self, parent: &ShardId) -> Result<Vec<(String, [u8; 32], u64)>> {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(present) = guard.get_existing_mut(parent)? else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        present
+            .links(&Region::prefix(b"mounts/"), &mut |key_bytes, link| {
+                let key_str = String::from_utf8_lossy(key_bytes).into_owned();
+                out.push((key_str, link.history.0, link.time));
+                ControlFlow::Continue(())
+            })
+            .map_err(|e| map_aex_err("Present::links", e))?;
+        Ok(out)
+    }
+
+    fn read_shard_catalog(present: &Present<Stored<StdDir>>) -> Result<Option<ShardCatalog>> {
+        if present.len() == 0 {
+            return Ok(None);
+        }
+        let mut matched: Option<(aex_core::ValueLoc, u64)> = None;
+        present
+            .latest(
+                &Region::point(CATALOG_KEY.as_bytes()),
+                &PropSet::only(&[CATALOG_PROP]),
+                &mut |row| {
+                    if row.state == ValueState::Kept {
+                        matched = Some((row.loc, row.len));
+                    }
+                    ControlFlow::Break(())
+                },
+            )
+            .map_err(|e| map_aex_err("Present::latest(catalog)", e))?;
+        let Some((loc, len)) = matched else {
+            return Ok(None);
+        };
+        let bytes = present
+            .trace()
+            .value_at(loc, len)
+            .map_err(|e| map_aex_err("TraceRead::value_at(catalog)", e))?;
+        let catalog: ShardCatalog = serde_json::from_slice(&bytes)?;
+        Ok(Some(catalog))
+    }
+
+    /// Read the currently stored derived [`ShardCatalog`] for `shard`, if computed.
+    pub fn get_shard_catalog(&self, shard: &ShardId) -> Result<Option<ShardCatalog>> {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(present) = guard.get_existing_mut(shard)? else {
+            return Ok(None);
+        };
+        Self::read_shard_catalog(present)
+    }
+
+    /// Derive or reuse the deterministic [`ShardCatalog`] for `shard` via `Present::compute_with`.
+    pub fn compute_shard_catalog(&mut self, shard: &ShardId) -> Result<CatalogComputeReport> {
+        let sync_on_write = self.config.sync_on_write;
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let present = guard.get_or_open_mut(shard)?;
+        let was_empty = present.trace().trace().is_none();
+        let computed = retry_transient_lock(|| {
+            present.compute_with(
+                CATALOG_OP,
+                shard.slug().as_bytes(),
+                &ComputeOptions {
+                    reach: &[],
+                    in_place: true,
+                    tries: 3,
+                },
+                &Alone,
+                &|arg: &[u8], ask: &mut dyn Ask| {
+                    let found = ask.found(&Region::full(), &user_props())?;
+                    let fact_count = found.len();
+                    let total_value_bytes: u64 = found.iter().map(|f| f.len).sum();
+                    let mut prefix_counts: BTreeMap<String, usize> = BTreeMap::new();
+                    for f in &found {
+                        let key_str = std::str::from_utf8(&f.key).unwrap_or("");
+                        let prefix = key_str.split_once('/').map_or("(root)", |(head, _)| head);
+                        *prefix_counts.entry(prefix.to_string()).or_insert(0) += 1;
+                    }
+                    let catalog = ShardCatalog {
+                        shard: String::from_utf8_lossy(arg).into_owned(),
+                        fact_count,
+                        total_value_bytes,
+                        prefix_counts,
+                    };
+                    let json_bytes = serde_json::to_vec(&catalog)
+                        .map_err(|_| AexError::Invalid("failed to serialize shard catalog"))?;
+                    Ok(vec![(
+                        CATALOG_KEY.as_bytes().to_vec(),
+                        CATALOG_PROP.to_vec(),
+                        json_bytes,
+                    )])
+                },
+            )
+        })
+        .map_err(|e| map_aex_err("Present::compute_with(catalog)", e))?;
+        Self::finish_write(present, was_empty, sync_on_write)?;
+        let catalog = Self::read_shard_catalog(present)?.ok_or_else(|| {
+            CoreError::Backend(format!(
+                "derived shard catalog missing after compute on '{}'",
+                shard.slug()
+            ))
+        })?;
+        Ok(CatalogComputeReport {
+            catalog,
+            reused: computed.reused,
+            committed_time: computed.time,
+            runs: computed.runs,
+        })
+    }
+
+    /// Tally native `aexistence` [`Standing`] (`Given` / `Current` / `Stale` / `Unknown`)
+    /// across all active user and derived catalog facts in `shard`.
+    pub fn shard_standing(&self, shard: &ShardId) -> Result<ShardStandingReport> {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(present) = guard.get_existing_mut(shard)? else {
+            return Ok(ShardStandingReport::default());
+        };
+        if present.len() == 0 {
+            return Ok(ShardStandingReport::default());
+        }
+        let mut report = ShardStandingReport::default();
+        present
+            .standing(present.present(), &Alone, &mut |_h, row, standing| {
+                if row.prop == aex::LINK || row.prop == MOUNT_META_PROP {
+                    return ControlFlow::Continue(());
+                }
+                match standing {
+                    Standing::Given => report.given += 1,
+                    Standing::Current => report.current += 1,
+                    Standing::Stale => report.stale += 1,
+                    Standing::Unknown => report.unknown += 1,
+                }
+                ControlFlow::Continue(())
+            })
+            .map_err(|e| map_aex_err("Present::standing", e))?;
+        Ok(report)
+    }
+
+    fn finish_write(
+        present: &mut Present<Stored<StdDir>>,
+        was_empty: bool,
+        sync_on_write: bool,
+    ) -> Result<()> {
+        if was_empty && let Some(ft) = present.trace_mut().trace_mut() {
+            configure_file_trace(ft, sync_on_write);
+        }
+        if sync_on_write {
+            present
+                .trace_mut()
+                .sync()
+                .map_err(|e| map_aex_err("Stored::sync", e))?;
+        }
+        Ok(())
+    }
+}
+
+impl ContinuumBackend for AexBackend {
+    fn head_time(&self, shard: &ShardId) -> Result<u64> {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(present) = guard.get_existing_mut(shard)? else {
+            return Ok(0);
+        };
+        Ok(present.len())
+    }
+
+    fn put_in_place(
+        &mut self,
+        shard: &ShardId,
+        key: &str,
+        prop: Prop,
+        value: &[u8],
+    ) -> Result<u64> {
+        let sync_on_write = self.config.sync_on_write;
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let present = guard.get_or_open_mut(shard)?;
+        let was_empty = present.trace().trace().is_none();
+        let prop_str = prop.as_str();
+        let time = retry_transient_lock(|| {
+            present.arise_in_place(&[FactIn {
+                key: key.as_bytes(),
+                prop: prop_str.as_bytes(),
+                value,
+            }])
+        })
+        .map_err(|e| map_aex_err("Present::arise_in_place", e))?;
+        Self::finish_write(present, was_empty, sync_on_write)?;
+        Ok(time)
+    }
+
+    fn append(&mut self, shard: &ShardId, key: &str, prop: Prop, value: &[u8]) -> Result<u64> {
+        let sync_on_write = self.config.sync_on_write;
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let present = guard.get_or_open_mut(shard)?;
+        let was_empty = present.trace().trace().is_none();
+        let prop_str = prop.as_str();
+        let time = retry_transient_lock(|| {
+            present.arise(&[FactIn {
+                key: key.as_bytes(),
+                prop: prop_str.as_bytes(),
+                value,
+            }])
+        })
+        .map_err(|e| map_aex_err("Present::arise", e))?;
+        Self::finish_write(present, was_empty, sync_on_write)?;
+        Ok(time)
+    }
+
+    fn eject(&mut self, shard: &ShardId, key: &str, prop: &Prop) -> Result<u64> {
+        let sync_on_write = self.config.sync_on_write;
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(present) = guard.get_existing_mut(shard)? else {
+            return Ok(0);
+        };
+        let len = present.len();
+        if len == 0 {
+            return Ok(0);
+        }
+        let prop_str = prop.as_str();
+        let Some(cut) = Cut::single(
+            PropSet::only(&[prop_str.as_bytes()]),
+            Region::point(key.as_bytes()),
+        ) else {
+            return Ok(len);
+        };
+        let form = Expr::Within(Box::new(Expr::Now(present.id(), len)), cut);
+        let time = present
+            .eject(&form, &Alone)
+            .map_err(|e| map_aex_err("Present::eject", e))?;
+        Self::finish_write(present, false, sync_on_write)?;
+        Ok(time)
+    }
+
+    fn get(&self, shard: &ShardId, key: &str, prop: &Prop) -> Result<Option<StoredFact>> {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(present) = guard.get_existing_mut(shard)? else {
+            return Ok(None);
+        };
+        if present.len() == 0 {
+            return Ok(None);
+        }
+        let prop_str = prop.as_str();
+        let mut matched: Option<(u64, [u8; 32], u64, aex_core::ValueLoc)> = None;
+        present
+            .latest(
+                &Region::point(key.as_bytes()),
+                &PropSet::only(&[prop_str.as_bytes()]),
+                &mut |row| {
+                    if row.state == ValueState::Kept {
+                        matched = Some((row.time, row.hash.0, row.len, row.loc));
+                    }
+                    ControlFlow::Break(())
+                },
+            )
+            .map_err(|e| map_aex_err("Present::latest", e))?;
+
+        let Some((time, hash_bytes, len, loc)) = matched else {
+            return Ok(None);
+        };
+        let value = present
+            .trace()
+            .value_at(loc, len)
+            .map_err(|e| map_aex_err("TraceRead::value_at", e))?
+            .into_owned();
+        let blake3_hex = blake3::Hash::from_bytes(hash_bytes).to_hex().to_string();
+        Ok(Some(StoredFact {
+            shard: shard.clone(),
+            time,
+            key: key.to_string(),
+            prop: prop.clone(),
+            value,
+            blake3_hex,
+        }))
+    }
+
+    fn list_prefix(
+        &self,
+        shard: &ShardId,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<StoredFact>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(present) = guard.get_existing_mut(shard)? else {
+            return Ok(Vec::new());
+        };
+        let len = present.len();
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let region = if prefix.is_empty() {
+            Region::full()
+        } else {
+            Region::prefix(prefix.as_bytes())
+        };
+        if region.is_empty() {
+            return Ok(Vec::new());
+        }
+        let props = user_props();
+        let Some(cut) = Cut::single(props, region) else {
+            return Ok(Vec::new());
+        };
+        let req = Request {
+            form: Some(Expr::Within(Box::new(Expr::Now(present.id(), len)), cut)),
+            bound: Bound {
+                max_facts: u64::MAX,
+                max_bytes: u64::MAX,
+            },
+            order: Order::TimeAsc,
+            ground: None,
+            values: true,
+        };
+        let ans = present
+            .request(&req, &Alone)
+            .map_err(|e| map_aex_err("Present::request(list_prefix)", e))?;
+
+        let mut facts: Vec<StoredFact> = ans
+            .rows
+            .into_iter()
+            .filter_map(|row| {
+                let value = row.value?.into_owned();
+                let key = std::str::from_utf8(row.key.as_bytes()).ok()?.to_string();
+                let prop = prop_from_bytes(row.prop.as_bytes());
+                let blake3_hex = blake3::Hash::from_bytes(row.hash.0).to_hex().to_string();
+                Some(StoredFact {
+                    shard: shard.clone(),
+                    time: row.time,
+                    key,
+                    prop,
+                    value,
+                    blake3_hex,
+                })
+            })
+            .collect();
+
+        facts.sort_by(|a, b| {
+            a.key
+                .cmp(&b.key)
+                .then_with(|| a.prop.cmp(&b.prop))
+                .then_with(|| a.time.cmp(&b.time))
+        });
+        facts.truncate(limit);
+        Ok(facts)
+    }
+
+    fn list_prefix_rev(
+        &self,
+        shard: &ShardId,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<StoredFact>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(present) = guard.get_existing_mut(shard)? else {
+            return Ok(Vec::new());
+        };
+        let len = present.len();
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let region = if prefix.is_empty() {
+            Region::full()
+        } else {
+            Region::prefix(prefix.as_bytes())
+        };
+        if region.is_empty() {
+            return Ok(Vec::new());
+        }
+        let props = user_props();
+        let Some(cut) = Cut::single(props, region) else {
+            return Ok(Vec::new());
+        };
+        // O(limit) reverse-time tail scan directly over `Present` (`Order::TimeDesc`).
+        let max_facts = u64::try_from(limit).unwrap_or(u64::MAX);
+        let req = Request {
+            form: Some(Expr::Within(Box::new(Expr::Now(present.id(), len)), cut)),
+            bound: Bound {
+                max_facts,
+                max_bytes: u64::MAX,
+            },
+            order: Order::TimeDesc,
+            ground: None,
+            values: true,
+        };
+        let ans = present
+            .request(&req, &Alone)
+            .map_err(|e| map_aex_err("Present::request(list_prefix_rev)", e))?;
+
+        let mut facts: Vec<StoredFact> = ans
+            .rows
+            .into_iter()
+            .filter_map(|row| {
+                let value = row.value?.into_owned();
+                let key = std::str::from_utf8(row.key.as_bytes()).ok()?.to_string();
+                let prop = prop_from_bytes(row.prop.as_bytes());
+                let blake3_hex = blake3::Hash::from_bytes(row.hash.0).to_hex().to_string();
+                Some(StoredFact {
+                    shard: shard.clone(),
+                    time: row.time,
+                    key,
+                    prop,
+                    value,
+                    blake3_hex,
+                })
+            })
+            .collect();
+
+        facts.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| b.key.cmp(&a.key)));
+        facts.truncate(limit);
+        Ok(facts)
+    }
+
+    fn mount(
+        &mut self,
+        parent: &ShardId,
+        mount_name: &str,
+        target: &ShardId,
+        pinned_time: u64,
+        pinned: bool,
+    ) -> Result<u64> {
+        let target_head = self.head_time(target)?;
+        if pinned_time > target_head {
+            return Err(CoreError::Backend(format!(
+                "cannot pin mount '{mount_name}' at time {pinned_time} > head {target_head}"
+            )));
+        }
+
+        let target_hid = shard_history_id(target);
+        let link_key = mount_link_key(mount_name);
+        let meta_key = mount_meta_key(mount_name);
+        let meta_bytes = serde_json::to_vec(&PersistedMountMeta {
+            mount_name: mount_name.to_string(),
+            target: target.clone(),
+            pinned_time,
+            pinned,
+        })?;
+
+        let sync_on_write = self.config.sync_on_write;
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let present = guard.get_or_open_mut(parent)?;
+        let was_empty = present.trace().trace().is_none();
+
+        // 1. Native `aexistence` LINK fact (`Present::link_at`) so `Present::view` & `Present::links` work.
+        retry_transient_lock(|| present.link_at(link_key.as_bytes(), target_hid, pinned_time))
+            .map_err(|e| map_aex_err("Present::link_at", e))?;
+        if was_empty && let Some(ft) = present.trace_mut().trace_mut() {
+            configure_file_trace(ft, sync_on_write);
+        }
+
+        // 2. Structured MountRecord metadata (`MOUNT_META_PROP`) for O(mounts) reconstruction & Focus locks.
+        let time = present
+            .arise_in_place(&[FactIn {
+                key: meta_key.as_bytes(),
+                prop: MOUNT_META_PROP,
+                value: &meta_bytes,
+            }])
+            .map_err(|e| map_aex_err("Present::arise_in_place(mount_meta)", e))?;
+        Self::finish_write(present, false, sync_on_write)?;
+        Ok(time)
+    }
+
+    fn unmount(&mut self, parent: &ShardId, mount_name: &str) -> Result<u64> {
+        let sync_on_write = self.config.sync_on_write;
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(present) = guard.get_existing_mut(parent)? else {
+            return Ok(0);
+        };
+        let len = present.len();
+        if len == 0 {
+            return Ok(0);
+        }
+        let link_key = mount_link_key(mount_name);
+        let meta_key = mount_meta_key(mount_name);
+        let Some(cut) = Cut::of(&[
+            (
+                PropSet::only(&[aex::LINK]),
+                Region::point(link_key.as_bytes()),
+            ),
+            (
+                PropSet::only(&[MOUNT_META_PROP]),
+                Region::point(meta_key.as_bytes()),
+            ),
+        ]) else {
+            return Ok(len);
+        };
+        let form = Expr::Within(Box::new(Expr::Now(present.id(), len)), cut);
+        let time = present
+            .eject(&form, &Alone)
+            .map_err(|e| map_aex_err("Present::eject(unmount)", e))?;
+        Self::finish_write(present, false, sync_on_write)?;
+        Ok(time)
+    }
+
+    fn refresh_mount(&mut self, parent: &ShardId, mount_name: &str) -> Result<u64> {
+        let existing = self
+            .mounts(parent)?
+            .into_iter()
+            .find(|m| m.mount_name == mount_name)
+            .ok_or_else(|| CoreError::Backend(format!("mount '{mount_name}' not found")))?;
+        let head = self.head_time(&existing.target)?;
+        self.mount(parent, mount_name, &existing.target, head, existing.pinned)
+    }
+
+    fn mounts(&self, parent: &ShardId) -> Result<Vec<MountRecord>> {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(present) = guard.get_existing_mut(parent)? else {
+            return Ok(Vec::new());
+        };
+        if present.len() == 0 {
+            return Ok(Vec::new());
+        }
+        let mut raw_rows: Vec<(aex_core::ValueLoc, u64)> = Vec::new();
+        present
+            .latest(
+                &Region::prefix(b"mounts/"),
+                &PropSet::only(&[MOUNT_META_PROP]),
+                &mut |row| {
+                    if row.state == ValueState::Kept {
+                        raw_rows.push((row.loc, row.len));
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .map_err(|e| map_aex_err("Present::latest(mounts)", e))?;
+
+        let mut records = Vec::with_capacity(raw_rows.len());
+        for (loc, len) in raw_rows {
+            let bytes = present
+                .trace()
+                .value_at(loc, len)
+                .map_err(|e| map_aex_err("TraceRead::value_at(mounts)", e))?;
+            let parsed: PersistedMountMeta = serde_json::from_slice(&bytes)?;
+            records.push(MountRecord::from(parsed));
+        }
+        records.sort_by(|a, b| a.mount_name.cmp(&b.mount_name));
+        Ok(records)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agd_core::schema::keys;
+    use tempfile::TempDir;
+
+    #[test]
+    fn round_trip_present_history_mounts_and_reopen_over_store_stddir() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("store");
+        let root = ShardId::Continuum;
+        let proj = ShardId::Project("repo-alpha".into());
+
+        let t1_identity;
+        {
+            let mut backend = AexBackend::open(&store_dir).unwrap();
+
+            // 1. put_in_place replaces active Present while keeping v1 in History!
+            t1_identity = backend
+                .put_in_place(&root, &keys::core("identity"), Prop::Text, b"core-v1")
+                .unwrap();
+            backend
+                .put_in_place(&root, &keys::core("identity"), Prop::Text, b"core-v2")
+                .unwrap();
+
+            let active = backend
+                .get(&root, &keys::core("identity"), &Prop::Text)
+                .unwrap()
+                .unwrap();
+            assert_eq!(active.value, b"core-v2");
+            assert_eq!(
+                backend
+                    .read_history_value(&root, t1_identity, &keys::core("identity"), &Prop::Text)
+                    .unwrap()
+                    .as_deref(),
+                Some(b"core-v1".as_slice())
+            );
+
+            // 2. eject removes from Present while preserving History!
+            backend
+                .eject(&root, &keys::core("identity"), &Prop::Text)
+                .unwrap();
+            assert!(
+                backend
+                    .get(&root, &keys::core("identity"), &Prop::Text)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                backend
+                    .read_history_value(&root, t1_identity, &keys::core("identity"), &Prop::Text)
+                    .unwrap()
+                    .as_deref(),
+                Some(b"core-v1".as_slice())
+            );
+
+            // 3. append chronological stream entries (compressed JSON prop)
+            for seq in 1..=6u64 {
+                backend
+                    .append(
+                        &root,
+                        &keys::stream(seq),
+                        Prop::Json,
+                        format!("{{\"seq\":{seq}}}").as_bytes(),
+                    )
+                    .unwrap();
+            }
+
+            // 4. Native LINK mount + staleness detection
+            let p_t1 = backend
+                .put_in_place(&proj, &keys::decision(1), Prop::Text, b"adopt aexistence")
+                .unwrap();
+            backend.mount(&root, "repo", &proj, p_t1, true).unwrap();
+
+            // Verify native cnt/link fact exists on root's Present
+            let native = backend.native_links(&root).unwrap();
+            assert_eq!(native.len(), 1);
+            assert_eq!(native[0].0, "mounts/repo/");
+            assert_eq!(native[0].1, shard_history_id(&proj).0);
+            assert_eq!(native[0].2, p_t1);
+
+            // Advance child shard -> mount becomes stale
+            backend
+                .put_in_place(&proj, &keys::decision(2), Prop::Text, b"wire lru pool")
+                .unwrap();
+            let mounts = backend.mounts(&root).unwrap();
+            assert_eq!(mounts.len(), 1);
+            assert!(mounts[0].pinned);
+            assert!(backend.is_mount_stale(&mounts[0]).unwrap());
+            backend.flush().unwrap();
+        }
+
+        // Reopen fresh Store<StdDir> from disk and verify everything survived
+        let mut reopened = AexBackend::open(&store_dir).unwrap();
+        assert!(
+            reopened
+                .get(&root, &keys::core("identity"), &Prop::Text)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            reopened
+                .read_history_value(&root, t1_identity, &keys::core("identity"), &Prop::Text)
+                .unwrap()
+                .as_deref(),
+            Some(b"core-v1".as_slice())
+        );
+
+        let asc = reopened.list_prefix(&root, "stream/", 3).unwrap();
+        let asc_seqs: Vec<u64> = asc
+            .iter()
+            .map(|f| keys::parse_stream(&f.key).unwrap())
+            .collect();
+        assert_eq!(asc_seqs, vec![1, 2, 3]);
+
+        let rev = reopened.list_prefix_rev(&root, "stream/", 3).unwrap();
+        let rev_seqs: Vec<u64> = rev
+            .iter()
+            .map(|f| keys::parse_stream(&f.key).unwrap())
+            .collect();
+        assert_eq!(rev_seqs, vec![6, 5, 4]);
+
+        // Ensure internal mount metadata & LINK facts never leak into root scans
+        let all_root = reopened.list_prefix(&root, "", usize::MAX).unwrap();
+        assert_eq!(all_root.len(), 6);
+
+        let mounts = reopened.mounts(&root).unwrap();
+        assert_eq!(mounts.len(), 1);
+        assert!(reopened.is_mount_stale(&mounts[0]).unwrap());
+
+        reopened.refresh_mount(&root, "repo").unwrap();
+        let refreshed = &reopened.mounts(&root).unwrap()[0];
+        assert!(!reopened.is_mount_stale(refreshed).unwrap());
+        assert!(refreshed.pinned);
+
+        reopened.unmount(&root, "repo").unwrap();
+        assert!(reopened.mounts(&root).unwrap().is_empty());
+        assert!(reopened.native_links(&root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn lru_shard_pool_bounds_open_handles_while_preserving_root_and_data() {
+        let tmp = TempDir::new().unwrap();
+        let mut backend = AexBackend::open_with_config(
+            tmp.path(),
+            AexConfig {
+                max_open_shards: 4,
+                sync_on_write: true,
+            },
+        )
+        .unwrap();
+
+        backend
+            .put_in_place(&ShardId::Continuum, "core/self", Prop::Text, b"always-hot")
+            .unwrap();
+
+        for i in 0..16usize {
+            let shard = ShardId::Topic(format!("topic-{i:02}"));
+            backend
+                .put_in_place(
+                    &shard,
+                    "brief",
+                    Prop::Summary,
+                    format!("summary for topic {i}").as_bytes(),
+                )
+                .unwrap();
+            assert!(
+                backend.open_shard_count() <= 4,
+                "ShardPool exceeded max_open_shards=4"
+            );
+        }
+
+        assert!(backend.eviction_count() >= 13);
+
+        // Every evicted shard transparently reopens with its persisted data intact!
+        for i in 0..16usize {
+            let shard = ShardId::Topic(format!("topic-{i:02}"));
+            let fact = backend.get(&shard, "brief", &Prop::Summary).unwrap().unwrap();
+            assert_eq!(fact.value, format!("summary for topic {i}").as_bytes());
+            assert!(backend.open_shard_count() <= 4);
+        }
+
+        let root_fact = backend
+            .get(&ShardId::Continuum, "core/self", &Prop::Text)
+            .unwrap()
+            .unwrap();
+        assert_eq!(root_fact.value, b"always-hot");
+    }
+
+    #[test]
+    fn deterministic_catalog_derivation_reuses_when_open_and_turns_stale_on_mutation() {
+        let tmp = TempDir::new().unwrap();
+        let mut backend = AexBackend::open(tmp.path()).unwrap();
+        let proj = ShardId::Project("repo-x".into());
+
+        // 1. Write 3 facts across distinct prefixes (including a root key without '/').
+        backend
+            .put_in_place(&proj, &keys::core("identity"), Prop::Text, b"repo-x")
+            .unwrap();
+        backend
+            .put_in_place(&proj, &keys::decision(1), Prop::Text, b"use-aex")
+            .unwrap();
+        backend
+            .put_in_place(&proj, "readme", Prop::Summary, b"brief")
+            .unwrap();
+
+        // 2. First compute runs the operator and leaves derived catalog Current.
+        let r1 = backend.compute_shard_catalog(&proj).unwrap();
+        assert!(!r1.reused);
+        assert!(r1.committed_time.is_some());
+        assert_eq!(r1.runs, 1);
+        assert_eq!(r1.catalog.shard, proj.slug());
+        assert_eq!(r1.catalog.fact_count, 3);
+        assert_eq!(r1.catalog.total_value_bytes, 6 + 7 + 5);
+        assert_eq!(r1.catalog.prefix_counts.get("core"), Some(&1));
+        assert_eq!(r1.catalog.prefix_counts.get("decisions"), Some(&1));
+        assert_eq!(r1.catalog.prefix_counts.get("(root)"), Some(&1));
+
+        let s1 = backend.shard_standing(&proj).unwrap();
+        assert_eq!(s1.given, 3);
+        assert_eq!(s1.current, 1);
+        assert_eq!(s1.stale, 0);
+        assert_eq!(s1.unknown, 0);
+        assert_eq!(s1.overall_standing(), FactStanding::Current);
+
+        // Catalog fact must stay hidden from user-facing list_prefix scans.
+        assert_eq!(backend.list_prefix(&proj, "", usize::MAX).unwrap().len(), 3);
+        assert_eq!(
+            backend.get_shard_catalog(&proj).unwrap().as_ref(),
+            Some(&r1.catalog)
+        );
+
+        // 3. Second compute with no mutations hits native memo/reuse with zero new commit.
+        let r2 = backend.compute_shard_catalog(&proj).unwrap();
+        assert!(r2.reused);
+        assert!(r2.committed_time.is_none());
+        assert_eq!(r2.runs, 0);
+        assert_eq!(r2.catalog, r1.catalog);
+
+        // 4. Mutate shard -> standing immediately turns Stale.
+        backend
+            .put_in_place(&proj, &keys::note("lib::catalog"), Prop::Text, b"note")
+            .unwrap();
+        let s2 = backend.shard_standing(&proj).unwrap();
+        assert_eq!(s2.given, 4);
+        assert_eq!(s2.current, 0);
+        assert_eq!(s2.stale, 1);
+        assert_eq!(s2.overall_standing(), FactStanding::Stale);
+
+        // 5. Recompute refreshes the catalog and restores Current standing.
+        let r3 = backend.compute_shard_catalog(&proj).unwrap();
+        assert!(!r3.reused);
+        assert!(r3.committed_time.is_some());
+        assert_eq!(r3.runs, 1);
+        assert_eq!(r3.catalog.fact_count, 4);
+        assert_eq!(r3.catalog.total_value_bytes, 6 + 7 + 5 + 4);
+        assert_eq!(r3.catalog.prefix_counts.get("notes"), Some(&1));
+
+        let s3 = backend.shard_standing(&proj).unwrap();
+        assert_eq!(s3.given, 4);
+        assert_eq!(s3.current, 1);
+        assert_eq!(s3.stale, 0);
+        assert_eq!(s3.overall_standing(), FactStanding::Current);
+    }
+}

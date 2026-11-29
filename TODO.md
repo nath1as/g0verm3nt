@@ -10,6 +10,8 @@ https://github.com/strands-labs/strands-decider
 https://github.com/chuanqisun/spaceship
 https://github.com/tomismeta/aperture
 
+https://github.com/google-research/harness2
+
 programming:
 https://sgiannopoulos.github.io/blog/machine-code-programming/
 
@@ -18,6 +20,26 @@ https://arxiv.org/abs/2611.21885
 https://thinkingmachines.ai/news/inkling-2-mini/
 https://www.frontiermemory.com/blog
 https://arxiv.org/abs/2507.07955
+https://www.collaborative-ai.org/publications/bortoletto24_aaai/?utm_source=chatgpt.com
+https://x.com/superalesha/status/2125682626056839259
+https://x.com/dcolascione/status/2125811640524525730
+https://x.com/viviencheng__/status/2125631050319831474
+https://x.com/dcolascione/status/2125763755539837308
+https://x.com/MozarellaPesto/status/2126692725361959321
+
+https://x.com/hturan/status/2125609297895903294
+
+
+model plan:
+representation based thinking (much more efficient than token based)
+self-weight change dynamic/live
+distillation is like a conversation where the new model now distills the distillation to its concepts and learns them
+https://x.com/HowToPrompt__/status/2125572875386294287
+https://x.com/pCwOrM/status/2125587312805282000
+https://deusexperiments.com/research/how-do-models-lose-weight-without-crying/
+https://x.com/tokenbender/status/2126000217787138071
+https://chrhenning.com/blog/2026/introduction-to-uncertainty/
+
 
 use anything from: 
 Hermes Agent

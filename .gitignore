@@ -1,6 +1,9 @@
-node_modules/
+target/
 .government/
-coverage/
+.g0verm3nt/
+.agathodaemon/
+__pycache__/
+*.py[cod]
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal

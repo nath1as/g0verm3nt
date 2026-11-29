@@ -1,0 +1,37 @@
+# agathodaemond runtime configuration (AgdConfig)
+# Matches crates/agd-runtime/src/config.rs exactly.
+
+default_model = "anthropic:claude-sonnet-4-5"
+budget_tokens = 128000
+# daily_budget_usd = 25.0
+idle_sleep_grace_ms = 30000
+
+[providers.anthropic]
+# api_key = "sk-ant-..."
+api_key_env = "ANTHROPIC_API_KEY"
+base_url = "https://api.anthropic.com"
+
+[providers.openai]
+# api_key = "sk-..."
+api_key_env = "OPENAI_API_KEY"
+base_url = "https://api.openai.com"
+
+[providers.gemini]
+# api_key = "AIza..."
+api_key_env = "GEMINI_API_KEY"
+base_url = "https://generativelanguage.googleapis.com"
+
+[providers.synthetic]
+# api_key = "syn-..."
+api_key_env = "SYNTHETIC_API_KEY"
+anthropic_base_url = "https://api.synthetic.new/anthropic"
+openai_base_url = "https://api.synthetic.new/openai/v1"
+use_anthropic_dialect = true
+
+[providers.local]
+base_url = "http://127.0.0.1:8080/v1"
+# api_key = ""
+# api_key_env = "LOCAL_API_KEY"
+# n_parallel = 2 reserves slot 0 for Continuum and slots 1+ for `agd infer --no-hooks` / subagents.
+n_parallel = 2
+single_slot_allow_eviction = false

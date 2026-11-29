@@ -1,0 +1,24 @@
+[package]
+name = "agd-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Continuum daemon, generic lifecycle hooks, Linux sandbox, dirty worktrees, and IPC for agathodaemon"
+
+[dependencies]
+agd-aex.workspace = true
+agd-core.workspace = true
+agd-providers.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+futures.workspace = true
+libc.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+walkdir.workspace = true
