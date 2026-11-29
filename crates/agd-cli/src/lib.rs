@@ -383,9 +383,15 @@ pub struct BenchArgs {
     /// Emit structured JSON output.
     #[arg(long)]
     pub json: bool,
-    /// Optional benchmark suite selector (e.g., `abc`, `cache`, `all`).
+    /// Optional benchmark suite selector (e.g., `abc`, `cache`, `all`, `models`, `matrix`).
     #[arg(long, value_name = "SUITE")]
     pub suite: Option<String>,
+    /// Optional model alias for pricing/cache simulation (e.g. `gemini-flash-lite`, `gemini-flash`, `sonnet`, `gpt-4.1`).
+    #[arg(long, value_name = "ALIAS")]
+    pub model: Option<String>,
+    /// Run the cross-provider multi-model comparison matrix (Gemini Flash-Lite/Flash/Pro, Sonnet, GPT-4.1, DeepSeek).
+    #[arg(long)]
+    pub all_models: bool,
     /// Path to the `agathodaemond` Unix domain socket.
     #[arg(long, value_name = "PATH")]
     pub socket: Option<PathBuf>,
@@ -472,6 +478,9 @@ pub fn resolve_model_alias(alias: &str) -> Result<ModelId> {
         "o3" => ModelId::new(ProviderId::OpenAi, "o3"),
         "gemini" | "gemini-pro" => ModelId::new(ProviderId::Gemini, "gemini-2.5-pro"),
         "gemini-flash" => ModelId::new(ProviderId::Gemini, "gemini-2.5-flash"),
+        "gemini-flash-lite" | "gemini-lite" => {
+            ModelId::new(ProviderId::Gemini, "gemini-2.5-flash-lite")
+        }
         "deepseek" => ModelId::new(ProviderId::Synthetic, "deepseek-r1"),
         "kimi" => ModelId::new(ProviderId::Synthetic, "kimi-k3.1-pro"),
         "glm" => ModelId::new(ProviderId::Synthetic, "glm-4.5"),
@@ -1284,8 +1293,28 @@ async fn run_shutdown(args: ShutdownArgs) -> Result<()> {
 }
 
 async fn run_bench(args: BenchArgs) -> Result<()> {
-    let _ = (&args.socket, &args.suite);
-    let report = agd_runtime::bench::run_canonical_benchmark();
+    let _ = &args.socket;
+    let is_matrix = args.all_models
+        || matches!(
+            args.suite.as_deref().map(str::trim),
+            Some("models") | Some("matrix")
+        );
+    if is_matrix {
+        let matrix = agd_runtime::bench::run_multi_model_matrix();
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&matrix)?);
+        } else {
+            print!("{}", matrix.to_markdown());
+        }
+        return Ok(());
+    }
+
+    let report = if let Some(alias) = &args.model {
+        let model_id = resolve_model_alias(alias)?;
+        agd_runtime::bench::run_canonical_benchmark_for_model(model_id)
+    } else {
+        agd_runtime::bench::run_canonical_benchmark()
+    };
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -1298,6 +1327,7 @@ async fn run_bench(args: BenchArgs) -> Result<()> {
 mod tests {
     use super::*;
     use agd_core::policy::ActionCategory;
+    use agd_core::pricing::UsageReport;
     use agd_runtime::scheduler::PendingApproval;
 
     #[test]
@@ -1572,6 +1602,35 @@ mod tests {
             Command::Bench(BenchArgs {
                 json: true,
                 suite: None,
+                model: None,
+                all_models: false,
+                socket: None,
+            })
+        );
+
+        let bench_model =
+            Cli::try_parse_from(["agd", "bench", "--model", "gemini-flash-lite"])
+                .expect("valid bench --model");
+        assert_eq!(
+            bench_model.command,
+            Command::Bench(BenchArgs {
+                json: false,
+                suite: None,
+                model: Some("gemini-flash-lite".into()),
+                all_models: false,
+                socket: None,
+            })
+        );
+
+        let bench_matrix =
+            Cli::try_parse_from(["agd", "bench", "--all-models"]).expect("valid bench --all-models");
+        assert_eq!(
+            bench_matrix.command,
+            Command::Bench(BenchArgs {
+                json: false,
+                suite: None,
+                model: None,
+                all_models: true,
                 socket: None,
             })
         );
@@ -1590,6 +1649,10 @@ mod tests {
         assert_eq!(
             resolve_model_alias("gemini-flash").unwrap(),
             ModelId::new(ProviderId::Gemini, "gemini-2.5-flash")
+        );
+        assert_eq!(
+            resolve_model_alias("gemini-flash-lite").unwrap(),
+            ModelId::new(ProviderId::Gemini, "gemini-2.5-flash-lite")
         );
         assert_eq!(
             resolve_model_alias("synthetic:kimi-k3.1-pro").unwrap(),
@@ -1635,6 +1698,8 @@ mod tests {
                 effective_taint: TaintLevel::UntrustedExternal,
                 kv_cache_hit_pct: 75.0,
                 total_billed_usd: 0.0123,
+                total_usage: UsageReport::default(),
+                llm_calls: 0,
                 active_workers: 1,
                 pending_approvals: vec![PendingApproval {
                     id: "apr-000001".into(),

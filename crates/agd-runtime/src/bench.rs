@@ -629,6 +629,153 @@ pub fn run_canonical_benchmark() -> ComparisonReport {
     run_ab_benchmark(&canonical_scenarios())
 }
 
+/// Run the benchmark across all built-in canonical scenarios for `model`.
+pub fn run_canonical_benchmark_for_model(model: ModelId) -> ComparisonReport {
+    run_ab_benchmark(&canonical_scenarios_for_model(model))
+}
+
+/// Per-model aggregate A/B/C comparison across all canonical scenarios.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelMatrixRow {
+    pub model_label: String,
+    pub model: ModelId,
+    pub linear_usd: f64,
+    pub naive_usd: f64,
+    pub cache_aware_usd: f64,
+    pub savings_vs_linear_pct: f64,
+    pub speedup_cost_factor_vs_linear: f64,
+    pub linear_prompt_tokens: u64,
+    pub cache_aware_prompt_tokens: u64,
+    pub prompt_token_reduction_factor: f64,
+    pub cache_aware_hit_pct: f64,
+}
+
+/// Cross-provider multi-model pricing and cache-spec comparison matrix.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MultiModelMatrixReport {
+    pub rows: Vec<ModelMatrixRow>,
+}
+
+impl MultiModelMatrixReport {
+    /// Render a GitHub-flavored Markdown comparison table across all evaluated models.
+    pub fn to_markdown(&self) -> String {
+        let mut out = String::from("# M2 Multi-Model Pricing & Cache-Spec Matrix\n\n");
+        out.push_str(
+            "| Model | Linear USD | Naive USD | agathodaemon USD | Saved % | Cost Factor | Linear Tokens | agathodaemon Tokens | Token Reduction | KV Hit % |\n",
+        );
+        out.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+        for row in &self.rows {
+            let _ = writeln!(
+                out,
+                "| {} | ${:.4} | ${:.4} | ${:.4} | {:.1}% | {:.2}x | {} | {} | {:.2}x | {:.1}% |",
+                row.model_label,
+                row.linear_usd,
+                row.naive_usd,
+                row.cache_aware_usd,
+                row.savings_vs_linear_pct,
+                row.speedup_cost_factor_vs_linear,
+                row.linear_prompt_tokens,
+                row.cache_aware_prompt_tokens,
+                row.prompt_token_reduction_factor,
+                row.cache_aware_hit_pct,
+            );
+        }
+        out
+    }
+}
+
+/// Evaluate 6 representative cross-provider models across all 3 canonical scenarios.
+pub fn run_multi_model_matrix() -> MultiModelMatrixReport {
+    let models = [
+        (
+            "gemini-2.5-flash-lite",
+            ModelId::new(ProviderId::Gemini, "gemini-2.5-flash-lite"),
+        ),
+        (
+            "gemini-2.5-flash",
+            ModelId::new(ProviderId::Gemini, "gemini-2.5-flash"),
+        ),
+        (
+            "gemini-2.5-pro",
+            ModelId::new(ProviderId::Gemini, "gemini-2.5-pro"),
+        ),
+        (
+            "claude-sonnet-4-6",
+            ModelId::new(ProviderId::Anthropic, "claude-sonnet-4-6"),
+        ),
+        ("gpt-4.1", ModelId::new(ProviderId::OpenAi, "gpt-4.1")),
+        (
+            "deepseek-r1 (synthetic)",
+            ModelId::new(ProviderId::Synthetic, "deepseek-r1"),
+        ),
+    ];
+
+    let rows = models
+        .into_iter()
+        .map(|(label, model)| {
+            let report = run_canonical_benchmark_for_model(model.clone());
+            let mut linear_usd = 0.0;
+            let mut naive_usd = 0.0;
+            let mut cache_aware_usd = 0.0;
+            let mut linear_prompt_tokens = 0_u64;
+            let mut cache_aware_prompt_tokens = 0_u64;
+            let mut cache_aware_cached_tokens = 0_u64;
+
+            for scenario in &report.scenarios {
+                if let Some(m) = scenario.get(BenchArchitecture::LinearTranscript) {
+                    linear_usd += m.total_billed_usd;
+                    linear_prompt_tokens += m.total_prompt_tokens();
+                }
+                if let Some(m) = scenario.get(BenchArchitecture::NaivePresent) {
+                    naive_usd += m.total_billed_usd;
+                }
+                if let Some(m) = scenario.get(BenchArchitecture::CacheAwarePresent) {
+                    cache_aware_usd += m.total_billed_usd;
+                    cache_aware_prompt_tokens += m.total_prompt_tokens();
+                    cache_aware_cached_tokens += m.cached_input_tokens;
+                }
+            }
+
+            let savings_vs_linear_pct = if linear_usd > 0.0 {
+                ((linear_usd - cache_aware_usd) / linear_usd) * 100.0
+            } else {
+                0.0
+            };
+            let speedup_cost_factor_vs_linear = if cache_aware_usd > 0.0 {
+                linear_usd / cache_aware_usd
+            } else {
+                0.0
+            };
+            let prompt_token_reduction_factor = if cache_aware_prompt_tokens > 0 {
+                linear_prompt_tokens as f64 / cache_aware_prompt_tokens as f64
+            } else {
+                0.0
+            };
+            let cache_aware_hit_pct = if cache_aware_prompt_tokens > 0 {
+                (cache_aware_cached_tokens as f64 / cache_aware_prompt_tokens as f64) * 100.0
+            } else {
+                0.0
+            };
+
+            ModelMatrixRow {
+                model_label: label.to_string(),
+                model,
+                linear_usd,
+                naive_usd,
+                cache_aware_usd,
+                savings_vs_linear_pct,
+                speedup_cost_factor_vs_linear,
+                linear_prompt_tokens,
+                cache_aware_prompt_tokens,
+                prompt_token_reduction_factor,
+                cache_aware_hit_pct,
+            }
+        })
+        .collect();
+
+    MultiModelMatrixReport { rows }
+}
+
 fn run_single_architecture(
     scenario: &WorkloadScenario,
     arch: BenchArchitecture,
@@ -2255,6 +2402,15 @@ pub fn canonical_scenarios() -> Vec<WorkloadScenario> {
     ]
 }
 
+/// Built-in canonical M2 workloads configured to run against `model`.
+pub fn canonical_scenarios_for_model(model: ModelId) -> Vec<WorkloadScenario> {
+    let mut scenarios = canonical_scenarios();
+    for s in &mut scenarios {
+        s.model = model.clone();
+    }
+    scenarios
+}
+
 fn default_tools() -> Vec<ToolDef> {
     vec![
         ToolDef {
@@ -3020,5 +3176,43 @@ mod tests {
         assert!(md.contains("A: LinearTranscript"));
         assert!(md.contains("B: NaivePresent"));
         assert!(md.contains("C: CacheAwarePresent"));
+    }
+
+    #[test]
+    fn canonical_benchmark_for_model_and_multi_model_matrix() {
+        let flash_lite = ModelId::new(ProviderId::Gemini, "gemini-2.5-flash-lite");
+        let report = run_canonical_benchmark_for_model(flash_lite.clone());
+        assert_eq!(report.scenarios.len(), 3);
+        for scenario in &report.scenarios {
+            assert_eq!(scenario.model, flash_lite);
+            let lin = scenario.get(BenchArchitecture::LinearTranscript).unwrap();
+            let ca = scenario.get(BenchArchitecture::CacheAwarePresent).unwrap();
+            assert!(ca.task_solved);
+            assert!(ca.total_billed_usd < lin.total_billed_usd);
+        }
+
+        let matrix = run_multi_model_matrix();
+        assert_eq!(matrix.rows.len(), 6);
+        for row in &matrix.rows {
+            assert!(
+                row.cache_aware_usd < row.linear_usd,
+                "expected cache_aware_usd (${:.4}) < linear_usd (${:.4}) for {}",
+                row.cache_aware_usd,
+                row.linear_usd,
+                row.model_label
+            );
+            assert!(
+                row.prompt_token_reduction_factor > 5.0,
+                "expected prompt_token_reduction_factor ({:.2}) > 5.0 for {}",
+                row.prompt_token_reduction_factor,
+                row.model_label
+            );
+        }
+
+        let md = matrix.to_markdown();
+        assert!(md.contains("gemini-2.5-flash-lite"));
+        assert!(md.contains("claude-sonnet-4-6"));
+        assert!(md.contains("gpt-4.1"));
+        assert!(md.contains("deepseek-r1 (synthetic)"));
     }
 }

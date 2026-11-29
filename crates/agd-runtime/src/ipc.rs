@@ -242,6 +242,10 @@ pub struct DaemonStatusSnapshot {
     pub effective_taint: TaintLevel,
     pub kv_cache_hit_pct: f64,
     pub total_billed_usd: f64,
+    #[serde(default)]
+    pub total_usage: UsageReport,
+    #[serde(default)]
+    pub llm_calls: u64,
     pub active_workers: usize,
     pub pending_approvals: Vec<PendingApproval>,
     pub queued_steers: usize,
@@ -1611,6 +1615,8 @@ mod tests {
                         effective_taint: TaintLevel::LocalRepo,
                         kv_cache_hit_pct: 88.5,
                         total_billed_usd: 0.25,
+                        total_usage: UsageReport::default(),
+                        llm_calls: 0,
                         active_workers: 2,
                         pending_approvals: vec![PendingApproval {
                             id: "apr-000001".to_string(),
@@ -1650,6 +1656,8 @@ mod tests {
                             effective_taint: TaintLevel::TrustedUser,
                             kv_cache_hit_pct: 0.0,
                             total_billed_usd: 0.0,
+                            total_usage: UsageReport::default(),
+                            llm_calls: 0,
                             active_workers: 0,
                             pending_approvals: Vec::new(),
                             queued_steers: 0,

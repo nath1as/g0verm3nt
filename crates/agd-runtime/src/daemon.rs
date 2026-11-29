@@ -716,15 +716,19 @@ impl DaemonControlHandler {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
 
-        let (total_billed_usd, kv_cache_hit_pct) = {
+        let (total_billed_usd, kv_cache_hit_pct, total_usage, llm_calls) = {
             let ledger = self
                 .router
                 .ledger()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let total_usage = *ledger.total_usage();
+            let hit_pct = (total_usage.cache_hit_ratio() * 100.0).clamp(0.0, 100.0);
             (
                 ledger.total_cost_usd(),
-                (ledger.total_usage().cache_hit_ratio() * 100.0).clamp(0.0, 100.0),
+                hit_pct,
+                total_usage,
+                ledger.call_count(),
             )
         };
 
@@ -748,6 +752,8 @@ impl DaemonControlHandler {
             effective_taint,
             kv_cache_hit_pct,
             total_billed_usd,
+            total_usage,
+            llm_calls,
             active_workers,
             pending_approvals,
             queued_steers,
