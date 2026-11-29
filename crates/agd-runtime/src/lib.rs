@@ -18,6 +18,7 @@ pub mod desktop;
 pub mod engine;
 pub mod hooks;
 pub mod ipc;
+pub mod m5;
 pub mod mcp;
 pub mod orchestration_tools;
 pub mod sandbox;

@@ -21,7 +21,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agd_core::backend::{ContinuumBackend, MountRecord, StoredFact};
+use agd_core::backend::{ContinuumBackend, MountRecord, RecallHit, StoredFact};
 use agd_core::edit::TurnDiffTracker;
 use agd_core::elision::{ElisionConfig, elide_tool_output};
 use agd_core::policy::{
@@ -212,6 +212,21 @@ impl<B: ContinuumBackend> ContinuumBackend for SharedBackend<B> {
     fn mounts(&self, parent: &ShardId) -> agd_core::schema::Result<Vec<MountRecord>> {
         let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         guard.mounts(parent)
+    }
+
+    fn known_shards(&self) -> agd_core::schema::Result<Vec<ShardId>> {
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.known_shards()
+    }
+
+    fn recall_similar(
+        &self,
+        query: &str,
+        shard_filter: Option<&ShardId>,
+        limit: usize,
+    ) -> agd_core::schema::Result<Vec<RecallHit>> {
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.recall_similar(query, shard_filter, limit)
     }
 }
 

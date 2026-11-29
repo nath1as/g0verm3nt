@@ -640,7 +640,11 @@ fn apply_status_to_tui(state: &mut TuiState, status: &DaemonStatusSnapshot) {
     state.set_active(!status.continuum_idle);
     state.ambient.active_model = Some(status.active_model.clone());
     state.ambient.effective_taint = status.effective_taint;
+    let prev_kv = state.ambient.kv_cache_hit_pct;
     state.ambient.kv_cache_hit_pct = status.kv_cache_hit_pct;
+    if (status.kv_cache_hit_pct - prev_kv).abs() >= 0.05 {
+        state.ambient.push_kv_sample(status.kv_cache_hit_pct);
+    }
     state.ambient.total_billed_usd = status.total_billed_usd;
     state.ambient.active_workers = status.active_workers;
     state.ambient.mounted_shards = status
@@ -787,6 +791,7 @@ async fn run_tui_client(args: TuiArgs) -> Result<()> {
 
     let mut pending_bytes = Vec::new();
     let mut last_seen_event_id = snapshot.latest_event_id;
+    let mut preferred_model_override: Option<String> = None;
     let mut poll_tick = tokio::time::interval(Duration::from_millis(60));
     poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -820,7 +825,12 @@ async fn run_tui_client(args: TuiArgs) -> Result<()> {
                                     state.set_active(true);
                                     state.commit_line(format!("User: {msg}"));
                                     if let Err(err) = client
-                                        .submit_prompt("tui", SubmitQueueMode::StartOrSteer, msg, None)
+                                        .submit_prompt(
+                                            "tui",
+                                            SubmitQueueMode::StartOrSteer,
+                                            msg,
+                                            preferred_model_override.clone(),
+                                        )
                                         .await
                                     {
                                         state.commit_line(format!("[ipc_error] {err}"));
@@ -828,7 +838,12 @@ async fn run_tui_client(args: TuiArgs) -> Result<()> {
                                 }
                                 UserAction::Steer(msg) => {
                                     if let Err(err) = client
-                                        .submit_prompt("tui", SubmitQueueMode::Steer, msg, None)
+                                        .submit_prompt(
+                                            "tui",
+                                            SubmitQueueMode::Steer,
+                                            msg,
+                                            preferred_model_override.clone(),
+                                        )
                                         .await
                                     {
                                         state.commit_line(format!("[ipc_error] {err}"));
@@ -836,7 +851,12 @@ async fn run_tui_client(args: TuiArgs) -> Result<()> {
                                 }
                                 UserAction::FollowUp(msg) => {
                                     if let Err(err) = client
-                                        .submit_prompt("tui", SubmitQueueMode::FollowUp, msg, None)
+                                        .submit_prompt(
+                                            "tui",
+                                            SubmitQueueMode::FollowUp,
+                                            msg,
+                                            preferred_model_override.clone(),
+                                        )
                                         .await
                                     {
                                         state.commit_line(format!("[ipc_error] {err}"));
@@ -863,6 +883,52 @@ async fn run_tui_client(args: TuiArgs) -> Result<()> {
                                     if let Err(err) = client.resolve_approval(id, false, Some(note)).await {
                                         state.commit_line(format!("[deny_err] {err}"));
                                     }
+                                }
+                                UserAction::MountShard { shard, name, pin } => {
+                                    match parse_shard_slug(&shard) {
+                                        Ok(shard_id) => match client.shard_mount(shard_id, name, pin).await {
+                                            Ok(msg) => state.commit_line(format!("[shard] {msg}")),
+                                            Err(err) => state.commit_line(format!("[shard_err] {err}")),
+                                        },
+                                        Err(err) => state.commit_line(format!("[shard_err] {err}")),
+                                    }
+                                }
+                                UserAction::UnmountShard { target } => {
+                                    match client.shard_unmount(target).await {
+                                        Ok(msg) => state.commit_line(format!("[shard] {msg}")),
+                                        Err(err) => state.commit_line(format!("[shard_err] {err}")),
+                                    }
+                                }
+                                UserAction::RefreshShard { target } => {
+                                    match client.shard_refresh(target).await {
+                                        Ok(msg) => state.commit_line(format!("[shard] {msg}")),
+                                        Err(err) => state.commit_line(format!("[shard_err] {err}")),
+                                    }
+                                }
+                                UserAction::ListShards => {
+                                    match client.shard_list().await {
+                                        Ok(shards) => {
+                                            if shards.is_empty() {
+                                                state.commit_line("[shards] (none mounted)");
+                                            } else {
+                                                for s in shards {
+                                                    let pin = if s.pinned { " [PIN]" } else { "" };
+                                                    let stale = if s.stale { " [STALE]" } else { "" };
+                                                    state.commit_line(format!(
+                                                        "[shard] {} -> {} ({:?}){pin}{stale}",
+                                                        s.mount_name,
+                                                        s.shard.slug(),
+                                                        s.taint
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        Err(err) => state.commit_line(format!("[shard_err] {err}")),
+                                    }
+                                }
+                                UserAction::SwitchModel { model } => {
+                                    preferred_model_override = Some(model.clone());
+                                    state.commit_line(format!("[model] active model set to {model}"));
                                 }
                             }
                         }

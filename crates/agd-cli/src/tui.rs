@@ -66,6 +66,8 @@ pub struct AmbientTelemetry {
     pub kv_cache_hit_pct: f64,
     pub total_billed_usd: f64,
     pub active_model: Option<String>,
+    #[serde(default)]
+    pub kv_history: Vec<u8>,
 }
 
 impl Default for AmbientTelemetry {
@@ -78,6 +80,7 @@ impl Default for AmbientTelemetry {
             kv_cache_hit_pct: 0.0,
             total_billed_usd: 0.0,
             active_model: None,
+            kv_history: Vec::new(),
         }
     }
 }
@@ -85,8 +88,33 @@ impl Default for AmbientTelemetry {
 impl AmbientTelemetry {
     /// Update KV cache hit percentage and total billed USD from a provider [`UsageReport`].
     pub fn update_from_usage(&mut self, usage: &UsageReport, total_billed_usd: f64) {
-        self.kv_cache_hit_pct = (usage.cache_hit_ratio() * 100.0).clamp(0.0, 100.0);
+        let pct = (usage.cache_hit_ratio() * 100.0).clamp(0.0, 100.0);
+        self.kv_cache_hit_pct = pct;
         self.total_billed_usd = total_billed_usd;
+        self.push_kv_sample(pct);
+    }
+
+    /// Push a KV cache hit percentage sample (`0..=100`) into the bounded 8-sample history.
+    pub fn push_kv_sample(&mut self, pct: f64) {
+        let sample = pct.clamp(0.0, 100.0).round() as u8;
+        if self.kv_history.len() >= 8 {
+            let excess = self.kv_history.len() - 7;
+            self.kv_history.drain(..excess);
+        }
+        self.kv_history.push(sample);
+    }
+
+    /// Render the recent KV-cache hit history as a Unicode block sparkline (`▁`..`█`).
+    pub fn kv_sparkline(&self) -> String {
+        const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+        self.kv_history
+            .iter()
+            .map(|&sample| {
+                let clamped = usize::from(sample.min(100));
+                let idx = (clamped * 7 + 50) / 100;
+                BARS[idx.min(7)]
+            })
+            .collect()
     }
 
     pub fn taint_badge(&self) -> &'static str {
@@ -189,6 +217,8 @@ pub enum KeyEvent {
     AltEnter,
     Up,
     Down,
+    PageUp,
+    PageDown,
     Esc,
     CtrlC,
 }
@@ -201,8 +231,28 @@ pub enum UserAction {
     Steer(String),
     FollowUp(String),
     Clean,
-    ApproveNow { id: String },
-    DenyNow { id: String, note: String },
+    ApproveNow {
+        id: String,
+    },
+    DenyNow {
+        id: String,
+        note: String,
+    },
+    MountShard {
+        shard: String,
+        name: Option<String>,
+        pin: bool,
+    },
+    UnmountShard {
+        target: String,
+    },
+    RefreshShard {
+        target: Option<String>,
+    },
+    ListShards,
+    SwitchModel {
+        model: String,
+    },
     ScrollUp(usize),
     ScrollDown(usize),
     Quit,
@@ -228,6 +278,10 @@ pub struct TuiState {
     pub stream_lines: Vec<String>,
     pub input_buffer: String,
     pub scroll_offset: usize,
+    #[serde(default)]
+    pub inspector_open: bool,
+    #[serde(default)]
+    pub inspector_filter: Option<String>,
     provisional_start_line: Option<usize>,
     provisional_buffer: String,
     next_followup_seq: u64,
@@ -333,23 +387,10 @@ impl TuiState {
             return None;
         }
 
-        if mode == SubmitMode::Steer {
-            if text == "/clean" {
-                return Some(UserAction::Clean);
-            }
-            if let Some(rest) = text.strip_prefix("/approve ") {
-                let id = rest.trim();
-                if !id.is_empty() {
-                    return self.approve_now(id);
-                }
-            }
-            if let Some(rest) = text.strip_prefix("/deny ") {
-                let mut parts = rest.trim().splitn(2, char::is_whitespace);
-                if let Some(id) = parts.next().filter(|s| !s.is_empty()) {
-                    let note = parts.next().unwrap_or("denied by user").trim();
-                    return self.deny_now_with_note(id, note);
-                }
-            }
+        if mode == SubmitMode::Steer
+            && let Some(handled) = self.handle_slash_command(&text)
+        {
+            return handled;
         }
 
         match mode {
@@ -371,6 +412,145 @@ impl TuiState {
         }
     }
 
+    fn handle_slash_command(&mut self, text: &str) -> Option<Option<UserAction>> {
+        let mut parts = text.splitn(2, char::is_whitespace);
+        let cmd = parts.next()?;
+        let rest = parts.next().unwrap_or("").trim();
+
+        match cmd {
+            "/clean" if rest.is_empty() => Some(Some(UserAction::Clean)),
+            "/quit" | "/q" if rest.is_empty() => Some(Some(UserAction::Quit)),
+            "/shards" if rest.is_empty() => Some(Some(UserAction::ListShards)),
+            "/refresh" => {
+                let target = (!rest.is_empty()).then(|| rest.to_string());
+                Some(Some(UserAction::RefreshShard { target }))
+            }
+            "/unmount" => {
+                if rest.is_empty() {
+                    self.commit_line("[unmount] usage: /unmount <target>");
+                    Some(None)
+                } else {
+                    Some(Some(UserAction::UnmountShard {
+                        target: rest.to_string(),
+                    }))
+                }
+            }
+            "/mount" => Some(self.parse_mount_command(rest)),
+            "/model" => {
+                if rest.is_empty() {
+                    self.commit_line("[model] usage: /model <alias>");
+                    Some(None)
+                } else {
+                    let alias = rest.to_string();
+                    self.ambient.active_model = Some(alias.clone());
+                    Some(Some(UserAction::SwitchModel { model: alias }))
+                }
+            }
+            "/approve" => {
+                if rest.is_empty() {
+                    if self.now_lane.len() == 1 {
+                        let id = self.now_lane[0].id.clone();
+                        Some(self.approve_now(&id))
+                    } else {
+                        self.commit_line(format!(
+                            "[approve] specify an id ({} pending in Now lane)",
+                            self.now_lane.len()
+                        ));
+                        Some(None)
+                    }
+                } else {
+                    let res = self.approve_now(rest);
+                    if res.is_none() {
+                        self.commit_line(format!("[approve] no pending Now item with id '{rest}'"));
+                    }
+                    Some(res)
+                }
+            }
+            "/deny" => {
+                let mut deny_parts = rest.splitn(2, char::is_whitespace);
+                let Some(id) = deny_parts.next().filter(|s| !s.is_empty()) else {
+                    self.commit_line("[deny] usage: /deny <id> [reason]");
+                    return Some(None);
+                };
+                let note = deny_parts.next().unwrap_or("denied by user").trim();
+                let res = self.deny_now_with_note(id, note);
+                if res.is_none() {
+                    self.commit_line(format!("[deny] no pending Now item with id '{id}'"));
+                }
+                Some(res)
+            }
+            "/inspect" => {
+                if rest.is_empty() {
+                    self.inspector_open = !self.inspector_open;
+                    self.inspector_filter = None;
+                } else if rest.eq_ignore_ascii_case("off") {
+                    self.inspector_open = false;
+                    self.inspector_filter = None;
+                } else {
+                    self.inspector_open = true;
+                    self.inspector_filter = Some(rest.to_string());
+                }
+                Some(None)
+            }
+            "/help" | "/?" => {
+                self.commit_line("[help] Slash commands:");
+                self.commit_line("  /approve [id]                     Approve Now item (auto-picks sole item)");
+                self.commit_line("  /deny <id> [reason]               Deny Now item with reason");
+                self.commit_line("  /mount <shard> [--pin] [--name a] Mount context shard");
+                self.commit_line("  /unmount <target>                 Unmount shard by name or slug");
+                self.commit_line("  /refresh [target]                 Refresh stale shard(s)");
+                self.commit_line("  /shards                           List mounted shards");
+                self.commit_line("  /model <alias>                    Set active model for turns");
+                self.commit_line("  /clean                            Unmount external shards & clear taint");
+                self.commit_line("  /inspect [id|off]                 Toggle or filter inspector drawer");
+                self.commit_line("  /quit | /q                        Exit TUI");
+                self.commit_line("  Keys: Enter=steer, Alt+Enter=follow-up, Up/Down/PgUp/PgDn=scroll, Esc=clear");
+                Some(None)
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_mount_command(&mut self, rest: &str) -> Option<UserAction> {
+        let mut shard: Option<String> = None;
+        let mut name: Option<String> = None;
+        let mut pin = false;
+
+        let mut iter = rest.split_whitespace();
+        while let Some(tok) = iter.next() {
+            if tok == "--pin" {
+                pin = true;
+            } else if tok == "--name" {
+                let Some(alias) = iter.next() else {
+                    self.commit_line("[mount] --name requires an alias");
+                    return None;
+                };
+                name = Some(alias.to_string());
+            } else if let Some(alias) = tok.strip_prefix("--name=") {
+                if alias.is_empty() {
+                    self.commit_line("[mount] --name= requires an alias");
+                    return None;
+                }
+                name = Some(alias.to_string());
+            } else if tok.starts_with("--") {
+                self.commit_line(format!("[mount] unknown flag: {tok}"));
+                return None;
+            } else if shard.is_none() {
+                shard = Some(tok.to_string());
+            } else {
+                self.commit_line("[mount] usage: /mount <shard> [--pin] [--name <alias>]");
+                return None;
+            }
+        }
+
+        let Some(shard) = shard else {
+            self.commit_line("[mount] usage: /mount <shard> [--pin] [--name <alias>]");
+            return None;
+        };
+
+        Some(UserAction::MountShard { shard, name, pin })
+    }
+
     /// Process a single decoded [`KeyEvent`].
     pub fn handle_key(&mut self, key: KeyEvent) -> InputAction {
         match key {
@@ -385,10 +565,14 @@ impl TuiState {
                     InputAction::Noop
                 }
             }
-            KeyEvent::Enter => match self.handle_key_submit(SubmitMode::Steer) {
-                Some(action) => InputAction::Dispatch(action),
-                None => InputAction::Noop,
-            },
+            KeyEvent::Enter => {
+                let had_input = !self.input_buffer.is_empty();
+                match self.handle_key_submit(SubmitMode::Steer) {
+                    Some(action) => InputAction::Dispatch(action),
+                    None if had_input => InputAction::Redraw,
+                    None => InputAction::Noop,
+                }
+            }
             KeyEvent::AltEnter => match self.handle_key_submit(SubmitMode::FollowUp) {
                 Some(action) => InputAction::Dispatch(action),
                 None => InputAction::Noop,
@@ -400,6 +584,14 @@ impl TuiState {
             KeyEvent::Down => {
                 self.scroll_offset = self.scroll_offset.saturating_sub(1);
                 InputAction::Dispatch(UserAction::ScrollDown(1))
+            }
+            KeyEvent::PageUp => {
+                self.scroll_offset = self.scroll_offset.saturating_add(10);
+                InputAction::Dispatch(UserAction::ScrollUp(10))
+            }
+            KeyEvent::PageDown => {
+                self.scroll_offset = self.scroll_offset.saturating_sub(10);
+                InputAction::Dispatch(UserAction::ScrollDown(10))
             }
             KeyEvent::Esc => {
                 if self.input_buffer.is_empty() {
@@ -437,6 +629,12 @@ pub fn parse_key_sequence(bytes: &[u8]) -> Option<(KeyEvent, usize)> {
         0x1b => {
             if bytes.len() >= 2 && (bytes[1] == b'\r' || bytes[1] == b'\n') {
                 Some((KeyEvent::AltEnter, 2))
+            } else if bytes.len() >= 4 && bytes[1] == b'[' && bytes[3] == b'~' {
+                match bytes[2] {
+                    b'5' => Some((KeyEvent::PageUp, 4)),
+                    b'6' => Some((KeyEvent::PageDown, 4)),
+                    _ => Some((KeyEvent::Esc, 1)),
+                }
             } else if bytes.len() >= 3 && bytes[1] == b'[' {
                 match bytes[2] {
                     b'A' => Some((KeyEvent::Up, 3)),
@@ -584,6 +782,53 @@ fn pad_plain(text: &str, width: usize) -> String {
     }
 }
 
+fn wrap_plain(text: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return Vec::new();
+    }
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut count = 0usize;
+
+    for word in text.split_whitespace() {
+        let word_len = word.chars().count();
+        if count > 0 && count + 1 + word_len <= width {
+            current.push(' ');
+            current.push_str(word);
+            count += 1 + word_len;
+        } else if word_len <= width {
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+            }
+            current.push_str(word);
+            count = word_len;
+        } else {
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+                count = 0;
+            }
+            for ch in word.chars() {
+                if count == width {
+                    lines.push(std::mem::take(&mut current));
+                    count = 0;
+                }
+                current.push(ch);
+                count += 1;
+            }
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
 fn render_ambient_bar(ambient: &AmbientTelemetry, width: usize) -> String {
     let shards = if ambient.mounted_shards.is_empty() {
         "none".to_string()
@@ -600,11 +845,16 @@ fn render_ambient_bar(ambient: &AmbientTelemetry, width: usize) -> String {
         .as_deref()
         .map(|m| format!(" | {m}"))
         .unwrap_or_default();
+    let kv_part = if ambient.kv_history.is_empty() {
+        format!("KV:{:.1}%", ambient.kv_cache_hit_pct)
+    } else {
+        format!("KV:{:.1}% {}", ambient.kv_cache_hit_pct, ambient.kv_sparkline())
+    };
     let plain = format!(
-        " agd [{}] | {} | KV:{:.1}% | ${:.4} | W:{}{} | shards: {} ",
+        " agd [{}] | {} | {} | ${:.4} | W:{}{} | shards: {} ",
         ambient.status.badge(),
         ambient.taint_badge(),
-        ambient.kv_cache_hit_pct,
+        kv_part,
         ambient.total_billed_usd,
         ambient.active_workers,
         model_part,
@@ -637,13 +887,108 @@ fn render_now_item(item: &NowItem, width: usize) -> String {
     format!("\x1b[1;31m{}\x1b[0m", truncate_plain(&plain, width))
 }
 
+fn render_inspector_drawer(state: &TuiState, width: usize, max_rows: usize) -> Vec<String> {
+    if max_rows == 0 || width == 0 {
+        return Vec::new();
+    }
+    let header = match state.inspector_filter.as_deref() {
+        Some(f) => format!(" [INSPECTOR filter={f} — /inspect off to close] "),
+        None => " [INSPECTOR — /inspect off to close] ".to_string(),
+    };
+    let mut rows = Vec::with_capacity(max_rows);
+    rows.push(format!("\x1b[1;44;37m{}\x1b[0m", pad_plain(&header, width)));
+    if max_rows == 1 {
+        return rows;
+    }
+
+    let filter = state.inspector_filter.as_deref();
+    let matches_filter = |haystack: &str| filter.is_none_or(|f| haystack.contains(f));
+
+    let mut entries = Vec::new();
+    for item in &state.now_lane {
+        let line = match &item.kind {
+            NowKind::PolicyApproval {
+                principal,
+                tool,
+                target,
+                taint,
+            } => format!(
+                "NOW [{}] {} | principal={} tool={} taint={:?} target={} | {}",
+                item.id, item.title, principal, tool, taint, target, item.detail
+            ),
+            NowKind::Escalation { source, reason } => format!(
+                "NOW [{}] {} | source={} reason={} | {}",
+                item.id, item.title, source, reason, item.detail
+            ),
+            NowKind::MergeConflict { worktree, files } => format!(
+                "NOW [{}] {} | worktree={} files=[{}] | {}",
+                item.id,
+                item.title,
+                worktree,
+                files.join(", "),
+                item.detail
+            ),
+        };
+        if matches_filter(&line) || matches_filter(&item.id) {
+            entries.push(line);
+        }
+    }
+
+    for item in &state.next_lane {
+        let line = format!("NEXT [{}] {}", item.id, item.summary_line());
+        if matches_filter(&line) {
+            entries.push(line);
+        }
+    }
+
+    for shard in &state.ambient.mounted_shards {
+        let line = format!(
+            "SHARD {} | taint={:?} pinned={} stale={}",
+            shard.format_badge(),
+            shard.taint,
+            shard.pinned,
+            shard.stale
+        );
+        if matches_filter(&line) {
+            entries.push(line);
+        }
+    }
+
+    if entries.is_empty() {
+        entries.push(match filter {
+            Some(f) => format!("(no matching Now/Next items or shards for '{f}')"),
+            None => "(no Now/Next items or mounted shards)".to_string(),
+        });
+    }
+
+    'outer: for entry in entries {
+        for wrapped in wrap_plain(&entry, width) {
+            rows.push(format!("\x1b[36m{wrapped}\x1b[0m"));
+            if rows.len() >= max_rows {
+                break 'outer;
+            }
+        }
+    }
+
+    rows
+}
+
 fn render_middle_pane(state: &TuiState, width: usize, height: usize) -> Vec<String> {
-    let next_reserve = if state.next_lane.is_empty() || height < 3 {
+    let inspector_rows = if state.inspector_open && height >= 4 {
+        let max_inspector = (height / 2).clamp(2, 8);
+        render_inspector_drawer(state, width, max_inspector)
+    } else {
+        Vec::new()
+    };
+    let inspector_count = inspector_rows.len();
+    let after_inspector = height.saturating_sub(inspector_count);
+
+    let next_reserve = if state.next_lane.is_empty() || after_inspector < 3 {
         0
     } else {
-        state.next_lane.len().min((height / 3).max(1))
+        state.next_lane.len().min((after_inspector / 3).max(1))
     };
-    let stream_height = height.saturating_sub(next_reserve);
+    let stream_height = after_inspector.saturating_sub(next_reserve);
 
     let total_stream = state.stream_lines.len();
     let max_scroll = total_stream.saturating_sub(stream_height);
@@ -653,6 +998,7 @@ fn render_middle_pane(state: &TuiState, width: usize, height: usize) -> Vec<Stri
 
     let provisional_range = state.provisional_range();
     let mut rows = Vec::with_capacity(height);
+    rows.extend(inspector_rows);
 
     for (offset, raw) in state.stream_lines[start..end].iter().enumerate() {
         let idx = start + offset;
@@ -667,7 +1013,8 @@ fn render_middle_pane(state: &TuiState, width: usize, height: usize) -> Vec<Stri
         }
     }
 
-    while rows.len() < stream_height {
+    let target_before_next = inspector_count + stream_height;
+    while rows.len() < target_before_next {
         rows.push(String::new());
     }
 
@@ -682,6 +1029,10 @@ fn render_middle_pane(state: &TuiState, width: usize, height: usize) -> Vec<Stri
 }
 
 fn render_input_line(state: &TuiState, width: usize) -> String {
+    const SLASH_COMMANDS: [&str; 11] = [
+        "/approve", "/clean", "/deny", "/help", "/inspect", "/model", "/mount", "/quit",
+        "/refresh", "/shards", "/unmount",
+    ];
     let prefix = match state.ambient.status {
         ContinuumStatus::Active => "[STEER] > ",
         ContinuumStatus::Idle => "[IDLE]  > ",
@@ -698,6 +1049,28 @@ fn render_input_line(state: &TuiState, width: usize) -> String {
     } else {
         state.input_buffer.clone()
     };
+
+    if state.input_buffer.starts_with('/')
+        && !state.input_buffer.chars().any(char::is_whitespace)
+        && buf_chars < available
+    {
+        let matches: Vec<&str> = SLASH_COMMANDS
+            .iter()
+            .copied()
+            .filter(|cmd| cmd.starts_with(&state.input_buffer))
+            .collect();
+        if !matches.is_empty() {
+            let used = prefix_chars + visible_input.chars().count();
+            let remaining = width.saturating_sub(used);
+            if remaining >= 4 {
+                let hint = format!("  ({})", matches.join(" "));
+                let hint_fit = truncate_plain(&hint, remaining);
+                let plain_head = truncate_plain(&format!("{prefix}{visible_input}"), width);
+                return format!("\x1b[1;37m{plain_head}\x1b[0m\x1b[2;37m{hint_fit}\x1b[0m");
+            }
+        }
+    }
+
     let plain = format!("{prefix}{visible_input}");
     format!("\x1b[1;37m{}\x1b[0m", truncate_plain(&plain, width))
 }
@@ -879,12 +1252,286 @@ mod tests {
     }
 
     #[test]
-    fn key_sequence_parser_handles_alt_enter_arrows_and_utf8() {
+    fn key_sequence_parser_handles_alt_enter_arrows_page_keys_and_utf8() {
         assert_eq!(parse_key_sequence(b"\r"), Some((KeyEvent::Enter, 1)));
         assert_eq!(parse_key_sequence(b"\x1b\r"), Some((KeyEvent::AltEnter, 2)));
         assert_eq!(parse_key_sequence(b"\x1b[A"), Some((KeyEvent::Up, 3)));
         assert_eq!(parse_key_sequence(b"\x1b[B"), Some((KeyEvent::Down, 3)));
+        assert_eq!(parse_key_sequence(b"\x1b[5~"), Some((KeyEvent::PageUp, 4)));
+        assert_eq!(parse_key_sequence(b"\x1b[6~"), Some((KeyEvent::PageDown, 4)));
         assert_eq!(parse_key_sequence(b"\x7f"), Some((KeyEvent::Backspace, 1)));
         assert_eq!(parse_key_sequence("λ".as_bytes()), Some((KeyEvent::Char('λ'), 2)));
+    }
+
+    #[test]
+    fn page_up_and_page_down_scroll_by_ten_lines() {
+        let mut state = TuiState::new();
+        assert_eq!(state.scroll_offset, 0);
+
+        assert_eq!(
+            state.handle_key(KeyEvent::PageUp),
+            InputAction::Dispatch(UserAction::ScrollUp(10))
+        );
+        assert_eq!(state.scroll_offset, 10);
+
+        assert_eq!(
+            state.handle_key(KeyEvent::PageUp),
+            InputAction::Dispatch(UserAction::ScrollUp(10))
+        );
+        assert_eq!(state.scroll_offset, 20);
+
+        assert_eq!(
+            state.handle_key(KeyEvent::PageDown),
+            InputAction::Dispatch(UserAction::ScrollDown(10))
+        );
+        assert_eq!(state.scroll_offset, 10);
+
+        assert_eq!(
+            state.handle_key(KeyEvent::PageDown),
+            InputAction::Dispatch(UserAction::ScrollDown(10))
+        );
+        assert_eq!(state.scroll_offset, 0);
+
+        // Saturates at zero.
+        assert_eq!(
+            state.handle_key(KeyEvent::PageDown),
+            InputAction::Dispatch(UserAction::ScrollDown(10))
+        );
+        assert_eq!(state.scroll_offset, 0);
+    }
+
+    #[test]
+    fn slash_commands_mount_unmount_refresh_shards_model_quit_approve_and_help() {
+        let mut state = TuiState::new();
+
+        // Empty Enter remains Noop.
+        assert_eq!(state.handle_key(KeyEvent::Enter), InputAction::Noop);
+
+        // /mount with --pin and --name
+        state.input_buffer = "/mount project:repo1 --pin --name core".into();
+        assert_eq!(
+            state.handle_key(KeyEvent::Enter),
+            InputAction::Dispatch(UserAction::MountShard {
+                shard: "project:repo1".into(),
+                name: Some("core".into()),
+                pin: true,
+            })
+        );
+
+        // /unmount
+        state.input_buffer = "/unmount core".into();
+        assert_eq!(
+            state.handle_key(KeyEvent::Enter),
+            InputAction::Dispatch(UserAction::UnmountShard {
+                target: "core".into(),
+            })
+        );
+
+        // /refresh bare and targeted
+        state.input_buffer = "/refresh".into();
+        assert_eq!(
+            state.handle_key(KeyEvent::Enter),
+            InputAction::Dispatch(UserAction::RefreshShard { target: None })
+        );
+        state.input_buffer = "/refresh core".into();
+        assert_eq!(
+            state.handle_key(KeyEvent::Enter),
+            InputAction::Dispatch(UserAction::RefreshShard {
+                target: Some("core".into()),
+            })
+        );
+
+        // /shards
+        state.input_buffer = "/shards".into();
+        assert_eq!(
+            state.handle_key(KeyEvent::Enter),
+            InputAction::Dispatch(UserAction::ListShards)
+        );
+
+        // /model updates ambient.active_model and emits SwitchModel
+        state.input_buffer = "/model opus".into();
+        assert_eq!(
+            state.handle_key(KeyEvent::Enter),
+            InputAction::Dispatch(UserAction::SwitchModel {
+                model: "opus".into(),
+            })
+        );
+        assert_eq!(state.ambient.active_model.as_deref(), Some("opus"));
+
+        // Single-item /approve without explicit ID approves the sole Now item
+        state.push_now(NowItem {
+            id: "apr-1".into(),
+            title: "Run shell".into(),
+            detail: "cargo test".into(),
+            kind: NowKind::PolicyApproval {
+                principal: "continuum".into(),
+                tool: "bash".into(),
+                target: "cargo test".into(),
+                taint: TaintLevel::LocalRepo,
+            },
+        });
+        state.input_buffer = "/approve".into();
+        assert_eq!(
+            state.handle_key(KeyEvent::Enter),
+            InputAction::Dispatch(UserAction::ApproveNow {
+                id: "apr-1".into(),
+            })
+        );
+        assert!(state.now_lane.is_empty());
+
+        // /help and /? commit lines and return Redraw
+        let before_help = state.stream_lines.len();
+        state.input_buffer = "/help".into();
+        assert_eq!(state.handle_key(KeyEvent::Enter), InputAction::Redraw);
+        assert!(state.stream_lines.len() > before_help);
+        assert!(state.input_buffer.is_empty());
+
+        let before_qmark = state.stream_lines.len();
+        state.input_buffer = "/?".into();
+        assert_eq!(state.handle_key(KeyEvent::Enter), InputAction::Redraw);
+        assert!(state.stream_lines.len() > before_qmark);
+
+        // /quit and /q
+        state.input_buffer = "/quit".into();
+        assert_eq!(
+            state.handle_key(KeyEvent::Enter),
+            InputAction::Dispatch(UserAction::Quit)
+        );
+        state.input_buffer = "/q".into();
+        assert_eq!(
+            state.handle_key(KeyEvent::Enter),
+            InputAction::Dispatch(UserAction::Quit)
+        );
+    }
+
+    #[test]
+    fn live_slash_command_hint_renders_matching_suffix() {
+        let mut state = TuiState::new();
+        state.input_buffer = "/mo".into();
+        let rendered = render_input_line(&state, 80);
+        assert!(rendered.contains("/mo"));
+        assert!(rendered.contains("/model"));
+        assert!(rendered.contains("/mount"));
+        assert!(!rendered.contains("/clean"));
+
+        // Whitespace disables hint suffix
+        state.input_buffer = "/model opus".into();
+        let rendered_with_space = render_input_line(&state, 80);
+        assert!(!rendered_with_space.contains("(/model"));
+    }
+
+    #[test]
+    fn inspector_drawer_toggle_filter_rendering_and_diff_stability() {
+        let mut state = TuiState::new();
+        state.push_now(NowItem {
+            id: "req-42".into(),
+            title: "3-way merge conflict".into(),
+            detail: "unresolved hunks".into(),
+            kind: NowKind::MergeConflict {
+                worktree: "wt-alpha".into(),
+                files: vec!["crates/a.rs".into(), "crates/b.rs".into()],
+            },
+        });
+        state.push_now(NowItem {
+            id: "apr-9".into(),
+            title: "Allow network".into(),
+            detail: "fetch docs".into(),
+            kind: NowKind::PolicyApproval {
+                principal: "worker-1".into(),
+                tool: "http".into(),
+                target: "https://docs.example.org".into(),
+                taint: TaintLevel::UntrustedExternal,
+            },
+        });
+        state.next_lane.push(NextItem {
+            id: "nxt-1".into(),
+            kind: NextKind::SubagentResult {
+                agent_id: "sub-1".into(),
+                role: "research".into(),
+                summary: "found 2 files".into(),
+            },
+        });
+        state.ambient.mounted_shards.push(MountedShardBadge {
+            name: "main".into(),
+            pinned: true,
+            stale: false,
+            taint: TaintLevel::LocalRepo,
+        });
+
+        // Open inspector via /inspect
+        state.input_buffer = "/inspect".into();
+        assert_eq!(state.handle_key(KeyEvent::Enter), InputAction::Redraw);
+        assert!(state.inspector_open);
+        assert!(state.inspector_filter.is_none());
+
+        let mut renderer = DiffRenderer::new();
+        let frame1 = renderer.render(&state, 120, 24);
+        assert!(frame1.contains("[INSPECTOR — /inspect off to close]"));
+        assert!(frame1.contains("crates/a.rs, crates/b.rs"));
+        assert!(frame1.contains("principal=worker-1 tool=http"));
+        assert!(frame1.contains("https://docs.example.org"));
+        assert!(frame1.contains("NEXT [nxt-1]"));
+        assert!(frame1.contains("SHARD main[PIN]"));
+
+        // Narrow terminal wraps long inspector details across multiple lines without `…` truncation.
+        let narrow_lines = renderer.render_lines(&state, 40, 20).join("\n");
+        assert!(narrow_lines.contains("crates/a.rs"));
+        assert!(narrow_lines.contains("crates/b.rs"));
+
+        // Differential stability: identical re-render emits 0 bytes.
+        let frame2 = renderer.render(&state, 120, 24);
+        assert!(frame2.is_empty());
+
+        // Filter via /inspect req-42
+        state.input_buffer = "/inspect req-42".into();
+        assert_eq!(state.handle_key(KeyEvent::Enter), InputAction::Redraw);
+        assert!(state.inspector_open);
+        assert_eq!(state.inspector_filter.as_deref(), Some("req-42"));
+        let lines_filtered = renderer.render_lines(&state, 80, 20).join("\n");
+        assert!(lines_filtered.contains("wt-alpha"));
+        assert!(!lines_filtered.contains("principal=worker-1"));
+
+        // Close via /inspect off
+        state.input_buffer = "/inspect off".into();
+        assert_eq!(state.handle_key(KeyEvent::Enter), InputAction::Redraw);
+        assert!(!state.inspector_open);
+        assert!(state.inspector_filter.is_none());
+        let lines_closed = renderer.render_lines(&state, 80, 20).join("\n");
+        assert!(!lines_closed.contains("[INSPECTOR"));
+    }
+
+    #[test]
+    fn ambient_kv_sparkline_tracks_last_eight_samples_and_renders() {
+        let mut ambient = AmbientTelemetry::default();
+        assert_eq!(ambient.kv_sparkline(), "");
+
+        for pct in [0.0, 15.0, 30.0, 45.0, 60.0, 75.0, 90.0, 100.0, 92.5] {
+            ambient.push_kv_sample(pct);
+        }
+        assert_eq!(ambient.kv_history.len(), 8);
+        assert_eq!(ambient.kv_history, vec![15, 30, 45, 60, 75, 90, 100, 93]);
+
+        let spark = ambient.kv_sparkline();
+        assert_eq!(spark.chars().count(), 8);
+        assert!(spark.chars().all(|c| "▁▂▃▄▅▆▇█".contains(c)));
+        assert_eq!(spark.chars().nth(6), Some('█'));
+
+        ambient.update_from_usage(
+            &UsageReport {
+                input_tokens: 8,
+                cached_input_tokens: 92,
+                cache_write_tokens: 0,
+                output_tokens: 10,
+                reasoning_tokens: 0,
+                latency_ms: 5,
+            },
+            0.0123,
+        );
+        assert_eq!(ambient.kv_history.len(), 8);
+        assert_eq!(*ambient.kv_history.last().unwrap(), 92);
+
+        let bar = render_ambient_bar(&ambient, 120);
+        let expected_spark = ambient.kv_sparkline();
+        assert!(bar.contains(&format!("KV:{:.1}% {expected_spark}", ambient.kv_cache_hit_pct)));
     }
 }

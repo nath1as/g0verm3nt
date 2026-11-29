@@ -46,6 +46,7 @@ use crate::ipc::{
     IpcRequest, IpcResponse, IpcServerConfig, IpcShardSummary, StreamSnapshotData,
     SubmitQueueMode, TurnEventKind, UnixIpcServer,
 };
+use crate::m5::{ConsolidationConfig, M5ToolSuite, consolidate_on_sleep};
 use crate::mcp::{McpClient, McpConfig, discover_and_verify_any};
 use crate::orchestration_tools::OrchestrationToolSuite;
 use crate::sandbox::SandboxedRunner;
@@ -1363,6 +1364,12 @@ async fn run_continuum_loop(mut res: TurnLoopResources) {
         );
 
         if idle_action == IdleAction::FireSleepNow {
+            let mut backend_for_sleep = res.backend.clone();
+            if let Err(err) =
+                consolidate_on_sleep(&mut backend_for_sleep, &ConsolidationConfig::default())
+            {
+                tracing::warn!(error = %err, "idle Sleep memory consolidation failed");
+            }
             let sleep_ctx = HookContext::new(&res.continuum_id)
                 .with_cwd(&res.workspace_root)
                 .with_transcript_path(res.mirror.active_epoch_path());
@@ -1820,6 +1827,10 @@ impl DaemonHost {
             .with_diff_tracker(Arc::clone(&shared_diff_tracker))
             .with_sandbox_runner(Arc::clone(&sandbox_runner));
         builtin_suite.register_into(&mut registry);
+
+        let m5_suite = M5ToolSuite::new(&cfg.workspace_root, backend.clone())
+            .with_sandbox_runner(Arc::clone(&sandbox_runner));
+        m5_suite.register_into(&mut registry);
 
         let live_for_escalation = Arc::clone(&live_stream);
         let events_for_escalation = Arc::clone(&ipc_state.events);

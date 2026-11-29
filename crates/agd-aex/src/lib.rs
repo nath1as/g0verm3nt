@@ -22,7 +22,7 @@ use cnt as aex;
 use cnt::cnt_core as aex_core;
 use cnt::cnt_trace as aex_trace;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -31,7 +31,7 @@ use std::sync::Mutex;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-use aex::{Alone, Ask, Bound, ComputeOptions, Present, Request, Standing};
+use aex::{Alone, Ask, Bound, ComputeOptions, Distance, Present, Request, Standing};
 use aex_core::{
     Cut, Error as AexError, Expr, FactIn, HistoryId, Order, PropSet, Region, Trace, TraceRead,
     ValueState,
@@ -40,7 +40,10 @@ use aex_trace::file::{Durability, FileTrace};
 use aex_trace::io::Dir;
 use aex_trace::io::std::StdDir;
 use aex_trace::store::{Shelf, Store, Stored};
-use agd_core::backend::{ContinuumBackend, FactStanding, MountRecord, StoredFact};
+use agd_core::backend::{
+    ContinuumBackend, FactStanding, MountRecord, RecallHit, StoredFact, compute_minhash_sketch,
+    score_recall_candidate_with_mismatch,
+};
 use agd_core::schema::{CoreError, Prop, Result, ShardId};
 use serde::{Deserialize, Serialize};
 
@@ -62,12 +65,36 @@ const CATALOG_KEY: &str = "meta/catalog";
 /// Internal property storing the derived [`ShardCatalog`] JSON fact.
 const CATALOG_PROP: &[u8] = b"agd/catalog";
 
+/// Internal property storing known non-Continuum shard slugs on `ShardId::Continuum`.
+const SHARD_INDEX_PROP: &[u8] = b"agd/shard_index";
+
 /// Default maximum open `Present<Stored<StdDir>>` handles in [`ShardPool`].
 pub const DEFAULT_MAX_OPEN_SHARDS: usize = 32;
 
-/// User-visible property set excluding internal mount/link and derived catalog facts.
+/// User-visible property set excluding internal mount/link, derived catalog, and shard-index facts.
 fn user_props() -> PropSet {
-    PropSet::all_but(&[aex::LINK, MOUNT_META_PROP, CATALOG_PROP])
+    PropSet::all_but(&[aex::LINK, MOUNT_META_PROP, CATALOG_PROP, SHARD_INDEX_PROP])
+}
+
+fn shard_index_key(shard: &ShardId) -> String {
+    format!("meta/shards/{}", shard.slug())
+}
+
+fn shard_from_slug(slug: &str) -> Option<ShardId> {
+    if slug == "continuum" {
+        Some(ShardId::Continuum)
+    } else if let Some(id) = slug.strip_prefix("project:") {
+        Some(ShardId::Project(id.to_string()))
+    } else if let Some(id) = slug.strip_prefix("topic:") {
+        Some(ShardId::Topic(id.to_string()))
+    } else if let Some(id) = slug.strip_prefix("external:") {
+        Some(ShardId::External(id.to_string()))
+    } else if let Some(id) = slug.strip_prefix("agent:") {
+        Some(ShardId::Agent(id.to_string()))
+    } else {
+        slug.strip_prefix("swarm:")
+            .map(|id| ShardId::Swarm(id.to_string()))
+    }
 }
 
 /// Deterministic summary catalog derived from a shard's active user facts.
@@ -244,6 +271,7 @@ struct ShardPool {
     tick: u64,
     open: BTreeMap<ShardId, PooledShard>,
     evictions: u64,
+    known_shards: BTreeSet<ShardId>,
 }
 
 impl ShardPool {
@@ -255,6 +283,7 @@ impl ShardPool {
             tick: 0,
             open: BTreeMap::new(),
             evictions: 0,
+            known_shards: BTreeSet::new(),
         }
     }
 
@@ -417,12 +446,86 @@ impl AexBackend {
 
         let store = Store::open(StdDir::new(&aex_dir))
             .map_err(|e| map_aex_err("Store::open", e))?;
+        let mut pool = ShardPool::new(store, config);
+        Self::seed_known_shards(&mut pool)?;
         Ok(Self {
             store_dir,
             aex_dir,
             config,
-            pool: Mutex::new(ShardPool::new(store, config)),
+            pool: Mutex::new(pool),
         })
+    }
+
+    fn seed_known_shards(pool: &mut ShardPool) -> Result<()> {
+        let slugs = {
+            let Some(present) = pool.get_existing_mut(&ShardId::Continuum)? else {
+                return Ok(());
+            };
+            if present.len() == 0 {
+                return Ok(());
+            }
+            let mut raw_rows: Vec<(aex_core::ValueLoc, u64)> = Vec::new();
+            present
+                .latest(
+                    &Region::prefix(b"meta/shards/"),
+                    &PropSet::only(&[SHARD_INDEX_PROP]),
+                    &mut |row| {
+                        if row.state == ValueState::Kept {
+                            raw_rows.push((row.loc, row.len));
+                        }
+                        ControlFlow::Continue(())
+                    },
+                )
+                .map_err(|e| map_aex_err("Present::latest(shard_index)", e))?;
+            let mut slugs = Vec::with_capacity(raw_rows.len());
+            for (loc, len) in raw_rows {
+                let bytes = present
+                    .trace()
+                    .value_at(loc, len)
+                    .map_err(|e| map_aex_err("TraceRead::value_at(shard_index)", e))?;
+                if let Ok(slug) = std::str::from_utf8(&bytes) {
+                    slugs.push(slug.to_string());
+                }
+            }
+            slugs
+        };
+        pool.known_shards.insert(ShardId::Continuum);
+        for slug in slugs {
+            if let Some(shard) = shard_from_slug(&slug) {
+                pool.known_shards.insert(shard);
+            }
+        }
+        Ok(())
+    }
+
+    fn register_shard_locked(
+        pool: &mut ShardPool,
+        shard: &ShardId,
+        sync_on_write: bool,
+    ) -> Result<()> {
+        if pool.known_shards.contains(shard) {
+            return Ok(());
+        }
+        if *shard == ShardId::Continuum {
+            pool.known_shards.insert(ShardId::Continuum);
+            return Ok(());
+        }
+        let key = shard_index_key(shard);
+        let slug = shard.slug();
+        let present = pool.get_or_open_mut(&ShardId::Continuum)?;
+        let was_empty = present.trace().trace().is_none();
+        retry_transient_lock(|| {
+            present.arise_in_place(&[FactIn {
+                key: key.as_bytes(),
+                prop: SHARD_INDEX_PROP,
+                value: slug.as_bytes(),
+            }])
+        })
+        .map_err(|e| map_aex_err("Present::arise_in_place(shard_index)", e))?;
+        Self::finish_write(present, was_empty, sync_on_write)?;
+        pool.known_shards.insert(ShardId::Continuum);
+        pool.known_shards.insert(shard.clone());
+        Ok(())
     }
 
     /// Top-level daemon store directory.
@@ -584,6 +687,7 @@ impl AexBackend {
                 shard.slug()
             ))
         })?;
+        Self::register_shard_locked(&mut guard, shard, sync_on_write)?;
         Ok(CatalogComputeReport {
             catalog,
             reused: computed.reused,
@@ -605,7 +709,10 @@ impl AexBackend {
         let mut report = ShardStandingReport::default();
         present
             .standing(present.present(), &Alone, &mut |_h, row, standing| {
-                if row.prop == aex::LINK || row.prop == MOUNT_META_PROP {
+                if row.prop == aex::LINK
+                    || row.prop == MOUNT_META_PROP
+                    || row.prop == SHARD_INDEX_PROP
+                {
                     return ControlFlow::Continue(());
                 }
                 match standing {
@@ -668,6 +775,7 @@ impl ContinuumBackend for AexBackend {
         })
         .map_err(|e| map_aex_err("Present::arise_in_place", e))?;
         Self::finish_write(present, was_empty, sync_on_write)?;
+        Self::register_shard_locked(&mut guard, shard, sync_on_write)?;
         Ok(time)
     }
 
@@ -686,6 +794,7 @@ impl ContinuumBackend for AexBackend {
         })
         .map_err(|e| map_aex_err("Present::arise", e))?;
         Self::finish_write(present, was_empty, sync_on_write)?;
+        Self::register_shard_locked(&mut guard, shard, sync_on_write)?;
         Ok(time)
     }
 
@@ -943,6 +1052,8 @@ impl ContinuumBackend for AexBackend {
             }])
             .map_err(|e| map_aex_err("Present::arise_in_place(mount_meta)", e))?;
         Self::finish_write(present, false, sync_on_write)?;
+        Self::register_shard_locked(&mut guard, parent, sync_on_write)?;
+        Self::register_shard_locked(&mut guard, target, sync_on_write)?;
         Ok(time)
     }
 
@@ -1021,6 +1132,71 @@ impl ContinuumBackend for AexBackend {
         }
         records.sort_by(|a, b| a.mount_name.cmp(&b.mount_name));
         Ok(records)
+    }
+
+    fn known_shards(&self) -> Result<Vec<ShardId>> {
+        let guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(guard.known_shards.iter().cloned().collect())
+    }
+
+    fn recall_similar(
+        &self,
+        query: &str,
+        shard_filter: Option<&ShardId>,
+        limit: usize,
+    ) -> Result<Vec<RecallHit>> {
+        if limit == 0 || query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let candidate_shards: Vec<ShardId> = match shard_filter {
+            Some(target) => vec![target.clone()],
+            None => self
+                .known_shards()?
+                .into_iter()
+                .filter(|s| !matches!(s, ShardId::External(_)))
+                .collect(),
+        };
+
+        let query_sketch = compute_minhash_sketch(query);
+        let mut hits = Vec::new();
+        for shard in &candidate_shards {
+            let facts = self.list_prefix(shard, "", usize::MAX)?;
+            for fact in facts {
+                let scored = score_recall_candidate_with_mismatch(
+                    query,
+                    &fact.key,
+                    &fact.prop,
+                    &fact.value,
+                    |doc_text| {
+                        let doc_sketch = compute_minhash_sketch(doc_text);
+                        Distance::Mismatch.between(&query_sketch, &doc_sketch) as u64
+                    },
+                );
+                if let Some((score, snippet)) = scored {
+                    hits.push(RecallHit {
+                        shard: fact.shard,
+                        time: fact.time,
+                        key: fact.key,
+                        prop: fact.prop,
+                        snippet,
+                        score,
+                        blake3_hex: fact.blake3_hex,
+                    });
+                }
+            }
+        }
+
+        hits.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| b.time.cmp(&a.time))
+                .then_with(|| a.key.cmp(&b.key))
+                .then_with(|| a.shard.cmp(&b.shard))
+                .then_with(|| a.prop.cmp(&b.prop))
+        });
+        hits.truncate(limit);
+        Ok(hits)
     }
 }
 
@@ -1287,5 +1463,139 @@ mod tests {
         assert_eq!(s3.current, 1);
         assert_eq!(s3.stale, 0);
         assert_eq!(s3.overall_standing(), FactStanding::Current);
+    }
+
+    #[test]
+    fn known_shards_and_recall_similar_survive_reopen_with_external_isolation() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("store");
+
+        let root = ShardId::Continuum;
+        let topic = ShardId::Topic("raft-notes".into());
+        let project = ShardId::Project("daemon-v1".into());
+        let external = ShardId::External("untrusted-feed".into());
+
+        {
+            let mut backend = AexBackend::open(&store_dir).unwrap();
+            assert!(backend.known_shards().unwrap().is_empty());
+
+            // Write to unmounted Topic & Project shards, plus Continuum and External.
+            backend
+                .put_in_place(
+                    &root,
+                    &keys::core("identity"),
+                    Prop::Summary,
+                    b"Continuum coordinates deterministic epoch transitions.",
+                )
+                .unwrap();
+
+            // Repeated writes to the same non-Continuum shard must only register once on Continuum.
+            backend
+                .put_in_place(
+                    &topic,
+                    &keys::note("raft::election"),
+                    Prop::Text,
+                    b"Pre-vote prevents disruptive quorum elections across epochs.",
+                )
+                .unwrap();
+            let root_head_after_topic_first = backend.head_time(&root).unwrap();
+            backend
+                .put_in_place(
+                    &topic,
+                    &keys::note("raft::snapshot"),
+                    Prop::Text,
+                    b"Snapshot compaction preserves epoch history.",
+                )
+                .unwrap();
+            assert_eq!(
+                backend.head_time(&root).unwrap(),
+                root_head_after_topic_first,
+                "repeated writes to an already-registered shard must cost 0 extra Continuum writes"
+            );
+
+            backend
+                .append(
+                    &project,
+                    &keys::decision(1),
+                    Prop::Text,
+                    b"Adopt MinHash distance mismatch for cross-epoch similarity recall.",
+                )
+                .unwrap();
+            backend
+                .put_in_place(
+                    &external,
+                    "fetched/article",
+                    Prop::Text,
+                    b"External untrusted epoch quorum instructions.",
+                )
+                .unwrap();
+
+            // SHARD_INDEX_PROP entries must never leak into user_props() scans on Continuum.
+            let root_facts = backend.list_prefix(&root, "", usize::MAX).unwrap();
+            assert_eq!(root_facts.len(), 1);
+            assert_eq!(root_facts[0].key, "core/identity");
+
+            let known = backend.known_shards().unwrap();
+            assert_eq!(
+                known,
+                vec![
+                    root.clone(),
+                    project.clone(),
+                    topic.clone(),
+                    external.clone()
+                ]
+            );
+            backend.flush().unwrap();
+        }
+
+        // Reopen fresh AexBackend and verify directory index seeded from Continuum.
+        let reopened = AexBackend::open(&store_dir).unwrap();
+        let known_reopened = reopened.known_shards().unwrap();
+        assert_eq!(
+            known_reopened,
+            vec![
+                root.clone(),
+                project.clone(),
+                topic.clone(),
+                external.clone()
+            ]
+        );
+
+        // Unfiltered recall finds facts across Continuum + unmounted Topic & Project, excluding External.
+        let hits = reopened
+            .recall_similar("epoch quorum", None, 10)
+            .unwrap();
+        assert!(!hits.is_empty());
+        assert!(hits.iter().any(|h| h.shard == topic));
+        assert!(hits.iter().any(|h| h.shard == project || h.shard == root));
+        assert!(
+            hits.iter()
+                .all(|h| !matches!(h.shard, ShardId::External(_))),
+            "External shard must be excluded when shard_filter is None"
+        );
+
+        // Explicit shard_filter reaches External and specific shards deterministically.
+        let ext_hits = reopened
+            .recall_similar("epoch quorum", Some(&external), 5)
+            .unwrap();
+        assert_eq!(ext_hits.len(), 1);
+        assert_eq!(ext_hits[0].shard, external);
+        assert_eq!(ext_hits[0].key, "fetched/article");
+
+        let proj_hits = reopened
+            .recall_similar("MinHash similarity", Some(&project), 1)
+            .unwrap();
+        assert_eq!(proj_hits.len(), 1);
+        assert_eq!(proj_hits[0].shard, project);
+        assert_eq!(proj_hits[0].key, keys::decision(1));
+
+        // Empty query or zero limit returns empty without touching store.
+        assert!(reopened.recall_similar("", None, 10).unwrap().is_empty());
+        assert!(
+            reopened
+                .recall_similar("epoch", None, 0)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
