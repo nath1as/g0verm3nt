@@ -8,11 +8,13 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use agd_proto::{
-    ActionCategory, CAPABILITY_TRANSCRIPT_V1, DaemonStatusSnapshot, NoticeKind, PendingApproval,
-    SequencedTurnEvent, StreamSnapshotData, SubmitQueueMode, TaintLevel, TurnEventKind,
+    ActionCategory, AgathoReport, AgathoWindow, CAPABILITY_TRANSCRIPT_V1, DaemonStatusSnapshot,
+    NoticeKind, PendingApproval, SequencedTurnEvent, StreamSnapshotData, SubmitQueueMode,
+    TaintLevel, TurnEventKind,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::agatho::{self, AgathoState, AgathoView};
 use crate::commands;
 use crate::guard::{self, Question};
 use crate::input::InputBuf;
@@ -20,7 +22,7 @@ use crate::keymap::{self, Act, Key, Lookup, Scope};
 use crate::picker::{Choice, Picker, RemoteList};
 use crate::theme::Theme;
 use crate::transcript::{Anchor, Transcript};
-use crate::tui::{MountedShardBadge, SecretEntry, UserAction};
+use crate::tui::{SecretEntry, UserAction};
 use crate::vim::{self, Pos, VKey, VKind, VMode, Vim, Window};
 
 mod vimwin;
@@ -172,12 +174,14 @@ impl Approval {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Overlay {
     Help,
-    /// Pending approvals, queues and shards, optionally filtered.
+    /// Pending approvals and queues, optionally filtered.
     Inspector(Option<String>),
     /// One approval's command in full.
     Approval(String),
     /// `:registers`.
     Registers,
+    /// `/agatho`: the measured, estimated and verified figures (state in [`App::agatho`]).
+    Agatho,
 }
 
 #[derive(Debug, Clone)]
@@ -208,7 +212,6 @@ pub struct Ambient {
     pub kv_pct: f64,
     pub billed_usd: f64,
     pub workers: usize,
-    pub mounted_shards: Vec<MountedShardBadge>,
     pub queued_follow_ups: usize,
 }
 
@@ -314,6 +317,10 @@ pub struct App {
 
     pub overlay: Option<Overlay>,
     pub overlay_scroll: usize,
+    /// `g` was pressed in an overlay: a second one scrolls to the top.
+    overlay_g: bool,
+    /// The agatho overlay's window and answer (set while [`Overlay::Agatho`] is open).
+    pub agatho: Option<AgathoView>,
     pub msg: Option<Message>,
     ctrl_c_until: Option<Instant>,
 
@@ -375,6 +382,8 @@ impl App {
             prefix: Vec::new(),
             overlay: None,
             overlay_scroll: 0,
+            overlay_g: false,
+            agatho: None,
             msg: None,
             ctrl_c_until: None,
             pending: Vec::new(),
@@ -748,16 +757,6 @@ impl App {
         self.ambient.billed_usd = status.total_billed_usd;
         self.ambient.workers = status.active_workers;
         self.ambient.queued_follow_ups = status.queued_follow_ups;
-        self.ambient.mounted_shards = status
-            .shards
-            .iter()
-            .map(|s| MountedShardBadge {
-                name: s.mount_name.clone(),
-                pinned: s.pinned,
-                stale: s.stale,
-                taint: s.taint,
-            })
-            .collect();
         self.approval_meta = status
             .pending_approvals
             .iter()
@@ -1013,13 +1012,29 @@ impl App {
 
     // ---- overlays
 
+    fn close_overlay(&mut self) {
+        self.overlay = None;
+        self.overlay_scroll = 0;
+        self.overlay_g = false;
+        self.agatho = None;
+    }
+
     fn overlay_key(&mut self, key: Key) -> Vec<Action> {
         let page = self.geom.height.saturating_sub(6).max(1);
-        match keymap::lookup(Scope::Overlay, &[key]) {
-            Lookup::Act(Act::CloseOverlay) => {
-                self.overlay = None;
-                self.overlay_scroll = 0;
-            }
+        let half = (page / 2).max(1);
+        let seq: Vec<Key> = if self.overlay_g {
+            vec![Key::new(KeyCode::Char('g')), key]
+        } else {
+            vec![key]
+        };
+        self.overlay_g = false;
+        let mut found = keymap::lookup(Scope::Overlay, &seq);
+        if found == Lookup::None && seq.len() == 2 {
+            found = keymap::lookup(Scope::Overlay, &[key]);
+        }
+        match found {
+            Lookup::Pending => self.overlay_g = true,
+            Lookup::Act(Act::CloseOverlay) => self.close_overlay(),
             Lookup::Act(Act::OverlayDown) => self.overlay_scroll += 1,
             Lookup::Act(Act::OverlayUp) => {
                 self.overlay_scroll = self.overlay_scroll.saturating_sub(1)
@@ -1028,11 +1043,88 @@ impl App {
             Lookup::Act(Act::OverlayPageUp) => {
                 self.overlay_scroll = self.overlay_scroll.saturating_sub(page)
             }
+            Lookup::Act(Act::OverlayHalfDown) => self.overlay_scroll += half,
+            Lookup::Act(Act::OverlayHalfUp) => {
+                self.overlay_scroll = self.overlay_scroll.saturating_sub(half)
+            }
             Lookup::Act(Act::OverlayTop) => self.overlay_scroll = 0,
             Lookup::Act(Act::OverlayBottom) => self.overlay_scroll = usize::MAX / 2,
+            Lookup::Act(act @ (Act::AgathoWindow | Act::AgathoRefresh | Act::AgathoCopy))
+                if self.overlay == Some(Overlay::Agatho) =>
+            {
+                return self.agatho_key(act);
+            }
             _ => {}
         }
         Vec::new()
+    }
+
+    // ---- /agatho
+
+    /// Open the agatho overlay on `window`, waiting for the answer. The caller sends
+    /// `UserAction::AgathoReport { window }`.
+    pub fn open_agatho(&mut self, window: AgathoWindow) {
+        self.agatho = Some(AgathoView {
+            window,
+            state: AgathoState::Loading,
+        });
+        self.overlay = Some(Overlay::Agatho);
+        self.overlay_scroll = 0;
+        self.overlay_g = false;
+    }
+
+    fn agatho_key(&mut self, act: Act) -> Vec<Action> {
+        let Some(view) = self.agatho.as_mut() else {
+            return Vec::new();
+        };
+        match act {
+            Act::AgathoWindow | Act::AgathoRefresh => {
+                if act == Act::AgathoWindow {
+                    view.window = agatho::next_window(view.window);
+                }
+                view.state = AgathoState::Loading;
+                let window = view.window;
+                self.overlay_scroll = 0;
+                vec![Action::User(UserAction::AgathoReport { window })]
+            }
+            _ => match &view.state {
+                AgathoState::Ready(report) => match serde_json::to_string_pretty(report) {
+                    Ok(json) => {
+                        self.flash("copied the report as JSON");
+                        vec![Action::Copy(json)]
+                    }
+                    Err(e) => {
+                        self.flash_error(format!("could not copy the report: {e}"));
+                        Vec::new()
+                    }
+                },
+                _ => {
+                    self.flash("nothing to copy yet");
+                    Vec::new()
+                }
+            },
+        }
+    }
+
+    /// The daemon's report arrived. Dropped when the overlay was closed or has moved on to
+    /// another window since the request.
+    pub fn agatho_loaded(&mut self, report: AgathoReport) {
+        if let Some(view) = self.agatho.as_mut()
+            && view.window == report.window
+            && matches!(view.state, AgathoState::Loading)
+        {
+            view.state = AgathoState::Ready(Box::new(report));
+        }
+    }
+
+    /// Asking for the report failed: the overlay shows the error, `r` asks again.
+    pub fn agatho_failed(&mut self, window: AgathoWindow, message: impl Into<String>) {
+        if let Some(view) = self.agatho.as_mut()
+            && view.window == window
+            && matches!(view.state, AgathoState::Loading)
+        {
+            view.state = AgathoState::Failed(message.into());
+        }
     }
 
     // ---- secret entry
@@ -1786,23 +1878,14 @@ impl App {
                 self.ambient.queued_follow_ups
             ));
         }
-        for s in &self.ambient.mounted_shards {
-            entries.push(format!(
-                "shard {} taint={:?} pinned={} stale={}",
-                s.format_badge(),
-                s.taint,
-                s.pinned,
-                s.stale
-            ));
-        }
         let mut out: Vec<String> = entries
             .into_iter()
             .filter(|l| filter.is_none_or(|f| l.contains(f)))
             .collect();
         if out.is_empty() {
             out.push(match filter {
-                Some(f) => format!("(no matching approvals, queues or shards for '{f}')"),
-                None => "(no approvals, queues or mounted shards)".to_string(),
+                Some(f) => format!("(no matching approvals or queues for '{f}')"),
+                None => "(no approvals or queued messages)".to_string(),
             });
         }
         out

@@ -267,6 +267,50 @@ fn help() {
 }
 
 #[test]
+fn agatho() {
+    let mut r = agatho_rig(small_sample_report(agd_proto::AgathoWindow::Day));
+    r.app.apply_status(&status(true), r.now);
+    check("agatho", &r.screen(100, 30));
+}
+
+#[test]
+fn context() {
+    use agd_client::ContextSnapshot;
+    use agd_proto::{ContextPart, ContextRebase};
+    let part = |label: &str, tokens: u64| ContextPart {
+        label: label.into(),
+        tokens,
+    };
+    let mut r = Rig::new();
+    r.app.apply_status(&status(true), r.now);
+    r.event(1, user_message("what are you holding right now?"));
+    r.event(2, finished());
+    r.app.local_output(golem::agatho::context_lines(
+        &ContextSnapshot {
+            budget_tokens: 128_000,
+            used_tokens: 52_800,
+            parts: vec![
+                part("instructions", 6_200),
+                part("tools", 4_100),
+                part("memory", 11_800),
+                part("conversation", 18_300),
+                part("files and tool results", 12_400),
+            ],
+            last_rebase: Some(ContextRebase {
+                age_ms: 14 * 60_000,
+                reason: "free_ttl_expired".into(),
+            }),
+            last_cache_hit_pct: Some(71.0),
+            untrusted_sources: 0,
+            estimated: true,
+            split_estimated: true,
+        },
+        false,
+    ));
+    check("context", &r.screen(100, 30));
+}
+
+#[test]
 fn normal_search() {
     let mut r = conversation();
     r.esc();

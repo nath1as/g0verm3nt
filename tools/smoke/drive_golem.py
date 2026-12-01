@@ -4,7 +4,7 @@ Usage: python3 -I drive_golem.py GOLEM_BIN SOCKET OUTFILE
 
 Types a prompt, /status, an unknown command and a menu-completed /help, picks a model from the
 `/model` picker (the daemon fetched its list from the mock's models endpoint), sends a second
-prompt, then leaves INSERT mode (Esc) and quits with `:q`. The terminal output goes through a small screen emulator (vt.py): golem
+prompt, opens `/agatho` and `/context`, then leaves INSERT mode (Esc) and quits with `:q`. The terminal output goes through a small screen emulator (vt.py): golem
 redraws only the cells that changed, so assertions are on rows of the emulated screen. Writes
 every row that was ever shown (plus the final screen) to OUTFILE, prints one PASS/FAIL line per
 expectation and exits non-zero if any fails. Dependency-free.
@@ -99,6 +99,15 @@ def main():
     checks.append(("the picker closed", "── /model" not in after))
     checks.append(("the status line shows the chosen model", any(PICKED in l for l in status_rows)))
     send("ping after model\r", 4)
+
+    # /agatho opens the measurement overlay; q closes it. /context prints its block.
+    send("/agatho\r", 2.0)
+    agatho_screen = screen.text()
+    checks.append(("/agatho opens an overlay with a COST heading", "COST" in agatho_screen))
+    send("q", 0.6)
+    checks.append(("q closes the agatho overlay", "COST" not in screen.text()))
+    send("/context\r", 2.0)
+    checks.append(("/context shows its block with an instructions row", "instructions" in screen.text()))
 
     send("\x1b", 0.6)  # INSERT -> NORMAL (a pause, so it is not read as Alt-<next key>)
     status_rows = [l for l in screen.text().splitlines() if l.startswith(" NORMAL")]

@@ -36,6 +36,9 @@ pub struct Choice {
     pub current: bool,
     /// Not selectable; shown dim with this reason (`no key`).
     pub disabled: Option<String>,
+    /// A dim right-hand column (a model's price and context size); empty when there is none.
+    /// The picker drops it before it would crowd the value and description.
+    pub right: String,
 }
 
 impl Choice {
@@ -47,6 +50,7 @@ impl Choice {
             aliases: Vec::new(),
             current: false,
             disabled: None,
+            right: String::new(),
         }
     }
 
@@ -230,6 +234,26 @@ pub enum PickerLine {
 
 // ---------------------------------------------------------------------------- daemon lists
 
+/// `$0.10 / $0.50 per Mtok · 196k`: the list prices and the context size, whichever the
+/// catalogue carries. Empty when it carries none.
+pub fn model_facts(m: &ModelInfo) -> String {
+    let usd = |v: f64| {
+        if v > 0.0 && v < 0.01 {
+            format!("${v:.3}")
+        } else {
+            format!("${v:.2}")
+        }
+    };
+    let mut parts = Vec::new();
+    if let (Some(i), Some(o)) = (m.input_per_mtok_usd, m.output_per_mtok_usd) {
+        parts.push(format!("{} / {} per Mtok", usd(i), usd(o)));
+    }
+    if let Some(c) = m.context_length {
+        parts.push(crate::agatho::fmt_tokens(c));
+    }
+    parts.join(" · ")
+}
+
 /// Rows for `/model`: grouped by provider, the active model marked, models of a provider
 /// without a key dim and not selectable.
 pub fn model_choices(active: &str, models: &[ModelInfo]) -> Vec<Choice> {
@@ -253,6 +277,7 @@ pub fn model_choices(active: &str, models: &[ModelInfo]) -> Vec<Choice> {
                 aliases: m.aliases.clone(),
                 current: m.spec == active,
                 disabled: (!m.available).then(|| "no key".to_string()),
+                right: model_facts(m),
             }
         })
         .collect()

@@ -12,6 +12,13 @@ pub struct Key {
 }
 
 impl Key {
+    pub const fn new(code: KeyCode) -> Key {
+        Key {
+            code,
+            mods: KeyModifiers::NONE,
+        }
+    }
+
     pub fn norm(ev: KeyEvent) -> Key {
         let mut mods =
             ev.modifiers & (KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT);
@@ -183,6 +190,14 @@ pub enum Act {
     OverlayPageUp,
     OverlayTop,
     OverlayBottom,
+    OverlayHalfDown,
+    OverlayHalfUp,
+    /// `w` in the agatho overlay: the next window.
+    AgathoWindow,
+    /// `r` in the agatho overlay: ask again.
+    AgathoRefresh,
+    /// `y` in the agatho overlay: copy the report as JSON.
+    AgathoCopy,
     // secret
     CancelSecret,
 }
@@ -973,8 +988,37 @@ pub static KEYMAP: &[Binding] = &[
         "",
         OverlayPageUp,
     ),
-    b(Overlay, &[k('g')], "g", "", OverlayTop),
+    b(
+        Overlay,
+        &[ctrl('d')],
+        "Ctrl-D / Ctrl-U",
+        "half a page down / up",
+        OverlayHalfDown,
+    ),
+    b(Overlay, &[ctrl('u')], "Ctrl-U", "", OverlayHalfUp),
+    sq(
+        Overlay,
+        &[k('g'), k('g')],
+        "gg / G",
+        "top / bottom",
+        OverlayTop,
+    ),
     b(Overlay, &[k('G')], "G", "", OverlayBottom),
+    b(
+        Overlay,
+        &[k('w')],
+        "w",
+        "agatho: next window (turn, hour, day, week, all)",
+        AgathoWindow,
+    ),
+    b(Overlay, &[k('r')], "r", "agatho: refresh", AgathoRefresh),
+    b(
+        Overlay,
+        &[k('y')],
+        "y",
+        "agatho: copy the report as JSON",
+        AgathoCopy,
+    ),
     // ---- secret entry ----
     b(Secret, &[code(C::Enter)], "Enter", "store the key", Submit),
     b(

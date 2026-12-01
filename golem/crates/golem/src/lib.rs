@@ -6,6 +6,7 @@
 //! Depends only on `agd-proto` (wire types) and `agd-client` (transport); it contains no
 //! daemon or core logic.
 
+pub mod agatho;
 pub mod app;
 pub mod cli;
 pub mod commands;
@@ -36,8 +37,7 @@ use agd_client::{
     Client, ClientError, ServerMessage, Subscription, Transport, UnixClient, Welcome,
 };
 use agd_proto::{
-    ClientInfo, NoticeKind, SequencedTurnEvent, ShardId, StreamSnapshotData, SubmitQueueMode,
-    TurnEventKind,
+    ClientInfo, NoticeKind, SequencedTurnEvent, StreamSnapshotData, SubmitQueueMode, TurnEventKind,
 };
 use clap::Args;
 use crossterm::event::{Event, EventStream};
@@ -171,34 +171,6 @@ pub fn default_socket_path() -> PathBuf {
         std::env::temp_dir()
             .join("agathodaemon")
             .join("daemon.sock")
-    }
-}
-
-/// Parse a shard slug into [`ShardId`] (duplicated from `agd-cli`).
-pub fn parse_shard_slug(slug: &str) -> Result<ShardId> {
-    let trimmed = slug.trim();
-    if trimmed == "continuum" {
-        return Ok(ShardId::Continuum);
-    }
-    let Some((kind, id)) = trimmed.split_once(':') else {
-        return Err(GolemError::InvalidArgument(format!(
-            "invalid shard slug `{slug}` (expected `project:<id>`, `topic:<slug>`, or `external:<source>`)"
-        )));
-    };
-    if id.is_empty() {
-        return Err(GolemError::InvalidArgument(format!(
-            "empty shard identifier in `{slug}`"
-        )));
-    }
-    match kind {
-        "project" => Ok(ShardId::Project(id.to_string())),
-        "topic" => Ok(ShardId::Topic(id.to_string())),
-        "external" => Ok(ShardId::External(id.to_string())),
-        "agent" => Ok(ShardId::Agent(id.to_string())),
-        "swarm" => Ok(ShardId::Swarm(id.to_string())),
-        _ => Err(GolemError::InvalidArgument(format!(
-            "unknown shard kind `{kind}` in `{slug}`"
-        ))),
     }
 }
 
@@ -413,6 +385,16 @@ fn report(app: &mut App, text: String, is_error: bool) {
     }
 }
 
+/// The result line of `/forget-untrusted`, in plain words.
+fn clean_result(dropped: usize, rebuilt: bool) -> String {
+    if dropped == 0 {
+        return "nothing untrusted to drop".to_string();
+    }
+    let what = if dropped == 1 { "source" } else { "sources" };
+    let tail = if rebuilt { "; context rebuilt" } else { "" };
+    format!("dropped {dropped} untrusted {what}{tail}")
+}
+
 /// Carry out one user action against the daemon. Returns `true` to quit.
 async fn dispatch_action<T: Transport>(
     client: Option<&mut Client<T>>,
@@ -445,6 +427,9 @@ async fn dispatch_action<T: Transport>(
     let Some(client) = client else {
         if let UserAction::LoadChoices(list) = &action {
             app.picker_failed(*list, "[ipc_error] not connected; reconnecting");
+        }
+        if let UserAction::AgathoReport { window } = &action {
+            app.agatho_failed(*window, "not connected; reconnecting");
         }
         app.flash_error("[ipc_error] not connected; reconnecting");
         if let UserAction::StartTurn(t) | UserAction::Steer(t) | UserAction::FollowUp(t) = &action {
@@ -498,12 +483,19 @@ async fn dispatch_action<T: Transport>(
             }
         }
         UserAction::Clean => match client.clean().await {
-            Ok(rep) => app.flash(format!(
-                "[clean] unmounted {} external shard(s); taint={:?}",
-                rep.unmounted_external.len(),
-                rep.effective_taint
-            )),
-            Err(err) => app.flash_error(format!("[clean_err] {err}")),
+            Ok(rep) => app.flash(clean_result(rep.unmounted_external.len(), rep.rebased)),
+            Err(err) => app.flash_error(format!("[clean_err] {}", remote_text(&err))),
+        },
+        UserAction::ContextReport => match client.context_report().await {
+            Ok(c) => {
+                let ascii = app.theme.glyphs.bar == "|";
+                app.local_output(agatho::context_lines(&c, ascii));
+            }
+            Err(err) => app.flash_error(format!("[context_err] {}", remote_text(&err))),
+        },
+        UserAction::AgathoReport { window } => match client.agatho_report(window).await {
+            Ok(report) => app.agatho_loaded(report),
+            Err(err) => app.agatho_failed(window, remote_text(&err)),
         },
         UserAction::ApproveNow { id } | UserAction::ApproveAlways { id } => {
             // What the user saw for this approval; the guard remembers it so the effect that
@@ -524,21 +516,6 @@ async fn dispatch_action<T: Transport>(
                 app.flash_error(format!("[deny_err] {err}"));
             }
         }
-        UserAction::MountShard { shard, name, pin } => match parse_shard_slug(&shard) {
-            Ok(shard_id) => match client.shard_mount(shard_id, name, pin).await {
-                Ok(msg) => app.flash(format!("[shard] {msg}")),
-                Err(err) => app.flash_error(format!("[shard_err] {err}")),
-            },
-            Err(err) => app.flash_error(format!("[shard_err] {err}")),
-        },
-        UserAction::UnmountShard { target } => match client.shard_unmount(target).await {
-            Ok(msg) => app.flash(format!("[shard] {msg}")),
-            Err(err) => app.flash_error(format!("[shard_err] {err}")),
-        },
-        UserAction::RefreshShard { target } => match client.shard_refresh(target).await {
-            Ok(msg) => app.flash(format!("[shard] {msg}")),
-            Err(err) => app.flash_error(format!("[shard_err] {err}")),
-        },
         UserAction::Status => match client.status().await {
             Ok(s) => app.local_output(vec![
                 format!(
@@ -548,10 +525,9 @@ async fn dispatch_action<T: Transport>(
                     s.effective_taint
                 ),
                 format!(
-                    "  workers={} approvals={} shards={} intentions={}",
+                    "  workers={} approvals={} intentions={}",
                     s.active_workers,
                     s.pending_approvals.len(),
-                    s.shards.len(),
                     s.intentions_count
                 ),
                 format!(
@@ -579,25 +555,6 @@ async fn dispatch_action<T: Transport>(
         UserAction::CancelIntention { id } => match client.intention_cancel(id).await {
             Ok(msg) => app.flash(format!("[intention] {msg}")),
             Err(err) => app.flash_error(format!("[intention_err] {err}")),
-        },
-        UserAction::ListShards => match client.shard_list().await {
-            Ok(shards) if shards.is_empty() => app.flash("[shards] (none mounted)"),
-            Ok(shards) => app.local_output(
-                shards
-                    .into_iter()
-                    .map(|s| {
-                        let pin = if s.pinned { " [PIN]" } else { "" };
-                        let stale = if s.stale { " [STALE]" } else { "" };
-                        format!(
-                            "[shard] {} -> {} ({:?}){pin}{stale}",
-                            s.mount_name,
-                            s.shard.slug(),
-                            s.taint
-                        )
-                    })
-                    .collect(),
-            ),
-            Err(err) => app.flash_error(format!("[shard_err] {err}")),
         },
         UserAction::ProviderList => match client.provider_list().await {
             Ok(providers) => app.local_output(
@@ -1337,17 +1294,6 @@ mod tests {
             1,
             "committed_lines as notices"
         );
-    }
-
-    #[test]
-    fn shard_slug_parsing() {
-        assert_eq!(parse_shard_slug("continuum").unwrap(), ShardId::Continuum);
-        assert_eq!(
-            parse_shard_slug("topic:rust").unwrap(),
-            ShardId::Topic("rust".into())
-        );
-        assert!(parse_shard_slug("topic:").is_err());
-        assert!(parse_shard_slug("unknown:foo").is_err());
     }
 
     #[tokio::test]
@@ -2847,5 +2793,269 @@ mod tests {
         .await;
         assert_eq!(app.message_text(), Some("[model] no such model `x`"));
         assert!(app.msg.as_ref().unwrap().error);
+    }
+    // ---- /agatho, /context and /forget-untrusted ----
+
+    fn blank_report(window: agd_proto::AgathoWindow, calls: u64) -> agd_proto::AgathoReport {
+        agd_proto::AgathoReport {
+            window,
+            generated_ms: 1,
+            first_ms: None,
+            last_ms: None,
+            calls,
+            turns: 1,
+            cost: Default::default(),
+            cache: Default::default(),
+            context: Default::default(),
+            savings: Default::default(),
+            quality: Default::default(),
+            latency: Default::default(),
+            per_model: vec![],
+            verified: None,
+            notes: vec![],
+        }
+    }
+
+    fn requests_of(sent: &Arc<Mutex<Vec<Frame>>>) -> Vec<agd_proto::Request> {
+        sent.lock()
+            .unwrap()
+            .iter()
+            .filter_map(|f| match f {
+                Frame::Req { body, .. } => Some(body.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn feature_app() -> App {
+        let mut app = App::new(clock());
+        app.set_capabilities(vec![
+            "subscribe".into(),
+            "transcript.v1".into(),
+            "agatho.v1".into(),
+            "context".into(),
+        ]);
+        app
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn agatho_sends_the_day_window_renders_the_answer_and_w_sends_the_next_window() {
+        use agd_proto::AgathoWindow;
+        let (client, sent) = subscribed_client(vec![
+            subscribed(1, None),
+            Step::Gate(2),
+            res(
+                2,
+                IpcResponse::AgathoReport {
+                    report: Box::new(blank_report(AgathoWindow::Day, 7)),
+                },
+            ),
+            Step::Gate(3),
+            res(
+                3,
+                IpcResponse::AgathoReport {
+                    report: Box::new(blank_report(AgathoWindow::Week, 31)),
+                },
+            ),
+        ])
+        .await;
+        let (key_tx, mut key_rx) = mpsc::unbounded_channel::<Event>();
+        type_line(&key_tx, "/agatho");
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            key_tx.send(key_event(KeyCode::Char('w'))).unwrap();
+            std::future::pending::<()>().await;
+        });
+        let mut app = feature_app();
+        let mut last_seen = None;
+        let mut io = CaptureIo::default();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            session_loop(
+                client,
+                || async { Err::<Client<ScriptTransport>, _>(ClientError::ConnectionClosed) },
+                &mut app,
+                &mut last_seen,
+                &mut key_rx,
+                &mut io,
+                &mut None,
+            ),
+        )
+        .await;
+        let requests = requests_of(&sent);
+        assert!(matches!(requests[0], agd_proto::Request::Subscribe { .. }));
+        assert_eq!(
+            requests[1],
+            agd_proto::Request::AgathoReport {
+                window: AgathoWindow::Day
+            }
+        );
+        assert_eq!(
+            requests[2],
+            agd_proto::Request::AgathoReport {
+                window: AgathoWindow::Week
+            }
+        );
+        assert_eq!(requests.len(), 3, "nothing else was sent");
+        let frames = io.frames.concat();
+        assert!(frames.contains("agatho · day · 7 calls"), "the day answer");
+        let last = io.frames.last().unwrap();
+        assert!(last.contains("agatho · week · 31 calls"), "{last}");
+        assert!(last.contains("COST"), "{last}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn context_sends_a_context_report_request_and_shows_the_block() {
+        let (client, sent) = subscribed_client(vec![
+            subscribed(1, None),
+            Step::Gate(2),
+            res(
+                2,
+                IpcResponse::ContextReport {
+                    budget_tokens: 128_000,
+                    used_tokens: 52_800,
+                    parts: vec![agd_proto::ContextPart {
+                        label: "instructions".into(),
+                        tokens: 6_200,
+                    }],
+                    last_rebase: Some(agd_proto::ContextRebase {
+                        age_ms: 840_000,
+                        reason: "free_ttl_expired".into(),
+                    }),
+                    last_cache_hit_pct: Some(71.0),
+                    untrusted_sources: 0,
+                    estimated: false,
+                    split_estimated: true,
+                },
+            ),
+        ])
+        .await;
+        let (key_tx, mut key_rx) = mpsc::unbounded_channel::<Event>();
+        type_line(&key_tx, "/context");
+        let mut app = feature_app();
+        let mut last_seen = None;
+        let mut io = CaptureIo::default();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            session_loop(
+                client,
+                || async { Err::<Client<ScriptTransport>, _>(ClientError::ConnectionClosed) },
+                &mut app,
+                &mut last_seen,
+                &mut key_rx,
+                &mut io,
+                &mut None,
+            ),
+        )
+        .await;
+        assert_eq!(
+            requests_of(&sent)[1..],
+            [agd_proto::Request::ContextReport],
+            "one request, nothing else"
+        );
+        let last = io.frames.last().unwrap();
+        assert!(last.contains("context · 41% of 128k tokens"), "{last}");
+        assert!(last.contains("instructions"), "{last}");
+        assert!(
+            last.contains("last rebuilt 14 min ago (cache expired)"),
+            "{last}"
+        );
+        assert!(
+            app.overlay.is_none(),
+            "a block in the transcript, not an overlay"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_agatho_request_shows_the_error_in_the_overlay() {
+        use agd_proto::AgathoWindow;
+        let (mut app, sent) = run_provider_action(
+            UserAction::AgathoReport {
+                window: AgathoWindow::Day,
+            },
+            vec![IpcResponse::Error {
+                code: "unavailable".into(),
+                message: "telemetry is not recorded for a hosted mind".into(),
+            }],
+        )
+        .await;
+        assert_eq!(
+            sent,
+            [agd_proto::Request::AgathoReport {
+                window: AgathoWindow::Day
+            }]
+        );
+        // The overlay was not open in this bare App, so nothing changed; open it and ask again.
+        app.set_capabilities(vec!["agatho.v1".into()]);
+        app.open_agatho(AgathoWindow::Day);
+        let mut mock = MockTransport::new();
+        mock.push_response(IpcResponse::Error {
+            code: "unavailable".into(),
+            message: "telemetry is not recorded for a hosted mind".into(),
+        });
+        let mut client = Client::new(mock);
+        dispatch_action(
+            Some(&mut client),
+            &mut app,
+            UserAction::AgathoReport {
+                window: AgathoWindow::Day,
+            },
+            &mut None,
+            &mut None,
+        )
+        .await;
+        let screen = view::render_plain(&mut app, 100, 30, &Theme::new(false, true));
+        assert!(
+            screen.contains("telemetry is not recorded for a hosted mind"),
+            "{screen}"
+        );
+        // Not connected: the overlay says so too.
+        app.open_agatho(AgathoWindow::Day);
+        dispatch_action::<MockTransport>(
+            None,
+            &mut app,
+            UserAction::AgathoReport {
+                window: AgathoWindow::Day,
+            },
+            &mut None,
+            &mut None,
+        )
+        .await;
+        let screen = view::render_plain(&mut app, 100, 30, &Theme::new(false, true));
+        assert!(screen.contains("not connected"), "{screen}");
+    }
+
+    #[test]
+    fn the_forget_untrusted_result_is_plain_words() {
+        assert_eq!(clean_result(0, false), "nothing untrusted to drop");
+        assert_eq!(clean_result(0, true), "nothing untrusted to drop");
+        assert_eq!(
+            clean_result(1, true),
+            "dropped 1 untrusted source; context rebuilt"
+        );
+        assert_eq!(
+            clean_result(2, true),
+            "dropped 2 untrusted sources; context rebuilt"
+        );
+        assert_eq!(clean_result(2, false), "dropped 2 untrusted sources");
+    }
+
+    #[tokio::test]
+    async fn forget_untrusted_flashes_the_result_line() {
+        let clean = |n: usize, rebased: bool| {
+            IpcResponse::Clean(agd_proto::CleanReport {
+                unmounted_external: (0..n).map(|i| format!("external:{i}")).collect(),
+                effective_taint: agd_proto::TaintLevel::TrustedUser,
+                rebased,
+            })
+        };
+        let (app, sent) = run_provider_action(UserAction::Clean, vec![clean(2, true)]).await;
+        assert_eq!(sent, [agd_proto::Request::Clean]);
+        assert_eq!(
+            app.message_text(),
+            Some("dropped 2 untrusted sources; context rebuilt")
+        );
+        let (app, _) = run_provider_action(UserAction::Clean, vec![clean(0, false)]).await;
+        assert_eq!(app.message_text(), Some("nothing untrusted to drop"));
     }
 }

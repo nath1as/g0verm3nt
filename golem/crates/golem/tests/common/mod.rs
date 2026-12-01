@@ -57,7 +57,8 @@ impl Rig {
         app.set_capabilities(vec![
             "subscribe".into(),
             "approvals".into(),
-            "shards".into(),
+            "agatho.v1".into(),
+            "context".into(),
             "intentions".into(),
             "providers".into(),
             "transcript.v1".into(),
@@ -198,3 +199,199 @@ pub fn tool_done(id: &str, is_error: bool, summary: &str) -> TurnEventKind {
 }
 
 pub mod vimtest;
+
+// ---------------------------------------------------------------------------- agatho fixtures
+
+use agd_proto::{
+    AgathoReport, AgathoWindow, BaselineSection, CacheSection, ContextSection, CostSection,
+    FigureKind, LatencySection, QualitySection, SavingFigure, SavingsSection, TriggerCount,
+    VerifiedResult,
+};
+
+fn figure(
+    name: &str,
+    kind: FigureKind,
+    percent: f64,
+    actual: f64,
+    baseline: f64,
+    unit: &str,
+) -> SavingFigure {
+    SavingFigure {
+        name: name.into(),
+        kind,
+        percent,
+        actual,
+        baseline,
+        unit: unit.into(),
+    }
+}
+
+/// A report with every section filled in; enough calls that the sample is not small.
+pub fn full_report(window: AgathoWindow) -> AgathoReport {
+    AgathoReport {
+        window,
+        generated_ms: 1_000,
+        first_ms: Some(0),
+        last_ms: Some(80_000_000),
+        calls: 120,
+        turns: 9,
+        cost: CostSection {
+            billed_usd: 0.0412,
+            input_tokens: 182_000,
+            cached_read_tokens: 448_000,
+            cache_write_tokens: 12_000,
+            output_tokens: 9_100,
+            reasoning_tokens: 0,
+            pricing_known: true,
+            price_source: Some("live catalogue 2026-12-01".into()),
+            by_role: vec![],
+        },
+        cache: CacheSection {
+            hit_rate_pct: Some(71.0),
+            after_rebase_hit_pct: Some(38.0),
+            rebases: 2,
+            rebases_by_trigger: vec![
+                TriggerCount {
+                    trigger: "free_ttl_expired".into(),
+                    count: 1,
+                },
+                TriggerCount {
+                    trigger: "hard_context_margin".into(),
+                    count: 1,
+                },
+            ],
+        },
+        context: ContextSection {
+            tool_output_raw_chars: 312_000,
+            tool_output_kept_chars: 41_000,
+            elided_outputs: 23,
+            rereads_after_elision: 1,
+            overflow_recoveries: 0,
+            avg_prompt_tokens: 20_000,
+        },
+        savings: SavingsSection {
+            figures: vec![
+                figure("cost", FigureKind::Estimated, 68.0, 0.0056, 0.0179, "usd"),
+                figure(
+                    "input_tokens",
+                    FigureKind::Estimated,
+                    58.0,
+                    182_000.0,
+                    433_000.0,
+                    "tokens",
+                ),
+            ],
+            baseline: Some(BaselineSection::default()),
+            actual_mind_usd: 0.0412,
+            excluded_calls: 0,
+            excluded_usd: 0.0,
+            calls: 120,
+            turns: 9,
+            small_sample: false,
+            assumptions: vec![
+                "same steps and outputs".into(),
+                "raw tool output capped at 30k chars".into(),
+                "compaction at 80%".into(),
+            ],
+        },
+        quality: QualitySection {
+            turns: 9,
+            turns_completed: 9,
+            tool_calls: 57,
+            tool_errors: 3,
+            edits_attempted: 6,
+            edits_applied: 6,
+            verify_runs: 5,
+            verify_passed: 4,
+            interventions: 1,
+            ..QualitySection::default()
+        },
+        latency: LatencySection {
+            first_token_median_ms: Some(900),
+            first_token_p95_ms: Some(2_400),
+            turn_median_ms: Some(14_000),
+            turn_p95_ms: Some(51_000),
+        },
+        per_model: vec![],
+        verified: None,
+        notes: vec![],
+    }
+}
+
+/// Nothing recorded in the window.
+pub fn empty_report(window: AgathoWindow) -> AgathoReport {
+    AgathoReport {
+        window,
+        generated_ms: 1_000,
+        first_ms: None,
+        last_ms: None,
+        calls: 0,
+        turns: 0,
+        cost: CostSection::default(),
+        cache: CacheSection::default(),
+        context: ContextSection::default(),
+        savings: SavingsSection::default(),
+        quality: QualitySection::default(),
+        latency: LatencySection::default(),
+        per_model: vec![],
+        verified: None,
+        notes: vec![],
+    }
+}
+
+/// Few calls, and the estimate says the mind spent MORE than the baseline.
+pub fn small_sample_report(window: AgathoWindow) -> AgathoReport {
+    let mut r = full_report(window);
+    r.calls = 12;
+    r.turns = 3;
+    r.savings.calls = 12;
+    r.savings.turns = 3;
+    r.savings.small_sample = true;
+    r.savings.figures = vec![
+        figure("cost", FigureKind::Estimated, -28.0, 0.0230, 0.0180, "usd"),
+        figure(
+            "cost_vs_uncached",
+            FigureKind::Estimated,
+            0.0,
+            0.0230,
+            0.0230,
+            "usd",
+        ),
+    ];
+    r.notes = vec!["price unknown for syn:small:text, cost uses the default rate".into()];
+    r
+}
+
+pub fn verified_result() -> VerifiedResult {
+    VerifiedResult {
+        date: "2026-12-01".into(),
+        model: "syn:small:text".into(),
+        tasks: 12,
+        repeats: 3,
+        solve_rate_a: 0.83,
+        solve_rate_b: 0.80,
+        cost_saving_pct: 41.0,
+        cost_saving_ci: [32.0, 50.0],
+        solve_diff_pts: 3.0,
+        solve_diff_ci: [-2.0, 8.0],
+        margin_pts: 3.0,
+        claim_supported: true,
+    }
+}
+
+pub fn verified_report(window: AgathoWindow) -> AgathoReport {
+    let mut r = full_report(window);
+    r.verified = Some(verified_result());
+    r
+}
+
+/// Open the agatho overlay through the command and hand it `report`.
+pub fn agatho_rig(report: AgathoReport) -> Rig {
+    let mut r = Rig::insert();
+    let acts = r.keys(&format!("/agatho {}", report.window.as_str()));
+    assert!(acts.is_empty(), "{acts:?}");
+    let acts = r.code(KeyCode::Enter);
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    r.app.agatho_loaded(report);
+    r
+}

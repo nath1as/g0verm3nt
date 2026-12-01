@@ -8,10 +8,10 @@ use std::collections::VecDeque;
 
 use agd_proto::effect::HostInfo;
 use agd_proto::{
-    CleanReport, ClientInfo, DEFAULT_MAX_IPC_FRAME_BYTES, DaemonStatusSnapshot, Frame,
-    InferRequest, InferResponse, Intention, IpcShardSummary, ModelInfo, PROTOCOL_VERSION,
-    ProviderStatus, Request, Response, Secret, SequencedTurnEvent, ShardId, StreamSnapshotData,
-    SubmitQueueMode, TurnEventKind,
+    AgathoReport, AgathoWindow, CleanReport, ClientInfo, ContextPart, ContextRebase,
+    DEFAULT_MAX_IPC_FRAME_BYTES, DaemonStatusSnapshot, Frame, InferRequest, InferResponse,
+    Intention, IpcShardSummary, ModelInfo, PROTOCOL_VERSION, ProviderStatus, Request, Response,
+    Secret, SequencedTurnEvent, ShardId, StreamSnapshotData, SubmitQueueMode, TurnEventKind,
 };
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -44,6 +44,21 @@ pub enum ClientError {
     Json(#[from] serde_json::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// The fields of [`Response::ContextReport`], as returned by [`Client::context_report`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextSnapshot {
+    pub budget_tokens: u64,
+    pub used_tokens: u64,
+    pub parts: Vec<ContextPart>,
+    pub last_rebase: Option<ContextRebase>,
+    pub last_cache_hit_pct: Option<f64>,
+    pub untrusted_sources: u32,
+    /// The total is the daemon's estimate rather than provider-reported.
+    pub estimated: bool,
+    /// The split into parts is an estimate.
+    pub split_estimated: bool,
 }
 
 impl From<agd_proto::ProtoError> for ClientError {
@@ -704,6 +719,46 @@ impl<T: Transport> Client<T> {
             Response::Error { code, message } => Err(ClientError::Remote { code, message }),
             other => Err(ClientError::InvalidConfig(format!(
                 "unexpected response to ListModels: {other:?}"
+            ))),
+        }
+    }
+
+    /// Measured and estimated figures for `window` (needs the `agatho.v1` capability).
+    pub async fn agatho_report(&mut self, window: AgathoWindow) -> Result<AgathoReport> {
+        match self.request(Request::AgathoReport { window }).await? {
+            Response::AgathoReport { report } => Ok(*report),
+            Response::Error { code, message } => Err(ClientError::Remote { code, message }),
+            other => Err(ClientError::InvalidConfig(format!(
+                "unexpected response to AgathoReport: {other:?}"
+            ))),
+        }
+    }
+
+    /// What the mind is holding and how full it is (needs the `context` capability).
+    pub async fn context_report(&mut self) -> Result<ContextSnapshot> {
+        match self.request(Request::ContextReport).await? {
+            Response::ContextReport {
+                budget_tokens,
+                used_tokens,
+                parts,
+                last_rebase,
+                last_cache_hit_pct,
+                untrusted_sources,
+                estimated,
+                split_estimated,
+            } => Ok(ContextSnapshot {
+                budget_tokens,
+                used_tokens,
+                parts,
+                last_rebase,
+                last_cache_hit_pct,
+                untrusted_sources,
+                estimated,
+                split_estimated,
+            }),
+            Response::Error { code, message } => Err(ClientError::Remote { code, message }),
+            other => Err(ClientError::InvalidConfig(format!(
+                "unexpected response to ContextReport: {other:?}"
             ))),
         }
     }

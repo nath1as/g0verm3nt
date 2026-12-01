@@ -1,11 +1,11 @@
 
- g╭ Help ────────────────────────────────────────────────────────────────────────────────────────╮
- m│ INSERT (typing goes to the input box)                                                        │
+  ╭ Help ────────────────────────────────────────────────────────────────────────────────────────╮
+  │ INSERT (typing goes to the input box)                                                        │
   │   Enter                    send (steers a running turn, otherwise starts one)                │
- v│   Alt-Enter                queue as a follow-up                                              │
- m│   Ctrl-J                   new line                                                          │
+  │   Alt-Enter                queue as a follow-up                                              │
+  │   Ctrl-J                   new line                                                          │
   │   Shift-Enter              new line (where the terminal reports it)                          │
- T│   Up                       previous prompt (one-line input), else move up                    │
+  │   Up                       previous prompt (one-line input), else move up                    │
   │   Down                     next prompt (one-line input), else move down                      │
   │   Left                     line editing                                                      │
   │   Ctrl-A / Home            start of line                                                     │
@@ -23,8 +23,8 @@
   │   Ctrl-R {reg}             paste a register ("a, "0, "" ...)                                 │
   │   Ctrl-O {cmd}             one NORMAL command, then INSERT again                             │
   │   Ctrl-Z                   suspend golem (fg brings it back)                                 │
-╭─│   ?                        help (on an empty input)                                          │─╮
-│ │   /                        command menu (as the first character)                             │ │
-╰─│   Paste                    inserted as text, newlines included; never sent by the paste      │─╯
- N╰ q close · j/k scroll ────────────────────────────────────────────────────────────────────────╯l
+  │   ?                        help (on an empty input)                                          │
+  │   /                        command menu (as the first character)                             │
+  │   Paste                    inserted as text, newlines included; never sent by the paste      │
+  ╰ q close · j/k scroll ────────────────────────────────────────────────────────────────────────╯
  j/k move · w/b words · v visual · y yank · / search · : command · i insert · g? help

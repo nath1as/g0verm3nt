@@ -6,7 +6,10 @@
 use crate::app::{App, MenuEntry};
 use crate::picker::{Choice, RemoteList};
 use crate::tui::UserAction;
-use agd_proto::{CAPABILITY_MODELS, CAPABILITY_PROVIDERS, PROVIDER_IDS};
+use agd_proto::{
+    AgathoWindow, CAPABILITY_AGATHO_V1, CAPABILITY_CONTEXT, CAPABILITY_MODELS,
+    CAPABILITY_PROVIDERS, PROVIDER_IDS,
+};
 
 /// Where the valid values of an argument come from. One source drives both the completion
 /// after `/<command> ` and the picker that opens when a command that needs the argument is run
@@ -19,13 +22,11 @@ pub enum Choices {
     Models,
     /// The providers and the state of their keys (`ProviderList`).
     Providers,
-    /// The currently mounted shards (already held).
-    MountedShards,
     /// Pending approvals, with operation and target (already held).
     PendingApprovals,
     /// Scheduled intentions (`IntentionList`).
     Intentions,
-    /// Things `/inspect` can show: approvals and shards (already held).
+    /// Things `/inspect` can show: approvals (already held).
     Inspectables,
 }
 
@@ -53,7 +54,6 @@ impl Choices {
     /// What the message line says when a source held locally has nothing to offer.
     pub fn empty_text(self) -> &'static str {
         match self {
-            Choices::MountedShards => "no mounted shards",
             Choices::PendingApprovals => "no pending approvals",
             Choices::Inspectables => "nothing to inspect",
             _ => "nothing to choose from",
@@ -65,21 +65,6 @@ impl Choices {
     pub fn items(self, state: &App) -> Vec<Choice> {
         match self {
             Choices::Static(list) => list.iter().map(|(v, d)| Choice::new(*v, *d)).collect(),
-            Choices::MountedShards => state
-                .ambient
-                .mounted_shards
-                .iter()
-                .map(|b| {
-                    let mut flags = vec![format!("{:?}", b.taint).to_lowercase()];
-                    if b.pinned {
-                        flags.push("pinned".into());
-                    }
-                    if b.stale {
-                        flags.push("stale".into());
-                    }
-                    Choice::new(b.name.clone(), flags.join(" · "))
-                })
-                .collect(),
             Choices::PendingApprovals => state
                 .approvals
                 .iter()
@@ -90,18 +75,11 @@ impl Choices {
                 })
                 .collect(),
             Choices::Inspectables => {
-                let mut out: Vec<Choice> = state
+                let out: Vec<Choice> = state
                     .approvals
                     .iter()
                     .map(|a| Choice::new(a.id.clone(), format!("approval · {}", a.operation)))
                     .collect();
-                out.extend(
-                    state
-                        .ambient
-                        .mounted_shards
-                        .iter()
-                        .map(|b| Choice::new(b.name.clone(), "shard")),
-                );
                 out
             }
             Choices::Models | Choices::Providers | Choices::Intentions => {
@@ -185,6 +163,8 @@ pub struct ParsedArgs<'a> {
 pub struct CommandSpec {
     pub name: &'static str,
     pub aliases: &'static [&'static str],
+    /// Names that work but are not listed in help, the menu or completion.
+    pub hidden_aliases: &'static [&'static str],
     pub summary: &'static str,
     pub usage: &'static str,
     pub args: &'static [ArgSpec],
@@ -195,7 +175,7 @@ pub struct CommandSpec {
 
 impl CommandSpec {
     pub fn matches(&self, name: &str) -> bool {
-        self.name == name || self.aliases.contains(&name)
+        self.name == name || self.aliases.contains(&name) || self.hidden_aliases.contains(&name)
     }
 
     /// Visible unless it needs a capability the daemon did not announce. Capabilities are
@@ -221,6 +201,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/approve",
         aliases: &[],
+        hidden_aliases: &[],
         summary: "Approve a pending approval (auto-picks a sole one)",
         usage: "/approve [id]",
         args: &[arg("id", false, Some(Choices::PendingApprovals))],
@@ -230,6 +211,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/deny",
         aliases: &[],
+        hidden_aliases: &[],
         summary: "Deny a pending approval, with a reason",
         usage: "/deny <id> [reason]",
         args: &[
@@ -240,44 +222,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         run: run_deny,
     },
     CommandSpec {
-        name: "/mount",
-        aliases: &[],
-        summary: "Mount context shard",
-        usage: "/mount <shard> [--pin] [--name a]",
-        args: &[arg("shard", true, None)],
-        requires: Some("shards"),
-        run: run_mount,
-    },
-    CommandSpec {
-        name: "/unmount",
-        aliases: &[],
-        summary: "Unmount shard by name or slug",
-        usage: "/unmount <target>",
-        args: &[arg("target", true, Some(Choices::MountedShards))],
-        requires: Some("shards"),
-        run: run_unmount,
-    },
-    CommandSpec {
-        name: "/refresh",
-        aliases: &[],
-        summary: "Refresh stale shard(s)",
-        usage: "/refresh [target]",
-        args: &[arg("target", false, Some(Choices::MountedShards))],
-        requires: Some("shards"),
-        run: run_refresh,
-    },
-    CommandSpec {
-        name: "/shards",
-        aliases: &[],
-        summary: "List mounted shards",
-        usage: "/shards",
-        args: &[],
-        requires: Some("shards"),
-        run: run_shards,
-    },
-    CommandSpec {
         name: "/model",
         aliases: &[],
+        hidden_aliases: &[],
         summary: "Set active model for turns",
         usage: "/model <name>",
         args: &[arg("model", true, Some(Choices::Models))],
@@ -285,17 +232,19 @@ pub static COMMANDS: &[CommandSpec] = &[
         run: run_model,
     },
     CommandSpec {
-        name: "/clean",
+        name: "/forget-untrusted",
         aliases: &[],
-        summary: "Unmount external shards & clear taint",
-        usage: "/clean",
+        hidden_aliases: &["/clean"],
+        summary: "drop untrusted outside content from the mind's context",
+        usage: "/forget-untrusted",
         args: &[],
         requires: None,
-        run: run_clean,
+        run: run_forget_untrusted,
     },
     CommandSpec {
         name: "/status",
         aliases: &[],
+        hidden_aliases: &[],
         summary: "Show daemon status summary",
         usage: "/status",
         args: &[],
@@ -303,8 +252,33 @@ pub static COMMANDS: &[CommandSpec] = &[
         run: run_status,
     },
     CommandSpec {
+        name: "/context",
+        aliases: &[],
+        hidden_aliases: &[],
+        summary: "Show what the mind is holding and how full it is",
+        usage: "/context",
+        args: &[],
+        requires: Some(CAPABILITY_CONTEXT),
+        run: run_context,
+    },
+    CommandSpec {
+        name: "/agatho",
+        aliases: &[],
+        hidden_aliases: &[],
+        summary: "Cost, cache, savings and quality figures (window: turn, hour, day, week, all)",
+        usage: "/agatho [window]",
+        args: &[arg(
+            "window",
+            false,
+            Some(Choices::Static(crate::agatho::WINDOW_CHOICES)),
+        )],
+        requires: Some(CAPABILITY_AGATHO_V1),
+        run: run_agatho,
+    },
+    CommandSpec {
         name: "/intentions",
         aliases: &[],
+        hidden_aliases: &[],
         summary: "List scheduled intentions",
         usage: "/intentions",
         args: &[],
@@ -314,6 +288,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/intention-cancel",
         aliases: &[],
+        hidden_aliases: &[],
         summary: "Cancel a scheduled intention",
         usage: "/intention-cancel <id>",
         args: &[arg("id", true, Some(Choices::Intentions))],
@@ -323,6 +298,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/inspect",
         aliases: &[],
+        hidden_aliases: &[],
         summary: "Toggle or filter the inspector overlay",
         usage: "/inspect [id|off]",
         args: &[arg("id|off", false, Some(Choices::Inspectables))],
@@ -332,6 +308,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/provider",
         aliases: &[],
+        hidden_aliases: &[],
         summary: "List model providers; add or remove a key",
         usage: "/provider [add <name> | remove <name>]",
         args: &[ArgSpec {
@@ -346,6 +323,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/login",
         aliases: &[],
+        hidden_aliases: &[],
         summary: "Enter an API key for a provider (masked)",
         usage: "/login <name>",
         args: &[arg("name", true, Some(Choices::Providers))],
@@ -355,6 +333,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/logout",
         aliases: &[],
+        hidden_aliases: &[],
         summary: "Remove a provider's stored key",
         usage: "/logout <name>",
         args: &[arg("name", true, Some(Choices::Providers))],
@@ -364,6 +343,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/help",
         aliases: &["/?", "/h"],
+        hidden_aliases: &[],
         summary: "Show this help",
         usage: "/help",
         args: &[],
@@ -373,6 +353,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/quit",
         aliases: &["/q", "/wq"],
+        hidden_aliases: &[],
         summary: "Exit golem",
         usage: "/quit",
         args: &[],
@@ -431,58 +412,6 @@ fn run_deny(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
     }
 }
 
-fn run_mount(_ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
-    const USAGE: &str = "[mount] usage: /mount <shard> [--pin] [--name <alias>]";
-    let mut shard: Option<String> = None;
-    let mut name: Option<String> = None;
-    let mut pin = false;
-    let mut iter = args.rest.split_whitespace();
-    while let Some(tok) = iter.next() {
-        if tok == "--pin" {
-            pin = true;
-        } else if tok == "--name" {
-            let Some(alias) = iter.next() else {
-                return Outcome::Error("[mount] --name requires an alias".into());
-            };
-            name = Some(alias.to_string());
-        } else if let Some(alias) = tok.strip_prefix("--name=") {
-            if alias.is_empty() {
-                return Outcome::Error("[mount] --name= requires an alias".into());
-            }
-            name = Some(alias.to_string());
-        } else if tok.starts_with("--") {
-            return Outcome::Error(format!("[mount] unknown flag: {tok}"));
-        } else if shard.is_none() {
-            shard = Some(tok.to_string());
-        } else {
-            return Outcome::Error(USAGE.into());
-        }
-    }
-    match shard {
-        Some(shard) => Outcome::Request(UserAction::MountShard { shard, name, pin }),
-        None => Outcome::Error(USAGE.into()),
-    }
-}
-
-fn run_unmount(_ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
-    if args.rest.is_empty() {
-        Outcome::Error("[unmount] usage: /unmount <target>".into())
-    } else {
-        Outcome::Request(UserAction::UnmountShard {
-            target: args.rest.to_string(),
-        })
-    }
-}
-
-fn run_refresh(_ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
-    let target = (!args.rest.is_empty()).then(|| args.rest.to_string());
-    Outcome::Request(UserAction::RefreshShard { target })
-}
-
-fn run_shards(_ctx: &mut Ctx<'_>, _args: ParsedArgs<'_>) -> Outcome {
-    Outcome::Request(UserAction::ListShards)
-}
-
 fn run_model(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
     if args.rest.is_empty() {
         return Outcome::Error("[model] usage: /model <name>".into());
@@ -497,8 +426,32 @@ fn run_model(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
     Outcome::Request(UserAction::SwitchModel { model })
 }
 
-fn run_clean(_ctx: &mut Ctx<'_>, _args: ParsedArgs<'_>) -> Outcome {
+fn run_forget_untrusted(_ctx: &mut Ctx<'_>, _args: ParsedArgs<'_>) -> Outcome {
     Outcome::Request(UserAction::Clean)
+}
+
+fn run_context(_ctx: &mut Ctx<'_>, _args: ParsedArgs<'_>) -> Outcome {
+    Outcome::Request(UserAction::ContextReport)
+}
+
+fn run_agatho(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
+    let window = if args.rest.is_empty() {
+        AgathoWindow::Day
+    } else if args.rest.contains(char::is_whitespace) {
+        return Outcome::Error("[agatho] usage: /agatho [turn|hour|day|week|all]".into());
+    } else {
+        match AgathoWindow::parse(args.rest) {
+            Some(w) => w,
+            None => {
+                return Outcome::Error(format!(
+                    "[agatho] unknown window '{}' (turn, hour, day, week, all)",
+                    crate::items::scrub(args.rest)
+                ));
+            }
+        }
+    };
+    ctx.state.open_agatho(window);
+    Outcome::Request(UserAction::AgathoReport { window })
 }
 
 fn run_status(_ctx: &mut Ctx<'_>, _args: ParsedArgs<'_>) -> Outcome {
@@ -877,7 +830,6 @@ pub fn complete(state: &App, buf: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::app::Approval;
-    use crate::tui::MountedShardBadge;
     use agd_proto::TaintLevel;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::time::Instant;
@@ -977,65 +929,6 @@ mod tests {
             })
         );
 
-        // mount
-        assert_eq!(
-            run(&mut s, "/mount project:repo1 --pin --name core"),
-            req(UserAction::MountShard {
-                shard: "project:repo1".into(),
-                name: Some("core".into()),
-                pin: true
-            })
-        );
-        assert_eq!(
-            run(&mut s, "/mount r --name=x"),
-            req(UserAction::MountShard {
-                shard: "r".into(),
-                name: Some("x".into()),
-                pin: false
-            })
-        );
-        assert_eq!(
-            run(&mut s, "/mount"),
-            err("[mount] usage: /mount <shard> [--pin] [--name <alias>]")
-        );
-        assert_eq!(
-            run(&mut s, "/mount a b"),
-            err("[mount] usage: /mount <shard> [--pin] [--name <alias>]")
-        );
-        assert_eq!(
-            run(&mut s, "/mount a --name"),
-            err("[mount] --name requires an alias")
-        );
-        assert_eq!(
-            run(&mut s, "/mount a --name="),
-            err("[mount] --name= requires an alias")
-        );
-        assert_eq!(
-            run(&mut s, "/mount a --bogus"),
-            err("[mount] unknown flag: --bogus")
-        );
-
-        // unmount / refresh / shards
-        assert_eq!(
-            run(&mut s, "/unmount core"),
-            req(UserAction::UnmountShard {
-                target: "core".into()
-            })
-        );
-        assert_eq!(run(&mut s, "/unmount"), err("[unmount] no mounted shards"));
-        assert_eq!(
-            run(&mut s, "/refresh"),
-            req(UserAction::RefreshShard { target: None })
-        );
-        assert_eq!(
-            run(&mut s, "/refresh core"),
-            req(UserAction::RefreshShard {
-                target: Some("core".into())
-            })
-        );
-        assert_eq!(run(&mut s, "/shards"), req(UserAction::ListShards));
-        assert_eq!(run(&mut s, "/shards x"), err("[shards] usage: /shards"));
-
         // model against a daemon that does not announce `models`: the local override
         assert_eq!(run(&mut s, "/model"), err("[model] usage: /model <name>"));
         assert_eq!(
@@ -1058,9 +951,18 @@ mod tests {
         assert_eq!(run(&mut s, "/model"), picker("/model", Choices::Models));
         s.capabilities = None;
 
-        // clean / status / intentions / quit
-        assert_eq!(run(&mut s, "/clean"), req(UserAction::Clean));
-        assert_eq!(run(&mut s, "/clean now"), err("[clean] usage: /clean"));
+        // forget-untrusted (and its unlisted alias) / context / status / intentions / quit
+        assert_eq!(run(&mut s, "/forget-untrusted"), req(UserAction::Clean));
+        assert_eq!(
+            run(&mut s, "/forget-untrusted now"),
+            err("[forget-untrusted] usage: /forget-untrusted")
+        );
+        assert_eq!(run(&mut s, "/clean"), req(UserAction::Clean), "the alias");
+        assert_eq!(run(&mut s, "/context"), req(UserAction::ContextReport));
+        assert_eq!(
+            run(&mut s, "/context now"),
+            err("[context] usage: /context")
+        );
         assert_eq!(run(&mut s, "/status"), req(UserAction::Status));
         assert_eq!(run(&mut s, "/intentions"), req(UserAction::ListIntentions));
         assert_eq!(
@@ -1135,20 +1037,22 @@ mod tests {
             CommandSpec {
                 name: "/open",
                 aliases: &[],
+                hidden_aliases: &[],
                 summary: "always",
                 usage: "/open",
                 args: &[],
                 requires: None,
-                run: run_clean,
+                run: run_forget_untrusted,
             },
             CommandSpec {
                 name: "/gated",
                 aliases: &[],
+                hidden_aliases: &[],
                 summary: "needs cap",
                 usage: "/gated",
                 args: &[],
                 requires: Some("fancy"),
-                run: run_clean,
+                run: run_forget_untrusted,
             },
         ]
     }
@@ -1179,10 +1083,24 @@ mod tests {
         let mut s = App::default();
         s.capabilities = Some(vec!["subscribe".into()]);
         assert!(
-            matches!(run(&mut s, "/mount x"), Outcome::Error(m) if m.contains("missing capability 'shards'"))
+            matches!(run(&mut s, "/agatho"), Outcome::Error(m) if m.contains("missing capability 'agatho.v1'"))
+        );
+        assert!(
+            matches!(run(&mut s, "/context"), Outcome::Error(m) if m.contains("missing capability 'context'"))
         );
         assert!(matches!(run(&mut s, "/intentions"), Outcome::Error(_)));
+        assert_eq!(run(&mut s, "/forget-untrusted"), req(UserAction::Clean));
         assert_eq!(run(&mut s, "/clean"), req(UserAction::Clean));
+        // With the capabilities they open the overlay / ask for the report.
+        s.capabilities = Some(vec!["agatho.v1".into(), "context".into()]);
+        assert_eq!(
+            run(&mut s, "/agatho"),
+            req(UserAction::AgathoReport {
+                window: AgathoWindow::Day
+            })
+        );
+        assert_eq!(s.overlay, Some(crate::app::Overlay::Agatho));
+        assert_eq!(run(&mut s, "/context"), req(UserAction::ContextReport));
     }
 
     #[test]
@@ -1191,12 +1109,16 @@ mod tests {
         let help = help_lines(COMMANDS, None).join("\n");
         let hint = hint_names(COMMANDS, None, "/");
         assert_eq!(hint.len(), COMMANDS.len());
+        assert!(!help.contains("/clean") && !hint.contains(&"/clean"));
         for spec in COMMANDS {
             assert!(help.contains(spec.usage), "help missing {}", spec.name);
             assert!(help.contains(spec.summary));
             assert!(hint.contains(&spec.name), "hint missing {}", spec.name);
             for a in spec.aliases {
                 assert!(help.contains(a));
+            }
+            for a in spec.hidden_aliases {
+                assert!(!help.contains(a), "{a} is unlisted");
             }
         }
         let entries = menu(COMMANDS, &s, "/");
@@ -1215,41 +1137,38 @@ mod tests {
     fn tab_completes_names_and_first_argument() {
         let mut s = App::default();
         // unique prefix completes, with a space when the command takes arguments
-        assert_eq!(complete(&s, "/mou").as_deref(), Some("/mount "));
-        assert_eq!(complete(&s, "/cl").as_deref(), Some("/clean"));
+        assert_eq!(complete(&s, "/mod").as_deref(), Some("/model "));
+        assert_eq!(complete(&s, "/fo").as_deref(), Some("/forget-untrusted"));
+        assert_eq!(complete(&s, "/co").as_deref(), Some("/context"));
+        assert_eq!(complete(&s, "/ag").as_deref(), Some("/agatho "));
+        assert_eq!(
+            complete(&s, "/cl"),
+            None,
+            "the /clean alias is not completed"
+        );
         assert_eq!(complete(&s, "/inte").as_deref(), Some("/intention"));
         // ambiguous: extends to the common prefix only, then stops
-        assert_eq!(complete(&s, "/m").as_deref(), Some("/mo"));
-        assert_eq!(complete(&s, "/mo"), None);
+        assert_eq!(complete(&s, "/lo").as_deref(), Some("/log"));
+        assert_eq!(complete(&s, "/log"), None);
         assert_eq!(complete(&s, "/zzz"), None);
         assert_eq!(complete(&s, "plain"), None);
 
-        s.ambient.mounted_shards = vec![MountedShardBadge {
-            name: "core".into(),
-            pinned: false,
-            stale: false,
-            taint: TaintLevel::TrustedUser,
-        }];
         s.push_approval(approval("apr-1"));
-        assert_eq!(complete(&s, "/unmount c").as_deref(), Some("/unmount core"));
-        assert_eq!(complete(&s, "/refresh ").as_deref(), Some("/refresh core"));
         assert_eq!(
             complete(&s, "/approve a").as_deref(),
             Some("/approve apr-1")
         );
         assert_eq!(complete(&s, "/deny ").as_deref(), Some("/deny apr-1"));
-        assert_eq!(complete(&s, "/unmount x"), None);
-        assert_eq!(
-            complete(&s, "/mount c"),
-            None,
-            "no completer for shard slugs"
-        );
+        // The agatho windows complete after the command and a space.
+        assert_eq!(complete(&s, "/agatho w").as_deref(), Some("/agatho week"));
+        assert_eq!(complete(&s, "/agatho t").as_deref(), Some("/agatho turn"));
+        assert_eq!(complete(&s, "/agatho x"), None);
 
         // The menu accepts a partial command by completing it (Enter on a strict prefix).
         let mut s = App::default();
-        type_text(&mut s, "/unm");
+        type_text(&mut s, "/mod");
         assert!(press(&mut s, KeyCode::Enter).is_empty());
-        assert_eq!(s.input.text(), "/unmount ");
+        assert_eq!(s.input.text(), "/model ");
     }
 
     #[test]
@@ -1261,21 +1180,32 @@ mod tests {
                 .map(|e| e.label)
                 .collect()
         };
-        assert_eq!(names(&s, "/mo"), vec!["/mount", "/model"]);
+        assert_eq!(names(&s, "/mo"), vec!["/model"]);
         // Aliases match too, exact first.
         assert_eq!(names(&s, "/q"), vec!["/quit"]);
         assert!(menu(COMMANDS, &s, "/q")[0].runs);
-        assert!(!menu(COMMANDS, &s, "/mount")[0].runs);
+        assert!(!menu(COMMANDS, &s, "/model")[0].runs);
         s.push_approval(approval("apr-1"));
         let e = menu(COMMANDS, &s, "/approve a");
         assert_eq!(e.len(), 1);
         assert_eq!(e[0].fill, "/approve apr-1");
         s.capabilities = Some(vec!["subscribe".into()]);
         assert!(
-            names(&s, "/mou").is_empty(),
+            names(&s, "/ag").is_empty() && names(&s, "/con").is_empty(),
             "gated commands are not listed"
         );
-        assert!(names(&s, "/").contains(&"/clean".to_string()));
+        assert!(names(&s, "/").contains(&"/forget-untrusted".to_string()));
+        assert!(
+            names(&s, "/cl").is_empty() && !names(&s, "/").contains(&"/clean".to_string()),
+            "the alias is not offered"
+        );
+        s.capabilities = Some(vec!["agatho.v1".into()]);
+        let e = menu(COMMANDS, &s, "/agatho ");
+        assert_eq!(
+            e.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(),
+            ["turn", "hour", "day", "week", "all"]
+        );
+        assert_eq!(e[1].fill, "/agatho hour");
         assert!(menu(COMMANDS, &s, "plain").is_empty());
     }
 }

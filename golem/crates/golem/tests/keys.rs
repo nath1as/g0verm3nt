@@ -672,6 +672,7 @@ fn command_mode_runs_the_same_commands_without_the_slash() {
         ),
         ("status", user(UserAction::Status)),
         ("provider", user(UserAction::ProviderList)),
+        ("forget-untrusted", user(UserAction::Clean)),
         ("clean", user(UserAction::Clean)),
     ];
     for (line, expected) in cases {
@@ -708,12 +709,12 @@ fn command_mode_runs_the_same_commands_without_the_slash() {
 #[test]
 fn command_mode_tab_completes_esc_cancels_backspace_on_empty_cancels() {
     let mut r = normal_rig();
-    r.keys(":unm");
+    r.keys(":mod");
     assert!(r.app.menu_open());
     r.code(KeyCode::Tab);
     assert_eq!(
         r.app.cmdline.text(),
-        "unmount ",
+        "model ",
         "a single candidate: Tab completes"
     );
     r.esc();
@@ -722,14 +723,14 @@ fn command_mode_tab_completes_esc_cancels_backspace_on_empty_cancels() {
 
     // With several candidates Tab moves down the menu.
     let mut r = normal_rig();
-    r.keys(":mo");
-    assert_eq!(r.app.menu_entries().len(), 2);
+    r.keys(":in");
+    assert_eq!(r.app.menu_entries().len(), 3);
     r.code(KeyCode::Tab);
     assert_eq!(r.app.menu_selected, 1);
     r.code(KeyCode::Enter);
     assert_eq!(
         r.app.cmdline.text(),
-        "model ",
+        "intention-cancel ",
         "Enter accepts the selected entry"
     );
     assert_eq!(r.app.mode, Mode::Command);
@@ -777,14 +778,14 @@ fn menu_navigation_and_accept() {
 
     // Enter on a command without arguments runs it.
     let mut r = insert_rig();
-    r.keys("/cle");
+    r.keys("/forg");
     assert_eq!(r.code(KeyCode::Enter), user(UserAction::Clean));
     assert!(r.app.input.is_empty());
     // On a command with an argument it only fills the line.
     let mut r = insert_rig();
-    r.keys("/mou");
+    r.keys("/mod");
     assert!(r.code(KeyCode::Enter).is_empty());
-    assert_eq!(r.app.input.text(), "/mount ");
+    assert_eq!(r.app.input.text(), "/model ");
     // A complete command with optional arguments runs as typed.
     let mut r = insert_rig();
     r.keys("/provider");
@@ -817,7 +818,7 @@ fn menu_navigation_and_accept() {
 fn menu_is_gated_by_capabilities_and_closed_after_a_space_with_no_completer() {
     let mut r = insert_rig();
     r.app.set_capabilities(vec!["subscribe".into()]);
-    r.keys("/mou");
+    r.keys("/agat");
     assert!(
         r.app.menu_entries().is_empty(),
         "commands the daemon lacks are not listed"

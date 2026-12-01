@@ -173,7 +173,7 @@ sys.exit(0 if (u and "Say hello." in u[0]["text"]
     && pass "pty driver expectations" || { fail "pty driver expectations"; }
   sed 's/^/    /' "$TMP/pty.out"
   sleep 0.5
-  check "pty session caused exactly two more requests (two prompts; /nope, /status, /model stayed local)" \
+  check "pty session caused exactly two more requests (two prompts; /nope, /status, /model, /agatho, /context stayed local)" \
     test "$(( $(requests) - BEFORE ))" -eq 2
   check "the turn after the picker went to the mock with the chosen model name" python3 -I -c '
 import json,sys

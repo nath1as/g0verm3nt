@@ -1,34 +1,8 @@
 //! Types shared between the interface core ([`crate::app`]), the command registry and the
 //! session loop: the semantic actions the interface asks for, and masked secret entry.
 
-use agd_proto::{Secret, TaintLevel};
+use agd_proto::Secret;
 use serde::{Deserialize, Serialize};
-
-/// Mounted shard indicator (completion pool for `/unmount` and `/refresh`, inspector rows).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MountedShardBadge {
-    pub name: String,
-    pub pinned: bool,
-    pub stale: bool,
-    pub taint: TaintLevel,
-}
-
-impl MountedShardBadge {
-    pub fn format_badge(&self) -> String {
-        let mut flags = Vec::new();
-        if self.pinned {
-            flags.push("PIN");
-        }
-        if self.stale {
-            flags.push("STALE");
-        }
-        if flags.is_empty() {
-            self.name.clone()
-        } else {
-            format!("{}[{}]", self.name, flags.join(","))
-        }
-    }
-}
 
 /// Semantic actions emitted by the interface toward `agathodaemond` or the session loop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +11,7 @@ pub enum UserAction {
     StartTurn(String),
     Steer(String),
     FollowUp(String),
+    /// `/forget-untrusted` (and its alias `/clean`).
     Clean,
     ApproveNow {
         id: String,
@@ -49,19 +24,13 @@ pub enum UserAction {
         id: String,
         note: String,
     },
-    MountShard {
-        shard: String,
-        name: Option<String>,
-        pin: bool,
-    },
-    UnmountShard {
-        target: String,
-    },
-    RefreshShard {
-        target: Option<String>,
-    },
-    ListShards,
     Status,
+    /// `/context`: show what the mind is holding.
+    ContextReport,
+    /// `/agatho`: the report for a window, for the overlay.
+    AgathoReport {
+        window: agd_proto::AgathoWindow,
+    },
     ListIntentions,
     CancelIntention {
         id: String,

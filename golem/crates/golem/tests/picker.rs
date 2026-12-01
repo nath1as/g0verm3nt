@@ -8,7 +8,7 @@ use common::*;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use golem::app::{Action, Approval, Mode};
 use golem::picker::{self, Choice, RemoteList};
-use golem::tui::{MountedShardBadge, UserAction};
+use golem::tui::UserAction;
 
 fn model(spec: &str, provider: &str, aliases: &[&str], available: bool) -> ModelInfo {
     ModelInfo {
@@ -114,15 +114,6 @@ fn selected(r: &Rig) -> String {
         .unwrap_or_default()
 }
 
-fn shard(name: &str) -> MountedShardBadge {
-    MountedShardBadge {
-        name: name.into(),
-        pinned: false,
-        stale: false,
-        taint: agd_proto::TaintLevel::TrustedUser,
-    }
-}
-
 // ------------------------------------------------------------------------------ opening
 
 #[test]
@@ -150,9 +141,6 @@ fn every_command_without_its_argument_opens_its_picker_from_insert_and_from_comm
             Some(RemoteList::Intentions),
             |_| {},
         ),
-        ("unmount", "/unmount", None, |r| {
-            r.app.ambient.mounted_shards = vec![shard("core"), shard("notes")];
-        }),
         ("deny", "/deny", None, |r| {
             r.app.push_approval(approval("a1"));
             r.app.push_approval(approval("a2"));
@@ -207,15 +195,7 @@ fn approval(id: &str) -> Approval {
 #[test]
 fn a_free_text_argument_without_a_list_shows_usage_and_a_sole_approval_still_auto_picks() {
     let mut r = rig_with_models_cap();
-    assert!(from_insert(&mut r, "/mount").is_empty());
-    assert!(r.app.picker.is_none());
-    assert_eq!(
-        r.app.message_text(),
-        Some("[mount] usage: /mount <shard> [--pin] [--name <alias>]")
-    );
     // Nothing to list: a message, not an empty picker.
-    assert!(from_insert(&mut r, "/unmount").is_empty());
-    assert_eq!(r.app.message_text(), Some("[unmount] no mounted shards"));
     assert!(from_insert(&mut r, "/deny").is_empty());
     assert_eq!(r.app.message_text(), Some("[deny] no pending approvals"));
     // One pending approval: `/approve` answers it as it always did.
@@ -447,18 +427,6 @@ fn enter_runs_the_command_with_the_selected_value() {
         );
     }
 
-    // /unmount
-    let mut r = rig_with_models_cap();
-    r.app.ambient.mounted_shards = vec![shard("core"), shard("notes")];
-    from_insert(&mut r, "/unmount");
-    r.code(KeyCode::Down);
-    assert_eq!(
-        r.code(KeyCode::Enter),
-        user(UserAction::UnmountShard {
-            target: "notes".into()
-        })
-    );
-
     // /intention-cancel
     let mut r = rig_with_models_cap();
     from_insert(&mut r, "/intention-cancel");
@@ -605,14 +573,15 @@ fn model_is_gated_on_the_models_capability_and_an_old_daemon_keeps_the_local_ove
 #[test]
 fn the_same_choices_complete_after_the_command_and_a_space() {
     let mut r = rig_with_models_cap();
-    r.app.ambient.mounted_shards = vec![shard("core"), shard("notes")];
-    r.keys("/unmount ");
+    r.app.push_approval(approval("apr-core"));
+    r.app.push_approval(approval("apr-notes"));
+    r.keys("/deny ");
     let screen = r.screen(100, 30);
     assert!(
-        screen.contains("core") && screen.contains("notes"),
+        screen.contains("apr-core") && screen.contains("apr-notes"),
         "{screen}"
     );
-    r.keys("no");
+    r.keys("apr-n");
     assert_eq!(r.app.menu_entries().len(), 1);
 
     // A daemon list completes from the last one fetched; an unfetched one offers nothing.

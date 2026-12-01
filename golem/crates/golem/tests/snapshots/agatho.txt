@@ -1,0 +1,30 @@
+
+  ╭ agatho · day · 12 calls · 3 turns ───────────────────────────────────────────────────────────╮
+  │ COST                                           CACHE                                         │
+  │   billed           $0.0412                       hit rate         71%                        │
+  │   input            182k tokens                   after a rebase   38%                        │
+  │   cached read      448k tokens                   rebases          2 (cache expired 1 ·       │
+  │   output           9.1k tokens                                    context margin 1)          │
+  │   prices           live catalogue 2026-12-01                                                 │
+  │                                                                                              │
+  │ SAVINGS  est. vs an append-only harness with caching                                         │
+  │   cost              est. 28% more than an append-only harness ($0.0230 vs $0.0180)           │
+  │   cost vs uncached  est. the same ($0.0230 vs $0.0230)                                       │
+  │ based on 12 calls; fewer than 50, treat as indicative                                        │
+  │   assumptions: same steps and outputs · raw tool output capped at 30k chars · compaction at  │
+  │   80%                                                                                        │
+  │                                                                                              │
+  │ CONTEXT                                        QUALITY SIGNALS                               │
+  │   tool output trimmed  312k → 41k chars          turns completed   9 of 9                    │
+  │   re-read after trim   1 of 23                   tool errors       3 of 57                   │
+  │   overflow recoveries  0                         edit failures     0 of 6                    │
+  │                                                  verify passed     4 of 5                    │
+  │                                                  interventions     1                         │
+  │                                                                                              │
+  │ LATENCY                                        VERIFIED                                      │
+  │   first token  0.9s median · 2.4s p95            none yet: run agd eval                      │
+  │   turn         14s median · 51s p95                                                          │
+  │                                                                                              │
+  │ note: price unknown for syn:small:text, cost uses the default rate                           │
+  ╰ w window · r refresh · y copy json · j/k scroll · q close ───────────────────────────────────╯
+ ? shortcuts · / commands · esc normal mode

@@ -337,10 +337,14 @@ pub fn local_lines(
         let l = scrub(l);
         let pad = l.chars().take_while(|c| *c == ' ').count();
         let body = l.trim_start();
-        let rows = wrapped(
-            &[Span::raw(body.to_string())],
-            avail.saturating_sub(pad).max(4),
-        );
+        let room = avail.saturating_sub(pad).max(4);
+        // A line that fits keeps its spacing (aligned columns in `/context` and `/help`);
+        // only a longer one is word-wrapped.
+        let rows = if crate::markdown::text_width(body) <= room {
+            vec![(vec![Span::raw(body.to_string())], rowmark::Mark::default())]
+        } else {
+            wrapped(&[Span::raw(body.to_string())], room)
+        };
         for (spans, mark) in rows {
             let mut line = vec![margin(), bar(theme), Span::raw(" ".repeat(pad))];
             line.extend(spans);

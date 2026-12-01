@@ -766,7 +766,12 @@ fn highlight_cols(line: Line<'static>, from: usize, to: usize, style: Style) -> 
 
 // ---------------------------------------------------------------------------- overlays
 
-fn overlay_content(app: &App, inner_w: usize, theme: &Theme) -> (String, Vec<Line<'static>>) {
+fn overlay_content(
+    app: &App,
+    inner_w: usize,
+    screen_w: usize,
+    theme: &Theme,
+) -> (String, Vec<Line<'static>>) {
     let dim = theme.dim();
     match app.overlay.clone() {
         Some(Overlay::Help) => {
@@ -872,6 +877,10 @@ fn overlay_content(app: &App, inner_w: usize, theme: &Theme) -> (String, Vec<Lin
             }
             (" Registers ".to_string(), lines)
         }
+        Some(Overlay::Agatho) => match &app.agatho {
+            Some(view) => crate::agatho::overlay_lines(view, inner_w, screen_w >= 100, theme),
+            None => (String::new(), Vec::new()),
+        },
         None => (String::new(), Vec::new()),
     }
 }
@@ -880,24 +889,33 @@ fn draw_overlay(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     if app.overlay.is_none() || area.width < 10 || area.height < 5 {
         return;
     }
-    let w = area.width.saturating_sub(4).min(100);
+    // The agatho report has two columns on a wide screen, so its panel is wider.
+    let max_w = if app.overlay == Some(Overlay::Agatho) {
+        132
+    } else {
+        100
+    };
+    let w = area.width.saturating_sub(4).min(max_w);
     let h = area.height.saturating_sub(2);
     let rect = Rect::new(area.x + (area.width - w) / 2, area.y + 1, w, h);
     let inner_w = (w as usize).saturating_sub(4);
-    let (title, lines) = overlay_content(app, inner_w, theme);
+    let (title, lines) = overlay_content(app, inner_w, area.width as usize, theme);
     let view_h = (h as usize).saturating_sub(3);
     let max_scroll = lines.len().saturating_sub(view_h);
     app.overlay_scroll = app.overlay_scroll.min(max_scroll);
-    f.render_widget(Clear, rect);
+    // Clear the whole band of rows, not only the panel: with narrow side margins the text
+    // behind would otherwise show through as stray characters beside the border.
+    f.render_widget(Clear, Rect::new(area.x, rect.y, area.width, rect.height));
     let block = Block::bordered()
         .border_set(theme.glyphs.border)
         .border_style(theme.dim())
         .title(Span::styled(title, theme.bold()))
         .title_bottom(Line::from(Span::styled(
-            if max_scroll > 0 {
-                " q close · j/k scroll "
-            } else {
-                " q close "
+            match (app.overlay == Some(Overlay::Agatho), max_scroll > 0) {
+                (true, true) => " w window · r refresh · y copy json · j/k scroll · q close ",
+                (true, false) => " w window · r refresh · y copy json · q close ",
+                (false, true) => " q close · j/k scroll ",
+                (false, false) => " q close ",
             },
             theme.dim(),
         )));
@@ -1043,6 +1061,21 @@ fn draw_picker(f: &mut Frame, app: &App, area_above: Rect, theme: &Theme) -> Opt
             .unwrap_or(0)
             .min(width / 2)
             + 2;
+        // The right-hand column (price and context size) only where it fits next to the
+        // longest value and description; otherwise it goes before any name is cut.
+        let desc_w = picker
+            .visible()
+            .iter()
+            .map(|i| text_width(&items[*i].description))
+            .max()
+            .unwrap_or(0);
+        let right_w = picker
+            .visible()
+            .iter()
+            .map(|i| text_width(&items[*i].right))
+            .max()
+            .unwrap_or(0);
+        let show_right = right_w > 0 && 5 + value_w + desc_w + 2 + right_w + 1 <= width;
         let start = match sel_line {
             Some(sl) if sl >= content => sl + 1 - content,
             _ => 0,
@@ -1072,12 +1105,20 @@ fn draw_picker(f: &mut Frame, app: &App, area_above: Rect, theme: &Theme) -> Opt
                         ),
                         None => (Style::new(), items::scrub(&c.description)),
                     };
-                    body.push(Line::from(vec![
+                    let mut spans = vec![
                         Span::styled(marker, theme.accent()),
                         Span::styled(format!("{current} "), theme.accent()),
                         Span::styled(value, value_style),
-                        Span::styled(text, theme.dim()),
-                    ]));
+                        Span::styled(text.clone(), theme.dim()),
+                    ];
+                    if show_right && !c.right.is_empty() {
+                        let used = 5 + value_w + text_width(&text);
+                        let right = items::scrub(&c.right);
+                        let pad = width.saturating_sub(used + text_width(&right) + 1);
+                        spans.push(Span::raw(" ".repeat(pad)));
+                        spans.push(Span::styled(right, theme.dim()));
+                    }
+                    body.push(Line::from(spans));
                 }
             }
         }
