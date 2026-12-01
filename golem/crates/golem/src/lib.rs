@@ -6,6 +6,7 @@
 //! Depends only on `agd-proto` (wire types) and `agd-client` (transport); it contains no
 //! daemon or core logic.
 
+pub mod commands;
 pub mod tty;
 pub mod tui;
 
@@ -454,6 +455,39 @@ async fn dispatch_action<T: Transport>(
             Ok(msg) => state.commit_line(format!("[shard] {msg}")),
             Err(err) => state.commit_line(format!("[shard_err] {err}")),
         },
+        UserAction::Status => match client.status().await {
+            Ok(s) => state.commit_line(format!(
+                "[status] {} model={} taint={:?} workers={} approvals={} shards={} intentions={} queued={}/{} billed=${:.4}",
+                if s.continuum_idle { "idle" } else { "active" },
+                s.active_model,
+                s.effective_taint,
+                s.active_workers,
+                s.pending_approvals.len(),
+                s.shards.len(),
+                s.intentions_count,
+                s.queued_steers,
+                s.queued_follow_ups,
+                s.total_billed_usd
+            )),
+            Err(err) => state.commit_line(format!("[status_err] {err}")),
+        },
+        UserAction::ListIntentions => match client.intention_list().await {
+            Ok(list) if list.is_empty() => state.commit_line("[intentions] (none scheduled)"),
+            Ok(list) => {
+                for i in list {
+                    let on = if i.enabled { "" } else { " [DISABLED]" };
+                    state.commit_line(format!(
+                        "[intention] {} {:?} fired={}{on}: {}",
+                        i.id, i.schedule, i.fired_count, i.prompt
+                    ));
+                }
+            }
+            Err(err) => state.commit_line(format!("[intention_err] {err}")),
+        },
+        UserAction::CancelIntention { id } => match client.intention_cancel(id).await {
+            Ok(msg) => state.commit_line(format!("[intention] {msg}")),
+            Err(err) => state.commit_line(format!("[intention_err] {err}")),
+        },
         UserAction::ListShards => match client.shard_list().await {
             Ok(shards) => {
                 if shards.is_empty() {
@@ -626,7 +660,7 @@ where
 pub async fn run(args: TuiArgs) -> Result<()> {
     let socket = args.socket.unwrap_or_else(default_socket_path);
     let info = || ClientInfo::new("golem", env!("CARGO_PKG_VERSION"));
-    let (mut client, _welcome) = UnixClient::connect_unix(&socket, info())
+    let (mut client, welcome) = UnixClient::connect_unix(&socket, info())
         .await
         .map_err(|e| map_connect_error(&socket, e))?;
     let mut renderer = DiffRenderer::new();
@@ -641,6 +675,7 @@ pub async fn run(args: TuiArgs) -> Result<()> {
     }
 
     let mut state = TuiState::new();
+    state.set_capabilities(welcome.capabilities.clone());
     let mut last_seen_event_id = None;
     let subscription = client.subscribe(None).await.map_err(map_client_error)?;
     apply_subscription(&mut state, &mut last_seen_event_id, subscription);
@@ -931,6 +966,35 @@ mod tests {
         assert!(ran.is_err(), "the loop must still be running (idle)");
         assert_eq!(sent.lock().unwrap().len(), 1, "an idle loop must send nothing");
         assert!(io.frames.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unknown_slash_command_is_a_local_error_and_sends_no_frame() {
+        let (client, sent) = subscribed_client(vec![subscribed(1, None)]).await;
+        let (key_tx, mut key_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        key_tx.send(b"/nope\r".to_vec()).unwrap();
+        let mut state = TuiState::new();
+        let mut last_seen = None;
+        let mut io = CaptureIo::default();
+        let mut renderer = DiffRenderer::new();
+        let ran = tokio::time::timeout(
+            Duration::from_secs(2),
+            session_loop(
+                client,
+                || async { Err::<Client<ScriptTransport>, _>(ClientError::ConnectionClosed) },
+                &mut state,
+                &mut last_seen,
+                &mut key_rx,
+                &mut io,
+                &mut renderer,
+                100,
+                30,
+            ),
+        )
+        .await;
+        assert!(ran.is_err());
+        assert_eq!(sent.lock().unwrap().len(), 1, "only the subscribe; no prompt frame");
+        assert!(io.frames.concat().contains("unknown command: /nope"));
     }
 
     #[tokio::test(start_paused = true)]

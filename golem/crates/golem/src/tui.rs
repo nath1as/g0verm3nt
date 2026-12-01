@@ -8,6 +8,7 @@
 use std::fmt::Write as _;
 use std::ops::Range;
 
+use crate::commands::{self, UiEffect};
 use agd_proto::UsageReport;
 use agd_proto::TaintLevel;
 use serde::{Deserialize, Serialize};
@@ -219,6 +220,7 @@ pub enum KeyEvent {
     Backspace,
     Enter,
     AltEnter,
+    Tab,
     Up,
     Down,
     PageUp,
@@ -254,6 +256,11 @@ pub enum UserAction {
         target: Option<String>,
     },
     ListShards,
+    Status,
+    ListIntentions,
+    CancelIntention {
+        id: String,
+    },
     SwitchModel {
         model: String,
     },
@@ -289,6 +296,9 @@ pub struct TuiState {
     provisional_start_line: Option<usize>,
     provisional_buffer: String,
     next_followup_seq: u64,
+    /// Capabilities from the daemon's `Welcome`; `None` until known (all commands visible).
+    #[serde(default)]
+    pub capabilities: Option<Vec<String>>,
 }
 
 impl TuiState {
@@ -391,11 +401,20 @@ impl TuiState {
             return None;
         }
 
-        if mode == SubmitMode::Steer
-            && let Some(handled) = self.handle_slash_command(&text)
-        {
-            return handled;
-        }
+        // `//text` is the escape for a prompt that starts with a literal slash.
+        let text = match text.strip_prefix('/') {
+            Some(rest) if rest.starts_with('/') => rest.to_string(),
+            Some(_) => {
+                if mode == SubmitMode::Steer {
+                    return commands::dispatch(self, &text);
+                }
+                self.commit_line(
+                    "[error] slash commands run with Enter (use // for a literal leading slash)",
+                );
+                return None;
+            }
+            None => text,
+        };
 
         match mode {
             SubmitMode::Steer => match self.ambient.status {
@@ -416,143 +435,33 @@ impl TuiState {
         }
     }
 
-    fn handle_slash_command(&mut self, text: &str) -> Option<Option<UserAction>> {
-        let mut parts = text.splitn(2, char::is_whitespace);
-        let cmd = parts.next()?;
-        let rest = parts.next().unwrap_or("").trim();
-
-        match cmd {
-            "/clean" if rest.is_empty() => Some(Some(UserAction::Clean)),
-            "/quit" | "/q" if rest.is_empty() => Some(Some(UserAction::Quit)),
-            "/shards" if rest.is_empty() => Some(Some(UserAction::ListShards)),
-            "/refresh" => {
-                let target = (!rest.is_empty()).then(|| rest.to_string());
-                Some(Some(UserAction::RefreshShard { target }))
-            }
-            "/unmount" => {
-                if rest.is_empty() {
-                    self.commit_line("[unmount] usage: /unmount <target>");
-                    Some(None)
-                } else {
-                    Some(Some(UserAction::UnmountShard {
-                        target: rest.to_string(),
-                    }))
+    /// Apply the local effect of a slash command.
+    pub fn apply_effect(&mut self, effect: UiEffect) {
+        match effect {
+            UiEffect::Nothing => {}
+            UiEffect::Lines(lines) => {
+                for line in lines {
+                    self.commit_line(line);
                 }
             }
-            "/mount" => Some(self.parse_mount_command(rest)),
-            "/model" => {
-                if rest.is_empty() {
-                    self.commit_line("[model] usage: /model <alias>");
-                    Some(None)
-                } else {
-                    let alias = rest.to_string();
-                    self.ambient.active_model = Some(alias.clone());
-                    Some(Some(UserAction::SwitchModel { model: alias }))
-                }
+            UiEffect::ToggleInspector => {
+                self.inspector_open = !self.inspector_open;
+                self.inspector_filter = None;
             }
-            "/approve" => {
-                if rest.is_empty() {
-                    if self.now_lane.len() == 1 {
-                        let id = self.now_lane[0].id.clone();
-                        Some(self.approve_now(&id))
-                    } else {
-                        self.commit_line(format!(
-                            "[approve] specify an id ({} pending in Now lane)",
-                            self.now_lane.len()
-                        ));
-                        Some(None)
-                    }
-                } else {
-                    let res = self.approve_now(rest);
-                    if res.is_none() {
-                        self.commit_line(format!("[approve] no pending Now item with id '{rest}'"));
-                    }
-                    Some(res)
-                }
+            UiEffect::CloseInspector => {
+                self.inspector_open = false;
+                self.inspector_filter = None;
             }
-            "/deny" => {
-                let mut deny_parts = rest.splitn(2, char::is_whitespace);
-                let Some(id) = deny_parts.next().filter(|s| !s.is_empty()) else {
-                    self.commit_line("[deny] usage: /deny <id> [reason]");
-                    return Some(None);
-                };
-                let note = deny_parts.next().unwrap_or("denied by user").trim();
-                let res = self.deny_now_with_note(id, note);
-                if res.is_none() {
-                    self.commit_line(format!("[deny] no pending Now item with id '{id}'"));
-                }
-                Some(res)
+            UiEffect::FilterInspector(filter) => {
+                self.inspector_open = true;
+                self.inspector_filter = Some(filter);
             }
-            "/inspect" => {
-                if rest.is_empty() {
-                    self.inspector_open = !self.inspector_open;
-                    self.inspector_filter = None;
-                } else if rest.eq_ignore_ascii_case("off") {
-                    self.inspector_open = false;
-                    self.inspector_filter = None;
-                } else {
-                    self.inspector_open = true;
-                    self.inspector_filter = Some(rest.to_string());
-                }
-                Some(None)
-            }
-            "/help" | "/?" => {
-                self.commit_line("[help] Slash commands:");
-                self.commit_line("  /approve [id]                     Approve Now item (auto-picks sole item)");
-                self.commit_line("  /deny <id> [reason]               Deny Now item with reason");
-                self.commit_line("  /mount <shard> [--pin] [--name a] Mount context shard");
-                self.commit_line("  /unmount <target>                 Unmount shard by name or slug");
-                self.commit_line("  /refresh [target]                 Refresh stale shard(s)");
-                self.commit_line("  /shards                           List mounted shards");
-                self.commit_line("  /model <alias>                    Set active model for turns");
-                self.commit_line("  /clean                            Unmount external shards & clear taint");
-                self.commit_line("  /inspect [id|off]                 Toggle or filter inspector drawer");
-                self.commit_line("  /quit | /q                        Exit TUI");
-                self.commit_line("  Keys: Enter=steer, Alt+Enter=follow-up, Up/Down/PgUp/PgDn=scroll, Esc=clear");
-                Some(None)
-            }
-            _ => None,
         }
     }
 
-    fn parse_mount_command(&mut self, rest: &str) -> Option<UserAction> {
-        let mut shard: Option<String> = None;
-        let mut name: Option<String> = None;
-        let mut pin = false;
-
-        let mut iter = rest.split_whitespace();
-        while let Some(tok) = iter.next() {
-            if tok == "--pin" {
-                pin = true;
-            } else if tok == "--name" {
-                let Some(alias) = iter.next() else {
-                    self.commit_line("[mount] --name requires an alias");
-                    return None;
-                };
-                name = Some(alias.to_string());
-            } else if let Some(alias) = tok.strip_prefix("--name=") {
-                if alias.is_empty() {
-                    self.commit_line("[mount] --name= requires an alias");
-                    return None;
-                }
-                name = Some(alias.to_string());
-            } else if tok.starts_with("--") {
-                self.commit_line(format!("[mount] unknown flag: {tok}"));
-                return None;
-            } else if shard.is_none() {
-                shard = Some(tok.to_string());
-            } else {
-                self.commit_line("[mount] usage: /mount <shard> [--pin] [--name <alias>]");
-                return None;
-            }
-        }
-
-        let Some(shard) = shard else {
-            self.commit_line("[mount] usage: /mount <shard> [--pin] [--name <alias>]");
-            return None;
-        };
-
-        Some(UserAction::MountShard { shard, name, pin })
+    /// Record the capabilities announced in the daemon's `Welcome`.
+    pub fn set_capabilities(&mut self, capabilities: Vec<String>) {
+        self.capabilities = Some(capabilities);
     }
 
     /// Process a single decoded [`KeyEvent`].
@@ -577,8 +486,19 @@ impl TuiState {
                     None => InputAction::Noop,
                 }
             }
-            KeyEvent::AltEnter => match self.handle_key_submit(SubmitMode::FollowUp) {
-                Some(action) => InputAction::Dispatch(action),
+            KeyEvent::AltEnter => {
+                let had_input = !self.input_buffer.is_empty();
+                match self.handle_key_submit(SubmitMode::FollowUp) {
+                    Some(action) => InputAction::Dispatch(action),
+                    None if had_input => InputAction::Redraw,
+                    None => InputAction::Noop,
+                }
+            }
+            KeyEvent::Tab => match commands::complete(self, &self.input_buffer) {
+                Some(new) => {
+                    self.input_buffer = new;
+                    InputAction::Redraw
+                }
                 None => InputAction::Noop,
             },
             KeyEvent::Up => {
@@ -630,6 +550,7 @@ pub fn parse_key_sequence(bytes: &[u8]) -> Option<(KeyEvent, usize)> {
         0x03 => Some((KeyEvent::CtrlC, 1)),
         b'\r' | b'\n' => Some((KeyEvent::Enter, 1)),
         0x7f | 0x08 => Some((KeyEvent::Backspace, 1)),
+        b'\t' => Some((KeyEvent::Tab, 1)),
         0x1b => {
             if bytes.len() >= 2 && (bytes[1] == b'\r' || bytes[1] == b'\n') {
                 Some((KeyEvent::AltEnter, 2))
@@ -1037,10 +958,6 @@ fn render_middle_pane(state: &TuiState, width: usize, height: usize) -> Vec<Stri
 }
 
 fn render_input_line(state: &TuiState, width: usize) -> String {
-    const SLASH_COMMANDS: [&str; 11] = [
-        "/approve", "/clean", "/deny", "/help", "/inspect", "/model", "/mount", "/quit",
-        "/refresh", "/shards", "/unmount",
-    ];
     let prefix = match state.ambient.status {
         ContinuumStatus::Active => "[STEER] > ",
         ContinuumStatus::Idle => "[IDLE]  > ",
@@ -1062,11 +979,11 @@ fn render_input_line(state: &TuiState, width: usize) -> String {
         && !state.input_buffer.chars().any(char::is_whitespace)
         && buf_chars < available
     {
-        let matches: Vec<&str> = SLASH_COMMANDS
-            .iter()
-            .copied()
-            .filter(|cmd| cmd.starts_with(&state.input_buffer))
-            .collect();
+        let matches = commands::hint_names(
+            commands::COMMANDS,
+            state.capabilities.as_deref(),
+            &state.input_buffer,
+        );
         if !matches.is_empty() {
             let used = prefix_chars + visible_input.chars().count();
             let remaining = width.saturating_sub(used);
