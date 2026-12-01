@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::effect::{EffectRequest, EffectResponse, HostInfo};
 use crate::error::ProtoError;
+use crate::provider::{ProviderStatus, Secret};
 use crate::scheduler::{Intention, PendingApproval};
 use crate::schema::{AttentionLane, ShardId, TaintLevel, TurnOutcome};
 use crate::usage::UsageReport;
@@ -275,6 +276,22 @@ pub enum Request {
     EffectorAttach {
         host: HostInfo,
     },
+    /// List the model providers and where each one's key comes from. Needs the `providers`
+    /// capability in the server's `Welcome`.
+    ProviderList,
+    /// Validate `secret` with the provider, store it in the daemon's vault and start using it
+    /// without a restart. Answered with `Ack` or `Error` (`invalid_credential`,
+    /// `provider_unreachable`, `vault_unavailable`, `invalid_request`). The `Debug` output of this
+    /// request never contains the secret.
+    ProviderSetCredential {
+        provider: String,
+        secret: Secret,
+    },
+    /// Remove the provider's key from the vault. The provider may stay configured from
+    /// `config.toml` or the environment.
+    ProviderClear {
+        provider: String,
+    },
 }
 
 /// IPC responses returned over the local Unix domain socket.
@@ -325,6 +342,10 @@ pub enum Response {
         gap_detected: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         snapshot: Option<StreamSnapshotData>,
+    },
+    /// Answer to [`Request::ProviderList`].
+    ProviderList {
+        providers: Vec<ProviderStatus>,
     },
     Error {
         code: String,

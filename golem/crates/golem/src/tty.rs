@@ -165,6 +165,39 @@ impl Drop for RawTtyGuard {
     }
 }
 
+/// RAII guard turning terminal echo off on stdin (line mode stays on), restoring it on drop.
+/// Used to read a key without showing it (`golem provider set --prompt`).
+pub struct NoEchoGuard {
+    fd: libc::c_int,
+    original: libc::termios,
+}
+
+impl fmt::Debug for NoEchoGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NoEchoGuard")
+            .field("fd", &self.fd)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NoEchoGuard {
+    pub fn acquire_stdin() -> io::Result<Self> {
+        let fd = libc::STDIN_FILENO;
+        let original = get_termios(fd)?;
+        let mut quiet = original;
+        // Keep ECHONL off too: the newline of the Enter key must not be shown either.
+        quiet.c_lflag &= !(libc::ECHO | libc::ECHONL);
+        set_termios(fd, &quiet)?;
+        Ok(Self { fd, original })
+    }
+}
+
+impl Drop for NoEchoGuard {
+    fn drop(&mut self) {
+        let _ = set_termios(self.fd, &self.original);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,6 +4,7 @@
 //! never submitted as a prompt (`//text` sends a literal leading slash).
 
 use crate::tui::{TuiState, UserAction};
+use agd_proto::{CAPABILITY_PROVIDERS, PROVIDER_IDS};
 
 /// Where the completions for an argument come from (data golem already holds).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +13,8 @@ pub enum Completer {
     MountedShards,
     /// Ids of pending approvals in the `Now` lane.
     PendingApprovals,
+    /// The provider ids (`anthropic`, `openai`, ...).
+    ProviderNames,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -30,6 +33,8 @@ pub enum UiEffect {
     ToggleInspector,
     CloseInspector,
     FilterInspector(String),
+    /// Switch the input line to masked secret entry for this provider's API key.
+    BeginSecretEntry(String),
 }
 
 /// What running a command produced.
@@ -202,6 +207,33 @@ pub static COMMANDS: &[CommandSpec] = &[
         run: run_inspect,
     },
     CommandSpec {
+        name: "/provider",
+        aliases: &[],
+        summary: "List model providers; add or remove a key",
+        usage: "/provider [add <name> | remove <name>]",
+        args: &[arg("subcommand", false, None)],
+        requires: Some(CAPABILITY_PROVIDERS),
+        run: run_provider,
+    },
+    CommandSpec {
+        name: "/login",
+        aliases: &[],
+        summary: "Enter an API key for a provider (masked)",
+        usage: "/login <name>",
+        args: &[arg("name", true, Some(Completer::ProviderNames))],
+        requires: Some(CAPABILITY_PROVIDERS),
+        run: run_login,
+    },
+    CommandSpec {
+        name: "/logout",
+        aliases: &[],
+        summary: "Remove a provider's stored key",
+        usage: "/logout <name>",
+        args: &[arg("name", true, Some(Completer::ProviderNames))],
+        requires: Some(CAPABILITY_PROVIDERS),
+        run: run_logout,
+    },
+    CommandSpec {
         name: "/help",
         aliases: &["/?"],
         summary: "Show this help",
@@ -357,6 +389,76 @@ fn run_inspect(_ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
     })
 }
 
+// The provider commands never echo what follows the command name: a key typed there by mistake
+// must not come back on screen, in the transcript or in an error.
+
+const PROVIDER_USAGE: &str = "[provider] usage: /provider [add <name> | remove <name>]";
+
+fn key_as_argument_refused(command: &str) -> Outcome {
+    Outcome::Error(format!(
+        "[provider] refused: an API key cannot be given as a command argument (it would be shown \
+         on screen). Run `{command} <name>` and type the key at the masked prompt."
+    ))
+}
+
+/// The one-argument form shared by `/provider add|remove`, `/login` and `/logout`.
+/// `Ok(name)` for a known provider id; otherwise the refusal, which never repeats the argument.
+fn provider_name_arg(command: &str, rest: &str) -> Result<&'static str, Outcome> {
+    let mut words = rest.split_whitespace();
+    let Some(name) = words.next() else {
+        return Err(Outcome::Error(format!(
+            "[provider] usage: {command} <name>"
+        )));
+    };
+    if words.next().is_some() {
+        return Err(key_as_argument_refused(command));
+    }
+    PROVIDER_IDS
+        .iter()
+        .copied()
+        .find(|id| *id == name)
+        .ok_or_else(|| {
+            Outcome::Error(format!(
+                "[provider] unknown provider (known: {})",
+                PROVIDER_IDS.join(", ")
+            ))
+        })
+}
+
+fn begin_secret_entry(command: &str, rest: &str) -> Outcome {
+    match provider_name_arg(command, rest) {
+        Ok(name) => Outcome::Local(UiEffect::BeginSecretEntry(name.to_string())),
+        Err(refusal) => refusal,
+    }
+}
+
+fn remove_provider(command: &str, rest: &str) -> Outcome {
+    match provider_name_arg(command, rest) {
+        Ok(name) => Outcome::Request(UserAction::ProviderRemove {
+            name: name.to_string(),
+        }),
+        Err(refusal) => refusal,
+    }
+}
+
+fn run_provider(_ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
+    let (sub, rest) = split_command(args.rest);
+    match sub {
+        "" | "list" if rest.is_empty() => Outcome::Request(UserAction::ProviderList),
+        "add" => begin_secret_entry("/provider add", rest),
+        "remove" => remove_provider("/provider remove", rest),
+        _ => Outcome::Error(PROVIDER_USAGE.into()),
+    }
+}
+
+fn run_login(_ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
+    begin_secret_entry("/login", args.rest)
+}
+
+fn run_logout(_ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
+    remove_provider("/logout", args.rest)
+}
+
 fn run_help(ctx: &mut Ctx<'_>, _args: ParsedArgs<'_>) -> Outcome {
     Outcome::Local(UiEffect::Lines(help_lines(
         ctx.table,
@@ -504,6 +606,7 @@ pub fn complete_in(table: &[CommandSpec], state: &TuiState, buf: &str) -> Option
                 Completer::PendingApprovals => {
                     state.now_lane.iter().map(|i| i.id.clone()).collect()
                 }
+                Completer::ProviderNames => PROVIDER_IDS.iter().map(|s| (*s).to_string()).collect(),
             };
             let matches: Vec<String> = pool
                 .into_iter()

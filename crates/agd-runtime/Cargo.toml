@@ -12,8 +12,10 @@ agd-core.workspace = true
 agd-effector.workspace = true
 agd-proto.workspace = true
 agd-providers.workspace = true
+base64 = "0.22"
 blake3.workspace = true
 bytes.workspace = true
+chacha20poly1305 = "0.10"
 futures.workspace = true
 libc.workspace = true
 rustix.workspace = true
@@ -25,6 +27,7 @@ tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
 walkdir.workspace = true
+zeroize = "1"
 
 [dev-dependencies]
 golem.workspace = true

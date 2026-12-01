@@ -3,6 +3,9 @@
 //! Designed for zero false-positive corruption on BLAKE3/SHA-256 digests,
 //! git commit SHAs, UUIDs, `Cargo.lock` checksums, and normal code identifiers.
 
+use std::fmt;
+use std::sync::{Arc, RwLock};
+
 use aho_corasick::{AhoCorasick, MatchKind};
 use serde::{Deserialize, Serialize};
 
@@ -28,9 +31,48 @@ struct Span {
 /// 3. Context-gated high-entropy values immediately following credential keys (`=`, `:`),
 ///    explicitly excluding hex hashes (`[0-9a-fA-F]{32,128}`), UUIDs, prefixed digests,
 ///    and `checksum = "..."` lines.
-#[derive(Debug, Clone, Default)]
+///
+/// Clones share one set of known secrets: a secret added through [`SecretRedactor::add_secret`]
+/// on any clone is seen at once by every other clone (the engine, the tool dispatcher, the event
+/// stream and the status publisher each hold one).
+#[derive(Clone, Default)]
 pub struct SecretRedactor {
-    known_matcher: Option<AhoCorasick>,
+    known: Arc<RwLock<KnownSecrets>>,
+}
+
+#[derive(Default)]
+struct KnownSecrets {
+    secrets: Vec<String>,
+    matcher: Option<AhoCorasick>,
+}
+
+impl fmt::Debug for SecretRedactor {
+    /// Never prints the known secrets, only how many there are.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let n = self
+            .known
+            .read()
+            .map(|k| k.secrets.len())
+            .unwrap_or_else(|e| e.into_inner().secrets.len());
+        f.debug_struct("SecretRedactor").field("known_secrets", &n).finish()
+    }
+}
+
+impl KnownSecrets {
+    fn build(mut secrets: Vec<String>) -> Self {
+        secrets.retain(|s| s.chars().count() >= 8);
+        secrets.sort_unstable();
+        secrets.dedup();
+        let matcher = if secrets.is_empty() {
+            None
+        } else {
+            AhoCorasick::builder()
+                .match_kind(MatchKind::LeftmostLongest)
+                .build(&secrets)
+                .ok()
+        };
+        Self { secrets, matcher }
+    }
 }
 
 const CONTEXT_KEYS: &[&str] = &[
@@ -49,24 +91,21 @@ impl SecretRedactor {
     /// Builds a `SecretRedactor` with exact-match Tier 2 scanning for `known_secrets`
     /// (filtering out empty strings and strings shorter than 8 characters).
     pub fn new(known_secrets: &[String]) -> Self {
-        let mut filtered: Vec<&str> = known_secrets
-            .iter()
-            .map(String::as_str)
-            .filter(|s| s.chars().count() >= 8)
-            .collect();
-        filtered.sort_unstable();
-        filtered.dedup();
+        Self {
+            known: Arc::new(RwLock::new(KnownSecrets::build(known_secrets.to_vec()))),
+        }
+    }
 
-        let known_matcher = if filtered.is_empty() {
-            None
-        } else {
-            AhoCorasick::builder()
-                .match_kind(MatchKind::LeftmostLongest)
-                .build(&filtered)
-                .ok()
-        };
-
-        Self { known_matcher }
+    /// Register one more exact-match secret (ignored when shorter than 8 characters). Takes
+    /// effect for every clone of this redactor before this call returns.
+    pub fn add_secret(&self, secret: &str) {
+        let mut known = self.known.write().unwrap_or_else(|e| e.into_inner());
+        if secret.chars().count() < 8 || known.secrets.iter().any(|s| s == secret) {
+            return;
+        }
+        let mut all = std::mem::take(&mut known.secrets);
+        all.push(secret.to_string());
+        *known = KnownSecrets::build(all);
     }
 
     /// Redacts sensitive material across all 3 tiers without overlapping or double-redacting.
@@ -81,7 +120,7 @@ impl SecretRedactor {
 
         let mut spans = Vec::new();
         collect_tier1_spans(input, &mut spans);
-        if let Some(matcher) = &self.known_matcher {
+        if let Some(matcher) = &self.known.read().unwrap_or_else(|e| e.into_inner()).matcher {
             collect_tier2_spans(input, matcher, &mut spans);
         }
         collect_tier3_spans(input, &mut spans);
@@ -660,6 +699,22 @@ fn is_authority_terminator(b: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn add_secret_is_seen_by_every_clone_and_never_printed() {
+        let a = SecretRedactor::new(&[]);
+        let b = a.clone();
+        let key = "plainkeyvalue-zz81";
+        assert_eq!(b.redact(&format!("x {key} y")).count, 0);
+        a.add_secret(key);
+        a.add_secret(key);
+        a.add_secret("short");
+        let out = b.redact(&format!("x {key} y"));
+        assert_eq!(out.count, 1, "{out:?}");
+        assert!(!out.text.contains(key));
+        assert!(!format!("{a:?}").contains(key));
+        assert!(format!("{a:?}").contains("known_secrets: 1"));
+    }
 
     #[test]
     fn redacts_tier1_provider_keys_and_tokens() {

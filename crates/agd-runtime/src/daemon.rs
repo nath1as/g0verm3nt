@@ -37,7 +37,9 @@ use thiserror::Error;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::config::{AgdConfig, ConfigError, DeciderConfig, EffectorMode};
+use crate::config::{AgdConfig, ConfigError, DeciderConfig, EffectorMode, VaultKeys};
+use crate::providers::{ProviderFailure, ProviderManager, VaultUnavailable};
+use crate::vault::{FileVault, VAULT_FILE, Vault, VaultCipherKey};
 use crate::desktop::DesktopController;
 use crate::engine::{
     ApprovalDecision, ApprovalHandler, EngineError, SharedBackend, ToolRegistry, TurnEngine,
@@ -84,6 +86,8 @@ pub enum DaemonError {
     Provider(#[from] ProviderError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("vault error: {0}")]
+    Vault(#[from] crate::vault::VaultError),
 }
 
 pub type Result<T> = std::result::Result<T, DaemonError>;
@@ -118,6 +122,11 @@ pub struct DaemonHostConfig {
     pub policy_config: Option<PolicyConfig>,
     pub hooks_config: Option<HooksConfig>,
     pub router_override: Option<Arc<ModelRouter>>,
+    /// The vault encryption key (`AGD_VAULT_KEY`, base64). The `agd daemon` command reads it from
+    /// the environment; library callers pass it here. Never printed.
+    pub vault_key: Option<agd_proto::Secret>,
+    /// Where the vault lives (default `<store_dir>/vault.json`).
+    pub vault_path: Option<PathBuf>,
     pub transport_override: Option<Arc<dyn HttpTransport>>,
     pub approval_timeout: Duration,
     pub event_ring_capacity: usize,
@@ -139,6 +148,8 @@ impl fmt::Debug for DaemonHostConfig {
             .field("mcp_path", &self.mcp_path)
             .field("continuum_id", &self.continuum_id)
             .field("has_router_override", &self.router_override.is_some())
+            .field("has_vault_key", &self.vault_key.is_some())
+            .field("vault_path", &self.vault_path)
             .field("has_transport_override", &self.transport_override.is_some())
             .field("approval_timeout", &self.approval_timeout)
             .field("event_ring_capacity", &self.event_ring_capacity)
@@ -168,6 +179,8 @@ impl DaemonHostConfig {
             policy_config: None,
             hooks_config: None,
             router_override: None,
+            vault_key: None,
+            vault_path: None,
             transport_override: None,
             approval_timeout: Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS),
             event_ring_capacity: DEFAULT_EVENT_RING_CAPACITY,
@@ -231,6 +244,17 @@ impl DaemonHostConfig {
 
     pub fn with_router_override(mut self, router: Arc<ModelRouter>) -> Self {
         self.router_override = Some(router);
+        self
+    }
+
+    /// Encrypt the provider-key vault with this key (base64 of 32 random bytes).
+    pub fn with_vault_key(mut self, key: agd_proto::Secret) -> Self {
+        self.vault_key = Some(key);
+        self
+    }
+
+    pub fn with_vault_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.vault_path = Some(path.into());
         self
     }
 
@@ -736,6 +760,12 @@ struct DaemonControlHandler {
     pending_clean_rebase: Arc<AtomicBool>,
     wakeup_notify: Arc<Notify>,
     shutdown_tx: watch::Sender<bool>,
+    providers: Arc<ProviderManager>,
+    active_model: Arc<RwLock<String>>,
+    /// The model "auto" resolves to and the one the daemon fell back to at start.
+    fallback_alias: Arc<RwLock<String>>,
+    /// `default_model` from the configuration.
+    default_model: String,
 }
 
 /// Builds [`DaemonStatusSnapshot`]s and publishes `StatusChanged` events (PROTOCOL-V1 section 6).
@@ -1162,6 +1192,96 @@ impl DaemonControlHandler {
     }
 }
 
+impl DaemonControlHandler {
+    fn provider_error(failure: ProviderFailure) -> (String, String) {
+        (failure.code.to_string(), failure.message)
+    }
+
+    /// Make `alias` the active model and the "auto" fallback, announcing the change.
+    fn switch_active_model(&self, alias: &str) {
+        let changed = {
+            let mut active = self.active_model.write().unwrap_or_else(|e| e.into_inner());
+            let changed = *active != alias;
+            *active = alias.to_string();
+            changed
+        };
+        *self.fallback_alias.write().unwrap_or_else(|e| e.into_inner()) = alias.to_string();
+        if changed {
+            self.live_stream.record_event(
+                &self.ipc_state.events,
+                TurnEventKind::ModelChanged {
+                    model: alias.to_string(),
+                },
+            );
+        }
+    }
+
+    /// After a key was set: if the active model was only a fallback because the configured
+    /// default could not be resolved, move to the configured default now that it can.
+    fn after_provider_set(&self, default_was_unresolvable: bool) {
+        if !default_was_unresolvable || self.router.resolve_alias(&self.default_model).is_err() {
+            return;
+        }
+        let on_fallback = *self.active_model.read().unwrap_or_else(|e| e.into_inner())
+            == *self.fallback_alias.read().unwrap_or_else(|e| e.into_inner());
+        if on_fallback {
+            self.switch_active_model(&self.default_model);
+        }
+    }
+
+    /// After a key was cleared: if the active model no longer resolves, fall back like start-up.
+    fn after_provider_clear(&self) {
+        let active = self.active_model.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if self.router.resolve_alias(&active).is_err() {
+            let fallback = resolve_initial_model_alias(&self.router, &self.default_model);
+            self.switch_active_model(&fallback);
+        }
+    }
+
+    async fn handle_provider(&self, req: IpcRequest) -> std::result::Result<IpcResponse, (String, String)> {
+        match req {
+            IpcRequest::ProviderList => Ok(IpcResponse::ProviderList {
+                providers: self.providers.list(),
+            }),
+            IpcRequest::ProviderSetCredential { provider, secret } => {
+                let default_unresolvable = self.router.resolve_alias(&self.default_model).is_err();
+                self.providers
+                    .set(&provider, &secret)
+                    .await
+                    .map_err(Self::provider_error)?;
+                drop(secret);
+                self.after_provider_set(default_unresolvable);
+                let active = self.active_model.read().unwrap_or_else(|e| e.into_inner()).clone();
+                Ok(IpcResponse::Ack {
+                    accepted: true,
+                    detail: Some(format!("key accepted, using {active}")),
+                })
+            }
+            IpcRequest::ProviderClear { provider } => {
+                self.providers.clear(&provider).await.map_err(Self::provider_error)?;
+                self.after_provider_clear();
+                let still = self
+                    .providers
+                    .list()
+                    .into_iter()
+                    .find(|p| p.id == provider)
+                    .and_then(|p| p.source);
+                Ok(IpcResponse::Ack {
+                    accepted: true,
+                    detail: Some(match still {
+                        Some(source) => format!("vault entry removed; still configured from {source}"),
+                        None => "vault entry removed; no key remains".to_string(),
+                    }),
+                })
+            }
+            other => Err((
+                "unsupported".into(),
+                format!("unexpected provider request: {other:?}"),
+            )),
+        }
+    }
+}
+
 impl ControlHandler for DaemonControlHandler {
     fn handle<'a>(&'a self, req: IpcRequest) -> ControlFuture<'a> {
         Box::pin(async move {
@@ -1171,8 +1291,15 @@ impl ControlHandler for DaemonControlHandler {
                     | IpcRequest::StreamSnapshot
                     | IpcRequest::ShardList
                     | IpcRequest::IntentionList
+                    | IpcRequest::ProviderList
             );
-            let resp = match self.handle_sync(req) {
+            let result = match req {
+                req @ (IpcRequest::ProviderList
+                | IpcRequest::ProviderSetCredential { .. }
+                | IpcRequest::ProviderClear { .. }) => self.handle_provider(req).await,
+                req => self.handle_sync(req),
+            };
+            let resp = match result {
                 Ok(resp) => resp,
                 Err((code, message)) => IpcResponse::Error { code, message },
             };
@@ -1301,6 +1428,7 @@ fn exchanges_to_display_lines(exchanges: &[StreamExchange]) -> Vec<String> {
 /// Startup warnings (no key values): config problems plus the model the daemon fell back to.
 fn startup_warnings(
     config: &AgdConfig,
+    vault_keys: &VaultKeys,
     router: &ModelRouter,
     initial_alias: &str,
     raw_config_toml: Option<&str>,
@@ -1309,7 +1437,7 @@ fn startup_warnings(
     if let Some(raw) = raw_config_toml {
         out.extend(crate::config::unknown_provider_section_warnings(raw));
     }
-    let default_warnings = config.default_model_warnings();
+    let default_warnings = config.default_model_warnings_with_vault(vault_keys);
     let fell_back = router.resolve_alias(&config.default_model).is_err();
     if fell_back || !default_warnings.is_empty() {
         out.extend(default_warnings);
@@ -1346,6 +1474,43 @@ fn feature_capabilities(client_mode: bool) -> Vec<String> {
         .iter()
         .map(|s| (*s).to_string())
         .collect()
+}
+
+/// Open the vault per the spec: encrypted with `AGD_VAULT_KEY` when given; unencrypted (with one
+/// warning once it holds a key) only in local effector mode; unavailable in client mode without
+/// the key. A wrong key, a tampered file or an encrypted file without the key is an error here.
+#[allow(clippy::type_complexity)]
+fn open_vault(
+    store_dir: &Path,
+    vault_path: Option<&Path>,
+    vault_key: Option<&agd_proto::Secret>,
+    client_mode: bool,
+) -> Result<(Option<Arc<dyn Vault>>, Option<VaultUnavailable>, VaultKeys)> {
+    let path = vault_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| store_dir.join(VAULT_FILE));
+    let key = match vault_key {
+        Some(k) if !k.expose().trim().is_empty() => Some(VaultCipherKey::from_base64(k.expose())?),
+        _ => None,
+    };
+    if key.is_none() && client_mode {
+        if path.exists() {
+            eprintln!(
+                "agd: warning: {} exists but AGD_VAULT_KEY is not set; in client-effector mode the vault is not used",
+                path.display()
+            );
+        }
+        return Ok((None, Some(VaultUnavailable::ClientModeWithoutKey), VaultKeys::new()));
+    }
+    let vault = FileVault::open(&path, key)?;
+    let keys = vault.load_all()?;
+    if vault.holds_plaintext_entries() {
+        eprintln!(
+            "agd: warning: provider keys in {} are stored unencrypted (mode 0600); set AGD_VAULT_KEY to encrypt them",
+            path.display()
+        );
+    }
+    Ok((Some(Arc::new(vault) as Arc<dyn Vault>), None, keys))
 }
 
 fn resolve_initial_model_alias(router: &ModelRouter, configured: &str) -> String {
@@ -1440,7 +1605,7 @@ struct TurnLoopResources {
     redactor: SecretRedactor,
     pending_clean_rebase: Arc<AtomicBool>,
     decider: DeciderConfig,
-    fallback_model_alias: String,
+    fallback_model_alias: Arc<RwLock<String>>,
     daily_budget_usd: Option<f64>,
     idle_grace_ms: u64,
     hook_runner: HookRunner,
@@ -1449,6 +1614,15 @@ struct TurnLoopResources {
     workspace_root: PathBuf,
     wakeup_notify: Arc<Notify>,
     shutdown_rx: watch::Receiver<bool>,
+}
+
+impl TurnLoopResources {
+    fn fallback_alias_now(&self) -> String {
+        self.fallback_model_alias
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 async fn run_continuum_loop(mut res: TurnLoopResources) {
@@ -1717,7 +1891,7 @@ async fn run_three_tier_decider(
             .map(str::trim)
             .filter(|s| !s.is_empty() && res.engine.router.resolve_alias(s).is_ok())
             .map(str::to_string)
-            .unwrap_or_else(|| res.fallback_model_alias.clone())
+            .unwrap_or_else(|| res.fallback_alias_now())
     } else {
         requested_alias.to_string()
     };
@@ -1858,7 +2032,7 @@ async fn execute_queued_turn(
         run_three_tier_decider(res, &model_alias, &turn.user_text).await
     } else {
         let resolved = if model_alias == "auto" {
-            res.fallback_model_alias.clone()
+            res.fallback_alias_now()
         } else {
             model_alias
         };
@@ -2276,18 +2450,44 @@ impl DaemonHost {
             }
             hooks_config = HooksConfig::default();
         }
+        // The provider-key vault: `vault.json` beside the store (`aex/`, `mirror/`,
+        // `mcp_pins.json`), opened (and so checked) before anything is served.
+        let (vault, vault_unavailable, vault_keys) = open_vault(&cfg.store_dir, cfg.vault_path.as_deref(), cfg.vault_key.as_ref(), client_mode)?;
         let redactor = agd_config.build_secret_redactor();
-        let router = if let Some(r) = cfg.router_override {
+        for secret in vault_keys.values() {
+            redactor.add_secret(secret.expose());
+        }
+        if let Some(key) = &cfg.vault_key {
+            // The vault key is a secret too (it sits in this process's environment).
+            redactor.add_secret(key.expose().trim());
+        }
+        let router = if let Some(r) = cfg.router_override.clone() {
+            for (provider, secret) in &vault_keys {
+                if let Some((profile, aliases)) =
+                    agd_config.provider_endpoint(provider, secret.expose().to_string())
+                {
+                    r.replace_provider(profile, aliases);
+                }
+            }
             r
         } else if let Some(transport) = cfg.transport_override.clone() {
-            Arc::new(agd_config.build_model_router(transport))
+            Arc::new(agd_config.build_model_router_with_vault(transport, &vault_keys))
         } else {
-            Arc::new(agd_config.build_live_model_router())
+            Arc::new(agd_config.build_live_model_router_with_vault(&vault_keys))
         };
+        let providers = Arc::new(ProviderManager::new(
+            agd_config.clone(),
+            Arc::clone(&router),
+            redactor.clone(),
+            vault,
+            vault_unavailable,
+            vault_keys.clone(),
+        ));
 
         let initial_model_alias = resolve_initial_model_alias(&router, &agd_config.default_model);
         for line in startup_warnings(
             &agd_config,
+            &vault_keys,
             &router,
             &initial_model_alias,
             raw_config_toml.as_deref(),
@@ -2309,7 +2509,9 @@ impl DaemonHost {
         if let Some(remote) = remote_effector {
             ipc_state.enable_remote_effector(remote);
         }
-        ipc_state.set_feature_capabilities(feature_capabilities(client_mode));
+        let mut capabilities = feature_capabilities(client_mode);
+        capabilities.push(agd_proto::CAPABILITY_PROVIDERS.to_string());
+        ipc_state.set_feature_capabilities(capabilities);
         // No dedicated Continuum id exists yet: use the hex of the Continuum History id.
         ipc_state.set_continuum_id(
             agd_aex::shard_history_id(&ShardId::Continuum)
@@ -2457,6 +2659,7 @@ impl DaemonHost {
         // 7. Spawn Continuum Event & Zero-Cost Rest Loop.
         let mailbox = Arc::new(Mutex::new(TurnMailbox::default()));
         let active_model = Arc::new(RwLock::new(initial_model_alias.clone()));
+        let fallback_model_alias = Arc::new(RwLock::new(initial_model_alias.clone()));
         let active_workers = Arc::new(AtomicUsize::new(0));
         let pending_clean_rebase = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -2518,7 +2721,7 @@ impl DaemonHost {
             redactor: stream_redactor,
             pending_clean_rebase: Arc::clone(&pending_clean_rebase),
             decider: agd_config.decider.clone(),
-            fallback_model_alias: initial_model_alias.clone(),
+            fallback_model_alias: Arc::clone(&fallback_model_alias),
             daily_budget_usd: agd_config.daily_budget_usd,
             idle_grace_ms: agd_config.idle_sleep_grace_ms,
             hook_runner: hook_runner.clone(),
@@ -2547,6 +2750,10 @@ impl DaemonHost {
             pending_clean_rebase,
             wakeup_notify: Arc::clone(&wakeup_notify),
             shutdown_tx: shutdown_tx.clone(),
+            providers,
+            active_model: Arc::clone(&active_model),
+            fallback_alias: fallback_model_alias,
+            default_model: agd_config.default_model.clone(),
         });
 
         let ipc_server = UnixIpcServer::bind_with_control(
@@ -2880,7 +3087,7 @@ mod tests {
         let router = cfg.build_model_router(Arc::new(MockTransport::new()));
         let alias = resolve_initial_model_alias(&router, &cfg.default_model);
         assert_eq!(alias, "local");
-        let w = startup_warnings(&cfg, &router, &alias, Some("[providers.agy]\n"));
+        let w = startup_warnings(&cfg, &VaultKeys::new(), &router, &alias, Some("[providers.agy]\n"));
         assert_eq!(
             w,
             vec![
@@ -2892,7 +3099,7 @@ mod tests {
 
         cfg.default_model = "synthetic:syn:small:text".to_string();
         let router = cfg.build_model_router(Arc::new(MockTransport::new()));
-        let w = startup_warnings(&cfg, &router, "local", None);
+        let w = startup_warnings(&cfg, &VaultKeys::new(), &router, "local", None);
         assert_eq!(w.len(), 2);
         assert!(w[0].contains("needs provider synthetic, but no API key is configured"));
         assert!(w[0].contains("AGD_TEST_UNSET_SYNTHETIC_KEY"));
@@ -2900,7 +3107,7 @@ mod tests {
 
         cfg.providers.synthetic.api_key = Some("k-not-printed-123".into());
         let router = cfg.build_model_router(Arc::new(MockTransport::new()));
-        assert!(startup_warnings(&cfg, &router, "synthetic:syn:small:text", None).is_empty());
+        assert!(startup_warnings(&cfg, &VaultKeys::new(), &router, "synthetic:syn:small:text", None).is_empty());
     }
 
     fn sse_text_chunks(text: &str) -> Vec<String> {

@@ -34,12 +34,15 @@ check() { # check "<label>" <command...>
 TMP="$(mktemp -d)"
 MOCK_PID=""
 MOCK2_PID=""
+MOCK3_PID=""
 cleanup() {
   set +e
   "$AGD" shutdown --socket "$TMP/agd.sock" >/dev/null 2>&1
   "$AGD" shutdown --socket "$TMP/d2/agd2.sock" >/dev/null 2>&1
+  "$AGD" shutdown --socket "$TMP/d3/agd3.sock" >/dev/null 2>&1
   [[ -n "$MOCK_PID" ]] && kill "$MOCK_PID" 2>/dev/null
   [[ -n "$MOCK2_PID" ]] && kill "$MOCK2_PID" 2>/dev/null
+  [[ -n "$MOCK3_PID" ]] && kill "$MOCK3_PID" 2>/dev/null
   # Give the daemon a moment to exit before removing its store.
   for _ in $(seq 1 30); do [[ -S "$TMP/agd.sock" ]] || break; sleep 0.1; done
   pkill -f "agd daemon --socket $TMP/" 2>/dev/null
@@ -202,6 +205,75 @@ lines=[json.loads(l) for l in open(sys.argv[1])]
 names=set(n for l in lines for n in l["tool_names"])
 bad={"preview_edit","computer_use","subagent_spawn","swarm_run"}
 sys.exit(0 if lines and "fs_write" in names and not (names & bad) else 1)' "$MOCK2_LOG"
+
+  # ---- provider keys at runtime: a daemon with no key, the key typed into golem -------------
+  echo "== provider key entry (daemon with no key and an encrypted vault; golem masked entry)"
+  PORT3="$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
+  SOCK3="$TMP/d3/agd3.sock"
+  MOCK3_LOG="$TMP/mock3.log"
+  mkdir -p "$TMP/d3" "$TMP/daemon_ws3"
+  : > "$MOCK3_LOG"
+  # Random, throw-away values: the key the mock accepts, a wrong one, and the vault key.
+  SMOKE_KEY="smoke-$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')"
+  SMOKE_WRONG_KEY="wrong-$(python3 -I -c 'import secrets; print(secrets.token_hex(12))')"
+  VAULT_KEY="$(python3 -I -c 'import base64,os; print(base64.b64encode(os.urandom(32)).decode())')"
+  cat > "$TMP/config3.toml" <<TOML
+default_model = "$MODEL"
+
+[providers.synthetic]
+api_key_env = "SMOKE_UNSET_SYNTHETIC_KEY"
+anthropic_base_url = "http://127.0.0.1:$PORT3"
+TOML
+  MOCK_ACCEPT_KEY="$SMOKE_KEY" python3 -I "$HERE/mock_anthropic.py" "$PORT3" "$MOCK3_LOG" &
+  MOCK3_PID=$!
+  wait_for 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT3" 2>/dev/null || { fail "third mock server did not start"; exit 1; }
+  env -u SYNTHETIC_API_KEY AGD_VAULT_KEY="$VAULT_KEY" "$AGD" daemon --socket "$SOCK3" --store "$TMP/store3" \
+    --config "$TMP/config3.toml" --workspace "$TMP/daemon_ws3" >"$TMP/daemon3.log" 2>&1 &
+  check "no-key daemon socket appears" wait_for 15 test -S "$SOCK3"
+  check "no-key daemon starts on a fallback model (not $MODEL)" bash -c \
+    "! '$AGD' status --socket '$SOCK3' | grep -q 'model=$MODEL'"
+  check "no-key daemon warned that the default model has no key" grep -q "no API key is configured" "$TMP/daemon3.log"
+
+  SMOKE_KEY="$SMOKE_KEY" SMOKE_WRONG_KEY="$SMOKE_WRONG_KEY" \
+    python3 -I "$HERE/drive_golem_provider.py" "$GOLEM" "$SOCK3" "$TMP/pty3.txt" > "$TMP/pty3.out" 2>&1 \
+    && pass "provider pty driver expectations" || fail "provider pty driver expectations"
+  sed 's/^/    /' "$TMP/pty3.out"
+
+  check "mock saw the wrong key (401), the validation request and the turn" python3 -I -c '
+import json,sys
+lines=[json.loads(l) for l in open(sys.argv[1])]
+bad=[l for l in lines if l["key_ok"] is False]
+good=[l for l in lines if l["key_ok"] is True]
+validation=[l for l in good if l["max_tokens"]==1 and l["model"]=="syn:small:text"]
+turn=[l for l in good if l["model"]=="test-model" and l["stream"] is True]
+sys.exit(0 if len(bad)>=1 and len(validation)==1 and len(turn)==1 else 1)' "$MOCK3_LOG"
+  check "agd status shows the configured default model after the key" bash -c \
+    "'$AGD' status --socket '$SOCK3' | grep -q 'model=$MODEL'"
+  check "vault.json exists beside the store with mode 600" bash -c \
+    "[[ \"\$(stat -c %a '$TMP/store3/vault.json')\" == 600 ]] && [[ -d '$TMP/store3/aex' ]]"
+
+  # The scripted CLI: list, set from a pipe, remove.
+  "$GOLEM" provider list --socket "$SOCK3" > "$TMP/cli_list.txt" 2>&1 || true
+  check "golem provider list reports the vault source" grep -q "synthetic: key from vault" "$TMP/cli_list.txt"
+  printf '%s\n' "$SMOKE_KEY" | "$GOLEM" provider set synthetic --socket "$SOCK3" > "$TMP/cli_set.txt" 2>&1 \
+    && pass "golem provider set (key on stdin) succeeds" || fail "golem provider set (key on stdin) succeeds"
+  check "golem provider set prints one result line" grep -qx "synthetic: key accepted, using $MODEL" "$TMP/cli_set.txt"
+  "$GOLEM" provider remove synthetic --socket "$SOCK3" > "$TMP/cli_remove.txt" 2>&1 || true
+  check "golem provider remove clears the vault entry" grep -q "vault entry removed; no key remains" "$TMP/cli_remove.txt"
+  "$GOLEM" provider list --socket "$SOCK3" > "$TMP/cli_list2.txt" 2>&1 || true
+  check "after remove the provider has no key" grep -q "synthetic: no key" "$TMP/cli_list2.txt"
+
+  # Everything the session produced, then the grep for the keys over the whole temp directory.
+  "$AGD" status --json --socket "$SOCK3" > "$TMP/status3.json" 2>&1 || true
+  "$GOLEM" --socket "$SOCK3" --once > "$TMP/once3.txt" 2>&1 || true
+  "$AGD" shutdown --socket "$SOCK3" >/dev/null 2>&1 || true
+  sleep 0.5
+  for K in "$SMOKE_KEY" "$SMOKE_WRONG_KEY"; do
+    HITS="$(grep -rlF -- "$K" "$TMP" 2>/dev/null || true)"
+    if [[ -z "$HITS" ]]; then pass "the key appears nowhere under the temp directory (store, vault, logs, captured output)"
+    else fail "a key was found in: $HITS"; fi
+  done
+  check "captured output for the entry session is non-empty (the grep had something to scan)" test -s "$TMP/pty3.txt"
 fi
 
 echo

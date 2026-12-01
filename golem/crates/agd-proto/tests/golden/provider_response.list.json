@@ -1,0 +1,17 @@
+{
+  "kind": "provider_list",
+  "providers": [
+    {
+      "id": "synthetic",
+      "configured": true,
+      "source": "vault",
+      "default_model": "synthetic:syn:small:text"
+    },
+    {
+      "id": "openai",
+      "configured": false,
+      "source": null,
+      "default_model": null
+    }
+  ]
+}

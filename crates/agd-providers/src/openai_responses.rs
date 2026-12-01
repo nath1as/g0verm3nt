@@ -24,11 +24,22 @@ use crate::types::{
 pub const DEFAULT_OPENAI_RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
 
 /// Configuration for [`OpenAiResponsesDialect`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenAiResponsesConfig {
     pub base_url: String,
     pub api_key: String,
     pub organization: Option<String>,
+}
+
+impl std::fmt::Debug for OpenAiResponsesConfig {
+    /// The API key is never printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAiResponsesConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"<redacted>")
+            .field("organization", &self.organization)
+            .finish()
+    }
 }
 
 impl OpenAiResponsesConfig {

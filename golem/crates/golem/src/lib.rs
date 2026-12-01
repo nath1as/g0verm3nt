@@ -12,6 +12,7 @@ pub mod executor;
 pub mod guard;
 #[cfg(feature = "hosted")]
 pub mod hosted;
+pub mod provider_cli;
 pub mod tty;
 pub mod tui;
 
@@ -638,12 +639,56 @@ async fn dispatch_action<T: Transport>(
             }
             Err(err) => state.commit_line(format!("[shard_err] {err}")),
         },
+        UserAction::ProviderList => match client.provider_list().await {
+            Ok(providers) => {
+                for p in providers {
+                    let default = p
+                        .default_model
+                        .map(|m| format!(" (default model {m})"))
+                        .unwrap_or_default();
+                    match p.source {
+                        Some(source) if p.configured => {
+                            state.commit_line(format!("[provider] {}: key from {source}{default}", p.id));
+                        }
+                        _ => state.commit_line(format!(
+                            "[provider] {}: no key (/provider add {}){default}",
+                            p.id, p.id
+                        )),
+                    }
+                }
+            }
+            Err(err) => state.commit_line(format!("[provider_err] {}", remote_text(&err))),
+        },
+        UserAction::ProviderRemove { name } => match client.provider_clear(name.clone()).await {
+            Ok(detail) => state.commit_line(format!("{name}: {detail}")),
+            Err(err) => state.commit_line(format!("{name}: {}", remote_text(&err))),
+        },
+        UserAction::SetProviderKey { provider, secret } => {
+            let result = client
+                .provider_set_credential(provider.clone(), secret.clone())
+                .await;
+            let text = match result {
+                Ok(detail) => detail,
+                Err(err) => remote_text(&err),
+            };
+            // The daemon never echoes a key; a misbehaving one still must not reach the screen.
+            let text = text.replace(secret.expose(), "<redacted>");
+            state.commit_line(format!("{provider}: {text}"));
+        }
         UserAction::Quit
         | UserAction::ScrollUp(_)
         | UserAction::ScrollDown(_)
         | UserAction::SwitchModel { .. } => unreachable!("handled above"),
     }
     false
+}
+
+/// The daemon's message of a refused request, else the error's own text.
+fn remote_text(err: &ClientError) -> String {
+    match err {
+        ClientError::Remote { message, .. } => message.clone(),
+        other => other.to_string(),
+    }
 }
 
 /// The interactive loop: a `select!` over keyboard input, pushed daemon events, a local
@@ -2005,5 +2050,121 @@ mod tests {
         let snap = sample_snapshot();
         apply_status_to_tui(&mut state, &snap.status);
         assert!(state.now_lane.iter().any(|i| i.id == "guard-1"));
+    }
+
+    const PROVIDER_TEST_KEY: &str = "zq81-plainkey-not-a-known-prefix-77aa";
+
+    async fn run_provider_action(
+        action: UserAction,
+        responses: Vec<IpcResponse>,
+    ) -> (TuiState, Vec<agd_proto::Request>) {
+        let mut mock = MockTransport::new();
+        for r in responses {
+            mock.push_response(r);
+        }
+        let mut client = Client::new(mock);
+        let mut state = TuiState::new();
+        let mut model = None;
+        let mut effects = None;
+        dispatch_action(
+            Some(&mut client),
+            &mut state,
+            action,
+            &mut model,
+            &mut effects,
+        )
+        .await;
+        let sent = client.transport().requests().into_iter().cloned().collect();
+        (state, sent)
+    }
+
+    #[tokio::test]
+    async fn setting_a_key_shows_one_result_line_and_never_the_key() {
+        let key = agd_proto::Secret::new(PROVIDER_TEST_KEY);
+        let (state, sent) = run_provider_action(
+            UserAction::SetProviderKey {
+                provider: "synthetic".into(),
+                secret: key.clone(),
+            },
+            vec![IpcResponse::Ack {
+                accepted: true,
+                detail: Some("key accepted, using synthetic:syn:small:text".into()),
+            }],
+        )
+        .await;
+        assert_eq!(
+            state.stream_lines,
+            vec!["synthetic: key accepted, using synthetic:syn:small:text"]
+        );
+        assert!(
+            matches!(&sent[0], agd_proto::Request::ProviderSetCredential { provider, secret }
+            if provider == "synthetic" && *secret == key)
+        );
+
+        // A refusal is shown as one line; a daemon that wrongly echoes the key is scrubbed.
+        let (state, _) = run_provider_action(
+            UserAction::SetProviderKey {
+                provider: "synthetic".into(),
+                secret: key,
+            },
+            vec![IpcResponse::Error {
+                code: "invalid_credential".into(),
+                message: format!("synthetic rejected the key {PROVIDER_TEST_KEY} (HTTP 401)"),
+            }],
+        )
+        .await;
+        assert_eq!(state.stream_lines.len(), 1);
+        assert!(
+            state.stream_lines[0].starts_with("synthetic: synthetic rejected the key <redacted>")
+        );
+        assert!(!state.stream_lines[0].contains(PROVIDER_TEST_KEY));
+    }
+
+    #[tokio::test]
+    async fn provider_list_and_remove_print_state_and_source() {
+        let (state, _) = run_provider_action(
+            UserAction::ProviderList,
+            vec![IpcResponse::ProviderList {
+                providers: vec![
+                    agd_proto::ProviderStatus {
+                        id: "synthetic".into(),
+                        configured: true,
+                        source: Some("vault".into()),
+                        default_model: Some("synthetic:syn:small:text".into()),
+                    },
+                    agd_proto::ProviderStatus {
+                        id: "openai".into(),
+                        configured: false,
+                        source: None,
+                        default_model: None,
+                    },
+                ],
+            }],
+        )
+        .await;
+        assert_eq!(
+            state.stream_lines,
+            vec![
+                "[provider] synthetic: key from vault (default model synthetic:syn:small:text)",
+                "[provider] openai: no key (/provider add openai)",
+            ]
+        );
+        let (state, sent) = run_provider_action(
+            UserAction::ProviderRemove {
+                name: "synthetic".into(),
+            },
+            vec![IpcResponse::Ack {
+                accepted: true,
+                detail: Some("vault entry removed; no key remains".into()),
+            }],
+        )
+        .await;
+        assert_eq!(
+            state.stream_lines,
+            vec!["synthetic: vault entry removed; no key remains"]
+        );
+        assert!(
+            matches!(&sent[0], agd_proto::Request::ProviderClear { provider } if provider == "synthetic")
+        );
     }
 }

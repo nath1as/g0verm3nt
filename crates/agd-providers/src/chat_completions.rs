@@ -27,12 +27,24 @@ pub const DEFAULT_SYNTHETIC_CHAT_URL: &str =
     "https://api.synthetic.new/openai/v1/chat/completions";
 
 /// Configuration for [`ChatCompletionsDialect`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatCompletionsConfig {
     pub base_url: String,
     pub api_key: Option<String>,
     pub enable_llama_cpp_cache_prompt: bool,
     pub extra_body: Map<String, Value>,
+}
+
+impl std::fmt::Debug for ChatCompletionsConfig {
+    /// The API key is never printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatCompletionsConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("enable_llama_cpp_cache_prompt", &self.enable_llama_cpp_cache_prompt)
+            .field("extra_body", &self.extra_body)
+            .finish()
+    }
 }
 
 impl ChatCompletionsConfig {

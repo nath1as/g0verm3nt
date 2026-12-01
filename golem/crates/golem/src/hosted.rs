@@ -127,6 +127,29 @@ pub async fn run_hosted_with(args: &TuiArgs, creds: Credentials) -> Result<()> {
     .await
 }
 
+/// `golem provider ...` against the hosted mind.
+pub async fn provider_command(
+    command: &crate::provider_cli::ProviderCommand,
+    secret: Option<agd_proto::Secret>,
+) -> Result<()> {
+    let creds = Credentials::load_from(&default_path()?)
+        .map_err(|e| to_golem(&e, ""))?
+        .ok_or_else(|| GolemError::Hosted("not logged in: run `golem login`".into()))?;
+    let (mut client, welcome) = connect_hosted(&creds, info())
+        .await
+        .map_err(|e| to_golem(&e, &creds.server_url))?;
+    if !welcome
+        .capabilities
+        .iter()
+        .any(|c| c == agd_proto::CAPABILITY_PROVIDERS)
+    {
+        return Err(GolemError::InvalidArgument(
+            "this daemon does not support provider keys (missing capability 'providers')".into(),
+        ));
+    }
+    crate::provider_cli::run_command(&mut client, command, secret, &mut std::io::stdout()).await
+}
+
 // ------------------------------------------------------------------------- account commands
 
 /// Strip control characters from server-supplied text before printing it.

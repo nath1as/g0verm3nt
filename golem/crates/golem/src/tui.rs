@@ -9,8 +9,8 @@ use std::fmt::Write as _;
 use std::ops::Range;
 
 use crate::commands::{self, UiEffect};
-use agd_proto::TaintLevel;
 use agd_proto::UsageReport;
+use agd_proto::{Secret, TaintLevel};
 use serde::{Deserialize, Serialize};
 
 /// Continuum execution state displayed in the `Ambient` status bar and used to route `Enter`.
@@ -281,6 +281,18 @@ pub enum UserAction {
     SwitchModel {
         model: String,
     },
+    /// `/provider` with no argument: list the providers.
+    ProviderList,
+    /// `/provider remove <name>` / `/logout <name>`.
+    ProviderRemove {
+        name: String,
+    },
+    /// The key typed at the masked prompt. Deliberately not serialisable.
+    #[serde(skip)]
+    SetProviderKey {
+        provider: String,
+        secret: Secret,
+    },
     ScrollUp(usize),
     ScrollDown(usize),
     Quit,
@@ -297,6 +309,71 @@ pub enum InputAction {
     Dispatch(UserAction),
 }
 
+/// Masked entry of one provider's API key (`/provider add <name>`, `/login <name>`).
+///
+/// The typed characters live only here, never in [`TuiState::input_buffer`], so nothing that
+/// reads the input line (the hint line, tab completion, command parsing, a debug dump of the
+/// state) can see them. `Debug` shows the provider and the length, the buffer is zeroed on drop.
+#[derive(Clone)]
+pub struct SecretEntry {
+    provider: String,
+    buffer: zeroize::Zeroizing<String>,
+}
+
+impl SecretEntry {
+    pub fn new(provider: impl Into<String>) -> Self {
+        Self {
+            provider: provider.into(),
+            buffer: zeroize::Zeroizing::new(String::new()),
+        }
+    }
+
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    /// How many characters were typed (what the prompt shows as bullets).
+    pub fn len(&self) -> usize {
+        self.buffer.chars().count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buffer.is_empty()
+    }
+
+    fn push(&mut self, ch: char) {
+        if !ch.is_control() {
+            self.buffer.push(ch);
+        }
+    }
+
+    fn pop(&mut self) -> bool {
+        self.buffer.pop().is_some()
+    }
+
+    /// Move the typed text out, leaving the entry empty. `None` when nothing was typed.
+    fn take_secret(&mut self) -> Option<Secret> {
+        let text = std::mem::take(&mut *self.buffer);
+        (!text.is_empty()).then(|| Secret::new(text))
+    }
+}
+
+impl std::fmt::Debug for SecretEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretEntry")
+            .field("provider", &self.provider)
+            .field("typed_chars", &self.len())
+            .finish()
+    }
+}
+
+impl PartialEq for SecretEntry {
+    /// Provider and length only: the content is never compared or exposed.
+    fn eq(&self, other: &Self) -> bool {
+        self.provider == other.provider && self.len() == other.len()
+    }
+}
+
 /// Retained-mode 3-lane view model for the `agd` interactive terminal UI.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TuiState {
@@ -305,6 +382,10 @@ pub struct TuiState {
     pub ambient: AmbientTelemetry,
     pub stream_lines: Vec<String>,
     pub input_buffer: String,
+    /// Masked secret entry in progress; while `Some`, keys go here and the input line shows
+    /// bullets. Never serialised.
+    #[serde(skip)]
+    pub secret_entry: Option<SecretEntry>,
     pub scroll_offset: usize,
     #[serde(default)]
     pub inspector_open: bool,
@@ -416,8 +497,9 @@ impl TuiState {
 
     /// Submit `input_buffer` under two-queue semantics (`Enter` = Steer/Start/Clean, `Alt+Enter` = FollowUp).
     pub fn handle_key_submit(&mut self, mode: SubmitMode) -> Option<UserAction> {
-        let raw = std::mem::take(&mut self.input_buffer);
-        let text = raw.trim().to_string();
+        use zeroize::Zeroize as _;
+        let mut raw = std::mem::take(&mut self.input_buffer);
+        let mut text = raw.trim().to_string();
         if text.is_empty() {
             return None;
         }
@@ -427,7 +509,11 @@ impl TuiState {
             Some(rest) if rest.starts_with('/') => rest.to_string(),
             Some(_) => {
                 if mode == SubmitMode::Steer {
-                    return commands::dispatch(self, &text);
+                    let action = commands::dispatch(self, &text);
+                    // A command line may have carried a key by mistake: nothing keeps a copy.
+                    text.zeroize();
+                    raw.zeroize();
+                    return action;
                 }
                 self.commit_line(
                     "[error] slash commands run with Enter (use // for a literal leading slash)",
@@ -477,6 +563,9 @@ impl TuiState {
                 self.inspector_open = true;
                 self.inspector_filter = Some(filter);
             }
+            UiEffect::BeginSecretEntry(provider) => {
+                self.secret_entry = Some(SecretEntry::new(provider));
+            }
         }
     }
 
@@ -487,6 +576,9 @@ impl TuiState {
 
     /// Process a single decoded [`KeyEvent`].
     pub fn handle_key(&mut self, key: KeyEvent) -> InputAction {
+        if self.secret_entry.is_some() {
+            return self.handle_secret_key(key);
+        }
         match key {
             KeyEvent::Char(ch) => {
                 self.input_buffer.push(ch);
@@ -547,6 +639,55 @@ impl TuiState {
                 }
             }
             KeyEvent::CtrlC => InputAction::Dispatch(UserAction::Quit),
+        }
+    }
+
+    /// Keys while a secret is being typed: characters are collected (shown as bullets), Enter
+    /// submits, Esc cancels. Nothing else is interpreted, so no command, completion or scroll
+    /// can read or react to the key.
+    fn handle_secret_key(&mut self, key: KeyEvent) -> InputAction {
+        let Some(entry) = self.secret_entry.as_mut() else {
+            return InputAction::Noop;
+        };
+        match key {
+            KeyEvent::Char(ch) => {
+                entry.push(ch);
+                InputAction::Redraw
+            }
+            KeyEvent::Backspace => {
+                if entry.pop() {
+                    InputAction::Redraw
+                } else {
+                    InputAction::Noop
+                }
+            }
+            KeyEvent::Enter => {
+                let mut entry = self.secret_entry.take().expect("checked above");
+                let provider = entry.provider().to_string();
+                match entry.take_secret() {
+                    Some(secret) => {
+                        InputAction::Dispatch(UserAction::SetProviderKey { provider, secret })
+                    }
+                    None => {
+                        self.commit_line(format!("{provider}: no key entered, cancelled"));
+                        InputAction::Redraw
+                    }
+                }
+            }
+            KeyEvent::Esc => {
+                let provider = entry.provider().to_string();
+                // Dropping the entry zeroes the buffer.
+                self.secret_entry = None;
+                self.commit_line(format!("{provider}: cancelled"));
+                InputAction::Redraw
+            }
+            KeyEvent::CtrlC => InputAction::Dispatch(UserAction::Quit),
+            KeyEvent::AltEnter
+            | KeyEvent::Tab
+            | KeyEvent::Up
+            | KeyEvent::Down
+            | KeyEvent::PageUp
+            | KeyEvent::PageDown => InputAction::Noop,
         }
     }
 
@@ -1018,6 +1159,13 @@ fn render_middle_pane(state: &TuiState, width: usize, height: usize) -> Vec<Stri
 }
 
 fn render_input_line(state: &TuiState, width: usize) -> String {
+    if let Some(entry) = &state.secret_entry {
+        let prefix = format!("API key for {}: ", entry.provider());
+        let available = width.saturating_sub(prefix.chars().count());
+        let bullets: String = "•".repeat(entry.len().min(available));
+        let plain = format!("{prefix}{bullets}");
+        return format!("\x1b[1;33m{}\x1b[0m", truncate_plain(&plain, width));
+    }
     let prefix = match state.ambient.status {
         ContinuumStatus::Active => "[STEER] > ",
         ContinuumStatus::Idle => "[IDLE]  > ",

@@ -23,6 +23,8 @@ pub enum Command {
     Logout,
     /// Show the server and device id of the stored login (never the token).
     Whoami,
+    /// Manage model-provider API keys held by the daemon (`set` reads the key from stdin).
+    Provider(crate::provider_cli::ProviderArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
@@ -45,6 +47,7 @@ pub struct LoginArgs {
 pub async fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
         None => run(cli.args).await,
+        Some(Command::Provider(args)) => crate::provider_cli::run(args).await,
         Some(cmd) => dispatch_account(cmd).await,
     }
 }
@@ -56,6 +59,7 @@ async fn dispatch_account(cmd: Command) -> Result<()> {
         Command::Login(args) => hosted::login_interactive(&args).await,
         Command::Logout => hosted::logout_default(),
         Command::Whoami => hosted::whoami_default(),
+        Command::Provider(_) => unreachable!("handled in dispatch"),
     }
 }
 

@@ -20,10 +20,20 @@ use crate::types::{
 const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 
 /// Configuration for the Gemini `streamGenerateContent?alt=sse` dialect (implicit caching only).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GeminiConfig {
     pub base_url: String,
     pub api_key: String,
+}
+
+impl std::fmt::Debug for GeminiConfig {
+    /// The API key is never printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeminiConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"<redacted>")
+            .finish()
+    }
 }
 
 impl GeminiConfig {

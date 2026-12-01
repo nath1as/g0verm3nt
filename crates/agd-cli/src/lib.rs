@@ -615,12 +615,19 @@ pub async fn run_daemon(args: DaemonArgs) -> Result<()> {
         .workspace
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-    let cfg = DaemonHostConfig::new(socket, store)
+    let mut cfg = DaemonHostConfig::new(socket, store)
         .with_workspace_root(workspace)
         .with_config_path(config)
         .with_policy_path(policy)
         .with_hooks_path(hooks)
         .with_mcp_path(default_mcp_config_path());
+    // The vault encryption key for provider keys entered at runtime (see docs/specs/PROVIDERS.md).
+    if let Some(key) = std::env::var(agd_runtime::vault::VAULT_KEY_ENV)
+        .ok()
+        .filter(|k| !k.trim().is_empty())
+    {
+        cfg = cfg.with_vault_key(agd_runtime::vault::Secret::new(key));
+    }
 
     let daemon = DaemonHost::start(cfg)
         .await

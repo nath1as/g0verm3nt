@@ -6,11 +6,13 @@
 
 use std::fs;
 use std::io::ErrorKind;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agd_core::redact::SecretRedactor;
 use agd_core::schema::{ModelId, ProviderId};
+use agd_proto::{PROVIDER_IDS, Secret};
 use agd_providers::{
     AnthropicConfig, AnthropicDialect, ChatCompletionsConfig, ChatCompletionsDialect,
     CurlTransport, EndpointProfile, GeminiConfig, GeminiDialect, HttpTransport, LocalSlotPolicy,
@@ -35,6 +37,9 @@ const ENDPOINT_OPENAI: &str = "openai";
 const ENDPOINT_GEMINI: &str = "gemini";
 const ENDPOINT_SYNTHETIC: &str = "synthetic";
 const ENDPOINT_LOCAL: &str = "local";
+
+/// Provider keys from the vault, by provider id.
+pub type VaultKeys = BTreeMap<String, Secret>;
 
 /// Errors returned while loading or parsing `config.toml`.
 #[derive(Debug, Error)]
@@ -393,86 +398,34 @@ impl AgdConfig {
     /// Build a [`ModelRouter`] backed by `transport`, registering `local` unconditionally and
     /// each cloud provider whenever an API key is configured in TOML or environment.
     pub fn build_model_router(&self, transport: Arc<dyn HttpTransport>) -> ModelRouter {
-        self.build_model_router_internal(transport)
+        self.build_model_router_internal(transport, &VaultKeys::new())
     }
 
-    fn build_model_router_internal(&self, transport: Arc<dyn HttpTransport>) -> ModelRouter {
+    /// Like [`Self::build_model_router`], with provider keys from the vault taking precedence.
+    pub fn build_model_router_with_vault(
+        &self,
+        transport: Arc<dyn HttpTransport>,
+        vault: &VaultKeys,
+    ) -> ModelRouter {
+        self.build_model_router_internal(transport, vault)
+    }
+
+    fn build_model_router_internal(
+        &self,
+        transport: Arc<dyn HttpTransport>,
+        vault: &VaultKeys,
+    ) -> ModelRouter {
         let mut router = ModelRouter::new(transport);
-        let mut anthropic_registered = false;
-        let mut openai_registered = false;
-        let mut gemini_registered = false;
-        let mut synthetic_registered = false;
 
-        if let Some(key) = resolve_api_key(
-            &self.providers.anthropic.api_key,
-            Some(&self.providers.anthropic.api_key_env),
-        ) {
-            let mut dialect_cfg = AnthropicConfig::anthropic(key);
-            dialect_cfg.base_url = self.providers.anthropic.base_url.clone();
-            router.register_endpoint(EndpointProfile::new(
-                ENDPOINT_ANTHROPIC,
-                ProviderId::Anthropic,
-                Arc::new(AnthropicDialect::new(dialect_cfg)),
-                LocalSlotPolicy::UnboundedPool,
-            ));
-            register_anthropic_aliases(&mut router);
-            anthropic_registered = true;
-        }
-
-        if let Some(key) = resolve_api_key(
-            &self.providers.openai.api_key,
-            Some(&self.providers.openai.api_key_env),
-        ) {
-            let mut dialect_cfg = OpenAiResponsesConfig::new(key);
-            dialect_cfg.base_url = normalize_openai_responses_url(&self.providers.openai.base_url);
-            router.register_endpoint(EndpointProfile::new(
-                ENDPOINT_OPENAI,
-                ProviderId::OpenAi,
-                Arc::new(OpenAiResponsesDialect::new(dialect_cfg)),
-                LocalSlotPolicy::UnboundedPool,
-            ));
-            register_openai_aliases(&mut router);
-            openai_registered = true;
-        }
-
-        if let Some(key) = resolve_api_key(
-            &self.providers.gemini.api_key,
-            Some(&self.providers.gemini.api_key_env),
-        ) {
-            let mut dialect_cfg = GeminiConfig::new(key);
-            dialect_cfg.base_url = self.providers.gemini.base_url.clone();
-            router.register_endpoint(EndpointProfile::new(
-                ENDPOINT_GEMINI,
-                ProviderId::Gemini,
-                Arc::new(GeminiDialect::new(dialect_cfg)),
-                LocalSlotPolicy::UnboundedPool,
-            ));
-            register_gemini_aliases(&mut router);
-            gemini_registered = true;
-        }
-
-        if let Some(key) = resolve_api_key(
-            &self.providers.synthetic.api_key,
-            Some(&self.providers.synthetic.api_key_env),
-        ) {
-            let dialect: Arc<dyn agd_providers::ProviderDialect> =
-                if self.providers.synthetic.use_anthropic_dialect {
-                    let mut dialect_cfg = AnthropicConfig::synthetic(key);
-                    dialect_cfg.base_url = self.providers.synthetic.anthropic_base_url.clone();
-                    Arc::new(AnthropicDialect::new(dialect_cfg))
-                } else {
-                    let mut dialect_cfg = ChatCompletionsConfig::synthetic(key);
-                    dialect_cfg.base_url = self.providers.synthetic.openai_base_url.clone();
-                    Arc::new(ChatCompletionsDialect::new(dialect_cfg))
-                };
-            router.register_endpoint(EndpointProfile::new(
-                ENDPOINT_SYNTHETIC,
-                ProviderId::Synthetic,
-                dialect,
-                LocalSlotPolicy::UnboundedPool,
-            ));
-            register_synthetic_aliases(&mut router);
-            synthetic_registered = true;
+        for provider in PROVIDER_IDS {
+            if let Some((key, _source)) = self.provider_key(provider, vault)
+                && let Some((profile, aliases)) = self.provider_endpoint(provider, key)
+            {
+                router.register_endpoint(profile);
+                for (alias, model) in aliases {
+                    router.register_alias(alias, provider, model);
+                }
+            }
         }
 
         // Local ChatCompletions endpoint is always registered (works with zero cloud keys).
@@ -506,74 +459,165 @@ impl AgdConfig {
             ENDPOINT_LOCAL,
             ModelId::new(ProviderId::Local, "default"),
         );
-
-        let default_spec = parse_model_spec(&self.default_model);
-
-        // Bind `default` and the configured `default_model` string when its provider is active.
-        if let Some(model_id) = default_spec {
-            let (endpoint_id, is_registered) = match model_id.provider {
-                ProviderId::Anthropic => (ENDPOINT_ANTHROPIC, anthropic_registered),
-                ProviderId::OpenAi => (ENDPOINT_OPENAI, openai_registered),
-                ProviderId::Gemini => (ENDPOINT_GEMINI, gemini_registered),
-                ProviderId::Synthetic => (ENDPOINT_SYNTHETIC, synthetic_registered),
-                ProviderId::Local => (ENDPOINT_LOCAL, true),
-            };
-            if is_registered {
-                router.register_alias(self.default_model.clone(), endpoint_id, model_id.clone());
-                router.register_alias("default", endpoint_id, model_id);
-            }
+        if let Some(model_id) = parse_model_spec(&self.default_model)
+            && model_id.provider == ProviderId::Local
+        {
+            router.register_alias(self.default_model.clone(), ENDPOINT_LOCAL, model_id.clone());
+            router.register_alias("default", ENDPOINT_LOCAL, model_id);
         }
 
         router
     }
 
+    /// The key to use for cloud `provider` and where it comes from: the vault first, then
+    /// `api_key` in `config.toml` (`"config"`), then the environment variable (`"env"`).
+    pub fn provider_key(&self, provider: &str, vault: &VaultKeys) -> Option<(String, &'static str)> {
+        if let Some(secret) = vault.get(provider) {
+            return Some((secret.expose().to_string(), "vault"));
+        }
+        self.config_or_env_key(provider)
+    }
+
+    /// The key from `config.toml` or the environment only (what remains after the vault entry is
+    /// cleared), with its source.
+    pub fn config_or_env_key(&self, provider: &str) -> Option<(String, &'static str)> {
+        let (explicit, env) = self.provider_key_fields(provider)?;
+        if let Some(key) = explicit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some((key.to_string(), "config"));
+        }
+        resolve_api_key(&None, Some(env)).map(|k| (k, "env"))
+    }
+
+    fn provider_key_fields(&self, provider: &str) -> Option<(&Option<String>, &str)> {
+        Some(match provider {
+            ENDPOINT_ANTHROPIC => (
+                &self.providers.anthropic.api_key,
+                self.providers.anthropic.api_key_env.as_str(),
+            ),
+            ENDPOINT_OPENAI => (
+                &self.providers.openai.api_key,
+                self.providers.openai.api_key_env.as_str(),
+            ),
+            ENDPOINT_GEMINI => (
+                &self.providers.gemini.api_key,
+                self.providers.gemini.api_key_env.as_str(),
+            ),
+            ENDPOINT_SYNTHETIC => (
+                &self.providers.synthetic.api_key,
+                self.providers.synthetic.api_key_env.as_str(),
+            ),
+            _ => return None,
+        })
+    }
+
+    /// The configured `default_model` when it belongs to cloud `provider`.
+    pub fn provider_default_model(&self, provider: &str) -> Option<String> {
+        let model = parse_model_spec(&self.default_model)?;
+        (provider_endpoint_id(model.provider) == Some(provider)).then(|| self.default_model.clone())
+    }
+
+    /// Build cloud `provider`'s endpoint and every alias routed to it (including `default` and
+    /// the configured `default_model` string when that model belongs to this provider) for `key`.
+    /// `None` for an unknown provider id.
+    pub fn provider_endpoint(
+        &self,
+        provider: &str,
+        key: String,
+    ) -> Option<(EndpointProfile, Vec<(String, ModelId)>)> {
+        let (profile, mut aliases) = match provider {
+            ENDPOINT_ANTHROPIC => {
+                let mut cfg = AnthropicConfig::anthropic(key);
+                cfg.base_url = self.providers.anthropic.base_url.clone();
+                (
+                    EndpointProfile::new(
+                        ENDPOINT_ANTHROPIC,
+                        ProviderId::Anthropic,
+                        Arc::new(AnthropicDialect::new(cfg)),
+                        LocalSlotPolicy::UnboundedPool,
+                    ),
+                    anthropic_aliases(),
+                )
+            }
+            ENDPOINT_OPENAI => {
+                let mut cfg = OpenAiResponsesConfig::new(key);
+                cfg.base_url = normalize_openai_responses_url(&self.providers.openai.base_url);
+                (
+                    EndpointProfile::new(
+                        ENDPOINT_OPENAI,
+                        ProviderId::OpenAi,
+                        Arc::new(OpenAiResponsesDialect::new(cfg)),
+                        LocalSlotPolicy::UnboundedPool,
+                    ),
+                    openai_aliases(),
+                )
+            }
+            ENDPOINT_GEMINI => {
+                let mut cfg = GeminiConfig::new(key);
+                cfg.base_url = self.providers.gemini.base_url.clone();
+                (
+                    EndpointProfile::new(
+                        ENDPOINT_GEMINI,
+                        ProviderId::Gemini,
+                        Arc::new(GeminiDialect::new(cfg)),
+                        LocalSlotPolicy::UnboundedPool,
+                    ),
+                    gemini_aliases(),
+                )
+            }
+            ENDPOINT_SYNTHETIC => {
+                let dialect: Arc<dyn agd_providers::ProviderDialect> =
+                    if self.providers.synthetic.use_anthropic_dialect {
+                        let mut cfg = AnthropicConfig::synthetic(key);
+                        cfg.base_url = self.providers.synthetic.anthropic_base_url.clone();
+                        Arc::new(AnthropicDialect::new(cfg))
+                    } else {
+                        let mut cfg = ChatCompletionsConfig::synthetic(key);
+                        cfg.base_url = self.providers.synthetic.openai_base_url.clone();
+                        Arc::new(ChatCompletionsDialect::new(cfg))
+                    };
+                (
+                    EndpointProfile::new(
+                        ENDPOINT_SYNTHETIC,
+                        ProviderId::Synthetic,
+                        dialect,
+                        LocalSlotPolicy::UnboundedPool,
+                    ),
+                    synthetic_aliases(),
+                )
+            }
+            _ => return None,
+        };
+        // Bind `default` and the configured `default_model` string when it is this provider's.
+        if let Some(model_id) = parse_model_spec(&self.default_model)
+            && provider_endpoint_id(model_id.provider) == Some(provider)
+        {
+            aliases.push((self.default_model.clone(), model_id.clone()));
+            aliases.push(("default".to_string(), model_id));
+        }
+        Some((profile, aliases))
+    }
+
     /// Warnings about `default_model`: unparseable spec, or its provider has no API key.
     /// Never contains key values.
     pub fn default_model_warnings(&self) -> Vec<String> {
+        self.default_model_warnings_with_vault(&VaultKeys::new())
+    }
+
+    /// [`Self::default_model_warnings`] counting keys held in the vault.
+    pub fn default_model_warnings_with_vault(&self, vault: &VaultKeys) -> Vec<String> {
         let spec = &self.default_model;
         let Some(model) = parse_model_spec(spec) else {
             return vec![format!(
                 "default_model \"{spec}\" is not a known model spec"
             )];
         };
-        let (name, key, env) = match model.provider {
-            ProviderId::Anthropic => (
-                "anthropic",
-                resolve_api_key(
-                    &self.providers.anthropic.api_key,
-                    Some(&self.providers.anthropic.api_key_env),
-                ),
-                &self.providers.anthropic.api_key_env,
-            ),
-            ProviderId::OpenAi => (
-                "openai",
-                resolve_api_key(
-                    &self.providers.openai.api_key,
-                    Some(&self.providers.openai.api_key_env),
-                ),
-                &self.providers.openai.api_key_env,
-            ),
-            ProviderId::Gemini => (
-                "gemini",
-                resolve_api_key(
-                    &self.providers.gemini.api_key,
-                    Some(&self.providers.gemini.api_key_env),
-                ),
-                &self.providers.gemini.api_key_env,
-            ),
-            ProviderId::Synthetic => (
-                "synthetic",
-                resolve_api_key(
-                    &self.providers.synthetic.api_key,
-                    Some(&self.providers.synthetic.api_key_env),
-                ),
-                &self.providers.synthetic.api_key_env,
-            ),
-            ProviderId::Local => return Vec::new(),
+        let Some(name) = provider_endpoint_id(model.provider) else {
+            return Vec::new();
         };
-        if key.is_some() {
+        if self.provider_key(name, vault).is_some() {
             return Vec::new();
         }
+        let env = self.provider_key_fields(name).map(|(_, env)| env).unwrap_or_default();
         vec![format!(
             "default_model \"{spec}\" needs provider {name}, but no API key is configured \
              (set {env} or providers.{name}.api_key)"
@@ -582,7 +626,12 @@ impl AgdConfig {
 
     /// Build a production [`ModelRouter`] backed by [`CurlTransport`].
     pub fn build_live_model_router(&self) -> ModelRouter {
-        self.build_model_router_internal(Arc::new(CurlTransport::default()))
+        self.build_model_router_internal(Arc::new(CurlTransport::default()), &VaultKeys::new())
+    }
+
+    /// Like [`Self::build_live_model_router`], with provider keys from the vault.
+    pub fn build_live_model_router_with_vault(&self, vault: &VaultKeys) -> ModelRouter {
+        self.build_model_router_internal(Arc::new(CurlTransport::default()), vault)
     }
 }
 
@@ -671,45 +720,50 @@ fn normalize_openai_responses_url(base_url: &str) -> String {
     }
 }
 
-fn register_anthropic_aliases(router: &mut ModelRouter) {
+/// Aliases for a provider's own models: `(alias, model)`. The synthetic list is live at
+/// `GET https://api.synthetic.new/openai/v1/models`.
+fn anthropic_aliases() -> Vec<(String, ModelId)> {
     let models = [
         ("sonnet", "claude-sonnet-4-5"),
         ("opus", "claude-opus-4-1"),
         ("haiku", "claude-haiku-4-5"),
     ];
+    let mut out = Vec::new();
     for (short, full) in models {
         let model = ModelId::new(ProviderId::Anthropic, full);
-        router.register_alias(short, ENDPOINT_ANTHROPIC, model.clone());
-        router.register_alias(format!("anthropic:{full}"), ENDPOINT_ANTHROPIC, model);
+        out.push((short.to_string(), model.clone()));
+        out.push((format!("anthropic:{full}"), model));
     }
-    router.register_alias(
-        "anthropic:claude-sonnet-4-6",
-        ENDPOINT_ANTHROPIC,
+    out.push((
+        "anthropic:claude-sonnet-4-6".to_string(),
         ModelId::new(ProviderId::Anthropic, "claude-sonnet-4-6"),
-    );
+    ));
+    out
 }
 
-fn register_openai_aliases(router: &mut ModelRouter) {
+fn openai_aliases() -> Vec<(String, ModelId)> {
+    let mut out = Vec::new();
     for name in ["gpt-4o", "gpt-4.1", "gpt-5", "o3"] {
         let model = ModelId::new(ProviderId::OpenAi, name);
-        router.register_alias(name, ENDPOINT_OPENAI, model.clone());
-        router.register_alias(format!("openai:{name}"), ENDPOINT_OPENAI, model);
+        out.push((name.to_string(), model.clone()));
+        out.push((format!("openai:{name}"), model));
     }
+    out
 }
 
-fn register_gemini_aliases(router: &mut ModelRouter) {
+fn gemini_aliases() -> Vec<(String, ModelId)> {
     let pro = ModelId::new(ProviderId::Gemini, "gemini-2.5-pro");
-    router.register_alias("gemini", ENDPOINT_GEMINI, pro.clone());
-    router.register_alias("gemini-pro", ENDPOINT_GEMINI, pro.clone());
-    router.register_alias("gemini:gemini-2.5-pro", ENDPOINT_GEMINI, pro);
-
     let flash = ModelId::new(ProviderId::Gemini, "gemini-2.5-flash");
-    router.register_alias("gemini-flash", ENDPOINT_GEMINI, flash.clone());
-    router.register_alias("gemini:gemini-2.5-flash", ENDPOINT_GEMINI, flash);
+    vec![
+        ("gemini".to_string(), pro.clone()),
+        ("gemini-pro".to_string(), pro.clone()),
+        ("gemini:gemini-2.5-pro".to_string(), pro),
+        ("gemini-flash".to_string(), flash.clone()),
+        ("gemini:gemini-2.5-flash".to_string(), flash),
+    ]
 }
 
 /// Short Synthetic aliases: `(alias, model string sent to the API)`.
-/// The live model list is `GET https://api.synthetic.new/openai/v1/models`.
 const SYNTHETIC_SHORT_ALIASES: [(&str, &str); 6] = [
     ("syn-large", "syn:large:text"),
     ("syn-small", "syn:small:text"),
@@ -727,13 +781,10 @@ const SYNTHETIC_STABLE_MODELS: [&str; 4] = [
     "syn:small:vision",
 ];
 
-fn register_synthetic_aliases(router: &mut ModelRouter) {
+fn synthetic_aliases() -> Vec<(String, ModelId)> {
+    let mut out = Vec::new();
     let mut register = |alias: String, full: &str| {
-        router.register_alias(
-            alias,
-            ENDPOINT_SYNTHETIC,
-            ModelId::new(ProviderId::Synthetic, full),
-        );
+        out.push((alias, ModelId::new(ProviderId::Synthetic, full)));
     };
     for (short, full) in SYNTHETIC_SHORT_ALIASES {
         register(short.to_string(), full);
@@ -745,6 +796,18 @@ fn register_synthetic_aliases(router: &mut ModelRouter) {
     for full in SYNTHETIC_STABLE_MODELS {
         register(full.to_string(), full);
         register(format!("synthetic:{full}"), full);
+    }
+    out
+}
+
+/// The router endpoint id (= provider id) of a cloud provider; `None` for `local`.
+fn provider_endpoint_id(provider: ProviderId) -> Option<&'static str> {
+    match provider {
+        ProviderId::Anthropic => Some(ENDPOINT_ANTHROPIC),
+        ProviderId::OpenAi => Some(ENDPOINT_OPENAI),
+        ProviderId::Gemini => Some(ENDPOINT_GEMINI),
+        ProviderId::Synthetic => Some(ENDPOINT_SYNTHETIC),
+        ProviderId::Local => None,
     }
 }
 

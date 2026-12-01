@@ -11,12 +11,17 @@ repeats once the list is exhausted):
     {"text": "final words"}                        a plain text turn
     {"tool": "fs_write", "input": {...}, "id": "toolu_1"}   a tool_use turn
 
+With the environment variable MOCK_ACCEPT_KEY set, a request whose `Authorization: Bearer` or
+`x-api-key` is not exactly that key is answered with 401 (and logged with "key_ok": false); the
+log never contains the key. Without it every request is accepted ("key_ok": null).
+
 The log line of a scripted run also records `tool_results`: the tool_result blocks of the last
 message (tool_use_id, is_error and the first 200 characters of the content), so a test can see
 what the daemon sent back. Dependency-free.
 """
 
 import json
+import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -122,6 +127,15 @@ def tool_results(body):
     return out
 
 
+def key_state(headers):
+    """None when no key is required, else whether the request carried it."""
+    required = os.environ.get("MOCK_ACCEPT_KEY")
+    if not required:
+        return None
+    bearer = headers.get("authorization") or ""
+    return bearer == "Bearer " + required or headers.get("x-api-key") == required
+
+
 def make_handler(log, script):
     counter = {"n": 0}
 
@@ -144,11 +158,23 @@ def make_handler(log, script):
                 "tools": len(body.get("tools") or []),
                 "tool_names": [t.get("name") for t in (body.get("tools") or [])],
                 "messages": len(body.get("messages") or []),
+                "max_tokens": body.get("max_tokens"),
+                "key_ok": key_state(self.headers),
             }
             if script:
                 record["tool_results"] = tool_results(body)
             log.write(json.dumps(record) + "\n")
             log.flush()
+            if record["key_ok"] is False:
+                payload = json.dumps(
+                    {"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}}
+                ).encode()
+                self.send_response(401)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
             self.send_response(200)
             self.send_header("content-type", "text/event-stream")
             self.end_headers()

@@ -9,8 +9,9 @@ use std::collections::VecDeque;
 use agd_proto::effect::HostInfo;
 use agd_proto::{
     CleanReport, ClientInfo, DEFAULT_MAX_IPC_FRAME_BYTES, DaemonStatusSnapshot, Frame,
-    InferRequest, InferResponse, Intention, IpcShardSummary, PROTOCOL_VERSION, Request, Response,
-    SequencedTurnEvent, ShardId, StreamSnapshotData, SubmitQueueMode, TurnEventKind,
+    InferRequest, InferResponse, Intention, IpcShardSummary, PROTOCOL_VERSION, ProviderStatus,
+    Request, Response, Secret, SequencedTurnEvent, ShardId, StreamSnapshotData, SubmitQueueMode,
+    TurnEventKind,
 };
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -682,6 +683,45 @@ impl<T: Transport> Client<T> {
         self.request_ack(Request::EffectorAttach { host }, "EffectorAttach")
             .await
             .map(|_| ())
+    }
+
+    /// List the model providers (the daemon must offer the `providers` capability).
+    pub async fn provider_list(&mut self) -> Result<Vec<ProviderStatus>> {
+        match self.request(Request::ProviderList).await? {
+            Response::ProviderList { providers } => Ok(providers),
+            Response::Error { code, message } => Err(ClientError::Remote { code, message }),
+            other => Err(ClientError::InvalidConfig(format!(
+                "unexpected response to ProviderList: {other:?}"
+            ))),
+        }
+    }
+
+    /// Hand `provider`'s API key to the daemon, which validates and stores it. Returns the
+    /// daemon's one-line result. The key is not part of any error this returns.
+    pub async fn provider_set_credential(
+        &mut self,
+        provider: impl Into<String>,
+        secret: Secret,
+    ) -> Result<String> {
+        self.request_ack(
+            Request::ProviderSetCredential {
+                provider: provider.into(),
+                secret,
+            },
+            "ProviderSetCredential",
+        )
+        .await
+    }
+
+    /// Remove `provider`'s key from the daemon's vault.
+    pub async fn provider_clear(&mut self, provider: impl Into<String>) -> Result<String> {
+        self.request_ack(
+            Request::ProviderClear {
+                provider: provider.into(),
+            },
+            "ProviderClear",
+        )
+        .await
     }
 
     pub async fn shutdown_daemon(&mut self) -> Result<()> {

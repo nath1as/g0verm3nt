@@ -29,6 +29,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 tokio = { workspace = true, features = ["signal"] }
+zeroize = "1"
 
 [dev-dependencies]
 agd-client = { workspace = true, features = ["test-util"] }

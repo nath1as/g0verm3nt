@@ -23,7 +23,7 @@ const DEFAULT_SYNTHETIC_ANTHROPIC_URL: &str = "https://api.synthetic.new/anthrop
 const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// Configuration for the Anthropic `/v1/messages` wire dialect (including Synthetic Anthropic-compatible).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AnthropicConfig {
     pub base_url: String,
     pub api_key: String,
@@ -33,6 +33,21 @@ pub struct AnthropicConfig {
     pub supports_cache_control: bool,
     pub supports_thinking: bool,
     pub extra_headers: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for AnthropicConfig {
+    /// The API key and the extra header values are never printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnthropicConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"<redacted>")
+            .field("anthropic_version", &self.anthropic_version)
+            .field("use_bearer_auth", &self.use_bearer_auth)
+            .field("supports_cache_control", &self.supports_cache_control)
+            .field("supports_thinking", &self.supports_thinking)
+            .field("extra_header_names", &self.extra_headers.iter().map(|(k, _)| k).collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 impl AnthropicConfig {

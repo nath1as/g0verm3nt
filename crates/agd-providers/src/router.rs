@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use agd_core::pricing::CostLedger;
 use agd_core::resolve::PromptPlan;
@@ -315,13 +315,25 @@ struct RouteTarget {
     model: ModelId,
 }
 
+#[derive(Default)]
+struct RouteTables {
+    endpoints: HashMap<String, RegisteredEndpoint>,
+    aliases: HashMap<String, RouteTarget>,
+}
+
 /// Routes model aliases to registered [`EndpointProfile`]s, guards local slots strictly across
 /// the HTTP stream lifetime, and accumulates completed [`UsageReport`](agd_core::pricing::UsageReport)s
 /// into an `Arc<std::sync::Mutex<CostLedger>>`.
+///
+/// The endpoint and alias tables sit behind one `RwLock`, so a router shared as
+/// `Arc<ModelRouter>` can have a provider replaced at runtime ([`Self::replace_provider`],
+/// [`Self::remove_provider`]) while turns run. Each call resolves its alias once, clones the
+/// endpoint (dialect and slot pool are `Arc`s) and releases the lock before any I/O, so a call
+/// already in flight finishes with the endpoint it started with and the next call sees the new
+/// one. The ledger is not part of the tables and survives every swap.
 pub struct ModelRouter {
     transport: Arc<dyn HttpTransport>,
-    endpoints: HashMap<String, RegisteredEndpoint>,
-    aliases: HashMap<String, RouteTarget>,
+    tables: RwLock<RouteTables>,
     ledger: Arc<Mutex<CostLedger>>,
 }
 
@@ -344,17 +356,32 @@ impl ModelRouter {
     ) -> Self {
         Self {
             transport,
-            endpoints: HashMap::new(),
-            aliases: HashMap::new(),
+            tables: RwLock::new(RouteTables::default()),
             ledger,
         }
+    }
+
+    /// The transport this router sends its calls through.
+    pub fn transport(&self) -> &Arc<dyn HttpTransport> {
+        &self.transport
+    }
+
+    fn read_tables(&self) -> std::sync::RwLockReadGuard<'_, RouteTables> {
+        self.tables.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write_tables(&self) -> std::sync::RwLockWriteGuard<'_, RouteTables> {
+        self.tables.write().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Register or replace an [`EndpointProfile`], initializing its [`LocalSlotPool`].
     pub fn register_endpoint(&mut self, profile: EndpointProfile) {
         let slot_pool = Arc::new(LocalSlotPool::new(profile.id.clone(), profile.slot_policy));
         let id = profile.id.clone();
-        self.endpoints
+        self.tables
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .endpoints
             .insert(id, RegisteredEndpoint { profile, slot_pool });
     }
 
@@ -371,13 +398,17 @@ impl ModelRouter {
         endpoint_id: impl Into<String>,
         model: ModelId,
     ) {
-        self.aliases.insert(
-            alias.into(),
-            RouteTarget {
-                endpoint_id: endpoint_id.into(),
-                model,
-            },
-        );
+        self.tables
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .aliases
+            .insert(
+                alias.into(),
+                RouteTarget {
+                    endpoint_id: endpoint_id.into(),
+                    model,
+                },
+            );
     }
 
     /// Builder-style variant of [`Self::register_alias`].
@@ -391,30 +422,70 @@ impl ModelRouter {
         self
     }
 
+    /// Atomically replace one endpoint and every alias that routes to it: under a single write
+    /// lock the old endpoint's aliases are dropped, `profile` gets a fresh [`LocalSlotPool`] and
+    /// `aliases` (`(alias, model)` pairs, all routed to `profile.id`) are installed. A reader sees
+    /// either the old state or the new one, never a mixture. Calls already in flight keep the
+    /// endpoint they resolved.
+    pub fn replace_provider(&self, profile: EndpointProfile, aliases: Vec<(String, ModelId)>) {
+        let id = profile.id.clone();
+        let slot_pool = Arc::new(LocalSlotPool::new(id.clone(), profile.slot_policy));
+        let mut tables = self.write_tables();
+        tables.aliases.retain(|_, target| target.endpoint_id != id);
+        tables
+            .endpoints
+            .insert(id.clone(), RegisteredEndpoint { profile, slot_pool });
+        for (alias, model) in aliases {
+            tables.aliases.insert(
+                alias,
+                RouteTarget {
+                    endpoint_id: id.clone(),
+                    model,
+                },
+            );
+        }
+    }
+
+    /// Atomically remove an endpoint and every alias that routes to it.
+    pub fn remove_provider(&self, endpoint_id: &str) {
+        let mut tables = self.write_tables();
+        tables.endpoints.remove(endpoint_id);
+        tables
+            .aliases
+            .retain(|_, target| target.endpoint_id != endpoint_id);
+    }
+
     /// Access the shared [`CostLedger`].
     pub fn ledger(&self) -> &Arc<Mutex<CostLedger>> {
         &self.ledger
     }
 
-    /// Inspect an endpoint profile by ID.
-    pub fn endpoint(&self, endpoint_id: &str) -> Option<&EndpointProfile> {
-        self.endpoints.get(endpoint_id).map(|e| &e.profile)
+    /// A copy of an endpoint profile by ID.
+    pub fn endpoint(&self, endpoint_id: &str) -> Option<EndpointProfile> {
+        self.read_tables()
+            .endpoints
+            .get(endpoint_id)
+            .map(|e| e.profile.clone())
     }
 
-    /// Inspect an endpoint's [`LocalSlotPool`] by endpoint ID.
-    pub fn slot_pool(&self, endpoint_id: &str) -> Option<&Arc<LocalSlotPool>> {
-        self.endpoints.get(endpoint_id).map(|e| &e.slot_pool)
+    /// An endpoint's [`LocalSlotPool`] by endpoint ID.
+    pub fn slot_pool(&self, endpoint_id: &str) -> Option<Arc<LocalSlotPool>> {
+        self.read_tables()
+            .endpoints
+            .get(endpoint_id)
+            .map(|e| Arc::clone(&e.slot_pool))
     }
 
-    fn resolve_registered(&self, alias: &str) -> Result<(&RegisteredEndpoint, ModelId)> {
-        if let Some(target) = self.aliases.get(alias) {
-            let registered = self.endpoints.get(&target.endpoint_id).ok_or_else(|| {
+    fn resolve_registered(&self, alias: &str) -> Result<(RegisteredEndpoint, ModelId)> {
+        let tables = self.read_tables();
+        if let Some(target) = tables.aliases.get(alias) {
+            let registered = tables.endpoints.get(&target.endpoint_id).ok_or_else(|| {
                 ProviderError::InvalidConfig(format!(
                     "alias `{alias}` points to unregistered endpoint `{}`",
                     target.endpoint_id
                 ))
             })?;
-            return Ok((registered, target.model.clone()));
+            return Ok((registered.clone(), target.model.clone()));
         }
 
         if let Some((prefix, model_name)) = alias.split_once(':') {
@@ -424,12 +495,10 @@ impl ModelRouter {
             };
             let clean_model = model_name.trim();
             if !clean_model.is_empty()
-                && let Some(registered) = self.endpoints.get(&endpoint_key)
+                && let Some(registered) = tables.endpoints.get(&endpoint_key)
             {
-                return Ok((
-                    registered,
-                    ModelId::new(registered.profile.provider, clean_model),
-                ));
+                let model = ModelId::new(registered.profile.provider, clean_model);
+                return Ok((registered.clone(), model));
             }
         }
 
@@ -439,9 +508,9 @@ impl ModelRouter {
     }
 
     /// Resolve `alias` to its registered `(EndpointProfile, ModelId)`.
-    pub fn resolve_alias(&self, alias: &str) -> Result<(&EndpointProfile, ModelId)> {
+    pub fn resolve_alias(&self, alias: &str) -> Result<(EndpointProfile, ModelId)> {
         let (registered, model) = self.resolve_registered(alias)?;
-        Ok((&registered.profile, model))
+        Ok((registered.profile, model))
     }
 
     /// Acquire the endpoint's [`LocalSlotGuard`] for `alias` and `role`.
@@ -612,6 +681,87 @@ mod tests {
                 "data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"prompt_tokens_details\":{{\"cached_tokens\":{cached}}},\"completion_tokens\":{completion}}}}}\n\ndata: [DONE]\n\n"
             ),
         ]
+    }
+
+    fn synthetic_profile(key: &str) -> EndpointProfile {
+        EndpointProfile::new(
+            "synthetic",
+            ProviderId::Synthetic,
+            Arc::new(ChatCompletionsDialect::new(ChatCompletionsConfig::synthetic(key))),
+            LocalSlotPolicy::UnboundedPool,
+        )
+    }
+
+    #[tokio::test]
+    async fn replace_provider_swaps_endpoint_and_aliases_atomically_and_keeps_the_ledger() {
+        let transport = Arc::new(MockTransport::new());
+        transport.push_sse_chunks(chat_ok_chunks("one", 100, 0, 10));
+        transport.push_sse_chunks(chat_ok_chunks("two", 100, 0, 10));
+        let mut router = ModelRouter::new(transport.clone());
+        router.register_endpoint(synthetic_profile("old-key-00000000"));
+        let model = ModelId::new(ProviderId::Synthetic, "syn:small:text");
+        router.register_alias("default", "synthetic", model.clone());
+        router.register_alias("stale", "synthetic", model.clone());
+        let router = Arc::new(router);
+        let opts = GenerateOptions::default();
+
+        router
+            .generate("default", CallerRole::Continuum, &minimal_plan("a"), &opts, &mut |_| {})
+            .await
+            .unwrap();
+        let before = router.ledger().lock().unwrap().total_cost_usd();
+        assert_eq!(router.ledger().lock().unwrap().call_count(), 1);
+
+        // The new key's endpoint replaces the old; the alias set is exactly the new one.
+        router.replace_provider(
+            synthetic_profile("new-key-00000000"),
+            vec![("default".to_string(), model.clone())],
+        );
+        assert!(router.resolve_alias("stale").is_err(), "aliases of the old endpoint are dropped");
+        assert!(router.resolve_alias("default").is_ok());
+        router
+            .generate("default", CallerRole::Continuum, &minimal_plan("b"), &opts, &mut |_| {})
+            .await
+            .unwrap();
+
+        // The ledger is the same object and kept accumulating.
+        assert_eq!(router.ledger().lock().unwrap().call_count(), 2);
+        assert!(router.ledger().lock().unwrap().total_cost_usd() > before);
+        let recorded = transport.take_recorded();
+        let bearer = |r: &crate::types::HttpRequest| {
+            r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization")).map(|(_, v)| v.clone())
+        };
+        assert_eq!(bearer(&recorded[0]).as_deref(), Some("Bearer old-key-00000000"));
+        assert_eq!(bearer(&recorded[1]).as_deref(), Some("Bearer new-key-00000000"));
+
+        router.remove_provider("synthetic");
+        assert!(router.resolve_alias("default").is_err());
+        assert!(router.endpoint("synthetic").is_none());
+        assert_eq!(router.ledger().lock().unwrap().call_count(), 2);
+    }
+
+    #[test]
+    fn endpoint_and_request_debug_never_print_the_api_key() {
+        let key = "debug-secret-key-12345678";
+        let profile = synthetic_profile(key);
+        assert!(!format!("{profile:?}").contains(key));
+        let cfg = ChatCompletionsConfig::synthetic(key);
+        assert!(!format!("{cfg:?}").contains(key));
+        let req = crate::types::HttpRequest {
+            url: "https://x".into(),
+            headers: vec![("Authorization".into(), format!("Bearer {key}"))],
+            body: Vec::new(),
+            timeout_ms: 1,
+        };
+        let debug = format!("{req:?}");
+        assert!(!debug.contains(key) && debug.contains("Authorization"), "{debug}");
+        for text in [
+            format!("{:?}", crate::AnthropicConfig::synthetic(key)),
+            format!("{:?}", crate::GeminiConfig::new(key)),
+            format!("{:?}", crate::OpenAiResponsesConfig::new(key)),
+        ] {
+            assert!(!text.contains(key), "{text}");
+        }
     }
 
     #[tokio::test]

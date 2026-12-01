@@ -188,6 +188,15 @@ fn golden_ipc_request() {
             },
         ),
         ("effector_attach", IpcRequest::EffectorAttach { host: host_info() }),
+        ("provider_list", IpcRequest::ProviderList),
+        (
+            "provider_set_credential",
+            IpcRequest::ProviderSetCredential {
+                provider: "synthetic".into(),
+                secret: agd_proto::Secret::new("sk-FAKE-not-a-real-key-0000"),
+            },
+        ),
+        ("provider_clear", IpcRequest::ProviderClear { provider: "synthetic".into() }),
     ];
     for (name, value) in &cases {
         check(&format!("ipc_request.{name}"), value);
@@ -283,6 +292,25 @@ fn golden_ipc_response() {
                 capabilities: vec!["infer".into(), "shards".into()],
                 continuum_id: "00ff".into(),
                 latest_event_id: Some(41),
+            },
+        ),
+        (
+            "provider_list",
+            IpcResponse::ProviderList {
+                providers: vec![
+                    agd_proto::ProviderStatus {
+                        id: "synthetic".into(),
+                        configured: true,
+                        source: Some("vault".into()),
+                        default_model: Some("synthetic:syn:small:text".into()),
+                    },
+                    agd_proto::ProviderStatus {
+                        id: "openai".into(),
+                        configured: false,
+                        source: None,
+                        default_model: None,
+                    },
+                ],
             },
         ),
     ];
@@ -518,4 +546,17 @@ fn golden_effect_bodies_and_frames() {
         serde_json::to_value(CresBody::Effect { result: EffectResponse::Cancelled }).unwrap(),
         serde_json::json!({"kind": "effect", "result": {"res": "cancelled"}})
     );
+}
+
+#[test]
+fn provider_request_debug_and_golden_never_reveal_more_than_the_wire_carries() {
+    let req = IpcRequest::ProviderSetCredential {
+        provider: "synthetic".into(),
+        secret: agd_proto::Secret::new("sk-FAKE-not-a-real-key-0000"),
+    };
+    let debug = format!("{req:?}");
+    assert!(!debug.contains("sk-FAKE"), "{debug}");
+    assert!(debug.contains("<redacted>"), "{debug}");
+    let pretty = format!("{req:#?}");
+    assert!(!pretty.contains("sk-FAKE"), "{pretty}");
 }

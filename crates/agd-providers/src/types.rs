@@ -122,13 +122,25 @@ pub struct DialectResponse {
 }
 
 /// Outbound HTTP request built by a wire dialect.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpRequest {
     pub url: String,
     /// `(header_name, header_value)` — kept out of process `argv` by `CurlTransport`.
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub timeout_ms: u64,
+}
+
+impl std::fmt::Debug for HttpRequest {
+    /// Header values (`Authorization`, `x-api-key`) are never printed, only the header names.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpRequest")
+            .field("url", &self.url)
+            .field("header_names", &self.headers.iter().map(|(k, _)| k).collect::<Vec<_>>())
+            .field("body_len", &self.body.len())
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
 }
 
 /// Pluggable HTTP/SSE transport so wire dialects are 100% deterministic in offline tests
