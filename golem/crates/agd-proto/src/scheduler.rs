@@ -20,10 +20,7 @@ pub enum IntentionSchedule {
     /// Fires once at or after `fire_at_ms`, then is ejected from active `Present`.
     Once { fire_at_ms: u64 },
     /// Fires repeatedly every `interval_ms` starting at `next_fire_ms`.
-    Interval {
-        interval_ms: u64,
-        next_fire_ms: u64,
-    },
+    Interval { interval_ms: u64, next_fire_ms: u64 },
 }
 
 impl IntentionSchedule {
@@ -104,4 +101,3 @@ pub struct PendingApproval {
     pub taint: TaintLevel,
     pub requested_ms: u64,
 }
-

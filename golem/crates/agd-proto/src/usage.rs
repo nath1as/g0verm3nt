@@ -45,4 +45,3 @@ impl UsageReport {
         self.latency_ms += other.latency_ms;
     }
 }
-

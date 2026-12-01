@@ -9,8 +9,8 @@ use std::fmt::Write as _;
 use std::ops::Range;
 
 use crate::commands::{self, UiEffect};
-use agd_proto::UsageReport;
 use agd_proto::TaintLevel;
+use agd_proto::UsageReport;
 use serde::{Deserialize, Serialize};
 
 /// Continuum execution state displayed in the `Ambient` status bar and used to route `Enter`.
@@ -72,6 +72,9 @@ pub struct AmbientTelemetry {
     /// The daemon connection is down and being re-established; shown instead of the status.
     #[serde(default)]
     pub reconnecting: bool,
+    /// One-line connection problem (e.g. a hosted-access failure) shown in the bar.
+    #[serde(default)]
+    pub notice: Option<String>,
 }
 
 impl Default for AmbientTelemetry {
@@ -86,6 +89,7 @@ impl Default for AmbientTelemetry {
             active_model: None,
             kv_history: Vec::new(),
             reconnecting: false,
+            notice: None,
         }
     }
 }
@@ -661,11 +665,7 @@ impl DiffRenderer {
 
         let mut out = String::new();
         for (idx, line) in next_lines.iter().enumerate() {
-            let changed = size_changed
-                || self
-                    .prev_lines
-                    .get(idx)
-                    .is_none_or(|prev| prev != line);
+            let changed = size_changed || self.prev_lines.get(idx).is_none_or(|prev| prev != line);
             if changed {
                 let row_1based = idx + 1;
                 let _ = write!(out, "\x1b[{row_1based};1H\x1b[2K{line}");
@@ -773,12 +773,23 @@ fn render_ambient_bar(ambient: &AmbientTelemetry, width: usize) -> String {
     let kv_part = if ambient.kv_history.is_empty() {
         format!("KV:{:.1}%", ambient.kv_cache_hit_pct)
     } else {
-        format!("KV:{:.1}% {}", ambient.kv_cache_hit_pct, ambient.kv_sparkline())
+        format!(
+            "KV:{:.1}% {}",
+            ambient.kv_cache_hit_pct,
+            ambient.kv_sparkline()
+        )
     };
+    let notice_part = ambient
+        .notice
+        .as_deref()
+        .map(|n| format!(" | {n}"))
+        .unwrap_or_default();
     let plain = format!(
-        " agd [{}] | {} | {} | ${:.4} | W:{}{} | shards: {} ",
+        " agd [{}] | {} | {} | ${:.4} | W:{}{} | shards: {}{} ",
         if ambient.reconnecting {
             "RECONNECTING"
+        } else if ambient.notice.is_some() {
+            "OFFLINE"
         } else {
             ambient.status.badge()
         },
@@ -788,6 +799,7 @@ fn render_ambient_bar(ambient: &AmbientTelemetry, width: usize) -> String {
         ambient.active_workers,
         model_part,
         shards,
+        notice_part,
     );
     let bg = match ambient.effective_taint {
         TaintLevel::UntrustedExternal => "\x1b[1;41;37m",
@@ -798,9 +810,8 @@ fn render_ambient_bar(ambient: &AmbientTelemetry, width: usize) -> String {
 }
 
 fn render_now_header(count: usize, width: usize) -> String {
-    let plain = format!(
-        " ! NOW ATTENTION REQUIRED ({count}) — /approve <id> | /deny <id> <reason> "
-    );
+    let plain =
+        format!(" ! NOW ATTENTION REQUIRED ({count}) — /approve <id> | /deny <id> <reason> ");
     format!("\x1b[1;43;30m{}\x1b[0m", pad_plain(&plain, width))
 }
 
@@ -936,7 +947,10 @@ fn render_middle_pane(state: &TuiState, width: usize, height: usize) -> Vec<Stri
             .is_some_and(|range| range.contains(&idx));
         if is_prov {
             let line = format!("[draft] {raw}");
-            rows.push(format!("\x1b[2;3;33m{}\x1b[0m", truncate_plain(&line, width)));
+            rows.push(format!(
+                "\x1b[2;3;33m{}\x1b[0m",
+                truncate_plain(&line, width)
+            ));
         } else {
             rows.push(truncate_plain(raw, width));
         }
@@ -950,7 +964,10 @@ fn render_middle_pane(state: &TuiState, width: usize, height: usize) -> Vec<Stri
     if next_reserve > 0 {
         for item in state.next_lane.iter().take(next_reserve) {
             let summary = item.summary_line();
-            rows.push(format!("\x1b[36m{}\x1b[0m", truncate_plain(&summary, width)));
+            rows.push(format!(
+                "\x1b[36m{}\x1b[0m",
+                truncate_plain(&summary, width)
+            ));
         }
     }
 
@@ -1183,9 +1200,15 @@ mod tests {
         assert_eq!(parse_key_sequence(b"\x1b[A"), Some((KeyEvent::Up, 3)));
         assert_eq!(parse_key_sequence(b"\x1b[B"), Some((KeyEvent::Down, 3)));
         assert_eq!(parse_key_sequence(b"\x1b[5~"), Some((KeyEvent::PageUp, 4)));
-        assert_eq!(parse_key_sequence(b"\x1b[6~"), Some((KeyEvent::PageDown, 4)));
+        assert_eq!(
+            parse_key_sequence(b"\x1b[6~"),
+            Some((KeyEvent::PageDown, 4))
+        );
         assert_eq!(parse_key_sequence(b"\x7f"), Some((KeyEvent::Backspace, 1)));
-        assert_eq!(parse_key_sequence("λ".as_bytes()), Some((KeyEvent::Char('λ'), 2)));
+        assert_eq!(
+            parse_key_sequence("λ".as_bytes()),
+            Some((KeyEvent::Char('λ'), 2))
+        );
     }
 
     #[test]
@@ -1298,9 +1321,7 @@ mod tests {
         state.input_buffer = "/approve".into();
         assert_eq!(
             state.handle_key(KeyEvent::Enter),
-            InputAction::Dispatch(UserAction::ApproveNow {
-                id: "apr-1".into(),
-            })
+            InputAction::Dispatch(UserAction::ApproveNow { id: "apr-1".into() })
         );
         assert!(state.now_lane.is_empty());
 
@@ -1457,6 +1478,9 @@ mod tests {
 
         let bar = render_ambient_bar(&ambient, 120);
         let expected_spark = ambient.kv_sparkline();
-        assert!(bar.contains(&format!("KV:{:.1}% {expected_spark}", ambient.kv_cache_hit_pct)));
+        assert!(bar.contains(&format!(
+            "KV:{:.1}% {expected_spark}",
+            ambient.kv_cache_hit_pct
+        )));
     }
 }

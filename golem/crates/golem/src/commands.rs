@@ -370,7 +370,9 @@ pub fn help_lines(table: &[CommandSpec], caps: Option<&[String]>) -> Vec<String>
         }
         lines.push(format!("  {left:<34}{}", spec.summary));
     }
-    lines.push("  //text                            Send a literal leading slash as a prompt".into());
+    lines.push(
+        "  //text                            Send a literal leading slash as a prompt".into(),
+    );
     lines.push(
         "  Keys: Enter=steer, Alt+Enter=follow-up, Tab=complete, Up/Down/PgUp/PgDn=scroll, Esc=clear"
             .into(),
@@ -379,7 +381,11 @@ pub fn help_lines(table: &[CommandSpec], caps: Option<&[String]>) -> Vec<String>
 }
 
 /// Visible primary command names starting with `prefix`, sorted (the input hint line).
-pub fn hint_names(table: &[CommandSpec], caps: Option<&[String]>, prefix: &str) -> Vec<&'static str> {
+pub fn hint_names(
+    table: &[CommandSpec],
+    caps: Option<&[String]>,
+    prefix: &str,
+) -> Vec<&'static str> {
     let mut v: Vec<&'static str> = table
         .iter()
         .filter(|s| s.is_visible(caps) && s.name.starts_with(prefix))
@@ -409,7 +415,11 @@ pub fn run_in(table: &[CommandSpec], state: &mut TuiState, text: &str) -> Outcom
         ));
     }
     if spec.args.is_empty() && !rest.is_empty() {
-        return Outcome::Error(format!("[{}] usage: {}", spec.name.trim_start_matches('/'), spec.usage));
+        return Outcome::Error(format!(
+            "[{}] usage: {}",
+            spec.name.trim_start_matches('/'),
+            spec.usage
+        ));
     }
     (spec.run)(&mut Ctx { state, table }, ParsedArgs { rest })
 }
@@ -462,9 +472,7 @@ pub fn complete_in(table: &[CommandSpec], state: &TuiState, buf: &str) -> Option
                 return None;
             }
             let mut done = common_prefix(&strings);
-            if strings.len() == 1
-                && table.iter().any(|s| s.name == done && !s.args.is_empty())
-            {
+            if strings.len() == 1 && table.iter().any(|s| s.name == done && !s.args.is_empty()) {
                 done.push(' ');
             }
             done
@@ -479,14 +487,20 @@ pub fn complete_in(table: &[CommandSpec], state: &TuiState, buf: &str) -> Option
             }
             let completer = spec.args.first()?.completer?;
             let pool: Vec<String> = match completer {
-                Completer::MountedShards => {
-                    state.ambient.mounted_shards.iter().map(|b| b.name.clone()).collect()
-                }
+                Completer::MountedShards => state
+                    .ambient
+                    .mounted_shards
+                    .iter()
+                    .map(|b| b.name.clone())
+                    .collect(),
                 Completer::PendingApprovals => {
                     state.now_lane.iter().map(|i| i.id.clone()).collect()
                 }
             };
-            let matches: Vec<String> = pool.into_iter().filter(|p| p.starts_with(partial)).collect();
+            let matches: Vec<String> = pool
+                .into_iter()
+                .filter(|p| p.starts_with(partial))
+                .collect();
             if matches.is_empty() {
                 return None;
             }
@@ -536,56 +550,121 @@ mod tests {
         let mut s = TuiState::new();
         s.push_now(approval("a1"));
         // approve: sole item auto-picked
-        assert_eq!(run(&mut s, "/approve"), req(UserAction::ApproveNow { id: "a1".into() }));
+        assert_eq!(
+            run(&mut s, "/approve"),
+            req(UserAction::ApproveNow { id: "a1".into() })
+        );
         assert!(s.now_lane.is_empty());
-        assert_eq!(run(&mut s, "/approve"), err("[approve] specify an id (0 pending in Now lane)"));
-        assert_eq!(run(&mut s, "/approve zz"), err("[approve] no pending Now item with id 'zz'"));
+        assert_eq!(
+            run(&mut s, "/approve"),
+            err("[approve] specify an id (0 pending in Now lane)")
+        );
+        assert_eq!(
+            run(&mut s, "/approve zz"),
+            err("[approve] no pending Now item with id 'zz'")
+        );
         s.push_now(approval("a2"));
-        assert_eq!(run(&mut s, "/approve a2"), req(UserAction::ApproveNow { id: "a2".into() }));
+        assert_eq!(
+            run(&mut s, "/approve a2"),
+            req(UserAction::ApproveNow { id: "a2".into() })
+        );
 
         // deny
         s.push_now(approval("d1"));
-        assert_eq!(run(&mut s, "/deny"), err("[deny] usage: /deny <id> [reason]"));
-        assert_eq!(run(&mut s, "/deny nope"), err("[deny] no pending Now item with id 'nope'"));
+        assert_eq!(
+            run(&mut s, "/deny"),
+            err("[deny] usage: /deny <id> [reason]")
+        );
+        assert_eq!(
+            run(&mut s, "/deny nope"),
+            err("[deny] no pending Now item with id 'nope'")
+        );
         assert_eq!(
             run(&mut s, "/deny d1 too risky"),
-            req(UserAction::DenyNow { id: "d1".into(), note: "too risky".into() })
+            req(UserAction::DenyNow {
+                id: "d1".into(),
+                note: "too risky".into()
+            })
         );
         s.push_now(approval("d2"));
         assert_eq!(
             run(&mut s, "/deny d2"),
-            req(UserAction::DenyNow { id: "d2".into(), note: "denied by user".into() })
+            req(UserAction::DenyNow {
+                id: "d2".into(),
+                note: "denied by user".into()
+            })
         );
 
         // mount
         assert_eq!(
             run(&mut s, "/mount project:repo1 --pin --name core"),
-            req(UserAction::MountShard { shard: "project:repo1".into(), name: Some("core".into()), pin: true })
+            req(UserAction::MountShard {
+                shard: "project:repo1".into(),
+                name: Some("core".into()),
+                pin: true
+            })
         );
         assert_eq!(
             run(&mut s, "/mount r --name=x"),
-            req(UserAction::MountShard { shard: "r".into(), name: Some("x".into()), pin: false })
+            req(UserAction::MountShard {
+                shard: "r".into(),
+                name: Some("x".into()),
+                pin: false
+            })
         );
-        assert_eq!(run(&mut s, "/mount"), err("[mount] usage: /mount <shard> [--pin] [--name <alias>]"));
-        assert_eq!(run(&mut s, "/mount a b"), err("[mount] usage: /mount <shard> [--pin] [--name <alias>]"));
-        assert_eq!(run(&mut s, "/mount a --name"), err("[mount] --name requires an alias"));
-        assert_eq!(run(&mut s, "/mount a --name="), err("[mount] --name= requires an alias"));
-        assert_eq!(run(&mut s, "/mount a --bogus"), err("[mount] unknown flag: --bogus"));
+        assert_eq!(
+            run(&mut s, "/mount"),
+            err("[mount] usage: /mount <shard> [--pin] [--name <alias>]")
+        );
+        assert_eq!(
+            run(&mut s, "/mount a b"),
+            err("[mount] usage: /mount <shard> [--pin] [--name <alias>]")
+        );
+        assert_eq!(
+            run(&mut s, "/mount a --name"),
+            err("[mount] --name requires an alias")
+        );
+        assert_eq!(
+            run(&mut s, "/mount a --name="),
+            err("[mount] --name= requires an alias")
+        );
+        assert_eq!(
+            run(&mut s, "/mount a --bogus"),
+            err("[mount] unknown flag: --bogus")
+        );
 
         // unmount / refresh / shards
-        assert_eq!(run(&mut s, "/unmount core"), req(UserAction::UnmountShard { target: "core".into() }));
-        assert_eq!(run(&mut s, "/unmount"), err("[unmount] usage: /unmount <target>"));
-        assert_eq!(run(&mut s, "/refresh"), req(UserAction::RefreshShard { target: None }));
+        assert_eq!(
+            run(&mut s, "/unmount core"),
+            req(UserAction::UnmountShard {
+                target: "core".into()
+            })
+        );
+        assert_eq!(
+            run(&mut s, "/unmount"),
+            err("[unmount] usage: /unmount <target>")
+        );
+        assert_eq!(
+            run(&mut s, "/refresh"),
+            req(UserAction::RefreshShard { target: None })
+        );
         assert_eq!(
             run(&mut s, "/refresh core"),
-            req(UserAction::RefreshShard { target: Some("core".into()) })
+            req(UserAction::RefreshShard {
+                target: Some("core".into())
+            })
         );
         assert_eq!(run(&mut s, "/shards"), req(UserAction::ListShards));
         assert_eq!(run(&mut s, "/shards x"), err("[shards] usage: /shards"));
 
         // model (also records the alias locally)
         assert_eq!(run(&mut s, "/model"), err("[model] usage: /model <alias>"));
-        assert_eq!(run(&mut s, "/model opus"), req(UserAction::SwitchModel { model: "opus".into() }));
+        assert_eq!(
+            run(&mut s, "/model opus"),
+            req(UserAction::SwitchModel {
+                model: "opus".into()
+            })
+        );
         assert_eq!(s.ambient.active_model.as_deref(), Some("opus"));
 
         // clean / status / intentions / quit
@@ -605,8 +684,14 @@ mod tests {
         assert_eq!(run(&mut s, "/q"), req(UserAction::Quit));
 
         // inspect
-        assert_eq!(run(&mut s, "/inspect"), Outcome::Local(UiEffect::ToggleInspector));
-        assert_eq!(run(&mut s, "/inspect OFF"), Outcome::Local(UiEffect::CloseInspector));
+        assert_eq!(
+            run(&mut s, "/inspect"),
+            Outcome::Local(UiEffect::ToggleInspector)
+        );
+        assert_eq!(
+            run(&mut s, "/inspect OFF"),
+            Outcome::Local(UiEffect::CloseInspector)
+        );
         assert_eq!(
             run(&mut s, "/inspect req-42"),
             Outcome::Local(UiEffect::FilterInspector("req-42".into()))
@@ -627,7 +712,12 @@ mod tests {
         );
         s.input_buffer = "/nope arg".into();
         assert_eq!(s.handle_key_submit(crate::tui::SubmitMode::Steer), None);
-        assert!(s.stream_lines.last().unwrap().contains("unknown command: /nope"));
+        assert!(
+            s.stream_lines
+                .last()
+                .unwrap()
+                .contains("unknown command: /nope")
+        );
         // Alt+Enter must not smuggle it through either.
         s.input_buffer = "/nope".into();
         assert_eq!(s.handle_key_submit(crate::tui::SubmitMode::FollowUp), None);
@@ -673,7 +763,10 @@ mod tests {
         s.capabilities = Some(vec!["subscribe".into()]);
         let help = help_lines(&table, s.capabilities.as_deref()).join("\n");
         assert!(help.contains("/open") && !help.contains("/gated"));
-        assert_eq!(hint_names(&table, s.capabilities.as_deref(), "/"), vec!["/open"]);
+        assert_eq!(
+            hint_names(&table, s.capabilities.as_deref(), "/"),
+            vec!["/open"]
+        );
         assert_eq!(complete_in(&table, &s, "/g"), None);
         assert_eq!(
             run_in(&table, &mut s, "/gated"),
@@ -688,7 +781,9 @@ mod tests {
     fn real_table_is_gated_by_welcome_capabilities() {
         let mut s = TuiState::new();
         s.capabilities = Some(vec!["subscribe".into()]);
-        assert!(matches!(run(&mut s, "/mount x"), Outcome::Error(m) if m.contains("missing capability 'shards'")));
+        assert!(
+            matches!(run(&mut s, "/mount x"), Outcome::Error(m) if m.contains("missing capability 'shards'"))
+        );
         assert!(matches!(run(&mut s, "/intentions"), Outcome::Error(_)));
         assert_eq!(run(&mut s, "/clean"), req(UserAction::Clean));
     }
@@ -717,7 +812,11 @@ mod tests {
             12,
         );
         for spec in COMMANDS {
-            assert!(rendered.contains(spec.name), "hint line missing {}", spec.name);
+            assert!(
+                rendered.contains(spec.name),
+                "hint line missing {}",
+                spec.name
+            );
         }
     }
 
@@ -743,14 +842,24 @@ mod tests {
         s.push_now(approval("apr-1"));
         assert_eq!(complete(&s, "/unmount c").as_deref(), Some("/unmount core"));
         assert_eq!(complete(&s, "/refresh ").as_deref(), Some("/refresh core"));
-        assert_eq!(complete(&s, "/approve a").as_deref(), Some("/approve apr-1"));
+        assert_eq!(
+            complete(&s, "/approve a").as_deref(),
+            Some("/approve apr-1")
+        );
         assert_eq!(complete(&s, "/deny ").as_deref(), Some("/deny apr-1"));
         assert_eq!(complete(&s, "/unmount x"), None);
-        assert_eq!(complete(&s, "/mount c"), None, "no completer for shard slugs");
+        assert_eq!(
+            complete(&s, "/mount c"),
+            None,
+            "no completer for shard slugs"
+        );
 
         // wired to the Tab key
         s.input_buffer = "/unm".into();
-        assert_eq!(s.handle_key(crate::tui::KeyEvent::Tab), crate::tui::InputAction::Redraw);
+        assert_eq!(
+            s.handle_key(crate::tui::KeyEvent::Tab),
+            crate::tui::InputAction::Redraw
+        );
         assert_eq!(s.input_buffer, "/unmount ");
     }
 }

@@ -135,14 +135,16 @@ mod tests {
         assert_eq!(w.continuum_id, "abcd");
         assert_eq!(w.capabilities.len(), 2);
         match c.transport().sent_frames() {
-            [Frame::Req {
-                id: 1,
-                body:
-                    Request::Hello {
-                        protocol_version: 1,
-                        client,
-                    },
-            }] => assert_eq!(client.name, "golem"),
+            [
+                Frame::Req {
+                    id: 1,
+                    body:
+                        Request::Hello {
+                            protocol_version: 1,
+                            client,
+                        },
+                },
+            ] => assert_eq!(client.name, "golem"),
             other => panic!("unexpected frames {other:?}"),
         }
     }

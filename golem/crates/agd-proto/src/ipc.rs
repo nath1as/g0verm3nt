@@ -171,8 +171,12 @@ pub fn unsupported_cres_body(message: &str) -> serde_json::Value {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Request {
     Infer(InferRequest),
-    Steer { message: String },
-    FollowUp { message: String },
+    Steer {
+        message: String,
+    },
+    FollowUp {
+        message: String,
+    },
     ClientAttach {
         #[serde(default)]
         last_seen_event_id: Option<u64>,
@@ -292,9 +296,15 @@ pub enum Response {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TurnEventKind {
-    TurnStarted { exchange_seq: u64 },
-    TextDelta { text: String },
-    ReasoningDelta { text: String },
+    TurnStarted {
+        exchange_seq: u64,
+    },
+    TextDelta {
+        text: String,
+    },
+    ReasoningDelta {
+        text: String,
+    },
     ToolCallStarted {
         tool_call_id: String,
         tool_name: String,
@@ -309,22 +319,48 @@ pub enum TurnEventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
     },
-    StopBlocked { reason: String, retry_count: usize },
-    SteerInjected { message: String },
-    AttentionUpdate { lane: AttentionLane, summary: String },
-    TurnFinished { outcome: TurnOutcome },
+    StopBlocked {
+        reason: String,
+        retry_count: usize,
+    },
+    SteerInjected {
+        message: String,
+    },
+    AttentionUpdate {
+        lane: AttentionLane,
+        summary: String,
+    },
+    TurnFinished {
+        outcome: TurnOutcome,
+    },
     /// After each LLM call.
-    Usage { model: String, usage: UsageReport },
+    Usage {
+        model: String,
+        usage: UsageReport,
+    },
     /// Full status, published when any status field changes (see PROTOCOL-V1 section 6).
-    StatusChanged { status: DaemonStatusSnapshot },
-    ApprovalRequested { approval: PendingApproval },
-    ApprovalResolved { id: String, approved: bool },
+    StatusChanged {
+        status: DaemonStatusSnapshot,
+    },
+    ApprovalRequested {
+        approval: PendingApproval,
+    },
+    ApprovalResolved {
+        id: String,
+        approved: bool,
+    },
     /// The active model changed.
-    ModelChanged { model: String },
+    ModelChanged {
+        model: String,
+    },
     /// A context rebase happened at the start of a turn; `trigger` is the trigger's name.
-    RebasePerformed { trigger: String },
+    RebasePerformed {
+        trigger: String,
+    },
     /// Pushed only to a subscriber that fell behind; never stored in the ring.
-    Gap { latest_event_id: Option<u64> },
+    Gap {
+        latest_event_id: Option<u64>,
+    },
 }
 
 /// Monotonically sequenced turn event stored inside [`TurnEventRingBuffer`].

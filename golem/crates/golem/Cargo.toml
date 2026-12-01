@@ -13,6 +13,11 @@ path = "src/lib.rs"
 name = "golem"
 path = "src/main.rs"
 
+[features]
+default = ["hosted"]
+# Hosted mode: device login, credentials, WebSocket transport (needs network crates).
+hosted = ["agd-client/hosted"]
+
 [dependencies]
 agd-client.workspace = true
 agd-proto.workspace = true
@@ -21,8 +26,15 @@ libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
 agd-client = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["test-util"] }
+tempfile.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+
+[[test]]
+name = "hosted"
+required-features = ["hosted"]

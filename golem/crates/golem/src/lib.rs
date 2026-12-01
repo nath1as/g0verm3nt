@@ -6,7 +6,10 @@
 //! Depends only on `agd-proto` (wire types) and `agd-client` (transport); it contains no
 //! daemon or core logic.
 
+pub mod cli;
 pub mod commands;
+#[cfg(feature = "hosted")]
+pub mod hosted;
 pub mod tty;
 pub mod tui;
 
@@ -14,7 +17,9 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agd_client::{Client, ClientError, ServerMessage, Subscription, Transport, UnixClient};
+use agd_client::{
+    Client, ClientError, ServerMessage, Subscription, Transport, UnixClient, Welcome,
+};
 use agd_proto::{
     ClientInfo, DaemonStatusSnapshot, SequencedTurnEvent, ShardId, StreamSnapshotData,
     SubmitQueueMode, TurnEventKind, TurnOutcome,
@@ -44,6 +49,16 @@ pub enum GolemError {
         #[source]
         source: io::Error,
     },
+    #[error(
+        "daemon unavailable at `{socket}`: {source} (for a hosted mind, run `golem login` first)"
+    )]
+    NothingToConnectTo {
+        socket: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{0}")]
+    Hosted(String),
     #[error("daemon protocol error: {0}")]
     DaemonProtocol(String),
     #[error("daemon returned error: {0}")]
@@ -64,9 +79,63 @@ pub struct TuiArgs {
     /// Initial terminal height override (rows).
     #[arg(long, default_value_t = 30)]
     pub height: u16,
+    /// Connect to the hosted mind using the credentials stored by `golem login`.
+    #[arg(long, conflicts_with = "socket")]
+    pub hosted: bool,
     /// Render one snapshot frame and exit without attaching raw TTY input.
     #[arg(long)]
     pub once: bool,
+}
+
+/// Where the TUI connects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// Local Unix socket, chosen explicitly or because the default socket exists.
+    Local(PathBuf),
+    /// Hosted, via the stored credentials.
+    Hosted,
+    /// Nothing is available: try the default socket anyway so the user gets the usual
+    /// "daemon unavailable" error, extended with a hint about `golem login`.
+    NothingAvailable(PathBuf),
+}
+
+/// Pure target selection: `--socket` wins, then `--hosted`, then the default socket if it
+/// exists, then stored credentials, else [`Target::NothingAvailable`].
+pub fn select_target(
+    socket: Option<&Path>,
+    hosted: bool,
+    default_socket: &Path,
+    default_socket_exists: bool,
+    has_credentials: bool,
+) -> Target {
+    if let Some(path) = socket {
+        Target::Local(path.to_path_buf())
+    } else if hosted {
+        Target::Hosted
+    } else if default_socket_exists {
+        Target::Local(default_socket.to_path_buf())
+    } else if has_credentials {
+        Target::Hosted
+    } else {
+        Target::NothingAvailable(default_socket.to_path_buf())
+    }
+}
+
+/// Why a reconnect attempt failed, as far as the session loop cares.
+pub trait ConnectFailure {
+    /// Whether to keep retrying with backoff.
+    fn retryable(&self) -> bool;
+    /// One-line text for the ambient bar, if the failure deserves one.
+    fn message(&self) -> Option<String>;
+}
+
+impl ConnectFailure for ClientError {
+    fn retryable(&self) -> bool {
+        true
+    }
+    fn message(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Default Unix socket path for `agathodaemond` (duplicated from `agd-cli`).
@@ -74,7 +143,9 @@ pub fn default_socket_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) {
         PathBuf::from(dir).join("agathodaemon").join("daemon.sock")
     } else {
-        std::env::temp_dir().join("agathodaemon").join("daemon.sock")
+        std::env::temp_dir()
+            .join("agathodaemon")
+            .join("daemon.sock")
     }
 }
 
@@ -133,7 +204,11 @@ pub async fn fetch_snapshot<T: Transport>(client: &mut Client<T>) -> Result<Stre
 }
 
 /// Fetch one snapshot over `transport` and render it as a single full frame.
-pub async fn render_once<T: Transport>(client: &mut Client<T>, width: u16, height: u16) -> Result<String> {
+pub async fn render_once<T: Transport>(
+    client: &mut Client<T>,
+    width: u16,
+    height: u16,
+) -> Result<String> {
     let snapshot = fetch_snapshot(client).await?;
     let state = hydrate_tui_state(&snapshot);
     Ok(DiffRenderer::new().render(&state, width, height))
@@ -318,7 +393,11 @@ fn apply_subscription(state: &mut TuiState, last_seen: &mut Option<u64>, sub: Su
 
 /// Apply one pushed event unless it is already reflected (`event_id <= last_seen`).
 /// `Gap` markers never advance `last_seen`.
-fn apply_sequenced_event(state: &mut TuiState, last_seen: &mut Option<u64>, ev: SequencedTurnEvent) {
+fn apply_sequenced_event(
+    state: &mut TuiState,
+    last_seen: &mut Option<u64>,
+    ev: SequencedTurnEvent,
+) {
     if matches!(ev.kind, TurnEventKind::Gap { .. }) {
         return;
     }
@@ -521,7 +600,7 @@ async fn dispatch_action<T: Transport>(
 ///
 /// Returns the live client (if any) when the user quits or stdin closes.
 #[allow(clippy::too_many_arguments)]
-async fn session_loop<T, C, Fut>(
+async fn session_loop<T, C, Fut, E>(
     client: Client<T>,
     mut connect: C,
     state: &mut TuiState,
@@ -535,9 +614,11 @@ async fn session_loop<T, C, Fut>(
 where
     T: Transport,
     C: FnMut() -> Fut,
-    Fut: Future<Output = std::result::Result<Client<T>, ClientError>>,
+    Fut: Future<Output = std::result::Result<Client<T>, E>>,
+    E: ConnectFailure,
 {
     let mut conn = Some(client);
+    let mut gave_up = false;
     let mut backoff = RECONNECT_MIN;
     let mut reconnect_at = tokio::time::Instant::now();
     let mut pending_bytes = Vec::new();
@@ -608,12 +689,13 @@ where
                     needs_render = true;
                 }
             }
-            _ = tokio::time::sleep_until(reconnect_at), if conn.is_none() => {
+            _ = tokio::time::sleep_until(reconnect_at), if conn.is_none() && !gave_up => {
                 match connect().await {
                     Ok(mut fresh) => match fresh.subscribe(*last_seen).await {
                         Ok(sub) => {
                             apply_subscription(state, last_seen, sub);
                             state.ambient.reconnecting = false;
+                            state.ambient.notice = None;
                             conn = Some(fresh);
                             backoff = RECONNECT_MIN;
                             needs_render = true;
@@ -623,9 +705,19 @@ where
                             reconnect_at = tokio::time::Instant::now() + backoff;
                         }
                     },
-                    Err(_) => {
-                        backoff = (backoff * 2).min(RECONNECT_MAX);
-                        reconnect_at = tokio::time::Instant::now() + backoff;
+                    Err(err) => {
+                        if let Some(msg) = err.message() {
+                            state.ambient.notice = Some(msg);
+                            needs_render = true;
+                        }
+                        if err.retryable() {
+                            backoff = (backoff * 2).min(RECONNECT_MAX);
+                            reconnect_at = tokio::time::Instant::now() + backoff;
+                        } else {
+                            gave_up = true;
+                            state.ambient.reconnecting = false;
+                            needs_render = true;
+                        }
                     }
                 }
             }
@@ -656,24 +748,100 @@ where
     Ok(conn)
 }
 
+/// Whether to render one frame and exit instead of running the interactive UI.
+fn one_shot(args: &TuiArgs) -> bool {
+    args.once || !is_stdin_tty() || !is_stdout_tty()
+}
+
+fn frame_size(args: &TuiArgs) -> (u16, u16) {
+    terminal_size().map_or((args.width, args.height), |s| (s.cols, s.rows))
+}
+
 /// Run the golem terminal UI (or a single frame when `--once` or not on a TTY).
 pub async fn run(args: TuiArgs) -> Result<()> {
-    let socket = args.socket.unwrap_or_else(default_socket_path);
-    let info = || ClientInfo::new("golem", env!("CARGO_PKG_VERSION"));
-    let (mut client, welcome) = UnixClient::connect_unix(&socket, info())
-        .await
-        .map_err(|e| map_connect_error(&socket, e))?;
-    let mut renderer = DiffRenderer::new();
-
-    if args.once || !is_stdin_tty() || !is_stdout_tty() {
-        let snapshot = client.stream_snapshot().await.map_err(map_client_error)?;
-        let state = hydrate_tui_state(&snapshot);
-        let (width, height) = terminal_size().map_or((args.width, args.height), |s| (s.cols, s.rows));
-        let frame = renderer.render(&state, width, height);
-        write_frame_to_stdout(&frame)?;
-        return Ok(());
+    let default_socket = default_socket_path();
+    let auto = args.socket.is_none() && !args.hosted;
+    let socket_exists = auto && default_socket.exists();
+    let has_credentials = auto && !socket_exists && stored_credentials_present()?;
+    match select_target(
+        args.socket.as_deref(),
+        args.hosted,
+        &default_socket,
+        socket_exists,
+        has_credentials,
+    ) {
+        Target::Local(socket) => run_local(&args, &socket, false).await,
+        Target::NothingAvailable(socket) => run_local(&args, &socket, true).await,
+        Target::Hosted => run_hosted_target(&args).await,
     }
+}
 
+#[cfg(feature = "hosted")]
+fn stored_credentials_present() -> Result<bool> {
+    crate::hosted::credentials_present()
+}
+
+#[cfg(not(feature = "hosted"))]
+fn stored_credentials_present() -> Result<bool> {
+    Ok(false)
+}
+
+#[cfg(feature = "hosted")]
+async fn run_hosted_target(args: &TuiArgs) -> Result<()> {
+    crate::hosted::run_hosted(args).await
+}
+
+#[cfg(not(feature = "hosted"))]
+async fn run_hosted_target(_args: &TuiArgs) -> Result<()> {
+    Err(GolemError::InvalidArgument(
+        "this build of golem has no hosted support (rebuild with the `hosted` feature)".into(),
+    ))
+}
+
+async fn run_local(args: &TuiArgs, socket: &Path, hint_login: bool) -> Result<()> {
+    let info = || ClientInfo::new("golem", env!("CARGO_PKG_VERSION"));
+    let (mut client, welcome) = UnixClient::connect_unix(socket, info())
+        .await
+        .map_err(|e| match map_connect_error(socket, e) {
+            GolemError::DaemonUnavailable { socket, source }
+                if hint_login && cfg!(feature = "hosted") =>
+            {
+                GolemError::NothingToConnectTo { socket, source }
+            }
+            other => other,
+        })?;
+    if one_shot(args) {
+        return write_once(&mut client, args).await;
+    }
+    drive(client, welcome, args, || async {
+        UnixClient::connect_unix(socket, info())
+            .await
+            .map(|(client, _welcome)| client)
+    })
+    .await
+}
+
+/// Fetch one snapshot, render a full frame and write it to stdout.
+async fn write_once<T: Transport>(client: &mut Client<T>, args: &TuiArgs) -> Result<()> {
+    let (width, height) = frame_size(args);
+    let frame = render_once(client, width, height).await?;
+    write_frame_to_stdout(&frame)
+}
+
+/// Run the interactive UI over any transport; `connect` re-establishes the connection.
+async fn drive<T, C, Fut, E>(
+    mut client: Client<T>,
+    welcome: Welcome,
+    args: &TuiArgs,
+    connect: C,
+) -> Result<()>
+where
+    T: Transport,
+    C: FnMut() -> Fut,
+    Fut: Future<Output = std::result::Result<Client<T>, E>>,
+    E: ConnectFailure,
+{
+    let mut renderer = DiffRenderer::new();
     let mut state = TuiState::new();
     state.set_capabilities(welcome.capabilities.clone());
     let mut last_seen_event_id = None;
@@ -683,7 +851,7 @@ pub async fn run(args: TuiArgs) -> Result<()> {
     let mut tty_guard = RawTtyGuard::acquire_stdin()?;
     tty_guard.enter_alt_screen()?;
 
-    let (width, height) = terminal_size().map_or((args.width, args.height), |s| (s.cols, s.rows));
+    let (width, height) = frame_size(args);
     let initial_frame = renderer.render(&state, width, height);
     write_frame_to_stdout(&initial_frame)?;
 
@@ -707,11 +875,7 @@ pub async fn run(args: TuiArgs) -> Result<()> {
 
     let result = session_loop(
         client,
-        || async {
-            UnixClient::connect_unix(&socket, info())
-                .await
-                .map(|(client, _welcome)| client)
-        },
+        connect,
         &mut state,
         &mut last_seen_event_id,
         &mut key_rx,
@@ -734,8 +898,8 @@ pub async fn run(args: TuiArgs) -> Result<()> {
 mod tests {
     use super::*;
     use agd_client::MockTransport;
-    use agd_proto::{IpcRequest, IpcResponse};
     use agd_proto::{ActionCategory, PendingApproval, TaintLevel, UsageReport};
+    use agd_proto::{IpcRequest, IpcResponse};
 
     fn sample_snapshot() -> StreamSnapshotData {
         StreamSnapshotData {
@@ -791,7 +955,11 @@ mod tests {
             },
         );
         assert!(!state.is_provisional());
-        assert!(state.stream_lines.contains(&"partial reply +more".to_string()));
+        assert!(
+            state
+                .stream_lines
+                .contains(&"partial reply +more".to_string())
+        );
     }
 
     #[test]
@@ -811,7 +979,10 @@ mod tests {
         t.push_response(IpcResponse::StreamSnapshot(sample_snapshot()));
         let mut c = Client::new(t);
         let frame = render_once(&mut c, 100, 30).await.unwrap();
-        assert!(matches!(c.transport().requests()[..], [IpcRequest::StreamSnapshot]));
+        assert!(matches!(
+            c.transport().requests()[..],
+            [IpcRequest::StreamSnapshot]
+        ));
         assert!(frame.contains("User: ping"), "frame: {frame:?}");
         assert!(frame.contains("partial reply"), "frame: {frame:?}");
     }
@@ -964,7 +1135,11 @@ mod tests {
         )
         .await;
         assert!(ran.is_err(), "the loop must still be running (idle)");
-        assert_eq!(sent.lock().unwrap().len(), 1, "an idle loop must send nothing");
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            1,
+            "an idle loop must send nothing"
+        );
         assert!(io.frames.is_empty());
     }
 
@@ -993,7 +1168,11 @@ mod tests {
         )
         .await;
         assert!(ran.is_err());
-        assert_eq!(sent.lock().unwrap().len(), 1, "only the subscribe; no prompt frame");
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            1,
+            "only the subscribe; no prompt frame"
+        );
         assert!(io.frames.concat().contains("unknown command: /nope"));
     }
 
@@ -1002,9 +1181,19 @@ mod tests {
         let (client, sent) = subscribed_client(vec![
             subscribed(1, Some(4)),
             // 3 and 4 were already reflected: must be skipped; a Gap marker never counts.
-            evt(4, TurnEventKind::TextDelta { text: "stale".into() }),
+            evt(
+                4,
+                TurnEventKind::TextDelta {
+                    text: "stale".into(),
+                },
+            ),
             evt(5, TurnEventKind::TurnStarted { exchange_seq: 1 }),
-            evt(6, TurnEventKind::TextDelta { text: "hello pushed world".into() }),
+            evt(
+                6,
+                TurnEventKind::TextDelta {
+                    text: "hello pushed world".into(),
+                },
+            ),
             evt(
                 7,
                 TurnEventKind::StatusChanged {
@@ -1043,12 +1232,100 @@ mod tests {
         assert_eq!(sent.lock().unwrap().len(), 1, "no polling requests");
     }
 
+    struct Fatal;
+    impl ConnectFailure for Fatal {
+        fn retryable(&self) -> bool {
+            false
+        }
+        fn message(&self) -> Option<String> {
+            Some("no hosted mind yet".into())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn non_retryable_connect_failure_stops_retrying_and_shows_notice() {
+        let (client, _sent) = subscribed_client(vec![subscribed(1, None), Step::Close]).await;
+        let attempts = Arc::new(Mutex::new(0u32));
+        let (_key_tx, mut key_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let mut state = TuiState::new();
+        let mut last_seen = None;
+        let mut io = CaptureIo::default();
+        let mut renderer = DiffRenderer::new();
+        let a2 = Arc::clone(&attempts);
+        let connect = move || {
+            let a2 = Arc::clone(&a2);
+            async move {
+                *a2.lock().unwrap() += 1;
+                Err::<Client<ScriptTransport>, _>(Fatal)
+            }
+        };
+        let ran = tokio::time::timeout(
+            Duration::from_secs(60),
+            session_loop(
+                client,
+                connect,
+                &mut state,
+                &mut last_seen,
+                &mut key_rx,
+                &mut io,
+                &mut renderer,
+                100,
+                30,
+            ),
+        )
+        .await;
+        assert!(ran.is_err(), "loop keeps running (user can still quit)");
+        assert_eq!(
+            *attempts.lock().unwrap(),
+            1,
+            "no retry after a fatal failure"
+        );
+        assert!(!state.ambient.reconnecting);
+        assert_eq!(state.ambient.notice.as_deref(), Some("no hosted mind yet"));
+        let screen = io.frames.join("");
+        assert!(
+            screen.contains("no hosted mind yet") && screen.contains("OFFLINE"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn target_selection_rules() {
+        let def = PathBuf::from("/run/agd.sock");
+        let sel = |socket: Option<&str>, hosted, exists, creds| {
+            select_target(socket.map(Path::new), hosted, &def, exists, creds)
+        };
+        // --socket wins over everything
+        assert_eq!(
+            sel(Some("/x"), false, true, true),
+            Target::Local("/x".into())
+        );
+        assert_eq!(
+            sel(Some("/x"), false, false, false),
+            Target::Local("/x".into())
+        );
+        // --hosted wins over an existing default socket
+        assert_eq!(sel(None, true, true, false), Target::Hosted);
+        // auto: default socket, then credentials, then nothing
+        assert_eq!(sel(None, false, true, true), Target::Local(def.clone()));
+        assert_eq!(sel(None, false, false, true), Target::Hosted);
+        assert_eq!(
+            sel(None, false, false, false),
+            Target::NothingAvailable(def.clone())
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn connection_loss_reconnects_with_handshake_and_resubscribes_from_last_seen() {
         let (client, _sent1) = subscribed_client(vec![
             subscribed(1, None),
             evt(8, TurnEventKind::TurnStarted { exchange_seq: 1 }),
-            evt(9, TurnEventKind::TextDelta { text: "before drop".into() }),
+            evt(
+                9,
+                TurnEventKind::TextDelta {
+                    text: "before drop".into(),
+                },
+            ),
             Step::Close,
         ])
         .await;
@@ -1091,7 +1368,9 @@ mod tests {
                         return Err(ClientError::ConnectionClosed);
                     }
                     let t = transports.lock().unwrap().pop().unwrap();
-                    Client::connect(t, ClientInfo::new("golem", "0")).await.map(|(c, _)| c)
+                    Client::connect(t, ClientInfo::new("golem", "0"))
+                        .await
+                        .map(|(c, _)| c)
                 }
             }
         };
@@ -1111,20 +1390,39 @@ mod tests {
         )
         .await;
         assert!(ran.is_err());
-        assert_eq!(*attempts.lock().unwrap(), 2, "one failed attempt then success (backoff)");
+        assert_eq!(
+            *attempts.lock().unwrap(),
+            2,
+            "one failed attempt then success (backoff)"
+        );
         let frames = sent2.lock().unwrap().clone();
         match &frames[..] {
             [
-                Frame::Req { body: IpcRequest::Hello { .. }, .. },
-                Frame::Req { body: IpcRequest::Subscribe { since_event_id: Some(9) }, .. },
+                Frame::Req {
+                    body: IpcRequest::Hello { .. },
+                    ..
+                },
+                Frame::Req {
+                    body:
+                        IpcRequest::Subscribe {
+                            since_event_id: Some(9),
+                        },
+                    ..
+                },
             ] => {}
             other => panic!("unexpected frames on the new connection: {other:?}"),
         }
         assert_eq!(last_seen, Some(10));
         assert!(!state.ambient.reconnecting);
         let screen = io.frames.concat();
-        assert!(screen.contains("RECONNECTING"), "ambient bar must show reconnecting");
-        assert!(screen.contains("before drop"), "screen is kept while reconnecting");
+        assert!(
+            screen.contains("RECONNECTING"),
+            "ambient bar must show reconnecting"
+        );
+        assert!(
+            screen.contains("before drop"),
+            "screen is kept while reconnecting"
+        );
         assert!(screen.contains("and after"));
     }
 
@@ -1139,7 +1437,12 @@ mod tests {
         let (client, sent) = subscribed_client(vec![
             subscribed(1, None),
             evt(3, TurnEventKind::TurnStarted { exchange_seq: 1 }),
-            evt(3, TurnEventKind::Gap { latest_event_id: Some(50) }),
+            evt(
+                3,
+                TurnEventKind::Gap {
+                    latest_event_id: Some(50),
+                },
+            ),
             res(
                 2,
                 IpcResponse::Subscribed {
@@ -1174,7 +1477,12 @@ mod tests {
         let frames = sent.lock().unwrap().clone();
         assert!(matches!(
             &frames[1],
-            Frame::Req { body: IpcRequest::Subscribe { since_event_id: Some(3) }, .. }
+            Frame::Req {
+                body: IpcRequest::Subscribe {
+                    since_event_id: Some(3)
+                },
+                ..
+            }
         ));
         assert_eq!(last_seen, Some(50));
         assert!(io.frames.concat().contains("rebuilt line"));
@@ -1201,15 +1509,34 @@ mod tests {
         );
         apply_turn_event_to_tui(
             &mut state,
-            TurnEventKind::ModelChanged { model: "smart".into() },
+            TurnEventKind::ModelChanged {
+                model: "smart".into(),
+            },
         );
         apply_turn_event_to_tui(
             &mut state,
-            TurnEventKind::RebasePerformed { trigger: "free_clean".into() },
+            TurnEventKind::RebasePerformed {
+                trigger: "free_clean".into(),
+            },
         );
-        assert!(state.stream_lines.iter().any(|l| l.contains("bash") && l.contains("command")));
-        assert!(state.stream_lines.iter().any(|l| l.contains("[tool_err] t1: exit 2")));
-        assert!(state.stream_lines.iter().any(|l| l == "[rebase] free_clean"));
+        assert!(
+            state
+                .stream_lines
+                .iter()
+                .any(|l| l.contains("bash") && l.contains("command"))
+        );
+        assert!(
+            state
+                .stream_lines
+                .iter()
+                .any(|l| l.contains("[tool_err] t1: exit 2"))
+        );
+        assert!(
+            state
+                .stream_lines
+                .iter()
+                .any(|l| l == "[rebase] free_clean")
+        );
         assert_eq!(state.ambient.active_model.as_deref(), Some("smart"));
     }
 }

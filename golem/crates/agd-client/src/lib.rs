@@ -166,7 +166,10 @@ impl Transport for UnixTransport {
 pub enum ServerMessage {
     Event(SequencedTurnEvent),
     /// Server-to-client request; answer with [`Client::respond`].
-    Request { id: u64, body: serde_json::Value },
+    Request {
+        id: u64,
+        body: serde_json::Value,
+    },
 }
 
 /// Protocol v1 client over any [`Transport`]. Single-task: `request` and `next_event` both
@@ -368,9 +371,7 @@ impl<T: Transport> Client<T> {
             self.newest_event_id = Some(ev.event_id.max(self.newest_event_id.unwrap_or(0)));
         }
         if self.pending.len() >= self.pending_cap {
-            let is_gap = |m: &ServerMessage| {
-                matches!(m, ServerMessage::Event(e) if matches!(e.kind, TurnEventKind::Gap { .. }))
-            };
+            let is_gap = |m: &ServerMessage| matches!(m, ServerMessage::Event(e) if matches!(e.kind, TurnEventKind::Gap { .. }));
             if let Some(pos) = self
                 .pending
                 .iter()
@@ -382,13 +383,14 @@ impl<T: Transport> Client<T> {
                 self.pending.pop_front();
             }
             {
-                self.pending.push_front(ServerMessage::Event(SequencedTurnEvent {
-                    event_id: self.newest_event_id.unwrap_or(0),
-                    timestamp_ms: 0,
-                    kind: TurnEventKind::Gap {
-                        latest_event_id: self.newest_event_id,
-                    },
-                }));
+                self.pending
+                    .push_front(ServerMessage::Event(SequencedTurnEvent {
+                        event_id: self.newest_event_id.unwrap_or(0),
+                        timestamp_ms: 0,
+                        kind: TurnEventKind::Gap {
+                            latest_event_id: self.newest_event_id,
+                        },
+                    }));
             }
         }
         self.pending.push_back(ServerMessage::Event(ev));
@@ -491,14 +493,9 @@ impl<T: Transport> Client<T> {
         .map(|_| ())
     }
 
-    pub async fn client_attach(
-        &mut self,
-        last_seen_event_id: Option<u64>,
-    ) -> Result<EventReplay> {
+    pub async fn client_attach(&mut self, last_seen_event_id: Option<u64>) -> Result<EventReplay> {
         match self
-            .request(Request::ClientAttach {
-                last_seen_event_id,
-            })
+            .request(Request::ClientAttach { last_seen_event_id })
             .await?
         {
             Response::AttachReplay {
@@ -680,7 +677,10 @@ pub async fn write_bare_response<W: tokio::io::AsyncWrite + Unpin>(
     write_encoded(writer, agd_proto::encode_frame(resp, max_frame_bytes)?).await
 }
 
-async fn write_encoded<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, bytes: Vec<u8>) -> Result<()> {
+async fn write_encoded<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: Vec<u8>,
+) -> Result<()> {
     writer.write_all(&bytes).await?;
     writer.flush().await?;
     Ok(())

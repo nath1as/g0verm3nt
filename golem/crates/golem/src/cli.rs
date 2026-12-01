@@ -1,0 +1,146 @@
+//! Command line surface: `golem [TUI flags]` runs the UI; `login`, `logout` and `whoami`
+//! manage the hosted-mind credentials.
+
+use clap::{Args, Parser, Subcommand};
+
+use crate::{Result, TuiArgs, run};
+
+/// golem: terminal UI for agathodaemon.
+#[derive(Debug, Parser)]
+#[command(name = "golem", version, about = "golem terminal UI for agathodaemon")]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+    #[command(flatten)]
+    pub args: TuiArgs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum Command {
+    /// Log this device in to the hosted service (device login in the browser).
+    Login(LoginArgs),
+    /// Delete the locally stored credentials.
+    Logout,
+    /// Show the server and device id of the stored login (never the token).
+    Whoami,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct LoginArgs {
+    /// Server base URL (default: $GOLEM_SERVER, else the built-in default).
+    #[arg(long, value_name = "URL")]
+    pub server: Option<String>,
+    /// Device name shown on the approval page (default: "golem on <host>").
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+    /// Do not try to open the verification page in a browser.
+    #[arg(long)]
+    pub no_browser: bool,
+    /// Replace existing credentials.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// Execute the parsed command line.
+pub async fn dispatch(cli: Cli) -> Result<()> {
+    match cli.command {
+        None => run(cli.args).await,
+        Some(cmd) => dispatch_account(cmd).await,
+    }
+}
+
+#[cfg(feature = "hosted")]
+async fn dispatch_account(cmd: Command) -> Result<()> {
+    use crate::hosted;
+    match cmd {
+        Command::Login(args) => hosted::login_interactive(&args).await,
+        Command::Logout => hosted::logout_default(),
+        Command::Whoami => hosted::whoami_default(),
+    }
+}
+
+#[cfg(not(feature = "hosted"))]
+async fn dispatch_account(_cmd: Command) -> Result<()> {
+    Err(crate::GolemError::InvalidArgument(
+        "this build of golem has no hosted support (rebuild with the `hosted` feature)".into(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(std::iter::once("golem").chain(args.iter().copied())).unwrap()
+    }
+
+    #[test]
+    fn flag_only_invocation_is_the_tui() {
+        let cli = parse(&[]);
+        assert_eq!(cli.command, None);
+        assert!(!cli.args.hosted && !cli.args.once && cli.args.socket.is_none());
+        let cli = parse(&[
+            "--once", "--width", "80", "--height", "20", "--socket", "/x/s",
+        ]);
+        assert_eq!(cli.command, None);
+        assert!(cli.args.once);
+        assert_eq!((cli.args.width, cli.args.height), (80, 20));
+        assert_eq!(cli.args.socket, Some(PathBuf::from("/x/s")));
+    }
+
+    #[test]
+    fn hosted_flag_and_conflict_with_socket() {
+        assert!(parse(&["--hosted"]).args.hosted);
+        assert!(parse(&["--hosted", "--once"]).args.once);
+        assert!(Cli::try_parse_from(["golem", "--hosted", "--socket", "/s"]).is_err());
+    }
+
+    #[test]
+    fn login_flags() {
+        let Some(Command::Login(a)) = parse(&["login"]).command else {
+            panic!()
+        };
+        assert_eq!(
+            a,
+            LoginArgs {
+                server: None,
+                name: None,
+                no_browser: false,
+                force: false
+            }
+        );
+        let Some(Command::Login(a)) = parse(&[
+            "login",
+            "--server",
+            "http://127.0.0.1:1",
+            "--name",
+            "box",
+            "--no-browser",
+            "--force",
+        ])
+        .command
+        else {
+            panic!()
+        };
+        assert_eq!(a.server.as_deref(), Some("http://127.0.0.1:1"));
+        assert_eq!(a.name.as_deref(), Some("box"));
+        assert!(a.no_browser && a.force);
+    }
+
+    #[test]
+    fn logout_and_whoami() {
+        assert_eq!(parse(&["logout"]).command, Some(Command::Logout));
+        assert_eq!(parse(&["whoami"]).command, Some(Command::Whoami));
+        assert!(Cli::try_parse_from(["golem", "whoami", "--bogus"]).is_err());
+        assert!(Cli::try_parse_from(["golem", "login", "--socket", "/s"]).is_err());
+    }
+
+    #[test]
+    fn tui_flags_before_subcommand_are_accepted() {
+        let cli = parse(&["--once", "logout"]);
+        assert_eq!(cli.command, Some(Command::Logout));
+        assert!(cli.args.once);
+    }
+}
