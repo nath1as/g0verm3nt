@@ -22,3 +22,23 @@
 **Not taken, as you asked:** an LRU of open Histories inside the store; your `ShardPool` stays yours.
 
 **When to re-pin:** `v0.11.0`, after chunks 81–90 and the rename. Your `use cnt as aex` aliases make the rename a three-line change, as you planned.
+
+## Hosting brief (addendum to v3, 2026-12-01)
+
+Taken in whole, theory first. aeXistence's theory draft 12 §13.6 defines a **home** (storage elsewhere that outlives the holder), a **head** replaced only by **conditional commit** (Assumption C: If-Match on its ETag), and **acknowledgement** (a change is acknowledged when a head naming it is readable at the home). Proposition 34: under C a home only ever holds one History (no fork, whatever writers overlap), nothing acknowledged is ever lost, and a displaced writer's next commit fails, so fencing needs no lock and no cooperation. Proposition 35: an abrupt stop loses exactly what was not acknowledged; with commits every k changes and m ms, at most k changes none older than m.
+
+| Ask | Plan | Chunk |
+| --- | --- | --- |
+| 1. Object-storage-backed store | A `Home` trait beside `Dir` (ranged get, put-once, conditional head commit, list, delete), with `MemHome`/`FaultHome`; `Store::open_homed(home, cache_dir, budget)`. Sealed parts go up once under content-derived names; the open tail ships as an immutable tail object before the head that names it; old generations deleted after no head names them. Laws: whole cache deleted gives equal digests; kill at every request boundary never corrupts or forks | 96 |
+| 1. (R2 driver) | `cnt-home-s3`: SigV4, **blocking HTTP, no async runtime** (your non-request), retries except on 412; tested against a local S3-compatible server | 97 |
+| 2. Durability contract | `flush()` returns only when a fresh reader sees the head; `Durability` applies to the home (`EveryChange`, `Batch{changes, millis}`, `Os`); no timer thread, but `due()` tells you when to drive one; a table of requests per change, batch, seal, flush, open and repack for pricing | 96 |
+| 3. Cold start | Open reads the head and the present only; older sealed parts fetched by range, each page checked against its hash; an LRU cache under your byte budget; target under 1 s for a 1 GiB History at 50 ms per request, with N requests stated | 98 |
+| 4. Writer exclusion | Every commit conditional on the last-seen tag; on conflict a distinct `Error::Fenced`, the handle is dead afterwards; `open_homed` commits a takeover head at once. Two-writer law as you wrote it | 96 |
+| 5. Hibernate and wake | Table of open/close time, RSS and descriptors against S, local and homed, cold and warm; the real descriptor formula (mapping on and off) replaces `6–8 + 3S` | 98 |
+| 6. Usage accounting | `Store::usage()`: logical and stored bytes per History and in total, one listing pass, nothing opened, for 10,000 Histories | 99 |
+| 7. Deletion and export | `delete_store` (count and empty re-listing; fences a live writer only if forced); `export_archive` opening as a stock local store with the same ids and digests | 99 |
+| 8. Shared read-only pools | A `ReadStore` type with no write in its API and no listing; one `Histories` over tenant store plus pools; `link_at` to a pool time not reached yet gives unknown points ("not read", never absent) | 100 |
+| 9. Duplicate ratio | `cnt-cli dup-ratio <stores…>`, report only | 99 |
+| 10. Shared derivation cache | A design note only, in the guide, alongside 100 | 100 |
+
+Chunk 96 starts after 87 (the creation lock) lands; 97–100 follow it. The rename (86) now waits for 96–100 too, so `v0.11.0` includes the hosting work.
