@@ -143,6 +143,31 @@ Today `/model` only sets an override inside golem. It moves to the daemon:
 - `Request::SetModel { model }` → `Ack` or `Error{code:"unknown_model" | "provider_not_configured"}`. It takes effect at the next turn boundary (a turn in flight keeps its model, because provider-signed reasoning is pinned to it) and then emits `ModelChanged`. The choice persists across daemon restarts.
 - Capability `models`. Golem's local override is removed; `/model <name>` sends `SetModel`, and the status line shows the model from `StatusChanged` / `ModelChanged`.
 
+### 4.3 Commands the user does and does not get (decided 2026-12-01)
+
+Mounting and unmounting shards is the mind's own context management: the model has tools for it. Users do not get it.
+
+- **Removed from golem:** `/mount`, `/unmount`, `/refresh`, `/shards`, and the shard list in the status line. Their pickers go with them.
+- **Kept for the owner:** the `agd shard …` admin CLI against a local daemon.
+- **Hosted:** in client-effector mode the daemon refuses `ShardMount`, `ShardUnmount`, `ShardRefresh` and `ShardList` from a client (`not available for a hosted mind`) and does not advertise the `shards` capability.
+- **Renamed:** `/clean` becomes `/forget-untrusted` ("drop untrusted outside content from the mind's context"). `/clean` remains as an unlisted alias. The `agd clean` CLI keeps its name.
+- **New, read-only:** `/context` shows what the mind is holding and how full it is, without internals:
+
+```text
+ context · 41% of 128k tokens
+   ████████████░░░░░░░░░░░░░░░░░░
+   instructions             6.2k
+   tools                    4.1k
+   memory                  11.8k
+   conversation            18.3k
+   files and tool results  12.4k
+ last rebuilt 14 min ago (cache expired) · cache hit 71% on the last call
+ untrusted content: none
+```
+
+  Protocol: `Request::ContextReport` → `Response::ContextReport { budget_tokens, used_tokens, parts: Vec<{label, tokens}>, last_rebase: Option<{age_ms, reason}>, last_cache_hit_pct, untrusted_sources: u32 }`, capability `context`. The labels are the five above; the daemon maps its tiers onto them and never sends shard names, keys or tier names. Token figures are estimates and say so (`~`) when not provider-reported. Shown as a local block in the transcript.
+- **New:** `/agatho` (see `AGATHO-METRICS.md`).
+
 ## 5. Structured transcript (protocol and daemon)
 
 The daemon sends the transcript today as pre-rendered lines. The interface above needs items.
