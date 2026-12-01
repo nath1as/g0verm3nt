@@ -798,7 +798,7 @@ fn menu_navigation_and_accept() {
         subject: "x".into(),
         why: "y".into(),
         taint: agd_proto::TaintLevel::TrustedUser,
-        can_always: false,
+        answers: Vec::new(),
         guard: false,
     });
     r.keys("/deny a");
@@ -940,30 +940,162 @@ fn approval_answers_y_n_capital_a_only_in_the_approval_window() {
         subject: "make".into(),
         why: "no sandbox".into(),
         taint: agd_proto::TaintLevel::TrustedUser,
-        can_always: true,
+        answers: golem::app::sample_answers(),
         guard: true,
     });
     r.keys("ga");
     r.advance(500);
+    // y and n answer at once; a, A and N show their rule first and apply on the second press.
+    let again = |keys: &str, id: &str| {
+        let mut r = Rig::new();
+        r.app.push_approval(golem::app::Approval {
+            id: id.into(),
+            operation: "run command".into(),
+            subject: "make".into(),
+            why: "no sandbox".into(),
+            taint: agd_proto::TaintLevel::TrustedUser,
+            answers: golem::app::sample_answers(),
+            guard: true,
+        });
+        r.keys("ga");
+        r.advance(500);
+        let first = r.keys(keys);
+        let shown = r.screen(100, 30);
+        (r, first, shown)
+    };
+    let (r1, first, _) = again("y", "g1");
+    assert_eq!(first, user(UserAction::ApproveNow { id: "g1".into() }));
+    assert!(r1.app.approvals.is_empty());
+    let (_, first, _) = again("n", "g1");
     assert_eq!(
-        r.keys("A"),
-        user(UserAction::ApproveAlways {
-            id: "guard-9".into()
+        first,
+        user(UserAction::DenyNow {
+            id: "g1".into(),
+            note: "denied by user".into()
         })
     );
-    assert!(r.app.approvals.is_empty());
+    for (key, rule, expected) in [
+        (
+            "a",
+            "allow exec \"make\" sandbox=confined · in ~/proj",
+            UserAction::ApproveAlways { id: "g1".into() },
+        ),
+        (
+            "A",
+            "allow exec \"make\" sandbox=confined · everywhere",
+            UserAction::ApproveEverywhere { id: "g1".into() },
+        ),
+        (
+            "N",
+            "deny exec \"make\" · everywhere",
+            UserAction::DenyNever { id: "g1".into() },
+        ),
+    ] {
+        let (mut r, first, shown) = again(key, "g1");
+        assert!(
+            first.is_empty(),
+            "{key}: the first press only shows the rule"
+        );
+        assert_eq!(r.app.approvals.len(), 1);
+        assert!(
+            shown.contains(&format!("will add: {rule}")) && shown.contains("again applies"),
+            "{key}: the box shows the exact rule before it is applied:\n{shown}"
+        );
+        assert_eq!(
+            r.keys(key),
+            user(expected),
+            "{key}: the second press applies it"
+        );
+        assert!(r.app.approvals.is_empty());
+        // Another key in between disarms: a, then y answers once; a, ], a arms again.
+        let (mut r, _, _) = again(key, "g1");
+        assert!(r.keys("o").is_empty());
+        assert!(r.keys(key).is_empty(), "{key}: disarmed by another key");
+        assert!(r.screen(100, 30).contains("will add:"));
+    }
+    // Pressing a different arming key re-arms (it never applies the first one).
+    let (mut r, _, _) = again("a", "g1");
+    assert!(r.keys("A").is_empty());
+    assert_eq!(
+        r.keys("A"),
+        user(UserAction::ApproveEverywhere { id: "g1".into() })
+    );
+    // An answer the engine did not offer is not accepted and not shown.
+    let mut r = Rig::new();
+    let mut answers = golem::app::sample_answers();
+    answers.retain(|c| {
+        !matches!(
+            c.answer,
+            golem::app::GuardAnswer::Here
+                | golem::app::GuardAnswer::Everywhere
+                | golem::app::GuardAnswer::Never
+        )
+    });
+    r.app.push_approval(golem::app::Approval {
+        id: "g2".into(),
+        operation: "run command".into(),
+        subject: "make".into(),
+        why: "an env variable".into(),
+        taint: agd_proto::TaintLevel::TrustedUser,
+        answers,
+        guard: true,
+    });
+    r.keys("ga");
+    r.advance(500);
+    let s = r.screen(100, 30);
+    assert!(s.contains("y yes once") && s.contains("n no"), "{s}");
+    assert!(!s.contains("always") && !s.contains("never"), "{s}");
+    for k in ["a", "A", "N", "a", "A", "N"] {
+        assert!(r.keys(k).is_empty(), "{k} is not offered");
+    }
+    assert_eq!(r.app.approvals.len(), 1);
+    assert!(r.app.armed.is_none(), "nothing was armed");
 
-    // A daemon approval does not: `A` does nothing in the approval window.
+    // A daemon approval has only y and n: a, A and N do nothing in the approval window.
     let mut r = approval_rig("x");
     r.advance(500);
-    assert!(r.keys("A").is_empty());
+    for k in ["a", "A", "N", "a", "A", "N"] {
+        assert!(r.keys(k).is_empty());
+    }
     assert_eq!(r.app.approvals.len(), 1);
     assert_eq!(r.app.mode, Mode::Normal);
     let s = approval_rig("x").screen(100, 30);
     assert!(
-        !s.contains("always"),
-        "no 'always' offered for a daemon approval:\n{s}"
+        !s.contains("always") && !s.contains("never"),
+        "only yes and no for a daemon approval:\n{s}"
     );
+}
+
+#[test]
+fn an_armed_answer_never_survives_a_new_box_or_the_guard_window() {
+    let mut r = Rig::new();
+    for id in ["g1", "g2"] {
+        r.app.push_approval(golem::app::Approval {
+            id: id.into(),
+            operation: "run command".into(),
+            subject: "make".into(),
+            why: "w".into(),
+            taint: agd_proto::TaintLevel::TrustedUser,
+            answers: golem::app::sample_answers(),
+            guard: true,
+        });
+    }
+    r.keys("ga");
+    // During the guard window nothing arms.
+    assert!(r.keys("a").is_empty());
+    assert!(r.app.armed.is_none());
+    r.advance(500);
+    r.keys("a");
+    assert!(r.app.armed.is_some());
+    // Moving to the next box disarms and restarts the guard window.
+    r.keys("]");
+    assert!(r.app.armed.is_none());
+    r.advance(450);
+    assert!(r.keys("a").is_empty());
+    assert!(r.app.armed.is_some());
+    // Leaving the window disarms.
+    r.esc();
+    assert!(r.app.armed.is_none());
 }
 
 #[test]
@@ -1043,8 +1175,8 @@ fn typed_approve_and_deny_commands_still_work() {
         ),
         ("/approve", UserAction::ApproveNow { id: "apr-1".into() }),
         (
-            "/approve apr-1 always",
-            UserAction::ApproveAlways { id: "apr-1".into() },
+            "/approve apr-1 once",
+            UserAction::ApproveNow { id: "apr-1".into() },
         ),
         (
             "/deny apr-1",
@@ -1141,7 +1273,7 @@ fn guard_and_daemon_approvals_use_the_same_box() {
         subject: "cargo publish".into(),
         why: "the command runs without a sandbox".into(),
         taint: agd_proto::TaintLevel::TrustedUser,
-        can_always: false,
+        answers: golem::app::sample_answers(),
         guard: true,
     });
     guard.keys("ga");

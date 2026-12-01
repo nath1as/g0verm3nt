@@ -255,7 +255,7 @@ fn an_open_overlay_cannot_answer_an_approval() {
         subject: "cargo publish".into(),
         why: "no sandbox".into(),
         taint: agd_proto::TaintLevel::TrustedUser,
-        can_always: true,
+        answers: golem::app::sample_answers(),
         guard: false,
     });
     r.keys("i/agatho");

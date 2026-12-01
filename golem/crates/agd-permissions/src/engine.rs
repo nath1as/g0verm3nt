@@ -2,10 +2,15 @@
 //! one handle, and [`Prepared`], the owned, `'static` description of how to run an allowed
 //! request.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
-use agd_effector::Host;
+use std::future::Future;
+use std::pin::Pin;
+
+use agd_effector::{ConfineOptions, Host, LocalConfinement};
 use agd_proto::ActionCategory;
 use agd_proto::effect::{
     EffectErrorCode, EffectRequest, EffectResponse, FileContent, HostInfo, SearchHit,
@@ -25,9 +30,27 @@ use crate::plan::ExecPlan;
 use crate::secrets::{Scrubber, SecretInfo, SecretStore, SecretValue};
 
 /// Appended to the stderr of a failed confined command so the failure is understandable.
-const HIDDEN_HOME_NOTE: &str = "[golem] this command ran with your home directory hidden; add paths to sandbox_read in permissions.toml or approve it to run unconfined";
-const READONLY_NOTE: &str = "[golem] readonly mode: the workspace is read-only for commands";
-const GIT_NOTE: &str = "[golem] .git is read-only for this command; recognised git commands that write (add, commit, checkout, merge, rebase, ...) run with it writable";
+const HIDDEN_HOME_NOTE: &str = "[golem] this command ran confined (home directory hidden, network off); if it needs more, allow it in /permissions (an exec rule with a wider sandbox, or a network rule) or add paths to sandbox_read in permissions.toml";
+const READONLY_NOTE: &str = "[golem] this folder is read-only for the agent (readonly mode)";
+const GIT_NOTE: &str = "[golem] .git is read-only for this command (auto mode); a command that is only git writes (add, commit, checkout, merge, rebase, ...) runs with it writable, and a command that mixes them with others asks first";
+
+/// How long an unanswered question stays pending.
+pub const QUESTION_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// What a file looked like when the engine last read it (`None`: it did not exist).
+type Stamp = Option<(SystemTime, u64)>;
+
+fn stamp(path: &Path) -> Stamp {
+    std::fs::metadata(path)
+        .ok()
+        .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()))
+}
+
+struct Pending {
+    question: Question,
+    owner: Option<u64>,
+    asked: Instant,
+}
 
 /// See the crate documentation for the integration guide.
 pub struct Engine {
@@ -43,6 +66,16 @@ pub struct Engine {
     resolver: Arc<dyn PathResolver>,
     scrubber: Scrubber,
     persist: bool,
+    pending: HashMap<u64, Pending>,
+    next_question: u64,
+    question_ttl: Duration,
+    config_stamp: Stamp,
+    secrets_stamp: Stamp,
+    /// The stamp of a file that failed to reload (so one change gives one error).
+    failed_stamp: [Option<Stamp>; 2],
+    reload_errors: Vec<String>,
+    hostfull_default: bool,
+    notices: Vec<String>,
 }
 
 impl Engine {
@@ -51,12 +84,28 @@ impl Engine {
     /// broken is an error (the engine never falls back to something looser). Nothing is read
     /// from inside a workspace.
     pub fn open(dirs: Dirs, host: HostInfo) -> Result<Self, ConfigError> {
-        migrate_guard(&dirs.guard_path(), &dirs.permissions_path())?;
+        let migration = migrate_guard(&dirs.guard_path(), &dirs.permissions_path())?;
         let config = Config::load(&dirs.permissions_path())?;
         let history = ConfigHistory::load(&dirs.history_path())?;
         let secrets = SecretStore::load(&dirs.secrets_path())?;
         let scrubber = secrets.scrubber();
         Ok(Self {
+            config_stamp: stamp(&dirs.permissions_path()),
+            secrets_stamp: stamp(&dirs.secrets_path()),
+            pending: HashMap::new(),
+            next_question: 1,
+            question_ttl: QUESTION_TTL,
+            failed_stamp: [None, None],
+            reload_errors: Vec::new(),
+            hostfull_default: false,
+            notices: if matches!(migration, crate::config::Migration::Migrated(_)) {
+                vec![
+                    "guard.toml was migrated into permissions.toml (guard.toml is no longer read)"
+                        .to_string(),
+                ]
+            } else {
+                Vec::new()
+            },
             audit: AuditLog::new(dirs.audit_path()),
             journal: Journal::new(dirs.journal_dir()),
             dirs,
@@ -88,11 +137,33 @@ impl Engine {
             resolver: Arc::new(FsResolver),
             scrubber: Scrubber::default(),
             persist: false,
+            pending: HashMap::new(),
+            next_question: 1,
+            question_ttl: QUESTION_TTL,
+            config_stamp: None,
+            secrets_stamp: None,
+            failed_stamp: [None, None],
+            reload_errors: Vec::new(),
+            hostfull_default: false,
+            notices: Vec::new(),
         }
+    }
+
+    /// Reads a `host_full` command profile as "no preference" (see
+    /// [`Env::hostfull_means_default`]). Off by default.
+    pub fn with_hostfull_as_default(mut self, on: bool) -> Self {
+        self.hostfull_default = on;
+        self
     }
 
     pub fn with_resolver(mut self, resolver: Arc<dyn PathResolver>) -> Self {
         self.resolver = resolver;
+        self
+    }
+
+    /// How long an unanswered question stays pending (default [`QUESTION_TTL`]).
+    pub fn with_question_ttl(mut self, ttl: Duration) -> Self {
+        self.question_ttl = ttl;
         self
     }
 
@@ -145,7 +216,66 @@ impl Engine {
     /// Re-reads `permissions.toml` (after the user edited it by hand).
     pub fn reload(&mut self) -> Result<(), ConfigError> {
         self.config = Config::load(&self.dirs.permissions_path())?;
+        self.config_stamp = stamp(&self.dirs.permissions_path());
         Ok(())
+    }
+
+    /// Reloads `permissions.toml` and `secrets.toml` when they changed on disk (modification
+    /// time or length) since the engine last read or wrote them; golem and a local daemon share
+    /// these files. Called before every decision. A file that became invalid keeps the last good
+    /// configuration and produces one error (see [`Engine::take_reload_errors`]) for that
+    /// change of the file.
+    pub fn refresh(&mut self) {
+        if !self.persist {
+            return;
+        }
+        let path = self.dirs.permissions_path();
+        let now = stamp(&path);
+        if now != self.config_stamp {
+            if self.failed_stamp[0].as_ref() != Some(&now) {
+                match Config::load(&path) {
+                    Ok(c) => {
+                        self.config = c;
+                        self.config_stamp = now;
+                        self.failed_stamp[0] = None;
+                    }
+                    Err(e) => {
+                        self.failed_stamp[0] = Some(now);
+                        self.reload_errors.push(format!(
+                            "permissions.toml changed but is invalid; keeping the last good settings ({e})"
+                        ));
+                    }
+                }
+            }
+        }
+        let path = self.dirs.secrets_path();
+        let now = stamp(&path);
+        if now != self.secrets_stamp && self.failed_stamp[1].as_ref() != Some(&now) {
+            match SecretStore::load(&path) {
+                Ok(store) => {
+                    self.scrubber = store.scrubber();
+                    self.secrets = store;
+                    self.secrets_stamp = now;
+                    self.failed_stamp[1] = None;
+                }
+                Err(e) => {
+                    self.failed_stamp[1] = Some(now);
+                    self.reload_errors.push(format!(
+                        "secrets.toml changed but is invalid; keeping the last good secrets ({e})"
+                    ));
+                }
+            }
+        }
+    }
+
+    /// One-time notices from opening the engine (a `guard.toml` migration), returned once.
+    pub fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notices)
+    }
+
+    /// The errors [`Engine::refresh`] collected since the last call (one per changed file).
+    pub fn take_reload_errors(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.reload_errors)
     }
 
     /// The last `n` audit lines, oldest first.
@@ -166,6 +296,9 @@ impl Engine {
             self.history.push(change)?;
         }
         self.config = change.after.clone();
+        if self.persist {
+            self.config_stamp = stamp(&self.dirs.permissions_path());
+        }
         Ok(())
     }
 
@@ -205,6 +338,9 @@ impl Engine {
             change.after.save(&self.dirs.permissions_path())?;
         }
         self.config = change.after.clone();
+        if self.persist {
+            self.config_stamp = stamp(&self.dirs.permissions_path());
+        }
         Ok(Some(change))
     }
 
@@ -219,12 +355,14 @@ impl Engine {
     ) -> Result<(), ConfigError> {
         self.secrets.add(name, value, description, provider)?;
         self.scrubber = self.secrets.scrubber();
+        self.secrets_stamp = stamp(&self.dirs.secrets_path());
         Ok(())
     }
 
     pub fn remove_secret(&mut self, name: &str) -> Result<bool, ConfigError> {
         let removed = self.secrets.remove(name)?;
         self.scrubber = self.secrets.scrubber();
+        self.secrets_stamp = stamp(&self.dirs.secrets_path());
         Ok(removed)
     }
 
@@ -258,7 +396,51 @@ impl Engine {
     /// once"), and writes the audit line. Acting on the decision is the caller's job: see the
     /// crate documentation.
     pub fn decide_op(&mut self, op: &Operation) -> Decision {
-        let decision = {
+        self.decide_owned(None, op)
+    }
+
+    /// Like [`Engine::decide`], recording `owner` (the operation's id) with a question so that
+    /// [`Engine::cancel_owner`] can drop it when the operation is cancelled.
+    pub fn decide_for(&mut self, owner: u64, req: &EffectRequest) -> Decision {
+        self.decide_owned(Some(owner), &Operation::from_request(req))
+    }
+
+    /// Like [`Engine::decide_op`], recording `owner` with a question (see
+    /// [`Engine::decide_for`]).
+    pub fn decide_op_for(&mut self, owner: u64, op: &Operation) -> Decision {
+        self.decide_owned(Some(owner), op)
+    }
+
+    /// Drops the questions still pending for operation `owner` (it was cancelled); returns how
+    /// many.
+    pub fn cancel_owner(&mut self, owner: u64) -> usize {
+        let before = self.pending.len();
+        self.pending.retain(|_, p| p.owner != Some(owner));
+        before - self.pending.len()
+    }
+
+    /// Drops a pending question (the user dismissed the prompt).
+    pub fn forget_question(&mut self, id: u64) -> bool {
+        self.pending.remove(&id).is_some()
+    }
+
+    /// Drops the questions nobody answered within the time to live; returns how many.
+    pub fn expire_questions(&mut self) -> usize {
+        let ttl = self.question_ttl;
+        let before = self.pending.len();
+        self.pending.retain(|_, p| p.asked.elapsed() < ttl);
+        before - self.pending.len()
+    }
+
+    /// How many questions wait for an answer.
+    pub fn pending_questions(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn decide_owned(&mut self, owner: Option<u64>, op: &Operation) -> Decision {
+        self.refresh();
+        self.expire_questions();
+        let mut decision = {
             let env = Env {
                 host: &self.host,
                 config: &self.config,
@@ -267,6 +449,7 @@ impl Engine {
                 approvals: &self.approvals,
                 once: &self.once,
                 resolver: self.resolver.as_ref(),
+                hostfull_means_default: self.hostfull_default,
             };
             decide(op, &env)
         };
@@ -277,6 +460,18 @@ impl Engine {
                     Consume::Once(g) => self.once.remove(g),
                 }
             }
+        }
+        if let Decision::Ask(q) = &mut decision {
+            q.id = self.next_question;
+            self.next_question += 1;
+            self.pending.insert(
+                q.id,
+                Pending {
+                    question: q.clone(),
+                    owner,
+                    asked: Instant::now(),
+                },
+            );
         }
         self.log_decision(op, &decision);
         decision
@@ -321,14 +516,25 @@ impl Engine {
     /// another question (a secret asked about after the command, say). `No` and `Never` deny.
     pub fn apply_answer(
         &mut self,
-        question: &Question,
+        question_id: u64,
         answer: Answer,
     ) -> Result<(Option<ConfigChange>, Decision), ConfigError> {
-        if !question.offered.answers().contains(&answer) {
+        self.expire_questions();
+        let Some(pending) = self.pending.get(&question_id) else {
+            return Err(ConfigError(
+                "that question is not pending any more (it expired, was answered or was cancelled)"
+                    .into(),
+            ));
+        };
+        if !pending.question.offered.answers().contains(&answer) {
             return Err(ConfigError(format!(
                 "{answer:?} is not offered for this question"
             )));
         }
+        let Pending {
+            question, owner, ..
+        } = self.pending.remove(&question_id).expect("checked above");
+        let question = &question;
         let op = question.op.clone();
         let fp = op.fingerprint();
         self.audit.record(
@@ -375,7 +581,7 @@ impl Engine {
                 ));
             }
         }
-        let decision = self.decide_op(&op);
+        let decision = self.decide_owned(owner, &op);
         Ok((change, decision))
     }
 
@@ -445,6 +651,51 @@ impl SearchFilter {
     }
 }
 
+/// The hands that carry out what the engine allowed. [`agd_effector::Host`] is the real one;
+/// golem's executor tests put a counting one in its place.
+pub trait Hands: Send + Sync {
+    fn execute<'a>(
+        &'a self,
+        op_id: u64,
+        req: EffectRequest,
+    ) -> Pin<Box<dyn Future<Output = EffectResponse> + Send + 'a>>;
+
+    /// Runs a command with the plan's confinement (home hidden, `.git` and workspace options).
+    fn execute_planned<'a>(
+        &'a self,
+        op_id: u64,
+        req: EffectRequest,
+        confinement: LocalConfinement,
+        options: ConfineOptions,
+    ) -> Pin<Box<dyn Future<Output = EffectResponse> + Send + 'a>>;
+}
+
+impl Hands for Host {
+    fn execute<'a>(
+        &'a self,
+        op_id: u64,
+        req: EffectRequest,
+    ) -> Pin<Box<dyn Future<Output = EffectResponse> + Send + 'a>> {
+        Box::pin(Host::execute(self, op_id, req))
+    }
+
+    fn execute_planned<'a>(
+        &'a self,
+        op_id: u64,
+        req: EffectRequest,
+        confinement: LocalConfinement,
+        options: ConfineOptions,
+    ) -> Pin<Box<dyn Future<Output = EffectResponse> + Send + 'a>> {
+        Box::pin(Host::execute_planned(
+            self,
+            op_id,
+            req,
+            confinement,
+            options,
+        ))
+    }
+}
+
 /// An allowed request, ready to run. See [`Prepared::run`].
 pub struct Prepared {
     request: EffectRequest,
@@ -483,6 +734,11 @@ impl Prepared {
     /// * `Search`: drops hits in protected files;
     /// * everything else: runs as is.
     pub async fn run(self, host: &Host, op_id: u64) -> EffectResponse {
+        self.run_on(host, op_id).await
+    }
+
+    /// [`Prepared::run`] over any [`Hands`].
+    pub async fn run_on(self, host: &dyn Hands, op_id: u64) -> EffectResponse {
         let Prepared {
             mut request,
             plan,
@@ -493,15 +749,21 @@ impl Prepared {
         } = self;
         match &mut request {
             EffectRequest::FsWrite { path, .. } => {
-                if let Err(e) = journal.record(Path::new(path), ChangeKind::Write) {
-                    return EffectResponse::Error {
-                        code: EffectErrorCode::DeniedByGuard,
-                        message: format!(
-                            "refused: the change could not be journalled for undo ({e})"
-                        ),
-                    };
-                }
-                host.execute(op_id, request).await
+                let target = PathBuf::from(path.clone());
+                let id = match journal.record(&target, ChangeKind::Write) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        return EffectResponse::Error {
+                            code: EffectErrorCode::DeniedByGuard,
+                            message: format!(
+                                "refused: the change could not be journalled for undo ({e})"
+                            ),
+                        };
+                    }
+                };
+                let resp = host.execute(op_id, request).await;
+                journal.seal(id, &target);
+                resp
             }
             EffectRequest::Exec { env, .. } => {
                 for (name, value) in &secret_env {
@@ -542,10 +804,21 @@ impl Prepared {
 }
 
 fn scrub_response(resp: &mut EffectResponse, scrubber: &Scrubber) {
-    if let EffectResponse::Exec { stdout, stderr, .. } = resp {
+    if let EffectResponse::Exec {
+        stdout,
+        stderr,
+        truncated,
+        ..
+    } = resp
+    {
         for out in [stdout, stderr] {
             if let Ok(bytes) = out.to_bytes() {
-                *out = FileContent::from_bytes(scrubber.scrub_bytes(&bytes));
+                let mut clean = scrubber.scrub_bytes(&bytes);
+                if *truncated {
+                    // The size cap may have cut a secret in half: drop what looks like its start.
+                    clean = scrubber.trim_partial_tail(&clean);
+                }
+                *out = FileContent::from_bytes(clean);
             }
         }
     }

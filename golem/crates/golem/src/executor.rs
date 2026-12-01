@@ -1,72 +1,60 @@
-//! The executor: answers the server's `effect` requests, always through the guard.
+//! The executor: answers the server's `effect` requests, always through the permission engine.
 //!
-//! Module structure is the enforcement: the only handle to the host is the private `backend`
-//! of [`Executor`], and the only call to it is in `Executor::run_allowed`, reached from
-//! `Executor::handle` after a [`Decision`]. There is no other public way to execute.
+//! Module structure is the enforcement: the only handle to the hands is the private `backend`
+//! of [`Executor`], and the only call to it is in `Executor::handle_with_secrets`, reached after
+//! a [`Decision`] of the [`Engine`] (`decide` -> `prepare` -> `run`). There is no other public
+//! way to execute. A `Deny` is returned to the server and nothing runs; an `Ask` goes to the
+//! user and the engine turns the answer into the next decision.
 //!
 //! Operations run concurrently (one task per `sreq`, see [`EffectLink`]); a `Cancel` reaches a
 //! running operation by id, and dropping the link kills everything still running.
 
 use std::collections::HashMap;
-use std::future::Future;
-use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use agd_effector::{Host, LocalConfinement};
+use agd_permissions::{Answer, Decision, Engine, Operation};
 use agd_proto::effect::{EffectErrorCode, EffectRequest, EffectResponse, FileContent, HostInfo};
 use agd_proto::{ActionCategory, CresBody, SreqBody, unsupported_cres_body};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
-use crate::guard::{
-    Approvals, Decision, FsResolver, GuardConfig, GuardEnv, PathResolver, Question, Via, decide,
-    golem_config_dir,
-};
+use crate::perms::Perms;
+pub use agd_permissions::{Hands as Backend, Question};
 
-type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub(crate) type BoxFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The hands the executor drives once the guard has allowed an operation.
-pub trait Backend: Send + Sync {
-    fn execute<'a>(&'a self, op_id: u64, req: EffectRequest) -> BoxFuture<'a, EffectResponse>;
-
-    /// Like `execute`, but a command runs with its home directory hidden (client-chosen).
-    fn execute_confined<'a>(
-        &'a self,
-        op_id: u64,
-        req: EffectRequest,
-        confinement: LocalConfinement,
-    ) -> BoxFuture<'a, EffectResponse>;
-}
-
-impl Backend for Host {
-    fn execute<'a>(&'a self, op_id: u64, req: EffectRequest) -> BoxFuture<'a, EffectResponse> {
-        Box::pin(Host::execute(self, op_id, req))
-    }
-
-    fn execute_confined<'a>(
-        &'a self,
-        op_id: u64,
-        req: EffectRequest,
-        confinement: LocalConfinement,
-    ) -> BoxFuture<'a, EffectResponse> {
-        Box::pin(Host::execute_with(self, op_id, req, confinement))
-    }
-}
-
-/// The user's answer to a guard question.
+/// The user's answer to a question of the engine: the five answers it can offer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptAnswer {
-    Allow,
-    /// Allow and remember "always allow this command in this workspace".
-    AllowAlways,
-    Deny,
-    /// There is nobody to ask (no terminal): treated as a denial by the guard.
+    /// Yes, this once.
+    Once,
+    /// Yes, and always here (a rule for this folder).
+    Here,
+    /// Yes, and always everywhere (a system rule).
+    Everywhere,
+    No,
+    /// No, and never (a deny rule).
+    Never,
+    /// There is nobody to ask (no terminal): treated as a denial.
     Unavailable,
+}
+
+impl PromptAnswer {
+    fn engine_answer(self) -> Option<Answer> {
+        match self {
+            PromptAnswer::Once => Some(Answer::YesOnce),
+            PromptAnswer::Here => Some(Answer::AlwaysHere),
+            PromptAnswer::Everywhere => Some(Answer::AlwaysEverywhere),
+            PromptAnswer::No => Some(Answer::No),
+            PromptAnswer::Never => Some(Answer::Never),
+            PromptAnswer::Unavailable => None,
+        }
+    }
 }
 
 /// Asks the user a [`Question`].
@@ -84,20 +72,19 @@ impl Prompter for NoTerminal {
     }
 }
 
-/// Guard plus host.
+/// Engine plus hands.
 pub struct Executor {
     backend: Arc<dyn Backend>,
     host: HostInfo,
-    config: Mutex<GuardConfig>,
-    config_path: Option<PathBuf>,
-    config_dir: PathBuf,
-    approvals: Mutex<Approvals>,
+    engine: Arc<Mutex<Engine>>,
     prompter: Arc<dyn Prompter>,
-    resolver: Arc<dyn PathResolver>,
     inflight: Mutex<HashMap<u64, watch::Sender<bool>>>,
+    notice_tx: mpsc::UnboundedSender<String>,
+    notice_rx: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
 }
 
-/// Removes an op from the in-flight table when its `handle` future ends or is dropped.
+/// Removes an op from the in-flight table when its `handle` future ends or is dropped, and drops
+/// the questions the engine still holds for it.
 struct Inflight<'a> {
     exec: &'a Executor,
     op_id: u64,
@@ -106,6 +93,7 @@ struct Inflight<'a> {
 impl Drop for Inflight<'_> {
     fn drop(&mut self) {
         lock(&self.exec.inflight).remove(&self.op_id);
+        lock(&self.exec.engine).cancel_owner(self.op_id);
     }
 }
 
@@ -117,24 +105,13 @@ fn error(code: EffectErrorCode, message: impl Into<String>) -> EffectResponse {
 }
 
 impl Executor {
-    /// An executor over a real [`Host`] rooted at `workspace`, with `host_id` as its stable id.
-    pub fn with_host(
-        workspace: &Path,
-        host_id: &str,
-        config: GuardConfig,
-        config_path: Option<PathBuf>,
-        prompter: Arc<dyn Prompter>,
-    ) -> Self {
-        let host = Host::probe(workspace).with_host_id(host_id);
-        let info = host.info().clone();
+    /// An executor over the real host and engine of `perms`.
+    pub fn with_perms(perms: &Perms, prompter: Arc<dyn Prompter>) -> Self {
         Self::new(
-            Arc::new(host),
-            info,
-            config,
-            config_path,
-            golem_config_dir().unwrap_or_else(|| PathBuf::from("/nonexistent/golem")),
+            perms.host().clone(),
+            perms.host().info().clone(),
+            Arc::clone(perms.engine()),
             prompter,
-            Arc::new(FsResolver),
         )
     }
 
@@ -142,22 +119,18 @@ impl Executor {
     pub fn new(
         backend: Arc<dyn Backend>,
         host: HostInfo,
-        config: GuardConfig,
-        config_path: Option<PathBuf>,
-        config_dir: PathBuf,
+        engine: Arc<Mutex<Engine>>,
         prompter: Arc<dyn Prompter>,
-        resolver: Arc<dyn PathResolver>,
     ) -> Self {
+        let (notice_tx, notice_rx) = mpsc::unbounded_channel();
         Self {
             backend,
             host,
-            config: Mutex::new(config),
-            config_path,
-            config_dir,
-            approvals: Mutex::new(Approvals::default()),
+            engine,
             prompter,
-            resolver,
             inflight: Mutex::new(HashMap::new()),
+            notice_tx,
+            notice_rx: Mutex::new(Some(notice_rx)),
         }
     }
 
@@ -166,9 +139,14 @@ impl Executor {
         &self.host
     }
 
+    /// The engine this executor decides with (shared with the interface).
+    pub fn engine(&self) -> &Arc<Mutex<Engine>> {
+        &self.engine
+    }
+
     /// Records an approval golem sent with the category and target it displayed.
     pub fn remember_approval(&self, id: &str, category: ActionCategory, target: &str) {
-        lock(&self.approvals).remember(id, category, target);
+        lock(&self.engine).remember_approval(id, category, target);
     }
 
     /// Cancels every running operation (the connection to the server is gone).
@@ -178,55 +156,76 @@ impl Executor {
         }
     }
 
-    /// Answers one operation: guard, then (maybe) the host.
+    /// Answers one operation: engine, then (maybe) the hands.
     pub async fn handle(&self, op_id: u64, req: EffectRequest) -> EffectResponse {
+        self.handle_with_secrets(op_id, req, Vec::new()).await
+    }
+
+    /// [`Executor::handle`] for a command that wants secrets (by name) as environment
+    /// variables. The effect request does not carry secret names yet (the daemon side comes
+    /// later); this is the path they will take: the engine asks about each secret, the plan
+    /// injects the allowed ones and the output is scrubbed.
+    pub async fn handle_with_secrets(
+        &self,
+        op_id: u64,
+        req: EffectRequest,
+        secrets: Vec<String>,
+    ) -> EffectResponse {
         if let EffectRequest::Cancel { op_id: target } = &req {
             if let Some(tx) = lock(&self.inflight).get(target) {
                 let _ = tx.send(true);
             }
+            lock(&self.engine).cancel_owner(*target);
             return EffectResponse::Cancelled;
         }
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         lock(&self.inflight).insert(op_id, cancel_tx);
         let _registered = Inflight { exec: self, op_id };
 
-        let decision = self.decide(&req);
+        let op = Operation::from_request(&req).with_secrets(secrets);
         let cancelled = cancelled_response(&req);
-        match decision {
-            Decision::Deny(reason) => error(EffectErrorCode::DeniedByGuard, reason),
-            Decision::Allow(via) => {
-                // A command the policy let through without asking runs with home hidden; one
-                // the user approved (approval, rule, answered Ask) or `trust` runs as asked.
-                let confine = via == Via::Policy && self.confines_unprompted(&req);
-                tokio::select! {
-                    resp = self.run_allowed(op_id, req, confine) => resp,
-                    () = wait_cancelled(&mut cancel_rx) => cancelled,
+        let mut decision = lock(&self.engine).decide_op_for(op_id, &op);
+        loop {
+            match decision {
+                Decision::Deny(denied) => {
+                    return error(EffectErrorCode::DeniedByGuard, denied.reason);
                 }
-            }
-            Decision::Ask(question) => {
-                let answer = tokio::select! {
-                    a = self.prompter.ask(op_id, question.clone()) => a,
-                    () = wait_cancelled(&mut cancel_rx) => return cancelled,
-                };
-                match answer {
-                    PromptAnswer::Deny => error(
-                        EffectErrorCode::DeniedByUser,
-                        format!("the user declined to {}", question.operation),
-                    ),
-                    PromptAnswer::Unavailable => error(
-                        EffectErrorCode::DeniedByGuard,
-                        format!(
-                            "refused: would need to ask the user to {}, but there is no terminal ({})",
-                            question.operation, question.why
-                        ),
-                    ),
-                    PromptAnswer::Allow | PromptAnswer::AllowAlways => {
-                        if answer == PromptAnswer::AllowAlways {
-                            self.remember_always(&question);
-                        }
-                        tokio::select! {
-                            resp = self.run_allowed(op_id, req, false) => resp,
-                            () = wait_cancelled(&mut cancel_rx) => cancelled,
+                Decision::Allow(allowed) => {
+                    let prepared = lock(&self.engine).prepare(&req, &allowed);
+                    return tokio::select! {
+                        resp = self.run_allowed(op_id, prepared) => resp,
+                        () = wait_cancelled(&mut cancel_rx) => cancelled,
+                    };
+                }
+                Decision::Ask(question) => {
+                    let answer = tokio::select! {
+                        a = self.prompter.ask(op_id, question.clone()) => a,
+                        () = wait_cancelled(&mut cancel_rx) => return cancelled,
+                    };
+                    let Some(engine_answer) = answer.engine_answer() else {
+                        lock(&self.engine).forget_question(question.id);
+                        return error(
+                            EffectErrorCode::DeniedByGuard,
+                            format!(
+                                "refused: would need to ask the user to {}, but there is no terminal ({})",
+                                question.operation, question.why
+                            ),
+                        );
+                    };
+                    let applied = lock(&self.engine).apply_answer(question.id, engine_answer);
+                    match applied {
+                        Err(e) => return error(EffectErrorCode::DeniedByGuard, e.to_string()),
+                        Ok((change, next)) => {
+                            if let Some(change) = change {
+                                let _ = self.notice_tx.send(change.summary);
+                            }
+                            if matches!(answer, PromptAnswer::No | PromptAnswer::Never) {
+                                return error(
+                                    EffectErrorCode::DeniedByUser,
+                                    format!("the user declined to {}", question.operation),
+                                );
+                            }
+                            decision = next;
                         }
                     }
                 }
@@ -234,154 +233,10 @@ impl Executor {
         }
     }
 
-    /// Decision plus single-use consumption of the approval it relied on, atomically.
-    fn decide(&self, req: &EffectRequest) -> Decision {
-        let config = lock(&self.config).clone();
-        let env = GuardEnv {
-            host: &self.host,
-            config: &config,
-            config_dir: &self.config_dir,
-        };
-        let mut approvals = lock(&self.approvals);
-        let decision = decide(req, &env, &approvals, self.resolver.as_ref());
-        if let Decision::Allow(Via::Approval(id)) = &decision {
-            approvals.consume(id);
-        }
-        decision
-    }
-
-    /// Whether `req` is an `Exec` the default table allowed without asking (so it must run with
-    /// home hidden). `exec = "trust"` also yields `Via::Policy` but is the user's explicit choice.
-    fn confines_unprompted(&self, req: &EffectRequest) -> bool {
-        matches!(req, EffectRequest::Exec { .. })
-            && matches!(lock(&self.config).exec, crate::guard::ExecMode::Sandboxed)
-    }
-
-    /// The home-hiding confinement for a command running with `worktree_dir` writable.
-    fn confinement(&self, worktree_dir: Option<&str>) -> LocalConfinement {
-        let config = lock(&self.config).clone();
-        let home = Path::new(&self.host.home);
-        let expand = |raw: &str| -> Option<PathBuf> {
-            let p = match raw.strip_prefix("~/") {
-                Some(rel) if !self.host.home.is_empty() => home.join(rel),
-                _ => PathBuf::from(raw),
-            };
-            p.is_absolute().then_some(p)
-        };
-        let listed: Vec<String> = match &config.sandbox_read {
-            Some(list) => list.clone(),
-            None => crate::guard::DEFAULT_SANDBOX_READ
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-        };
-        let worktree = worktree_dir.and_then(|w| self.resolver.resolve(Path::new(w)));
-        let canon_cfg = self.resolver.resolve(&self.config_dir);
-        let mut read_only = Vec::new();
-        // Extra roots are read-only unless they are the directory this command may write.
-        for raw in listed.iter().chain(config.roots.iter()) {
-            let Some(path) = expand(raw) else { continue };
-            let canon = self.resolver.resolve(&path);
-            if config.roots.contains(raw) && canon.is_some() && canon == worktree {
-                continue;
-            }
-            // Never expose golem's own configuration (it may sit below a listed directory).
-            let hides_config = [Some(self.config_dir.as_path()), canon_cfg.as_deref()]
-                .into_iter()
-                .flatten()
-                .any(|c| {
-                    c.starts_with(&path) || canon.as_deref().is_some_and(|k| c.starts_with(k))
-                });
-            if hides_config {
-                continue;
-            }
-            read_only.push(path);
-        }
-        LocalConfinement {
-            home: (!self.host.home.is_empty()).then(|| PathBuf::from(&self.host.home)),
-            read_only,
-        }
-    }
-
-    fn remember_always(&self, question: &Question) {
-        let Some(rule) = question.always.clone() else {
-            return;
-        };
-        let snapshot = {
-            let mut config = lock(&self.config);
-            if !config.always.contains(&rule) {
-                config.always.push(rule);
-            }
-            config.clone()
-        };
-        if let Some(path) = &self.config_path
-            && let Ok(text) = snapshot.to_toml()
-        {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(path, text);
-        }
-    }
-
-    /// The only call to the backend. Private: reachable solely from [`Self::handle`] after a
-    /// guard decision.
-    async fn run_allowed(&self, op_id: u64, req: EffectRequest, confine: bool) -> EffectResponse {
-        let search_dir = match &req {
-            EffectRequest::Search { dir, .. } => Some(PathBuf::from(dir)),
-            _ => None,
-        };
-        let mut resp = if confine {
-            let worktree = match &req {
-                EffectRequest::Exec { sandbox_opts, .. } => sandbox_opts.worktree_dir.clone(),
-                _ => None,
-            };
-            let confinement = self.confinement(worktree.as_deref());
-            let mut resp = self.backend.execute_confined(op_id, req, confinement).await;
-            note_hidden_home(&mut resp);
-            resp
-        } else {
-            self.backend.execute(op_id, req).await
-        };
-        if let (EffectResponse::Search { matches, .. }, Some(dir)) = (&mut resp, search_dir) {
-            // Never hand credential file contents to the server through a search.
-            let home = Path::new(&self.host.home);
-            let canon_home = self.resolver.resolve(home);
-            let canon_cfg = self.resolver.resolve(&self.config_dir);
-            matches.retain(|hit| {
-                crate::guard::credential_reason(
-                    &dir.join(&hit.path),
-                    home,
-                    canon_home.as_deref(),
-                    &self.config_dir,
-                    canon_cfg.as_deref(),
-                )
-                .is_none()
-            });
-        }
-        resp
-    }
-}
-
-/// Appended to the stderr of a failed home-hidden command so the failure is understandable.
-const HIDDEN_HOME_NOTE: &str = "[golem] this command ran with your home directory hidden; add paths to sandbox_read in guard.toml or approve it to run unconfined";
-
-/// Adds [`HIDDEN_HOME_NOTE`] to stderr when the command exited non-zero (never on success).
-fn note_hidden_home(resp: &mut EffectResponse) {
-    if let EffectResponse::Exec {
-        exit_code: Some(code),
-        stderr,
-        ..
-    } = resp
-        && *code != 0
-        && let Ok(mut bytes) = stderr.to_bytes()
-    {
-        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
-            bytes.push(b'\n');
-        }
-        bytes.extend_from_slice(HIDDEN_HOME_NOTE.as_bytes());
-        bytes.push(b'\n');
-        *stderr = FileContent::from_bytes(bytes);
+    /// The only call to the backend. Private: reachable solely from
+    /// [`Self::handle_with_secrets`] after an engine decision.
+    async fn run_allowed(&self, op_id: u64, prepared: agd_permissions::Prepared) -> EffectResponse {
+        prepared.run_on(&*self.backend, op_id).await
     }
 }
 
@@ -442,7 +297,7 @@ impl Prompter for ChannelPrompter {
             {
                 return PromptAnswer::Unavailable;
             }
-            rx.await.unwrap_or(PromptAnswer::Deny)
+            rx.await.unwrap_or(PromptAnswer::No)
         })
     }
 }
@@ -453,6 +308,8 @@ pub enum EffectEvent {
     Result(u64, serde_json::Value),
     /// A question for the user.
     Prompt(PendingPrompt),
+    /// Something to tell the user (a rule an answer created).
+    Notice(String),
 }
 
 /// Connects an [`Executor`] to a session: `sreq`s go in, `cres` bodies and user questions come
@@ -463,6 +320,7 @@ pub struct EffectLink {
     results_tx: mpsc::UnboundedSender<(u64, serde_json::Value)>,
     results_rx: mpsc::UnboundedReceiver<(u64, serde_json::Value)>,
     prompts_rx: mpsc::UnboundedReceiver<PendingPrompt>,
+    notices_rx: Option<mpsc::UnboundedReceiver<String>>,
     /// Questions shown to the user and not yet answered, by Now-lane id.
     waiting: HashMap<String, oneshot::Sender<PromptAnswer>>,
     prompts_closed: bool,
@@ -474,25 +332,12 @@ pub fn prompt_id(op_id: u64) -> String {
 }
 
 impl EffectLink {
-    /// Builds the link and its executor; questions are routed to [`Self::next_prompt`].
-    pub fn start(
-        workspace: &Path,
-        host_id: &str,
-        config: GuardConfig,
-        config_path: Option<PathBuf>,
-    ) -> Self {
+    /// Builds the link and its executor over `perms`; questions are routed to
+    /// [`Self::next_event`].
+    pub fn start(perms: &Perms) -> Self {
         let (ptx, prompts_rx) = mpsc::unbounded_channel();
         let prompter = Arc::new(ChannelPrompter { tx: ptx });
-        Self::with_executor(
-            Arc::new(Executor::with_host(
-                workspace,
-                host_id,
-                config,
-                config_path,
-                prompter,
-            )),
-            prompts_rx,
-        )
+        Self::with_executor(Arc::new(Executor::with_perms(perms, prompter)), prompts_rx)
     }
 
     /// Wraps an existing executor whose prompter feeds `prompts_rx` (tests).
@@ -501,8 +346,10 @@ impl EffectLink {
         prompts_rx: mpsc::UnboundedReceiver<PendingPrompt>,
     ) -> Self {
         let (results_tx, results_rx) = mpsc::unbounded_channel();
+        let notices_rx = lock(&executor.notice_rx).take();
         Self {
             executor,
+            notices_rx,
             tasks: JoinSet::new(),
             results_tx,
             results_rx,
@@ -580,6 +427,11 @@ impl EffectLink {
                     Some(p) => return Some(EffectEvent::Prompt(p)),
                     None => self.prompts_closed = true,
                 },
+                n = recv_notice(&mut self.notices_rx) => {
+                    if let Some(n) = n {
+                        return Some(EffectEvent::Notice(n));
+                    }
+                }
             }
         }
     }
@@ -590,6 +442,13 @@ impl EffectLink {
         self.tasks.abort_all();
         while self.results_rx.try_recv().is_ok() {}
         self.waiting.clear();
+    }
+}
+
+async fn recv_notice(rx: &mut Option<mpsc::UnboundedReceiver<String>>) -> Option<String> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -613,7 +472,7 @@ pub async fn serve_effects<T: agd_client::Transport>(
             },
             ev = link.next_event() => match ev {
                 Some(EffectEvent::Result(id, body)) => client.respond(id, body).await?,
-                Some(EffectEvent::Prompt(_)) | None => {}
+                Some(EffectEvent::Prompt(_) | EffectEvent::Notice(_)) | None => {}
             },
         }
     }

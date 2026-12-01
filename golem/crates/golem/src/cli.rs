@@ -25,6 +25,8 @@ pub enum Command {
     Whoami,
     /// Manage model-provider API keys held by the daemon (`set` reads the key from stdin).
     Provider(crate::provider_cli::ProviderArgs),
+    /// Manage the secrets golem's commands can use (`set` reads the value from stdin).
+    Secret(crate::secret_cli::SecretArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
@@ -48,6 +50,7 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
         None => run(cli.args).await,
         Some(Command::Provider(args)) => crate::provider_cli::run(args).await,
+        Some(Command::Secret(args)) => crate::secret_cli::run(args),
         Some(cmd) => dispatch_account(cmd).await,
     }
 }
@@ -59,7 +62,7 @@ async fn dispatch_account(cmd: Command) -> Result<()> {
         Command::Login(args) => hosted::login_interactive(&args).await,
         Command::Logout => hosted::logout_default(),
         Command::Whoami => hosted::whoami_default(),
-        Command::Provider(_) => unreachable!("handled in dispatch"),
+        Command::Provider(_) | Command::Secret(_) => unreachable!("handled in dispatch"),
     }
 }
 
@@ -155,5 +158,47 @@ mod tests {
         let cli = parse(&["--once", "logout"]);
         assert_eq!(cli.command, Some(Command::Logout));
         assert!(cli.args.once);
+    }
+
+    #[test]
+    fn secret_subcommands_parse_and_never_take_a_value_argument() {
+        use crate::secret_cli::SecretCommand;
+        let Some(Command::Secret(a)) = parse(&[
+            "secret",
+            "set",
+            "GITHUB_TOKEN",
+            "--description",
+            "GitHub token",
+            "--provider",
+            "synthetic",
+        ])
+        .command
+        else {
+            panic!()
+        };
+        assert_eq!(
+            a.command,
+            SecretCommand::Set {
+                name: "GITHUB_TOKEN".into(),
+                description: Some("GitHub token".into()),
+                provider: Some("synthetic".into()),
+                prompt: false
+            }
+        );
+        let Some(Command::Secret(a)) = parse(&["secret", "set", "X", "--prompt"]).command else {
+            panic!()
+        };
+        assert!(matches!(a.command, SecretCommand::Set { prompt: true, .. }));
+        let Some(Command::Secret(a)) = parse(&["secret", "list"]).command else {
+            panic!()
+        };
+        assert_eq!(a.command, SecretCommand::List);
+        let Some(Command::Secret(a)) = parse(&["secret", "remove", "X"]).command else {
+            panic!()
+        };
+        assert_eq!(a.command, SecretCommand::Remove { name: "X".into() });
+        // A value as a second positional argument does not parse: it would show in `ps`.
+        assert!(Cli::try_parse_from(["golem", "secret", "set", "X", "the-value"]).is_err());
+        assert!(Cli::try_parse_from(["golem", "secret"]).is_err());
     }
 }

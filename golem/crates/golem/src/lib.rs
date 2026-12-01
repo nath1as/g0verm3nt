@@ -11,16 +11,18 @@ pub mod app;
 pub mod cli;
 pub mod commands;
 pub mod executor;
-pub mod guard;
 #[cfg(feature = "hosted")]
 pub mod hosted;
 pub mod input;
 pub mod items;
 pub mod keymap;
 pub mod markdown;
+pub mod permissions;
+pub mod perms;
 pub mod picker;
 pub mod provider_cli;
 pub mod rowmark;
+pub mod secret_cli;
 pub mod term;
 pub mod theme;
 pub mod transcript;
@@ -51,9 +53,13 @@ use tokio::sync::mpsc;
 
 use crate::app::{Action, App, Approval, ConnInfo, Mode};
 use crate::executor::{EffectEvent, EffectLink, PromptAnswer};
+use crate::perms::{Perms, local_action};
+
 use crate::theme::Theme;
 use crate::tty::{is_stdin_tty, is_stdout_tty, terminal_size};
 use crate::tui::UserAction;
+/// The permission engine's types, for callers that build an engine of their own (tests).
+pub use agd_permissions as engine;
 
 /// Unified error type for golem.
 #[derive(Debug, Error)]
@@ -355,6 +361,22 @@ const RECONNECT_MIN: Duration = Duration::from_millis(500);
 const RECONNECT_MAX: Duration = Duration::from_secs(5);
 /// Spinner frame interval, ticking only while a turn runs.
 const SPINNER_TICK: Duration = Duration::from_millis(100);
+/// What this process holds on the local machine: the executor's link (when the daemon offered
+/// `effector.v1`) and the handle on the permission engine behind `/permissions`, `/undo` and
+/// `/secret` (also without an effector).
+#[derive(Default)]
+pub(crate) struct Local {
+    pub link: Option<EffectLink>,
+    pub perms: Option<Perms>,
+}
+
+impl Local {
+    #[cfg(test)]
+    pub(crate) fn none() -> Self {
+        Self::default()
+    }
+}
+
 /// How often to look for guard questions whose operation ended (only while one is on screen).
 const STALE_CHECK: Duration = Duration::from_millis(250);
 
@@ -369,8 +391,8 @@ async fn recv_server_message<T: Transport>(
 }
 
 /// Next finished effect or guard question (never when this session runs no effects).
-async fn recv_effect_event(effects: &mut Option<EffectLink>) -> Option<EffectEvent> {
-    match effects {
+async fn recv_effect_event(local: &mut Local) -> Option<EffectEvent> {
+    match &mut local.link {
         Some(link) => link.next_event().await,
         None => std::future::pending().await,
     }
@@ -401,20 +423,29 @@ async fn dispatch_action<T: Transport>(
     app: &mut App,
     action: UserAction,
     preferred_model_override: &mut Option<String>,
-    effects: &mut Option<EffectLink>,
+    local: &mut Local,
 ) -> bool {
     // Answers to this machine's own guard questions never go to the daemon.
-    if let Some(link) = effects.as_mut() {
+    if let Some(link) = local.link.as_mut() {
         let answered = match &action {
-            UserAction::ApproveNow { id } => link.answer_prompt(id, PromptAnswer::Allow),
-            UserAction::ApproveAlways { id } => link.answer_prompt(id, PromptAnswer::AllowAlways),
-            UserAction::DenyNow { id, .. } => link.answer_prompt(id, PromptAnswer::Deny),
+            UserAction::ApproveNow { id } => link.answer_prompt(id, PromptAnswer::Once),
+            UserAction::ApproveAlways { id } => link.answer_prompt(id, PromptAnswer::Here),
+            UserAction::ApproveEverywhere { id } => {
+                link.answer_prompt(id, PromptAnswer::Everywhere)
+            }
+            UserAction::DenyNow { id, .. } => link.answer_prompt(id, PromptAnswer::No),
+            UserAction::DenyNever { id } => link.answer_prompt(id, PromptAnswer::Never),
             _ => false,
         };
         if answered {
             return false;
         }
     }
+    // Everything about this machine's own permissions, undo journal and secrets is answered
+    // here, with or without a daemon.
+    let Some(action) = local_action(app, local.perms.as_ref(), action) else {
+        return false;
+    };
     match action {
         UserAction::Quit => return true,
         UserAction::SwitchModel { model } => {
@@ -497,18 +528,28 @@ async fn dispatch_action<T: Transport>(
             Ok(report) => app.agatho_loaded(report),
             Err(err) => app.agatho_failed(window, remote_text(&err)),
         },
-        UserAction::ApproveNow { id } | UserAction::ApproveAlways { id } => {
+        UserAction::ApproveNow { id }
+        | UserAction::ApproveAlways { id }
+        | UserAction::ApproveEverywhere { id } => {
             // What the user saw for this approval; the guard remembers it so the effect that
             // follows is not asked about a second time.
             let shown = app.approval_meta.remove(&id);
             match client.resolve_approval(id.clone(), true, None).await {
                 Ok(_) => {
-                    if let (Some(link), Some(p)) = (effects.as_ref(), shown) {
+                    if let (Some(link), Some(p)) = (local.link.as_ref(), shown) {
                         link.executor()
                             .remember_approval(&id, p.category, &p.target);
                     }
                 }
                 Err(err) => app.flash_error(format!("[approve_err] {err}")),
+            }
+        }
+        UserAction::DenyNever { id } => {
+            if let Err(err) = client
+                .resolve_approval(id, false, Some("denied by user".into()))
+                .await
+            {
+                app.flash_error(format!("[deny_err] {err}"));
             }
         }
         UserAction::DenyNow { id, note } => {
@@ -601,6 +642,17 @@ async fn dispatch_action<T: Transport>(
         },
         UserAction::LoadChoices(list) => load_choices(client, app, list).await,
         UserAction::Quit | UserAction::SwitchModel { .. } => unreachable!("handled above"),
+        UserAction::PermOpen
+        | UserAction::PermSetMode { .. }
+        | UserAction::PermAddRule { .. }
+        | UserAction::PermEditRule { .. }
+        | UserAction::PermDeleteRule { .. }
+        | UserAction::PermUndoConfig
+        | UserAction::PermAuditLog
+        | UserAction::Undo { .. }
+        | UserAction::SecretList
+        | UserAction::SecretRemove { .. }
+        | UserAction::SecretStore { .. } => unreachable!("handled by local_action"),
     }
     false
 }
@@ -623,6 +675,9 @@ async fn load_choices<T: Transport>(
             Ok(providers) => app.picker_loaded(list, picker::provider_choices(&providers)),
             Err(err) => app.picker_failed(list, format!("[provider_err] {}", remote_text(&err))),
         },
+        RemoteList::Undo | RemoteList::Secrets => {
+            unreachable!("local lists are loaded by local_action")
+        }
         RemoteList::Intentions => match client.intention_list().await {
             Ok(intentions) => {
                 let now_ms = std::time::SystemTime::now()
@@ -665,7 +720,7 @@ async fn run_actions<T: Transport>(
     app: &mut App,
     io: &mut dyn LoopIo,
     preferred_model_override: &mut Option<String>,
-    effects: &mut Option<EffectLink>,
+    local: &mut Local,
 ) -> Result<bool> {
     for action in actions {
         match action {
@@ -675,7 +730,7 @@ async fn run_actions<T: Transport>(
                     // picker's `loading…` row before waiting for it.
                     io.draw(app)?;
                 }
-                if dispatch_action(conn.as_mut(), app, a, preferred_model_override, effects).await {
+                if dispatch_action(conn.as_mut(), app, a, preferred_model_override, local).await {
                     return Ok(true);
                 }
             }
@@ -702,7 +757,7 @@ async fn session_loop<T, C, Fut, E>(
     last_seen: &mut Option<u64>,
     events: &mut mpsc::UnboundedReceiver<Event>,
     io: &mut dyn LoopIo,
-    effects: &mut Option<EffectLink>,
+    local: &mut Local,
 ) -> Result<Option<Client<T>>>
 where
     T: Transport,
@@ -720,7 +775,7 @@ where
         let mut needs_render = false;
         let mut lost = false;
         let mut resubscribe = false;
-        let guard_questions = effects.is_some() && app.approvals.iter().any(|a| a.guard);
+        let guard_questions = local.link.is_some() && app.approvals.iter().any(|a| a.guard);
         let wake = next_wake(app, guard_questions, clock());
         let wake_at = wake.map(tokio::time::Instant::from_std);
 
@@ -746,7 +801,7 @@ where
                     }
                     _ => Vec::new(),
                 };
-                if run_actions(actions, &mut conn, app, io, &mut preferred_model_override, effects).await? {
+                if run_actions(actions, &mut conn, app, io, &mut preferred_model_override, local).await? {
                     break;
                 }
             }
@@ -761,7 +816,7 @@ where
                             needs_render = *last_seen != before;
                         }
                     }
-                    Ok(Some(ServerMessage::Request { id, body })) => match effects.as_mut() {
+                    Ok(Some(ServerMessage::Request { id, body })) => match local.link.as_mut() {
                         Some(link) => link.on_sreq(id, body),
                         None => {
                             if let Some(c) = conn.as_mut() {
@@ -774,16 +829,33 @@ where
                     Ok(None) | Err(_) => lost = true,
                 }
             }
-            event = recv_effect_event(effects) => match event {
+            event = recv_effect_event(local) => match event {
                 Some(EffectEvent::Result(id, body)) => {
                     if let Some(c) = conn.as_mut()
                         && c.respond(id, body).await.is_err()
                     {
                         lost = true;
                     }
+                    // A file the user edited by hand may have been reloaded: say if it was bad.
+                    if let Some(p) = local.perms.as_ref() {
+                        let notices = p.take_notices();
+                        if !notices.is_empty() {
+                            app.now = clock();
+                            app.flash_error(notices.join("; "));
+                            needs_render = true;
+                        }
+                    }
+                }
+                Some(EffectEvent::Notice(text)) => {
+                    app.now = clock();
+                    app.flash(text);
+                    if let Some(p) = local.perms.as_ref() {
+                        app.perm_refresh(p.view());
+                    }
+                    needs_render = true;
                 }
                 Some(EffectEvent::Prompt(prompt)) => {
-                    if let Some(link) = effects.as_mut() {
+                    if let Some(link) = local.link.as_mut() {
                         let (id, q) = link.show_prompt(prompt);
                         app.now = clock();
                         app.push_approval(Approval::from_guard(id, &q));
@@ -794,7 +866,7 @@ where
             },
             _ = tokio::time::sleep_until(wake_at.unwrap_or_else(tokio::time::Instant::now)), if wake_at.is_some() => {
                 let now = clock();
-                if let Some(link) = effects.as_mut() {
+                if let Some(link) = local.link.as_mut() {
                     let stale = link.take_stale_prompts();
                     if !stale.is_empty() {
                         app.now = now;
@@ -808,7 +880,7 @@ where
                 match connect().await {
                     Ok(mut fresh) => {
                         // A fresh connection has no effector attached: do it again.
-                        if let Some(link) = effects.as_ref() {
+                        if let Some(link) = local.link.as_ref() {
                             fresh.set_handle_server_requests(true);
                             if let Err(err) = fresh.effector_attach(link.executor().host_info().clone()).await {
                                 app.note(NoticeKind::Error, format!("[effector] attach failed: {err}"));
@@ -860,7 +932,7 @@ where
         if lost && conn.is_some() {
             conn = None;
             // The server failed its waiters when the connection dropped: stop what is running.
-            if let Some(link) = effects.as_mut() {
+            if let Some(link) = local.link.as_mut() {
                 link.abort();
                 app.now = clock();
                 app.remove_approvals_where(|a| a.guard);
@@ -1002,13 +1074,75 @@ async fn write_once<T: Transport>(
     write_text_to_stdout(&frame)
 }
 
-/// When the daemon offers `effector.v1`, become its effector client: start the executor (guard
+/// Opens the permission engine for the workspace (also without an effector: `/permissions`,
+/// `/undo`, `/secret` and the status line need it). A broken `permissions.toml` or
+/// `secrets.toml` is reported and nothing attaches: golem never falls back to something looser.
+fn open_perms(args: &TuiArgs, welcome: &Welcome, app: &mut App) -> Option<Perms> {
+    let effector = welcome
+        .capabilities
+        .iter()
+        .any(|c| c == agd_proto::CAPABILITY_EFFECTOR_V1);
+    let workspace = match &args.workspace {
+        Some(w) => w.clone(),
+        None => match std::env::current_dir() {
+            Ok(d) => d,
+            Err(e) => {
+                app.note(
+                    NoticeKind::Error,
+                    format!("[permissions] unavailable: current directory: {e}"),
+                );
+                return None;
+            }
+        },
+    };
+    let dirs = engine::Dirs::from_env();
+    let host_id = match (&dirs, effector) {
+        (Some(d), true) => match load_or_create_host_id(&d.config) {
+            Ok(id) => id,
+            Err(e) => {
+                app.note(
+                    NoticeKind::Error,
+                    format!("[effector] not attaching: host id: {e}"),
+                );
+                return None;
+            }
+        },
+        _ => "unattached".to_string(),
+    };
+    let result = match dirs {
+        Some(dirs) => {
+            let host =
+                std::sync::Arc::new(agd_effector::Host::probe(&workspace).with_host_id(host_id));
+            Perms::open_in(dirs, host)
+        }
+        None => Err("cannot determine golem's directories (no HOME)".to_string()),
+    };
+    match result {
+        Ok(perms) => {
+            let notices = perms.take_notices();
+            if !notices.is_empty() {
+                app.flash(notices.join("; "));
+            }
+            app.set_perms_status(perms.status());
+            Some(perms)
+        }
+        Err(err) => {
+            app.note(
+                NoticeKind::Error,
+                format!("[permissions] unavailable, tools will not run on this machine: {err}"),
+            );
+            None
+        }
+    }
+}
+
+/// When the daemon offers `effector.v1`, become its effector client: start the executor (engine
 /// and host) on the workspace and attach. `None` when the daemon does not offer it or attaching
 /// failed; the reason is shown in the transcript.
 async fn attach_effector<T: Transport>(
     client: &mut Client<T>,
     welcome: &Welcome,
-    args: &TuiArgs,
+    perms: Option<&Perms>,
     app: &mut App,
 ) -> Option<EffectLink> {
     if !welcome
@@ -1018,33 +1152,8 @@ async fn attach_effector<T: Transport>(
     {
         return None;
     }
-    let setup = (|| -> std::result::Result<EffectLink, String> {
-        let dir = guard::golem_config_dir().ok_or("cannot determine golem's config directory")?;
-        let guard_path = dir.join("guard.toml");
-        // A broken guard.toml must never fall back to something looser: do not attach.
-        let config = guard::GuardConfig::load(&guard_path)?;
-        let host_id = load_or_create_host_id(&dir).map_err(|e| format!("host id: {e}"))?;
-        let workspace = match &args.workspace {
-            Some(w) => w.clone(),
-            None => std::env::current_dir().map_err(|e| format!("current directory: {e}"))?,
-        };
-        Ok(EffectLink::start(
-            &workspace,
-            &host_id,
-            config,
-            Some(guard_path),
-        ))
-    })();
-    let link = match setup {
-        Ok(link) => link,
-        Err(err) => {
-            app.note(
-                NoticeKind::Error,
-                format!("[effector] not attaching: {err}"),
-            );
-            return None;
-        }
-    };
+    let perms = perms?;
+    let link = EffectLink::start(perms);
     client.set_handle_server_requests(true);
     match client
         .effector_attach(link.executor().host_info().clone())
@@ -1055,7 +1164,7 @@ async fn attach_effector<T: Transport>(
                 NoticeKind::Info,
                 format!(
                     "[effector] tools run on this machine in {}",
-                    guard::sanitize(&link.executor().host_info().workspace_root)
+                    engine::paths::sanitize(&link.executor().host_info().workspace_root)
                 ),
             );
             Some(link)
@@ -1124,7 +1233,9 @@ where
     let subscription = client.subscribe(None).await.map_err(map_client_error)?;
     apply_subscription(&mut app, &mut last_seen_event_id, subscription);
     // After the subscription: its snapshot replaces the transcript, and the attach notice must stay.
-    let mut effects = attach_effector(&mut client, &welcome, args, &mut app).await;
+    let perms = open_perms(args, &welcome, &mut app);
+    let link = attach_effector(&mut client, &welcome, perms.as_ref(), &mut app).await;
+    let mut local = Local { link, perms };
 
     term::install_panic_hook();
     let (width, height) = frame_size(args);
@@ -1169,13 +1280,13 @@ where
         &mut last_seen_event_id,
         &mut event_rx,
         &mut io,
-        &mut effects,
+        &mut local,
     )
     .await;
     reader.abort();
     signals.abort();
     // Quitting kills whatever the mind still has running on this machine.
-    drop(effects);
+    drop(local);
 
     drop(guard);
     if let Some(mut client) = result? {
@@ -1187,6 +1298,20 @@ where
 mod tests {
     use super::*;
     use agd_client::MockTransport;
+
+    /// A permission engine over a temporary configuration directory (never the real one).
+    fn test_perms(base: &Path, ws: &Path) -> Perms {
+        let dirs = engine::Dirs::new(
+            base.join("config/golem"),
+            base.join("state/golem"),
+            base.join("data/golem"),
+        );
+        Perms::open_in(
+            dirs,
+            std::sync::Arc::new(agd_effector::Host::probe(ws).with_host_id("h")),
+        )
+        .unwrap()
+    }
     use agd_proto::{
         ActionCategory, DaemonStatusSnapshot, PendingApproval, TaintLevel, TurnOutcome, UsageReport,
     };
@@ -1567,7 +1692,7 @@ mod tests {
                 &mut last_seen,
                 &mut key_rx,
                 &mut io,
-                &mut None,
+                &mut Local::none(),
             ),
         )
         .await;
@@ -1624,7 +1749,7 @@ mod tests {
                 &mut last_seen,
                 &mut key_rx,
                 &mut io,
-                &mut None,
+                &mut Local::none(),
             ),
         )
         .await;
@@ -1653,7 +1778,7 @@ mod tests {
                 &mut last_seen,
                 &mut key_rx,
                 &mut io,
-                &mut None,
+                &mut Local::none(),
             ),
         )
         .await;
@@ -1690,7 +1815,7 @@ mod tests {
                 &mut last_seen,
                 &mut key_rx,
                 &mut io,
-                &mut None,
+                &mut Local::none(),
             ),
         )
         .await;
@@ -1728,7 +1853,7 @@ mod tests {
                 &mut last_seen,
                 &mut key_rx,
                 &mut io,
-                &mut None,
+                &mut Local::none(),
             ),
         )
         .await;
@@ -1788,7 +1913,7 @@ mod tests {
                 &mut last_seen,
                 &mut key_rx,
                 &mut io,
-                &mut None,
+                &mut Local::none(),
             ),
         )
         .await;
@@ -1847,7 +1972,7 @@ mod tests {
                 &mut last_seen,
                 &mut key_rx,
                 &mut io,
-                &mut None,
+                &mut Local::none(),
             ),
         )
         .await;
@@ -1896,7 +2021,7 @@ mod tests {
                 &mut last_seen,
                 &mut key_rx,
                 &mut io,
-                &mut None,
+                &mut Local::none(),
             ),
         )
         .await;
@@ -2008,7 +2133,7 @@ mod tests {
                 &mut last_seen,
                 &mut key_rx,
                 &mut io,
-                &mut None,
+                &mut Local::none(),
             ),
         )
         .await;
@@ -2098,7 +2223,7 @@ mod tests {
                 &mut last_seen,
                 &mut key_rx,
                 &mut io,
-                &mut None,
+                &mut Local::none(),
             ),
         )
         .await;
@@ -2217,7 +2342,8 @@ mod tests {
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         let outside = tmp.path().join("outside.txt");
-        let mut link = EffectLink::start(&ws, "h", crate::guard::GuardConfig::default(), None);
+        let perms = test_perms(tmp.path(), &ws);
+        let mut link = EffectLink::start(&perms);
         let exec = std::sync::Arc::clone(link.executor());
         let req = EffectRequest::FsWrite {
             path: outside.to_string_lossy().into_owned(),
@@ -2248,7 +2374,10 @@ mod tests {
         let [Action::User(action)] = &actions[..] else {
             panic!("{actions:?}")
         };
-        let mut effects = Some(link);
+        let mut effects = Local {
+            link: Some(link),
+            perms: Some(perms),
+        };
         let mut model = None;
         // No daemon connection at all: a guard answer must not need one.
         let quit = dispatch_action::<agd_client::MockTransport>(
@@ -2274,7 +2403,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
-        let mut link = EffectLink::start(&ws, "h", crate::guard::GuardConfig::default(), None);
+        let perms = test_perms(tmp.path(), &ws);
+        let mut link = EffectLink::start(&perms);
         let exec = std::sync::Arc::clone(link.executor());
         let outside = tmp.path().to_string_lossy().into_owned();
         let op = tokio::spawn(async move {
@@ -2286,7 +2416,10 @@ mod tests {
         };
         let (id, _) = link.show_prompt(prompt);
         let mut app = App::new(clock());
-        let mut effects = Some(link);
+        let mut effects = Local {
+            link: Some(link),
+            perms: Some(perms),
+        };
         let mut model = None;
         let action = UserAction::DenyNow {
             id,
@@ -2330,7 +2463,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
-        let link = EffectLink::start(&ws, "h", crate::guard::GuardConfig::default(), None);
+        let perms = test_perms(tmp.path(), &ws);
+        let link = EffectLink::start(&perms);
         let git = ws.join(".git/config").to_string_lossy().into_owned();
 
         // The daemon's status shows an approval; the user approves it.
@@ -2372,7 +2506,10 @@ mod tests {
 
         // A scripted daemon that accepts the resolution.
         let mut client = scripted_client_acking_resolve().await;
-        let mut effects = Some(link);
+        let mut effects = Local {
+            link: Some(link),
+            perms: Some(perms),
+        };
         let mut model = None;
         dispatch_action(
             Some(&mut client),
@@ -2382,7 +2519,7 @@ mod tests {
             &mut effects,
         )
         .await;
-        let link = effects.unwrap();
+        let link = effects.link.take().unwrap();
 
         // The guard now lets exactly that write through without asking.
         let req = agd_proto::effect::EffectRequest::FsWrite {
@@ -2408,7 +2545,7 @@ mod tests {
             subject: "make".into(),
             why: "no sandbox".into(),
             taint: TaintLevel::TrustedUser,
-            can_always: true,
+            answers: Vec::new(),
             guard: true,
         });
         let snap = sample_snapshot();
@@ -2434,7 +2571,7 @@ mod tests {
         let mut client = Client::new(mock);
         let mut app = App::new(clock());
         let mut model = None;
-        let mut effects = None;
+        let mut effects = Local::none();
         dispatch_action(
             Some(&mut client),
             &mut app,
@@ -2680,7 +2817,7 @@ mod tests {
                 &mut last_seen,
                 &mut key_rx,
                 &mut io,
-                &mut None,
+                &mut Local::none(),
             ),
         )
         .await;
@@ -2740,7 +2877,14 @@ mod tests {
             })
             .unwrap();
         assert!(app.picker.as_ref().unwrap().items.is_none());
-        dispatch_action(Some(&mut client), &mut app, action, &mut None, &mut None).await;
+        dispatch_action(
+            Some(&mut client),
+            &mut app,
+            action,
+            &mut None,
+            &mut Local::none(),
+        )
+        .await;
         assert!(app.picker.is_none());
         assert_eq!(app.message_text(), Some("[model_err] no luck"));
         assert!(app.msg.as_ref().unwrap().error);
@@ -2752,8 +2896,14 @@ mod tests {
                 choices: commands::Choices::Models,
             })
             .unwrap();
-        dispatch_action::<agd_client::MockTransport>(None, &mut app, action, &mut None, &mut None)
-            .await;
+        dispatch_action::<agd_client::MockTransport>(
+            None,
+            &mut app,
+            action,
+            &mut None,
+            &mut Local::none(),
+        )
+        .await;
         assert!(app.picker.is_none());
         assert!(app.msg.as_ref().unwrap().error);
     }
@@ -2878,7 +3028,7 @@ mod tests {
                 &mut last_seen,
                 &mut key_rx,
                 &mut io,
-                &mut None,
+                &mut Local::none(),
             ),
         )
         .await;
@@ -2944,7 +3094,7 @@ mod tests {
                 &mut last_seen,
                 &mut key_rx,
                 &mut io,
-                &mut None,
+                &mut Local::none(),
             ),
         )
         .await;
@@ -3001,7 +3151,7 @@ mod tests {
                 window: AgathoWindow::Day,
             },
             &mut None,
-            &mut None,
+            &mut Local::none(),
         )
         .await;
         let screen = view::render_plain(&mut app, 100, 30, &Theme::new(false, true));
@@ -3018,7 +3168,7 @@ mod tests {
                 window: AgathoWindow::Day,
             },
             &mut None,
-            &mut None,
+            &mut Local::none(),
         )
         .await;
         let screen = view::render_plain(&mut app, 100, 30, &Theme::new(false, true));
@@ -3057,5 +3207,481 @@ mod tests {
         );
         let (app, _) = run_provider_action(UserAction::Clean, vec![clean(0, false)]).await;
         assert_eq!(app.message_text(), Some("nothing untrusted to drop"));
+    }
+
+    // ---- this machine's own permissions, undo journal and secrets (no daemon) ----------------
+
+    fn local_with_perms(tmp: &Path) -> (Local, PathBuf) {
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws = std::fs::canonicalize(&ws).unwrap();
+        let perms = test_perms(tmp, &ws);
+        (
+            Local {
+                link: None,
+                perms: Some(perms),
+            },
+            ws,
+        )
+    }
+
+    async fn act(app: &mut App, local: &mut Local, action: UserAction) {
+        let mut model = None;
+        let quit = dispatch_action::<MockTransport>(None, app, action, &mut model, local).await;
+        assert!(!quit);
+    }
+
+    #[tokio::test]
+    async fn permission_actions_change_the_files_and_refresh_the_overlay_and_status() {
+        use agd_permissions::{Action as RA, Mode as PM, Rule, RuleDecision};
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut local, ws) = local_with_perms(tmp.path());
+        let mut app = App::new(clock());
+        act(&mut app, &mut local, UserAction::PermOpen).await;
+        assert_eq!(app.overlay, Some(crate::app::Overlay::Permissions));
+        let data = &app.perm.as_ref().unwrap().data;
+        assert!(
+            data.mode_text
+                .starts_with("auto · works within this folder"),
+            "{}",
+            data.mode_text
+        );
+        assert!(data.rules.is_empty());
+        // A mode, for this folder.
+        act(
+            &mut app,
+            &mut local,
+            UserAction::PermSetMode {
+                mode: PM::Readonly,
+                system: false,
+                typed: vec![],
+            },
+        )
+        .await;
+        assert_eq!(app.perms_status.unwrap().mode, PM::Readonly);
+        assert!(
+            app.perm
+                .as_ref()
+                .unwrap()
+                .data
+                .mode_text
+                .starts_with("readonly · observes · from ")
+        );
+        let text =
+            std::fs::read_to_string(tmp.path().join("config/golem/permissions.toml")).unwrap();
+        assert!(
+            text.contains("[folders.") && text.contains("readonly"),
+            "{text}"
+        );
+        // Dangerzone is refused without the word typed at its prompt, and nothing changes.
+        for typed in [
+            vec![],
+            vec!["danger".to_string()],
+            vec!["dangerzone".to_string()],
+        ] {
+            let system = typed.len() == 1 && typed[0] == "dangerzone";
+            act(
+                &mut app,
+                &mut local,
+                UserAction::PermSetMode {
+                    mode: PM::Dangerzone,
+                    system,
+                    typed: typed.clone(),
+                },
+            )
+            .await;
+            if system {
+                // One word is not enough for the system.
+                assert_eq!(app.perms_status.unwrap().mode, PM::Readonly, "{typed:?}");
+                assert!(app.msg.as_ref().unwrap().error);
+            } else {
+                assert_eq!(app.perms_status.unwrap().mode, PM::Readonly, "{typed:?}");
+            }
+        }
+        act(
+            &mut app,
+            &mut local,
+            UserAction::PermSetMode {
+                mode: PM::Dangerzone,
+                system: false,
+                typed: vec!["dangerzone".into()],
+            },
+        )
+        .await;
+        assert_eq!(app.perms_status.unwrap().mode, PM::Dangerzone);
+        let screen = view::render_plain(&mut app, 100, 30, &Theme::new(false, true));
+        assert!(screen.contains("dangerzone · owns this folder"), "{screen}");
+        act(
+            &mut app,
+            &mut local,
+            UserAction::PermSetMode {
+                mode: PM::Dangerzone,
+                system: true,
+                typed: vec!["dangerzone".into(), "dangerzone".into()],
+            },
+        )
+        .await;
+        act(
+            &mut app,
+            &mut local,
+            UserAction::PermSetMode {
+                mode: PM::Auto,
+                system: false,
+                typed: vec![],
+            },
+        )
+        .await;
+        assert_eq!(app.perms_status.unwrap().mode, PM::Auto);
+        // Rules: this folder, the system, edit, delete, undo.
+        let rule = Rule::new(RA::Exec, "cargo publish*", RuleDecision::Deny);
+        act(
+            &mut app,
+            &mut local,
+            UserAction::PermAddRule {
+                rule: rule.clone(),
+                system: false,
+            },
+        )
+        .await;
+        act(
+            &mut app,
+            &mut local,
+            UserAction::PermAddRule {
+                rule: Rule::new(RA::Exec, "make*", RuleDecision::Allow),
+                system: true,
+            },
+        )
+        .await;
+        let perms = local.perms.as_ref().unwrap();
+        let rules = perms.engine().lock().unwrap().config().rules.clone();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(
+            rules[0].folder.as_deref(),
+            Some(ws.to_string_lossy().as_ref())
+        );
+        assert_eq!(rules[1].folder, None);
+        assert_eq!(app.perm.as_ref().unwrap().data.rules.len(), 2);
+        let mut edited = rules[1].clone();
+        edited.pattern = Some("make all".into());
+        act(
+            &mut app,
+            &mut local,
+            UserAction::PermEditRule {
+                index: 1,
+                rule: edited,
+            },
+        )
+        .await;
+        act(
+            &mut app,
+            &mut local,
+            UserAction::PermDeleteRule { index: 0 },
+        )
+        .await;
+        let rules = local
+            .perms
+            .as_ref()
+            .unwrap()
+            .engine()
+            .lock()
+            .unwrap()
+            .config()
+            .rules
+            .clone();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].pattern.as_deref(), Some("make all"));
+        act(&mut app, &mut local, UserAction::PermUndoConfig).await;
+        assert_eq!(
+            app.perm.as_ref().unwrap().data.rules.len(),
+            2,
+            "the deleted rule is back"
+        );
+        // The audit log view.
+        act(&mut app, &mut local, UserAction::PermAuditLog).await;
+        assert!(app.perm.as_ref().unwrap().log.is_some());
+        // An invalid rule is an error on the message line, not a change.
+        act(
+            &mut app,
+            &mut local,
+            UserAction::PermAddRule {
+                rule: Rule::new(RA::Exec, "", RuleDecision::Allow),
+                system: true,
+            },
+        )
+        .await;
+        assert!(app.msg.as_ref().unwrap().error);
+    }
+
+    #[tokio::test]
+    async fn without_an_engine_permission_commands_say_so() {
+        let mut app = App::new(clock());
+        let mut local = Local::none();
+        act(&mut app, &mut local, UserAction::PermOpen).await;
+        assert!(app.msg.as_ref().unwrap().error);
+        assert!(app.overlay.is_none());
+        act(&mut app, &mut local, UserAction::SecretList).await;
+        assert!(app.msg.as_ref().unwrap().error);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn undo_restores_what_the_agent_wrote_and_confirms_a_changed_file() {
+        use agd_proto::effect::{EffectRequest, EffectResponse, FileContent, WriteExpectation};
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut local, ws) = local_with_perms(tmp.path());
+        let link = EffectLink::start(local.perms.as_ref().unwrap());
+        let exec = std::sync::Arc::clone(link.executor());
+        let path = ws.join("doc.txt");
+        let write = |text: &str| EffectRequest::FsWrite {
+            path: path.to_string_lossy().into_owned(),
+            content: FileContent::Utf8(text.into()),
+            create_dirs: false,
+            expect: WriteExpectation::Any,
+            approval: None,
+        };
+        for (i, text) in ["one", "two"].into_iter().enumerate() {
+            let r = exec.handle(i as u64, write(text)).await;
+            assert!(matches!(r, EffectResponse::Written { .. }), "{r:?}");
+        }
+        let mut app = App::new(clock());
+        // Nothing to undo in a fresh journal says so (see below); here: the picker rows.
+        act(
+            &mut app,
+            &mut local,
+            UserAction::LoadChoices(picker::RemoteList::Undo),
+        )
+        .await;
+        assert!(
+            app.choice_cache
+                .get(&picker::RemoteList::Undo)
+                .is_some_and(|c| c.len() == 2)
+        );
+        // /undo restores the last change.
+        act(
+            &mut app,
+            &mut local,
+            UserAction::Undo {
+                target: crate::perms::UndoTarget::Last,
+                force: false,
+            },
+        )
+        .await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one");
+        assert!(
+            app.message_text().unwrap().contains("restored"),
+            "{:?}",
+            app.message_text()
+        );
+        // The file was edited by hand since the entry: confirm first, then restore with force.
+        std::fs::write(&path, "edited by hand, longer").unwrap();
+        act(
+            &mut app,
+            &mut local,
+            UserAction::Undo {
+                target: crate::perms::UndoTarget::Nth(2),
+                force: false,
+            },
+        )
+        .await;
+        let Some(crate::app::Confirm::Undo { id, text }) = app.confirm.clone() else {
+            panic!("a changed file must be confirmed: {:?}", app.message_text())
+        };
+        assert!(text.contains("doc.txt changed since"), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "edited by hand, longer"
+        );
+        app.confirm = None;
+        act(
+            &mut app,
+            &mut local,
+            UserAction::Undo {
+                target: crate::perms::UndoTarget::Id(id),
+                force: true,
+            },
+        )
+        .await;
+        assert!(
+            !path.exists() || std::fs::read_to_string(&path).unwrap() != "edited by hand, longer"
+        );
+        // An empty journal: plain words, and the picker closes with them.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let (mut empty, _) = local_with_perms(tmp2.path());
+        act(
+            &mut app,
+            &mut empty,
+            UserAction::Undo {
+                target: crate::perms::UndoTarget::Last,
+                force: false,
+            },
+        )
+        .await;
+        assert!(
+            app.message_text().unwrap().contains("nothing to undo"),
+            "{:?}",
+            app.message_text()
+        );
+        app.open_picker(commands::PickerSpec {
+            command: "/undo list".into(),
+            choices: commands::Choices::UndoEntries,
+        });
+        act(
+            &mut app,
+            &mut empty,
+            UserAction::LoadChoices(picker::RemoteList::Undo),
+        )
+        .await;
+        assert!(app.picker.is_none());
+        drop(link);
+    }
+
+    #[tokio::test]
+    async fn secret_actions_store_list_and_remove_without_echoing_a_value() {
+        let value = "zq81-plainkey-not-a-known-prefix-77aa";
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut local, _ws) = local_with_perms(tmp.path());
+        let mut app = App::new(clock());
+        act(&mut app, &mut local, UserAction::SecretList).await;
+        assert!(app.message_text().unwrap().contains("no secrets stored"));
+        act(
+            &mut app,
+            &mut local,
+            UserAction::SecretStore {
+                name: "GITHUB_TOKEN".into(),
+                secret: agd_proto::Secret::new(value),
+                description: "GitHub token for gh".into(),
+            },
+        )
+        .await;
+        assert!(app.message_text().unwrap().contains("GITHUB_TOKEN stored"));
+        assert!(!format!("{app:?}").contains(value));
+        // The value is scrubbed from now on, in the engine behind the executor.
+        assert_eq!(
+            local
+                .perms
+                .as_ref()
+                .unwrap()
+                .engine()
+                .lock()
+                .unwrap()
+                .scrub(&format!("x {value} y")),
+            "x [REDACTED] y"
+        );
+        act(&mut app, &mut local, UserAction::SecretList).await;
+        let lines = app.local_lines().join("\n");
+        assert!(
+            lines.contains("GITHUB_TOKEN  GitHub token for gh") && !lines.contains(value),
+            "{lines}"
+        );
+        act(
+            &mut app,
+            &mut local,
+            UserAction::LoadChoices(picker::RemoteList::Secrets),
+        )
+        .await;
+        assert!(app.choice_cache[&picker::RemoteList::Secrets][0].value == "GITHUB_TOKEN");
+        // A value that is refused (too short) is not echoed either.
+        act(
+            &mut app,
+            &mut local,
+            UserAction::SecretStore {
+                name: "SHORT".into(),
+                secret: agd_proto::Secret::new("abc"),
+                description: String::new(),
+            },
+        )
+        .await;
+        assert!(app.msg.as_ref().unwrap().error && !app.message_text().unwrap().contains("abc\""));
+        act(
+            &mut app,
+            &mut local,
+            UserAction::SecretRemove {
+                name: "GITHUB_TOKEN".into(),
+            },
+        )
+        .await;
+        assert!(app.message_text().unwrap().contains("removed"));
+        act(
+            &mut app,
+            &mut local,
+            UserAction::SecretRemove {
+                name: "GITHUB_TOKEN".into(),
+            },
+        )
+        .await;
+        assert!(app.msg.as_ref().unwrap().error);
+    }
+
+    #[test]
+    fn opening_the_engine_migrates_guard_toml_once_and_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg = tmp.path().join("config/golem");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("guard.toml"), "exec = \"ask\"\n").unwrap();
+        let perms = test_perms(tmp.path(), &ws);
+        let notices = perms.take_notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].contains("guard.toml was migrated into permissions.toml"),
+            "{notices:?}"
+        );
+        assert!(perms.take_notices().is_empty(), "said once");
+        assert!(cfg.join("permissions.toml").exists());
+        // The migrated rule is in force: `exec = "ask"` became `ask exec *`.
+        assert_eq!(perms.view().rules.len(), 1);
+        // A second open does not migrate again.
+        drop(perms);
+        let again = test_perms(tmp.path(), &ws);
+        assert!(again.take_notices().is_empty());
+        // And the interface says it on the message line when it opens the engine.
+        let mut app = App::new(clock());
+        let tmp2 = tempfile::tempdir().unwrap();
+        let cfg2 = tmp2.path().join("config/golem");
+        std::fs::create_dir_all(&cfg2).unwrap();
+        std::fs::write(cfg2.join("guard.toml"), "exec = \"ask\"\n").unwrap();
+        let p = test_perms(tmp2.path(), &ws);
+        let notices = p.take_notices();
+        app.flash(notices.join("; "));
+        assert!(app.message_text().unwrap().contains("migrated"));
+    }
+
+    #[test]
+    fn a_broken_permissions_file_is_an_error_and_a_hand_edit_is_reloaded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg = tmp.path().join("config/golem");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("permissions.toml"), "mode = [broken").unwrap();
+        let dirs = engine::Dirs::new(
+            cfg.clone(),
+            tmp.path().join("state/golem"),
+            tmp.path().join("data/golem"),
+        );
+        let opened = Perms::open_in(
+            dirs.clone(),
+            std::sync::Arc::new(agd_effector::Host::probe(&ws).with_host_id("h")),
+        );
+        assert!(opened.is_err(), "never a looser fallback");
+        std::fs::write(cfg.join("permissions.toml"), "mode = \"readonly\"\n").unwrap();
+        let perms = Perms::open_in(
+            dirs,
+            std::sync::Arc::new(agd_effector::Host::probe(&ws).with_host_id("h")),
+        )
+        .unwrap();
+        assert_eq!(perms.status().mode, engine::Mode::Readonly);
+        // A hand edit is picked up at the next look, an invalid one is reported once.
+        std::fs::write(cfg.join("permissions.toml"), "mode = \"auto\"\n# edited\n").unwrap();
+        assert_eq!(perms.view().status.mode, engine::Mode::Auto);
+        std::fs::write(cfg.join("permissions.toml"), "mode = {oops").unwrap();
+        let n = perms.take_notices();
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(perms.take_notices().is_empty());
+        assert_eq!(
+            perms.status().mode,
+            engine::Mode::Auto,
+            "the last good settings stay"
+        );
     }
 }

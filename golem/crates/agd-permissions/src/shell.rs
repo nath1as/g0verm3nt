@@ -30,6 +30,12 @@ pub struct Analysis {
     pub unanalysable: Vec<String>,
     /// Only recognised git commands that need a writable `.git` (at least one of them).
     pub git_writable: bool,
+    /// A recognised git write that is *not* alone: it comes with other commands or redirects
+    /// (`cargo test && git commit -m x`). Such a command is asked about.
+    pub mixed_git_write: bool,
+    /// Every simple command the analyser found (wrappers such as `sudo` and `env` removed,
+    /// whitespace normalised, `sh -c` and `xargs` replaced by what they run), for rule matching.
+    pub commands: Vec<String>,
 }
 
 /// What the analyser needs besides the text.
@@ -636,6 +642,7 @@ struct Analyzer<'a, 'o> {
     unanalysable: Vec<String>,
     kinds: Vec<Kind>,
     file_redirects: bool,
+    commands: Vec<String>,
 }
 
 impl Analyzer<'_, '_> {
@@ -808,11 +815,12 @@ impl Analyzer<'_, '_> {
             Kind::Other
         };
         let mut normalised = format!("{name} {}", texts.join(" "));
+        let mut recursed = false;
 
         match name.as_str() {
-            n if SHELLS.contains(&n) => self.shell(&args, pos, heredocs, depth),
+            n if SHELLS.contains(&n) => recursed = self.shell(&args, pos, heredocs, depth),
             "eval" => self.opaque("eval runs text that is built at run time"),
-            "xargs" => self.xargs(&args, depth),
+            "xargs" => recursed = self.xargs(&args, depth),
             "find" => self.find(&args, depth),
             "rm" => {
                 self.unquoted_expansions("rm", &args);
@@ -848,6 +856,12 @@ impl Analyzer<'_, '_> {
             _ => {}
         }
         let _ = in_sub;
+        if !recursed {
+            let shown = normalised.trim_end().to_string();
+            if !self.commands.contains(&shown) {
+                self.commands.push(shown);
+            }
+        }
         let lowered = normalised.trim_end().to_lowercase();
         for (pattern, reason) in self.opts.patterns {
             if crate::glob::matches(
@@ -874,7 +888,7 @@ impl Analyzer<'_, '_> {
         }
     }
 
-    fn shell(&mut self, args: &[Word], pos: usize, heredocs: &[String], depth: usize) {
+    fn shell(&mut self, args: &[Word], pos: usize, heredocs: &[String], depth: usize) -> bool {
         let mut i = 0;
         let mut command_flag = false;
         let mut stdin_flag = false;
@@ -905,22 +919,25 @@ impl Analyzer<'_, '_> {
                 Some(s) => {
                     let text = s.text.clone();
                     self.script(&text, depth + 1, false);
+                    return true;
                 }
             }
-            return;
+            return false;
         }
         if rest.is_empty() || stdin_flag {
             if !heredocs.is_empty() {
                 for body in heredocs {
                     self.script(body, depth + 1, false);
                 }
+                return true;
             } else if pos > 0 {
                 self.opaque("the command pipes into a shell: the script is not visible");
             }
         }
+        false
     }
 
-    fn xargs(&mut self, args: &[Word], depth: usize) {
+    fn xargs(&mut self, args: &[Word], depth: usize) -> bool {
         let mut i = 0;
         while let Some(a) = args.get(i) {
             let t = a.text.as_str();
@@ -950,7 +967,9 @@ impl Analyzer<'_, '_> {
         let rest = args.get(i..).unwrap_or_default().to_vec();
         if !rest.is_empty() {
             self.simple(rest, 0, &[], depth + 1, true);
+            return true;
         }
+        false
     }
 
     fn find(&mut self, args: &[Word], depth: usize) {
@@ -1113,6 +1132,7 @@ pub fn analyze(command: &str, opts: &AnalyzeOptions<'_>) -> Analysis {
         unanalysable: Vec::new(),
         kinds: Vec::new(),
         file_redirects: false,
+        commands: Vec::new(),
     };
     a.script(command, 0, false);
     let writers = a.kinds.iter().filter(|k| **k == Kind::GitWrite).count();
@@ -1120,8 +1140,11 @@ pub fn analyze(command: &str, opts: &AnalyzeOptions<'_>) -> Analysis {
         .kinds
         .iter()
         .all(|k| matches!(k, Kind::GitWrite | Kind::GitRead | Kind::Companion));
+    let git_writable = writers > 0 && only_git && !a.file_redirects && a.unanalysable.is_empty();
     Analysis {
-        git_writable: writers > 0 && only_git && !a.file_redirects && a.unanalysable.is_empty(),
+        git_writable,
+        mixed_git_write: writers > 0 && !git_writable,
+        commands: a.commands,
         destructive: a.destructive,
         unanalysable: a.unanalysable,
     }

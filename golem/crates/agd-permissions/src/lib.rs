@@ -19,19 +19,27 @@
 //!    Keep it behind a `Mutex`; every method that changes state takes `&mut self`.
 //!    When golem sends `/approve`, call [`Engine::remember_approval`] with the id, category and
 //!    the target exactly as displayed.
-//! 2. For each `EffectRequest`: `let d = engine.decide(&req)`. (A command that wants secrets:
-//!    `engine.decide_op(&Operation::from_request(&req).with_secrets(names))`.) The call consumes
-//!    the approval or "yes once" an `Allow` relied on and writes the audit line.
+//! 2. For each `EffectRequest`: `let d = engine.decide_for(op_id, &req)`. (A command that wants
+//!    secrets: `engine.decide_op_for(op_id, &Operation::from_request(&req).with_secrets(names))`.)
+//!    The call first reloads `permissions.toml` / `secrets.toml` if they changed on disk (a file
+//!    that became invalid keeps the last good settings; the one error is in
+//!    [`Engine::take_reload_errors`]), consumes the approval or "yes once" an `Allow` relied on
+//!    and writes the audit line. An `Ask` is registered in the engine under a question id.
 //! 3. Act on the [`Decision`]:
 //!    * [`Decision::Deny`]: return `EffectResponse::Error { code: DeniedByGuard, message: reason }`.
 //!      Nothing is run, no approval or answer can unlock it.
 //!    * [`Decision::Ask`]: show the [`Question`] (`operation`, `subject`, `why`, and
 //!      `offered.answers()` with the exact rule each "always"/"never" creates in
-//!      `offered.always_here`, `always_everywhere`, `never`). Pass the user's [`Answer`] to
-//!      [`Engine::apply_answer`], which returns the config change it made (already persisted;
-//!      show `summary`) and the *next* decision: act on that one, which may be another `Ask`
-//!      (a secret asked about after the command). With no terminal, treat an `Ask` as `Deny`.
-//!    * [`Decision::Allow`]: `engine.prepare(&req, &allowed).run(&host, op_id).await`. For a
+//!      `offered.always_here`, `always_everywhere`, `never`). Pass the question's `id` and the
+//!      user's [`Answer`] to [`Engine::apply_answer`] (the engine looks the question up: a
+//!      forged question cannot be handed in; an unanswered one expires after
+//!      [`QUESTION_TTL`] and is dropped by [`Engine::cancel_owner`] when the operation is
+//!      cancelled). It returns the config change it made (already persisted; show `summary`)
+//!      and the *next* decision: act on that one, which may be another `Ask` (a secret asked
+//!      about after the command). With no terminal, treat an `Ask` as `Deny`
+//!      ([`Engine::forget_question`]).
+//!    * [`Decision::Allow`]: `engine.prepare(&req, &allowed).run(&host, op_id).await` (or
+//!      `run_on(&dyn Hands, op_id)` over your own [`Hands`]). For a
 //!      command, [`Allowed::plan`] says how it runs ([`ExecPlan`]: confinement, read-only
 //!      workspace, `.git` writable or not, home hidden, extras, secrets), and `run` applies the
 //!      plan, not the request's own sandbox fields, through `Host::execute_planned`; it injects the
@@ -44,7 +52,9 @@
 //!    [`Engine::recent_decisions`], and `set_mode` / `add_rule` / `edit_rule` / `delete_rule` /
 //!    [`Engine::undo_config`] (each returns the [`ConfigChange`] it persisted). Dangerzone is
 //!    deliberate: check [`dangerzone_confirmed`] before `set_mode(.., Mode::Dangerzone)`.
-//!    `/undo`: [`Engine::journal`] (`list`, `restore`, `restore_last`). `/secret`:
+//!    `/undo`: [`Engine::journal`] (`list`, `drift` to ask before restoring a file that changed
+//!    since, `restore`, `restore_last`; a restore journals the state it replaces first, so undo
+//!    is undoable). `/secret`:
 //!    [`Engine::add_secret`], [`Engine::remove_secret`], [`Engine::list_secrets`] (names and
 //!    descriptions only; this list may go to the mind). A local daemon asks
 //!    [`Engine::provider_key`] for a provider-marked secret.
@@ -61,7 +71,12 @@
 //! environment and a working directory outside the workspace (always asked on their own terms,
 //! never unlocked by an approval or an allow rule) -> folder rules (nearest first) -> system rules
 //! -> the mode. Within a scope the most specific match wins; `ask` beats `allow` on a tie. An
-//! approval golem sent unlocks exactly its own target once. Without a working sandbox every command
+//! approval golem sent unlocks exactly its own target once. Rules are matched against the whole
+//! command text and against every simple command the analyser extracts (wrappers such as `sudo`
+//! and `env` removed, `sh -c` opened): a `deny` or `ask` rule matching any of them applies; an
+//! `allow` rule counts when it matches the whole text (exactly, or `*`) or every simple command
+//! is covered by allow rules; a command that cannot be analysed is never allowed by a rule
+//! narrower than `*`. A recognised git write together with other commands asks. Without a working sandbox every command
 //! is asked about in `readonly` and `auto`. In `dangerzone` everything is allowed and secrets are
 //! automatic, `deny` rules still apply, and golem's own configuration directory, the journal and
 //! the secrets file stay out of the mind's reach (writes; reads of the secrets file).

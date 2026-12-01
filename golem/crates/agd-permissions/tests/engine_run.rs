@@ -86,17 +86,31 @@ async fn auto_mode_writes_files_not_git_and_recognised_git_commands_can() {
     assert_eq!(code, Some(0), "{err}");
     let log = git(&["log", "--oneline"]).unwrap();
     assert!(String::from_utf8_lossy(&log.stdout).contains("first"));
-    // A mixed command keeps .git read-only.
-    let (code, _, _) = out(&run(
-        &mut e,
-        &host,
-        &bash(
-            &fx,
-            "touch g.txt && git add -A && git commit -qm second && sh -c true",
-        ),
-    )
-    .await);
-    assert_ne!(code, Some(0));
+    // A mixed command is asked about (it used to fail on the read-only .git); yes runs it with
+    // .git writable.
+    let req = bash(
+        &fx,
+        "touch g.txt && git add -A && git commit -qm second && sh -c true",
+    );
+    let Decision::Ask(q) = e.decide(&req) else {
+        panic!("a mixed git write must ask")
+    };
+    assert!(
+        q.why
+            .contains("writes git history together with other commands")
+    );
+    assert!(q.plan.as_ref().unwrap().git_writable);
+    let (_, d) = e
+        .apply_answer(q.id, agd_permissions::Answer::YesOnce)
+        .unwrap();
+    let Decision::Allow(a) = d else {
+        panic!("{d:?}")
+    };
+    let resp = e.prepare(&req, &a).run(&host, 2).await;
+    let (code, _, err) = out(&resp);
+    assert_eq!(code, Some(0), "{err}");
+    let log = git(&["log", "--oneline"]).unwrap();
+    assert!(String::from_utf8_lossy(&log.stdout).contains("second"));
 }
 
 #[tokio::test]
@@ -214,6 +228,8 @@ async fn confined_net_plan_runs_with_network_interfaces() {
         rules: vec![
             Rule::new(Action::Exec, "tail*", RuleDecision::Allow)
                 .with_sandbox(SandboxKind::ConfinedNet),
+            Rule::new(Action::Exec, "wc*", RuleDecision::Allow)
+                .with_sandbox(SandboxKind::ConfinedNet),
         ],
         ..Config::default()
     });
@@ -264,7 +280,14 @@ async fn writes_are_journalled_before_they_happen_and_undo_restores_them() {
     assert!(!list[1].existed && list[0].existed);
     e.journal().restore_last().unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "one");
+    // Undo is undoable: the next restore puts "two" back, and the one after goes to "one" again.
     e.journal().restore_last().unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+    e.journal().restore_last().unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "one");
+    let first = e.journal().list().unwrap().pop().unwrap();
+    assert!(!first.existed);
+    e.journal().restore(first.id).unwrap();
     assert!(!path.exists());
 }
 
@@ -312,5 +335,32 @@ async fn search_hits_in_protected_files_are_dropped() {
             .iter()
             .any(|p| p.contains(".ssh") || p.ends_with(".env") || p.contains("secrets.toml")),
         "{files:?}"
+    );
+}
+
+#[tokio::test]
+async fn output_cut_by_the_size_cap_loses_a_trailing_secret_fragment() {
+    let fx = fixture();
+    let Some(host) = host_for(&fx) else { return };
+    let value = "capcut-secret-value-0123456789";
+    let mut e = fx.engine(mode_cfg(Mode::Dangerzone));
+    e.add_secret("CAP_KEY", value, "", None).unwrap();
+    // 12 bytes of padding, then the secret; the cap falls 9 bytes into the secret.
+    let mut req = bash(&fx, &format!("printf 'xxxxxxxxxxx '; printf %s '{value}'"));
+    if let EffectRequest::Exec {
+        max_output_bytes, ..
+    } = &mut req
+    {
+        *max_output_bytes = 12 + 9;
+    }
+    let resp = run(&mut e, &host, &req).await;
+    let EffectResponse::Exec { truncated, .. } = &resp else {
+        panic!("{resp:?}")
+    };
+    assert!(*truncated, "the cap must have cut the output");
+    let (_, stdout, _) = out(&resp);
+    assert_eq!(
+        stdout, "xxxxxxxxxxx ",
+        "no prefix of the secret is left: {stdout:?}"
     );
 }

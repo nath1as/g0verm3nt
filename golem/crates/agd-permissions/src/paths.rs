@@ -301,6 +301,14 @@ pub fn display_command(argv: &[String]) -> String {
     }
 }
 
+/// The argv as one line (every word quoted when needed), also for a `sh -c` command.
+pub fn argv_text(argv: &[String]) -> String {
+    argv.iter()
+        .map(|a| quote_word(a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Shell-quotes a word only when it needs it.
 pub fn quote_word(word: &str) -> String {
     if !word.is_empty()

@@ -223,7 +223,7 @@ fn activity_line_says_what_is_happening() {
         subject: "x".into(),
         why: "y".into(),
         taint: agd_proto::TaintLevel::TrustedUser,
-        can_always: false,
+        answers: Vec::new(),
         guard: false,
     });
     assert!(r.screen(100, 30).contains("Waiting for approval…"));
@@ -286,7 +286,7 @@ fn approval_box_at_both_sizes() {
             subject: "cargo publish".into(),
             why: "the command runs without a sandbox".into(),
             taint: agd_proto::TaintLevel::UntrustedExternal,
-            can_always: true,
+            answers: golem::app::sample_answers(),
             guard: true,
         });
         r.keys("ga");
@@ -297,9 +297,11 @@ fn approval_box_at_both_sizes() {
             "run command",
             "cargo publish",
             "why: the command runs without a sandbox",
-            "y yes",
-            "A yes, always for this command",
+            "y yes once",
+            "a always here",
+            "A always everywhere",
             "n no",
+            "N never",
             "untrusted external",
         ] {
             assert!(s.contains(needle), "{w}x{h} {needle}:\n{s}");
@@ -474,7 +476,7 @@ fn narrow_and_tiny_terminals_never_panic() {
                 subject: "x".repeat(300),
                 why: "y".into(),
                 taint: agd_proto::TaintLevel::LocalRepo,
-                can_always: true,
+                answers: golem::app::sample_answers(),
                 guard: true,
             });
             r.keys("g?");
@@ -504,7 +506,7 @@ fn no_color_removes_every_colour_and_ascii_removes_every_fancy_glyph() {
             subject: "ls".into(),
             why: "y".into(),
             taint: agd_proto::TaintLevel::LocalRepo,
-            can_always: true,
+            answers: golem::app::sample_answers(),
             guard: true,
         });
         r.app.now = r.now;

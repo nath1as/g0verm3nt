@@ -16,14 +16,16 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::agatho::{self, AgathoState, AgathoView};
 use crate::commands;
-use crate::guard::{self, Question};
 use crate::input::InputBuf;
 use crate::keymap::{self, Act, Key, Lookup, Scope};
+use crate::permissions::{PermData, PermStatus, PermView};
 use crate::picker::{Choice, Picker, RemoteList};
 use crate::theme::Theme;
 use crate::transcript::{Anchor, Transcript};
-use crate::tui::{SecretEntry, UserAction};
+use crate::tui::{SecretEntry, SecretPurpose, SecretStage, UserAction};
 use crate::vim::{self, Pos, VKey, VKind, VMode, Vim, Window};
+use agd_permissions::paths::sanitize;
+use agd_permissions::{Answer, Question};
 
 mod vimwin;
 pub use vimwin::TWin;
@@ -51,6 +53,8 @@ pub enum Mode {
     Command,
     Search,
     Secret,
+    /// A confirmation prompt (dangerzone, undoing a file that changed).
+    Confirm,
 }
 
 impl Mode {
@@ -65,6 +69,7 @@ impl Mode {
             Mode::Command => "COMMAND",
             Mode::Search => "SEARCH",
             Mode::Secret => "SECRET",
+            Mode::Confirm => "CONFIRM",
         }
     }
 
@@ -113,6 +118,86 @@ pub enum Action {
     Suspend,
 }
 
+/// The five answers of this machine's own questions (the engine offers some of them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardAnswer {
+    /// `y`
+    Once,
+    /// `a`: a rule for this folder
+    Here,
+    /// `A`: a system rule
+    Everywhere,
+    /// `n`
+    No,
+    /// `N`: a deny rule
+    Never,
+}
+
+impl GuardAnswer {
+    pub fn key(self) -> char {
+        match self {
+            GuardAnswer::Once => 'y',
+            GuardAnswer::Here => 'a',
+            GuardAnswer::Everywhere => 'A',
+            GuardAnswer::No => 'n',
+            GuardAnswer::Never => 'N',
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GuardAnswer::Once => "yes once",
+            GuardAnswer::Here => "always here",
+            GuardAnswer::Everywhere => "always everywhere",
+            GuardAnswer::No => "no",
+            GuardAnswer::Never => "never",
+        }
+    }
+
+    /// Whether the answer creates a rule (the box shows it before it is applied).
+    pub fn makes_rule(self) -> bool {
+        matches!(
+            self,
+            GuardAnswer::Here | GuardAnswer::Everywhere | GuardAnswer::Never
+        )
+    }
+}
+
+/// An answer the engine offers for a question, with the exact rule it creates (if any).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardChoice {
+    pub answer: GuardAnswer,
+    /// The rule in words (`allow exec "cargo test" sandbox=confined · in ~/proj`).
+    pub rule: Option<String>,
+}
+
+/// The five answers with sample rules, for tests and snapshots of the approval box.
+pub fn sample_answers() -> Vec<GuardChoice> {
+    let rule = |r: &str| Some(r.to_string());
+    vec![
+        GuardChoice {
+            answer: GuardAnswer::Once,
+            rule: None,
+        },
+        GuardChoice {
+            answer: GuardAnswer::Here,
+            rule: rule("allow exec \"make\" sandbox=confined · in ~/proj"),
+        },
+        GuardChoice {
+            answer: GuardAnswer::Everywhere,
+            rule: rule("allow exec \"make\" sandbox=confined · everywhere"),
+        },
+        GuardChoice {
+            answer: GuardAnswer::No,
+            rule: None,
+        },
+        GuardChoice {
+            answer: GuardAnswer::Never,
+            rule: rule("deny exec \"make\" · everywhere"),
+        },
+    ]
+}
+
 /// A question waiting for the user: a daemon approval or this machine's own guard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Approval {
@@ -123,10 +208,27 @@ pub struct Approval {
     pub subject: String,
     pub why: String,
     pub taint: TaintLevel,
-    /// Whether `A` (always) is offered.
-    pub can_always: bool,
+    /// The answers this machine's engine offers (empty for a daemon approval, which has `y` and
+    /// `n`).
+    pub answers: Vec<GuardChoice>,
     /// From golem's own guard (answered locally) rather than the daemon.
     pub guard: bool,
+}
+
+impl Approval {
+    /// The offered choice for `answer`.
+    pub fn choice(&self, answer: GuardAnswer) -> Option<&GuardChoice> {
+        self.answers.iter().find(|c| c.answer == answer)
+    }
+
+    /// Whether `answer` can be given to this approval.
+    pub fn offers(&self, answer: GuardAnswer) -> bool {
+        if self.guard {
+            self.choice(answer).is_some()
+        } else {
+            matches!(answer, GuardAnswer::Once | GuardAnswer::No)
+        }
+    }
 }
 
 fn category_text(c: ActionCategory) -> &'static str {
@@ -150,22 +252,54 @@ impl Approval {
         Self {
             id: p.id.clone(),
             operation: category_text(p.category).to_string(),
-            subject: guard::sanitize(&p.target),
-            why: guard::sanitize(&p.reason),
+            subject: sanitize(&p.target),
+            why: sanitize(&p.reason),
             taint: p.taint,
-            can_always: false,
+            answers: Vec::new(),
             guard: false,
         }
     }
 
     pub fn from_guard(id: String, q: &Question) -> Self {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let rule_text = |r: &Option<agd_permissions::Rule>| {
+            r.as_ref()
+                .map(|r| crate::permissions::rule_line(r, home.as_deref()))
+        };
+        let o = &q.offered;
+        let answers = o
+            .answers()
+            .into_iter()
+            .map(|a| match a {
+                Answer::YesOnce => GuardChoice {
+                    answer: GuardAnswer::Once,
+                    rule: None,
+                },
+                Answer::AlwaysHere => GuardChoice {
+                    answer: GuardAnswer::Here,
+                    rule: rule_text(&o.always_here),
+                },
+                Answer::AlwaysEverywhere => GuardChoice {
+                    answer: GuardAnswer::Everywhere,
+                    rule: rule_text(&o.always_everywhere),
+                },
+                Answer::No => GuardChoice {
+                    answer: GuardAnswer::No,
+                    rule: None,
+                },
+                Answer::Never => GuardChoice {
+                    answer: GuardAnswer::Never,
+                    rule: rule_text(&o.never),
+                },
+            })
+            .collect();
         Self {
             id,
-            operation: guard::sanitize(&q.operation),
-            subject: guard::sanitize(&q.subject),
-            why: guard::sanitize(&q.why),
+            operation: sanitize(&q.operation),
+            subject: sanitize(&q.subject),
+            why: sanitize(&q.why),
             taint: TaintLevel::TrustedUser,
-            can_always: q.always.is_some(),
+            answers,
             guard: true,
         }
     }
@@ -182,7 +316,29 @@ pub enum Overlay {
     Registers,
     /// `/agatho`: the measured, estimated and verified figures (state in [`App::agatho`]).
     Agatho,
+    /// `/permissions`: the mode in force, the rules and the last decisions (state in
+    /// [`App::perm`]).
+    Permissions,
 }
+
+/// A prompt that must be answered at the keyboard, in its own window: nothing but the keys typed
+/// there can advance it (not a command argument, not a paste).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Confirm {
+    /// Turning on dangerzone: the word `dangerzone` typed once for a folder, twice for the
+    /// system.
+    Danger {
+        system: bool,
+        /// The words accepted so far.
+        typed: Vec<String>,
+        buffer: String,
+    },
+    /// Restoring a file that changed since golem wrote it: `y` restores, anything else cancels.
+    Undo { id: u64, text: String },
+}
+
+/// The word that turns dangerzone on.
+pub const DANGER_WORD: &str = "dangerzone";
 
 #[derive(Debug, Clone)]
 pub struct Message {
@@ -304,6 +460,16 @@ pub struct App {
     pub input: InputBuf,
     pub cmdline: InputBuf,
     pub secret: Option<SecretEntry>,
+    /// An open confirmation prompt (dangerzone, an undo that needs a yes).
+    pub confirm: Option<Confirm>,
+    /// The `/permissions` overlay's state (set while [`Overlay::Permissions`] is open).
+    pub perm: Option<PermView>,
+    /// The mode in force for golem's workspace, for the status line (`None`: no engine).
+    pub perms_status: Option<PermStatus>,
+    /// An `a` / `A` / `N` answer shown but not yet applied: pressing the same key again applies
+    /// it. The box shows the exact rule meanwhile.
+    pub armed: Option<(String, GuardAnswer)>,
+    pub(crate) armed_before: Option<(String, GuardAnswer)>,
     /// An open picker: a command run without its argument, listing the choices.
     pub picker: Option<Picker>,
     /// The last list fetched from the daemon for each remote source (completion uses it).
@@ -372,6 +538,11 @@ impl App {
             input: InputBuf::new(),
             cmdline: InputBuf::new(),
             secret: None,
+            confirm: None,
+            perm: None,
+            perms_status: None,
+            armed: None,
+            armed_before: None,
             picker: None,
             choice_cache: HashMap::new(),
             history: Vec::new(),
@@ -409,6 +580,8 @@ impl App {
     pub fn current_mode(&self) -> Mode {
         if self.secret.is_some() {
             Mode::Secret
+        } else if self.confirm.is_some() {
+            Mode::Confirm
         } else {
             self.mode
         }
@@ -585,6 +758,16 @@ impl App {
             UiEffect::BeginSecretEntry(provider) => {
                 self.secret = Some(SecretEntry::new(provider));
             }
+            UiEffect::BeginNamedSecret(name) => {
+                self.secret = Some(SecretEntry::named(name));
+            }
+            UiEffect::BeginDangerzone { system } => {
+                self.confirm = Some(Confirm::Danger {
+                    system,
+                    typed: Vec::new(),
+                    buffer: String::new(),
+                });
+            }
         }
     }
 
@@ -603,6 +786,7 @@ impl App {
             // the previous one cannot answer it.
             self.approval_guard_until = cur.as_ref().map(|_| self.now + APPROVAL_GUARD);
             self.approval_focus = cur;
+            self.armed = None;
         }
         if self.approvals.is_empty() && matches!(self.overlay, Some(Overlay::Approval(_))) {
             self.overlay = None;
@@ -647,16 +831,37 @@ impl App {
 
     /// Approve by id, removing it from the list.
     pub fn approve_now(&mut self, id: &str) -> Option<UserAction> {
+        self.answer_approval(id, GuardAnswer::Once)
+    }
+
+    /// Answer approval `id` and remove it from the list. `None` when there is no such approval
+    /// or it does not offer `answer`.
+    pub fn answer_approval(&mut self, id: &str, answer: GuardAnswer) -> Option<UserAction> {
         let idx = self.approvals.iter().position(|a| a.id == id)?;
+        if !self.approvals[idx].offers(answer) {
+            return None;
+        }
         let removed = self.approvals.remove(idx);
+        self.armed = None;
         self.refocus();
-        Some(UserAction::ApproveNow { id: removed.id })
+        let id = removed.id;
+        Some(match answer {
+            GuardAnswer::Once => UserAction::ApproveNow { id },
+            GuardAnswer::Here => UserAction::ApproveAlways { id },
+            GuardAnswer::Everywhere => UserAction::ApproveEverywhere { id },
+            GuardAnswer::No => UserAction::DenyNow {
+                id,
+                note: "denied by user".to_string(),
+            },
+            GuardAnswer::Never => UserAction::DenyNever { id },
+        })
     }
 
     /// Deny by id with a note routed back to the model.
     pub fn deny_now_with_note(&mut self, id: &str, note: impl Into<String>) -> Option<UserAction> {
         let idx = self.approvals.iter().position(|a| a.id == id)?;
         let removed = self.approvals.remove(idx);
+        self.armed = None;
         self.refocus();
         Some(UserAction::DenyNow {
             id: removed.id,
@@ -666,8 +871,16 @@ impl App {
 
     fn approval_act(&mut self, act: Act, now: Instant) -> Option<Vec<Action>> {
         let cur = self.current_approval()?.clone();
+        let answer = match act {
+            Act::Yes => Some(GuardAnswer::Once),
+            Act::AlwaysHere => Some(GuardAnswer::Here),
+            Act::AlwaysEverywhere => Some(GuardAnswer::Everywhere),
+            Act::No => Some(GuardAnswer::No),
+            Act::Never => Some(GuardAnswer::Never),
+            _ => None,
+        };
         let available = match act {
-            Act::Always => cur.can_always,
+            _ if answer.is_some() => cur.offers(answer?),
             Act::OpenFull => self.approval_truncated(),
             Act::NextApproval | Act::PrevApproval => self.approvals.len() > 1,
             _ => true,
@@ -679,14 +892,19 @@ impl App {
             return Some(Vec::new());
         }
         let out = match act {
-            Act::Yes => self.approve_now(&cur.id).map(Action::User),
-            Act::Always => self.approve_now(&cur.id).map(|a| match a {
-                UserAction::ApproveNow { id } => Action::User(UserAction::ApproveAlways { id }),
-                other => Action::User(other),
-            }),
-            Act::No => self
-                .deny_now_with_note(&cur.id, "denied by user")
+            Act::Yes | Act::No => answer
+                .and_then(|a| self.answer_approval(&cur.id, a))
                 .map(Action::User),
+            Act::AlwaysHere | Act::AlwaysEverywhere | Act::Never => {
+                let a = answer?;
+                // A rule is created only by the second press: the first shows it.
+                if self.armed_before == Some((cur.id.clone(), a)) {
+                    self.answer_approval(&cur.id, a).map(Action::User)
+                } else {
+                    self.armed = Some((cur.id.clone(), a));
+                    None
+                }
+            }
             Act::OpenFull => {
                 self.overlay = Some(Overlay::Approval(cur.id.clone()));
                 self.overlay_scroll = 0;
@@ -912,10 +1130,21 @@ impl App {
     /// A pasted text: inserted into the active line, never submitted.
     pub fn on_paste(&mut self, text: &str, now: Instant) -> Vec<Action> {
         self.now = now;
+        if self.confirm.is_some() {
+            // A confirmation is typed, key by key: a paste (of any length) never confirms.
+            self.flash_error("a paste cannot confirm: type it");
+            return Vec::new();
+        }
         if let Some(entry) = self.secret.as_mut() {
             for ch in text.chars() {
                 entry.push(ch);
             }
+            return Vec::new();
+        }
+        if let Some(buf) = self.perm.as_mut().and_then(|p| p.field.as_mut())
+            && self.overlay == Some(Overlay::Permissions)
+        {
+            buf.insert_str(&text.replace('\n', " "));
             return Vec::new();
         }
         match self.mode {
@@ -958,6 +1187,10 @@ impl App {
             // Masked entry is outside Vim: no commands, no registers, nothing but its own keys.
             return self.secret_key(key, ev);
         }
+        if self.confirm.is_some() {
+            // A confirmation prompt is outside Vim too: only the keys typed here advance it.
+            return self.confirm_key(key, ev);
+        }
         if key.code == KeyCode::Char('z') && key.mods == KeyModifiers::CONTROL {
             return vec![Action::Suspend];
         }
@@ -977,7 +1210,7 @@ impl App {
                 self.normal_key(key, armed)
             }
             Mode::Command | Mode::Search => self.line_key(key, ev),
-            Mode::Secret => Vec::new(),
+            Mode::Secret | Mode::Confirm => Vec::new(),
         }
     }
 
@@ -1013,6 +1246,7 @@ impl App {
     // ---- overlays
 
     fn close_overlay(&mut self) {
+        self.perm = None;
         self.overlay = None;
         self.overlay_scroll = 0;
         self.overlay_g = false;
@@ -1020,6 +1254,9 @@ impl App {
     }
 
     fn overlay_key(&mut self, key: Key) -> Vec<Action> {
+        if self.overlay == Some(Overlay::Permissions) && self.perm.is_some() {
+            return self.perm_key(key);
+        }
         let page = self.geom.height.saturating_sub(6).max(1);
         let half = (page / 2).max(1);
         let seq: Vec<Key> = if self.overlay_g {
@@ -1135,15 +1372,34 @@ impl App {
                 let Some(mut entry) = self.secret.take() else {
                     return Vec::new();
                 };
-                let provider = entry.provider().to_string();
-                match entry.take_secret() {
-                    Some(secret) => {
-                        return vec![Action::User(UserAction::SetProviderKey {
-                            provider,
-                            secret,
-                        })];
+                let name = entry.provider().to_string();
+                match (entry.purpose(), entry.stage()) {
+                    (SecretPurpose::ProviderKey, _) => match entry.take_secret() {
+                        Some(secret) => {
+                            return vec![Action::User(UserAction::SetProviderKey {
+                                provider: name,
+                                secret,
+                            })];
+                        }
+                        None => self.flash(format!("{name}: no key entered, cancelled")),
+                    },
+                    (SecretPurpose::Named, SecretStage::Value) => {
+                        if entry.hold_value() {
+                            // On to the optional description; the value is held, not shown.
+                            self.secret = Some(entry);
+                        } else {
+                            self.flash(format!("{name}: no value entered, cancelled"));
+                        }
                     }
-                    None => self.flash(format!("{provider}: no key entered, cancelled")),
+                    (SecretPurpose::Named, SecretStage::Description) => {
+                        if let Some((secret, description)) = entry.take_named() {
+                            return vec![Action::User(UserAction::SecretStore {
+                                name,
+                                secret,
+                                description: description.trim().to_string(),
+                            })];
+                        }
+                    }
                 }
             }
             Lookup::Act(Act::CancelSecret) => {
@@ -1168,6 +1424,302 @@ impl App {
                     e.push(c);
                 }
             }
+        }
+        Vec::new()
+    }
+
+    // ---- confirmation prompts
+
+    fn confirm_key(&mut self, key: Key, ev: KeyEvent) -> Vec<Action> {
+        let Some(confirm) = self.confirm.take() else {
+            return Vec::new();
+        };
+        let cancel = matches!(
+            keymap::lookup(Scope::Confirm, &[key]),
+            Lookup::Act(Act::CancelSecret)
+        );
+        match confirm {
+            Confirm::Danger {
+                system,
+                mut typed,
+                mut buffer,
+            } => {
+                if cancel {
+                    self.flash("dangerzone cancelled: nothing changed");
+                    return Vec::new();
+                }
+                match keymap::lookup(Scope::Confirm, &[key]) {
+                    Lookup::Act(Act::Submit) => {
+                        if buffer == DANGER_WORD {
+                            typed.push(std::mem::take(&mut buffer));
+                            let needed = if system { 2 } else { 1 };
+                            if typed.len() >= needed {
+                                return vec![Action::User(UserAction::PermSetMode {
+                                    mode: agd_permissions::Mode::Dangerzone,
+                                    system,
+                                    typed,
+                                })];
+                            }
+                        } else {
+                            self.flash_error(format!(
+                                "that was not the word {DANGER_WORD}: dangerzone was not turned on"
+                            ));
+                            return Vec::new();
+                        }
+                    }
+                    Lookup::Act(Act::Backspace) => {
+                        buffer.pop();
+                    }
+                    _ => {
+                        if let KeyCode::Char(c) = ev.code
+                            && !ev.modifiers.contains(KeyModifiers::CONTROL)
+                            && !ev.modifiers.contains(KeyModifiers::ALT)
+                            && !c.is_control()
+                        {
+                            buffer.push(c);
+                        }
+                    }
+                }
+                self.confirm = Some(Confirm::Danger {
+                    system,
+                    typed,
+                    buffer,
+                });
+                Vec::new()
+            }
+            Confirm::Undo { id, text } => match key.code {
+                KeyCode::Char('y') if key.mods.is_empty() => {
+                    vec![Action::User(UserAction::Undo {
+                        target: crate::perms::UndoTarget::Id(id),
+                        force: true,
+                    })]
+                }
+                _ => {
+                    let _ = text;
+                    self.flash("undo cancelled: the file was left as it is");
+                    Vec::new()
+                }
+            },
+        }
+    }
+
+    /// The file `/undo` is about changed since golem wrote it: ask before restoring over it.
+    pub fn confirm_undo(&mut self, id: u64, text: String) {
+        self.confirm = Some(Confirm::Undo { id, text });
+    }
+
+    // ---- /permissions
+
+    /// The engine's data for the overlay arrived: open it, or refresh it after a change.
+    pub fn perm_loaded(&mut self, data: PermData) {
+        self.perms_status = Some(data.status);
+        match self.perm.as_mut() {
+            Some(view) if self.overlay == Some(Overlay::Permissions) => view.set_data(data),
+            _ => {
+                self.perm = Some(PermView::new(data));
+                self.overlay = Some(Overlay::Permissions);
+                self.overlay_scroll = 0;
+                self.overlay_g = false;
+            }
+        }
+    }
+
+    /// The data changed (a rule, the mode): refresh the overlay if it is open, and the status
+    /// line.
+    pub fn perm_refresh(&mut self, data: PermData) {
+        self.perms_status = Some(data.status);
+        if self.overlay == Some(Overlay::Permissions)
+            && let Some(view) = self.perm.as_mut()
+        {
+            view.set_data(data);
+        }
+    }
+
+    /// The audit log arrived (`l`).
+    pub fn perm_log_loaded(&mut self, rows: Vec<crate::permissions::DecisionRow>) {
+        if let Some(view) = self.perm.as_mut() {
+            view.log = Some(rows);
+            self.overlay_scroll = 0;
+        }
+    }
+
+    /// The status line follows the mode in force.
+    pub fn set_perms_status(&mut self, status: PermStatus) {
+        self.perms_status = Some(status);
+    }
+
+    /// Starts the guided rule flow: a new rule (the action picker comes first) or the edit of
+    /// the selected one (the match field comes first).
+    fn perm_begin(&mut self, edit: bool) -> Vec<Action> {
+        let Some(view) = self.perm.as_mut() else {
+            return Vec::new();
+        };
+        view.draft = crate::permissions::RuleDraft::default();
+        if edit {
+            let Some(row) = view.selected_rule().cloned() else {
+                self.flash("no rule selected");
+                return Vec::new();
+            };
+            view.draft.edit = Some(row.index);
+            view.draft.action = Some(row.rule.action);
+            view.draft.base = Some(row.rule.clone());
+            let mut buf = InputBuf::new();
+            buf.set(row.rule.pattern.as_deref().unwrap_or(""));
+            view.field = Some(buf);
+            return Vec::new();
+        }
+        self.open_perm_picker(
+            "/permissions pick-action",
+            crate::permissions::ACTION_CHOICES,
+        )
+    }
+
+    /// Opens a static picker of the guided flow.
+    pub fn open_perm_picker(
+        &mut self,
+        command: &str,
+        list: &'static [(&'static str, &'static str)],
+    ) -> Vec<Action> {
+        self.open_picker(commands::PickerSpec {
+            command: command.to_string(),
+            choices: commands::Choices::Static(list),
+        })
+        .map(|a| vec![Action::User(a)])
+        .unwrap_or_default()
+    }
+
+    /// The match field of the guided flow, after the action was chosen.
+    pub fn perm_open_field(&mut self, action: agd_permissions::Action) -> bool {
+        let Some(view) = self.perm.as_mut() else {
+            return false;
+        };
+        view.draft.action = Some(action);
+        view.field = Some(InputBuf::new());
+        true
+    }
+
+    fn perm_field_key(&mut self, key: Key) -> Vec<Action> {
+        let Some(view) = self.perm.as_mut() else {
+            return Vec::new();
+        };
+        let Some(buf) = view.field.as_mut() else {
+            return Vec::new();
+        };
+        match key.code {
+            KeyCode::Esc => {
+                view.field = None;
+                view.draft = crate::permissions::RuleDraft::default();
+                self.flash("rule cancelled");
+            }
+            KeyCode::Enter => {
+                let text = buf.text().trim().to_string();
+                let network = view.draft.action == Some(agd_permissions::Action::Network);
+                if text.is_empty() && !network {
+                    self.flash_error("a rule needs a match (esc cancels)");
+                    return Vec::new();
+                }
+                view.draft.pattern = (!text.is_empty()).then_some(text);
+                view.field = None;
+                return self.open_perm_picker(
+                    "/permissions pick-decision",
+                    crate::permissions::DECISION_CHOICES,
+                );
+            }
+            KeyCode::Backspace => {
+                buf.backspace();
+            }
+            KeyCode::Left => buf.left(),
+            KeyCode::Right => buf.right(),
+            KeyCode::Char('u') if key.mods == KeyModifiers::CONTROL => buf.clear(),
+            KeyCode::Char(c)
+                if !key.mods.contains(KeyModifiers::CONTROL)
+                    && !key.mods.contains(KeyModifiers::ALT)
+                    && !c.is_control() =>
+            {
+                buf.insert_char(c);
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn perm_key(&mut self, key: Key) -> Vec<Action> {
+        if self.perm.as_ref().is_some_and(|v| v.field.is_some()) {
+            return self.perm_field_key(key);
+        }
+        let page = self.geom.height.saturating_sub(6).max(1);
+        if self.perm.as_ref().is_some_and(|v| v.log.is_some()) {
+            match (key.code, key.mods.is_empty()) {
+                (KeyCode::Char('q' | 'l') | KeyCode::Esc, _) => {
+                    if let Some(v) = self.perm.as_mut() {
+                        v.log = None;
+                    }
+                    self.overlay_scroll = 0;
+                }
+                (KeyCode::Char('j') | KeyCode::Down, _) => self.overlay_scroll += 1,
+                (KeyCode::Char('k') | KeyCode::Up, _) => {
+                    self.overlay_scroll = self.overlay_scroll.saturating_sub(1)
+                }
+                (KeyCode::Char('d'), false) | (KeyCode::PageDown, _) => self.overlay_scroll += page,
+                (KeyCode::Char('u'), false) | (KeyCode::PageUp, _) => {
+                    self.overlay_scroll = self.overlay_scroll.saturating_sub(page)
+                }
+                (KeyCode::Char('G'), _) => self.overlay_scroll = usize::MAX / 2,
+                (KeyCode::Char('g'), _) => self.overlay_scroll = 0,
+                _ => {}
+            }
+            return Vec::new();
+        }
+        let Some(view) = self.perm.as_mut() else {
+            return Vec::new();
+        };
+        let d_key = Key::new(KeyCode::Char('d'));
+        let g_key = Key::new(KeyCode::Char('g'));
+        let seq: Vec<Key> = if view.d_pending {
+            vec![d_key, key]
+        } else if self.overlay_g {
+            vec![g_key, key]
+        } else {
+            vec![key]
+        };
+        view.d_pending = false;
+        self.overlay_g = false;
+        let mut found = keymap::lookup(Scope::Perms, &seq);
+        if found == Lookup::None && seq.len() == 2 {
+            found = keymap::lookup(Scope::Perms, &[key]);
+        }
+        match found {
+            Lookup::Pending => {
+                if key == d_key {
+                    view.d_pending = true;
+                } else {
+                    self.overlay_g = true;
+                }
+            }
+            Lookup::Act(Act::CloseOverlay) => self.close_overlay(),
+            Lookup::Act(Act::PermNext) => view.step(1),
+            Lookup::Act(Act::PermPrev) => view.step(-1),
+            Lookup::Act(Act::PermTop) => view.selected = 0,
+            Lookup::Act(Act::PermBottom) => {
+                view.selected = view.data.rules.len().saturating_sub(1);
+            }
+            Lookup::Act(Act::PermMode) => {
+                return self
+                    .open_perm_picker("/permissions pick-mode", crate::permissions::MODE_CHOICES);
+            }
+            Lookup::Act(Act::PermAdd) => return self.perm_begin(false),
+            Lookup::Act(Act::PermEdit) => return self.perm_begin(true),
+            Lookup::Act(Act::PermDelete) => match view.selected_rule() {
+                Some(row) => {
+                    return vec![Action::User(UserAction::PermDeleteRule {
+                        index: row.index,
+                    })];
+                }
+                None => self.flash("no rule selected"),
+            },
+            Lookup::Act(Act::PermUndo) => return vec![Action::User(UserAction::PermUndoConfig)],
+            Lookup::Act(Act::PermLog) => return vec![Action::User(UserAction::PermAuditLog)],
+            _ => {}
         }
         Vec::new()
     }
@@ -1352,7 +1904,10 @@ impl App {
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
-        if matches!(first.as_str(), "/provider" | "/login" | "/logout") {
+        if matches!(
+            first.as_str(),
+            "/provider" | "/login" | "/logout" | "/secret"
+        ) {
             return;
         }
         if self.history.last().map(String::as_str) != Some(text) {
@@ -1371,6 +1926,10 @@ impl App {
         self.pwin.reset_text_state();
         self.input_changed();
         let mut text = raw.trim().to_string();
+        // `/undo ` with a trailing space lists the recent changes (the space asks for the choices).
+        if text == "/undo" && raw.ends_with(' ') {
+            text = "/undo list".to_string();
+        }
         raw.zeroize();
         if text.is_empty() {
             return Vec::new();

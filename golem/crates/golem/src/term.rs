@@ -112,7 +112,9 @@ pub fn install_panic_hook() {
 /// The cursor shape that goes with a mode: a bar while typing, a block otherwise.
 pub fn cursor_style(mode: Mode) -> SetCursorStyle {
     match mode {
-        Mode::Insert | Mode::Command | Mode::Search | Mode::Secret => SetCursorStyle::SteadyBar,
+        Mode::Insert | Mode::Command | Mode::Search | Mode::Secret | Mode::Confirm => {
+            SetCursorStyle::SteadyBar
+        }
         Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
             SetCursorStyle::SteadyBlock
         }

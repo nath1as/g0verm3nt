@@ -101,7 +101,11 @@ pub enum Scope {
     /// The approval box (NORMAL mode only).
     Approval,
     Overlay,
+    /// The `/permissions` overlay.
+    Perms,
     Secret,
+    /// The confirmation prompts (dangerzone, undo of a changed file).
+    Confirm,
 }
 
 impl Scope {
@@ -118,7 +122,9 @@ impl Scope {
             Scope::Picker => "Picker (a command run without its argument; type to filter)",
             Scope::Approval => "Approvals (NORMAL mode only)",
             Scope::Overlay => "Overlays",
+            Scope::Perms => "/permissions overlay",
             Scope::Secret => "Secret entry (SECRET)",
+            Scope::Confirm => "Confirmation prompts (CONFIRM)",
         }
     }
 }
@@ -176,9 +182,16 @@ pub enum Act {
     PickerAccept,
     PickerCancel,
     // approvals
+    /// `y`: yes, this once.
     Yes,
+    /// `n`: no.
     No,
-    Always,
+    /// `a`: yes, and always here (a rule for this folder).
+    AlwaysHere,
+    /// `A`: yes, and always everywhere (a system rule).
+    AlwaysEverywhere,
+    /// `N`: no, and never (a deny rule).
+    Never,
     OpenFull,
     NextApproval,
     PrevApproval,
@@ -198,6 +211,17 @@ pub enum Act {
     AgathoRefresh,
     /// `y` in the agatho overlay: copy the report as JSON.
     AgathoCopy,
+    // /permissions overlay
+    PermMode,
+    PermAdd,
+    PermEdit,
+    PermDelete,
+    PermUndo,
+    PermLog,
+    PermNext,
+    PermPrev,
+    PermTop,
+    PermBottom,
     // secret
     CancelSecret,
 }
@@ -250,7 +274,8 @@ const fn sq(
 use Act::*;
 use KeyCode as C;
 use Scope::{
-    Approval, Edit, Insert, Leave, Line, Menu, Motion, Normal, Overlay, Picker, Secret, Visual,
+    Approval, Confirm, Edit, Insert, Leave, Line, Menu, Motion, Normal, Overlay, Perms, Picker,
+    Secret, Visual,
 };
 
 pub static KEYMAP: &[Binding] = &[
@@ -934,14 +959,28 @@ pub static KEYMAP: &[Binding] = &[
         DeleteToStart,
     ),
     // ---- approvals ----
-    b(Approval, &[k('y')], "y", "yes", Yes),
-    b(Approval, &[k('n')], "n", "no", No),
+    b(Approval, &[k('y')], "y", "yes, this once", Yes),
+    b(
+        Approval,
+        &[k('a')],
+        "a",
+        "yes, always here (shows the rule; press again to apply)",
+        AlwaysHere,
+    ),
     b(
         Approval,
         &[k('A')],
         "A",
-        "yes, always for this command (commands only)",
-        Always,
+        "yes, always everywhere (shows the rule; press again to apply)",
+        AlwaysEverywhere,
+    ),
+    b(Approval, &[k('n')], "n", "no", No),
+    b(
+        Approval,
+        &[k('N')],
+        "N",
+        "no, never (shows the rule; press again to apply)",
+        Never,
     ),
     b(
         Approval,
@@ -1019,6 +1058,69 @@ pub static KEYMAP: &[Binding] = &[
         "agatho: copy the report as JSON",
         AgathoCopy,
     ),
+    // ---- /permissions overlay ----
+    b(
+        Perms,
+        &[k('m')],
+        "m",
+        "change the mode (mode, then folder or system)",
+        PermMode,
+    ),
+    b(
+        Perms,
+        &[k('a')],
+        "a",
+        "add a rule (action, match, decision, scope)",
+        PermAdd,
+    ),
+    b(Perms, &[k('e')], "e", "edit the selected rule", PermEdit),
+    sq(
+        Perms,
+        &[k('d'), k('d')],
+        "dd",
+        "delete the selected rule",
+        PermDelete,
+    ),
+    b(Perms, &[k('u')], "u", "undo the last change here", PermUndo),
+    b(Perms, &[k('l')], "l", "the audit log", PermLog),
+    b(
+        Perms,
+        &[k('j'), code(C::Down)],
+        "j / k",
+        "select the next / previous rule",
+        PermNext,
+    ),
+    b(Perms, &[k('k'), code(C::Up)], "", "", PermPrev),
+    sq(
+        Perms,
+        &[k('g'), k('g')],
+        "gg / G",
+        "first / last rule",
+        PermTop,
+    ),
+    b(Perms, &[k('G')], "", "", PermBottom),
+    b(
+        Perms,
+        &[k('q'), code(C::Esc)],
+        "q / Esc",
+        "close",
+        CloseOverlay,
+    ),
+    // ---- confirmation prompts ----
+    b(
+        Confirm,
+        &[code(C::Enter)],
+        "Enter",
+        "confirm what is typed (dangerzone: the word, exactly)",
+        Submit,
+    ),
+    b(
+        Confirm,
+        &[code(C::Esc), ctrl('c')],
+        "Esc",
+        "cancel (nothing changes)",
+        CancelSecret,
+    ),
     // ---- secret entry ----
     b(Secret, &[code(C::Enter)], "Enter", "store the key", Submit),
     b(
@@ -1086,7 +1188,9 @@ pub const HELP_SCOPES: &[Scope] = &[
     Scope::Picker,
     Scope::Approval,
     Scope::Overlay,
+    Scope::Perms,
     Scope::Secret,
+    Scope::Confirm,
 ];
 
 /// One line of the generated help text.

@@ -19,6 +19,10 @@ pub enum RemoteList {
     Models,
     Providers,
     Intentions,
+    /// Recent journalled file changes (read from golem's own journal, not the daemon).
+    Undo,
+    /// Stored secrets (names only, from golem's own secrets file).
+    Secrets,
 }
 
 /// One row of a picker (or one completion of an argument).
@@ -424,5 +428,47 @@ mod tests {
         assert_eq!(p.selected, Some(0));
         p.page(10);
         assert_eq!(p.selected, Some(2));
+    }
+}
+
+/// Rows of `/undo list`: when, what kind of change, how big and which file. The value is the
+/// journal entry (`#id`), so the row restores that change even if newer ones came since.
+pub fn undo_choices(rows: &[crate::permissions::UndoRow]) -> Vec<Choice> {
+    rows.iter()
+        .map(|r| {
+            let when = agd_permissions::rfc3339(r.time);
+            // `2026-12-01T12:00:00Z` -> `12-01 12:00:00`
+            let when = format!("{} {}", &when[5..10], &when[11..19]);
+            let mut c = Choice::new(
+                format!("#{}", r.id),
+                format!("{when}  {:<8} {:>8}  {}", r.kind, bytes(r.size), r.path),
+            );
+            c.aliases = vec![r.path.clone(), r.kind.clone()];
+            c
+        })
+        .collect()
+}
+
+/// Rows of `/secret remove`: the names, with their descriptions.
+pub fn secret_choices(list: &[(String, String, Option<String>)]) -> Vec<Choice> {
+    list.iter()
+        .map(|(name, description, provider)| {
+            let mut d = description.clone();
+            if let Some(p) = provider {
+                if !d.is_empty() {
+                    d.push_str(" · ");
+                }
+                d.push_str(&format!("key for {p}"));
+            }
+            Choice::new(name.clone(), d)
+        })
+        .collect()
+}
+
+fn bytes(n: u64) -> String {
+    match n {
+        0..=999 => format!("{n} B"),
+        1000..=999_999 => format!("{:.1} kB", n as f64 / 1000.0),
+        _ => format!("{:.1} MB", n as f64 / 1_000_000.0),
     }
 }

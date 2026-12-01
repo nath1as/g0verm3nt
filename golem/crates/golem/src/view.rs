@@ -152,11 +152,14 @@ fn approval_box_lines(app: &App, a: &Approval, inner: usize, theme: &Theme) -> V
         keys.push(Span::styled(hint, theme.warn()));
     } else {
         let live = !app.approval_keys_locked(app.now);
-        keys.extend(key("y", "yes", live));
-        if a.can_always {
-            keys.extend(key("A", "yes, always for this command", live));
+        if a.guard {
+            for c in &a.answers {
+                keys.extend(key(&c.answer.key().to_string(), c.answer.label(), live));
+            }
+        } else {
+            keys.extend(key("y", "yes", live));
+            keys.extend(key("n", "no", live));
         }
-        keys.extend(key("n", "no", live));
         if app.approvals.len() > 1 {
             keys.extend(key("]", "next", live));
             keys.extend(key("[", "prev", live));
@@ -166,6 +169,20 @@ fn approval_box_lines(app: &App, a: &Approval, inner: usize, theme: &Theme) -> V
         }
     }
     lines.push(Line::from(keys));
+    // An `a`, `A` or `N` that was pressed once: the exact rule it will create.
+    if let Some((id, answer)) = &app.armed
+        && *id == a.id
+        && let Some(rule) = a.choice(*answer).and_then(|c| c.rule.as_ref())
+    {
+        let tail = format!(" ({} again applies, any other key cancels)", answer.key());
+        for (i, l) in wrap_plain(&format!("will add: {rule}{tail}"), inner.max(8))
+            .into_iter()
+            .enumerate()
+        {
+            let style = if i == 0 { theme.warn() } else { dim };
+            lines.push(Line::from(Span::styled(l, style)));
+        }
+    }
     lines
 }
 
@@ -190,6 +207,38 @@ fn status_line(app: &App, width: usize, theme: &Theme) -> Line<'static> {
     let mode = app.current_mode();
     let block = Span::styled(format!(" {} ", mode.label()), theme.mode_block(mode));
     let mut left: Vec<Seg> = Vec::new();
+    // What the agent owns here: a red DANGERZONE block (never dropped), READONLY, and the lack
+    // of a sandbox. Nothing extra in auto.
+    if let Some(ps) = app.perms_status {
+        use agd_permissions::Mode as PMode;
+        match ps.mode {
+            PMode::Dangerzone => left.push(Seg {
+                spans: vec![Span::styled(
+                    if ps.system {
+                        " DANGERZONE · system "
+                    } else {
+                        " DANGERZONE "
+                    },
+                    theme
+                        .error()
+                        .patch(theme.bold())
+                        .add_modifier(ratatui::style::Modifier::REVERSED),
+                )],
+                drop_rank: 0,
+            }),
+            PMode::Readonly => left.push(Seg {
+                spans: vec![Span::styled(" READONLY ", theme.warn().patch(theme.bold()))],
+                drop_rank: 0,
+            }),
+            PMode::Auto => {}
+        }
+        if ps.no_sandbox && ps.mode != PMode::Dangerzone {
+            left.push(Seg {
+                spans: vec![Span::styled("no sandbox", theme.warn())],
+                drop_rank: 1,
+            });
+        }
+    }
     left.push(Seg {
         spans: vec![Span::raw(
             app.ambient
@@ -327,8 +376,29 @@ fn status_line(app: &App, width: usize, theme: &Theme) -> Line<'static> {
 
 fn hint_text(app: &App) -> String {
     let sep = " · ";
-    if app.secret.is_some() {
-        return ["enter store the key", "esc cancel"].join(sep);
+    if let Some(entry) = &app.secret {
+        return match (entry.purpose(), entry.stage()) {
+            (crate::tui::SecretPurpose::Named, crate::tui::SecretStage::Value) => {
+                ["enter next: a description", "esc cancel"].join(sep)
+            }
+            (crate::tui::SecretPurpose::Named, crate::tui::SecretStage::Description) => {
+                ["enter store (empty: no description)", "esc cancel"].join(sep)
+            }
+            _ => ["enter store the key", "esc cancel"].join(sep),
+        };
+    }
+    if app.confirm.is_some() {
+        return match app.confirm {
+            Some(crate::app::Confirm::Undo { .. }) => {
+                "y restore · any other key cancels".to_string()
+            }
+            _ => [
+                "type the word, then enter",
+                "esc cancel",
+                "a paste cannot confirm",
+            ]
+            .join(sep),
+        };
     }
     if app.picker.is_some() {
         return [
@@ -361,18 +431,25 @@ fn hint_text(app: &App) -> String {
         .join(sep),
         Mode::Normal => {
             if app.focus == Focus::Approval {
-                let mut hint = vec!["y yes"];
-                if app.current_approval().is_some_and(|a| a.can_always) {
-                    hint.push("A always");
+                let mut hint: Vec<String> = Vec::new();
+                match app.current_approval() {
+                    Some(a) if a.guard => {
+                        for c in &a.answers {
+                            hint.push(format!("{} {}", c.answer.key(), c.answer.label()));
+                        }
+                    }
+                    _ => {
+                        hint.push("y yes".to_string());
+                        hint.push("n no".to_string());
+                    }
                 }
-                hint.push("n no");
                 if app.approval_truncated() {
-                    hint.push("o open");
+                    hint.push("o open".to_string());
                 }
                 if app.approvals.len() > 1 {
-                    hint.push("] [ others");
+                    hint.push("] [ others".to_string());
                 }
-                hint.push("esc leave");
+                hint.push("esc leave".to_string());
                 return hint.join(sep);
             }
             if !app.approvals.is_empty() {
@@ -401,7 +478,7 @@ fn hint_text(app: &App) -> String {
         }
         Mode::Command => ["tab complete", "enter run", "esc cancel"].join(sep),
         Mode::Search => ["enter keep", "esc cancel"].join(sep),
-        Mode::Secret => String::new(),
+        Mode::Secret | Mode::Confirm => String::new(),
     }
 }
 
@@ -463,8 +540,61 @@ struct InputView {
 }
 
 fn input_view(app: &App, inner_w: usize, theme: &Theme) -> InputView {
+    if let Some(crate::app::Confirm::Danger {
+        system,
+        typed,
+        buffer,
+    }) = &app.confirm
+    {
+        let needed = if *system { 2 } else { 1 };
+        let what = if *system {
+            "the whole system"
+        } else {
+            "this folder"
+        };
+        let prefix = format!(
+            " dangerzone: the agent will own {what}, no sandbox, no questions. Type {} ({} of {needed}): ",
+            crate::app::DANGER_WORD,
+            typed.len() + 1
+        );
+        let col = text_width(&prefix) + text_width(buffer);
+        return InputView {
+            lines: vec![Line::from(vec![
+                Span::styled(prefix, theme.error().patch(theme.bold())),
+                Span::raw(items::scrub(buffer)),
+            ])],
+            cursor: (0, col),
+        };
+    }
+    if let Some(crate::app::Confirm::Undo { text, .. }) = &app.confirm {
+        return InputView {
+            lines: vec![Line::from(Span::styled(
+                format!(" {}", items::scrub(text)),
+                theme.warn().patch(theme.bold()),
+            ))],
+            cursor: (0, 0),
+        };
+    }
+    if let Some(entry) = &app.secret
+        && entry.stage() == crate::tui::SecretStage::Description
+    {
+        let prefix = format!(" description for {} (optional): ", entry.provider());
+        let col = text_width(&prefix) + text_width(entry.description());
+        return InputView {
+            lines: vec![Line::from(vec![
+                Span::styled(prefix, theme.warn().patch(theme.bold())),
+                Span::raw(items::scrub(entry.description())),
+            ])],
+            cursor: (0, col),
+        };
+    }
     if let Some(entry) = &app.secret {
-        let prefix = format!(" API key for {}: ", entry.provider());
+        let prefix = match entry.purpose() {
+            crate::tui::SecretPurpose::ProviderKey => {
+                format!(" API key for {}: ", entry.provider())
+            }
+            crate::tui::SecretPurpose::Named => format!(" value of {}: ", entry.provider()),
+        };
         let room = inner_w.saturating_sub(text_width(&prefix) + 1);
         let n = entry.len().min(room);
         let bullets = theme.glyphs.secret.repeat(n);
@@ -877,6 +1007,13 @@ fn overlay_content(
             }
             (" Registers ".to_string(), lines)
         }
+        Some(Overlay::Permissions) => match &app.perm {
+            Some(view) => {
+                let (title, lines, _) = crate::permissions::overlay_lines(view, inner_w, theme);
+                (title, lines)
+            }
+            None => (String::new(), Vec::new()),
+        },
         Some(Overlay::Agatho) => match &app.agatho {
             Some(view) => crate::agatho::overlay_lines(view, inner_w, screen_w >= 100, theme),
             None => (String::new(), Vec::new()),
@@ -902,6 +1039,17 @@ fn draw_overlay(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     let (title, lines) = overlay_content(app, inner_w, area.width as usize, theme);
     let view_h = (h as usize).saturating_sub(3);
     let max_scroll = lines.len().saturating_sub(view_h);
+    if app.overlay == Some(Overlay::Permissions)
+        && let Some(view) = &app.perm
+        && let (_, _, Some(sel)) = crate::permissions::overlay_lines(view, inner_w, theme)
+    {
+        // Keep the selected rule in view.
+        if sel < app.overlay_scroll {
+            app.overlay_scroll = sel;
+        } else if view_h > 0 && sel >= app.overlay_scroll + view_h {
+            app.overlay_scroll = sel + 1 - view_h;
+        }
+    }
     app.overlay_scroll = app.overlay_scroll.min(max_scroll);
     // Clear the whole band of rows, not only the panel: with narrow side margins the text
     // behind would otherwise show through as stray characters beside the border.
@@ -911,11 +1059,25 @@ fn draw_overlay(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         .border_style(theme.dim())
         .title(Span::styled(title, theme.bold()))
         .title_bottom(Line::from(Span::styled(
-            match (app.overlay == Some(Overlay::Agatho), max_scroll > 0) {
-                (true, true) => " w window · r refresh · y copy json · j/k scroll · q close ",
-                (true, false) => " w window · r refresh · y copy json · q close ",
-                (false, true) => " q close · j/k scroll ",
-                (false, false) => " q close ",
+            match (
+                app.overlay.clone(),
+                max_scroll > 0,
+                app.perm.as_ref().is_some_and(|p| p.log.is_some()),
+                app.perm.as_ref().is_some_and(|p| p.field.is_some()),
+            ) {
+                (Some(Overlay::Agatho), true, _, _) => {
+                    " w window · r refresh · y copy json · j/k scroll · q close "
+                }
+                (Some(Overlay::Agatho), false, _, _) => {
+                    " w window · r refresh · y copy json · q close "
+                }
+                (Some(Overlay::Permissions), _, true, _) => " j/k scroll · l or q back ",
+                (Some(Overlay::Permissions), _, _, true) => " enter continue · esc cancel ",
+                (Some(Overlay::Permissions), _, _, _) => {
+                    " m mode · a add · e edit · dd delete · u undo · l log · j/k select · q close "
+                }
+                (_, true, _, _) => " q close · j/k scroll ",
+                (_, false, _, _) => " q close ",
             },
             theme.dim(),
         )));
@@ -1348,12 +1510,13 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme) {
         let above = Rect::new(area.x, area.y, area.width, in_area.y.saturating_sub(area.y));
         draw_menu(f, app, above, theme);
     }
+    // An overlay first, so a picker opened from it (`/permissions`) sits on top of it.
+    draw_overlay(f, app, area, theme);
     let mut picker_cursor = None;
     if app.picker.is_some() && !secret {
         let above = Rect::new(area.x, area.y, area.width, in_area.y.saturating_sub(area.y));
         picker_cursor = draw_picker(f, app, above, theme);
     }
-    draw_overlay(f, app, area, theme);
 
     // The cursor: in the prompt, or on the `:` / `/` line, or on the picker's filter.
     if let Some(pos) = picker_cursor {

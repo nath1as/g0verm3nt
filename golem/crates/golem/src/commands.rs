@@ -28,6 +28,10 @@ pub enum Choices {
     Intentions,
     /// Things `/inspect` can show: approvals (already held).
     Inspectables,
+    /// Recent journalled file changes, for `/undo list` (read from golem's own journal).
+    UndoEntries,
+    /// The names of the stored secrets (read from golem's own secrets file).
+    Secrets,
 }
 
 impl Choices {
@@ -37,6 +41,8 @@ impl Choices {
             Choices::Models => Some(RemoteList::Models),
             Choices::Providers => Some(RemoteList::Providers),
             Choices::Intentions => Some(RemoteList::Intentions),
+            Choices::UndoEntries => Some(RemoteList::Undo),
+            Choices::Secrets => Some(RemoteList::Secrets),
             _ => None,
         }
     }
@@ -82,7 +88,11 @@ impl Choices {
                     .collect();
                 out
             }
-            Choices::Models | Choices::Providers | Choices::Intentions => {
+            Choices::Models
+            | Choices::Providers
+            | Choices::Intentions
+            | Choices::UndoEntries
+            | Choices::Secrets => {
                 let remote = self.remote();
                 if let Some(cached) = remote.and_then(|r| state.choice_cache.get(&r)) {
                     return cached.clone();
@@ -108,6 +118,22 @@ pub struct ArgSpec {
     pub then: &'static [(&'static str, Choices)],
 }
 
+const PERM_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("mode", "change the mode: readonly, auto or dangerzone"),
+    ("allow", "add a rule that allows an action"),
+    ("ask", "add a rule that always asks"),
+    ("deny", "add a rule that refuses an action"),
+];
+
+const SECRET_SUBCOMMANDS: &[(&str, &str)] = &[
+    (
+        "add",
+        "store a secret (masked entry; commands can use it, the mind never sees it)",
+    ),
+    ("list", "list the secrets (names and descriptions only)"),
+    ("remove", "remove a secret"),
+];
+
 const PROVIDER_SUBCOMMANDS: &[(&str, &str)] = &[
     ("add", "enter an API key for a provider (masked)"),
     ("remove", "remove a provider's stored key"),
@@ -125,6 +151,12 @@ pub enum UiEffect {
     FilterInspector(String),
     /// Switch the input line to masked secret entry for this provider's API key.
     BeginSecretEntry(String),
+    /// Masked entry of the value of a named secret (`/secret add NAME`).
+    BeginNamedSecret(String),
+    /// Open the dangerzone confirmation prompt (`system`: the whole machine, typed twice).
+    BeginDangerzone {
+        system: bool,
+    },
 }
 
 /// A picker to open: the command the chosen value is appended to, and where the values come
@@ -276,6 +308,56 @@ pub static COMMANDS: &[CommandSpec] = &[
         run: run_agatho,
     },
     CommandSpec {
+        name: "/permissions",
+        aliases: &[],
+        hidden_aliases: &[],
+        summary: "What the agent may do here: mode, rules, last decisions",
+        usage: "/permissions [mode <m> [--system] | allow|ask|deny <action> <match> [--system]]",
+        args: &[ArgSpec {
+            name: "subcommand",
+            required: false,
+            choices: Some(Choices::Static(PERM_SUBCOMMANDS)),
+            then: &[
+                ("mode", Choices::Static(crate::permissions::MODE_CHOICES)),
+                ("allow", Choices::Static(crate::permissions::ACTION_CHOICES)),
+                ("ask", Choices::Static(crate::permissions::ACTION_CHOICES)),
+                ("deny", Choices::Static(crate::permissions::ACTION_CHOICES)),
+            ],
+        }],
+        requires: None,
+        run: run_permissions,
+    },
+    CommandSpec {
+        name: "/undo",
+        aliases: &[],
+        hidden_aliases: &[],
+        summary: "Restore the last file change the agent made (or the n-th; list to choose)",
+        usage: "/undo [n | list]",
+        args: &[ArgSpec {
+            name: "n|list",
+            required: false,
+            choices: Some(Choices::UndoEntries),
+            then: &[("list", Choices::UndoEntries)],
+        }],
+        requires: None,
+        run: run_undo,
+    },
+    CommandSpec {
+        name: "/secret",
+        aliases: &[],
+        hidden_aliases: &[],
+        summary: "Secrets the agent's commands can use but never see",
+        usage: "/secret [add <NAME> | list | remove <NAME>]",
+        args: &[ArgSpec {
+            name: "subcommand",
+            required: false,
+            choices: Some(Choices::Static(SECRET_SUBCOMMANDS)),
+            then: &[("remove", Choices::Secrets)],
+        }],
+        requires: None,
+        run: run_secret,
+    },
+    CommandSpec {
         name: "/intentions",
         aliases: &[],
         hidden_aliases: &[],
@@ -363,18 +445,30 @@ pub static COMMANDS: &[CommandSpec] = &[
 ];
 
 fn run_approve(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
+    use crate::app::GuardAnswer;
     let state = &mut *ctx.state;
-    // `/approve [id] [always]`: "always" is only meaningful for guard questions.
+    // `/approve [id] [once|here|everywhere]`: "here" and "everywhere" create a rule and are only
+    // offered for this machine's own questions ("always" is the old word for "here").
     let mut rest = args.rest;
-    let mut always = false;
-    if let Some(head) = rest.strip_suffix("always")
-        && (head.is_empty() || head.ends_with(char::is_whitespace))
-    {
-        always = true;
-        rest = head.trim();
+    let mut answer = GuardAnswer::Once;
+    let mut worded = false;
+    for (word, a) in [
+        ("everywhere", GuardAnswer::Everywhere),
+        ("here", GuardAnswer::Here),
+        ("always", GuardAnswer::Here),
+        ("once", GuardAnswer::Once),
+    ] {
+        if let Some(head) = rest.strip_suffix(word)
+            && (head.is_empty() || head.ends_with(char::is_whitespace))
+        {
+            answer = a;
+            worded = true;
+            rest = head.trim();
+            break;
+        }
     }
     let id = if rest.is_empty() {
-        if state.approvals.len() > 1 && !always {
+        if state.approvals.len() > 1 && !worded {
             // Several are waiting: list them. Choosing a row is the same as typing its id.
             return Outcome::Picker(PickerSpec {
                 command: "/approve".into(),
@@ -391,24 +485,241 @@ fn run_approve(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
     } else {
         rest.to_string()
     };
-    match state.approve_now(&id) {
-        Some(UserAction::ApproveNow { id }) if always => {
-            Outcome::Request(UserAction::ApproveAlways { id })
-        }
+    if !state.approvals.iter().any(|a| a.id == id) {
+        return Outcome::Error(format!("[approve] no pending approval with id '{id}'"));
+    }
+    match state.answer_approval(&id, answer) {
         Some(action) => Outcome::Request(action),
-        None => Outcome::Error(format!("[approve] no pending approval with id '{id}'")),
+        None => Outcome::Error(format!(
+            "[approve] '{}' is not offered for this approval",
+            answer.label()
+        )),
     }
 }
 
 fn run_deny(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
+    use crate::app::GuardAnswer;
     let mut parts = args.rest.splitn(2, char::is_whitespace);
     let Some(id) = parts.next().filter(|s| !s.is_empty()) else {
-        return Outcome::Error("[deny] usage: /deny <id> [reason]".into());
+        return Outcome::Error("[deny] usage: /deny <id> [never | reason]".into());
     };
     let note = parts.next().unwrap_or("denied by user").trim();
+    // `/deny <id> never` on this machine's own question refuses and remembers a deny rule.
+    if note == "never" && ctx.state.approvals.iter().any(|a| a.id == id && a.guard) {
+        return match ctx.state.answer_approval(id, GuardAnswer::Never) {
+            Some(action) => Outcome::Request(action),
+            None => Outcome::Error("[deny] 'never' is not offered for this approval".into()),
+        };
+    }
     match ctx.state.deny_now_with_note(id, note) {
         Some(action) => Outcome::Request(action),
         None => Outcome::Error(format!("[deny] no pending approval with id '{id}'")),
+    }
+}
+
+const PERM_USAGE: &str = "[permissions] usage: /permissions [mode <readonly|auto|dangerzone> [--system] | allow|ask|deny <action> <match> [--system]]";
+
+/// Splits a trailing `--system` off `rest`.
+fn system_flag(rest: &str) -> (&str, bool) {
+    match rest.strip_suffix("--system") {
+        Some(head) if head.is_empty() || head.ends_with(char::is_whitespace) => (head.trim(), true),
+        _ => (rest, false),
+    }
+}
+
+fn run_permissions(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
+    use crate::permissions as p;
+    use crate::permissions::{parse_action, parse_decision, parse_mode};
+    let (sub, rest) = split_command(args.rest);
+    match sub {
+        "" => Outcome::Request(UserAction::PermOpen),
+        "mode" => {
+            let (rest, system) = system_flag(rest);
+            let mut words = rest.split_whitespace();
+            let Some(mode) = words.next().and_then(parse_mode) else {
+                return Outcome::Error(
+                    "[permissions] usage: /permissions mode <readonly|auto|dangerzone> [--system]"
+                        .into(),
+                );
+            };
+            if words.next().is_some() {
+                return Outcome::Error(if mode == agd_permissions::Mode::Dangerzone {
+                    "[permissions] dangerzone cannot be confirmed by an argument: it asks you to type the word at its own prompt".into()
+                } else {
+                    PERM_USAGE.into()
+                });
+            }
+            if mode == agd_permissions::Mode::Dangerzone {
+                return Outcome::Local(UiEffect::BeginDangerzone { system });
+            }
+            Outcome::Request(UserAction::PermSetMode {
+                mode,
+                system,
+                typed: Vec::new(),
+            })
+        }
+        verb @ ("allow" | "ask" | "deny") => {
+            let (rest, system) = system_flag(rest);
+            let (action_word, pattern) = split_command(rest);
+            let (Some(action), Some(decision)) = (parse_action(action_word), parse_decision(verb))
+            else {
+                return Outcome::Error(format!(
+                    "[permissions] usage: /permissions {verb} <read|write|delete|exec|network|secret> <match> [--system]"
+                ));
+            };
+            if pattern.is_empty() && action != agd_permissions::Action::Network {
+                return Outcome::Error(format!(
+                    "[permissions] usage: /permissions {verb} {action_word} <match> [--system]"
+                ));
+            }
+            let mut rule = agd_permissions::Rule {
+                action,
+                pattern: (!pattern.is_empty()).then(|| pattern.to_string()),
+                decision,
+                folder: None,
+                sandbox: None,
+                command: None,
+            };
+            rule.folder = None;
+            Outcome::Request(UserAction::PermAddRule { rule, system })
+        }
+        // The steps of the guided flow in the overlay; typed by hand they work too.
+        "pick-mode" => {
+            let Some(mode) = parse_mode(rest.trim()) else {
+                return Outcome::Error(PERM_USAGE.into());
+            };
+            Outcome::Picker(PickerSpec {
+                command: format!("/permissions pick-scope {mode}"),
+                choices: Choices::Static(p::SCOPE_CHOICES),
+            })
+        }
+        "pick-scope" => {
+            let mut w = rest.split_whitespace();
+            let (Some(mode), Some(scope)) = (w.next().and_then(parse_mode), w.next()) else {
+                return Outcome::Error(PERM_USAGE.into());
+            };
+            let system = scope == "system";
+            if mode == agd_permissions::Mode::Dangerzone {
+                return Outcome::Local(UiEffect::BeginDangerzone { system });
+            }
+            Outcome::Request(UserAction::PermSetMode {
+                mode,
+                system,
+                typed: Vec::new(),
+            })
+        }
+        "pick-action" => match parse_action(rest.trim()) {
+            Some(action) if ctx.state.perm_open_field(action) => Outcome::Local(UiEffect::Nothing),
+            _ => Outcome::Error("[permissions] open /permissions and press a to add a rule".into()),
+        },
+        "pick-decision" => {
+            let Some(decision) = parse_decision(rest.trim()) else {
+                return Outcome::Error(PERM_USAGE.into());
+            };
+            let Some(view) = ctx.state.perm.as_mut() else {
+                return Outcome::Error("[permissions] no rule is being added".into());
+            };
+            view.draft.decision = Some(decision);
+            if let (Some(index), Some(base)) = (view.draft.edit, view.draft.base.clone()) {
+                let mut rule = base;
+                rule.pattern = view.draft.pattern.clone();
+                rule.decision = decision;
+                view.draft = p::RuleDraft::default();
+                return Outcome::Request(UserAction::PermEditRule { index, rule });
+            }
+            Outcome::Picker(PickerSpec {
+                command: "/permissions pick-rulescope".into(),
+                choices: Choices::Static(p::SCOPE_CHOICES),
+            })
+        }
+        "pick-rulescope" => {
+            let Some(view) = ctx.state.perm.as_mut() else {
+                return Outcome::Error("[permissions] no rule is being added".into());
+            };
+            let d = std::mem::take(&mut view.draft);
+            let (Some(action), Some(decision)) = (d.action, d.decision) else {
+                return Outcome::Error("[permissions] the rule is not complete".into());
+            };
+            let rule = agd_permissions::Rule {
+                action,
+                pattern: d.pattern,
+                decision,
+                folder: None,
+                sandbox: None,
+                command: None,
+            };
+            Outcome::Request(UserAction::PermAddRule {
+                rule,
+                system: rest.trim() == "system",
+            })
+        }
+        _ => Outcome::Error(PERM_USAGE.into()),
+    }
+}
+
+fn run_undo(_ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
+    use crate::perms::UndoTarget;
+    let rest = args.rest.strip_prefix("list").map_or(args.rest, str::trim);
+    let target = if rest.is_empty() {
+        UndoTarget::Last
+    } else if let Some(id) = rest.strip_prefix('#') {
+        match id.parse() {
+            Ok(id) => UndoTarget::Id(id),
+            Err(_) => return Outcome::Error("[undo] usage: /undo [n | list]".into()),
+        }
+    } else {
+        match rest.parse::<usize>() {
+            Ok(n) if n >= 1 => UndoTarget::Nth(n),
+            _ => {
+                return Outcome::Error(
+                    "[undo] usage: /undo [n | list] (1 is the last change)".into(),
+                );
+            }
+        }
+    };
+    Outcome::Request(UserAction::Undo {
+        target,
+        force: false,
+    })
+}
+
+// The secret commands never echo what follows the name: a value typed there by mistake must not
+// come back on screen, in the transcript or in an error.
+
+const SECRET_USAGE: &str = "[secret] usage: /secret [add <NAME> | list | remove <NAME>]";
+
+fn secret_name_arg(command: &str, rest: &str) -> Result<String, Outcome> {
+    let mut words = rest.split_whitespace();
+    let Some(name) = words.next() else {
+        return Err(Outcome::Error(format!("[secret] usage: {command} <NAME>")));
+    };
+    if words.next().is_some() {
+        return Err(Outcome::Error(format!(
+            "[secret] refused: a secret's value cannot be given as a command argument (it would be shown on screen). Run `{command} <NAME>` and type the value at the masked prompt."
+        )));
+    }
+    if !agd_permissions::secrets::valid_name(name) {
+        return Err(Outcome::Error(
+            "[secret] a name is letters, digits and _ (not starting with a digit), like an environment variable"
+                .into(),
+        ));
+    }
+    Ok(name.to_string())
+}
+
+fn run_secret(_ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
+    let (sub, rest) = split_command(args.rest);
+    match sub {
+        "" | "list" if rest.is_empty() => Outcome::Request(UserAction::SecretList),
+        "add" => match secret_name_arg("/secret add", rest) {
+            Ok(name) => Outcome::Local(UiEffect::BeginNamedSecret(name)),
+            Err(refusal) => refusal,
+        },
+        "remove" => match secret_name_arg("/secret remove", rest) {
+            Ok(name) => Outcome::Request(UserAction::SecretRemove { name }),
+            Err(refusal) => refusal,
+        },
+        _ => Outcome::Error(SECRET_USAGE.into()),
     }
 }
 
@@ -841,7 +1152,7 @@ mod tests {
             subject: "x".into(),
             why: "d".into(),
             taint: TaintLevel::TrustedUser,
-            can_always: false,
+            answers: Vec::new(),
             guard: false,
         }
     }

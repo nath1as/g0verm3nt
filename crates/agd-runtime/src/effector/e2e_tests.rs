@@ -16,7 +16,7 @@ use agd_providers::MockTransport;
 use golem::executor::{
     Backend, EffectLink, Executor, PromptAnswer, Prompter, serve_effects,
 };
-use golem::guard::{ExecMode, FsResolver, GuardConfig, Question};
+use golem::engine::{Config as GuardConfig, Dirs, Engine, Mode, Question};
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -192,14 +192,15 @@ impl Backend for SpyBackend {
         Box::pin(self.host.execute(op_id, req))
     }
 
-    fn execute_confined<'a>(
+    fn execute_planned<'a>(
         &'a self,
         op_id: u64,
         req: EffectRequest,
         confinement: agd_effector::LocalConfinement,
+        options: agd_effector::ConfineOptions,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = EffectResponse> + Send + 'a>> {
         self.seen.lock().unwrap().push(req.clone());
-        Box::pin(self.host.execute_with(op_id, req, confinement))
+        Box::pin(self.host.execute_planned(op_id, req, confinement, options))
     }
 }
 
@@ -262,14 +263,18 @@ async fn attach_golem(world: &World, config: GuardConfig, answer: PromptAnswer) 
         answer,
         questions: Mutex::new(Vec::new()),
     });
+    let base = world.client_ws.parent().unwrap();
+    let dirs = Dirs::new(
+        base.join("golem-config"),
+        base.join("golem-state"),
+        base.join("golem-data"),
+    );
+    let engine = Engine::in_memory(dirs, info.clone(), config).with_hostfull_as_default(true);
     let executor = Arc::new(Executor::new(
         backend.clone(),
         info.clone(),
-        config,
-        None,
-        world.client_ws.parent().unwrap().join("golem-config"),
+        Arc::new(Mutex::new(engine)),
         prompter.clone(),
-        Arc::new(FsResolver),
     ));
     let (ptx, prx) = mpsc::unbounded_channel();
     let mut link = EffectLink::with_executor(Arc::clone(&executor), prx);
@@ -308,7 +313,7 @@ fn dir_is_empty(path: &Path) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn client_mode_end_to_end_fs_write_fs_read_and_bash_land_in_the_client_workspace() {
     let world = start(EffectorMode::Client, None).await;
-    let golem = attach_golem(&world, GuardConfig::default(), PromptAnswer::Allow).await;
+    let golem = attach_golem(&world, GuardConfig::default(), PromptAnswer::Once).await;
     world.transport.push_sse_chunks(sse_tool(
         "t1",
         "fs_write",
@@ -348,11 +353,9 @@ async fn client_mode_end_to_end_fs_write_fs_read_and_bash_land_in_the_client_wor
         "bash did not run in the client workspace: {last}"
     );
 
-    // The only question golem asked was the unsandboxed command; nothing else was prompted.
+    // golem runs the daemon's host_full bash confined in auto mode: nothing was prompted.
     let questions = golem.questions();
-    assert_eq!(questions.len(), 1, "{questions:?}");
-    assert_eq!(questions[0].operation, "run command");
-    assert!(questions[0].subject.contains("echo from-client"));
+    assert_eq!(questions.len(), 0, "{questions:?}");
     // No approval was needed server-side, so no approval id travelled.
     for op in golem.executed() {
         match op {
@@ -449,10 +452,10 @@ async fn disconnect_during_a_running_exec_kills_it_marks_the_receipt_indetermina
  {
     let world = start(EffectorMode::Client, None).await;
     let config = GuardConfig {
-        exec: ExecMode::Trust,
+        mode: Mode::Dangerzone,
         ..GuardConfig::default()
     };
-    let golem = attach_golem(&world, config, PromptAnswer::Allow).await;
+    let golem = attach_golem(&world, config, PromptAnswer::Once).await;
     let pid_file = world.client_ws.join("pid");
     let command = format!("echo $$ > '{}'; sleep 60", pid_file.display());
     world.transport.push_sse_chunks(sse_tool("t_long", "bash", json!({"command": command})));
@@ -562,7 +565,7 @@ async fn approve_next(client: &mut UnixIpcClient) -> agd_proto::PendingApproval 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_approval_one_prompt_the_approval_id_travels_with_the_effect() {
     let world = start(EffectorMode::Client, Some(asking_policy())).await;
-    let golem = attach_golem(&world, GuardConfig::default(), PromptAnswer::Deny).await;
+    let golem = attach_golem(&world, GuardConfig::default(), PromptAnswer::No).await;
     // A write under .git and an unsandboxed command: golem would ask about both, and its
     // prompter denies, so only an approval it sent can unlock them.
     world.transport.push_sse_chunks(sse_tool(
@@ -608,8 +611,10 @@ async fn one_approval_one_prompt_the_approval_id_travels_with_the_effect() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn approved_by_the_server_but_not_remembered_by_golem_is_still_asked() {
     let world = start(EffectorMode::Client, Some(asking_policy())).await;
-    let golem = attach_golem(&world, GuardConfig::default(), PromptAnswer::Deny).await;
-    world.transport.push_sse_chunks(sse_tool("b1", "bash", json!({"command": "echo nope > out.txt"})));
+    let golem = attach_golem(&world, GuardConfig::default(), PromptAnswer::No).await;
+    // (a destructive command: golem asks about it even though it would run confined)
+    std::fs::create_dir_all(world.client_ws.join("keepme")).unwrap();
+    world.transport.push_sse_chunks(sse_tool("b1", "bash", json!({"command": "rm -rf keepme"})));
     world.transport.push_sse_chunks(sse_text("refused"));
     let mut client = world.ipc().await;
     client
@@ -620,7 +625,7 @@ async fn approved_by_the_server_but_not_remembered_by_golem_is_still_asked() {
     approve_next(&mut client).await;
     wait_idle_with(&mut client, "refused").await;
     assert_eq!(golem.questions().len(), 1);
-    assert!(!world.client_ws.join("out.txt").exists());
+    assert!(world.client_ws.join("keepme").exists());
     let reqs = world.requests();
     let text = serde_json::to_string(reqs.last().unwrap()).unwrap();
     assert!(text.contains("declined"), "{text}");
@@ -632,8 +637,8 @@ async fn approved_by_the_server_but_not_remembered_by_golem_is_still_asked() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_effector_client_replaces_the_first_over_the_socket() {
     let world = start(EffectorMode::Client, None).await;
-    let first = attach_golem(&world, GuardConfig::default(), PromptAnswer::Allow).await;
-    let second = attach_golem(&world, GuardConfig::default(), PromptAnswer::Allow).await;
+    let first = attach_golem(&world, GuardConfig::default(), PromptAnswer::Once).await;
+    let second = attach_golem(&world, GuardConfig::default(), PromptAnswer::Once).await;
     world.transport.push_sse_chunks(sse_tool(
         "t1",
         "fs_write",

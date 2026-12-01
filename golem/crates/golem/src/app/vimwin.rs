@@ -574,6 +574,8 @@ impl App {
     /// Keys in the approval window: the answers, `]` and `[`, `o`, and the ways out. Nothing
     /// else, so nothing typed anywhere else can answer an approval.
     fn approval_window_key(&mut self, key: Key, armed: bool) -> Vec<Action> {
+        // An armed answer survives only until the next key: the same key applies it.
+        self.armed_before = self.armed.take();
         if !self.prefix.is_empty() {
             self.prefix.clear();
             if let KeyCode::Char(c @ ('j' | 'k' | 'w')) = key.code

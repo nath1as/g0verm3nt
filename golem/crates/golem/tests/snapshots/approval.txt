@@ -13,18 +13,18 @@
 
 
 
-
-
 ╭ Approval needed ─────────────────────────────────────────────────────────────────────────────────╮
 │ run command                                                                                      │
 │   cargo publish                                                                                  │
 │ why: the command runs without a sandbox                                                          │
 │                                                                                                  │
-│  y yes    A yes, always for this command    n no                                                 │
+│  y yes once    a always here    A always everywhere    n no    N never                           │
+│ will add: allow exec "make" sandbox=confined · in ~/proj (a again applies, any other key         │
+│ cancels)                                                                                         │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
  ⠴ Waiting for approval… 3s
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ > type a message, / for commands                                                                 │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
  NORMAL   syn:small:text  1 approval  ~/Code/proj                      63% cached  $0.0011  ● local
- y yes · A always · n no · esc leave
+ y yes once · a always here · A always everywhere · n no · N never · esc leave

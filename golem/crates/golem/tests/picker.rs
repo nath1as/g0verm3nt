@@ -187,7 +187,7 @@ fn approval(id: &str) -> Approval {
         subject: format!("cargo publish --{id}"),
         why: "no sandbox".into(),
         taint: agd_proto::TaintLevel::TrustedUser,
-        can_always: false,
+        answers: Vec::new(),
         guard: false,
     }
 }

@@ -395,3 +395,94 @@ pub fn agatho_rig(report: AgathoReport) -> Rig {
     r.app.agatho_loaded(report);
     r
 }
+
+/// What the engine would report for `/permissions`: a mode, rules (`this` folder or `system`)
+/// and a few decisions.
+pub fn permissions_data(
+    mode: agd_permissions::Mode,
+    system: bool,
+    rules: Vec<(&str, &str)>,
+) -> golem::permissions::PermData {
+    use golem::permissions::{DecisionRow, PermData, PermStatus, RuleGroup, RuleRow};
+    let info = agd_permissions::ModeInfo {
+        mode,
+        source: if system {
+            agd_permissions::ModeSource::System
+        } else {
+            agd_permissions::ModeSource::Folder("/home/me/Code/proj".into())
+        },
+    };
+    let mut rows: Vec<RuleRow> = rules
+        .into_iter()
+        .enumerate()
+        .map(|(index, (scope, text))| RuleRow {
+            index,
+            group: if scope == "this" {
+                RuleGroup::ThisFolder
+            } else {
+                RuleGroup::System
+            },
+            text: text.to_string(),
+            rule: agd_permissions::Rule::new(
+                agd_permissions::Action::Exec,
+                "x",
+                agd_permissions::RuleDecision::Allow,
+            ),
+        })
+        .collect();
+    rows.sort_by_key(|r| (r.group, r.index));
+    let d = |time: &str, kind: &str, decision: &str, by: &str, target: &str| DecisionRow {
+        time: time.into(),
+        kind: kind.into(),
+        decision: decision.into(),
+        decided_by: by.into(),
+        target: target.into(),
+    };
+    PermData {
+        mode_text: golem::permissions::mode_words(&info, Some(std::path::Path::new("/home/me"))),
+        status: PermStatus {
+            mode,
+            system,
+            no_sandbox: false,
+        },
+        workspace: "~/Code/proj".into(),
+        rules: rows,
+        decisions: vec![
+            d(
+                "12:04:11",
+                "exec",
+                "allow",
+                "rule: allow exec \"cargo test*\" (folder)",
+                "cargo test --all",
+            ),
+            d(
+                "12:04:02",
+                "write",
+                "allow",
+                "mode: auto · from folder ~/Code/proj",
+                "~/Code/proj/src/main.rs",
+            ),
+            d(
+                "12:03:40",
+                "exec",
+                "ask",
+                "mode: auto (destructive action: recursive or forced removal)",
+                "rm -rf target",
+            ),
+            d(
+                "12:03:41",
+                "exec",
+                "answered",
+                "answer: YesOnce",
+                "rm -rf target",
+            ),
+            d(
+                "12:02:10",
+                "write",
+                "deny",
+                "refusal: golem's own configuration",
+                "~/.config/golem/permissions.toml",
+            ),
+        ],
+    }
+}

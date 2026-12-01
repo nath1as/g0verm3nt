@@ -16,13 +16,68 @@ pub enum UserAction {
     ApproveNow {
         id: String,
     },
-    /// `/approve <id> always`: approve and remember (guard questions about commands).
+    /// `/approve <id> here`, `a` in the approval box: approve and remember for this folder
+    /// (this machine's own questions only).
     ApproveAlways {
+        id: String,
+    },
+    /// `/approve <id> everywhere`, `A`: approve and remember system-wide.
+    ApproveEverywhere {
         id: String,
     },
     DenyNow {
         id: String,
         note: String,
+    },
+    /// `/deny <id> never`, `N`: refuse and remember a deny rule (this machine's own questions).
+    DenyNever {
+        id: String,
+    },
+    /// `/permissions`: open the overlay (the loop fetches its data).
+    PermOpen,
+    /// `/permissions mode ...` after the confirmation prompt (`typed` is what was typed there:
+    /// dangerzone is refused without it).
+    PermSetMode {
+        mode: agd_permissions::Mode,
+        system: bool,
+        typed: Vec<String>,
+    },
+    /// A new rule; `system` makes it a system rule, else it applies to golem's workspace folder
+    /// (the handler sets the rule's folder).
+    PermAddRule {
+        rule: agd_permissions::Rule,
+        system: bool,
+    },
+    PermEditRule {
+        index: usize,
+        rule: agd_permissions::Rule,
+    },
+    PermDeleteRule {
+        index: usize,
+    },
+    /// `u` in the overlay: undo the last change of the permissions file.
+    PermUndoConfig,
+    /// `l` in the overlay: the audit log.
+    PermAuditLog,
+    /// `/undo [n]`: restore a journalled file change (`force`: the user confirmed that the file
+    /// changed since).
+    Undo {
+        target: crate::perms::UndoTarget,
+        force: bool,
+    },
+    /// `/secret` (and `/secret list`): names and descriptions.
+    SecretList,
+    /// `/secret remove <NAME>`.
+    SecretRemove {
+        name: String,
+    },
+    /// The value typed at the masked prompt of `/secret add <NAME>`, with its description.
+    /// Deliberately not serialisable.
+    #[serde(skip)]
+    SecretStore {
+        name: String,
+        secret: Secret,
+        description: String,
     },
     Status,
     /// `/context`: show what the mind is holding.
@@ -61,27 +116,72 @@ pub enum UserAction {
     Quit,
 }
 
-/// Masked entry of one provider's API key (`/provider add <name>`, `/login <name>`).
+/// What a masked entry is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretPurpose {
+    /// A provider's API key (`/provider add`, `/login`).
+    ProviderKey,
+    /// A named secret golem's commands may use (`/secret add`).
+    Named,
+}
+
+/// Where a masked entry is: typing the value, or (for a named secret) the optional description.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretStage {
+    Value,
+    Description,
+}
+
+/// Masked entry of one secret: a provider's API key (`/provider add <name>`, `/login <name>`) or
+/// a named secret (`/secret add <NAME>`, which then asks for an optional description).
 ///
 /// The typed characters live only here, never in the prompt's input buffer, so nothing that
 /// reads the input line (the command menu, completion, command parsing, a debug dump of the
-/// state) can see them. `Debug` shows the provider and the length, the buffer is zeroed on drop.
+/// state) can see them. `Debug` shows the name and the length, the buffer is zeroed on drop.
+/// The description is not secret and is shown as typed; the value is held (zeroizing) while it
+/// is typed.
 #[derive(Clone)]
 pub struct SecretEntry {
     provider: String,
+    purpose: SecretPurpose,
+    stage: SecretStage,
     buffer: zeroize::Zeroizing<String>,
+    held: Option<Secret>,
+    description: String,
 }
 
 impl SecretEntry {
     pub fn new(provider: impl Into<String>) -> Self {
+        Self::with_purpose(provider, SecretPurpose::ProviderKey)
+    }
+
+    /// Entry of the value of a named secret.
+    pub fn named(name: impl Into<String>) -> Self {
+        Self::with_purpose(name, SecretPurpose::Named)
+    }
+
+    fn with_purpose(name: impl Into<String>, purpose: SecretPurpose) -> Self {
         Self {
-            provider: provider.into(),
+            provider: name.into(),
+            purpose,
+            stage: SecretStage::Value,
             buffer: zeroize::Zeroizing::new(String::new()),
+            held: None,
+            description: String::new(),
         }
     }
 
+    /// The provider id, or the secret's name.
     pub fn provider(&self) -> &str {
         &self.provider
+    }
+
+    pub fn purpose(&self) -> SecretPurpose {
+        self.purpose
+    }
+
+    pub fn stage(&self) -> SecretStage {
+        self.stage
     }
 
     /// How many characters were typed (what the prompt shows as bullets).
@@ -94,19 +194,50 @@ impl SecretEntry {
     }
 
     pub fn push(&mut self, ch: char) {
-        if !ch.is_control() {
-            self.buffer.push(ch);
+        if ch.is_control() {
+            return;
+        }
+        match self.stage {
+            SecretStage::Value => self.buffer.push(ch),
+            SecretStage::Description => self.description.push(ch),
         }
     }
 
     pub fn pop(&mut self) -> bool {
-        self.buffer.pop().is_some()
+        match self.stage {
+            SecretStage::Value => self.buffer.pop().is_some(),
+            SecretStage::Description => self.description.pop().is_some(),
+        }
+    }
+
+    /// The description typed so far (shown as typed: it is not secret).
+    pub fn description(&self) -> &str {
+        &self.description
     }
 
     /// Move the typed text out, leaving the entry empty. `None` when nothing was typed.
     pub fn take_secret(&mut self) -> Option<Secret> {
         let text = std::mem::take(&mut *self.buffer);
         (!text.is_empty()).then(|| Secret::new(text))
+    }
+
+    /// The value is typed: for a named secret go on to the description, holding the value.
+    /// `false` when nothing was typed.
+    pub fn hold_value(&mut self) -> bool {
+        match self.take_secret() {
+            Some(s) => {
+                self.held = Some(s);
+                self.stage = SecretStage::Description;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The finished entry: the held value and the description.
+    pub fn take_named(&mut self) -> Option<(Secret, String)> {
+        let secret = self.held.take()?;
+        Some((secret, std::mem::take(&mut self.description)))
     }
 }
 
@@ -115,13 +246,18 @@ impl std::fmt::Debug for SecretEntry {
         f.debug_struct("SecretEntry")
             .field("provider", &self.provider)
             .field("typed_chars", &self.len())
+            .field("value_held", &self.held.is_some())
             .finish()
     }
 }
 
 impl PartialEq for SecretEntry {
-    /// Provider and length only: the content is never compared or exposed.
+    /// Name, stage and length only: the content is never compared or exposed.
     fn eq(&self, other: &Self) -> bool {
-        self.provider == other.provider && self.len() == other.len()
+        self.provider == other.provider
+            && self.purpose == other.purpose
+            && self.stage == other.stage
+            && self.len() == other.len()
+            && self.held.is_some() == other.held.is_some()
     }
 }

@@ -3,7 +3,7 @@ name = "golem"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "golem: terminal UI and local hands for agathodaemon; depends only on agd-proto and agd-client"
+description = "golem: terminal UI and local hands for agathodaemon; depends only on agd-proto, agd-client, agd-effector and agd-permissions"
 
 [lib]
 name = "golem"
@@ -21,6 +21,7 @@ hosted = ["agd-client/hosted"]
 [dependencies]
 agd-client.workspace = true
 agd-effector.workspace = true
+agd-permissions.workspace = true
 agd-proto.workspace = true
 clap.workspace = true
 libc.workspace = true

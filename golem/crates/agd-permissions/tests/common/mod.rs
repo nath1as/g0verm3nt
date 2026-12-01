@@ -107,6 +107,7 @@ impl Fx {
             approvals: &ctx.approvals,
             once: &ctx.once,
             resolver: &FsResolver,
+            hostfull_means_default: false,
         };
         decide(op, &env)
     }

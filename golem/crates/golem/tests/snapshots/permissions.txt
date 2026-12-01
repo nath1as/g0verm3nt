@@ -1,0 +1,30 @@
+
+  ╭ Permissions ─────────────────────────────────────────────────────────────────────────────────╮
+  │ mode  auto · works within this folder · from ~/Code/proj                                     │
+  │       ~/Code/proj · commands run confined (the sandbox is the boundary)                      │
+  │                                                                                              │
+  │ Rules                                                                                        │
+  │   this folder (~/Code/proj)                                                                  │
+  │    ▸  1  allow exec "cargo test*" sandbox=confined                                           │
+  │       2  ask write "**/*.lock"                                                               │
+  │   system                                                                                     │
+  │       3  deny exec "cargo publish*"                                                          │
+  │       4  allow network "curl*"                                                               │
+  │                                                                                              │
+  │ Last decisions (newest first, what decided each)                                             │
+  │   12:04:11 exec   allow     rule: allow exec "cargo test*" (folder) · cargo test --all       │
+  │   12:04:02 write  allow     mode: auto · from folder ~/Code/proj · ~/Code/proj/src/main.rs   │
+  │   12:03:40 exec   ask       rm -rf target                                                    │
+  │       mode: auto (destructive action: recursive or forced removal)                           │
+  │   12:03:41 exec   answered  answer: YesOnce · rm -rf target                                  │
+  │   12:02:10 write  deny      ~/.config/golem/permissions.toml                                 │
+  │       refusal: golem's own configuration                                                     │
+  │                                                                                              │
+  │                                                                                              │
+  │                                                                                              │
+  │                                                                                              │
+  │                                                                                              │
+  │                                                                                              │
+  │                                                                                              │
+  ╰ m mode · a add · e edit · dd delete · u undo · l log · j/k select · q close ─────────────────╯
+ j/k move · w/b words · v visual · y yank · / search · : command · i insert · g? help

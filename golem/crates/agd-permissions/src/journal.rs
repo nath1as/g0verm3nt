@@ -6,7 +6,10 @@
 //! its files `0600`, and it is on the refused-paths list for the mind.
 //!
 //! Restoring puts back content, existence and permission bits exactly. A restore consumes its
-//! entry and is not itself journalled (so `undo` twice goes further back, it does not redo).
+//! entry but is itself journalled first (kind `restore`: the file's state just before the
+//! restore), so undo is undoable: `undo` twice puts the change back. `<id>.after` holds a
+//! fingerprint (size and modification time) of the file as the journalled change left it, which
+//! lets [`Journal::drift`] tell that the file changed since.
 
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -21,6 +24,8 @@ use crate::util::{
 pub enum ChangeKind {
     Write,
     Delete,
+    /// The state a restore replaced (so the restore can be undone).
+    Restore,
 }
 
 impl ChangeKind {
@@ -28,6 +33,7 @@ impl ChangeKind {
         match self {
             ChangeKind::Write => "write",
             ChangeKind::Delete => "delete",
+            ChangeKind::Restore => "restore",
         }
     }
 }
@@ -46,6 +52,26 @@ impl Default for JournalLimits {
             max_bytes: 1 << 30,
         }
     }
+}
+
+/// Whether a file changed since a journalled change left it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drift {
+    Unchanged,
+    Changed,
+    /// The change was never sealed (golem stopped in between, or an older journal).
+    Unknown,
+}
+
+/// The result of [`Journal::restore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restored {
+    /// The journal entry that was restored (and consumed).
+    pub entry: JournalEntry,
+    /// The file had changed since the journalled write.
+    pub changed_since: bool,
+    /// The new entry holding the state the restore replaced (restoring it redoes the change).
+    pub undo_id: Option<u64>,
 }
 
 /// One entry, for a UI.
@@ -149,6 +175,7 @@ impl Journal {
                     kind: match kind {
                         "write" => ChangeKind::Write,
                         "delete" => ChangeKind::Delete,
+                        "restore" => ChangeKind::Restore,
                         _ => return None,
                     },
                     existed: existed == "1",
@@ -229,35 +256,92 @@ impl Journal {
         Ok(id)
     }
 
-    /// Restores entry `id` exactly (content, existence, permission bits) and drops the entry.
-    pub fn restore(&self, id: u64) -> Result<JournalEntry, JournalError> {
-        let mut entries = self.read_index()?;
-        let pos = entries
-            .iter()
-            .position(|e| e.id == id)
-            .ok_or(JournalError::NoSuchEntry(id))?;
-        let entry = entries[pos].clone();
-        if entry.existed {
-            let content = std::fs::read(self.blob(id))?;
-            if let Some(parent) = entry.path.parent() {
-                std::fs::create_dir_all(parent)?;
+    fn after_path(&self, id: u64) -> PathBuf {
+        self.dir.join(format!("{id}.after"))
+    }
+
+    /// The fingerprint of whatever is at `path` now.
+    fn fingerprint(path: &Path) -> String {
+        let target = agd_effector::realpath_nearest(path).unwrap_or_else(|| path.to_path_buf());
+        match std::fs::metadata(&target) {
+            Ok(m) if m.is_file() => {
+                format!("{} {}", m.len(), m.mtime_nsec() + m.mtime() * 1_000_000_000)
             }
-            write_exact(&entry.path, &content, entry.mode)?;
+            _ => "absent".to_string(),
+        }
+    }
+
+    /// Records the state `path` is in after the journalled change `id` was made. Call it once
+    /// the write or delete has finished; without it [`Journal::drift`] answers `Unknown`.
+    pub fn seal(&self, id: u64, path: &Path) {
+        let _ = atomic_write_private(&self.after_path(id), Self::fingerprint(path).as_bytes());
+    }
+
+    /// Whether the file changed since the journalled change `id` left it.
+    pub fn drift(&self, id: u64) -> Result<Drift, JournalError> {
+        let entry = self
+            .read_index()?
+            .into_iter()
+            .find(|e| e.id == id)
+            .ok_or(JournalError::NoSuchEntry(id))?;
+        Ok(self.drift_of(&entry))
+    }
+
+    fn drift_of(&self, entry: &JournalEntry) -> Drift {
+        match std::fs::read_to_string(self.after_path(entry.id)) {
+            Ok(sealed) if sealed == Self::fingerprint(&entry.path) => Drift::Unchanged,
+            Ok(_) => Drift::Changed,
+            Err(_) => Drift::Unknown,
+        }
+    }
+
+    /// Restores entry `id` exactly (content, existence, permission bits) and drops the entry.
+    /// The file's current state is journalled first (a new entry, `Restored::undo_id`), so the
+    /// restore itself can be undone; when that cannot be done nothing is restored.
+    /// `changed_since` reports that the file differs from what the journalled change left: a UI
+    /// should have confirmed (see [`Journal::drift`]).
+    pub fn restore(&self, id: u64) -> Result<Restored, JournalError> {
+        let entries = self.read_index()?;
+        let entry = entries
+            .iter()
+            .find(|e| e.id == id)
+            .cloned()
+            .ok_or(JournalError::NoSuchEntry(id))?;
+        let content = if entry.existed {
+            Some(std::fs::read(self.blob(id))?)
         } else {
-            match std::fs::remove_file(&entry.path) {
+            None
+        };
+        let changed_since = self.drift_of(&entry) == Drift::Changed;
+        let undo_id = self.record(&entry.path, ChangeKind::Restore)?;
+        match &content {
+            Some(content) => {
+                if let Some(parent) = entry.path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                write_exact(&entry.path, content, entry.mode)?;
+            }
+            None => match std::fs::remove_file(&entry.path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
-            }
+            },
         }
-        entries.remove(pos);
+        let mut entries = self.read_index()?;
+        entries.retain(|e| e.id != id);
         self.write_index(&entries)?;
         let _ = std::fs::remove_file(self.blob(id));
-        Ok(entry)
+        let _ = std::fs::remove_file(self.after_path(id));
+        self.seal(undo_id, &entry.path);
+        Ok(Restored {
+            entry,
+            changed_since,
+            undo_id: Some(undo_id),
+        })
     }
 
     /// Restores the most recent change.
-    pub fn restore_last(&self) -> Result<JournalEntry, JournalError> {
+    pub fn restore_last(&self) -> Result<Restored, JournalError> {
         let id = self
             .read_index()?
             .last()
@@ -275,6 +359,7 @@ impl Journal {
             let keep = now.saturating_sub(e.time) <= self.limits.max_age_secs;
             if !keep {
                 let _ = std::fs::remove_file(self.blob(e.id));
+                let _ = std::fs::remove_file(self.after_path(e.id));
             }
             keep
         });
@@ -283,6 +368,7 @@ impl Journal {
             let gone = entries.remove(0);
             total -= gone.size;
             let _ = std::fs::remove_file(self.blob(gone.id));
+            let _ = std::fs::remove_file(self.after_path(gone.id));
         }
         let removed = before - entries.len();
         if removed > 0 {
@@ -297,8 +383,9 @@ impl Journal {
 
     /// Journals, then deletes `path` (the delete path of the file operations).
     pub fn remove_file_journalled(&self, path: &Path) -> Result<(), JournalError> {
-        self.record(path, ChangeKind::Delete)?;
+        let id = self.record(path, ChangeKind::Delete)?;
         std::fs::remove_file(path)?;
+        self.seal(id, path);
         Ok(())
     }
 }

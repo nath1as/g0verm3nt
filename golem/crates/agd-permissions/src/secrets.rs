@@ -433,6 +433,26 @@ impl Scrubber {
         out
     }
 
+    /// Removes a trailing fragment of `input` that is a prefix (4 bytes or more) of a secret
+    /// value or of one of its encodings. For output that a size cap cut short: the cut may have
+    /// fallen inside a value, which [`Scrubber::scrub_bytes`] cannot recognise any more.
+    pub fn trim_partial_tail(&self, input: &[u8]) -> Vec<u8> {
+        let mut cut = 0usize;
+        for p in self.patterns.iter() {
+            let longest = p.len().saturating_sub(1).min(input.len());
+            for k in (4..=longest).rev() {
+                if k <= cut {
+                    break;
+                }
+                if input.ends_with(&p[..k]) {
+                    cut = k;
+                    break;
+                }
+            }
+        }
+        input[..input.len() - cut].to_vec()
+    }
+
     /// Scrubs complete text.
     pub fn scrub(&self, text: &str) -> String {
         String::from_utf8_lossy(&self.scrub_bytes(text.as_bytes())).into_owned()

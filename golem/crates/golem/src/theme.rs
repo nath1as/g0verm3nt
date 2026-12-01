@@ -194,6 +194,7 @@ impl Theme {
             Mode::Command => Color::Yellow,
             Mode::Search => Color::Cyan,
             Mode::Secret => Color::Red,
+            Mode::Confirm => Color::Red,
         };
         let base = Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED);
         if self.color { base.fg(c) } else { base }

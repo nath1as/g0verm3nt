@@ -239,12 +239,14 @@ fn approval() {
         subject: "cargo publish".into(),
         why: "the command runs without a sandbox".into(),
         taint: agd_proto::TaintLevel::TrustedUser,
-        can_always: true,
+        answers: golem::app::sample_answers(),
         guard: true,
     });
     r.keys("ga");
     r.advance(500);
     r.advance(3_000);
+    // `a` was pressed once: the box shows the exact rule it would create.
+    r.keys("a");
     check("approval", &r.screen(100, 30));
 }
 
@@ -341,4 +343,21 @@ fn vim_prompt_normal() {
     r.esc();
     r.keys("k0w\"a2y");
     check_with_cursor("vim_prompt_normal", &mut r);
+}
+
+#[test]
+fn permissions() {
+    let mut r = Rig::new();
+    r.app.apply_status(&status(true), r.now);
+    r.app.perm_loaded(permissions_data(
+        agd_permissions::Mode::Auto,
+        false,
+        vec![
+            ("this", "allow exec \"cargo test*\" sandbox=confined"),
+            ("this", "ask write \"**/*.lock\""),
+            ("system", "deny exec \"cargo publish*\""),
+            ("system", "allow network \"curl*\""),
+        ],
+    ));
+    check("permissions", &r.screen(100, 30));
 }

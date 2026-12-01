@@ -4,7 +4,7 @@ mod common;
 
 use std::os::unix::fs::PermissionsExt;
 
-use agd_permissions::journal::{ChangeKind, Journal, JournalError, JournalLimits};
+use agd_permissions::journal::{ChangeKind, Drift, Journal, JournalError, JournalLimits};
 use agd_permissions::{Config, Mode};
 use common::*;
 
@@ -39,25 +39,29 @@ fn write_overwrite_and_delete_are_restored_exactly() {
     );
     assert_eq!(list[0].size, 2);
     assert!(!list[2].existed);
+    let ids: Vec<u64> = list.iter().map(|e| e.id).collect();
 
-    j.restore_last().unwrap();
+    j.restore(ids[0]).unwrap();
     assert_eq!(std::fs::read_to_string(&f).unwrap(), "v2");
     assert_eq!(
         std::fs::metadata(&f).unwrap().permissions().mode() & 0o7777,
         0o640
     );
     std::fs::write(&f, "v3").unwrap();
-    j.restore_last().unwrap();
+    j.restore(ids[1]).unwrap();
     assert_eq!(std::fs::read_to_string(&f).unwrap(), "v1");
     assert_eq!(
         std::fs::metadata(&f).unwrap().permissions().mode() & 0o7777,
         0o750
     );
-    j.restore_last().unwrap();
+    j.restore(ids[2]).unwrap();
     assert!(!f.exists(), "undoing the creating write removes the file");
-    assert!(j.list().unwrap().is_empty());
+    // Each restore journalled what it replaced; the originals are consumed.
+    let left = j.list().unwrap();
+    assert_eq!(left.len(), 3);
+    assert!(left.iter().all(|e| e.kind == ChangeKind::Restore));
     assert!(matches!(
-        j.restore_last(),
+        j.restore(ids[0]),
         Err(JournalError::NoSuchEntry(_))
     ));
 }
@@ -79,8 +83,15 @@ fn binary_content_and_a_chosen_entry_restore_exactly() {
     j.restore(id_a).unwrap();
     assert_eq!(std::fs::read(&a).unwrap(), blob);
     assert!(!b.exists());
-    assert_eq!(j.list().unwrap().len(), 1);
-    j.restore_last().unwrap();
+    assert_eq!(j.list().unwrap().len(), 2);
+    let id_b = j
+        .list()
+        .unwrap()
+        .iter()
+        .find(|e| e.kind == ChangeKind::Delete)
+        .unwrap()
+        .id;
+    j.restore(id_b).unwrap();
     assert_eq!(std::fs::read_to_string(&b).unwrap(), "bee");
     assert!(matches!(
         j.restore(999),
@@ -263,4 +274,67 @@ fn symlinked_targets_are_journalled_under_their_real_path() {
     j.restore_last().unwrap();
     assert_eq!(std::fs::read_to_string(&real).unwrap(), "orig");
     assert!(link.is_symlink(), "the link itself is untouched");
+}
+
+#[test]
+fn undo_is_undoable_and_journals_the_state_it_replaces() {
+    let tmp = tempfile::tempdir().unwrap();
+    let j = journal(&tmp);
+    let f = tmp.path().join("a.txt");
+    std::fs::write(&f, "one").unwrap();
+    let id = j.record(&f, ChangeKind::Write).unwrap();
+    std::fs::write(&f, "two").unwrap();
+    j.seal(id, &f);
+    let r = j.restore_last().unwrap();
+    assert!(!r.changed_since);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "one");
+    let undo = r.undo_id.expect("the replaced state is journalled");
+    let list = j.list().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, undo);
+    assert_eq!(list[0].kind, ChangeKind::Restore);
+    // Undoing the undo brings "two" back; and that is undoable in turn.
+    let r = j.restore_last().unwrap();
+    assert!(!r.changed_since, "sealed after the first restore");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "two");
+    j.restore_last().unwrap();
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "one");
+}
+
+#[test]
+fn restore_reports_a_file_that_changed_since_the_journalled_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    let j = journal(&tmp);
+    let f = tmp.path().join("a.txt");
+    std::fs::write(&f, "one").unwrap();
+    let id = j.record(&f, ChangeKind::Write).unwrap();
+    // Not sealed yet: unknown.
+    assert_eq!(j.drift(id).unwrap(), Drift::Unknown);
+    std::fs::write(&f, "two").unwrap();
+    j.seal(id, &f);
+    assert_eq!(j.drift(id).unwrap(), Drift::Unchanged);
+    // Somebody edits the file afterwards (different length, so the fingerprint differs).
+    std::fs::write(&f, "edited by hand").unwrap();
+    assert_eq!(j.drift(id).unwrap(), Drift::Changed);
+    let r = j.restore(id).unwrap();
+    assert!(r.changed_since);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "one");
+    // The hand edit is not lost: it is journalled and can be put back.
+    j.restore(r.undo_id.unwrap()).unwrap();
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "edited by hand");
+}
+
+#[test]
+fn a_restore_that_cannot_journal_the_current_state_restores_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let j = journal(&tmp);
+    let f = tmp.path().join("a.txt");
+    std::fs::write(&f, "one").unwrap();
+    let id = j.record(&f, ChangeKind::Write).unwrap();
+    std::fs::remove_file(&f).unwrap();
+    // A directory now sits where the file was: it cannot be journalled, so nothing happens.
+    std::fs::create_dir(&f).unwrap();
+    assert!(j.restore(id).is_err());
+    assert!(f.is_dir());
+    assert_eq!(j.list().unwrap().len(), 1);
 }

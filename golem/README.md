@@ -1,8 +1,9 @@
 # golem
 
 golem is the terminal client for agathodaemon. This folder is self-contained
-(its own Cargo workspace) and holds only the wire protocol (`agd-proto`), the
-client transport (`agd-client`) and the TUI (`golem`).
+(its own Cargo workspace) and holds the wire protocol (`agd-proto`), the client
+transport (`agd-client`), the local hands (`agd-effector`), the permission
+engine (`agd-permissions`) and the TUI (`golem`).
 
 Build and test (from this directory):
 
@@ -41,42 +42,168 @@ mind yet). Once the service goes live the same command will connect.
 
 ## What golem lets the mind do on your machine
 
-The mind (the server) asks golem to read files, write files and run commands in
-your workspace. golem's guard decides each request locally; the server cannot
-change these rules.
+The mind (the server) asks golem to read files, write files and run commands.
+golem decides each request locally, with its own permission engine
+(`agd-permissions`); the server cannot change the rules. The engine is the only
+way to the machine: every request is decided (`allow`, `ask` or `deny`), run
+through a plan (how confined), journalled if it writes, scrubbed of secrets and
+written to the audit log.
 
-| Request | What golem does |
+### The three modes: how much the agent owns
+
+A mode says how much of your machine the agent owns. It is chosen for golem's
+workspace: the nearest configured parent folder, else the system-wide mode
+(default `auto`). There are no sessions: a mode holds until you change it, also
+after golem exits.
+
+| Mode | The agent | Files | Commands | Asks when |
+| --- | --- | --- | --- | --- |
+| `readonly` | **observes** | Reads inside the folder; writes nothing | Run read-only in the sandbox: the folder is mounted read-only, home hidden, no network | It reads outside the folder |
+| `auto` (default) | **works within this folder** | Reads and writes inside the folder, except `.git/` | Run in the sandbox: writes only in the folder, home hidden, no network, `.git/` read-only | A destructive action; writing outside the folder or into `.git/`; a command that needs the network or no sandbox; a git write together with other commands; using a secret |
+| `dangerzone` | **owns this folder, or the system** | Reads and writes anywhere | Unconfined, with network | Never |
+
+- `/permissions mode readonly|auto|dangerzone [--system]` (or `m` in the
+  overlay) sets the mode for this folder, or for the whole system with
+  `--system`. A folder's own mode beats the system's (`readonly` on a folder
+  still wins inside a system-wide dangerzone).
+- **Dangerzone is deliberate.** golem opens its own confirmation prompt and you
+  type the word `dangerzone` there (once for a folder, twice for the system).
+  Esc cancels. Nothing else confirms it: not an argument of the command, not a
+  paste, not a key that did not come from the keyboard in that prompt. While it
+  is in force the status line shows a red `DANGERZONE` block (`DANGERZONE ·
+  system` when system-wide); `READONLY` shows in readonly; auto shows nothing
+  extra. `no sandbox` appears when this machine cannot confine commands and the
+  mode is not dangerzone (every command then asks).
+- In dangerzone the credential-file refusals are dropped (nothing is hidden from
+  an unconfined command, so keeping them would be for show). Secret values are
+  still scrubbed from output, and every action is still in the audit log. golem's
+  own configuration directory, the undo journal and the secrets file stay out of
+  the mind's reach.
+
+**A plain command does not prompt.** The daemon's `bash` tool asks for the
+`host_full` profile by default. golem reads that as "no preference": in
+`readonly` and `auto` the command runs confined, without a question. Only what
+needs more than the sandbox gives is asked about: a destructive command, a
+command that cannot be analysed, one that mixes a git write with other
+commands, a request for the network (`read_only` profile), environment
+variables set by the server, a working directory outside the folder. A command
+that fails because it was confined says so on its stderr, naming the mode
+("this folder is read-only for the agent", home hidden, read-only `.git`).
+Give a command more with a rule (below), not with a prompt every time.
+
+### The approval box
+
+When golem has to ask, the approval box offers exactly the answers the engine
+offers for that question:
+
+| Key | Answer |
 | --- | --- |
-| Read, stat or search inside the workspace | Allowed. |
-| Read or search outside the workspace | Asks you. |
-| Write inside the workspace | Allowed (inside `.git/` it asks you). |
-| Write outside the workspace | Asks you. |
-| `.env*` files, `~/.ssh`, `~/.aws`, other credential paths, golem's own config | Always refused. No approval, rule or mode unlocks them. |
-| Run a command in the sandbox (no network, writes only in the workspace) | Allowed without asking, with your home directory hidden (below). |
-| Any other command (no sandbox, network, env vars set, working directory outside the workspace) | Asks you. You can answer once or "always" for that exact command. |
+| `y` | yes, this once |
+| `a` | always here: a rule for this folder |
+| `A` | always everywhere: a system rule |
+| `n` | no |
+| `N` | never: a deny rule |
 
-**Home hiding.** A command that runs without asking sees your home directory
-as empty, so a compromised server cannot read your files through it. It can
-still write in the workspace and read system directories, the workspace, and
-the read-only tool directories from `sandbox_read`. If such a command fails,
-golem adds a line to its stderr saying so. A command you approved, an
-"always" rule, or `exec = "trust"` runs as the server requested, with no home
-hiding. If this machine has no working `bwrap`, those commands ask you instead.
+Only the offered ones are shown and accepted. `a`, `A` and `N` show the exact
+rule they will create (one extra line in the box); pressing the same key again
+applies it, any other key cancels. The usual rules stay: the box takes the
+keyboard only in its own window (`ga`, or Esc from INSERT), and ignores keys for
+400 ms after it appears or changes. `/approve <id> [once|here|everywhere]` and
+`/deny <id> [never]` do the same by command. Approvals that come from the
+daemon keep their two answers (`y`, `n`).
 
-**`$XDG_CONFIG_HOME/golem/guard.toml`** (default `~/.config/golem/guard.toml`;
-unknown keys are an error):
+### Rules: `/permissions`
 
-- `roots = ["/abs/dir", ...]`: extra directories treated like the workspace for
-  reads and writes. Inside the sandbox they are read-only unless they are the
-  directory the command may write.
-- `exec = "sandboxed" | "ask" | "trust"`: `sandboxed` (default) is the table above;
-  `ask` asks for every command; `trust` runs every command as requested
-  (credential working directories are still refused).
-- `sandbox_read = ["~/.cargo", "/abs/path", ...]`: paths (absolute or `~/...`)
-  an unprompted command can read although home is hidden. When the key is absent
-  the default is `~/.cargo`, `~/.rustup`, `~/.gitconfig`, `~/.config/git`,
-  `~/.local/bin`, `~/.local/share/{fnm,pnpm,mise}`, `~/.nvm`, `~/.pyenv`, `~/.bun`,
-  `~/.deno`, `~/go`, `~/.npm`, `~/.cache/pip`, `~/.cache/uv`. Setting it replaces
-  the list (`[]` means none). Credential paths are never bound, even if listed.
-- `[[always]]` with `workspace` and `command` (or `argv`): a command you chose to
-  always allow in that workspace. golem writes these when you answer "always".
+`/permissions` opens an overlay: the mode in force and why (`auto · works within
+this folder · from ~/Code/proj`), the rules grouped by scope (this folder,
+system) and the last twenty decisions with what decided each. Keys: `m` change
+the mode (a picker with the three modes in ownership words, then this folder or
+the system), `a` add a rule (guided: action, match, decision, scope), `e` edit
+the selected rule, `dd` delete it, `u` undo the last change, `l` the audit log,
+`j`/`k` select, `q` close. The command forms are `/permissions mode ...` and
+`/permissions allow|ask|deny <action> <match> [--system]` (this folder is the
+default scope).
+
+A rule has an `action` (`read`, `write`, `delete`, `exec`, `network`, `secret`),
+a `match` (a command glob for `exec` and `network`; a path glob for the file
+actions; a secret's name) and a decision. `deny` rules win, then the nearest
+folder, then the system, then the mode; within one scope the most specific match
+wins and `ask` beats `allow`. Rules look at the command as analysed, not only
+its text: a `deny` on `cargo publish*` also catches `cargo  publish`, `env X=1
+cargo publish`, `sudo cargo publish`, `sh -c 'cargo publish'` and
+`true && cargo publish`. An `allow` covers a command only when it matches the
+whole text or every simple command in it is covered; a command that cannot be
+analysed is never allowed by a rule narrower than `*`.
+
+### Undo: `/undo`
+
+Every file the mind writes is journalled before it changes (the previous
+content, under `$XDG_STATE_HOME/golem/undo/`, kept 14 days or 1 GB).
+`/undo [n]` restores the last journalled change, or the n-th (1 is the last);
+`/undo list` or `/undo` followed by a space opens a picker of recent changes
+(time, path, kind, size). A file that changed since golem wrote it is confirmed
+first. Undo is itself undoable: what a restore replaces is journalled, so
+`/undo` again puts it back. With nothing journalled it says so.
+
+### Secrets: `/secret`
+
+A secret is a named value the agent's commands can **use** but the mind never
+**sees**. `/secret add NAME` takes the value at a masked prompt (and then an
+optional description); the value is never shown, stored in history, logged or
+yanked, and a value typed as an argument is refused without echo. `/secret list`
+shows names and descriptions only; `/secret remove NAME` removes one. From a
+script: `golem secret set NAME [--description TEXT] [--provider ID]` reads the
+value from standard input (a terminal is refused unless `--prompt`),
+`golem secret list`, `golem secret remove NAME`. A command that uses a secret
+asks first, showing the command and the secret's name (rules can bind a secret
+to a command); the secret is set as an environment variable of that one command
+and its value, base64, hex and URL-encoded, is replaced in the output. The
+effect request does not carry secret names yet: the path is in golem and tested,
+the daemon side comes later.
+
+### The files
+
+| File | Where | What |
+| --- | --- | --- |
+| `permissions.toml` | `$XDG_CONFIG_HOME/golem/` (default `~/.config/golem/`) | Mode, per-folder modes (keyed by canonical path), rules, `sandbox_read`, extra destructive patterns |
+| `permissions.history.toml` | same | What `u` in `/permissions` undoes |
+| `secrets.toml` | same | The secrets (mode 0600) |
+| `audit.log` | same | One line per decision: time, kind, outcome, what decided, target. No file content, no secret values. Rotated at 5 MB |
+| `undo/` | `$XDG_STATE_HOME/golem/` (default `~/.local/state/golem/`) | The undo journal |
+| `guard.toml` | same as `permissions.toml` | The old file: migrated into `permissions.toml` on first run (golem says so once), then ignored |
+
+All are mode 0600 (the directories 0700). A folder never grants itself
+anything: nothing is read from inside a workspace. A change to
+`permissions.toml` or `secrets.toml` on disk (by hand, or by a local daemon that
+shares them) is picked up before the next decision; a file that becomes invalid
+keeps the last good settings and golem reports it once. A broken file at start
+is an error, never a looser fallback (golem does not attach).
+
+`sandbox_read = ["~/.cargo", ...]` in `permissions.toml` lists the paths a
+confined command can read although home is hidden. When the key is absent the
+default is `~/.cargo`, `~/.rustup`, `~/.gitconfig`, `~/.config/git`,
+`~/.local/bin`, `~/.local/share/{fnm,pnpm,mise}`, `~/.nvm`, `~/.pyenv`, `~/.bun`,
+`~/.deno`, `~/go`, `~/.npm`, `~/.cache/pip`, `~/.cache/uv`. Setting it replaces
+the list (`[]` means none). Credential paths are never bound, even if listed.
+
+### The honest limits
+
+- **Destructive detection is best effort.** golem recognises recursive or forced
+  removal, history-rewriting git, `find -delete`, `dd`, `mkfs`, truncating
+  redirects, package uninstalls, database drops and the like from the command
+  text. A determined script (a file named like a flag, code run by `python -c`,
+  an alias, anything assembled at run time) can evade it. A command it cannot
+  read is asked about, but it cannot see inside a script. The hard guarantee is
+  the sandbox and the journal, not the pattern list.
+- **Rules are convenience; the sandbox is the boundary.** In `readonly` and
+  `auto` nothing outside the folder can be changed and the network is off, for
+  any command, whatever the text says. The journal covers file writes made
+  through the file tools, not what a command does inside the folder.
+- **What dangerzone means.** Commands run unconfined, with your user's full
+  power and the network. The folder only decides when the agent has that power,
+  not how far a command can reach. A secret is then used without asking.
+- **Secrets.** A command can still leak a secret on purpose in ways no scan
+  catches (it can write it to a file the mind then reads); that is why use is
+  asked about by default. Output cut by the size cap loses a trailing fragment
+  that looks like the start of a secret.
+- **No sandbox, no confinement.** Without a working `bwrap` every command asks.

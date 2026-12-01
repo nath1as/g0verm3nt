@@ -74,7 +74,7 @@ fn answers_are_audited_too() {
     let Decision::Ask(q) = e.decide(&bash(&fx, "rm -rf x")) else {
         panic!()
     };
-    e.apply_answer(&q, Answer::YesOnce).unwrap();
+    e.apply_answer(q.id, Answer::YesOnce).unwrap();
     let lines = e.recent_decisions(10);
     let kinds: Vec<_> = lines.iter().map(|l| l.decision.as_str()).collect();
     assert_eq!(kinds, vec!["ask", "answered", "allow"]);

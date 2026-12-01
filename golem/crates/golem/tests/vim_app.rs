@@ -43,7 +43,11 @@ fn approval(id: &str, can_always: bool) -> golem::app::Approval {
         subject: "make".into(),
         why: "no sandbox".into(),
         taint: agd_proto::TaintLevel::TrustedUser,
-        can_always,
+        answers: if can_always {
+            golem::app::sample_answers()
+        } else {
+            Vec::new()
+        },
         guard: true,
     }
 }
@@ -1047,9 +1051,9 @@ fn the_guard_starts_whenever_the_approval_window_gains_focus() {
     r.press(ctrl('w'));
     r.keys("j");
     assert_eq!(r.app.focus, Focus::Approval);
-    assert!(r.keys("A").is_empty());
+    assert!(r.keys("y").is_empty());
     r.advance(400);
-    assert_eq!(r.keys("A").len(), 1);
+    assert_eq!(r.keys("y").len(), 1);
     // Leaving and coming back restarts it.
     let mut r = Rig::new();
     r.app.push_approval(approval("a", true));
@@ -1126,7 +1130,7 @@ fn press_k(r: &mut Rig, k: K) -> Vec<Action> {
 /// window (Esc from INSERT, `g`, Ctrl-w).
 fn alphabet(safe: bool) -> Vec<K> {
     let mut v: Vec<K> = (0x20u8..0x7f).map(|b| K::C(b as char)).collect();
-    for c in "yynnAAo][ivVdcxp:/?".chars() {
+    for c in "yynnaaAANNo][ivVdcxp:/?".chars() {
         v.push(K::C(c));
     }
     for c in "abcdefghijklmnopqrstuvwxyz".chars() {
@@ -1165,7 +1169,9 @@ fn is_answer(a: &Action) -> bool {
         Action::User(
             UserAction::ApproveNow { .. }
                 | UserAction::ApproveAlways { .. }
+                | UserAction::ApproveEverywhere { .. }
                 | UserAction::DenyNow { .. }
+                | UserAction::DenyNever { .. }
         )
     )
 }
@@ -1259,7 +1265,7 @@ fn fuzz_nothing_answers_an_approval_unless_its_window_has_the_keyboard_and_the_g
                 let k = rng.pick(&keys);
                 let focused = r.app.focus == Focus::Approval && r.app.mode == Mode::Normal;
                 let locked = r.app.approval_keys_locked(r.now);
-                let secret = r.app.secret.is_some();
+                let secret = r.app.secret.is_some() || r.app.confirm.is_some();
                 let acts = press_k(&mut r, k);
                 for a in acts.iter().filter(|a| is_answer(a)) {
                     // The picker and typed commands are the explicit routes; a typed `:approve`

@@ -399,7 +399,7 @@ fn yes_once_allows_exactly_this_request_once() {
     let mut e = fx.engine(Config::default());
     let req = bash(&fx, "rm -rf build");
     let q = question(e.decide(&req));
-    let (change, d) = e.apply_answer(&q, Answer::YesOnce).unwrap();
+    let (change, d) = e.apply_answer(q.id, Answer::YesOnce).unwrap();
     assert!(change.is_none());
     assert!(d.is_allow(), "{d:?}");
     // Used up: the same request asks again, and nothing was persisted as a rule.
@@ -407,7 +407,7 @@ fn yes_once_allows_exactly_this_request_once() {
     assert!(e.config().rules.is_empty());
     // A different command is not unlocked by a stale grant.
     let q = question(e.decide(&req));
-    let _ = e.apply_answer(&q, Answer::YesOnce).unwrap();
+    let _ = e.apply_answer(q.id, Answer::YesOnce).unwrap();
     assert!(e.decide(&bash(&fx, "rm -rf src")).is_ask());
 }
 
@@ -416,7 +416,7 @@ fn always_here_and_everywhere_create_the_offered_rule() {
     let fx = fixture();
     let mut e = fx.engine(Config::default());
     let q = question(e.decide(&bash(&fx, "rm -rf build")));
-    let (change, d) = e.apply_answer(&q, Answer::AlwaysHere).unwrap();
+    let (change, d) = e.apply_answer(q.id, Answer::AlwaysHere).unwrap();
     assert!(d.is_allow());
     let change = change.unwrap();
     assert_eq!(
@@ -430,7 +430,7 @@ fn always_here_and_everywhere_create_the_offered_rule() {
     );
     // everywhere
     let q = question(e.decide(&bash(&fx, "git push --force")));
-    let (_, d) = e.apply_answer(&q, Answer::AlwaysEverywhere).unwrap();
+    let (_, d) = e.apply_answer(q.id, Answer::AlwaysEverywhere).unwrap();
     assert!(d.is_allow());
     assert_eq!(e.config().rules[1].folder, None);
     // It applies in another folder too.
@@ -455,7 +455,7 @@ fn an_always_rule_for_a_command_with_glob_characters_matches_only_that_command()
     let fx = fixture();
     let mut e = fx.engine(Config::default());
     let q = question(e.decide(&bash(&fx, "rm -rf *.o")));
-    e.apply_answer(&q, Answer::AlwaysHere).unwrap();
+    e.apply_answer(q.id, Answer::AlwaysHere).unwrap();
     assert!(e.decide(&bash(&fx, "rm -rf *.o")).is_allow());
     assert!(e.decide(&bash(&fx, "rm -rf /home")).is_ask());
 }
@@ -466,12 +466,12 @@ fn no_denies_without_a_rule_and_never_creates_a_deny_rule() {
     let mut e = fx.engine(Config::default());
     let req = bash(&fx, "rm -rf build");
     let q = question(e.decide(&req));
-    let (change, d) = e.apply_answer(&q, Answer::No).unwrap();
+    let (change, d) = e.apply_answer(q.id, Answer::No).unwrap();
     assert!(change.is_none() && d.is_deny());
     assert!(e.config().rules.is_empty());
     assert!(e.decide(&req).is_ask());
     let q = question(e.decide(&req));
-    let (change, d) = e.apply_answer(&q, Answer::Never).unwrap();
+    let (change, d) = e.apply_answer(q.id, Answer::Never).unwrap();
     assert!(d.is_deny());
     assert_eq!(
         change.unwrap().after.rules,
@@ -493,7 +493,7 @@ fn file_questions_create_exact_path_rules() {
         rule.folder.as_deref(),
         Some(fx.ws.to_string_lossy().as_ref())
     );
-    e.apply_answer(&q, Answer::AlwaysHere).unwrap();
+    e.apply_answer(q.id, Answer::AlwaysHere).unwrap();
     assert!(e.decide(&write(&o, None)).is_allow());
     let sibling = fx.outside.join("a bX.txt").to_string_lossy().into_owned();
     assert!(e.decide(&write(&sibling, None)).is_ask());
@@ -508,9 +508,9 @@ fn environment_and_working_directory_offer_only_yes_once_and_no() {
     let req = with_env_and_cwd(bash(&fx, "make"), vec![("CC".into(), "evil".into())], None);
     let q = question(e.decide(&req));
     assert_eq!(q.offered.answers(), vec![Answer::YesOnce, Answer::No]);
-    assert!(e.apply_answer(&q, Answer::AlwaysHere).is_err());
-    assert!(e.apply_answer(&q, Answer::Never).is_err());
-    let (_, d) = e.apply_answer(&q, Answer::YesOnce).unwrap();
+    assert!(e.apply_answer(q.id, Answer::AlwaysHere).is_err());
+    assert!(e.apply_answer(q.id, Answer::Never).is_err());
+    let (_, d) = e.apply_answer(q.id, Answer::YesOnce).unwrap();
     assert!(d.is_allow());
     assert!(e.decide(&req).is_ask(), "yes once is once");
 }
@@ -525,16 +525,16 @@ fn a_command_with_a_secret_asks_twice_and_each_answer_covers_its_own_stage() {
         .with_secrets(vec!["GH_TOKEN".into()]);
     let q1 = question(e.decide_op(&op));
     assert_eq!(q1.operation, "run command");
-    let (_, d) = e.apply_answer(&q1, Answer::YesOnce).unwrap();
+    let (_, d) = e.apply_answer(q1.id, Answer::YesOnce).unwrap();
     let q2 = question(d);
     assert_eq!(q2.operation, "use secret");
     assert!(q2.subject.contains("GH_TOKEN"));
-    let (_, d) = e.apply_answer(&q2, Answer::YesOnce).unwrap();
+    let (_, d) = e.apply_answer(q2.id, Answer::YesOnce).unwrap();
     let plan = d.plan().unwrap();
     assert_eq!(plan.secrets, vec!["GH_TOKEN".to_string()]);
     // "always here" for the secret binds it to this command in this folder
     let q2 = question(e.decide_op(&op));
-    let (_, d) = e.apply_answer(&q2, Answer::YesOnce).unwrap();
+    let (_, d) = e.apply_answer(q2.id, Answer::YesOnce).unwrap();
     let q = question(d);
     let rule = q.offered.always_here.clone().unwrap();
     assert_eq!(
@@ -553,7 +553,7 @@ fn an_answer_that_was_not_offered_is_an_error() {
         vec![("A".into(), "b".into())],
         None,
     )));
-    assert!(e.apply_answer(&q, Answer::AlwaysEverywhere).is_err());
+    assert!(e.apply_answer(q.id, Answer::AlwaysEverywhere).is_err());
 }
 
 // ---- edit, delete, undo, file format -------------------------------------------------

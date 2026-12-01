@@ -198,11 +198,21 @@ sys.exit(0 if len(gets)==1 and gets[0]["path"].startswith("/openai/v1/models") a
   CLIENT_WS="$TMP/client_ws"
   DAEMON_WS2="$TMP/daemon_ws2"
   XDG="$TMP/xdg"
-  mkdir -p "$TMP/d2" "$CLIENT_WS" "$DAEMON_WS2" "$XDG/golem"
+  # golem's files all go under the temp directory (config, state with the undo journal, data).
+  GOLEM_XDG=(XDG_CONFIG_HOME="$XDG/config" XDG_STATE_HOME="$XDG/state" XDG_DATA_HOME="$XDG/data")
+  mkdir -p "$TMP/d2" "$CLIENT_WS" "$DAEMON_WS2" "$XDG/config" "$XDG/state" "$XDG/data"
   : > "$MOCK2_LOG"
-  # The model writes a file through the daemon's fs_write tool, then says it is done.
+  # A file that exists before the model overwrites it (so /undo has something to bring back),
+  # and a .git directory (a write under it is asked about).
+  printf 'original\n' > "$CLIENT_WS/made_by_model.txt"
+  mkdir -p "$CLIENT_WS/.git"
+  # The model runs a harmless command (the daemon's bash tool asks for host_full; golem runs it
+  # confined, in auto mode, without asking), writes under .git (asked), overwrites a file through
+  # fs_write, then says it is done.
   cat > "$TMP/script.json" <<JSON
 [
+  {"tool": "bash", "id": "toolu_smoke_b", "input": {"command": "echo smoke-bash-ok > bash_made.txt && grep -c original made_by_model.txt"}},
+  {"tool": "fs_write", "id": "toolu_smoke_g", "input": {"path": ".git/smoke_marker", "content": "marker\\n"}},
   {"tool": "fs_write", "id": "toolu_smoke_w", "input": {"path": "made_by_model.txt", "content": "written on the client machine\\n"}},
   {"text": "I wrote it for you."}
 ]
@@ -215,30 +225,43 @@ effector = "client"
 api_key = "test-key-not-real"
 anthropic_base_url = "http://127.0.0.1:$PORT2"
 TOML
-  # golem's guard config: commands are trusted (the scripted run needs none; the write inside
-  # the workspace is allowed by default).
-  printf 'exec = "trust"\n' > "$XDG/golem/guard.toml"
+  # No golem configuration at all: the default is auto mode (works within the folder).
   python3 -I "$HERE/mock_anthropic.py" "$PORT2" "$MOCK2_LOG" "$TMP/script.json" &
   MOCK2_PID=$!
   wait_for 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT2" 2>/dev/null || { fail "second mock server did not start"; exit 1; }
 
-  XDG_CONFIG_HOME="$XDG" "$AGD" daemon --socket "$SOCK2" --store "$TMP/store2" \
+  env "${GOLEM_XDG[@]}" "$AGD" daemon --socket "$SOCK2" --store "$TMP/store2" \
     --config "$TMP/config2.toml" --workspace "$DAEMON_WS2" >"$TMP/daemon2.log" 2>&1 &
   check "client-mode daemon socket appears" wait_for 15 test -S "$SOCK2"
   check "client-mode daemon startup prints no warnings" bash -c "! grep -q 'warning' '$TMP/daemon2.log'"
 
-  XDG_CONFIG_HOME="$XDG" python3 -I "$HERE/drive_golem_effects.py" "$GOLEM" "$SOCK2" \
+  env "${GOLEM_XDG[@]}" python3 -I "$HERE/drive_golem_effects.py" "$GOLEM" "$SOCK2" \
       "$CLIENT_WS" "$CLIENT_WS/made_by_model.txt" "$TMP/pty2.txt" > "$TMP/pty2.out" 2>&1 \
     && pass "effects pty driver expectations" || fail "effects pty driver expectations"
   sed 's/^/    /' "$TMP/pty2.out"
-  check "the file the model wrote exists in golem's workspace with its content" \
-    grep -qx "written on the client machine" "$CLIENT_WS/made_by_model.txt"
+  check "/undo restored the file the model overwrote (the driver saw the written content first)" \
+    grep -qx "original" "$CLIENT_WS/made_by_model.txt"
+  check "the harmless command the model ran wrote its file in golem's workspace (confined, no question)" \
+    grep -qx "smoke-bash-ok" "$CLIENT_WS/bash_made.txt"
+  check "the write under .git was approved in the box and landed" \
+    grep -qx "marker" "$CLIENT_WS/.git/smoke_marker"
+  audit_has() { grep -qP "$1" "$XDG/config/golem/audit.log"; }
+  check "audit log: the harmless command was allowed by the mode (auto)" \
+    audit_has 'exec\tallow\tmode: auto'
+  check "audit log: the .git write was asked, answered and then allowed" bash -c "
+    grep -qP 'write\task\t' '$XDG/config/golem/audit.log' &&
+    grep -qP 'write\tanswered\t' '$XDG/config/golem/audit.log' &&
+    grep -qP 'write\tallow\tanswer' '$XDG/config/golem/audit.log'"
+  check "no guard.toml and no permissions.toml were needed: defaults only" bash -c "[[ ! -e '$XDG/config/golem/guard.toml' && ! -e '$XDG/config/golem/permissions.toml' ]]"
+  check "the undo journal lives under the state directory, private" bash -c "[[ \$(stat -c %a '$XDG/state/golem/undo') == 700 ]]"
   check "the daemon's own workspace is untouched" bash -c "[[ -z \"\$(ls -A '$DAEMON_WS2')\" ]]"
-  check "the model got the tool result back (2 requests, last carries a non-error tool_result)" \
+  check "the model got every tool result back (4 requests, all non-error, the command's output among them)" \
     python3 -I -c '
 import json,sys
 lines=[json.loads(l) for l in open(sys.argv[1])]
-ok=len(lines)==2 and any(t["tool_use_id"]=="toolu_smoke_w" and not t["is_error"] for t in lines[-1]["tool_results"])
+res={t["tool_use_id"]: t for l in lines for t in l["tool_results"]}
+ok=(len(lines)==4 and set(res)=={"toolu_smoke_b","toolu_smoke_g","toolu_smoke_w"}
+    and all(not t["is_error"] for t in res.values()) and "1" in res["toolu_smoke_b"]["content"])
 sys.exit(0 if ok else 1)' "$MOCK2_LOG"
   check "client-mode request lists the routed tools but not preview_edit, computer_use or the subagent tools" \
     python3 -I -c '

@@ -79,6 +79,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "agd-permissions"
+version = "0.1.0"
+dependencies = [
+ "agd-effector",
+ "agd-proto",
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "agd-proto"
 version = "0.1.0"
 dependencies = [
@@ -851,6 +861,7 @@ version = "0.1.0"
 dependencies = [
  "agd-client",
  "agd-effector",
+ "agd-permissions",
  "agd-proto",
  "clap",
  "crossterm",
