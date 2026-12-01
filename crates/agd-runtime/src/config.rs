@@ -295,6 +295,26 @@ pub struct AgdConfig {
     /// `"local"` (default) or `"client"`: where tool effects happen.
     #[serde(default)]
     pub effector: EffectorMode,
+    /// Measurement of the mind (`/agatho`): numbers only, kept in the tenant's own store.
+    #[serde(default)]
+    pub telemetry: TelemetrySettings,
+}
+
+/// `[telemetry]` in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelemetrySettings {
+    /// Raw telemetry records are kept this many days; hourly and daily roll-ups are kept
+    /// indefinitely.
+    pub raw_retention_days: u64,
+}
+
+impl Default for TelemetrySettings {
+    fn default() -> Self {
+        Self {
+            raw_retention_days: crate::telemetry::DEFAULT_RAW_RETENTION_DAYS,
+        }
+    }
 }
 
 impl Default for AgdConfig {
@@ -307,6 +327,7 @@ impl Default for AgdConfig {
             providers: ProvidersConfig::default(),
             decider: DeciderConfig::default(),
             effector: EffectorMode::default(),
+            telemetry: TelemetrySettings::default(),
         }
     }
 }

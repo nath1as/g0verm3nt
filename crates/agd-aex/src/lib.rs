@@ -69,6 +69,15 @@ const CATALOG_PROP: &[u8] = b"agd/catalog";
 /// Internal property storing known non-Continuum shard slugs on `ShardId::Continuum`.
 const SHARD_INDEX_PROP: &[u8] = b"agd/shard_index";
 
+/// Property of the facts in the daemon-owned telemetry History.
+const TELEMETRY_PROP: &[u8] = b"agd/telemetry";
+
+/// Deterministic 32-byte [`HistoryId`] of the daemon-owned telemetry History. It is not derived
+/// from a [`ShardId`]: no shard (and so no mount, listing, recall or materialisation) can name it.
+pub fn telemetry_history_id() -> HistoryId {
+    HistoryId(*blake3::hash(b"agathodaemon/telemetry/v1").as_bytes())
+}
+
 /// Default maximum open `Present<Stored<StdDir>>` handles in [`ShardPool`].
 pub const DEFAULT_MAX_OPEN_SHARDS: usize = 32;
 
@@ -294,6 +303,8 @@ struct ShardPool {
     open: BTreeMap<ShardId, PooledShard>,
     evictions: u64,
     known_shards: BTreeSet<ShardId>,
+    /// The telemetry History, opened on first use. Never in `open` or `known_shards`.
+    telemetry: Option<Present<Stored<StdDir>>>,
 }
 
 impl ShardPool {
@@ -306,7 +317,24 @@ impl ShardPool {
             open: BTreeMap::new(),
             evictions: 0,
             known_shards: BTreeSet::new(),
+            telemetry: None,
         }
+    }
+
+    /// Borrow the telemetry `Present`, creating the History on first use.
+    fn telemetry_mut(&mut self) -> Result<&mut Present<Stored<StdDir>>> {
+        if self.telemetry.is_none() {
+            let mut stored = retry_transient_lock(|| {
+                self.store
+                    .writer(telemetry_history_id(), Some(WRITER_HOLDER_NAME))
+            })
+            .map_err(|e| map_aex_err("Store::writer(telemetry)", e))?;
+            configure_stored(&mut stored, self.config.sync_on_write);
+            let present = Present::open(stored)
+                .map_err(|e| map_aex_err("Present::open(telemetry)", e))?;
+            self.telemetry = Some(present);
+        }
+        Ok(self.telemetry.as_mut().expect("just opened"))
     }
 
     fn has_persisted_history(&self, id: HistoryId) -> Result<bool> {
@@ -392,6 +420,11 @@ impl ShardPool {
     }
 
     fn flush_all(&mut self) -> Result<()> {
+        if let Some(t) = &mut self.telemetry {
+            t.trace_mut()
+                .sync()
+                .map_err(|e| map_aex_err("Stored::sync(telemetry)", e))?;
+        }
         for (shard, entry) in &mut self.open {
             entry
                 .present
@@ -743,6 +776,113 @@ impl AexBackend {
             })
             .map_err(|e| map_aex_err("Present::standing", e))?;
         Ok(report)
+    }
+
+    /// Write (replace) facts in the telemetry History in one change, then sync once. Keys are
+    /// ordinary strings; `value` is opaque to the store.
+    pub fn telemetry_put(&self, facts: &[(String, Vec<u8>)]) -> Result<()> {
+        if facts.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let present = guard.telemetry_mut()?;
+        let ins: Vec<FactIn<'_>> = facts
+            .iter()
+            .map(|(k, v)| FactIn {
+                key: k.as_bytes(),
+                prop: TELEMETRY_PROP,
+                value: v,
+            })
+            .collect();
+        retry_transient_lock(|| present.arise_in_place(&ins))
+            .map_err(|e| map_aex_err("Present::arise_in_place(telemetry)", e))?;
+        present
+            .trace_mut()
+            .sync()
+            .map_err(|e| map_aex_err("Stored::sync(telemetry)", e))?;
+        Ok(())
+    }
+
+    /// Active telemetry facts under `prefix`, at most `limit`: oldest first, or the newest
+    /// `limit` (returned oldest first) when `newest`. Returns nothing before the first write.
+    pub fn telemetry_scan(
+        &self,
+        prefix: &str,
+        limit: usize,
+        newest: bool,
+    ) -> Result<Vec<(String, Vec<u8>)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.telemetry.is_none() && !guard.has_persisted_history(telemetry_history_id())? {
+            return Ok(Vec::new());
+        }
+        let present = guard.telemetry_mut()?;
+        let len = present.len();
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let region = if prefix.is_empty() {
+            Region::full()
+        } else {
+            Region::prefix(prefix.as_bytes())
+        };
+        let Some(cut) = Cut::single(PropSet::only(&[TELEMETRY_PROP]), region) else {
+            return Ok(Vec::new());
+        };
+        let req = Request {
+            form: Some(Expr::Within(Box::new(Expr::Now(present.id(), len)), cut)),
+            bound: Bound {
+                max_facts: u64::try_from(limit).unwrap_or(u64::MAX),
+                max_bytes: u64::MAX,
+            },
+            order: if newest { Order::TimeDesc } else { Order::TimeAsc },
+            ground: None,
+            values: true,
+        };
+        let ans = present
+            .request(&req, &Alone)
+            .map_err(|e| map_aex_err("Present::request(telemetry)", e))?;
+        let mut out: Vec<(String, Vec<u8>)> = ans
+            .rows
+            .into_iter()
+            .filter_map(|row| {
+                let value = row.value?.into_owned();
+                let key = std::str::from_utf8(row.key.as_bytes()).ok()?.to_string();
+                Some((key, value))
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// Eject the active telemetry facts whose key lies in `[lo, hi)` from `Present`. The
+    /// History itself is append-only and keeps them on disk; they are no longer read.
+    pub fn telemetry_eject_range(&self, lo: &str, hi: &str) -> Result<()> {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.telemetry.is_none() && !guard.has_persisted_history(telemetry_history_id())? {
+            return Ok(());
+        }
+        let present = guard.telemetry_mut()?;
+        let len = present.len();
+        if len == 0 {
+            return Ok(());
+        }
+        let region = Region::range(lo.as_bytes(), Some(hi.as_bytes()))
+            .map_err(|e| map_aex_err("Region::range(telemetry)", e))?;
+        let Some(cut) = Cut::single(PropSet::only(&[TELEMETRY_PROP]), region) else {
+            return Ok(());
+        };
+        let form = Expr::Within(Box::new(Expr::Now(present.id(), len)), cut);
+        present
+            .eject(&form, &Alone)
+            .map_err(|e| map_aex_err("Present::eject(telemetry)", e))?;
+        present
+            .trace_mut()
+            .sync()
+            .map_err(|e| map_aex_err("Stored::sync(telemetry)", e))?;
+        Ok(())
     }
 
     fn finish_write(
@@ -1227,6 +1367,50 @@ mod tests {
             has(ft.compressed(), b"raw"),
             ft.mapping_enabled(),
         )
+    }
+
+    #[test]
+    fn telemetry_history_is_invisible_to_shards_and_recall_and_survives_reopen() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("store");
+        {
+            let mut backend = AexBackend::open(&store_dir).unwrap();
+            backend
+                .put_in_place(&ShardId::Topic("t".into()), "k", Prop::Text, b"zebra notes")
+                .unwrap();
+            assert!(backend.telemetry_scan("", 10, false).unwrap().is_empty());
+            backend
+                .telemetry_put(&[
+                    ("raw/a/1".into(), b"zebra telemetry".to_vec()),
+                    ("raw/a/2".into(), b"two".to_vec()),
+                    ("roll/h/1".into(), b"three".to_vec()),
+                ])
+                .unwrap();
+            // Replacing a key keeps one active value.
+            backend.telemetry_put(&[("raw/a/2".into(), b"two-b".to_vec())]).unwrap();
+            let raw = backend.telemetry_scan("raw/", 10, false).unwrap();
+            assert_eq!(
+                raw,
+                vec![
+                    ("raw/a/1".to_string(), b"zebra telemetry".to_vec()),
+                    ("raw/a/2".to_string(), b"two-b".to_vec())
+                ]
+            );
+            let newest = backend.telemetry_scan("raw/", 1, true).unwrap();
+            assert_eq!(newest.len(), 1);
+            assert_eq!(newest[0].0, "raw/a/2");
+            // Not a shard: not known, not recalled.
+            let known = backend.known_shards().unwrap();
+            assert!(known.iter().all(|s| matches!(s, ShardId::Continuum | ShardId::Topic(_))));
+            assert_eq!(known.len(), 2);
+            let hits = backend.recall_similar("zebra", None, 10).unwrap();
+            assert!(hits.iter().all(|h| h.shard == ShardId::Topic("t".into())), "{hits:?}");
+            backend.telemetry_eject_range("raw/a/1", "raw/a/2").unwrap();
+        }
+        let backend = AexBackend::open(&store_dir).unwrap();
+        let raw = backend.telemetry_scan("raw/", 10, false).unwrap();
+        assert_eq!(raw, vec![("raw/a/2".to_string(), b"two-b".to_vec())]);
+        assert_eq!(backend.telemetry_scan("roll/", 10, false).unwrap().len(), 1);
     }
 
     #[test]

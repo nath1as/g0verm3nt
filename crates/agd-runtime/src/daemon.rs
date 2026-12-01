@@ -28,7 +28,7 @@ use agd_core::policy::{
 use agd_core::resolve::{PromptPlan, RebaseTrigger, SystemBlock};
 use agd_core::schema::{
     ActionReceipt, AttentionLane, ContentBlock, CoreError, InputSource, MessageRole, ModelId, Prop,
-    ProviderId, ReceiptStatus, ShardId, StreamExchange, TaintLevel, TurnOutcome, keys,
+    ReceiptStatus, ShardId, StreamExchange, TaintLevel, TurnOutcome, keys,
 };
 use agd_core::wire::WireMessage;
 use agd_providers::router::CallerRole;
@@ -58,6 +58,8 @@ use agd_proto::{MAX_TRANSCRIPT_ITEMS, NoticeKind, ToolStatus, TranscriptItem, Us
 use crate::m5::{ConsolidationConfig, M5ToolSuite, consolidate_on_sleep};
 use crate::mcp::{McpClient, McpConfig, discover_and_verify_any};
 use crate::orchestration_tools::OrchestrationToolSuite;
+use crate::telemetry::store::TelemetryStore;
+use crate::telemetry::{Clock, SystemClock, Telemetry, TelemetryConfig};
 use crate::effector::{Effector, EffectorExt, LocalEffector, RemoteEffector, mtime_to_u64};
 use crate::sandbox::SandboxedRunner;
 use crate::scheduler::{
@@ -134,6 +136,10 @@ pub struct DaemonHostConfig {
     /// Test hook: builds the local [`agd_effector::Host`] (default: probe). Never called in
     /// client-effector mode, so a factory that panics proves no host is constructed there.
     pub host_factory: Option<Arc<dyn Fn(&Path) -> agd_effector::Host + Send + Sync>>,
+    /// Test hook: where telemetry is stored (default: the daemon-owned History in the store).
+    pub telemetry_store: Option<Arc<dyn TelemetryStore>>,
+    /// Test hook: the clock telemetry uses (default: the system clock).
+    pub telemetry_clock: Option<Arc<dyn Clock>>,
 }
 
 impl fmt::Debug for DaemonHostConfig {
@@ -186,7 +192,21 @@ impl DaemonHostConfig {
             approval_timeout: Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS),
             event_ring_capacity: DEFAULT_EVENT_RING_CAPACITY,
             host_factory: None,
+            telemetry_store: None,
+            telemetry_clock: None,
         }
+    }
+
+    /// Test hook: keep telemetry in `store` instead of the store's telemetry History.
+    pub fn with_telemetry_store(mut self, store: Arc<dyn TelemetryStore>) -> Self {
+        self.telemetry_store = Some(store);
+        self
+    }
+
+    /// Test hook: drive telemetry (and so the shadow baseline's cache expiry) from `clock`.
+    pub fn with_telemetry_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.telemetry_clock = Some(clock);
+        self
     }
 
     /// Test hook: replace how the local host is built (see [`Self::host_factory`]).
@@ -857,17 +877,18 @@ impl InferHandler for RouterInferHandler {
                 opts.temperature = Some(temp);
             }
 
-            let response = self
-                .router
-                .generate(
+            let response = agd_providers::router::with_call_label(
+                "infer",
+                self.router.generate(
                     &alias,
                     CallerRole::SideCallOrSubagent,
                     &plan,
                     &opts,
                     &mut |_| {},
-                )
-                .await
-                .map_err(|err| IpcError::InferFailed(err.to_string()))?;
+                ),
+            )
+            .await
+            .map_err(|err| IpcError::InferFailed(err.to_string()))?;
 
             let mut output_text = String::new();
             for block in &response.blocks {
@@ -907,15 +928,7 @@ fn parse_json_lenient(raw: &str) -> Option<serde_json::Value> {
 }
 
 fn format_model_id(model: &ModelId) -> String {
-    let prefix = match model.provider {
-        ProviderId::Anthropic => "anthropic",
-        ProviderId::OpenAi => "openai",
-        ProviderId::Gemini => "gemini",
-        ProviderId::Synthetic => "synthetic",
-        ProviderId::Local => "local",
-        ProviderId::Agy => "agy",
-    };
-    format!("{prefix}:{}", model.model)
+    crate::telemetry::model_spec(model)
 }
 
 #[derive(Clone)]
@@ -941,6 +954,9 @@ struct DaemonControlHandler {
     model_state_path: PathBuf,
     /// `default_model` from the configuration.
     default_model: String,
+    /// Client-effector mode: shard management belongs to the mind, not to a client.
+    hosted: bool,
+    telemetry: Arc<Telemetry>,
 }
 
 /// Builds [`DaemonStatusSnapshot`]s and publishes `StatusChanged` events (PROTOCOL-V1 section 6).
@@ -975,7 +991,7 @@ impl StatusPublisher {
                 .ledger()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let total_usage = *ledger.total_usage();
+            let total_usage = ledger.total_usage();
             let hit_pct = (total_usage.cache_hit_ratio() * 100.0).clamp(0.0, 100.0);
             (
                 ledger.total_cost_usd(),
@@ -1052,7 +1068,53 @@ impl DaemonControlHandler {
     }
 
     fn handle_sync(&self, req: IpcRequest) -> std::result::Result<IpcResponse, (String, String)> {
+        if self.hosted
+            && matches!(
+                req,
+                IpcRequest::ShardMount { .. }
+                    | IpcRequest::ShardUnmount { .. }
+                    | IpcRequest::ShardRefresh { .. }
+                    | IpcRequest::ShardList
+            )
+        {
+            return Err((
+                "unavailable".into(),
+                "not available for a hosted mind".into(),
+            ));
+        }
         match req {
+            IpcRequest::ContextReport => {
+                let snap = self.telemetry.context_snapshot();
+                let untrusted_sources = self
+                    .backend
+                    .mounts(&ShardId::Continuum)
+                    .map_err(|e| ("backend_error".into(), e.to_string()))?
+                    .iter()
+                    .filter(|m| matches!(m.target, ShardId::External(_)))
+                    .count();
+                Ok(IpcResponse::ContextReport {
+                    budget_tokens: snap.budget_tokens,
+                    used_tokens: snap.used_tokens,
+                    parts: agd_proto::CONTEXT_LABELS
+                        .iter()
+                        .zip(snap.parts)
+                        .map(|(label, tokens)| agd_proto::ContextPart {
+                            label: (*label).to_string(),
+                            tokens,
+                        })
+                        .collect(),
+                    last_rebase: snap.last_rebase.map(|(age_ms, reason)| agd_proto::ContextRebase {
+                        age_ms,
+                        reason,
+                    }),
+                    last_cache_hit_pct: snap.last_cache_hit_pct,
+                    untrusted_sources: u32::try_from(untrusted_sources).unwrap_or(u32::MAX),
+                    estimated: snap.estimated,
+                })
+            }
+            IpcRequest::AgathoReport { window } => Ok(IpcResponse::AgathoReport {
+                report: Box::new(self.telemetry.report(window)),
+            }),
             IpcRequest::Steer { message } => {
                 if message.trim().is_empty() {
                     return Err(("invalid_request".into(), "steer message cannot be empty".into()));
@@ -1507,6 +1569,8 @@ impl ControlHandler for DaemonControlHandler {
                     | IpcRequest::IntentionList
                     | IpcRequest::ProviderList
                     | IpcRequest::ListModels
+                    | IpcRequest::ContextReport
+                    | IpcRequest::AgathoReport { .. }
             );
             let result = match req {
                 req @ (IpcRequest::ProviderList
@@ -1911,6 +1975,7 @@ struct TurnLoopResources {
     workspace_root: PathBuf,
     wakeup_notify: Arc<Notify>,
     shutdown_rx: watch::Receiver<bool>,
+    telemetry: Arc<Telemetry>,
 }
 
 impl TurnLoopResources {
@@ -2144,7 +2209,8 @@ async fn run_three_tier_decider(
             timeout_ms: 15_000,
             ..GenerateOptions::default()
         };
-        let call_res = match res.engine.transport.as_deref() {
+        let call_res = agd_providers::router::with_call_label("decider", async {
+        match res.engine.transport.as_deref() {
             Some(t) => {
                 res.engine
                     .router
@@ -2170,7 +2236,9 @@ async fn run_three_tier_decider(
                     )
                     .await
             }
-        };
+        }
+        })
+        .await;
         if let Ok(resp) = call_res {
             let raw_text: String = resp
                 .blocks
@@ -2394,6 +2462,7 @@ async fn execute_queued_turn(
         Some(pre_turn_parts.join("\n\n"))
     };
 
+    res.telemetry.begin_turn();
     let mut current_req = TurnRequest::new(model_alias.clone(), turn.user_text)
         .with_source(turn.source)
         .with_now_ms(now_epoch_ms());
@@ -2504,11 +2573,13 @@ async fn execute_queued_turn(
         let ipc_for_steer = Arc::clone(&res.ipc_state);
         let live_for_steer = Arc::clone(&res.live_stream);
         let status_for_steer = Arc::clone(&res.status);
+        let telemetry_for_steer = Arc::clone(&res.telemetry);
         let mut backend_for_turn = res.backend.clone();
         let turn_res = res
             .engine
             .run_turn_with_steer(&mut backend_for_turn, req_with_tx, move || {
                 let msg = ipc_for_steer.steering.take_steer()?;
+                telemetry_for_steer.note_steer();
                 live_for_steer.record_event(
                     &ipc_for_steer.events,
                     TurnEventKind::SteerInjected {
@@ -2573,6 +2644,7 @@ async fn execute_queued_turn(
                     } = stop_res.verdict
                     {
                         stop_retry_count += 1;
+                        res.telemetry.note_stop_blocked();
                         if suppress_output {
                             res.live_stream.clear_provisional();
                         }
@@ -2654,12 +2726,14 @@ async fn execute_queued_turn(
         }
     }
 
+    res.telemetry.end_turn(&final_outcome);
     res.live_stream.record_event(
         &res.ipc_state.events,
         TurnEventKind::TurnFinished {
             outcome: final_outcome,
         },
     );
+    res.telemetry.flush_in_background();
 
     finish_turn_mailbox_state(res);
 }
@@ -2793,6 +2867,27 @@ impl DaemonHost {
         } else {
             Arc::new(agd_config.build_live_model_router_with_vault(&vault_keys))
         };
+        // Telemetry: numbers only, in the daemon-owned History of the tenant's own store.
+        let telemetry_store: Arc<dyn TelemetryStore> = match &cfg.telemetry_store {
+            Some(s) => Arc::clone(s),
+            None => Arc::new(backend.clone()),
+        };
+        let telemetry = Telemetry::open(
+            telemetry_store,
+            cfg.telemetry_clock.clone().unwrap_or_else(|| Arc::new(SystemClock)),
+            Arc::clone(router.ledger()),
+            TelemetryConfig {
+                raw_retention_days: agd_config.telemetry.raw_retention_days,
+                budget_tokens: agd_config.budget_tokens,
+                verified_path: Some(cfg.store_dir.join("eval").join("latest.json")),
+                ..TelemetryConfig::default()
+            },
+        );
+        // Lifetime totals: the ledger starts from what earlier runs recorded.
+        telemetry.seed_ledger();
+        router.set_observer(Arc::new(crate::telemetry::WeakCallObserver(Arc::downgrade(
+            &telemetry,
+        ))));
         let providers = Arc::new(ProviderManager::new(
             agd_config.clone(),
             Arc::clone(&router),
@@ -2845,6 +2940,8 @@ impl DaemonHost {
         capabilities.push(agd_proto::CAPABILITY_PROVIDERS.to_string());
         capabilities.push(agd_proto::CAPABILITY_MODELS.to_string());
         capabilities.push(agd_proto::CAPABILITY_TRANSCRIPT_V1.to_string());
+        capabilities.push(agd_proto::CAPABILITY_CONTEXT.to_string());
+        capabilities.push(agd_proto::CAPABILITY_AGATHO_V1.to_string());
         ipc_state.set_feature_capabilities(capabilities);
         // No dedicated Continuum id exists yet: use the hex of the Continuum History id.
         ipc_state.set_continuum_id(
@@ -2969,6 +3066,7 @@ impl DaemonHost {
             ElisionConfig::default(),
         )
         .with_approval_handler(Arc::clone(&approval_broker) as Arc<dyn ApprovalHandler>)
+        .with_observer(Arc::clone(&telemetry) as Arc<dyn crate::telemetry::events::TurnObserver>)
         .with_config(TurnEngineConfig {
             budget_tokens: agd_config.budget_tokens,
             ..TurnEngineConfig::default()
@@ -3019,10 +3117,20 @@ impl DaemonHost {
             // Weak: the broker owns the observer and the publisher owns the broker, and the
             // publisher holds the store open; a strong cycle would leak the store lock.
             let status = Arc::downgrade(&status);
+            let telemetry_for_approvals = Arc::downgrade(&telemetry);
             approval_broker.set_observer(Arc::new(move |notice| {
                 let Some(status) = status.upgrade() else {
                     return;
                 };
+                if let Some(t) = telemetry_for_approvals.upgrade() {
+                    match &notice {
+                        ApprovalNotice::Requested(_) => t.note_approval_asked(),
+                        ApprovalNotice::Resolved { approved: false, .. } => {
+                            t.note_approval_denied()
+                        }
+                        ApprovalNotice::Resolved { .. } => {}
+                    }
+                }
                 match notice {
                     ApprovalNotice::Requested(mut approval) => {
                         status.redact_approval(&mut approval);
@@ -3068,6 +3176,7 @@ impl DaemonHost {
             workspace_root: cfg.workspace_root.clone(),
             wakeup_notify: Arc::clone(&wakeup_notify),
             shutdown_rx: shutdown_rx.clone(),
+            telemetry: Arc::clone(&telemetry),
         };
         let loop_handle = tokio::spawn(run_continuum_loop(loop_res));
 
@@ -3094,6 +3203,8 @@ impl DaemonHost {
             pending_model,
             model_state_path,
             default_model: agd_config.default_model.clone(),
+            hosted: client_mode,
+            telemetry: Arc::clone(&telemetry),
         });
 
         let ipc_server = UnixIpcServer::bind_with_control(
@@ -3120,6 +3231,7 @@ impl DaemonHost {
             mirror_path,
             mcp_clients,
             reconciled_receipts_on_boot,
+            telemetry,
         })
     }
 }
@@ -3230,6 +3342,7 @@ pub struct RunningDaemon {
     mirror_path: PathBuf,
     mcp_clients: Vec<McpClient>,
     reconciled_receipts_on_boot: usize,
+    telemetry: Arc<Telemetry>,
 }
 
 impl RunningDaemon {
@@ -3287,6 +3400,7 @@ impl RunningDaemon {
             server.shutdown().await;
         }
 
+        self.telemetry.flush();
         {
             let guard = self
                 .backend
@@ -3315,6 +3429,7 @@ impl Drop for RunningDaemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agd_core::schema::ProviderId;
     use crate::scheduler::Intention;
     use agd_core::policy::{PolicyRequest, PolicyVerdict};
     use agd_providers::MockTransport;

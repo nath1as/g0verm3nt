@@ -3,6 +3,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::agatho::{AgathoReport, AgathoWindow, ContextPart, ContextRebase};
 use crate::effect::{EffectRequest, EffectResponse, HostInfo};
 use crate::error::ProtoError;
 use crate::provider::{ModelInfo, ProviderStatus, Secret};
@@ -379,6 +380,15 @@ pub enum Request {
     SetModel {
         model: String,
     },
+    /// What the mind is holding and how full it is, without internals. Needs the `context`
+    /// capability.
+    ContextReport,
+    /// Measured and estimated cost, cache, quality and latency figures for `window`. Needs the
+    /// `agatho.v1` capability.
+    AgathoReport {
+        #[serde(default)]
+        window: AgathoWindow,
+    },
 }
 
 /// IPC responses returned over the local Unix domain socket.
@@ -438,6 +448,24 @@ pub enum Response {
     ModelList {
         active: String,
         models: Vec<ModelInfo>,
+    },
+    /// Answer to [`Request::ContextReport`]. The labels are the five of [`crate::CONTEXT_LABELS`];
+    /// no shard name, key or tier name is ever sent.
+    ContextReport {
+        budget_tokens: u64,
+        used_tokens: u64,
+        parts: Vec<ContextPart>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_rebase: Option<ContextRebase>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_cache_hit_pct: Option<f64>,
+        untrusted_sources: u32,
+        /// True when the figures are the daemon's estimates rather than provider-reported.
+        estimated: bool,
+    },
+    /// Answer to [`Request::AgathoReport`].
+    AgathoReport {
+        report: Box<AgathoReport>,
     },
     Error {
         code: String,

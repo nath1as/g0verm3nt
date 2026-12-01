@@ -1,0 +1,34 @@
+{
+  "kind": "context_report",
+  "budget_tokens": 128000,
+  "used_tokens": 52800,
+  "parts": [
+    {
+      "label": "instructions",
+      "tokens": 6200
+    },
+    {
+      "label": "tools",
+      "tokens": 4100
+    },
+    {
+      "label": "memory",
+      "tokens": 11800
+    },
+    {
+      "label": "conversation",
+      "tokens": 18300
+    },
+    {
+      "label": "files and tool results",
+      "tokens": 12400
+    }
+  ],
+  "last_rebase": {
+    "age_ms": 840000,
+    "reason": "free_ttl_expired"
+  },
+  "last_cache_hit_pct": 71.0,
+  "untrusted_sources": 0,
+  "estimated": false
+}

@@ -1,0 +1,142 @@
+//! The hook between the turn engine and the telemetry recorder.
+//!
+//! The engine reports what happens in a turn through [`TurnObserver`]. Every event carries
+//! numbers and names only: sizes, counts, durations, tool names and a stable 64-bit hash of a
+//! text where "the same text again" matters (the shadow baseline and the re-read detector). The
+//! engine never changes behaviour because of an observer, and an observer never sees content.
+
+use agd_core::resolve::PlanBreakdown;
+use agd_core::schema::{ModelId, ToolDef};
+
+/// The size and identity of a text, without the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sized {
+    /// Characters, as the token estimators count them.
+    pub chars: usize,
+    /// FNV-1a 64 of the UTF-8 bytes. In memory only: never persisted or reported.
+    pub hash: u64,
+}
+
+impl Sized {
+    pub fn of(text: &str) -> Self {
+        Self {
+            chars: text.chars().count(),
+            hash: fnv1a64(text.as_bytes()),
+        }
+    }
+
+    pub fn new(chars: usize, hash: u64) -> Self {
+        Self { chars, hash }
+    }
+
+    /// The size and identity of several texts taken as one (their concatenation).
+    pub fn of_parts<'a>(parts: impl Iterator<Item = &'a str>) -> Self {
+        let mut chars = 0usize;
+        let mut hash: u64 = FNV_OFFSET;
+        for p in parts {
+            chars += p.chars().count();
+            hash = fnv1a64_continue(hash, p.as_bytes());
+        }
+        Self { chars, hash }
+    }
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// FNV-1a, 64 bit.
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    fnv1a64_continue(FNV_OFFSET, bytes)
+}
+
+fn fnv1a64_continue(mut h: u64, bytes: &[u8]) -> u64 {
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// A turn of the mind's engine starts: the user message and the context injected before it.
+#[derive(Debug, Clone, Copy)]
+pub struct TurnStart {
+    pub user: Sized,
+    pub pre_turn: Option<Sized>,
+}
+
+/// An LLM call of the mind is about to be made (after materialisation and any rebase).
+pub struct CallPlan<'a> {
+    pub model: &'a ModelId,
+    /// Estimated prompt tokens by part.
+    pub breakdown: PlanBreakdown,
+    /// Characters of the whole prompt, for the per-model characters-per-token calibration.
+    pub prompt_chars: usize,
+    pub budget_tokens: usize,
+    /// The materializer's characters-per-token estimate.
+    pub chars_per_token: f64,
+    /// `Some(trigger kind)` on the first call after a rebase.
+    pub rebase_trigger: Option<&'a str>,
+    /// True when this call repeats one that failed with a context overflow.
+    pub retried: bool,
+    /// Every tool an ordinary harness would send (the engine's frozen core tools).
+    pub full_tools: &'a [ToolDef],
+    /// Tier 0 and tier 1 text, taken together: what an ordinary harness puts in its system text.
+    pub system: Sized,
+}
+
+/// One part of an assistant message.
+#[derive(Debug, Clone)]
+pub enum AssistantPart {
+    Text(Sized),
+    ToolUse {
+        id: String,
+        name: String,
+        /// The JSON arguments as text.
+        args: Sized,
+    },
+}
+
+/// What the model said after a call.
+#[derive(Debug, Clone)]
+pub struct AssistantMessage {
+    pub parts: Vec<AssistantPart>,
+}
+
+/// How an edit tool call ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditResult {
+    Applied,
+    Drift,
+    HashlineMismatch,
+    Failed,
+}
+
+/// One finished tool call.
+#[derive(Debug, Clone)]
+pub struct ToolEvent {
+    pub tool_call_id: String,
+    pub name: String,
+    pub is_error: bool,
+    pub duration_ms: u64,
+    /// The output before elision (after secret redaction).
+    pub raw: Sized,
+    pub raw_lines: usize,
+    /// Characters of the output that went into the context.
+    pub kept_chars: usize,
+    pub omitted_lines: usize,
+    /// Identity of the call (tool name and arguments), for re-read detection. In memory only.
+    pub call_hash: u64,
+    /// `Some` for an edit tool.
+    pub edit: Option<EditResult>,
+    /// `Some(passed)` when the call ran a `verify_cmd`.
+    pub verify_passed: Option<bool>,
+}
+
+/// Receives what happens during the mind's turns. Called inline by the engine, so it must be
+/// quick, must not block and must not fail the turn.
+pub trait TurnObserver: Send + Sync {
+    fn turn_started(&self, _e: &TurnStart) {}
+    fn call_planned(&self, _e: &CallPlan<'_>) {}
+    fn assistant_message(&self, _e: &AssistantMessage) {}
+    fn tool_finished(&self, _e: &ToolEvent) {}
+    fn overflow_recovered(&self) {}
+}

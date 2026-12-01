@@ -1,0 +1,304 @@
+//! Wire types for `ContextReport` (GOLEM-UX.md 4.3) and `AgathoReport` (AGATHO-METRICS.md).
+//!
+//! Everything here is numbers and names only: no prompt text, reply text, file content, path or
+//! command ever appears in these types.
+
+use serde::{Deserialize, Serialize};
+
+/// Capability string in `Welcome` for [`crate::Request::ContextReport`].
+pub const CAPABILITY_CONTEXT: &str = "context";
+
+/// Capability string in `Welcome` for [`crate::Request::AgathoReport`].
+pub const CAPABILITY_AGATHO_V1: &str = "agatho.v1";
+
+/// The five fixed labels of a context report, in display order.
+pub const CONTEXT_LABELS: [&str; 5] = [
+    "instructions",
+    "tools",
+    "memory",
+    "conversation",
+    "files and tool results",
+];
+
+/// One labelled slice of the mind's context in [`crate::Response::ContextReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextPart {
+    /// One of [`CONTEXT_LABELS`].
+    pub label: String,
+    pub tokens: u64,
+}
+
+/// When and why the mind's context was last rebuilt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextRebase {
+    pub age_ms: u64,
+    /// The rebase trigger's snake_case kind, for example `free_ttl_expired`.
+    pub reason: String,
+}
+
+/// Time window of an [`AgathoReport`]. Every window but `turn` is a span of wall-clock time
+/// that does not depend on when the daemon started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgathoWindow {
+    /// The most recent turn.
+    Turn,
+    /// The last 60 minutes.
+    Hour,
+    /// The last 24 hours.
+    #[default]
+    Day,
+    /// The last 7 days.
+    Week,
+    /// Everything ever recorded.
+    All,
+}
+
+impl AgathoWindow {
+    pub const ALL: [Self; 5] = [Self::Turn, Self::Hour, Self::Day, Self::Week, Self::All];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Turn => "turn",
+            Self::Hour => "hour",
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::All => "all",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|w| w.as_str() == s)
+    }
+}
+
+/// The three kinds of number of AGATHO-METRICS.md section 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FigureKind {
+    Measured,
+    Estimated,
+    Verified,
+}
+
+/// Billed cost and token counts (measured).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CostSection {
+    pub billed_usd: f64,
+    /// Uncached input tokens.
+    pub input_tokens: u64,
+    pub cached_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    /// False when any model in the window was priced with a default rate.
+    pub pricing_known: bool,
+    pub by_role: Vec<RoleCost>,
+}
+
+/// Cost of the calls of one caller role (`mind`, `subagent`, `decider`, `infer`, `side_call`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoleCost {
+    pub role: String,
+    pub calls: u64,
+    pub billed_usd: f64,
+}
+
+/// Prompt-cache health (measured).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CacheSection {
+    /// Cached read tokens over all prompt tokens, in percent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hit_rate_pct: Option<f64>,
+    /// Same ratio over the first call after each rebase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_rebase_hit_pct: Option<f64>,
+    pub rebases: u64,
+    pub rebases_by_trigger: Vec<TriggerCount>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerCount {
+    pub trigger: String,
+    pub count: u64,
+}
+
+/// Context handling (measured).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContextSection {
+    /// Characters of tool output before elision.
+    pub tool_output_raw_chars: u64,
+    /// Characters of tool output kept after elision.
+    pub tool_output_kept_chars: u64,
+    /// Tool outputs that lost lines to elision.
+    pub elided_outputs: u64,
+    /// Requests for the same file or command output again within a turn after it was elided.
+    pub rereads_after_elision: u64,
+    pub overflow_recoveries: u64,
+    /// Estimated prompt tokens per call, averaged over the mind's calls.
+    pub avg_prompt_tokens: u64,
+}
+
+/// One figure of the savings section, always tagged with its kind.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavingFigure {
+    /// `cost`, `input_tokens`, `cost_vs_uncached`, ...
+    pub name: String,
+    pub kind: FigureKind,
+    /// Saved share in percent: positive means cheaper than the baseline.
+    pub percent: f64,
+    pub actual: f64,
+    pub baseline: f64,
+    /// `usd` or `tokens`.
+    pub unit: String,
+}
+
+/// What the shadow ordinary harness would have cost for the same calls (estimated).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BaselineSection {
+    pub linear_cached_usd: f64,
+    pub linear_uncached_usd: f64,
+    pub linear_cached_prompt_tokens: u64,
+    pub linear_uncached_prompt_tokens: u64,
+    pub compactions: u64,
+    pub overflows: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SavingsSection {
+    pub figures: Vec<SavingFigure>,
+    /// Absent when the window holds no call of the mind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<BaselineSection>,
+    /// Billed cost of the mind's calls (the ones the baseline prices).
+    pub actual_mind_usd: f64,
+    /// Calls and cost left out of both sides (subagents, deciders, headless inference).
+    pub excluded_calls: u64,
+    pub excluded_usd: f64,
+    /// Sample size: the mind's calls and the turns behind the estimate.
+    pub calls: u64,
+    pub turns: u64,
+    /// True below [`MIN_CONFIDENT_CALLS`] calls.
+    pub small_sample: bool,
+    pub assumptions: Vec<String>,
+}
+
+/// Fewer calls than this make the estimate indicative only.
+pub const MIN_CONFIDENT_CALLS: u64 = 50;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolCount {
+    pub tool: String,
+    pub calls: u64,
+    pub errors: u64,
+}
+
+/// Quality proxies (measured).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QualitySection {
+    pub turns: u64,
+    pub turns_completed: u64,
+    pub turns_blocked: u64,
+    pub turns_failed: u64,
+    pub turns_overflowed: u64,
+    pub tool_calls: u64,
+    pub tool_errors: u64,
+    pub tools: Vec<ToolCount>,
+    pub edits_attempted: u64,
+    pub edits_applied: u64,
+    pub edit_drift: u64,
+    pub edit_hashline_mismatch: u64,
+    pub verify_runs: u64,
+    pub verify_passed: u64,
+    pub stop_blocked_retries: u64,
+    pub steers: u64,
+    pub approvals_asked: u64,
+    pub approvals_denied: u64,
+    /// Steers plus denials.
+    pub interventions: u64,
+    pub overflow_recoveries: u64,
+}
+
+/// Latency (measured). Percentiles come from log-scale buckets and are upper bounds within
+/// about 19 percent, never above the observed maximum.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LatencySection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_token_median_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_token_p95_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_median_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_p95_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelSection {
+    pub model: String,
+    pub calls: u64,
+    pub billed_usd: f64,
+    pub pricing_known: bool,
+    pub input_tokens: u64,
+    pub cached_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub output_tokens: u64,
+    /// Calibrated characters per token, when enough calls were seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chars_per_token: Option<f64>,
+}
+
+/// Result of a controlled experiment (`agd eval`), read from a result file when present.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VerifiedResult {
+    /// ISO date of the run, for example `2026-12-01`.
+    pub date: String,
+    pub model: String,
+    pub tasks: u64,
+    #[serde(default)]
+    pub repeats: u64,
+    /// Solve rate of arm A (agathodaemon) and arm B (plain append-only loop), 0 to 1.
+    pub solve_rate_a: f64,
+    pub solve_rate_b: f64,
+    /// Cost saving of A against B in percent, with its confidence interval.
+    pub cost_saving_pct: f64,
+    pub cost_saving_ci: [f64; 2],
+    /// Solve-rate difference A minus B in percentage points, with its confidence interval.
+    pub solve_diff_pts: f64,
+    pub solve_diff_ci: [f64; 2],
+    /// Margin (points) within which arm A may be below arm B.
+    #[serde(default = "default_margin")]
+    pub margin_pts: f64,
+    /// Whether "X% cheaper with no quality drop" is supported by this run.
+    pub claim_supported: bool,
+}
+
+fn default_margin() -> f64 {
+    3.0
+}
+
+/// Answer to [`crate::Request::AgathoReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgathoReport {
+    pub window: AgathoWindow,
+    pub generated_ms: u64,
+    /// First and last record of the window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ms: Option<u64>,
+    /// All recorded LLM calls in the window (every role).
+    pub calls: u64,
+    pub turns: u64,
+    pub cost: CostSection,
+    pub cache: CacheSection,
+    pub context: ContextSection,
+    pub savings: SavingsSection,
+    pub quality: QualitySection,
+    pub latency: LatencySection,
+    pub per_model: Vec<ModelSection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<VerifiedResult>,
+    /// Data problems: unknown prices, small samples, telemetry errors.
+    pub notes: Vec<String>,
+}

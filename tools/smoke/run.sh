@@ -71,6 +71,23 @@ llm_calls() { status_json | python3 -I -c 'import json,sys; print(json.load(sys.
 requests_at_least() { [[ "$(requests)" -ge "$1" ]]; }
 golem_once_has() { "$GOLEM" --socket "$SOCK" --once | grep -q "$1"; }
 daemon_idle() { "$AGD" status --socket "$SOCK" | grep -q 'status=IDLE'; }
+# /agatho and /context after the first scenario: at least one call, a cache section, a savings
+# figure tagged `estimated`, and the five fixed context labels.
+agatho_reports_a_call() {
+  "$AGD" agatho --json --socket "$SOCK" | python3 -I -c '
+import json,sys
+r=json.load(sys.stdin)
+ok = (r["calls"] >= 1 and "cache" in r and "hit_rate_pct" in r["cache"]
+      and any(f["kind"] == "estimated" for f in r["savings"]["figures"]))
+sys.exit(0 if ok else 1)'
+}
+context_has_five_labels() {
+  "$AGD" context --json --socket "$SOCK" | python3 -I -c '
+import json,sys
+c=json.load(sys.stdin)
+want=["instructions","tools","memory","conversation","files and tool results"]
+sys.exit(0 if [p["label"] for p in c["parts"]] == want else 1)'
+}
 calls_at_least() { [[ "$(llm_calls 2>/dev/null || echo 0)" -ge "$1" ]]; }
 
 if [[ $REAL == 1 ]]; then
@@ -118,6 +135,9 @@ if [[ $REAL == 1 ]]; then
 import json,sys
 j=json.load(sys.stdin); u=j["total_usage"]
 print("usage: model=%s in=%s out=%s cached=%s billed=$%.6f" % (j["active_model"],u["input_tokens"],u["output_tokens"],u["cached_input_tokens"],j["total_billed_usd"]))'
+  check "agd agatho --json: a call, a cache section, an estimated savings figure" \
+    wait_for 5 agatho_reports_a_call
+  check "agd context --json: the five fixed labels" context_has_five_labels
 else
   "$AGD" send --socket "$SOCK" --source smoke "Say hello." >/dev/null
   check "mock saw one request" wait_for 15 requests_at_least 1
@@ -140,6 +160,9 @@ sys.exit(0 if (u and "Say hello." in u[0]["text"]
   }
   check "snapshot transcript has the user item and the mock reply as an assistant item" \
     wait_for 5 snapshot_has_user_and_assistant
+  check "agd agatho --json: a call, a cache section, an estimated savings figure" \
+    wait_for 5 agatho_reports_a_call
+  check "agd context --json: the five fixed labels" context_has_five_labels
 
   echo "== golem --once"
   check "golem --once shows the mock reply" wait_for 5 golem_once_has "Hello from mock synthetic."

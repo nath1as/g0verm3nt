@@ -30,12 +30,12 @@ use agd_core::wire::{WireMessage, WireOptions, project_exchanges};
 const MAX_ANTHROPIC_BREAKPOINTS: usize = 4;
 const BLOCK_BOUNDARY_MARKER: &[u8] = b"\n--agd-block--\n";
 const NAIVE_TOOL_RETENTION_TURNS: usize = 2;
-const LINEAR_COMPACTION_RATIO_PCT: usize = 80;
-const LINEAR_COMPACTION_KEEP_TURNS: usize = 2;
-const LINEAR_COMPACTION_SUMMARY_CHARS: usize = 6_000;
-const LINEAR_COMPACTION_OUTPUT_TOKENS: u64 = 1_200;
-const MIN_CHARS_PER_TOKEN: f64 = 1.5;
-const MAX_CHARS_PER_TOKEN: f64 = 6.0;
+pub(crate) const LINEAR_COMPACTION_RATIO_PCT: usize = 80;
+pub(crate) const LINEAR_COMPACTION_KEEP_TURNS: usize = 2;
+pub(crate) const LINEAR_COMPACTION_SUMMARY_CHARS: usize = 6_000;
+pub(crate) const LINEAR_COMPACTION_OUTPUT_TOKENS: u64 = 1_200;
+pub(crate) const MIN_CHARS_PER_TOKEN: f64 = 1.5;
+pub(crate) const MAX_CHARS_PER_TOKEN: f64 = 6.0;
 
 /// Context architecture variants compared in the M2 A/B/C benchmark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -116,6 +116,9 @@ pub struct PrefixCacheSimulator {
     last_prompt_bytes: Vec<u8>,
     last_block_spans: Vec<(usize, usize, u64)>,
     checkpoints: Vec<CachedCheckpoint>,
+    /// Memory bound for long live runs: keep at most this many checkpoints, dropping the least
+    /// recently used. `None` (the benchmark) never drops one early.
+    max_checkpoints: Option<usize>,
 }
 
 impl PrefixCacheSimulator {
@@ -140,7 +143,13 @@ impl PrefixCacheSimulator {
             last_prompt_bytes: Vec::new(),
             last_block_spans: Vec::new(),
             checkpoints: Vec::new(),
+            max_checkpoints: None,
         }
+    }
+
+    /// Bound the number of cached prefixes kept (see [`Self::max_checkpoints`]).
+    pub(crate) fn set_max_checkpoints(&mut self, max: Option<usize>) {
+        self.max_checkpoints = max;
     }
 
     pub fn model(&self) -> &ModelId {
@@ -215,6 +224,13 @@ impl PrefixCacheSimulator {
             } else {
                 self.simulate_automatic_prefix(&flattened.bytes, total_tokens, min_tokens)
             };
+
+        if let Some(max) = self.max_checkpoints
+            && self.checkpoints.len() > max
+        {
+            self.checkpoints.sort_by_key(|c| std::cmp::Reverse(c.last_used_ms));
+            self.checkpoints.truncate(max);
+        }
 
         self.last_call_ms = Some(self.now_ms);
         self.last_prompt_bytes = flattened.bytes;
@@ -791,23 +807,99 @@ fn run_single_architecture(
 // Architecture A: LinearTranscript
 // ============================================================================
 
-fn run_linear_transcript(scenario: &WorkloadScenario) -> ScenarioMetrics {
-    let mut sim = PrefixCacheSimulator::new(scenario.model.clone());
-    let cpt = sanitize_cpt(scenario.chars_per_token);
-    let system_text = build_linear_system_text(&scenario.tier0_core, &scenario.initial_mounts);
-    let mut exchanges: Vec<StreamExchange> = Vec::new();
-    let mut now_ms = 0u64;
-    let mut compaction_count = 0usize;
-    let mut overflow_count = 0usize;
-    let mut task_solved = true;
+/// The ordinary append-only harness of architecture A: full tool list and system text on every
+/// call, every exchange kept (raw tool output included), compaction to a summary at
+/// [`LINEAR_COMPACTION_RATIO_PCT`] percent of the window, provider prompt caching through a
+/// [`PrefixCacheSimulator`]. The benchmark drives it with synthetic scenarios; the live
+/// shadow baseline of `/agatho` (`telemetry::baseline`) drives the very same code with the real
+/// session's sizes, so the two cannot drift apart.
+pub(crate) struct LinearHarness {
+    pub(crate) sim: PrefixCacheSimulator,
+    pub(crate) cpt: f64,
+    pub(crate) model: ModelId,
+    pub(crate) tools: Vec<ToolDef>,
+    pub(crate) system_text: String,
+    pub(crate) exchanges: Vec<StreamExchange>,
+    pub(crate) budget_tokens: usize,
+    pub(crate) compaction_threshold: usize,
+    pub(crate) compaction_count: usize,
+    pub(crate) overflow_count: usize,
+    pub(crate) task_solved: bool,
+}
 
-    let compaction_threshold = (scenario.budget_tokens * LINEAR_COMPACTION_RATIO_PCT) / 100;
+impl LinearHarness {
+    pub(crate) fn new(
+        sim: PrefixCacheSimulator,
+        cpt: f64,
+        tools: Vec<ToolDef>,
+        system_text: String,
+        budget_tokens: usize,
+    ) -> Self {
+        Self {
+            model: sim.model().clone(),
+            sim,
+            cpt: sanitize_cpt(cpt),
+            tools,
+            system_text,
+            exchanges: Vec::new(),
+            budget_tokens,
+            compaction_threshold: (budget_tokens * LINEAR_COMPACTION_RATIO_PCT) / 100,
+            compaction_count: 0,
+            overflow_count: 0,
+            task_solved: true,
+        }
+    }
+
+    /// One LLM call over the current transcript: build the prompt, compact it first when it is
+    /// over the threshold (paying a summarisation call), then step the cache simulator with
+    /// `delay_ms` of idle time and `output_tokens` of output. `delay_ms` is left at what the
+    /// next call of the same turn should use (the benchmark's own convention).
+    pub(crate) fn call(&mut self, delay_ms: &mut u64, output_tokens: u64) {
+        let prompt = build_linear_prompt(
+            &self.tools,
+            &self.system_text,
+            &self.exchanges,
+            &self.model,
+            self.sim.spec(),
+            self.cpt,
+        );
+        let prompt = maybe_compact_linear(
+            prompt,
+            &mut self.sim,
+            delay_ms,
+            &self.tools,
+            &self.system_text,
+            &mut self.exchanges,
+            &self.model,
+            self.cpt,
+            self.compaction_threshold,
+            self.budget_tokens,
+            &mut self.compaction_count,
+            &mut self.overflow_count,
+            &mut self.task_solved,
+        );
+        self.sim.step(&prompt, *delay_ms, output_tokens);
+    }
+}
+
+fn run_linear_transcript(scenario: &WorkloadScenario) -> ScenarioMetrics {
+    let sim = PrefixCacheSimulator::new(scenario.model.clone());
+    let system_text = build_linear_system_text(&scenario.tier0_core, &scenario.initial_mounts);
+    let mut h = LinearHarness::new(
+        sim,
+        scenario.chars_per_token,
+        scenario.tools.clone(),
+        system_text,
+        scenario.budget_tokens,
+    );
+    let cpt = h.cpt;
+    let mut now_ms = 0u64;
 
     for (seq, step) in (1u64..).zip(&scenario.steps) {
         now_ms = now_ms.saturating_add(step.delay_ms);
 
         // Append new user prompt as a fresh exchange.
-        exchanges.push(StreamExchange {
+        h.exchanges.push(StreamExchange {
             seq,
             source: InputSource::InteractiveUser,
             user_text: step.user_prompt.clone(),
@@ -822,32 +914,8 @@ fn run_linear_transcript(scenario: &WorkloadScenario) -> ScenarioMetrics {
         // First call of the turn.
         let mut delay_for_next = step.delay_ms;
         if !step.tool_calls.is_empty() {
-            let prompt = build_linear_prompt(
-                &scenario.tools,
-                &system_text,
-                &exchanges,
-                &scenario.model,
-                sim.spec(),
-                cpt,
-            );
-            let prompt = maybe_compact_linear(
-                prompt,
-                &mut sim,
-                &mut delay_for_next,
-                &scenario.tools,
-                &system_text,
-                &mut exchanges,
-                &scenario.model,
-                cpt,
-                compaction_threshold,
-                scenario.budget_tokens,
-                &mut compaction_count,
-                &mut overflow_count,
-                &mut task_solved,
-            );
-
             let tool_call_tokens = 120u64;
-            sim.step(&prompt, delay_for_next, tool_call_tokens);
+            h.call(&mut delay_for_next, tool_call_tokens);
             delay_for_next = 250;
 
             let blocks: Vec<ContentBlock> = step
@@ -872,7 +940,7 @@ fn run_linear_transcript(scenario: &WorkloadScenario) -> ScenarioMetrics {
                 })
                 .collect();
 
-            if let Some(last) = exchanges.last_mut() {
+            if let Some(last) = h.exchanges.last_mut() {
                 last.steps.push(AssistantStep {
                     model: scenario.model.clone(),
                     blocks,
@@ -883,32 +951,9 @@ fn run_linear_transcript(scenario: &WorkloadScenario) -> ScenarioMetrics {
         }
 
         // Second (or sole) call of the turn: produce assistant reply.
-        let prompt = build_linear_prompt(
-            &scenario.tools,
-            &system_text,
-            &exchanges,
-            &scenario.model,
-            sim.spec(),
-            cpt,
-        );
-        let prompt = maybe_compact_linear(
-            prompt,
-            &mut sim,
-            &mut delay_for_next,
-            &scenario.tools,
-            &system_text,
-            &mut exchanges,
-            &scenario.model,
-            cpt,
-            compaction_threshold,
-            scenario.budget_tokens,
-            &mut compaction_count,
-            &mut overflow_count,
-            &mut task_solved,
-        );
-        sim.step(&prompt, delay_for_next, step.output_tokens);
+        h.call(&mut delay_for_next, step.output_tokens);
 
-        if let Some(last) = exchanges.last_mut() {
+        if let Some(last) = h.exchanges.last_mut() {
             last.steps.push(AssistantStep {
                 model: scenario.model.clone(),
                 blocks: vec![ContentBlock::Text {
@@ -921,29 +966,29 @@ fn run_linear_transcript(scenario: &WorkloadScenario) -> ScenarioMetrics {
 
         // Spawned subagents inherit the parent's bloated linear transcript/summary!
         for sub in &step.spawn_subagents {
-            let spec = sim.spec().clone();
+            let spec = h.sim.spec().clone();
             let (sub_compactions, sub_overflows, sub_solved) = run_linear_subagent(
                 scenario,
                 sub,
-                &system_text,
-                &exchanges,
+                &h.system_text,
+                &h.exchanges,
                 &spec,
                 cpt,
-                compaction_threshold,
-                &mut sim,
+                h.compaction_threshold,
+                &mut h.sim,
             );
-            compaction_count += sub_compactions;
-            overflow_count += sub_overflows;
-            task_solved &= sub_solved;
+            h.compaction_count += sub_compactions;
+            h.overflow_count += sub_overflows;
+            h.task_solved &= sub_solved;
         }
     }
 
     metrics_from_ledger(
         BenchArchitecture::LinearTranscript,
-        sim.ledger(),
-        compaction_count,
-        overflow_count,
-        task_solved,
+        h.sim.ledger(),
+        h.compaction_count,
+        h.overflow_count,
+        h.task_solved,
     )
 }
 
@@ -1144,7 +1189,7 @@ fn run_linear_subagent(
     (compactions, overflows, solved)
 }
 
-fn build_linear_system_text(tier0_core: &[(String, String)], mounts: &[MountedShardView]) -> String {
+pub(crate) fn build_linear_system_text(tier0_core: &[(String, String)], mounts: &[MountedShardView]) -> String {
     let mut parts = Vec::new();
     for (k, v) in tier0_core {
         parts.push(format!("[{k}]\n{v}"));
@@ -2226,7 +2271,7 @@ fn cache_policy_for_spec(spec: &ProviderCacheSpec) -> CachePolicy {
     }
 }
 
-fn sanitize_cpt(cpt: f64) -> f64 {
+pub(crate) fn sanitize_cpt(cpt: f64) -> f64 {
     if cpt.is_finite() && cpt > 0.0 {
         cpt.clamp(MIN_CHARS_PER_TOKEN, MAX_CHARS_PER_TOKEN)
     } else {

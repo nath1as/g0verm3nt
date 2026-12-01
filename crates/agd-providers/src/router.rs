@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
 
-use agd_core::pricing::CostLedger;
+use agd_core::pricing::{CostLedger, UsageReport};
 use agd_core::resolve::PromptPlan;
 use agd_core::schema::{ModelId, ProviderId};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -18,6 +18,53 @@ use crate::types::{
     CurlTransport, DialectResponse, GenerateOptions, HttpTransport, ProviderDialect,
     ProviderError, Result, StreamEvent,
 };
+
+tokio::task_local! {
+    /// Names the purpose of the calls made inside [`with_call_label`] for [`CallObserver`]s.
+    static CALL_LABEL: &'static str;
+}
+
+/// Run `fut` so that every router call made inside it is reported to the [`CallObserver`] with
+/// `label` (`decider`, `subagent`, `infer`, ...). Calls outside any label are reported as
+/// `mind` for [`CallerRole::Continuum`] and `side_call` otherwise. Purely informational.
+pub async fn with_call_label<F: std::future::Future>(label: &'static str, fut: F) -> F::Output {
+    CALL_LABEL.scope(label, fut).await
+}
+
+/// How a routed call ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallOutcome {
+    Ok,
+    ContextOverflow,
+    /// Any other provider error, by class: `http_status`, `transport`, `decode`, `config`,
+    /// `slot_busy`, `json`.
+    Error(&'static str),
+}
+
+/// What a [`CallObserver`] is told after every routed call. Numbers and names only: no prompt
+/// or reply text.
+#[derive(Debug, Clone)]
+pub struct CallObservation {
+    pub model: ModelId,
+    pub role: CallerRole,
+    /// The call's purpose: see [`with_call_label`].
+    pub label: &'static str,
+    pub outcome: CallOutcome,
+    /// Provider-reported usage; `None` when the call failed.
+    pub usage: Option<UsageReport>,
+    /// Wall time of the whole call, in milliseconds.
+    pub total_ms: u64,
+    /// Time until the first text, reasoning or tool-call event, when one arrived.
+    pub first_token_ms: Option<u64>,
+    /// The materializer's estimate of the prompt, in tokens.
+    pub est_prompt_tokens: usize,
+}
+
+/// Receives a [`CallObservation`] after every call of a [`ModelRouter`]. Called inline on the
+/// calling task after the ledger was updated; it must be quick and must not panic.
+pub trait CallObserver: Send + Sync {
+    fn call_finished(&self, observation: &CallObservation);
+}
 
 /// Distinguishes primary root Continuum inference from hook side-calls and subagents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -335,6 +382,7 @@ pub struct ModelRouter {
     transport: Arc<dyn HttpTransport>,
     tables: RwLock<RouteTables>,
     ledger: Arc<Mutex<CostLedger>>,
+    observer: RwLock<Option<Arc<dyn CallObserver>>>,
 }
 
 impl Default for ModelRouter {
@@ -358,7 +406,13 @@ impl ModelRouter {
             transport,
             tables: RwLock::new(RouteTables::default()),
             ledger,
+            observer: RwLock::new(None),
         }
+    }
+
+    /// Report every later call to `observer` (replacing a previous one).
+    pub fn set_observer(&self, observer: Arc<dyn CallObserver>) {
+        *self.observer.write().unwrap_or_else(|e| e.into_inner()) = Some(observer);
     }
 
     /// The transport this router sends its calls through.
@@ -547,6 +601,7 @@ impl ModelRouter {
     ) -> Result<DialectResponse> {
         let (registered, target_model) = self.resolve_registered(alias)?;
 
+        let started = std::time::Instant::now();
         let slot_guard = registered.slot_pool.acquire(role).await?;
         let mut effective_opts = opts.clone();
         if let Some(slot_id) = slot_guard.slot_id() {
@@ -555,6 +610,22 @@ impl ModelRouter {
             effective_opts.local_slot_id = None;
         }
 
+        // Time to first token, observed without changing what the caller sees.
+        let mut first_token_ms: Option<u64> = None;
+        let mut timed = |ev: StreamEvent| {
+            if first_token_ms.is_none()
+                && matches!(
+                    ev,
+                    StreamEvent::TextDelta { .. }
+                        | StreamEvent::ReasoningDelta { .. }
+                        | StreamEvent::ToolUseCompleted { .. }
+                )
+            {
+                first_token_ms =
+                    Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            }
+            on_event(ev)
+        };
         let stream_result = registered
             .profile
             .dialect
@@ -563,18 +634,65 @@ impl ModelRouter {
                 &target_model.model,
                 plan,
                 &effective_opts,
-                on_event,
+                &mut timed,
             )
             .await;
 
         // Release slot immediately on stream completion (before ledger lock or any caller hooks/tools).
         drop(slot_guard);
 
-        let response = stream_result?;
+        let observer = self
+            .observer
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let notify = |outcome: CallOutcome, usage: Option<UsageReport>| {
+            let Some(observer) = &observer else {
+                return;
+            };
+            let label = CALL_LABEL.try_with(|l| *l).unwrap_or(match role {
+                CallerRole::Continuum => "mind",
+                CallerRole::SideCallOrSubagent => "side_call",
+            });
+            let obs = CallObservation {
+                model: target_model.clone(),
+                role,
+                label,
+                outcome,
+                usage,
+                total_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                first_token_ms,
+                est_prompt_tokens: plan.estimated_tokens,
+            };
+            // A misbehaving observer must never fail a call.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observer.call_finished(&obs)
+            }));
+        };
+
+        let response = match stream_result {
+            Ok(r) => r,
+            Err(err) => {
+                notify(
+                    match &err {
+                        ProviderError::ContextOverflow { .. } => CallOutcome::ContextOverflow,
+                        ProviderError::SlotBusy { .. } => CallOutcome::Error("slot_busy"),
+                        ProviderError::HttpStatus { .. } => CallOutcome::Error("http_status"),
+                        ProviderError::Transport(_) => CallOutcome::Error("transport"),
+                        ProviderError::Decode(_) => CallOutcome::Error("decode"),
+                        ProviderError::InvalidConfig(_) => CallOutcome::Error("config"),
+                        ProviderError::Json(_) => CallOutcome::Error("json"),
+                    },
+                    None,
+                );
+                return Err(err);
+            }
+        };
         {
             let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
             ledger.record(&target_model, response.usage);
         }
+        notify(CallOutcome::Ok, Some(response.usage));
 
         Ok(response)
     }
@@ -738,6 +856,97 @@ mod tests {
         assert!(router.resolve_alias("default").is_err());
         assert!(router.endpoint("synthetic").is_none());
         assert_eq!(router.ledger().lock().unwrap().call_count(), 2);
+    }
+
+    #[derive(Default)]
+    struct Collect(Mutex<Vec<CallObservation>>);
+
+    impl CallObserver for Collect {
+        fn call_finished(&self, o: &CallObservation) {
+            self.0.lock().unwrap().push(o.clone());
+        }
+    }
+
+    struct Panicky;
+
+    impl CallObserver for Panicky {
+        fn call_finished(&self, _: &CallObservation) {
+            panic!("observer bug");
+        }
+    }
+
+    #[tokio::test]
+    async fn observer_sees_every_call_with_label_usage_timing_and_failures() {
+        let transport = Arc::new(MockTransport::new());
+        transport.push_sse_chunks(chat_ok_chunks("one", 100, 0, 10));
+        transport.push_sse_chunks(chat_ok_chunks("two", 100, 0, 10));
+        let mut router = ModelRouter::new(transport.clone());
+        router.register_endpoint(synthetic_profile("k-00000000"));
+        router.register_alias(
+            "default",
+            "synthetic",
+            ModelId::new(ProviderId::Synthetic, "syn:small:text"),
+        );
+        let seen = Arc::new(Collect::default());
+        router.set_observer(seen.clone());
+        let opts = GenerateOptions::default();
+        let plan = minimal_plan("a");
+
+        let mut events = 0;
+        router
+            .generate("default", CallerRole::Continuum, &plan, &opts, &mut |_| events += 1)
+            .await
+            .unwrap();
+        assert!(events > 0, "the caller still sees every stream event");
+        with_call_label(
+            "decider",
+            router.generate("default", CallerRole::SideCallOrSubagent, &plan, &opts, &mut |_| {}),
+        )
+        .await
+        .unwrap();
+        // No more scripted responses: the next call fails and is observed as a transport error.
+        assert!(router
+            .generate("default", CallerRole::SideCallOrSubagent, &plan, &opts, &mut |_| {})
+            .await
+            .is_err());
+
+        let obs = seen.0.lock().unwrap().clone();
+        assert_eq!(obs.len(), 3);
+        assert_eq!((obs[0].label, obs[0].role), ("mind", CallerRole::Continuum));
+        assert_eq!(obs[0].outcome, CallOutcome::Ok);
+        assert_eq!(obs[0].usage.unwrap().input_tokens, 100);
+        assert!(obs[0].first_token_ms.is_some());
+        assert_eq!(obs[0].est_prompt_tokens, 20);
+        assert_eq!(obs[1].label, "decider");
+        assert_eq!(obs[2].label, "side_call");
+        assert!(matches!(obs[2].outcome, CallOutcome::Error(_)));
+        assert!(obs[2].usage.is_none());
+        // The ledger recorded exactly the successful calls.
+        assert_eq!(router.ledger().lock().unwrap().call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_observer_never_fails_a_call() {
+        let transport = Arc::new(MockTransport::new());
+        transport.push_sse_chunks(chat_ok_chunks("one", 100, 0, 10));
+        let mut router = ModelRouter::new(transport);
+        router.register_endpoint(synthetic_profile("k-00000000"));
+        router.register_alias(
+            "default",
+            "synthetic",
+            ModelId::new(ProviderId::Synthetic, "syn:small:text"),
+        );
+        router.set_observer(Arc::new(Panicky));
+        let r = router
+            .generate(
+                "default",
+                CallerRole::Continuum,
+                &minimal_plan("a"),
+                &GenerateOptions::default(),
+                &mut |_| {},
+            )
+            .await;
+        assert!(r.is_ok());
     }
 
     #[test]

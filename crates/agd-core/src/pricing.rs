@@ -180,71 +180,80 @@ impl ModelPricing {
 
     /// Default pricing catalog lookup across Anthropic, OpenAI, Gemini, Synthetic, and Local.
     pub fn for_model(model: &ModelId) -> Self {
+        Self::lookup(model).0
+    }
+
+    /// Like [`Self::for_model`], also saying whether the catalogue knows this model. `false`
+    /// means the rate is a generic fallback for the provider (an unrecognised model name).
+    pub fn lookup(model: &ModelId) -> (Self, bool) {
         let spec = ProviderCacheSpec::for_model(model);
         let name = model.model.to_ascii_lowercase();
 
         match model.provider {
             ProviderId::Anthropic => {
                 if name.contains("opus") {
-                    Self::from_spec(15.0, 75.0, &spec)
+                    (Self::from_spec(15.0, 75.0, &spec), true)
                 } else if name.contains("haiku-4-5") || name.contains("haiku-4.5") {
-                    Self::from_spec(1.0, 5.0, &spec)
+                    (Self::from_spec(1.0, 5.0, &spec), true)
                 } else if name.contains("haiku") {
-                    Self::from_spec(0.80, 4.0, &spec)
+                    (Self::from_spec(0.80, 4.0, &spec), true)
                 } else {
-                    // Sonnet family default
-                    Self::from_spec(3.0, 15.0, &spec)
+                    // Sonnet family default; any other name is a guess.
+                    (Self::from_spec(3.0, 15.0, &spec), name.contains("sonnet"))
                 }
             }
             ProviderId::OpenAi => {
                 if name.contains("gpt-4o-mini") {
-                    Self::from_spec(0.15, 0.60, &spec)
+                    (Self::from_spec(0.15, 0.60, &spec), true)
                 } else if name.contains("gpt-4.1-mini") {
-                    Self::from_spec(0.40, 1.60, &spec)
+                    (Self::from_spec(0.40, 1.60, &spec), true)
                 } else if name.contains("gpt-4.1") {
-                    Self::from_spec(2.0, 8.0, &spec)
+                    (Self::from_spec(2.0, 8.0, &spec), true)
                 } else if name.contains("gpt-5") {
-                    Self::from_spec(1.25, 10.0, &spec)
+                    (Self::from_spec(1.25, 10.0, &spec), true)
                 } else if name.starts_with("o4-mini") {
-                    Self::from_spec(1.10, 4.40, &spec)
+                    (Self::from_spec(1.10, 4.40, &spec), true)
                 } else if name.starts_with("o3") {
-                    Self::from_spec(2.0, 8.0, &spec)
+                    (Self::from_spec(2.0, 8.0, &spec), true)
                 } else {
-                    Self::from_spec(2.50, 10.0, &spec)
+                    (Self::from_spec(2.50, 10.0, &spec), false)
                 }
             }
             ProviderId::Gemini => {
                 if name.contains("flash-lite") {
-                    Self::from_spec(0.10, 0.40, &spec)
+                    (Self::from_spec(0.10, 0.40, &spec), true)
                 } else if name.contains("flash") {
-                    Self::from_spec(0.30, 2.50, &spec)
+                    (Self::from_spec(0.30, 2.50, &spec), true)
                 } else {
                     // Gemini Pro default
-                    Self::from_spec(1.25, 10.0, &spec)
+                    (Self::from_spec(1.25, 10.0, &spec), name.contains("pro"))
                 }
             }
             ProviderId::Synthetic => {
                 if name.contains("deepseek") {
-                    Self::from_spec(0.27, 1.10, &spec)
+                    (Self::from_spec(0.27, 1.10, &spec), true)
                 } else if name.contains("kimi") {
-                    Self::from_spec(0.60, 2.50, &spec)
+                    (Self::from_spec(0.60, 2.50, &spec), true)
                 } else if name.contains("glm") {
-                    Self::from_spec(0.50, 2.0, &spec)
+                    (Self::from_spec(0.50, 2.0, &spec), true)
                 } else if name.contains("sonnet") {
-                    Self::from_spec(3.0, 15.0, &spec)
+                    (Self::from_spec(3.0, 15.0, &spec), true)
                 } else if name.contains("opus") {
-                    Self::from_spec(15.0, 75.0, &spec)
+                    (Self::from_spec(15.0, 75.0, &spec), true)
                 } else {
                     // Generic `syn:*` default
-                    Self::from_spec(0.50, 2.0, &spec)
+                    (Self::from_spec(0.50, 2.0, &spec), false)
                 }
             }
-            ProviderId::Local | ProviderId::Agy => Self {
-                input_per_mtok_usd: 0.0,
-                cached_input_per_mtok_usd: 0.0,
-                cache_write_per_mtok_usd: 0.0,
-                output_per_mtok_usd: 0.0,
-            },
+            ProviderId::Local | ProviderId::Agy => (
+                Self {
+                    input_per_mtok_usd: 0.0,
+                    cached_input_per_mtok_usd: 0.0,
+                    cache_write_per_mtok_usd: 0.0,
+                    output_per_mtok_usd: 0.0,
+                },
+                true,
+            ),
         }
     }
 }
@@ -265,6 +274,14 @@ pub struct CostLedger {
     total_usage: UsageReport,
     total_cost_usd: f64,
     call_count: u64,
+    /// Totals carried over from earlier daemon runs (see [`CostLedger::seed_carried`]). Included
+    /// in the `total_*` accessors, excluded from the budget checks, which stay per run.
+    #[serde(default)]
+    carried_usage: UsageReport,
+    #[serde(default)]
+    carried_cost_usd: f64,
+    #[serde(default)]
+    carried_calls: u64,
 }
 
 impl CostLedger {
@@ -283,6 +300,12 @@ impl CostLedger {
             .get(model)
             .copied()
             .unwrap_or_else(|| ModelPricing::for_model(model))
+    }
+
+    /// Whether the price of `model` is known: a custom override, or a model the built-in
+    /// catalogue recognises. When `false`, [`Self::pricing_for`] returns a generic default.
+    pub fn pricing_known(&self, model: &ModelId) -> bool {
+        self.custom_pricing.contains_key(model) || ModelPricing::lookup(model).1
     }
 
     /// Record a call's `usage` under `model` using [`Self::pricing_for`], returning its USD cost.
@@ -310,20 +333,34 @@ impl CostLedger {
         cost
     }
 
-    pub fn total_usage(&self) -> &UsageReport {
-        &self.total_usage
+    /// Add totals from earlier runs (read back from durable telemetry at daemon start) so the
+    /// reported totals survive a restart. Does not touch the per-model entries or the budget
+    /// checks, which describe this run only.
+    pub fn seed_carried(&mut self, usage: UsageReport, cost_usd: f64, calls: u64) {
+        self.carried_usage = usage;
+        self.carried_cost_usd = cost_usd;
+        self.carried_calls = calls;
     }
 
+    /// Usage of this run plus the carried totals.
+    pub fn total_usage(&self) -> UsageReport {
+        let mut u = self.total_usage;
+        u.accumulate(&self.carried_usage);
+        u
+    }
+
+    /// Cost of this run plus the carried totals.
     pub fn total_cost_usd(&self) -> f64 {
-        self.total_cost_usd
+        self.total_cost_usd + self.carried_cost_usd
     }
 
     pub fn total_tokens(&self) -> u64 {
-        self.total_usage.total_tokens()
+        self.total_usage().total_tokens()
     }
 
+    /// Calls of this run plus the carried calls.
     pub fn call_count(&self) -> u64 {
-        self.call_count
+        self.call_count + self.carried_calls
     }
 
     pub fn model_entry(&self, model: &ModelId) -> Option<&ModelLedgerEntry> {
@@ -341,7 +378,7 @@ impl CostLedger {
 
     /// Return `true` when accumulated billed tokens strictly exceed `limit`.
     pub fn exceeds_token_budget(&self, limit: u64) -> bool {
-        self.total_tokens() > limit
+        self.total_usage.total_tokens() > limit
     }
 }
 
@@ -351,6 +388,44 @@ mod tests {
 
     fn approx_eq(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-12, "expected {b}, got {a}");
+    }
+
+    #[test]
+    fn pricing_lookup_says_whether_the_catalogue_knows_the_model() {
+        let known = |p, m: &str| ModelPricing::lookup(&ModelId::new(p, m)).1;
+        assert!(known(ProviderId::Anthropic, "claude-sonnet-4-5"));
+        assert!(known(ProviderId::Anthropic, "claude-opus-4-1"));
+        assert!(!known(ProviderId::Anthropic, "claude-mystery"));
+        assert!(known(ProviderId::OpenAi, "gpt-4.1-mini"));
+        assert!(!known(ProviderId::OpenAi, "gpt-x"));
+        assert!(known(ProviderId::Synthetic, "hf:zai-org/GLM-5.3"));
+        assert!(!known(ProviderId::Synthetic, "syn:small:text"));
+        assert!(known(ProviderId::Local, "anything"));
+        // for_model is unchanged by the refactor.
+        let m = ModelId::new(ProviderId::Synthetic, "syn:small:text");
+        assert_eq!(ModelPricing::for_model(&m), ModelPricing::lookup(&m).0);
+        // A custom price counts as known.
+        let mut ledger = CostLedger::new();
+        assert!(!ledger.pricing_known(&m));
+        ledger.set_pricing(m.clone(), ModelPricing::for_model(&m));
+        assert!(ledger.pricing_known(&m));
+    }
+
+    #[test]
+    fn carried_totals_add_to_the_totals_but_not_to_the_budget_checks() {
+        let m = ModelId::new(ProviderId::Anthropic, "claude-sonnet-4-5");
+        let mut ledger = CostLedger::new();
+        let carried = UsageReport { input_tokens: 1_000_000, ..UsageReport::default() };
+        ledger.seed_carried(carried, 12.5, 40);
+        assert_eq!(ledger.call_count(), 40);
+        approx_eq(ledger.total_cost_usd(), 12.5);
+        assert!(!ledger.exceeds_usd_budget(1.0));
+        assert!(!ledger.exceeds_token_budget(10));
+        let cost = ledger.record(&m, UsageReport { input_tokens: 1_000, ..UsageReport::default() });
+        assert_eq!(ledger.call_count(), 41);
+        approx_eq(ledger.total_cost_usd(), 12.5 + cost);
+        assert_eq!(ledger.total_usage().input_tokens, 1_001_000);
+        assert!(ledger.exceeds_usd_budget(cost / 2.0));
     }
 
     #[test]

@@ -141,6 +141,117 @@ pub struct PromptPlan {
     pub bp3_message_index: Option<usize>,
 }
 
+/// Estimated prompt tokens of a [`PromptPlan`] split by what they are made of. Numbers only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanBreakdown {
+    /// Tool definitions.
+    pub tools: usize,
+    /// Tier 0: the system blocks.
+    pub tier0: usize,
+    /// Tier 1: the leading system-role message(s), the mounted shards.
+    pub tier1: usize,
+    /// Tier 2 text, reasoning and tool-call blocks (everything but tool results and images).
+    pub conversation: usize,
+    /// Tier 2 tool results and images.
+    pub tool_results: usize,
+}
+
+impl PlanBreakdown {
+    pub fn total(&self) -> usize {
+        self.tools + self.tier0 + self.tier1 + self.conversation + self.tool_results
+    }
+}
+
+impl PromptPlan {
+    /// Characters of the whole prompt (tools, system blocks, messages), counted by the same
+    /// rules as the token estimators. Images count none. Numbers only; used to calibrate the
+    /// characters-per-token ratio against provider-reported usage.
+    pub fn char_count(&self) -> usize {
+        let tools: usize = self
+            .tools
+            .iter()
+            .map(|t| {
+                t.name.chars().count()
+                    + t.description.chars().count()
+                    + t.input_schema.to_string().chars().count()
+            })
+            .sum();
+        let system: usize = self.system_blocks.iter().map(|b| b.text.chars().count()).sum();
+        let messages: usize = self
+            .messages
+            .iter()
+            .flat_map(|m| m.blocks.iter())
+            .map(|block| match block {
+                ContentBlock::Text { text } => text.chars().count(),
+                ContentBlock::Reasoning(blob) => blob.payload.chars().count(),
+                ContentBlock::ToolUse(call) => {
+                    call.id.chars().count()
+                        + call.name.chars().count()
+                        + call.arguments.to_string().chars().count()
+                }
+                ContentBlock::ToolResult(tr) => {
+                    tr.tool_call_id.chars().count() + tr.content.chars().count()
+                }
+                ContentBlock::Image(_) => 0,
+            })
+            .sum();
+        tools + system + messages
+    }
+
+    /// The texts of tier 0 (the system blocks) followed by those of the leading system-role
+    /// messages (tier 1): what an ordinary harness would put in its system text.
+    pub fn system_texts(&self) -> impl Iterator<Item = &str> {
+        let tier0 = self.system_blocks.iter().map(|b| b.text.as_str());
+        let tier1 = self
+            .messages
+            .iter()
+            .take_while(|m| m.role == MessageRole::System)
+            .flat_map(|m| m.blocks.iter())
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            });
+        tier0.chain(tier1)
+    }
+
+    /// Split this plan's estimated tokens into tools, tier 0, tier 1 and tier 2 (the latter in
+    /// conversation and tool results) using `chars_per_token`, the same estimator the
+    /// materializer used. Tier 1 is the run of system-role messages at the start of `messages`.
+    pub fn breakdown(&self, chars_per_token: f64) -> PlanBreakdown {
+        let cpt = sanitize_chars_per_token(chars_per_token);
+        let mut out = PlanBreakdown {
+            tools: self.tools.iter().map(|t| estimate_tool_tokens(t, cpt)).sum(),
+            tier0: self
+                .system_blocks
+                .iter()
+                .map(|b| estimate_tokens_str(&b.text, cpt))
+                .sum(),
+            ..PlanBreakdown::default()
+        };
+        let mut in_tier1 = true;
+        for msg in &self.messages {
+            if in_tier1 && msg.role == MessageRole::System {
+                out.tier1 += estimate_message_tokens(msg, cpt);
+                continue;
+            }
+            in_tier1 = false;
+            for block in &msg.blocks {
+                let single = WireMessage {
+                    role: msg.role,
+                    blocks: vec![block.clone()],
+                    cache_breakpoint: None,
+                };
+                let tokens = estimate_message_tokens(&single, cpt);
+                match block {
+                    ContentBlock::ToolResult(_) | ContentBlock::Image(_) => out.tool_results += tokens,
+                    _ => out.conversation += tokens,
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Alias matching architectural naming (`Resolve` / `Materializer`).
 pub type Materializer = Resolve;
 
@@ -761,6 +872,44 @@ mod tests {
 
     fn sonnet() -> ModelId {
         ModelId::new(ProviderId::Anthropic, "claude-sonnet-4-6")
+    }
+
+    #[test]
+    fn plan_breakdown_splits_the_estimate_into_tools_tiers_and_tool_results() {
+        let mut input = base_input();
+        input.tier2_exchanges = vec![StreamExchange {
+            seq: 1,
+            source: InputSource::InteractiveUser,
+            user_text: "u".repeat(400),
+            pre_turn_context: None,
+            images: Vec::new(),
+            taint: TaintLevel::TrustedUser,
+            steps: vec![AssistantStep {
+                model: sonnet(),
+                blocks: vec![ContentBlock::ToolUse(ToolCall {
+                    id: "t1".into(),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({"cmd": "ls"}),
+                })],
+                tool_results: vec![ToolResult {
+                    tool_call_id: "t1".into(),
+                    content: "o".repeat(4_000),
+                    is_error: false,
+                    taint: TaintLevel::LocalRepo,
+                }],
+                post_tool_notices: Vec::new(),
+            }],
+            outcome: TurnOutcome::Completed,
+            timestamp_ms: 0,
+        }];
+        let plan = Resolve::default().materialize(&input).unwrap();
+        let b = plan.breakdown(input.chars_per_token);
+        assert_eq!(b.total(), plan.estimated_tokens);
+        assert!(b.tools > 0 && b.tier0 >= 1_050 && b.tier1 >= 1_050);
+        assert!(b.tool_results >= 1_000, "{b:?}");
+        assert!(b.conversation >= 100 && b.conversation < b.tool_results);
+        assert!(plan.char_count() > 4_000 + 4_200);
+        assert!(plan.system_texts().count() >= 2);
     }
 
     fn base_input() -> MaterializeInput {

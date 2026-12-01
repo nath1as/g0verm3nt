@@ -829,6 +829,8 @@ async fn perform_handshake(
                     server_version: env!("CARGO_PKG_VERSION").to_string(),
                     capabilities: SERVER_CAPABILITIES
                         .iter()
+                        // A hosted mind (client-effector mode) manages its own shards.
+                        .filter(|c| **c != "shards" || state.remote_effector().is_none())
                         .map(|c| (*c).to_string())
                         .chain(state.feature_capabilities().iter().cloned())
                         .chain(

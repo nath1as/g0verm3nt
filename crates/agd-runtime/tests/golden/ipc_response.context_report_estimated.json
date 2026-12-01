@@ -1,0 +1,29 @@
+{
+  "kind": "context_report",
+  "budget_tokens": 128000,
+  "used_tokens": 0,
+  "parts": [
+    {
+      "label": "instructions",
+      "tokens": 0
+    },
+    {
+      "label": "tools",
+      "tokens": 0
+    },
+    {
+      "label": "memory",
+      "tokens": 0
+    },
+    {
+      "label": "conversation",
+      "tokens": 0
+    },
+    {
+      "label": "files and tool results",
+      "tokens": 0
+    }
+  ],
+  "untrusted_sources": 2,
+  "estimated": true
+}

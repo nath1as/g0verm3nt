@@ -198,6 +198,9 @@ fn golden_ipc_request() {
         ),
         ("provider_clear", IpcRequest::ProviderClear { provider: "synthetic".into() }),
         ("list_models", IpcRequest::ListModels),
+        ("context_report", IpcRequest::ContextReport),
+        ("agatho_report_turn", IpcRequest::AgathoReport { window: agd_proto::AgathoWindow::Turn }),
+        ("agatho_report_day", IpcRequest::AgathoReport { window: agd_proto::AgathoWindow::Day }),
         ("set_model", IpcRequest::SetModel { model: "synthetic:hf:zai-org/GLM-5.3".into() }),
     ];
     for (name, value) in &cases {
@@ -345,9 +348,196 @@ fn golden_ipc_response() {
                 ],
             },
         ),
+        (
+            "context_report",
+            IpcResponse::ContextReport {
+                budget_tokens: 128_000,
+                used_tokens: 52_800,
+                parts: ["instructions", "tools", "memory", "conversation", "files and tool results"]
+                    .iter()
+                    .zip([6_200u64, 4_100, 11_800, 18_300, 12_400])
+                    .map(|(label, tokens)| agd_proto::ContextPart { label: (*label).into(), tokens })
+                    .collect(),
+                last_rebase: Some(agd_proto::ContextRebase {
+                    age_ms: 840_000,
+                    reason: "free_ttl_expired".into(),
+                }),
+                last_cache_hit_pct: Some(71.0),
+                untrusted_sources: 0,
+                estimated: false,
+            },
+        ),
+        (
+            "context_report_estimated",
+            IpcResponse::ContextReport {
+                budget_tokens: 128_000,
+                used_tokens: 0,
+                parts: ["instructions", "tools", "memory", "conversation", "files and tool results"]
+                    .iter()
+                    .map(|label| agd_proto::ContextPart { label: (*label).into(), tokens: 0 })
+                    .collect(),
+                last_rebase: None,
+                last_cache_hit_pct: None,
+                untrusted_sources: 2,
+                estimated: true,
+            },
+        ),
+        ("agatho_report", IpcResponse::AgathoReport { report: Box::new(agatho_report()) }),
+        (
+            "agatho_report_empty",
+            IpcResponse::AgathoReport {
+                report: Box::new(agd_proto::AgathoReport {
+                    window: agd_proto::AgathoWindow::Hour,
+                    generated_ms: 1_700_000_000_000,
+                    first_ms: None,
+                    last_ms: None,
+                    calls: 0,
+                    turns: 0,
+                    cost: agd_proto::CostSection { pricing_known: true, ..Default::default() },
+                    cache: Default::default(),
+                    context: Default::default(),
+                    savings: agd_proto::SavingsSection { small_sample: true, ..Default::default() },
+                    quality: Default::default(),
+                    latency: Default::default(),
+                    per_model: vec![],
+                    verified: None,
+                    notes: vec!["no calls of the mind in this window; no baseline estimate".into()],
+                }),
+            },
+        ),
+        (
+            "error_unavailable",
+            IpcResponse::Error {
+                code: "unavailable".into(),
+                message: "not available for a hosted mind".into(),
+            },
+        ),
     ];
     for (name, value) in &cases {
         check(&format!("ipc_response.{name}"), value);
+    }
+}
+
+fn agatho_report() -> agd_proto::AgathoReport {
+    use agd_proto::*;
+    AgathoReport {
+        window: AgathoWindow::Day,
+        generated_ms: 1_700_000_000_000,
+        first_ms: Some(1_699_990_000_000),
+        last_ms: Some(1_699_999_900_000),
+        calls: 41,
+        turns: 9,
+        cost: CostSection {
+            billed_usd: 0.0412,
+            input_tokens: 182_000,
+            cached_read_tokens: 448_000,
+            cache_write_tokens: 21_000,
+            output_tokens: 9_100,
+            reasoning_tokens: 1_200,
+            pricing_known: false,
+            by_role: vec![
+                RoleCost { role: "mind".into(), calls: 39, billed_usd: 0.04 },
+                RoleCost { role: "subagent".into(), calls: 2, billed_usd: 0.0012 },
+            ],
+        },
+        cache: CacheSection {
+            hit_rate_pct: Some(71.0),
+            after_rebase_hit_pct: Some(38.0),
+            rebases: 2,
+            rebases_by_trigger: vec![
+                TriggerCount { trigger: "free_ttl_expired".into(), count: 1 },
+                TriggerCount { trigger: "hysteresis".into(), count: 1 },
+            ],
+        },
+        context: ContextSection {
+            tool_output_raw_chars: 312_000,
+            tool_output_kept_chars: 41_000,
+            elided_outputs: 23,
+            rereads_after_elision: 1,
+            overflow_recoveries: 0,
+            avg_prompt_tokens: 31_000,
+        },
+        savings: SavingsSection {
+            figures: vec![
+                SavingFigure {
+                    name: "cost".into(),
+                    kind: FigureKind::Estimated,
+                    percent: 64.0,
+                    actual: 0.0412,
+                    baseline: 0.114,
+                    unit: "usd".into(),
+                },
+                SavingFigure {
+                    name: "input_tokens".into(),
+                    kind: FigureKind::Estimated,
+                    percent: 58.0,
+                    actual: 630_000.0,
+                    baseline: 1_500_000.0,
+                    unit: "tokens".into(),
+                },
+            ],
+            baseline: Some(BaselineSection {
+                linear_cached_usd: 0.114,
+                linear_uncached_usd: 0.31,
+                linear_cached_prompt_tokens: 1_500_000,
+                linear_uncached_prompt_tokens: 1_500_000,
+                compactions: 1,
+                overflows: 0,
+            }),
+            actual_mind_usd: 0.04,
+            excluded_calls: 2,
+            excluded_usd: 0.0012,
+            calls: 39,
+            turns: 9,
+            small_sample: true,
+            assumptions: vec!["same steps and outputs".into(), "raw tool output capped at 30k chars".into()],
+        },
+        quality: QualitySection {
+            turns: 9,
+            turns_completed: 9,
+            tool_calls: 57,
+            tool_errors: 3,
+            tools: vec![ToolCount { tool: "fs_read".into(), calls: 30, errors: 1 }],
+            edits_attempted: 6,
+            edits_applied: 6,
+            verify_runs: 5,
+            verify_passed: 4,
+            steers: 1,
+            interventions: 1,
+            ..Default::default()
+        },
+        latency: LatencySection {
+            first_token_median_ms: Some(900),
+            first_token_p95_ms: Some(2_400),
+            turn_median_ms: Some(14_000),
+            turn_p95_ms: Some(51_000),
+        },
+        per_model: vec![ModelSection {
+            model: "synthetic:syn:small:text".into(),
+            calls: 41,
+            billed_usd: 0.0412,
+            pricing_known: false,
+            input_tokens: 182_000,
+            cached_read_tokens: 448_000,
+            cache_write_tokens: 21_000,
+            output_tokens: 9_100,
+            chars_per_token: Some(3.8),
+        }],
+        verified: Some(VerifiedResult {
+            date: "2026-12-01".into(),
+            model: "synthetic:syn:small:text".into(),
+            tasks: 24,
+            repeats: 3,
+            solve_rate_a: 0.83,
+            solve_rate_b: 0.85,
+            cost_saving_pct: 61.5,
+            cost_saving_ci: [52.0, 70.1],
+            solve_diff_pts: -2.0,
+            solve_diff_ci: [-6.5, 2.1],
+            margin_pts: 3.0,
+            claim_supported: false,
+        }),
+        notes: vec!["price unknown for synthetic:syn:small:text, cost uses the default rate".into()],
     }
 }
 

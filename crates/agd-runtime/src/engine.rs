@@ -25,6 +25,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use agd_core::backend::{ContinuumBackend, MountRecord, RecallHit, StoredFact};
 use agd_core::edit::TurnDiffTracker;
 use agd_core::elision::{ElisionConfig, elide_tool_output};
+use crate::telemetry::events::{
+    AssistantMessage, AssistantPart, CallPlan, EditResult, Sized, ToolEvent, TurnObserver,
+    TurnStart, fnv1a64,
+};
 use agd_core::policy::{
     ActionCategory, McpPinCheck, McpPinRegistry, PolicyConfig, PolicyRequest, PolicyVerdict,
     Principal, SandboxProfile, format_rejection_feedback, is_credential_path,
@@ -1285,7 +1289,8 @@ impl ToolDispatcher {
                 if slice.len() >= 2
                     && self.can_parallelize_slice(slice, principal, role, running_taint)
                 {
-                    let slice_outcomes = self
+                    let slice_started = Instant::now();
+                    let mut slice_outcomes = self
                         .dispatch_parallel_core_slice(
                             backend,
                             owner_shard,
@@ -1297,6 +1302,10 @@ impl ToolDispatcher {
                             slice,
                         )
                         .await?;
+                    let slice_ms = u64::try_from(slice_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    for outcome in &mut slice_outcomes {
+                        outcome.duration_ms = slice_ms;
+                    }
                     for outcome in slice_outcomes {
                         running_taint = running_taint.join(outcome.result.taint);
                         outcomes.push(outcome);
@@ -1314,7 +1323,8 @@ impl ToolDispatcher {
                 }
             }
 
-            let outcome = self
+            let call_started = Instant::now();
+            let mut outcome = self
                 .dispatch_call(
                     backend,
                     owner_shard,
@@ -1327,6 +1337,7 @@ impl ToolDispatcher {
                     &tool_calls[idx],
                 )
                 .await?;
+            outcome.duration_ms = u64::try_from(call_started.elapsed().as_millis()).unwrap_or(u64::MAX);
             running_taint = running_taint.join(outcome.result.taint);
             outcomes.push(outcome);
             idx += 1;
@@ -1518,6 +1529,7 @@ impl ToolDispatcher {
             for notice in &raw.notices {
                 notices.push(self.redactor.redact(notice).text);
             }
+            let raw_stats = Some(RawOutputStats::of(&redacted.text, &elided));
             outcomes.push(DispatchedToolOutcome {
                 result: ToolResult {
                     tool_call_id,
@@ -1528,6 +1540,8 @@ impl ToolDispatcher {
                 notices,
                 unmount_tombstone: None,
                 security_ejection_pending: false,
+                duration_ms: 0,
+                raw_stats,
             });
         }
         Ok(outcomes)
@@ -1900,6 +1914,7 @@ impl ToolDispatcher {
             notices.push(self.redactor.redact(notice).text);
         }
 
+        let raw_stats = Some(RawOutputStats::of(&redacted.text, &elided));
         Ok(DispatchedToolOutcome {
             result: ToolResult {
                 tool_call_id: tool_call_id.to_string(),
@@ -1910,6 +1925,8 @@ impl ToolDispatcher {
             notices,
             unmount_tombstone: None,
             security_ejection_pending: false,
+            duration_ms: 0,
+            raw_stats,
         })
     }
 
@@ -2073,6 +2090,8 @@ impl ToolDispatcher {
                     notices: Vec::new(),
                     unmount_tombstone: Some(tomb),
                     security_ejection_pending: is_external,
+                    duration_ms: 0,
+                    raw_stats: None,
                 })
             }
             TOOL_SHARD_REFRESH => {
@@ -2126,6 +2145,8 @@ impl ToolDispatcher {
                         notices: Vec::new(),
                         unmount_tombstone: Some(tomb),
                         security_ejection_pending: is_ext,
+                        duration_ms: 0,
+                        raw_stats: None,
                     });
                 }
                 let Some(key) = call.arguments.get("key").and_then(Value::as_str) else {
@@ -2156,6 +2177,8 @@ impl ToolDispatcher {
                     notices: Vec::new(),
                     unmount_tombstone: Some(format!("ejected {key}")),
                     security_ejection_pending: security_eject,
+                    duration_ms: 0,
+                    raw_stats: None,
                 })
             }
             _ => unreachable!(),
@@ -2170,6 +2193,32 @@ pub struct DispatchedToolOutcome {
     pub notices: Vec<String>,
     pub unmount_tombstone: Option<String>,
     pub security_ejection_pending: bool,
+    /// Wall time of the dispatch in milliseconds (a parallel slice reports its own wall time
+    /// for each of its calls). Telemetry only.
+    pub duration_ms: u64,
+    /// Size of the output before elision; `None` when the call produced no elidable output.
+    pub raw_stats: Option<RawOutputStats>,
+}
+
+/// Size of a tool output before elision (after secret redaction). Telemetry only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawOutputStats {
+    pub chars: usize,
+    pub lines: usize,
+    pub omitted_lines: usize,
+    /// FNV-1a 64 of the text; never persisted.
+    pub hash: u64,
+}
+
+impl RawOutputStats {
+    fn of(raw: &str, elided: &agd_core::elision::ElidedOutput) -> Self {
+        Self {
+            chars: raw.chars().count(),
+            lines: elided.original_lines,
+            omitted_lines: elided.omitted_lines,
+            hash: fnv1a64(raw.as_bytes()),
+        }
+    }
 }
 
 impl DispatchedToolOutcome {
@@ -2179,6 +2228,8 @@ impl DispatchedToolOutcome {
             notices: Vec::new(),
             unmount_tombstone: None,
             security_ejection_pending: false,
+            duration_ms: 0,
+            raw_stats: None,
         }
     }
 }
@@ -2555,6 +2606,9 @@ pub struct TurnEngine {
     pub resolve: Resolve,
     pub config: TurnEngineConfig,
     pub diff_tracker: TurnDiffTracker,
+    /// Receives what happens in the mind's turns (numbers and names only). Never changes what
+    /// is sent to the model or what a tool does.
+    pub observer: Option<Arc<dyn TurnObserver>>,
 }
 
 impl TurnEngine {
@@ -2572,7 +2626,14 @@ impl TurnEngine {
             resolve: Resolve::default(),
             config: TurnEngineConfig::default(),
             diff_tracker: TurnDiffTracker::new(),
+            observer: None,
         }
+    }
+
+    /// Report the mind's turns to `observer` (telemetry).
+    pub fn with_observer(mut self, observer: Arc<dyn TurnObserver>) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     pub fn with_dispatcher(mut self, dispatcher: Arc<ToolDispatcher>) -> Self {
@@ -2669,6 +2730,7 @@ impl TurnEngine {
             generate_options: self.config.generate_options.clone(),
             event_tx: req.event_tx,
             allowed_bank0_tools: req.allowed_bank0_tools,
+            observer: self.observer.clone(),
         };
 
         execute_turn_loop(
@@ -2754,6 +2816,7 @@ struct TurnLoopParams {
     generate_options: GenerateOptions,
     event_tx: Option<mpsc::UnboundedSender<StreamEvent>>,
     allowed_bank0_tools: Option<Vec<String>>,
+    observer: Option<Arc<dyn TurnObserver>>,
 }
 
 fn apply_bank0_filter(base: Vec<ToolDef>, allow: Option<&[String]>) -> Vec<ToolDef> {
@@ -2897,6 +2960,16 @@ async fn execute_turn_loop<B: ContinuumBackend>(
         timestamp_ms: turn_now_ms,
     };
 
+    let observer = params.observer.clone();
+    if let Some(obs) = &observer {
+        obs.turn_started(&TurnStart {
+            user: Sized::of(&current_exchange.user_text),
+            pre_turn: current_exchange.pre_turn_context.as_deref().map(Sized::of),
+        });
+    }
+    // Trigger kind of a rebase just performed, reported with the first call that follows it.
+    let mut rebase_for_next_call: Option<String> = None;
+
     let mut open_tool_loop_model: Option<ModelId> = None;
     let mut rebased_trigger: Option<RebaseTrigger> = None;
     let mut overflow_retries: usize = 0;
@@ -2974,6 +3047,11 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                     .unwrap_or_else(|| format!("{trigger:?}"));
                 let _ = tx.send(StreamEvent::Rebased { trigger: name });
             }
+            if observer.is_some() {
+                rebase_for_next_call = serde_json::to_value(&trigger)
+                    .ok()
+                    .and_then(|v| v.get("kind").and_then(|k| k.as_str().map(str::to_string)));
+            }
             rebased_trigger = Some(trigger);
             mat_input = build_materialize_input(
                 backend,
@@ -3002,7 +3080,23 @@ async fn execute_turn_loop<B: ContinuumBackend>(
         last_effective_taint = plan.effective_taint;
 
         // Dispatch inference with automatic ContextOverflow (413) shrink-and-retry recovery.
+        let mut call_attempt = 0usize;
         let response = loop {
+            if let Some(obs) = &observer {
+                let breakdown = plan.breakdown(mat_input.chars_per_token);
+                obs.call_planned(&CallPlan {
+                    model: &target_model,
+                    breakdown,
+                    prompt_chars: plan.char_count(),
+                    budget_tokens: config.budget_tokens,
+                    chars_per_token: mat_input.chars_per_token,
+                    rebase_trigger: rebase_for_next_call.take().as_deref(),
+                    retried: call_attempt > 0,
+                    full_tools: &base_frozen_tools,
+                    system: Sized::of_parts(plan.system_texts()),
+                });
+            }
+            call_attempt += 1;
             let remaining_wall_ms = params
                 .budget
                 .max_wall_ms
@@ -3074,6 +3168,9 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                         }));
                     }
                     overflow_retries += 1;
+                    if let Some(obs) = &observer {
+                        obs.overflow_recovered();
+                    }
 
                     let prior_seqs: Vec<u64> = mat_input
                         .tier2_exchanges
@@ -3153,6 +3250,22 @@ async fn execute_turn_loop<B: ContinuumBackend>(
         }
         total_usage.accumulate(&response.usage);
         total_tokens_used = total_tokens_used.saturating_add(response.usage.total_tokens());
+        if let Some(obs) = &observer {
+            let parts = response
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(AssistantPart::Text(Sized::of(text))),
+                    ContentBlock::ToolUse(call) => Some(AssistantPart::ToolUse {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        args: Sized::of(&call.arguments.to_string()),
+                    }),
+                    _ => None,
+                })
+                .collect();
+            obs.assistant_message(&AssistantMessage { parts });
+        }
 
         let tool_calls: Vec<ToolCall> = response
             .blocks
@@ -3236,6 +3349,11 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             .await?;
 
         last_effective_taint = batch.final_taint;
+        if let Some(obs) = &observer {
+            for (call, outcome) in tool_calls.iter().zip(&batch.outcomes) {
+                obs.tool_finished(&tool_event(call, outcome));
+            }
+        }
         if let Some(tx) = &params.event_tx {
             for outcome in &batch.outcomes {
                 let _ = tx.send(StreamEvent::ToolFinished {
@@ -3333,6 +3451,45 @@ async fn execute_turn_loop<B: ContinuumBackend>(
         effective_taint: last_effective_taint,
         frozen_tools_count,
     })
+}
+
+/// Telemetry description of a finished tool call: sizes, counts and outcome classes only.
+fn tool_event(call: &ToolCall, outcome: &DispatchedToolOutcome) -> ToolEvent {
+    let content = &outcome.result.content;
+    let (raw, raw_lines, omitted_lines) = match outcome.raw_stats {
+        Some(r) => (Sized::new(r.chars, r.hash), r.lines, r.omitted_lines),
+        None => (Sized::of(content), content.lines().count(), 0),
+    };
+    let is_edit = matches!(call.name.as_str(), "fs_edit_hashline" | "fs_write" | "apply_patch");
+    let edit = is_edit.then(|| {
+        if content.contains("external_drift_detected") {
+            EditResult::Drift
+        } else if content.contains("hashline_patch_failed") {
+            EditResult::HashlineMismatch
+        } else if outcome.result.is_error {
+            EditResult::Failed
+        } else {
+            EditResult::Applied
+        }
+    });
+    let verify_passed = content
+        .contains("[verify_cmd exit=")
+        .then(|| content.contains("[verify_cmd exit=0]"));
+    let mut identity = call.name.clone().into_bytes();
+    identity.extend_from_slice(call.arguments.to_string().as_bytes());
+    ToolEvent {
+        tool_call_id: call.id.clone(),
+        name: call.name.clone(),
+        is_error: outcome.result.is_error,
+        duration_ms: outcome.duration_ms,
+        raw,
+        raw_lines,
+        kept_chars: content.chars().count(),
+        omitted_lines,
+        call_hash: fnv1a64(&identity),
+        edit,
+        verify_passed,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4085,19 +4242,23 @@ pub async fn spawn_subagent<B: ContinuumBackend>(
         generate_options,
         event_tx: None,
         allowed_bank0_tools: None,
+        observer: None,
     };
 
     let mut no_steer = || None;
-    let turn_report = execute_turn_loop(
-        backend,
-        router,
-        explicit_transport,
-        dispatcher,
-        resolve,
-        config,
-        None,
-        params,
-        &mut no_steer,
+    let turn_report = agd_providers::router::with_call_label(
+        "subagent",
+        execute_turn_loop(
+            backend,
+            router,
+            explicit_transport,
+            dispatcher,
+            resolve,
+            config,
+            None,
+            params,
+            &mut no_steer,
+        ),
     )
     .await?;
 

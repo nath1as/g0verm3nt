@@ -3,6 +3,8 @@
 
 //! CLI command surface, IPC wire client, daemon launcher, and differential 3-lane terminal UI for `agd`.
 
+pub mod agatho;
+
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -88,6 +90,10 @@ pub enum Command {
     /// Print the daemon's stream snapshot (structured transcript included) as JSON.
     #[command(hide = true)]
     Snapshot(SnapshotArgs),
+    /// Show what the mind is holding and how full its context is.
+    Context(ContextArgs),
+    /// Measured and estimated cost, cache, quality and latency figures (`/agatho`).
+    Agatho(AgathoArgs),
     /// Gracefully shut down the running `agathodaemond` daemon.
     Shutdown(ShutdownArgs),
     /// Run or inspect empirical A/B/C KV-cache and cost benchmarks.
@@ -375,6 +381,33 @@ pub struct SnapshotArgs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct ContextArgs {
+    /// Emit the daemon's answer as JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Path to the `agathodaemond` Unix domain socket.
+    #[arg(long, value_name = "PATH")]
+    pub socket: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct AgathoArgs {
+    /// Window: `turn`, `hour`, `day` (default), `week` or `all`.
+    #[arg(long, value_name = "WINDOW", default_value = "day", value_parser = parse_window_arg)]
+    pub window: agd_proto::AgathoWindow,
+    /// Emit the report as JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Path to the `agathodaemond` Unix domain socket.
+    #[arg(long, value_name = "PATH")]
+    pub socket: Option<PathBuf>,
+}
+
+fn parse_window_arg(s: &str) -> std::result::Result<agd_proto::AgathoWindow, String> {
+    agatho::parse_window(s).ok_or_else(|| format!("unknown window `{s}`: use turn, hour, day, week or all"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct ShutdownArgs {
     /// Path to the `agathodaemond` Unix domain socket.
     #[arg(long, value_name = "PATH")]
@@ -555,6 +588,8 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Command::Deny(args) => run_approval(args, false).await,
         Command::Status(args) => run_status(args).await,
         Command::Snapshot(args) => run_snapshot(args).await,
+        Command::Context(args) => run_context(args).await,
+        Command::Agatho(args) => run_agatho(args).await,
         Command::Shutdown(args) => run_shutdown(args).await,
         Command::Bench(args) => run_bench(args).await,
     }
@@ -949,6 +984,72 @@ async fn run_snapshot(args: SnapshotArgs) -> Result<()> {
     Ok(())
 }
 
+async fn run_context(args: ContextArgs) -> Result<()> {
+    let socket = args.socket.unwrap_or_else(default_socket_path);
+    let mut client = connect_client(&socket).await?;
+    match client.request(IpcRequest::ContextReport).await.map_err(map_ipc_error)? {
+        IpcResponse::ContextReport {
+            budget_tokens,
+            used_tokens,
+            parts,
+            last_rebase,
+            last_cache_hit_pct,
+            untrusted_sources,
+            estimated,
+        } => {
+            if args.json {
+                let value = serde_json::json!({
+                    "budget_tokens": budget_tokens,
+                    "used_tokens": used_tokens,
+                    "parts": parts,
+                    "last_rebase": last_rebase,
+                    "last_cache_hit_pct": last_cache_hit_pct,
+                    "untrusted_sources": untrusted_sources,
+                    "estimated": estimated,
+                });
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                print!(
+                    "{}",
+                    agatho::render_context(
+                        budget_tokens,
+                        used_tokens,
+                        &parts,
+                        last_rebase.as_ref(),
+                        last_cache_hit_pct,
+                        untrusted_sources,
+                        estimated,
+                    )
+                );
+            }
+            Ok(())
+        }
+        IpcResponse::Error { code, message } => Err(CliError::DaemonReturned(format!("{code}: {message}"))),
+        other => Err(CliError::DaemonProtocol(format!("unexpected response to ContextReport: {other:?}"))),
+    }
+}
+
+async fn run_agatho(args: AgathoArgs) -> Result<()> {
+    let socket = args.socket.unwrap_or_else(default_socket_path);
+    let mut client = connect_client(&socket).await?;
+    match client
+        .request(IpcRequest::AgathoReport { window: args.window })
+        .await
+        .map_err(map_ipc_error)?
+    {
+        IpcResponse::AgathoReport { report } => {
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&*report)?);
+            } else {
+                print!("{}", agatho::render_agatho(&report));
+            }
+            Ok(())
+        }
+        IpcResponse::Error { code, message } => Err(CliError::DaemonReturned(format!("{code}: {message}"))),
+        other => Err(CliError::DaemonProtocol(format!("unexpected response to AgathoReport: {other:?}"))),
+    }
+}
+
 async fn run_shutdown(args: ShutdownArgs) -> Result<()> {
     let socket = args.socket.unwrap_or_else(default_socket_path);
     let mut client = connect_client(&socket).await?;
@@ -1258,6 +1359,25 @@ mod tests {
                 socket: None,
             })
         );
+
+        let agatho = Cli::try_parse_from(["agd", "agatho"]).expect("valid agatho");
+        assert_eq!(
+            agatho.command,
+            Command::Agatho(AgathoArgs {
+                window: agd_proto::AgathoWindow::Day,
+                json: false,
+                socket: None,
+            })
+        );
+        let agatho_week =
+            Cli::try_parse_from(["agd", "agatho", "--window", "week", "--json"]).expect("valid");
+        assert!(matches!(
+            agatho_week.command,
+            Command::Agatho(AgathoArgs { window: agd_proto::AgathoWindow::Week, json: true, .. })
+        ));
+        assert!(Cli::try_parse_from(["agd", "agatho", "--window", "session"]).is_err());
+        let context = Cli::try_parse_from(["agd", "context", "--json"]).expect("valid context");
+        assert_eq!(context.command, Command::Context(ContextArgs { json: true, socket: None }));
 
         let bench = Cli::try_parse_from(["agd", "bench", "--json"]).expect("valid bench");
         assert_eq!(

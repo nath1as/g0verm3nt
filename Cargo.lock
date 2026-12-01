@@ -30,6 +30,7 @@ name = "agd-cli"
 version = "0.1.0"
 dependencies = [
  "agd-core",
+ "agd-proto",
  "agd-providers",
  "agd-runtime",
  "clap",

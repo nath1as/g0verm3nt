@@ -27,6 +27,7 @@ pub mod providers;
 pub mod sandbox;
 pub mod scheduler;
 pub mod store_file;
+pub mod telemetry;
 pub mod tools;
 pub mod vault;
 pub mod worktree;
