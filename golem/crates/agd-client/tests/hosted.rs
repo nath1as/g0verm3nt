@@ -611,6 +611,7 @@ async fn ws_enforces_frame_limit_both_ways() {
         body: Request::Hello {
             protocol_version: 1,
             client: ClientInfo::new("a".repeat(3000), "0"),
+            capabilities: vec![],
         },
     };
     assert!(matches!(

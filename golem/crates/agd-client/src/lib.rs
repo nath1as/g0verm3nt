@@ -6,6 +6,7 @@ use std::path::Path;
 
 use std::collections::VecDeque;
 
+use agd_proto::effect::HostInfo;
 use agd_proto::{
     CleanReport, ClientInfo, DEFAULT_MAX_IPC_FRAME_BYTES, DaemonStatusSnapshot, Frame,
     InferRequest, InferResponse, Intention, IpcShardSummary, PROTOCOL_VERSION, Request, Response,
@@ -196,6 +197,20 @@ impl UnixClient {
     ) -> Result<(Self, Welcome)> {
         Client::connect(UnixTransport::connect(socket_path).await?, info).await
     }
+
+    /// Like [`Self::connect_unix`], offering `capabilities` in the `hello`.
+    pub async fn connect_unix_with_capabilities(
+        socket_path: impl AsRef<Path>,
+        info: ClientInfo,
+        capabilities: Vec<String>,
+    ) -> Result<(Self, Welcome)> {
+        Client::connect_with_capabilities(
+            UnixTransport::connect(socket_path).await?,
+            info,
+            capabilities,
+        )
+        .await
+    }
 }
 
 impl<T: Transport> Client<T> {
@@ -230,11 +245,21 @@ impl<T: Transport> Client<T> {
     /// Perform the handshake (`hello` as request id 1) and return the client and the
     /// server's [`Welcome`].
     pub async fn connect(transport: T, info: ClientInfo) -> Result<(Self, Welcome)> {
+        Self::connect_with_capabilities(transport, info, Vec::new()).await
+    }
+
+    /// Like [`Self::connect`], offering `capabilities` (such as `effector.v1`) in the `hello`.
+    pub async fn connect_with_capabilities(
+        transport: T,
+        info: ClientInfo,
+        capabilities: Vec<String>,
+    ) -> Result<(Self, Welcome)> {
         let mut client = Self::new(transport);
         let welcome = client
             .request(Request::Hello {
                 protocol_version: PROTOCOL_VERSION,
                 client: info,
+                capabilities,
             })
             .await?;
         match welcome {
@@ -649,6 +674,14 @@ impl<T: Transport> Client<T> {
                 "unexpected response to StreamSnapshot: {other:?}"
             ))),
         }
+    }
+
+    /// Become the Continuum's effector client (the daemon must offer `effector.v1`). Set
+    /// [`Client::set_handle_server_requests`] first so the `sreq`s are surfaced.
+    pub async fn effector_attach(&mut self, host: HostInfo) -> Result<()> {
+        self.request_ack(Request::EffectorAttach { host }, "EffectorAttach")
+            .await
+            .map(|_| ())
     }
 
     pub async fn shutdown_daemon(&mut self) -> Result<()> {

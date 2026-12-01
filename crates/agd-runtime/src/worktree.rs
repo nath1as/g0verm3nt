@@ -101,11 +101,24 @@ pub async fn git_common_dir_id_via(effector: &dyn Effector, dir: &Path) -> Resul
         .iter()
         .map(|a| (*a).to_string())
         .collect();
-    let spec = ExecSpec::new(
+    // A read-only command: on a remote host that can sandbox it, ask for the confined profile
+    // so the client's guard allows it without bothering its user.
+    let sandboxed = effector.is_remote()
+        && effector
+            .host()
+            .is_some_and(|h| h.sandbox.bwrap_available);
+    let mut spec = ExecSpec::new(
         argv,
         dir.to_string_lossy().into_owned(),
-        SandboxProfile::HostFull,
+        if sandboxed {
+            SandboxProfile::WorktreeRwNetDisabled
+        } else {
+            SandboxProfile::HostFull
+        },
     );
+    if sandboxed {
+        spec.sandbox_opts.worktree_dir = Some(dir.to_string_lossy().into_owned());
+    }
     let out = effector.exec(spec).await.map_err(|err| WorktreeError::Git {
         cmd: CMD.to_string(),
         stderr: err.to_string(),

@@ -1700,6 +1700,7 @@ done
             taint: TaintLevel::TrustedUser,
             sandbox: None,
             tool_call_id: "call_1".to_string(),
+            approval: None,
         };
 
         let ok_out = executor
@@ -1813,6 +1814,7 @@ done
             taint: TaintLevel::TrustedUser,
             sandbox: None,
             tool_call_id: "call_http_1".to_string(),
+            approval: None,
         };
         let out = executor
             .execute("web_search", json!({"q": "rust"}), &ctx)

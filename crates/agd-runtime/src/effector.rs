@@ -21,11 +21,28 @@ use tokio::sync::watch;
 /// Boxed future returned by [`Effector::call`] (same pattern as `EngineFuture`).
 pub type EffectFuture<'a, T = EffectResponse> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Callback fired with the process-group id of a freshly spawned command.
-pub type SpawnedFn<'a> = Box<dyn FnMut(Option<u32>) + Send + 'a>;
+/// What [`Effector::exec_observed`] reports while a command is starting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spawn {
+    /// The operation id of the request that carries the command (remote effectors report it
+    /// as soon as the request is sent).
+    Op(u64),
+    /// The process-group id of the command (right after spawn locally, with the final response
+    /// remotely).
+    Pgid(Option<u32>),
+}
+
+/// Callback fired with [`Spawn`] events of a command.
+pub type SpawnedFn<'a> = Box<dyn FnMut(Spawn) + Send + 'a>;
 
 /// Message of the tool error returned when a tool needs a host and none is attached.
 pub const NO_HOST_MESSAGE: &str = "no client is attached to run tools on your machine";
+
+/// Message of the `Io` error a remote effector answers with when the client went away (or was
+/// replaced) before answering. [`EffectError::Disconnected`] is made from it: the trait's `call`
+/// returns an [`EffectResponse`], which has no variant for it.
+pub const DISCONNECTED_MESSAGE: &str =
+    "the client disconnected before the operation finished; it may or may not have been carried out";
 
 /// The mind's hands: executes [`EffectRequest`]s on some host.
 pub trait Effector: Send + Sync {
@@ -35,6 +52,12 @@ pub trait Effector: Send + Sync {
     /// Runs one operation. Dropping the returned future of a running `Exec` cancels it.
     fn call<'a>(&'a self, req: EffectRequest) -> EffectFuture<'a>;
 
+    /// Whether operations run on another machine, behind a guard that asks its user about
+    /// anything unsandboxed. Internal read-only commands then ask for a sandbox.
+    fn is_remote(&self) -> bool {
+        false
+    }
+
     /// Runs a command and reports its process-group id right after spawn, which the receipt code
     /// needs for `Planned { pgid }`. The default goes through [`Self::call`] and can only report
     /// the pgid once the command has finished (what a remote host returns); [`LocalEffector`]
@@ -43,10 +66,11 @@ pub trait Effector: Send + Sync {
         &'a self,
         spec: RunSpec,
         cancel: Option<watch::Receiver<bool>>,
+        approval: Option<String>,
         mut on_spawned: SpawnedFn<'a>,
     ) -> EffectFuture<'a, Result<(CommandOutput, RunStatus), SandboxError>> {
         Box::pin(async move {
-            let req = exec_request(&spec);
+            let req = exec_request(&spec, approval);
             let call = self.call(req);
             let resp = match cancel {
                 None => call.await,
@@ -70,56 +94,66 @@ pub trait Effector: Send + Sync {
                     }
                 }
             };
-            match resp {
-                EffectResponse::Exec {
-                    exit_code,
-                    stdout,
-                    stderr,
-                    truncated,
-                    timed_out,
-                    cancelled,
-                    pgid,
-                } => {
-                    on_spawned(pgid);
-                    let decode = |c: FileContent| c.to_bytes().unwrap_or_default();
-                    let out = CommandOutput {
-                        pgid,
-                        exit_code,
-                        stdout: decode(stdout),
-                        stderr: decode(stderr),
-                        stdout_truncated: truncated,
-                        stderr_truncated: false,
-                        timed_out,
-                        cancelled,
-                    };
-                    let status = if timed_out {
-                        RunStatus::TimedOut
-                    } else if cancelled {
-                        RunStatus::Cancelled
-                    } else {
-                        RunStatus::Exited { exit_code }
-                    };
-                    Ok((out, status))
-                }
-                EffectResponse::Error { code, message } => Err(match code {
-                    EffectErrorCode::SandboxUnavailable | EffectErrorCode::Unsupported => {
-                        SandboxError::InvalidConfig(message)
-                    }
-                    _ => SandboxError::Io(std::io::Error::other(message)),
-                }),
-                other => Err(SandboxError::Os(format!(
-                    "unexpected response to exec: {other:?}"
-                ))),
-            }
+            exec_response_into_run(resp, &mut on_spawned)
         })
     }
 
     /// Resolves symlinks on the nearest existing ancestor of `path` and returns the canonical
-    /// form, or `None` when it cannot be resolved. Section 2 of the spec has no operation for
-    /// this: the tools use it only to refuse symlinks that lead to credential paths. The default
-    /// returns `None` (a remote host's guard judges paths after resolving symlinks itself).
+    /// form, or `None` when it cannot be resolved. The tools use it to refuse symlinks that lead
+    /// to credential paths; [`RemoteEffector`] answers it with `FsRealpath`. The default returns
+    /// `None`.
     fn canonicalize_nearest<'a>(&'a self, _path: &'a str) -> EffectFuture<'a, Option<String>> {
         Box::pin(async { None })
+    }
+}
+
+/// Converts the answer to an `Exec` request into what the receipt code works with, reporting
+/// the pgid through `on_spawned`.
+pub(crate) fn exec_response_into_run(
+    resp: EffectResponse,
+    on_spawned: &mut SpawnedFn<'_>,
+) -> Result<(CommandOutput, RunStatus), SandboxError> {
+    match resp {
+        EffectResponse::Exec {
+            exit_code,
+            stdout,
+            stderr,
+            truncated,
+            timed_out,
+            cancelled,
+            pgid,
+        } => {
+            on_spawned(Spawn::Pgid(pgid));
+            let decode = |c: FileContent| c.to_bytes().unwrap_or_default();
+            let out = CommandOutput {
+                pgid,
+                exit_code,
+                stdout: decode(stdout),
+                stderr: decode(stderr),
+                stdout_truncated: truncated,
+                stderr_truncated: false,
+                timed_out,
+                cancelled,
+            };
+            let status = if timed_out {
+                RunStatus::TimedOut
+            } else if cancelled {
+                RunStatus::Cancelled
+            } else {
+                RunStatus::Exited { exit_code }
+            };
+            Ok((out, status))
+        }
+        EffectResponse::Error { code, message } => Err(match code {
+            EffectErrorCode::SandboxUnavailable | EffectErrorCode::Unsupported => {
+                SandboxError::InvalidConfig(message)
+            }
+            EffectErrorCode::Io if message == DISCONNECTED_MESSAGE => SandboxError::Os(message),
+            _ => SandboxError::Io(std::io::Error::other(message)),
+        }),
+        other => Err(SandboxError::Os(format!(
+            "unexpected response to exec: {other:?}"
+        ))),
     }
 }
 
@@ -130,13 +164,17 @@ impl<E: Effector + ?Sized> Effector for Arc<E> {
     fn call<'a>(&'a self, req: EffectRequest) -> EffectFuture<'a> {
         (**self).call(req)
     }
+    fn is_remote(&self) -> bool {
+        (**self).is_remote()
+    }
     fn exec_observed<'a>(
         &'a self,
         spec: RunSpec,
         cancel: Option<watch::Receiver<bool>>,
+        approval: Option<String>,
         on_spawned: SpawnedFn<'a>,
     ) -> EffectFuture<'a, Result<(CommandOutput, RunStatus), SandboxError>> {
-        (**self).exec_observed(spec, cancel, on_spawned)
+        (**self).exec_observed(spec, cancel, approval, on_spawned)
     }
     fn canonicalize_nearest<'a>(&'a self, path: &'a str) -> EffectFuture<'a, Option<String>> {
         (**self).canonicalize_nearest(path)
@@ -154,7 +192,7 @@ async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-fn exec_request(spec: &RunSpec) -> EffectRequest {
+fn exec_request(spec: &RunSpec, approval: Option<String>) -> EffectRequest {
     let cmd = &spec.command;
     let mut argv = Vec::with_capacity(cmd.args.len() + 1);
     argv.push(cmd.program.clone());
@@ -186,7 +224,7 @@ fn exec_request(spec: &RunSpec) -> EffectRequest {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
         },
-        approval: None,
+        approval,
     }
 }
 
@@ -204,6 +242,8 @@ pub enum EffectError {
     },
     /// No host is attached.
     NoHost,
+    /// The client went away (or was replaced) before it answered.
+    Disconnected,
     /// The host answered with a response of the wrong kind.
     Unexpected(String),
 }
@@ -248,6 +288,7 @@ impl std::fmt::Display for EffectError {
         match self {
             Self::Host { message, .. } => f.write_str(message),
             Self::NoHost => f.write_str(NO_HOST_MESSAGE),
+            Self::Disconnected => f.write_str(DISCONNECTED_MESSAGE),
             Self::Unexpected(what) => write!(f, "unexpected effect response: {what}"),
         }
     }
@@ -312,6 +353,8 @@ pub struct ExecSpec {
     pub max_output_bytes: u64,
     pub sandbox: SandboxProfile,
     pub sandbox_opts: SandboxOpts,
+    /// Id of the user approval obtained for this command, if one was.
+    pub approval: Option<String>,
 }
 
 impl ExecSpec {
@@ -325,6 +368,7 @@ impl ExecSpec {
             max_output_bytes: 1024 * 1024,
             sandbox,
             sandbox_opts: SandboxOpts::default(),
+            approval: None,
         }
     }
 }
@@ -348,6 +392,11 @@ pub fn mtime_to_u64(mtime_ns: i128) -> u64 {
 
 fn into_error(resp: EffectResponse) -> EffectError {
     match resp {
+        EffectResponse::Error { message, .. } if message == NO_HOST_MESSAGE => EffectError::NoHost,
+        EffectResponse::Error {
+            code: EffectErrorCode::Io,
+            message,
+        } if message == DISCONNECTED_MESSAGE => EffectError::Disconnected,
         EffectResponse::Error { code, message } => EffectError::Host { code, message },
         other => EffectError::Unexpected(format!("{other:?}")),
     }
@@ -422,6 +471,18 @@ pub trait EffectorExt: Effector {
         create_dirs: bool,
         expect: WriteExpectation,
     ) -> EffectFuture<'a, Result<FileWritten, EffectError>> {
+        self.fs_write_approved(path, bytes, create_dirs, expect, None)
+    }
+
+    /// [`Self::fs_write`] carrying the id of the user approval obtained for it, if any.
+    fn fs_write_approved<'a>(
+        &'a self,
+        path: &'a str,
+        bytes: &'a [u8],
+        create_dirs: bool,
+        expect: WriteExpectation,
+        approval: Option<String>,
+    ) -> EffectFuture<'a, Result<FileWritten, EffectError>> {
         Box::pin(async move {
             match self
                 .call(EffectRequest::FsWrite {
@@ -429,7 +490,7 @@ pub trait EffectorExt: Effector {
                     content: FileContent::from_bytes(bytes.to_vec()),
                     create_dirs,
                     expect,
-                    approval: None,
+                    approval,
                 })
                 .await
             {
@@ -487,7 +548,7 @@ pub trait EffectorExt: Effector {
                 max_output_bytes: spec.max_output_bytes,
                 sandbox: spec.sandbox,
                 sandbox_opts: spec.sandbox_opts,
-                approval: None,
+                approval: spec.approval,
             };
             match self.call(req).await {
                 EffectResponse::Exec {
@@ -585,9 +646,15 @@ impl Effector for LocalEffector {
         &'a self,
         spec: RunSpec,
         cancel: Option<watch::Receiver<bool>>,
-        on_spawned: SpawnedFn<'a>,
+        _approval: Option<String>,
+        mut on_spawned: SpawnedFn<'a>,
     ) -> EffectFuture<'a, Result<(CommandOutput, RunStatus), SandboxError>> {
-        Box::pin(async move { self.host.run(spec, cancel, on_spawned).await })
+        // The local host needs no approval id: the daemon's policy already decided.
+        Box::pin(async move {
+            self.host
+                .run(spec, cancel, move |pgid| on_spawned(Spawn::Pgid(pgid)))
+                .await
+        })
     }
 
     fn canonicalize_nearest<'a>(&'a self, path: &'a str) -> EffectFuture<'a, Option<String>> {
@@ -615,8 +682,36 @@ impl Effector for LocalEffector {
     }
 }
 
+mod remote;
+pub use remote::RemoteEffector;
+
+/// The effector of features that are not routed through a client yet (worktree subagents,
+/// `preview_edit`, ...) in client-effector mode: no host, and every operation is refused, so
+/// nothing reaches the daemon's own machine or the client by accident.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnroutedEffector;
+
+impl Effector for UnroutedEffector {
+    fn host(&self) -> Option<HostInfo> {
+        None
+    }
+
+    fn call<'a>(&'a self, _req: EffectRequest) -> EffectFuture<'a> {
+        Box::pin(async {
+            EffectResponse::Error {
+                code: EffectErrorCode::Unsupported,
+                message: "this feature is not available while tools run on a client machine"
+                    .to_string(),
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod testing;
+
+#[cfg(test)]
+mod e2e_tests;
 
 #[cfg(test)]
 mod tests {
@@ -710,12 +805,12 @@ mod tests {
         };
         let mut seen = Vec::new();
         let (out, status) = rec
-            .exec_observed(run, None, Box::new(|p| seen.push(p)))
+            .exec_observed(run, None, None, Box::new(|p| seen.push(p)))
             .await
             .unwrap();
         assert_eq!(out.stdout, b"out");
         assert_eq!(status, RunStatus::Exited { exit_code: Some(0) });
-        assert_eq!(seen, vec![Some(42)]);
+        assert_eq!(seen, vec![Spawn::Pgid(Some(42))]);
         assert!(matches!(
             rec.requests().as_slice(),
             [EffectRequest::Exec { argv, .. }] if argv == &["/bin/sh", "-c", "x"]

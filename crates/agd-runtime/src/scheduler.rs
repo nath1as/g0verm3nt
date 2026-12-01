@@ -387,6 +387,14 @@ impl Default for ApprovalBroker {
 
 impl ApprovalHandler for ApprovalBroker {
     fn decide(&self, req: &PolicyRequest, verdict: &PolicyVerdict) -> ApprovalDecision {
+        self.decide_with_id(req, verdict).0
+    }
+
+    fn decide_with_id(
+        &self,
+        req: &PolicyRequest,
+        verdict: &PolicyVerdict,
+    ) -> (ApprovalDecision, Option<String>) {
         let reason = match verdict {
             PolicyVerdict::Ask { reason, .. } | PolicyVerdict::Deny { reason } => reason.clone(),
             PolicyVerdict::Allow => "policy allowed".to_string(),
@@ -437,14 +445,15 @@ impl ApprovalHandler for ApprovalBroker {
             });
         }
 
-        match recv_result {
+        let decision = match recv_result {
             Ok(decision) => decision,
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
                 ApprovalDecision::Reject {
                     note: Some("approval timed out".to_string()),
                 }
             }
-        }
+        };
+        (decision, Some(id))
     }
 }
 

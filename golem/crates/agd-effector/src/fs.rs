@@ -231,3 +231,27 @@ pub(crate) fn write(
         mtime_ns: mtime,
     }
 }
+
+/// Canonical form of `path`: symlinks resolved on the nearest existing ancestor, the rest of
+/// the (non-existent) tail appended unchanged. `None` when no ancestor can be resolved.
+pub fn realpath_nearest(path: &Path) -> Option<PathBuf> {
+    let mut current = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match fs::canonicalize(&current) {
+            Ok(mut canon) => {
+                for seg in tail.into_iter().rev() {
+                    canon.push(seg);
+                }
+                return Some(canon);
+            }
+            Err(_) => {
+                let name = current.file_name()?.to_os_string();
+                tail.push(name);
+                if !current.pop() {
+                    return None;
+                }
+            }
+        }
+    }
+}

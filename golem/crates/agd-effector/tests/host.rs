@@ -713,3 +713,35 @@ fn probe_reports_host_info() {
     assert_eq!(info.os, std::env::consts::OS);
     assert!(Host::probe(tmp.path()).info().host_id.len() == 32);
 }
+
+#[tokio::test]
+async fn fs_realpath_resolves_symlinks_on_the_nearest_existing_ancestor() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let real = base.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, base.join("link")).unwrap();
+    let h = host(&base);
+
+    let resolved = |path: String| async {
+        match h.execute(1, EffectRequest::FsRealpath { path }).await {
+            EffectResponse::Realpath { path } => path,
+            other => panic!("{other:?}"),
+        }
+    };
+    // Existing file through a link, and a not-yet-existing file under a linked directory.
+    std::fs::write(real.join("f.txt"), "x").unwrap();
+    assert_eq!(
+        resolved(p(&base.join("link/f.txt"))).await,
+        Some(p(&real.join("f.txt")))
+    );
+    assert_eq!(
+        resolved(p(&base.join("link/new/x.txt"))).await,
+        Some(p(&real.join("new/x.txt")))
+    );
+    // `..` after the last existing component cannot be resolved.
+    assert_eq!(
+        resolved(format!("{}/nope/../x", base.display())).await,
+        None
+    );
+}

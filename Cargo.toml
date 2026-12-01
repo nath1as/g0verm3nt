@@ -20,6 +20,7 @@ agd-client = { path = "golem/crates/agd-client" }
 agd-core = { path = "crates/agd-core" }
 agd-effector = { path = "golem/crates/agd-effector" }
 agd-proto = { path = "golem/crates/agd-proto" }
+golem = { path = "golem/crates/golem", default-features = false }
 agd-providers = { path = "crates/agd-providers" }
 agd-runtime = { path = "crates/agd-runtime" }
 aho-corasick = "1.1.5"

@@ -223,24 +223,32 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 fn run_approve(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
     let state = &mut *ctx.state;
-    let found = if args.rest.is_empty() {
+    // `/approve [id] [always]`: "always" is only meaningful for guard questions.
+    let mut rest = args.rest;
+    let mut always = false;
+    if let Some(head) = rest.strip_suffix("always")
+        && (head.is_empty() || head.ends_with(char::is_whitespace))
+    {
+        always = true;
+        rest = head.trim();
+    }
+    let id = if rest.is_empty() {
         if state.now_lane.len() != 1 {
             return Outcome::Error(format!(
                 "[approve] specify an id ({} pending in Now lane)",
                 state.now_lane.len()
             ));
         }
-        let id = state.now_lane[0].id.clone();
-        state.approve_now(&id)
+        state.now_lane[0].id.clone()
     } else {
-        state.approve_now(args.rest)
+        rest.to_string()
     };
-    match found {
+    match state.approve_now(&id) {
+        Some(UserAction::ApproveNow { id }) if always => {
+            Outcome::Request(UserAction::ApproveAlways { id })
+        }
         Some(action) => Outcome::Request(action),
-        None => Outcome::Error(format!(
-            "[approve] no pending Now item with id '{}'",
-            args.rest
-        )),
+        None => Outcome::Error(format!("[approve] no pending Now item with id '{id}'")),
     }
 }
 

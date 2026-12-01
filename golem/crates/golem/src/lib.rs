@@ -8,6 +8,8 @@
 
 pub mod cli;
 pub mod commands;
+pub mod executor;
+pub mod guard;
 #[cfg(feature = "hosted")]
 pub mod hosted;
 pub mod tty;
@@ -28,6 +30,7 @@ use clap::Args;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
+use crate::executor::{EffectEvent, EffectLink, PromptAnswer};
 use crate::tty::{RawTtyGuard, is_stdin_tty, is_stdout_tty, terminal_size};
 use crate::tui::{
     DiffRenderer, InputAction, MountedShardBadge, NextItem, NextKind, NowItem, NowKind, TuiState,
@@ -85,6 +88,10 @@ pub struct TuiArgs {
     /// Render one snapshot frame and exit without attaching raw TTY input.
     #[arg(long)]
     pub once: bool,
+    /// Directory the daemon's tools work in when it runs them on this machine (default: the
+    /// current directory).
+    #[arg(long, value_name = "DIR")]
+    pub workspace: Option<PathBuf>,
 }
 
 /// Where the TUI connects.
@@ -250,6 +257,18 @@ fn apply_status_to_tui(state: &mut TuiState, status: &DaemonStatusSnapshot) {
         })
         .collect();
 
+    state.approval_meta = status
+        .pending_approvals
+        .iter()
+        .map(|p| (p.id.clone(), p.clone()))
+        .collect();
+    // Keep this machine's own guard questions: they never come from the daemon.
+    let guard_questions: Vec<NowItem> = state
+        .now_lane
+        .iter()
+        .filter(|i| matches!(i.kind, NowKind::GuardQuestion { .. }))
+        .cloned()
+        .collect();
     state.now_lane = status
         .pending_approvals
         .iter()
@@ -265,6 +284,7 @@ fn apply_status_to_tui(state: &mut TuiState, status: &DaemonStatusSnapshot) {
             },
         })
         .collect();
+    state.now_lane.extend(guard_questions);
 
     if status.queued_follow_ups == 0 {
         state
@@ -341,6 +361,9 @@ fn apply_turn_event_to_tui(state: &mut TuiState, kind: TurnEventKind) {
         TurnEventKind::Usage { .. } => {}
         TurnEventKind::StatusChanged { status } => apply_status_to_tui(state, &status),
         TurnEventKind::ApprovalRequested { approval } => {
+            state
+                .approval_meta
+                .insert(approval.id.clone(), approval.clone());
             if !state.now_lane.iter().any(|i| i.id == approval.id) {
                 state.now_lane.push(NowItem {
                     id: approval.id,
@@ -451,13 +474,34 @@ async fn recv_server_message<T: Transport>(
     }
 }
 
+/// Next finished effect or guard question (never when this session runs no effects).
+async fn recv_effect_event(effects: &mut Option<EffectLink>) -> Option<EffectEvent> {
+    match effects {
+        Some(link) => link.next_event().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Carry out one user action against the daemon. Returns `true` to quit.
 async fn dispatch_action<T: Transport>(
     client: Option<&mut Client<T>>,
     state: &mut TuiState,
     action: UserAction,
     preferred_model_override: &mut Option<String>,
+    effects: &mut Option<EffectLink>,
 ) -> bool {
+    // Answers to this machine's own guard questions never go to the daemon.
+    if let Some(link) = effects.as_mut() {
+        let answered = match &action {
+            UserAction::ApproveNow { id } => link.answer_prompt(id, PromptAnswer::Allow),
+            UserAction::ApproveAlways { id } => link.answer_prompt(id, PromptAnswer::AllowAlways),
+            UserAction::DenyNow { id, .. } => link.answer_prompt(id, PromptAnswer::Deny),
+            _ => false,
+        };
+        if answered {
+            return false;
+        }
+    }
     match action {
         UserAction::Quit => return true,
         UserAction::ScrollUp(_) | UserAction::ScrollDown(_) => return false,
@@ -509,9 +553,17 @@ async fn dispatch_action<T: Transport>(
             }
             Err(err) => state.commit_line(format!("[clean_err] {err}")),
         },
-        UserAction::ApproveNow { id } => {
-            if let Err(err) = client.resolve_approval(id, true, None).await {
-                state.commit_line(format!("[approve_err] {err}"));
+        UserAction::ApproveNow { id } | UserAction::ApproveAlways { id } => {
+            // What the user saw for this approval; the guard remembers it so the effect that
+            // follows is not asked about a second time.
+            let shown = state.approval_meta.remove(&id);
+            match client.resolve_approval(id.clone(), true, None).await {
+                Ok(_) => {
+                    if let (Some(link), Some(p)) = (effects.as_ref(), shown) {
+                        link.executor().remember_approval(&id, p.category, &p.target);
+                    }
+                }
+                Err(err) => state.commit_line(format!("[approve_err] {err}")),
             }
         }
         UserAction::DenyNow { id, note } => {
@@ -610,6 +662,7 @@ async fn session_loop<T, C, Fut, E>(
     renderer: &mut DiffRenderer,
     mut width: u16,
     mut height: u16,
+    effects: &mut Option<EffectLink>,
 ) -> Result<Option<Client<T>>>
 where
     T: Transport,
@@ -646,7 +699,7 @@ where
                         InputAction::Redraw => needs_render = true,
                         InputAction::Dispatch(action) => {
                             needs_render = true;
-                            if dispatch_action(conn.as_mut(), state, action, &mut preferred_model_override).await {
+                            if dispatch_action(conn.as_mut(), state, action, &mut preferred_model_override, effects).await {
                                 should_quit = true;
                                 break;
                             }
@@ -675,12 +728,58 @@ where
                             needs_render = *last_seen != before;
                         }
                     }
-                    // Nothing sends `sreq` yet and this client answers them itself.
-                    Ok(Some(ServerMessage::Request { .. })) => {}
+                    Ok(Some(ServerMessage::Request { id, body })) => match effects.as_mut() {
+                        Some(link) => link.on_sreq(id, body),
+                        None => {
+                            if let Some(c) = conn.as_mut() {
+                                let _ = c
+                                    .respond_unsupported(id, "client does not handle server requests")
+                                    .await;
+                            }
+                        }
+                    },
                     Ok(None) | Err(_) => lost = true,
                 }
             }
+            event = recv_effect_event(effects) => match event {
+                Some(EffectEvent::Result(id, body)) => {
+                    if let Some(c) = conn.as_mut()
+                        && c.respond(id, body).await.is_err()
+                    {
+                        lost = true;
+                    }
+                }
+                Some(EffectEvent::Prompt(prompt)) => {
+                    if let Some(link) = effects.as_mut() {
+                        let (id, q) = link.show_prompt(prompt);
+                        state.commit_line(format!(
+                            "[guard] the mind wants to {}: {} ({}) -- /approve {id} | /deny {id}",
+                            q.operation, q.subject, q.why
+                        ));
+                        state.push_now(NowItem {
+                            id,
+                            title: q.operation.clone(),
+                            detail: q.why.clone(),
+                            kind: NowKind::GuardQuestion {
+                                operation: q.operation,
+                                subject: q.subject,
+                                why: q.why,
+                                can_always: q.always.is_some(),
+                            },
+                        });
+                        needs_render = true;
+                    }
+                }
+                None => {}
+            },
             _ = tick.tick() => {
+                if let Some(link) = effects.as_mut() {
+                    let stale = link.take_stale_prompts();
+                    if !stale.is_empty() {
+                        state.now_lane.retain(|i| !stale.contains(&i.id));
+                        needs_render = true;
+                    }
+                }
                 if let Some((w, h)) = io.size()
                     && (w != width || h != height)
                 {
@@ -691,7 +790,15 @@ where
             }
             _ = tokio::time::sleep_until(reconnect_at), if conn.is_none() && !gave_up => {
                 match connect().await {
-                    Ok(mut fresh) => match fresh.subscribe(*last_seen).await {
+                    Ok(mut fresh) => {
+                    // A fresh connection has no effector attached: do it again.
+                    if let Some(link) = effects.as_ref() {
+                        fresh.set_handle_server_requests(true);
+                        if let Err(err) = fresh.effector_attach(link.executor().host_info().clone()).await {
+                            state.commit_line(format!("[effector] attach failed: {err}"));
+                        }
+                    }
+                    match fresh.subscribe(*last_seen).await {
                         Ok(sub) => {
                             apply_subscription(state, last_seen, sub);
                             state.ambient.reconnecting = false;
@@ -704,8 +811,9 @@ where
                             backoff = (backoff * 2).min(RECONNECT_MAX);
                             reconnect_at = tokio::time::Instant::now() + backoff;
                         }
-                    },
-                    Err(err) => {
+                    }
+                }
+                Err(err) => {
                         if let Some(msg) = err.message() {
                             state.ambient.notice = Some(msg);
                             needs_render = true;
@@ -734,6 +842,13 @@ where
         }
         if lost && conn.is_some() {
             conn = None;
+            // The server failed its waiters when the connection dropped: stop what is running.
+            if let Some(link) = effects.as_mut() {
+                link.abort();
+                state
+                    .now_lane
+                    .retain(|i| !matches!(i.kind, NowKind::GuardQuestion { .. }));
+            }
             state.ambient.reconnecting = true;
             backoff = RECONNECT_MIN;
             reconnect_at = tokio::time::Instant::now() + backoff;
@@ -800,21 +915,27 @@ async fn run_hosted_target(_args: &TuiArgs) -> Result<()> {
 
 async fn run_local(args: &TuiArgs, socket: &Path, hint_login: bool) -> Result<()> {
     let info = || ClientInfo::new("golem", env!("CARGO_PKG_VERSION"));
-    let (mut client, welcome) = UnixClient::connect_unix(socket, info())
-        .await
-        .map_err(|e| match map_connect_error(socket, e) {
-            GolemError::DaemonUnavailable { socket, source }
-                if hint_login && cfg!(feature = "hosted") =>
-            {
-                GolemError::NothingToConnectTo { socket, source }
-            }
-            other => other,
-        })?;
+    let offered = if one_shot(args) {
+        Vec::new()
+    } else {
+        vec![agd_proto::CAPABILITY_EFFECTOR_V1.to_string()]
+    };
+    let (mut client, welcome) =
+        UnixClient::connect_unix_with_capabilities(socket, info(), offered.clone())
+            .await
+            .map_err(|e| match map_connect_error(socket, e) {
+                GolemError::DaemonUnavailable { socket, source }
+                    if hint_login && cfg!(feature = "hosted") =>
+                {
+                    GolemError::NothingToConnectTo { socket, source }
+                }
+                other => other,
+            })?;
     if one_shot(args) {
         return write_once(&mut client, args).await;
     }
     drive(client, welcome, args, || async {
-        UnixClient::connect_unix(socket, info())
+        UnixClient::connect_unix_with_capabilities(socket, info(), offered.clone())
             .await
             .map(|(client, _welcome)| client)
     })
@@ -826,6 +947,98 @@ async fn write_once<T: Transport>(client: &mut Client<T>, args: &TuiArgs) -> Res
     let (width, height) = frame_size(args);
     let frame = render_once(client, width, height).await?;
     write_frame_to_stdout(&frame)
+}
+
+/// When the daemon offers `effector.v1`, become its effector client: start the executor (guard
+/// and host) on the workspace and attach. `None` when the daemon does not offer it or attaching
+/// failed; the reason is shown in the stream.
+async fn attach_effector<T: Transport>(
+    client: &mut Client<T>,
+    welcome: &Welcome,
+    args: &TuiArgs,
+    state: &mut TuiState,
+) -> Option<EffectLink> {
+    if !welcome
+        .capabilities
+        .iter()
+        .any(|c| c == agd_proto::CAPABILITY_EFFECTOR_V1)
+    {
+        return None;
+    }
+    let setup = (|| -> std::result::Result<EffectLink, String> {
+        let dir = guard::golem_config_dir().ok_or("cannot determine golem's config directory")?;
+        let guard_path = dir.join("guard.toml");
+        // A broken guard.toml must never fall back to something looser: do not attach.
+        let config = guard::GuardConfig::load(&guard_path)?;
+        let host_id = load_or_create_host_id(&dir).map_err(|e| format!("host id: {e}"))?;
+        let workspace = match &args.workspace {
+            Some(w) => w.clone(),
+            None => std::env::current_dir().map_err(|e| format!("current directory: {e}"))?,
+        };
+        Ok(EffectLink::start(
+            &workspace,
+            &host_id,
+            config,
+            Some(guard_path),
+        ))
+    })();
+    let link = match setup {
+        Ok(link) => link,
+        Err(err) => {
+            state.commit_line(format!("[effector] not attaching: {err}"));
+            return None;
+        }
+    };
+    client.set_handle_server_requests(true);
+    match client
+        .effector_attach(link.executor().host_info().clone())
+        .await
+    {
+        Ok(()) => {
+            state.commit_line(format!(
+                "[effector] tools run on this machine in {}",
+                guard::sanitize(&link.executor().host_info().workspace_root)
+            ));
+            Some(link)
+        }
+        Err(err) => {
+            client.set_handle_server_requests(false);
+            state.commit_line(format!("[effector] attach failed: {err}"));
+            None
+        }
+    }
+}
+
+/// The stable random host id stored in golem's config directory (created on first use).
+pub fn load_or_create_host_id(dir: &Path) -> io::Result<String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let path = dir.join("host_id");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let id = text.trim();
+        if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(id.to_string());
+        }
+    }
+    let mut bytes = [0_u8; 16];
+    let urandom_ok = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !urandom_ok {
+        return Err(io::Error::other("cannot read /dev/urandom"));
+    }
+    let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)?;
+    writeln!(file, "{id}")?;
+    Ok(id)
 }
 
 /// Run the interactive UI over any transport; `connect` re-establishes the connection.
@@ -847,6 +1060,8 @@ where
     let mut last_seen_event_id = None;
     let subscription = client.subscribe(None).await.map_err(map_client_error)?;
     apply_subscription(&mut state, &mut last_seen_event_id, subscription);
+    // After the subscription: its snapshot replaces the stream, and the attach notice must stay.
+    let mut effects = attach_effector(&mut client, &welcome, args, &mut state).await;
 
     let mut tty_guard = RawTtyGuard::acquire_stdin()?;
     tty_guard.enter_alt_screen()?;
@@ -883,8 +1098,11 @@ where
         &mut renderer,
         width,
         height,
+        &mut effects,
     )
     .await;
+    // Quitting kills whatever the mind still has running on this machine.
+    drop(effects);
 
     let _ = tty_guard.leave_alt_screen();
     drop(tty_guard);
@@ -1131,6 +1349,7 @@ mod tests {
                 &mut renderer,
                 100,
                 30,
+                &mut None,
             ),
         )
         .await;
@@ -1164,6 +1383,7 @@ mod tests {
                 &mut renderer,
                 100,
                 30,
+                &mut None,
             ),
         )
         .await;
@@ -1219,6 +1439,7 @@ mod tests {
                 &mut renderer,
                 100,
                 30,
+                &mut None,
             ),
         )
         .await;
@@ -1271,6 +1492,7 @@ mod tests {
                 &mut renderer,
                 100,
                 30,
+                &mut None,
             ),
         )
         .await;
@@ -1386,6 +1608,7 @@ mod tests {
                 &mut renderer,
                 100,
                 30,
+                &mut None,
             ),
         )
         .await;
@@ -1471,6 +1694,7 @@ mod tests {
                 &mut renderer,
                 100,
                 30,
+                &mut None,
             ),
         )
         .await;
@@ -1538,5 +1762,248 @@ mod tests {
                 .any(|l| l == "[rebase] free_clean")
         );
         assert_eq!(state.ambient.active_model.as_deref(), Some("smart"));
+    }
+
+    // ---- effector client plumbing ----------------------------------------------------
+
+    #[test]
+    fn host_id_is_random_stable_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("golem");
+        let first = load_or_create_host_id(&cfg).unwrap();
+        assert_eq!(first.len(), 32);
+        assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(
+            load_or_create_host_id(&cfg).unwrap(),
+            first,
+            "stable across runs"
+        );
+        let mode = std::fs::metadata(cfg.join("host_id"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "host id file must not be group/world readable"
+        );
+        // A different config dir is a different host.
+        let other = load_or_create_host_id(&dir.path().join("other")).unwrap();
+        assert_ne!(other, first);
+        // A corrupt file is replaced rather than trusted.
+        std::fs::write(cfg.join("host_id"), "not-an-id").unwrap();
+        assert_eq!(load_or_create_host_id(&cfg).unwrap().len(), 32);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approving_a_guard_question_answers_locally_and_remembers_nothing_for_the_daemon() {
+        use crate::executor::EffectEvent;
+        use agd_proto::effect::{EffectRequest, EffectResponse, FileContent, WriteExpectation};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let outside = tmp.path().join("outside.txt");
+        let mut link = EffectLink::start(&ws, "h", crate::guard::GuardConfig::default(), None);
+        let exec = std::sync::Arc::clone(link.executor());
+        let req = EffectRequest::FsWrite {
+            path: outside.to_string_lossy().into_owned(),
+            content: FileContent::Utf8("hi".into()),
+            create_dirs: false,
+            expect: WriteExpectation::Any,
+            approval: None,
+        };
+        let op = tokio::spawn(async move { exec.handle(7, req).await });
+        let Some(EffectEvent::Prompt(prompt)) = link.next_event().await else {
+            panic!("expected a question")
+        };
+        let (id, q) = link.show_prompt(prompt);
+        assert_eq!(id, "guard-7");
+        assert_eq!(q.operation, "write file");
+        assert!(q.why.contains("outside the workspace"));
+        assert!(!outside.exists(), "nothing happens before the answer");
+
+        // `/approve guard-7` as the user types it.
+        let mut state = TuiState::new();
+        state.push_now(NowItem {
+            id: id.clone(),
+            title: q.operation.clone(),
+            detail: q.why.clone(),
+            kind: NowKind::GuardQuestion {
+                operation: q.operation,
+                subject: q.subject,
+                why: q.why,
+                can_always: false,
+            },
+        });
+        state.input_buffer = "/approve guard-7".into();
+        let action = match state.handle_key(crate::tui::KeyEvent::Enter) {
+            InputAction::Dispatch(a) => a,
+            other => panic!("{other:?}"),
+        };
+        let mut effects = Some(link);
+        let mut model = None;
+        // No daemon connection at all: a guard answer must not need one.
+        let quit = dispatch_action::<agd_client::MockTransport>(
+            None,
+            &mut state,
+            action,
+            &mut model,
+            &mut effects,
+        )
+        .await;
+        assert!(!quit);
+        assert!(state.now_lane.is_empty());
+        let resp = op.await.unwrap();
+        assert!(matches!(resp, EffectResponse::Written { .. }), "{resp:?}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "hi");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn denying_a_guard_question_returns_denied_by_user() {
+        use crate::executor::EffectEvent;
+        use agd_proto::effect::{EffectErrorCode, EffectRequest, EffectResponse};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut link = EffectLink::start(&ws, "h", crate::guard::GuardConfig::default(), None);
+        let exec = std::sync::Arc::clone(link.executor());
+        let outside = tmp.path().to_string_lossy().into_owned();
+        let op = tokio::spawn(async move {
+            exec.handle(3, EffectRequest::FsStat { path: outside })
+                .await
+        });
+        let Some(EffectEvent::Prompt(prompt)) = link.next_event().await else {
+            panic!()
+        };
+        let (id, _) = link.show_prompt(prompt);
+        let mut state = TuiState::new();
+        let mut effects = Some(link);
+        let mut model = None;
+        let action = UserAction::DenyNow {
+            id,
+            note: "no".into(),
+        };
+        dispatch_action::<agd_client::MockTransport>(
+            None,
+            &mut state,
+            action,
+            &mut model,
+            &mut effects,
+        )
+        .await;
+        let resp = op.await.unwrap();
+        assert!(
+            matches!(
+                resp,
+                EffectResponse::Error {
+                    code: EffectErrorCode::DeniedByUser,
+                    ..
+                }
+            ),
+            "{resp:?}"
+        );
+    }
+
+    async fn scripted_client_acking_resolve() -> Client<ScriptTransport> {
+        let (t, _sent) = ScriptTransport::new(vec![res(
+            1,
+            IpcResponse::Ack {
+                accepted: true,
+                detail: None,
+            },
+        )]);
+        Client::new(t)
+    }
+
+    #[tokio::test]
+    async fn approvals_sent_to_the_daemon_are_remembered_with_what_was_displayed() {
+        use agd_proto::PendingApproval;
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let link = EffectLink::start(&ws, "h", crate::guard::GuardConfig::default(), None);
+        let git = ws.join(".git/config").to_string_lossy().into_owned();
+
+        // The daemon's status shows an approval; the user approves it.
+        let mut state = TuiState::new();
+        let status = DaemonStatusSnapshot {
+            continuum_idle: false,
+            active_model: "m".into(),
+            effective_taint: agd_proto::TaintLevel::TrustedUser,
+            kv_cache_hit_pct: 0.0,
+            total_billed_usd: 0.0,
+            total_usage: Default::default(),
+            llm_calls: 0,
+            active_workers: 0,
+            pending_approvals: vec![PendingApproval {
+                id: "apr-000009".into(),
+                category: agd_proto::ActionCategory::WorktreeEdit,
+                target: git.clone(),
+                reason: "confirm".into(),
+                taint: agd_proto::TaintLevel::TrustedUser,
+                requested_ms: 0,
+            }],
+            queued_steers: 0,
+            queued_follow_ups: 0,
+            shards: vec![],
+            intentions_count: 0,
+            sleep_triggers: 0,
+        };
+        apply_status_to_tui(&mut state, &status);
+        assert!(state.approval_meta.contains_key("apr-000009"));
+        state.input_buffer = "/approve apr-000009".into();
+        let InputAction::Dispatch(action) = state.handle_key(crate::tui::KeyEvent::Enter) else {
+            panic!()
+        };
+
+        // A scripted daemon that accepts the resolution.
+        let mut client = scripted_client_acking_resolve().await;
+        let mut effects = Some(link);
+        let mut model = None;
+        dispatch_action(
+            Some(&mut client),
+            &mut state,
+            action,
+            &mut model,
+            &mut effects,
+        )
+        .await;
+        let link = effects.unwrap();
+
+        // The guard now lets exactly that write through without asking.
+        let req = agd_proto::effect::EffectRequest::FsWrite {
+            path: git,
+            content: agd_proto::effect::FileContent::Utf8("x".into()),
+            create_dirs: true,
+            expect: agd_proto::effect::WriteExpectation::Any,
+            approval: Some("apr-000009".into()),
+        };
+        let resp = link.executor().handle(1, req).await;
+        assert!(
+            matches!(resp, agd_proto::effect::EffectResponse::Written { .. }),
+            "{resp:?}"
+        );
+    }
+
+    #[test]
+    fn guard_questions_survive_status_updates() {
+        let mut state = TuiState::new();
+        state.push_now(NowItem {
+            id: "guard-1".into(),
+            title: "t".into(),
+            detail: "d".into(),
+            kind: NowKind::GuardQuestion {
+                operation: "run command".into(),
+                subject: "make".into(),
+                why: "no sandbox".into(),
+                can_always: true,
+            },
+        });
+        let snap = sample_snapshot();
+        apply_status_to_tui(&mut state, &snap.status);
+        assert!(state.now_lane.iter().any(|i| i.id == "guard-1"));
     }
 }

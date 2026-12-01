@@ -3,6 +3,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::effect::{EffectRequest, EffectResponse, HostInfo};
 use crate::error::ProtoError;
 use crate::scheduler::{Intention, PendingApproval};
 use crate::schema::{AttentionLane, ShardId, TaintLevel, TurnOutcome};
@@ -161,6 +162,36 @@ impl Frame {
     }
 }
 
+/// Capability string for host effects executed by the client (see `docs/specs/EFFECTOR.md`).
+pub const CAPABILITY_EFFECTOR_V1: &str = "effector.v1";
+
+/// Typed body of an `sreq` (server-to-client request).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SreqBody {
+    /// Run one host operation; answer with [`CresBody::Effect`].
+    Effect { op: EffectRequest },
+}
+
+/// Typed body of a `cres` answering an [`SreqBody`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CresBody {
+    Effect { result: EffectResponse },
+}
+
+impl SreqBody {
+    pub fn to_value(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+    }
+}
+
+impl CresBody {
+    pub fn to_value(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+    }
+}
+
 /// Body of a `cres` answering an `sreq` the client does not understand.
 pub fn unsupported_cres_body(message: &str) -> serde_json::Value {
     serde_json::json!({ "error": { "code": "unsupported", "message": message } })
@@ -227,6 +258,9 @@ pub enum Request {
     Hello {
         protocol_version: u32,
         client: ClientInfo,
+        /// Capabilities the client offers (for example `effector.v1`); absent when empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        capabilities: Vec<String>,
     },
     /// Start (or replace) the event subscription on this connection.
     Subscribe {
@@ -235,6 +269,12 @@ pub enum Request {
     },
     /// Stop forwarding events on this connection.
     Unsubscribe,
+    /// Make this connection the Continuum's effector client: the server sends `effect` `sreq`s
+    /// to it from now on. Replaces a previously attached effector. Needs the `effector.v1`
+    /// capability in the server's `Welcome`.
+    EffectorAttach {
+        host: HostInfo,
+    },
 }
 
 /// IPC responses returned over the local Unix domain socket.

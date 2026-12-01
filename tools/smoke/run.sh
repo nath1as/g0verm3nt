@@ -33,13 +33,17 @@ check() { # check "<label>" <command...>
 
 TMP="$(mktemp -d)"
 MOCK_PID=""
+MOCK2_PID=""
 cleanup() {
   set +e
   "$AGD" shutdown --socket "$TMP/agd.sock" >/dev/null 2>&1
+  "$AGD" shutdown --socket "$TMP/d2/agd2.sock" >/dev/null 2>&1
   [[ -n "$MOCK_PID" ]] && kill "$MOCK_PID" 2>/dev/null
+  [[ -n "$MOCK2_PID" ]] && kill "$MOCK2_PID" 2>/dev/null
   # Give the daemon a moment to exit before removing its store.
   for _ in $(seq 1 30); do [[ -S "$TMP/agd.sock" ]] || break; sleep 0.1; done
   pkill -f "agd daemon --socket $TMP/" 2>/dev/null
+  pkill -f "drive_golem_effects.py" 2>/dev/null
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -139,6 +143,58 @@ sys.exit(0 if (r["path"]=="/v1/messages" and r["auth"]=="Bearer " and r["stream"
   echo "== agd tui --once"
   check "agd tui --once finds golem and renders" bash -c \
     "'$AGD' tui --socket '$SOCK' --once | grep -q 'synthetic:test-model'"
+
+  # ---- client effector: the daemon's tools run on golem's machine --------------------------
+  echo "== client effector (daemon effector = \"client\", golem attached with --workspace)"
+  PORT2="$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
+  # Its own directory: the lock file lives next to the socket.
+  SOCK2="$TMP/d2/agd2.sock"
+  MOCK2_LOG="$TMP/mock2.log"
+  CLIENT_WS="$TMP/client_ws"
+  DAEMON_WS2="$TMP/daemon_ws2"
+  XDG="$TMP/xdg"
+  mkdir -p "$TMP/d2" "$CLIENT_WS" "$DAEMON_WS2" "$XDG/golem"
+  : > "$MOCK2_LOG"
+  # The model writes a file through the daemon's fs_write tool, then says it is done.
+  cat > "$TMP/script.json" <<JSON
+[
+  {"tool": "fs_write", "id": "toolu_smoke_w", "input": {"path": "made_by_model.txt", "content": "written on the client machine\\n"}},
+  {"text": "I wrote it for you."}
+]
+JSON
+  cat > "$TMP/config2.toml" <<TOML
+default_model = "$MODEL"
+effector = "client"
+
+[providers.synthetic]
+api_key = "test-key-not-real"
+anthropic_base_url = "http://127.0.0.1:$PORT2"
+TOML
+  # golem's guard config: commands are trusted (the scripted run needs none; the write inside
+  # the workspace is allowed by default).
+  printf 'exec = "trust"\n' > "$XDG/golem/guard.toml"
+  python3 -I "$HERE/mock_anthropic.py" "$PORT2" "$MOCK2_LOG" "$TMP/script.json" &
+  MOCK2_PID=$!
+  wait_for 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT2" 2>/dev/null || { fail "second mock server did not start"; exit 1; }
+
+  XDG_CONFIG_HOME="$XDG" "$AGD" daemon --socket "$SOCK2" --store "$TMP/store2" \
+    --config "$TMP/config2.toml" --workspace "$DAEMON_WS2" >"$TMP/daemon2.log" 2>&1 &
+  check "client-mode daemon socket appears" wait_for 15 test -S "$SOCK2"
+  check "client-mode daemon startup prints no warnings" bash -c "! grep -q 'warning' '$TMP/daemon2.log'"
+
+  XDG_CONFIG_HOME="$XDG" python3 -I "$HERE/drive_golem_effects.py" "$GOLEM" "$SOCK2" \
+      "$CLIENT_WS" "$CLIENT_WS/made_by_model.txt" "$TMP/pty2.txt" > "$TMP/pty2.out" 2>&1 \
+    && pass "effects pty driver expectations" || fail "effects pty driver expectations"
+  sed 's/^/    /' "$TMP/pty2.out"
+  check "the file the model wrote exists in golem's workspace with its content" \
+    grep -qx "written on the client machine" "$CLIENT_WS/made_by_model.txt"
+  check "the daemon's own workspace is untouched" bash -c "[[ -z \"\$(ls -A '$DAEMON_WS2')\" ]]"
+  check "the model got the tool result back (2 requests, last carries a non-error tool_result)" \
+    python3 -I -c '
+import json,sys
+lines=[json.loads(l) for l in open(sys.argv[1])]
+ok=len(lines)==2 and any(t["tool_use_id"]=="toolu_smoke_w" and not t["is_error"] for t in lines[-1]["tool_results"])
+sys.exit(0 if ok else 1)' "$MOCK2_LOG"
 fi
 
 echo

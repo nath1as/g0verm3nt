@@ -202,6 +202,13 @@ In client mode, tools and features that are not routed (section 8) are not regis
 - The guard's lists (credential paths, sandbox arguments) are visible in golem's source. They contain nothing about how the mind works.
 - File content and command output travel to the server and are stored there; that is inherent to a hosted mind and is covered in the privacy draft.
 
+### Found in review of E2 (2026-12-01)
+- **Fixed:** an approval or an "always" rule covers the command text only. A request that sets environment variables, or whose working directory is outside the workspace, is asked about separately and is never unlocked by an earlier answer.
+- **Open, must be closed before golem is given to anyone else (chunk E2b):** the sandbox profile that runs commands without a prompt blocks the network and confines writes, but it can still **read** most of the user's files (everything except the hidden credential paths), and the output goes back to the server. A compromised server could therefore read files outside the workspace through a sandboxed command without a prompt. E2b: for unprompted commands, hide the home directory by default and bind only the workspace plus a configurable list of read-only tool directories (`~/.cargo`, `~/.rustup`, and similar); anything needing more is asked about.
+- **Accepted:** the guard resolves a path before the host opens it, so a local process that swaps a symlink in between can slip past. This needs local access to the machine.
+- **Accepted:** a write inside the workspace can change files that are later executed outside the sandbox (build scripts, editor tasks). This is inherent to an agent that edits code; `.git/` and `.env*` are protected.
+- A long command is shown truncated with `...` in the prompt; the inspector shows it in full.
+
 ## 9. Notes for the implementer
 
 - Where this spec and the code disagree on a detail, stop and report rather than inventing.

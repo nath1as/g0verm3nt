@@ -37,7 +37,7 @@ use thiserror::Error;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::config::{AgdConfig, ConfigError, DeciderConfig};
+use crate::config::{AgdConfig, ConfigError, DeciderConfig, EffectorMode};
 use crate::desktop::DesktopController;
 use crate::engine::{
     ApprovalDecision, ApprovalHandler, EngineError, SharedBackend, ToolRegistry, TurnEngine,
@@ -55,7 +55,7 @@ use crate::ipc::{
 use crate::m5::{ConsolidationConfig, M5ToolSuite, consolidate_on_sleep};
 use crate::mcp::{McpClient, McpConfig, discover_and_verify_any};
 use crate::orchestration_tools::OrchestrationToolSuite;
-use crate::effector::{Effector, EffectorExt, LocalEffector, mtime_to_u64};
+use crate::effector::{Effector, EffectorExt, LocalEffector, RemoteEffector, mtime_to_u64};
 use crate::sandbox::SandboxedRunner;
 use crate::scheduler::{
     ApprovalBroker, ApprovalNotice, IdleAction, IdleRestTracker, IntentionScheduler,
@@ -121,6 +121,9 @@ pub struct DaemonHostConfig {
     pub transport_override: Option<Arc<dyn HttpTransport>>,
     pub approval_timeout: Duration,
     pub event_ring_capacity: usize,
+    /// Test hook: builds the local [`agd_effector::Host`] (default: probe). Never called in
+    /// client-effector mode, so a factory that panics proves no host is constructed there.
+    pub host_factory: Option<Arc<dyn Fn(&Path) -> agd_effector::Host + Send + Sync>>,
 }
 
 impl fmt::Debug for DaemonHostConfig {
@@ -168,7 +171,17 @@ impl DaemonHostConfig {
             transport_override: None,
             approval_timeout: Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS),
             event_ring_capacity: DEFAULT_EVENT_RING_CAPACITY,
+            host_factory: None,
         }
+    }
+
+    /// Test hook: replace how the local host is built (see [`Self::host_factory`]).
+    pub fn with_host_factory(
+        mut self,
+        factory: Arc<dyn Fn(&Path) -> agd_effector::Host + Send + Sync>,
+    ) -> Self {
+        self.host_factory = Some(factory);
+        self
     }
 
     pub fn with_workspace_root(mut self, workspace_root: impl Into<PathBuf>) -> Self {
@@ -2174,9 +2187,33 @@ impl DaemonHost {
         };
         // One shared Host (probed once) behind the runner used by m5/orchestration and the
         // effector used by the built-in tools.
-        let host = Arc::new(agd_effector::Host::probe(&cfg.workspace_root));
-        let sandbox_runner = Arc::new(SandboxedRunner::from_host(Arc::clone(&host)));
-        let effector: Arc<dyn Effector> = Arc::new(LocalEffector::new(host));
+        //
+        // In client-effector mode no local host is ever built: tools run on the attached client
+        // through the remote effector, and features that are not routed yet get a runner that
+        // refuses everything.
+        let client_mode = agd_config.effector == EffectorMode::Client;
+        let (effector, sandbox_runner, remote_effector): (
+            Arc<dyn Effector>,
+            Arc<SandboxedRunner>,
+            Option<Arc<RemoteEffector>>,
+        ) = if client_mode {
+            let remote = Arc::new(RemoteEffector::new());
+            (
+                Arc::clone(&remote) as Arc<dyn Effector>,
+                Arc::new(SandboxedRunner::unrouted()),
+                Some(remote),
+            )
+        } else {
+            let host = Arc::new(match &cfg.host_factory {
+                Some(factory) => factory(&cfg.workspace_root),
+                None => agd_effector::Host::probe(&cfg.workspace_root),
+            });
+            (
+                Arc::new(LocalEffector::new(Arc::clone(&host))),
+                Arc::new(SandboxedRunner::from_host(host)),
+                None,
+            )
+        };
         let bwrap_available = sandbox_runner.capabilities.bwrap_available;
         let policy_config =
             load_policy_or_default(cfg.policy_config, cfg.policy_path.as_deref(), bwrap_available)?;
@@ -2217,6 +2254,9 @@ impl DaemonHost {
         let scheduler = Arc::new(Mutex::new(scheduler_inner));
 
         let ipc_state = Arc::new(ContinuumIpcState::new(cfg.event_ring_capacity.max(16)));
+        if let Some(remote) = remote_effector {
+            ipc_state.enable_remote_effector(remote);
+        }
         // No dedicated Continuum id exists yet: use the hex of the Continuum History id.
         ipc_state.set_continuum_id(
             agd_aex::shard_history_id(&ShardId::Continuum)
@@ -2237,13 +2277,19 @@ impl DaemonHost {
         let mut pin_registry = load_pin_registry(&cfg.store_dir);
         let mut registry = ToolRegistry::new();
 
-        let builtin_suite = BuiltInToolSuite::new(&cfg.workspace_root, backend.clone())
-            .with_diff_tracker(Arc::clone(&shared_diff_tracker))
-            .with_effector(effector);
+        let mut builtin_suite =
+            BuiltInToolSuite::with_effector_at(&cfg.workspace_root, backend.clone(), effector)
+                .with_diff_tracker(Arc::clone(&shared_diff_tracker));
+        if client_mode {
+            builtin_suite = builtin_suite.with_policy_root_from_host();
+        }
         builtin_suite.register_into(&mut registry);
 
-        let m5_suite = M5ToolSuite::new(&cfg.workspace_root, backend.clone())
-            .with_sandbox_runner(Arc::clone(&sandbox_runner));
+        let m5_suite = M5ToolSuite::new_with_runner(
+            &cfg.workspace_root,
+            backend.clone(),
+            Arc::clone(&sandbox_runner),
+        );
         m5_suite.register_banked_into(&mut registry);
 
         let live_for_escalation = Arc::clone(&live_stream);
@@ -2261,19 +2307,19 @@ impl DaemonHost {
             );
         });
 
-        let mut orch_suite = OrchestrationToolSuite::new(
+        let mut orch_suite = OrchestrationToolSuite::new_with_runner(
             &cfg.workspace_root,
             backend.clone(),
             Arc::clone(&scheduler),
             Arc::clone(&router),
             initial_model_alias.clone(),
+            Arc::clone(&sandbox_runner),
         )
         .with_wakeup_notify(Arc::clone(&wakeup_notify))
         .with_builtin_tools(Arc::new(builtin_suite.clone()))
         .with_policy(policy_config.clone())
         .with_redactor(redactor.clone())
         .with_approval_handler(Arc::clone(&approval_broker) as Arc<dyn ApprovalHandler>)
-        .with_sandbox_runner(sandbox_runner)
         .with_escalation_sink(escalation_sink);
         if let Some(transport) = &cfg.transport_override {
             orch_suite = orch_suite.with_transport(Arc::clone(transport));
@@ -2478,7 +2524,7 @@ fn reconcile_planned_receipts_on_boot<B: ContinuumBackend>(backend: &mut B) -> R
         let Ok(mut receipt) = serde_json::from_slice::<ActionReceipt>(&fact.value) else {
             continue;
         };
-        if let ReceiptStatus::Planned { pgid } = receipt.status {
+        if let ReceiptStatus::Planned { pgid, .. } = receipt.status {
             receipt.status = ReceiptStatus::Indeterminate {
                 reason: format!("daemon restarted while action was in flight (pgid={pgid:?})"),
             };
@@ -3498,7 +3544,7 @@ mod tests {
                 tool: "bash".into(),
                 target: "sleep 999".into(),
                 taint: TaintLevel::TrustedUser,
-                status: ReceiptStatus::Planned { pgid: Some(99999) },
+                status: ReceiptStatus::Planned { pgid: Some(99999), op_id: None },
                 timestamp_ms: 1_000,
             };
             raw_store

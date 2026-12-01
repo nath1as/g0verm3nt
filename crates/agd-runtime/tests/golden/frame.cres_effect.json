@@ -1,0 +1,11 @@
+{
+  "t": "cres",
+  "id": 3,
+  "body": {
+    "kind": "effect",
+    "result": {
+      "path": "/home/u/proj/x",
+      "res": "realpath"
+    }
+  }
+}

@@ -10,7 +10,7 @@ use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{FlockOperation, flock};
@@ -79,6 +79,7 @@ impl From<agd_client::ClientError> for IpcError {
     }
 }
 
+use crate::effector::RemoteEffector;
 pub use agd_client::{EventReplay, UnixClient as UnixIpcClient};
 use agd_client::{read_payload, write_bare_response, write_frame};
 pub use agd_proto::{ClientInfo, Frame, PROTOCOL_VERSION, Request, Response};
@@ -401,6 +402,7 @@ pub struct ContinuumIpcState {
     detach_count: AtomicU64,
     sleep_triggers: AtomicU64,
     limits: ConnectionLimits,
+    remote_effector: OnceLock<Arc<RemoteEffector>>,
 }
 
 /// Per-connection back-pressure limits (PROTOCOL-V1 section 5).
@@ -442,7 +444,20 @@ impl ContinuumIpcState {
             continuum_id: Mutex::new(String::new()),
             detach_count: AtomicU64::new(0),
             sleep_triggers: AtomicU64::new(0),
+            remote_effector: OnceLock::new(),
         }
+    }
+
+    /// Turns on client-effector mode: `Welcome` advertises `effector.v1` and an
+    /// `EffectorAttach` makes its connection the effector client of `effector`. Without this,
+    /// an attach is refused.
+    pub fn enable_remote_effector(&self, effector: Arc<RemoteEffector>) {
+        let _ = self.remote_effector.set(effector);
+    }
+
+    /// The remote effector, in client-effector mode.
+    pub fn remote_effector(&self) -> Option<&Arc<RemoteEffector>> {
+        self.remote_effector.get()
     }
 
     pub fn set_continuum_idle(&self, idle: bool) {
@@ -799,7 +814,15 @@ async fn perform_handshake(
                 body: IpcResponse::Welcome {
                     protocol_version: PROTOCOL_VERSION,
                     server_version: env!("CARGO_PKG_VERSION").to_string(),
-                    capabilities: SERVER_CAPABILITIES.iter().map(|c| (*c).to_string()).collect(),
+                    capabilities: SERVER_CAPABILITIES
+                        .iter()
+                        .map(|c| (*c).to_string())
+                        .chain(
+                            state
+                                .remote_effector()
+                                .map(|_| agd_proto::CAPABILITY_EFFECTOR_V1.to_string()),
+                        )
+                        .collect(),
                     continuum_id: state.continuum_id(),
                     latest_event_id: state.events.latest_event_id(),
                 },
@@ -825,14 +848,28 @@ async fn perform_handshake(
 /// Handle to a connection's bounded outgoing frame queue. Producers never block: a full
 /// queue marks the connection dead and it is closed.
 #[derive(Clone)]
-struct ConnSender {
+pub(crate) struct ConnSender {
     tx: mpsc::Sender<Frame>,
     dead: Arc<watch::Sender<bool>>,
 }
 
 impl ConnSender {
+    /// A sender over an in-memory queue, for tests: frames sent can be read from the receiver.
+    #[cfg(test)]
+    pub(crate) fn for_test(capacity: usize) -> (Self, mpsc::Receiver<Frame>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        let (dead, _) = watch::channel(false);
+        (
+            Self {
+                tx,
+                dead: Arc::new(dead),
+            },
+            rx,
+        )
+    }
+
     /// Queue `frame`; on a full or closed queue the connection is marked dead.
-    fn send(&self, frame: Frame) -> bool {
+    pub(crate) fn send(&self, frame: Frame) -> bool {
         if self.tx.try_send(frame).is_err() {
             let _ = self.dead.send(true);
             return false;
@@ -978,6 +1015,9 @@ async fn serve_peer_connection(
         limits.write_timeout,
     ));
     let mut forwarder: Option<JoinHandle<()>> = None;
+    // Set once this connection became the Continuum's effector client; detaches on any exit
+    // (including the task being dropped) so pending operations fail instead of hanging.
+    let mut effector_conn = EffectorConn(None);
 
     'conn: loop {
         let payload = tokio::select! {
@@ -1034,6 +1074,30 @@ async fn serve_peer_connection(
                     },
                 }
             }
+            Frame::Req {
+                id,
+                body: IpcRequest::EffectorAttach { host },
+            } => match state.remote_effector() {
+                Some(remote) => {
+                    effector_conn.0 = Some((
+                        Arc::clone(remote),
+                        remote.attach(host, out.clone(), max_frame_bytes),
+                    ));
+                    Frame::Res {
+                        id,
+                        body: IpcResponse::Ack {
+                            accepted: true,
+                            detail: Some("effector attached".into()),
+                        },
+                    }
+                }
+                None => error_res(
+                    id,
+                    "effector_unavailable",
+                    "this daemon runs tools on its own machine (effector = \"local\" in config.toml) \
+                     and does not accept an effector client; set effector = \"client\" to use one",
+                ),
+            },
             Frame::Req { id, body } => {
                 let body = tokio::select! {
                     _ = dead_rx.wait_for(|d| *d) => break 'conn,
@@ -1041,8 +1105,13 @@ async fn serve_peer_connection(
                 };
                 Frame::Res { id, body }
             }
-            // The server never sends `sreq`, so a `cres` has nothing to answer; ignore it.
-            Frame::Cres { .. } => continue,
+            // A `cres` answers an `sreq`; only the effector connection is ever sent any.
+            Frame::Cres { id, body } => {
+                if let Some((remote, conn_id)) = &effector_conn.0 {
+                    remote.deliver(*conn_id, id, body);
+                }
+                continue;
+            }
             other => error_res(
                 other.id(),
                 "bad_frame",
@@ -1057,9 +1126,22 @@ async fn serve_peer_connection(
     if let Some(f) = forwarder.take() {
         f.abort();
     }
+    // Pending effects fail now, not when the writer has drained.
+    drop(effector_conn);
     // Let the writer drain what is already queued (bounded by its write timeout) and close.
     drop(out);
     let _ = writer.await;
+}
+
+/// Detaches the effector client when the connection's task ends, however it ends.
+struct EffectorConn(Option<(Arc<RemoteEffector>, u64)>);
+
+impl Drop for EffectorConn {
+    fn drop(&mut self) {
+        if let Some((remote, conn_id)) = self.0.take() {
+            remote.detach(conn_id);
+        }
+    }
 }
 
 async fn dispatch_control(

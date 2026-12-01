@@ -155,10 +155,19 @@ impl<B: ContinuumBackend + Send + 'static> fmt::Debug for M5ToolSuite<B> {
 impl<B: ContinuumBackend + Send + 'static> M5ToolSuite<B> {
     /// Construct a new M5 tool suite rooted at `workspace_root` using `backend`.
     pub fn new(workspace_root: impl Into<PathBuf>, backend: SharedBackend<B>) -> Self {
+        Self::new_with_runner(workspace_root, backend, Arc::new(SandboxedRunner::probe()))
+    }
+
+    /// Like [`Self::new`] with an existing `sandbox_runner`, probing nothing itself.
+    pub fn new_with_runner(
+        workspace_root: impl Into<PathBuf>,
+        backend: SharedBackend<B>,
+        sandbox_runner: Arc<SandboxedRunner>,
+    ) -> Self {
         Self {
             workspace_root: workspace_root.into(),
             backend,
-            sandbox_runner: Arc::new(SandboxedRunner::probe()),
+            sandbox_runner,
             receipt_seq: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -506,7 +515,7 @@ impl<B: ContinuumBackend + Send + 'static> M5ToolSuite<B> {
                 tool: TOOL_PREVIEW_EDIT.to_string(),
                 target: verify_cmd.to_string(),
                 taint: ctx.taint,
-                status: ReceiptStatus::Planned { pgid: None },
+                status: ReceiptStatus::Planned { pgid: None, op_id: None },
                 timestamp_ms: now_millis(),
             };
             self.persist_continuum_receipt(&receipt_key, &initial_planned)?;
@@ -1491,6 +1500,7 @@ mod tests {
             taint: TaintLevel::TrustedUser,
             sandbox: None,
             tool_call_id: id.to_string(),
+            approval: None,
         }
     }
 

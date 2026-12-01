@@ -253,6 +253,25 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
         router: Arc<ModelRouter>,
         default_model: impl Into<String>,
     ) -> Self {
+        Self::new_with_runner(
+            workspace_root,
+            backend,
+            scheduler,
+            router,
+            default_model,
+            Arc::new(SandboxedRunner::probe()),
+        )
+    }
+
+    /// Like [`Self::new`] with an existing `sandbox_runner`, probing nothing itself.
+    pub fn new_with_runner(
+        workspace_root: impl Into<PathBuf>,
+        backend: SharedBackend<B>,
+        scheduler: Arc<Mutex<IntentionScheduler>>,
+        router: Arc<ModelRouter>,
+        default_model: impl Into<String>,
+        sandbox_runner: Arc<SandboxedRunner>,
+    ) -> Self {
         Self {
             workspace_root: workspace_root.into(),
             backend,
@@ -266,7 +285,7 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             redactor: SecretRedactor::new(&[]),
             elision: ElisionConfig::default(),
             approval_handler: None,
-            sandbox_runner: Arc::new(SandboxedRunner::probe()),
+            sandbox_runner,
             default_sandbox: SandboxProfile::WorktreeRwNetDisabled,
             default_model: default_model.into(),
             worktree_manager: Some(WorktreeManager::new()),
@@ -2421,6 +2440,7 @@ mod tests {
             taint: TaintLevel::TrustedUser,
             sandbox: None,
             tool_call_id: "tc-direct".into(),
+            approval: None,
         };
         for (shard, key) in [
             ("continuum", "notes/x"),
@@ -2957,6 +2977,7 @@ mod tests {
             taint: TaintLevel::TrustedUser,
             sandbox: None,
             tool_call_id: "tc-conflict".into(),
+            approval: None,
         };
         let res = suite
             .execute(
@@ -3255,6 +3276,7 @@ mod tests {
             taint: TaintLevel::TrustedUser,
             sandbox: None,
             tool_call_id: "tc-swarm-coder".into(),
+            approval: None,
         };
         let res = suite
             .execute(

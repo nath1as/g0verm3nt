@@ -18,7 +18,7 @@ pub use agd_effector::{
 pub use agd_proto::effect::SandboxCapabilities;
 use agd_effector::{Host, RunSpec, RunStatus};
 
-use crate::effector::{Effector, LocalEffector};
+use crate::effector::{Effector, LocalEffector, Spawn};
 
 /// Maximum bytes captured per stream when callers use [`SandboxedRunner::DEFAULT_MAX_OUTPUT_BYTES`].
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
@@ -36,6 +36,8 @@ pub struct RunRequest {
     pub timeout: Duration,
     pub max_output_bytes: usize,
     pub stdin: Option<Vec<u8>>,
+    /// Id of the user approval obtained for this command, passed on to the host.
+    pub approval: Option<String>,
 }
 
 impl RunRequest {
@@ -59,6 +61,7 @@ impl RunRequest {
             timeout: Duration::from_secs(60),
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             stdin: None,
+            approval: None,
         }
     }
 }
@@ -69,7 +72,8 @@ impl RunRequest {
 #[derive(Debug, Clone)]
 pub struct SandboxedRunner {
     pub capabilities: SandboxCapabilities,
-    host: Arc<Host>,
+    effector: Arc<dyn Effector>,
+    host: Option<Arc<Host>>,
 }
 
 impl SandboxedRunner {
@@ -77,7 +81,32 @@ impl SandboxedRunner {
 
     pub fn new(capabilities: SandboxCapabilities) -> Self {
         let host = Arc::new(Host::with_capabilities(".", capabilities.clone()));
-        Self { capabilities, host }
+        Self::from_host_with(capabilities, host)
+    }
+
+    fn from_host_with(capabilities: SandboxCapabilities, host: Arc<Host>) -> Self {
+        Self {
+            capabilities,
+            effector: Arc::new(LocalEffector::new(Arc::clone(&host))),
+            host: Some(host),
+        }
+    }
+
+    /// A runner that cannot run anything (no host, every sandbox unavailable): what features
+    /// that are not routed through a client effector get in client-effector mode. Builds no
+    /// [`Host`].
+    pub fn unrouted() -> Self {
+        Self {
+            capabilities: SandboxCapabilities {
+                bwrap_path: None,
+                bwrap_available: false,
+                bwrap_error: Some("no local host in client-effector mode".to_string()),
+                landlock_lsm_enabled: false,
+                landlock_abi: None,
+            },
+            effector: Arc::new(crate::effector::UnroutedEffector),
+            host: None,
+        }
     }
 
     pub fn probe() -> Self {
@@ -86,15 +115,12 @@ impl SandboxedRunner {
 
     /// Reuses an existing shared [`Host`] (and its probed capabilities).
     pub fn from_host(host: Arc<Host>) -> Self {
-        Self {
-            capabilities: host.info().sandbox.clone(),
-            host,
-        }
+        Self::from_host_with(host.info().sandbox.clone(), host)
     }
 
-    /// The shared host commands run on.
-    pub fn host(&self) -> &Arc<Host> {
-        &self.host
+    /// The shared host commands run on (`None` for an [`Self::unrouted`] runner).
+    pub fn host(&self) -> Option<&Arc<Host>> {
+        self.host.as_ref()
     }
 
     /// Spawns the command in its own PGID, emits a `Planned { pgid }` [`ActionReceipt`]
@@ -123,8 +149,7 @@ impl SandboxedRunner {
     where
         F: FnMut(ActionReceipt) + Send,
     {
-        let effector = LocalEffector::new(Arc::clone(&self.host));
-        run_with_receipt_on(&effector, req, cancel, on_planned).await
+        run_with_receipt_on(&*self.effector, req, cancel, on_planned).await
     }
 }
 
@@ -169,11 +194,21 @@ where
         timestamp_ms: now_millis(),
     };
 
+    // A remote effector reports the op id when it sends the request and the pgid with the
+    // response; a local one reports the pgid right after spawn.
+    let mut op_id: Option<u64> = None;
     let (output, status) = effector
         .exec_observed(
             run,
             cancel,
-            Box::new(|pgid| on_planned(receipt(ReceiptStatus::Planned { pgid }))),
+            req.approval,
+            Box::new(|event| match event {
+                Spawn::Op(id) => {
+                    op_id = Some(id);
+                    on_planned(receipt(ReceiptStatus::Planned { pgid: None, op_id }));
+                }
+                Spawn::Pgid(pgid) => on_planned(receipt(ReceiptStatus::Planned { pgid, op_id })),
+            }),
         )
         .await?;
 
@@ -305,7 +340,7 @@ mod tests {
         assert_eq!(planned_events.len(), 1);
         assert_eq!(
             planned_events[0].status,
-            ReceiptStatus::Planned { pgid: out.pgid }
+            ReceiptStatus::Planned { pgid: out.pgid, op_id: None }
         );
         assert!(matches!(
             final_receipt.status,
@@ -362,7 +397,7 @@ mod tests {
         assert_eq!(planned[0].seq, 42);
         assert!(matches!(
             planned[0].status,
-            ReceiptStatus::Planned { pgid: Some(_) }
+            ReceiptStatus::Planned { pgid: Some(_), .. }
         ));
 
         assert_eq!(out.exit_code, Some(3));

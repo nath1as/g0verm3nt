@@ -1,0 +1,638 @@
+//! End to end over a real Unix socket: a daemon in client-effector mode with a scripted model,
+//! and golem's executor (real guard, real host) attached on a temporary workspace.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use agd_aex::AexBackend;
+use agd_core::backend::ContinuumBackend;
+use agd_core::policy::{ActionCategory, PolicyConfig, PolicyRule, RuleVerdict};
+use agd_core::schema::{ActionReceipt, AttentionLane, ReceiptStatus, ShardId};
+use agd_effector::Host;
+use agd_proto::effect::{EffectRequest, EffectResponse};
+use agd_providers::MockTransport;
+use golem::executor::{
+    Backend, EffectLink, Executor, PromptAnswer, Prompter, serve_effects,
+};
+use golem::guard::{ExecMode, FsResolver, GuardConfig, Question};
+use serde_json::json;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::config::{AgdConfig, EffectorMode};
+use crate::daemon::{DaemonHost, DaemonHostConfig, RunningDaemon, default_daemon_policy};
+use crate::ipc::{ClientInfo, SubmitQueueMode, UnixIpcClient};
+
+// ---- scripted model ---------------------------------------------------------
+
+fn sse_text(text: &str) -> Vec<String> {
+    let escaped = serde_json::to_string(text).unwrap();
+    vec![
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude-sonnet-4-5\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":60,\"cache_read_input_tokens\":20,\"cache_creation_input_tokens\":0,\"output_tokens\":0}}}\n\n".to_string(),
+        format!("event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":{escaped}}}}}\n\n"),
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n".to_string(),
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":12}}\n\n".to_string(),
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(),
+    ]
+}
+
+fn sse_tool(id: &str, name: &str, args: serde_json::Value) -> Vec<String> {
+    let block = json!({
+        "type": "content_block_start", "index": 0,
+        "content_block": {"type": "tool_use", "id": id, "name": name, "input": args}
+    });
+    vec![
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_tool\",\"model\":\"claude-sonnet-4-5\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":10,\"cache_creation_input_tokens\":0,\"output_tokens\":0}}}\n\n".to_string(),
+        format!("event: content_block_start\ndata: {block}\n\n"),
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n".to_string(),
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":20}}\n\n".to_string(),
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(),
+    ]
+}
+
+// ---- the daemon -------------------------------------------------------------
+
+struct World {
+    _dir: tempfile::TempDir,
+    sock: PathBuf,
+    store: PathBuf,
+    /// The daemon's own configured workspace: must stay untouched in client mode.
+    daemon_ws: PathBuf,
+    /// The client's workspace.
+    client_ws: PathBuf,
+    transport: Arc<MockTransport>,
+    daemon: Option<RunningDaemon>,
+    hosts_built: Arc<AtomicUsize>,
+}
+
+async fn start(mode: EffectorMode, policy: Option<PolicyConfig>) -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let sock = base.join("run/agathodaemond.sock");
+    let store = base.join("store");
+    let daemon_ws = base.join("daemon_ws");
+    let client_ws = base.join("client_ws");
+    std::fs::create_dir_all(&daemon_ws).unwrap();
+    std::fs::create_dir_all(&client_ws).unwrap();
+    let transport = Arc::new(MockTransport::new());
+    let mut agd = AgdConfig {
+        default_model: "anthropic:claude-sonnet-4-5".to_string(),
+        idle_sleep_grace_ms: 60_000,
+        effector: mode,
+        ..AgdConfig::default()
+    };
+    agd.providers.anthropic.api_key = Some("sk-ant-test-daemon-secret-123456".to_string());
+    let hosts_built = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hosts_built);
+    let mut cfg = DaemonHostConfig::new(&sock, &store)
+        .with_workspace_root(&daemon_ws)
+        .with_agd_config(agd)
+        .with_transport_override(transport.clone())
+        .with_approval_timeout(Duration::from_secs(20))
+        .with_host_factory(Arc::new(move |root| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            if mode == EffectorMode::Client {
+                panic!("a Host must not be constructed in client-effector mode");
+            }
+            Host::probe(root)
+        }));
+    if let Some(p) = policy {
+        cfg = cfg.with_policy_config(p);
+    }
+    let daemon = DaemonHost::start(cfg).await.unwrap();
+    World {
+        _dir: dir,
+        sock,
+        store,
+        daemon_ws,
+        client_ws,
+        transport,
+        daemon: Some(daemon),
+        hosts_built,
+    }
+}
+
+impl World {
+    async fn ipc(&self) -> UnixIpcClient {
+        UnixIpcClient::connect_unix(&self.sock, ClientInfo::new("test", "0"))
+            .await
+            .unwrap()
+            .0
+    }
+
+    async fn run_turn(&self, client: &mut UnixIpcClient, prompt: &str, expect_text: &str) {
+        client
+            .submit_prompt("cli", SubmitQueueMode::StartOrSteer, prompt, None)
+            .await
+            .unwrap();
+        wait_idle_with(client, expect_text).await;
+    }
+
+    fn requests(&self) -> Vec<serde_json::Value> {
+        self.transport
+            .take_recorded()
+            .into_iter()
+            .map(|r| serde_json::from_slice(&r.body).expect("request body is JSON"))
+            .collect()
+    }
+
+    async fn shutdown_and_receipts(mut self) -> Vec<ActionReceipt> {
+        self.daemon.take().unwrap().shutdown().await.unwrap();
+        let backend = AexBackend::open(&self.store).unwrap();
+        backend
+            .list_prefix(&ShardId::Continuum, "receipts/", usize::MAX)
+            .unwrap()
+            .into_iter()
+            .filter_map(|f| serde_json::from_slice(&f.value).ok())
+            .collect()
+    }
+}
+
+async fn wait_idle_with(client: &mut UnixIpcClient, text: &str) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let s = client.stream_snapshot().await.unwrap();
+            if s.status.continuum_idle && s.committed_lines.iter().any(|l| l.contains(text)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("turn did not finish with {text:?}"));
+}
+
+// ---- the golem side ---------------------------------------------------------
+
+/// Records every request the host actually executes and every question asked.
+struct SpyBackend {
+    host: Arc<Host>,
+    seen: Mutex<Vec<EffectRequest>>,
+}
+
+impl Backend for SpyBackend {
+    fn execute<'a>(
+        &'a self,
+        op_id: u64,
+        req: EffectRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = EffectResponse> + Send + 'a>> {
+        self.seen.lock().unwrap().push(req.clone());
+        Box::pin(self.host.execute(op_id, req))
+    }
+}
+
+struct TestPrompter {
+    answer: PromptAnswer,
+    questions: Mutex<Vec<Question>>,
+}
+
+impl Prompter for TestPrompter {
+    fn ask<'a>(
+        &'a self,
+        _op_id: u64,
+        q: Question,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PromptAnswer> + Send + 'a>> {
+        self.questions.lock().unwrap().push(q);
+        Box::pin(async move { self.answer })
+    }
+}
+
+struct Golem {
+    task: JoinHandle<()>,
+    executor: Arc<Executor>,
+    backend: Arc<SpyBackend>,
+    prompter: Arc<TestPrompter>,
+}
+
+impl Golem {
+    /// Drops the connection the way a crashed or quit golem does: the link (and with it every
+    /// running command) goes away together with the socket.
+    fn disconnect(&self) {
+        self.task.abort();
+    }
+
+    fn executed(&self) -> Vec<EffectRequest> {
+        self.backend.seen.lock().unwrap().clone()
+    }
+
+    /// Questions asked, minus the server's own project-id probe (`git rev-parse`), which a
+    /// machine without a sandbox is asked about as well.
+    fn questions(&self) -> Vec<Question> {
+        self.prompter
+            .questions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|q| !q.subject.starts_with("git rev-parse"))
+            .cloned()
+            .collect()
+    }
+}
+
+async fn attach_golem(world: &World, config: GuardConfig, answer: PromptAnswer) -> Golem {
+    let host = Arc::new(Host::probe(&world.client_ws).with_host_id("e2e-host"));
+    let info = host.info().clone();
+    let backend = Arc::new(SpyBackend {
+        host,
+        seen: Mutex::new(Vec::new()),
+    });
+    let prompter = Arc::new(TestPrompter {
+        answer,
+        questions: Mutex::new(Vec::new()),
+    });
+    let executor = Arc::new(Executor::new(
+        backend.clone(),
+        info.clone(),
+        config,
+        None,
+        world.client_ws.parent().unwrap().join("golem-config"),
+        prompter.clone(),
+        Arc::new(FsResolver),
+    ));
+    let (ptx, prx) = mpsc::unbounded_channel();
+    let mut link = EffectLink::with_executor(Arc::clone(&executor), prx);
+    let (mut client, welcome) = UnixIpcClient::connect_unix_with_capabilities(
+        &world.sock,
+        ClientInfo::new("golem-test", "0"),
+        vec![agd_proto::CAPABILITY_EFFECTOR_V1.to_string()],
+    )
+    .await
+    .unwrap();
+    assert!(
+        welcome.capabilities.iter().any(|c| c == "effector.v1"),
+        "{:?}",
+        welcome.capabilities
+    );
+    client.set_handle_server_requests(true);
+    client.effector_attach(info).await.unwrap();
+    let task = tokio::spawn(async move {
+        let _keep_prompt_sender = ptx;
+        let _ = serve_effects(&mut client, &mut link).await;
+    });
+    Golem {
+        task,
+        executor,
+        backend,
+        prompter,
+    }
+}
+
+fn dir_is_empty(path: &Path) -> bool {
+    std::fs::read_dir(path).unwrap().next().is_none()
+}
+
+// ---- tests ------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_mode_end_to_end_fs_write_fs_read_and_bash_land_in_the_client_workspace() {
+    let world = start(EffectorMode::Client, None).await;
+    let golem = attach_golem(&world, GuardConfig::default(), PromptAnswer::Allow).await;
+    world.transport.push_sse_chunks(sse_tool(
+        "t1",
+        "fs_write",
+        json!({"path": "notes/hello.txt", "content": "hi from the model\n"}),
+    ));
+    world.transport.push_sse_chunks(sse_tool("t2", "fs_read", json!({"path": "notes/hello.txt"})));
+    world.transport.push_sse_chunks(sse_tool(
+        "t3",
+        "bash",
+        json!({"command": "echo from-client > made.txt && pwd"}),
+    ));
+    world.transport.push_sse_chunks(sse_text("all done on your machine"));
+
+    let mut client = world.ipc().await;
+    world.run_turn(&mut client, "do the work", "all done on your machine").await;
+
+    // Everything happened in the client's workspace.
+    assert_eq!(
+        std::fs::read_to_string(world.client_ws.join("notes/hello.txt")).unwrap(),
+        "hi from the model\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(world.client_ws.join("made.txt")).unwrap(),
+        "from-client\n"
+    );
+    // The daemon's own directory is untouched and no local Host was ever built.
+    assert!(dir_is_empty(&world.daemon_ws), "daemon workspace was touched");
+    assert!(!world.daemon_ws.join("notes").exists());
+    assert_eq!(world.hosts_built.load(Ordering::SeqCst), 0, "a Host was constructed");
+
+    // The model saw the read result and the command output (which names the client's root).
+    let reqs = world.requests();
+    let last = serde_json::to_string(reqs.last().unwrap()).unwrap();
+    assert!(last.contains("hi from the model"), "fs_read result missing: {last}");
+    assert!(
+        last.contains(world.client_ws.to_str().unwrap()),
+        "bash did not run in the client workspace: {last}"
+    );
+
+    // The only question golem asked was the unsandboxed command; nothing else was prompted.
+    let questions = golem.questions();
+    assert_eq!(questions.len(), 1, "{questions:?}");
+    assert_eq!(questions[0].operation, "run command");
+    assert!(questions[0].subject.contains("echo from-client"));
+    // No approval was needed server-side, so no approval id travelled.
+    for op in golem.executed() {
+        match op {
+            EffectRequest::FsWrite { approval, .. } | EffectRequest::Exec { approval, .. } => {
+                assert_eq!(approval, None)
+            }
+            _ => {}
+        }
+    }
+    drop(client);
+    let _ = world.shutdown_and_receipts().await;
+    golem.disconnect();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_host_attached_tools_return_the_error_and_the_turn_completes() {
+    let world = start(EffectorMode::Client, None).await;
+    world.transport.push_sse_chunks(sse_tool("t1", "fs_read", json!({"path": "a.txt"})));
+    world.transport.push_sse_chunks(sse_tool("t2", "bash", json!({"command": "echo hi"})));
+    world.transport.push_sse_chunks(sse_tool("t3", "fs_write", json!({"path": "a.txt", "content": "x"})));
+    world.transport.push_sse_chunks(sse_text("could not reach your machine"));
+    let mut client = world.ipc().await;
+    world.run_turn(&mut client, "go", "could not reach your machine").await;
+
+    let reqs = world.requests();
+    let text = serde_json::to_string(reqs.last().unwrap()).unwrap();
+    assert!(
+        text.matches("no client is attached to run tools on your machine").count() >= 3,
+        "{text}"
+    );
+    assert!(dir_is_empty(&world.daemon_ws));
+    assert_eq!(world.hosts_built.load(Ordering::SeqCst), 0);
+    drop(client);
+    let _ = world.shutdown_and_receipts().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attach_in_local_mode_is_refused_with_a_clear_error() {
+    let world = start(EffectorMode::Local, None).await;
+    assert_eq!(world.hosts_built.load(Ordering::SeqCst), 1, "local mode builds its host");
+    let (mut client, welcome) = UnixIpcClient::connect_unix_with_capabilities(
+        &world.sock,
+        ClientInfo::new("golem-test", "0"),
+        vec![agd_proto::CAPABILITY_EFFECTOR_V1.to_string()],
+    )
+    .await
+    .unwrap();
+    assert!(!welcome.capabilities.iter().any(|c| c == "effector.v1"));
+    let host = Host::probe(&world.client_ws).info().clone();
+    let err = client.effector_attach(host).await.unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("effector_unavailable"), "{text}");
+    assert!(text.contains("effector = \"local\""), "{text}");
+    drop(client);
+    let _ = world.shutdown_and_receipts().await;
+}
+
+/// Every tool_use in an assistant message must be answered by a tool_result in the next user
+/// message: the wire shape the provider requires.
+fn assert_wire_valid(request: &serde_json::Value) {
+    let messages = request["messages"].as_array().expect("messages");
+    for (i, msg) in messages.iter().enumerate() {
+        let Some(blocks) = msg["content"].as_array() else {
+            continue;
+        };
+        let uses: Vec<&str> = blocks
+            .iter()
+            .filter(|b| b["type"] == "tool_use")
+            .filter_map(|b| b["id"].as_str())
+            .collect();
+        if uses.is_empty() {
+            continue;
+        }
+        let next = messages
+            .get(i + 1)
+            .unwrap_or_else(|| panic!("tool_use {uses:?} has no following message"));
+        let results: Vec<&str> = next["content"]
+            .as_array()
+            .map(|bs| {
+                bs.iter()
+                    .filter(|b| b["type"] == "tool_result")
+                    .filter_map(|b| b["tool_use_id"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in uses {
+            assert!(results.contains(&id), "tool_use {id} unanswered in {next}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disconnect_during_a_running_exec_kills_it_marks_the_receipt_indeterminate_and_the_next_turn_is_valid()
+ {
+    let world = start(EffectorMode::Client, None).await;
+    let config = GuardConfig {
+        exec: ExecMode::Trust,
+        ..GuardConfig::default()
+    };
+    let golem = attach_golem(&world, config, PromptAnswer::Allow).await;
+    let pid_file = world.client_ws.join("pid");
+    let command = format!("echo $$ > '{}'; sleep 60", pid_file.display());
+    world.transport.push_sse_chunks(sse_tool("t_long", "bash", json!({"command": command})));
+    world.transport.push_sse_chunks(sse_text("the command was cut off"));
+    world.transport.push_sse_chunks(sse_text("second turn is fine"));
+
+    let mut client = world.ipc().await;
+    client
+        .submit_prompt("cli", SubmitQueueMode::StartOrSteer, "run the long thing", None)
+        .await
+        .unwrap();
+    let pid: i32 = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(t) = std::fs::read_to_string(&pid_file)
+                && let Ok(p) = t.trim().parse()
+            {
+                break p;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the command never started on the client");
+    let alive = |pid: i32| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+            s.rsplit(") ").next().and_then(|r| r.chars().next()).is_some_and(|st| st != 'Z')
+        })
+    };
+    assert!(alive(pid));
+
+    golem.disconnect();
+    // The command is killed on the client ...
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while alive(pid) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the command survived the disconnect");
+    // ... the first turn still completes ...
+    wait_idle_with(&mut client, "the command was cut off").await;
+    // ... and the next turn is wire-valid.
+    world.run_turn(&mut client, "carry on", "second turn is fine").await;
+    let reqs = world.requests();
+    assert!(reqs.len() >= 3, "{}", reqs.len());
+    for r in &reqs {
+        assert_wire_valid(r);
+    }
+    let second_turn = serde_json::to_string(reqs.last().unwrap()).unwrap();
+    assert!(second_turn.contains("t_long"), "the cut-off tool call stays in the history");
+    assert!(second_turn.contains("disconnected"), "{second_turn}");
+
+    drop(client);
+    let receipts = world.shutdown_and_receipts().await;
+    let shell: Vec<&ActionReceipt> =
+        receipts.iter().filter(|r| r.tool_call_id == "t_long").collect();
+    assert!(
+        shell.iter().any(|r| matches!(
+            &r.status,
+            ReceiptStatus::Indeterminate { reason } if reason.contains("disconnected")
+        )),
+        "no Indeterminate receipt: {shell:?}"
+    );
+    assert!(
+        !shell.iter().any(|r| matches!(r.status, ReceiptStatus::Planned { .. })),
+        "a receipt was left Planned: {shell:?}"
+    );
+}
+
+/// Policy that asks (Now lane) for every edit and every shell command.
+fn asking_policy() -> PolicyConfig {
+    let mut policy = default_daemon_policy(false);
+    for category in [ActionCategory::WorktreeEdit, ActionCategory::HostShell] {
+        policy.rules.insert(
+            0,
+            PolicyRule {
+                principal: "*".to_string(),
+                tool: "*".to_string(),
+                target: "*".to_string(),
+                min_taint: None,
+                categories: Some(vec![category]),
+                verdict: RuleVerdict::Ask {
+                    lane: AttentionLane::Now,
+                    reason: "e2e: confirm".to_string(),
+                },
+            },
+        );
+    }
+    policy
+}
+
+async fn approve_next(client: &mut UnixIpcClient) -> agd_proto::PendingApproval {
+    let pending = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(first) = client.status().await.unwrap().pending_approvals.first() {
+                break first.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("no approval requested");
+    client.resolve_approval(&pending.id, true, None).await.unwrap();
+    pending
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_approval_one_prompt_the_approval_id_travels_with_the_effect() {
+    let world = start(EffectorMode::Client, Some(asking_policy())).await;
+    let golem = attach_golem(&world, GuardConfig::default(), PromptAnswer::Deny).await;
+    // A write under .git and an unsandboxed command: golem would ask about both, and its
+    // prompter denies, so only an approval it sent can unlock them.
+    world.transport.push_sse_chunks(sse_tool(
+        "w1",
+        "fs_write",
+        json!({"path": ".git/config", "content": "[core]\n"}),
+    ));
+    world.transport.push_sse_chunks(sse_tool("b1", "bash", json!({"command": "echo approved > out.txt"})));
+    world.transport.push_sse_chunks(sse_text("both approved"));
+
+    let mut client = world.ipc().await;
+    client
+        .submit_prompt("cli", SubmitQueueMode::StartOrSteer, "go", None)
+        .await
+        .unwrap();
+    // The user approves in golem: golem records what it displayed for each id it sends.
+    for _ in 0..2 {
+        let p = approve_next(&mut client).await;
+        golem.executor.remember_approval(&p.id, p.category, &p.target);
+    }
+    wait_idle_with(&mut client, "both approved").await;
+
+    assert_eq!(golem.questions().len(), 0, "a second prompt was shown");
+    assert_eq!(std::fs::read_to_string(world.client_ws.join(".git/config")).unwrap(), "[core]\n");
+    assert_eq!(std::fs::read_to_string(world.client_ws.join("out.txt")).unwrap(), "approved\n");
+    let executed = golem.executed();
+    let ids: Vec<Option<String>> = executed
+        .iter()
+        .filter_map(|op| match op {
+            EffectRequest::FsWrite { approval, .. } | EffectRequest::Exec { approval, .. } => {
+                Some(approval.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids.len(), 2, "{executed:?}");
+    assert!(ids.iter().all(|a| a.as_deref().is_some_and(|s| s.starts_with("apr-"))), "{ids:?}");
+    drop(client);
+    let _ = world.shutdown_and_receipts().await;
+    golem.disconnect();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approved_by_the_server_but_not_remembered_by_golem_is_still_asked() {
+    let world = start(EffectorMode::Client, Some(asking_policy())).await;
+    let golem = attach_golem(&world, GuardConfig::default(), PromptAnswer::Deny).await;
+    world.transport.push_sse_chunks(sse_tool("b1", "bash", json!({"command": "echo nope > out.txt"})));
+    world.transport.push_sse_chunks(sse_text("refused"));
+    let mut client = world.ipc().await;
+    client
+        .submit_prompt("cli", SubmitQueueMode::StartOrSteer, "go", None)
+        .await
+        .unwrap();
+    // The server-side approval is granted, but golem never recorded one: its guard asks.
+    approve_next(&mut client).await;
+    wait_idle_with(&mut client, "refused").await;
+    assert_eq!(golem.questions().len(), 1);
+    assert!(!world.client_ws.join("out.txt").exists());
+    let reqs = world.requests();
+    let text = serde_json::to_string(reqs.last().unwrap()).unwrap();
+    assert!(text.contains("declined"), "{text}");
+    drop(client);
+    let _ = world.shutdown_and_receipts().await;
+    golem.disconnect();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_effector_client_replaces_the_first_over_the_socket() {
+    let world = start(EffectorMode::Client, None).await;
+    let first = attach_golem(&world, GuardConfig::default(), PromptAnswer::Allow).await;
+    let second = attach_golem(&world, GuardConfig::default(), PromptAnswer::Allow).await;
+    world.transport.push_sse_chunks(sse_tool(
+        "t1",
+        "fs_write",
+        json!({"path": "who.txt", "content": "second\n"}),
+    ));
+    world.transport.push_sse_chunks(sse_text("written"));
+    let mut client = world.ipc().await;
+    world.run_turn(&mut client, "write", "written").await;
+    assert!(first.executed().is_empty(), "the replaced client was still used");
+    assert!(
+        second
+            .executed()
+            .iter()
+            .any(|op| matches!(op, EffectRequest::FsWrite { .. })),
+        "the new client did not run the write"
+    );
+    assert_eq!(std::fs::read_to_string(world.client_ws.join("who.txt")).unwrap(), "second\n");
+    drop(client);
+    let _ = world.shutdown_and_receipts().await;
+    first.disconnect();
+    second.disconnect();
+}

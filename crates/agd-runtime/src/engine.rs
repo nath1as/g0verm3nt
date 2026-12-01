@@ -238,6 +238,9 @@ pub struct ToolExecutionContext {
     pub taint: TaintLevel,
     pub sandbox: Option<SandboxProfile>,
     pub tool_call_id: String,
+    /// Id of the user approval that unlocked this call (`None` when policy needed no approval).
+    /// Passed on with the effects of a tool so the executing host does not ask a second time.
+    pub approval: Option<String>,
 }
 
 /// Unredacted, pre-elision output returned by a [`ToolExecutor`].
@@ -331,6 +334,16 @@ pub enum ApprovalDecision {
 /// Optional synchronous approval callback for [`PolicyVerdict::Ask`] escalations (e.g., `Now` lane).
 pub trait ApprovalHandler: Send + Sync {
     fn decide(&self, req: &PolicyRequest, verdict: &PolicyVerdict) -> ApprovalDecision;
+
+    /// Like [`Self::decide`], also returning the id the user saw for the approval (handlers
+    /// without ids return `None`).
+    fn decide_with_id(
+        &self,
+        req: &PolicyRequest,
+        verdict: &PolicyVerdict,
+    ) -> (ApprovalDecision, Option<String>) {
+        (self.decide(req, verdict), None)
+    }
 }
 
 /// Default approval handler rejecting any unapproved `Ask` escalation so the model gets inline feedback.
@@ -1042,16 +1055,27 @@ impl ToolDispatcher {
         &self,
         req: &PolicyRequest,
     ) -> std::result::Result<Option<SandboxProfile>, ToolResult> {
+        self.evaluate_and_resolve_approval_ex(req).map(|(sandbox, _)| sandbox)
+    }
+
+    /// Like [`Self::evaluate_and_resolve_approval`], also returning the id of the user approval
+    /// that unlocked the call (`None` when none was needed).
+    fn evaluate_and_resolve_approval_ex(
+        &self,
+        req: &PolicyRequest,
+    ) -> std::result::Result<(Option<SandboxProfile>, Option<String>), ToolResult> {
         let verdict = self.policy.evaluate(req);
         match &verdict {
-            PolicyVerdict::Allow => Ok(None),
-            PolicyVerdict::Sandbox(profile) => Ok(Some(*profile)),
+            PolicyVerdict::Allow => Ok((None, None)),
+            PolicyVerdict::Sandbox(profile) => Ok((Some(*profile), None)),
             PolicyVerdict::Deny { .. } => Err(format_rejection_feedback(req, &verdict, None)),
             PolicyVerdict::Ask { .. } => {
                 if let Some(handler) = &self.approval_handler {
-                    match handler.decide(req, &verdict) {
-                        ApprovalDecision::Approve | ApprovalDecision::ApproveWithNote(_) => Ok(None),
-                        ApprovalDecision::Reject { note } => {
+                    match handler.decide_with_id(req, &verdict) {
+                        (ApprovalDecision::Approve | ApprovalDecision::ApproveWithNote(_), id) => {
+                            Ok((None, id))
+                        }
+                        (ApprovalDecision::Reject { note }, _) => {
                             Err(format_rejection_feedback(req, &verdict, note.as_deref()))
                         }
                     }
@@ -1373,7 +1397,7 @@ impl ToolDispatcher {
                 tool: call.name.clone(),
                 target,
                 taint,
-                status: ReceiptStatus::Planned { pgid: None },
+                status: ReceiptStatus::Planned { pgid: None, op_id: None },
                 timestamp_ms: now_ms,
             };
             let planned_bytes = serde_json::to_vec(&receipt)?;
@@ -1387,6 +1411,7 @@ impl ToolDispatcher {
                     taint,
                     sandbox,
                     tool_call_id: call.id.clone(),
+                    approval: None,
                 },
                 receipt_key,
                 receipt,
@@ -1591,8 +1616,8 @@ impl ToolDispatcher {
             category,
             target: target.clone(),
         };
-        let sandbox = match self.evaluate_and_resolve_approval(&req) {
-            Ok(sb) => sb,
+        let (sandbox, approval) = match self.evaluate_and_resolve_approval_ex(&req) {
+            Ok(pair) => pair,
             Err(mut rejected) => {
                 rejected.tool_call_id = tool_call_id.to_string();
                 return Ok(DispatchedToolOutcome::from_result(rejected));
@@ -1612,6 +1637,7 @@ impl ToolDispatcher {
             &entry.def.name,
             &target,
             sandbox,
+            approval,
             Some(entry.default_taint),
             inner_args,
             entry.executor.as_ref(),
@@ -1709,8 +1735,8 @@ impl ToolDispatcher {
             category,
             target: target.clone(),
         };
-        let sandbox = match self.evaluate_and_resolve_approval(&req) {
-            Ok(sb) => sb,
+        let (sandbox, approval) = match self.evaluate_and_resolve_approval_ex(&req) {
+            Ok(pair) => pair,
             Err(mut rejected) => {
                 rejected.tool_call_id = call.id.clone();
                 return Ok(DispatchedToolOutcome::from_result(rejected));
@@ -1730,6 +1756,7 @@ impl ToolDispatcher {
             tool_name,
             &target,
             sandbox,
+            approval,
             None,
             call.arguments.clone(),
             entry.executor.as_ref(),
@@ -1752,6 +1779,7 @@ impl ToolDispatcher {
         exec_tool_name: &str,
         target: &str,
         sandbox: Option<SandboxProfile>,
+        approval: Option<String>,
         min_result_taint: Option<TaintLevel>,
         args: Value,
         executor: &dyn ToolExecutor,
@@ -1767,7 +1795,7 @@ impl ToolDispatcher {
             tool: receipt_tool_name.to_string(),
             target: target.to_string(),
             taint,
-            status: ReceiptStatus::Planned { pgid: None },
+            status: ReceiptStatus::Planned { pgid: None, op_id: None },
             timestamp_ms: now_ms,
         };
         let planned_bytes = serde_json::to_vec(&receipt)?;
@@ -1779,6 +1807,7 @@ impl ToolDispatcher {
             taint,
             sandbox,
             tool_call_id: tool_call_id.to_string(),
+            approval,
         };
         let exec_res = executor.execute(exec_tool_name, args, &ctx).await;
 

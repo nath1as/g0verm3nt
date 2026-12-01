@@ -1,0 +1,13 @@
+{
+  "kind": "effect",
+  "op": {
+    "op": "fs_write",
+    "path": "/home/u/proj/a.txt",
+    "content": {
+      "utf8": "hi\n"
+    },
+    "create_dirs": true,
+    "expect": "absent",
+    "approval": "apr-000001"
+  }
+}

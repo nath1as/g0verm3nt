@@ -773,6 +773,7 @@ mod tests {
             taint: TaintLevel::TrustedUser,
             sandbox: None,
             tool_call_id: "call_desktop_1".to_string(),
+            approval: None,
         }
     }
 

@@ -272,6 +272,7 @@ impl RecordingEffector {
                     },
                 }
             }
+            EffectRequest::FsRealpath { path } => EffectResponse::Realpath { path: Some(path) },
             EffectRequest::Cancel { .. } => EffectResponse::Cancelled,
         }
     }

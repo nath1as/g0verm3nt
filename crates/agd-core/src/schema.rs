@@ -346,7 +346,13 @@ pub struct ObservedFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ReceiptStatus {
-    Planned { pgid: Option<u32> },
+    Planned {
+        pgid: Option<u32>,
+        /// Operation id of the effect request that carries the command, when it runs on a
+        /// remote host (the pgid is filled in from the response).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        op_id: Option<u64>,
+    },
     Observed { exit_code: Option<i32> },
     Indeterminate { reason: String },
 }

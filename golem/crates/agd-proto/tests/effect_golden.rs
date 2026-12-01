@@ -234,3 +234,30 @@ fn file_content_helpers_round_trip() {
     assert!(base64_decode("Zm9v=").is_err());
     assert!(base64_decode("Zm9!").is_err());
 }
+
+#[test]
+fn realpath_shapes() {
+    check(
+        "effect_request.fs_realpath",
+        &EffectRequest::FsRealpath {
+            path: "/home/u/proj/link/new.txt".into(),
+        },
+    );
+    check(
+        "effect_response.realpath",
+        &EffectResponse::Realpath {
+            path: Some("/srv/other/new.txt".into()),
+        },
+    );
+    check(
+        "effect_response.realpath_none",
+        &EffectResponse::Realpath { path: None },
+    );
+    check(
+        "effect_response.denied_by_guard",
+        &EffectResponse::Error {
+            code: EffectErrorCode::DeniedByGuard,
+            message: "access to .env files is denied".into(),
+        },
+    );
+}

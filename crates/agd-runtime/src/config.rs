@@ -260,6 +260,18 @@ impl Default for DeciderConfig {
     }
 }
 
+/// Where the built-in tools' host effects (files, search, commands) happen (`effector` in
+/// `config.toml`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectorMode {
+    /// On the machine the daemon runs on.
+    #[default]
+    Local,
+    /// On the client that attached with `EffectorAttach` (the daemon builds no local host).
+    Client,
+}
+
 /// Top-level `agathodaemond` runtime configuration (`config.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -275,6 +287,9 @@ pub struct AgdConfig {
     pub providers: ProvidersConfig,
     #[serde(default)]
     pub decider: DeciderConfig,
+    /// `"local"` (default) or `"client"`: where tool effects happen.
+    #[serde(default)]
+    pub effector: EffectorMode,
 }
 
 impl Default for AgdConfig {
@@ -286,6 +301,7 @@ impl Default for AgdConfig {
             idle_sleep_grace_ms: default_idle_sleep_grace_ms(),
             providers: ProvidersConfig::default(),
             decider: DeciderConfig::default(),
+            effector: EffectorMode::default(),
         }
     }
 }
@@ -798,6 +814,20 @@ pub fn parse_model_spec(spec: &str) -> Option<ModelId> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn effector_mode_defaults_to_local_and_parses_client() {
+        use super::*;
+        assert_eq!(AgdConfig::default().effector, EffectorMode::Local);
+        assert_eq!(AgdConfig::from_toml_str("").unwrap().effector, EffectorMode::Local);
+        let cfg = AgdConfig::from_toml_str("effector = \"client\"\n").unwrap();
+        assert_eq!(cfg.effector, EffectorMode::Client);
+        assert_eq!(
+            AgdConfig::from_toml_str("effector = \"local\"\n").unwrap().effector,
+            EffectorMode::Local
+        );
+        assert!(AgdConfig::from_toml_str("effector = \"remote\"\n").is_err());
+    }
+
     use super::*;
     use agd_core::resolve::{PromptPlan, RebaseTrigger, SystemBlock};
     use agd_core::schema::{ContentBlock, MessageRole, TaintLevel};

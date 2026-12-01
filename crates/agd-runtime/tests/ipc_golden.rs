@@ -176,8 +176,18 @@ fn golden_ipc_request() {
             IpcRequest::Hello {
                 protocol_version: 1,
                 client: ClientInfo::new("golem", "0.1.0"),
+                capabilities: vec![],
             },
         ),
+        (
+            "hello_capabilities",
+            IpcRequest::Hello {
+                protocol_version: 1,
+                client: ClientInfo::new("golem", "0.1.0"),
+                capabilities: vec!["effector.v1".into()],
+            },
+        ),
+        ("effector_attach", IpcRequest::EffectorAttach { host: host_info() }),
     ];
     for (name, value) in &cases {
         check(&format!("ipc_request.{name}"), value);
@@ -369,4 +379,143 @@ fn golden_frame() {
     for (name, value) in &cases {
         check(&format!("frame.{name}"), value);
     }
+}
+
+fn host_info() -> agd_proto::effect::HostInfo {
+    agd_proto::effect::HostInfo {
+        host_id: "0123456789abcdef0123456789abcdef".into(),
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        home: "/home/u".into(),
+        workspace_root: "/home/u/proj".into(),
+        temp_dir: "/tmp".into(),
+        sandbox: agd_proto::effect::SandboxCapabilities {
+            bwrap_path: Some("/usr/bin/bwrap".into()),
+            bwrap_available: true,
+            bwrap_error: None,
+            landlock_lsm_enabled: false,
+            landlock_abi: None,
+        },
+        has_git: true,
+        has_rg: false,
+    }
+}
+
+#[test]
+fn hello_without_capabilities_serializes_exactly_as_before() {
+    let hello = IpcRequest::Hello {
+        protocol_version: 1,
+        client: ClientInfo::new("golem", "0.1.0"),
+        capabilities: vec![],
+    };
+    let value = serde_json::to_value(&hello).unwrap();
+    assert!(value.get("capabilities").is_none(), "{value}");
+    // An old client's hello (no field) still parses.
+    let old: IpcRequest = serde_json::from_value(serde_json::json!({
+        "kind": "hello", "protocol_version": 1, "client": {"name": "x", "version": "1"}
+    }))
+    .unwrap();
+    assert_eq!(old, hello.clone().tap_name("x", "1"));
+}
+
+trait TapName {
+    fn tap_name(self, name: &str, version: &str) -> Self;
+}
+
+impl TapName for IpcRequest {
+    fn tap_name(self, name: &str, version: &str) -> Self {
+        match self {
+            IpcRequest::Hello { protocol_version, capabilities, .. } => IpcRequest::Hello {
+                protocol_version,
+                client: ClientInfo::new(name, version),
+                capabilities,
+            },
+            other => other,
+        }
+    }
+}
+
+#[test]
+fn golden_effect_bodies_and_frames() {
+    use agd_proto::effect::{
+        EffectErrorCode, EffectRequest, EffectResponse, FileContent, SandboxOpts, SandboxProfile,
+        WriteExpectation,
+    };
+    use agd_proto::{CresBody, SreqBody};
+
+    let ops: Vec<(&str, EffectRequest)> = vec![
+        ("fs_realpath", EffectRequest::FsRealpath { path: "/home/u/proj/link/x".into() }),
+        (
+            "fs_write_approved",
+            EffectRequest::FsWrite {
+                path: "/home/u/proj/a.txt".into(),
+                content: FileContent::Utf8("hi\n".into()),
+                create_dirs: true,
+                expect: WriteExpectation::Absent,
+                approval: Some("apr-000001".into()),
+            },
+        ),
+        (
+            "exec_approved",
+            EffectRequest::Exec {
+                argv: vec!["/bin/sh".into(), "-c".into(), "cargo test".into()],
+                cwd: "/home/u/proj".into(),
+                stdin: None,
+                env: vec![],
+                timeout_ms: 60_000,
+                max_output_bytes: 1_048_576,
+                sandbox: SandboxProfile::WorktreeRwNetDisabled,
+                sandbox_opts: SandboxOpts {
+                    worktree_dir: Some("/home/u/proj".into()),
+                    ..SandboxOpts::default()
+                },
+                approval: Some("apr-000002".into()),
+            },
+        ),
+        ("cancel", EffectRequest::Cancel { op_id: 4 }),
+    ];
+    for (name, op) in &ops {
+        check(&format!("effect_request.{name}"), op);
+        check(&format!("sreq_body.effect_{name}"), &SreqBody::Effect { op: op.clone() });
+    }
+    let results: Vec<(&str, EffectResponse)> = vec![
+        ("realpath", EffectResponse::Realpath { path: Some("/home/u/proj/x".into()) }),
+        ("realpath_none", EffectResponse::Realpath { path: None }),
+        ("cancelled", EffectResponse::Cancelled),
+        (
+            "denied_by_guard",
+            EffectResponse::Error {
+                code: EffectErrorCode::DeniedByGuard,
+                message: "access to .env files is denied".into(),
+            },
+        ),
+    ];
+    for (name, result) in &results {
+        check(&format!("effect_response.{name}"), result);
+        check(&format!("cres_body.effect_{name}"), &CresBody::Effect { result: result.clone() });
+    }
+    // Whole frames as they travel.
+    check(
+        "frame.sreq_effect",
+        &Frame::Sreq {
+            id: 3,
+            body: SreqBody::Effect { op: ops[0].1.clone() }.to_value(),
+        },
+    );
+    check(
+        "frame.cres_effect",
+        &Frame::Cres {
+            id: 3,
+            body: CresBody::Effect { result: results[0].1.clone() }.to_value(),
+        },
+    );
+    // The literal wire shape named in the spec.
+    assert_eq!(
+        serde_json::to_value(SreqBody::Effect { op: EffectRequest::Cancel { op_id: 4 } }).unwrap(),
+        serde_json::json!({"kind": "effect", "op": {"op": "cancel", "op_id": 4}})
+    );
+    assert_eq!(
+        serde_json::to_value(CresBody::Effect { result: EffectResponse::Cancelled }).unwrap(),
+        serde_json::json!({"kind": "effect", "result": {"res": "cancelled"}})
+    );
 }

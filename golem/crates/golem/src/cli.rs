@@ -91,6 +91,15 @@ mod tests {
     }
 
     #[test]
+    fn workspace_flag_defaults_to_none_and_takes_a_directory() {
+        assert_eq!(parse(&[]).args.workspace, None);
+        assert_eq!(
+            parse(&["--workspace", "/srv/proj"]).args.workspace,
+            Some(PathBuf::from("/srv/proj"))
+        );
+    }
+
+    #[test]
     fn hosted_flag_and_conflict_with_socket() {
         assert!(parse(&["--hosted"]).args.hosted);
         assert!(parse(&["--hosted", "--once"]).args.once);

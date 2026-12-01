@@ -81,6 +81,21 @@ pub struct PathToolClassifier {
     category: ActionCategory,
     arg_keys: Vec<&'static str>,
     default_to_workspace: bool,
+    root_from: Option<Arc<dyn Effector>>,
+}
+
+impl fmt::Debug for dyn Effector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("dyn Effector")
+    }
+}
+
+/// The root a classifier resolves relative paths against: the attached host's workspace root
+/// when `from` is set and a host is attached, else the configured root.
+fn classifier_root(configured: &Path, from: Option<&Arc<dyn Effector>>) -> PathBuf {
+    from.and_then(|e| e.host())
+        .map(|h| PathBuf::from(h.workspace_root))
+        .unwrap_or_else(|| configured.to_path_buf())
 }
 
 impl PathToolClassifier {
@@ -96,12 +111,21 @@ impl PathToolClassifier {
             category,
             arg_keys,
             default_to_workspace,
+            root_from: None,
         }
+    }
+
+    /// Resolve relative paths against the attached host's workspace root (client-effector
+    /// mode: the daemon's own directory is meaningless there).
+    pub fn with_host_root(mut self, effector: Arc<dyn Effector>) -> Self {
+        self.root_from = Some(effector);
+        self
     }
 }
 
 impl ToolPolicyClassifier for PathToolClassifier {
     fn classify(&self, _tool_name: &str, args: &Value) -> (ActionCategory, String) {
+        let root = classifier_root(&self.workspace_root, self.root_from.as_ref());
         for key in &self.arg_keys {
             if let Some(raw) = args.get(*key).and_then(Value::as_str) {
                 let trimmed = raw.trim();
@@ -109,7 +133,7 @@ impl ToolPolicyClassifier for PathToolClassifier {
                     if is_sensitive_path_str(trimmed) {
                         return (ActionCategory::CredentialPath, trimmed.to_string());
                     }
-                    let resolved = resolve_lexical_path(&self.workspace_root, trimmed);
+                    let resolved = resolve_lexical_path(&root, trimmed);
                     let resolved_str = resolved.to_string_lossy().into_owned();
                     let cat = if is_sensitive_path_str(&resolved_str) {
                         ActionCategory::CredentialPath
@@ -123,9 +147,7 @@ impl ToolPolicyClassifier for PathToolClassifier {
         if self.default_to_workspace {
             (
                 self.category,
-                normalize_lexical(&self.workspace_root)
-                    .to_string_lossy()
-                    .into_owned(),
+                normalize_lexical(&root).to_string_lossy().into_owned(),
             )
         } else {
             (self.category, "*".to_string())
@@ -138,6 +160,7 @@ impl ToolPolicyClassifier for PathToolClassifier {
 #[derive(Debug, Clone)]
 pub struct PatchToolClassifier {
     workspace_root: PathBuf,
+    root_from: Option<Arc<dyn Effector>>,
 }
 
 impl PatchToolClassifier {
@@ -145,19 +168,28 @@ impl PatchToolClassifier {
     pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
         Self {
             workspace_root: workspace_root.into(),
+            root_from: None,
         }
+    }
+
+    /// Resolve against the attached host's workspace root (see
+    /// [`PathToolClassifier::with_host_root`]).
+    pub fn with_host_root(mut self, effector: Arc<dyn Effector>) -> Self {
+        self.root_from = Some(effector);
+        self
     }
 }
 
 impl ToolPolicyClassifier for PatchToolClassifier {
     fn classify(&self, _tool_name: &str, args: &Value) -> (ActionCategory, String) {
+        let root = classifier_root(&self.workspace_root, self.root_from.as_ref());
         let base_dir = args
             .get("cwd")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|raw| resolve_lexical_path(&self.workspace_root, raw))
-            .unwrap_or_else(|| normalize_lexical(&self.workspace_root));
+            .map(|raw| resolve_lexical_path(&root, raw))
+            .unwrap_or_else(|| normalize_lexical(&root));
 
         if let Some(patch) = args.get("patch").and_then(Value::as_str) {
             let touched = extract_patch_paths(patch);
@@ -275,6 +307,8 @@ pub struct BuiltInToolSuite<B: ContinuumBackend + Send + 'static> {
     receipt_seq: Arc<AtomicU64>,
     default_timeout: Duration,
     project_id_cache: Arc<Mutex<Option<String>>>,
+    /// Classify tool targets against the attached host's workspace root (client-effector mode).
+    policy_root_from_host: bool,
 }
 
 impl<B: ContinuumBackend + Send + 'static> Clone for BuiltInToolSuite<B> {
@@ -291,6 +325,7 @@ impl<B: ContinuumBackend + Send + 'static> Clone for BuiltInToolSuite<B> {
             receipt_seq: Arc::clone(&self.receipt_seq),
             default_timeout: self.default_timeout,
             project_id_cache: Arc::clone(&self.project_id_cache),
+            policy_root_from_host: self.policy_root_from_host,
         }
     }
 }
@@ -312,6 +347,17 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
     pub fn new(workspace_root: impl Into<PathBuf>, backend: SharedBackend<B>) -> Self {
         let configured_root: PathBuf = workspace_root.into();
         let effector: Arc<dyn Effector> = Arc::new(LocalEffector::probe(&configured_root));
+        Self::with_effector_at(configured_root, backend, effector)
+    }
+
+    /// Like [`Self::new`] over an existing `effector`, constructing no host of its own (the
+    /// daemon in client-effector mode must never build a local one).
+    pub fn with_effector_at(
+        workspace_root: impl Into<PathBuf>,
+        backend: SharedBackend<B>,
+        effector: Arc<dyn Effector>,
+    ) -> Self {
+        let configured_root: PathBuf = workspace_root.into();
         Self {
             configured_root,
             backend,
@@ -324,7 +370,15 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             receipt_seq: Arc::new(AtomicU64::new(1)),
             default_timeout: Duration::from_millis(DEFAULT_BASH_TIMEOUT_MS),
             project_id_cache: Arc::new(Mutex::new(None)),
+            policy_root_from_host: false,
         }
+    }
+
+    /// Classify tool targets (for policy and approvals) against the attached host's workspace
+    /// root instead of the configured one.
+    pub fn with_policy_root_from_host(mut self) -> Self {
+        self.policy_root_from_host = true;
+        self
     }
 
     /// Share an external [`TurnDiffTracker`] (e.g. synchronized with `TurnEngine`).
@@ -496,6 +550,27 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
     /// Build [`CoreToolSpec`] descriptors for all six built-in tools backed by `self`.
     pub fn core_tool_specs(self: &Arc<Self>) -> Vec<CoreToolSpec> {
         let executor: Arc<dyn ToolExecutor> = Arc::clone(self) as Arc<dyn ToolExecutor>;
+        let path_clf = |category: ActionCategory, default_to_workspace: bool| {
+            let clf = PathToolClassifier::new(
+                &self.configured_root,
+                category,
+                vec!["path"],
+                default_to_workspace,
+            );
+            if self.policy_root_from_host {
+                clf.with_host_root(Arc::clone(&self.effector))
+            } else {
+                clf
+            }
+        };
+        let patch_clf = || {
+            let clf = PatchToolClassifier::new(&self.configured_root);
+            if self.policy_root_from_host {
+                clf.with_host_root(Arc::clone(&self.effector))
+            } else {
+                clf
+            }
+        };
         vec![
             CoreToolSpec::new(
                 fs_read_def(),
@@ -503,12 +578,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 Arc::clone(&executor),
             )
             .with_target_keys(["path"])
-            .with_classifier(Arc::new(PathToolClassifier::new(
-                &self.configured_root,
-                ActionCategory::Read,
-                vec!["path"],
-                false,
-            ))),
+            .with_classifier(Arc::new(path_clf(ActionCategory::Read, false))),
             CoreToolSpec::new(
                 fs_write_def(),
                 ActionCategory::WorktreeEdit,
@@ -516,12 +586,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             )
             .with_target_keys(["path"])
             .with_classifier(Arc::new(EditWithOptionalVerifyClassifier::new(Arc::new(
-                PathToolClassifier::new(
-                    &self.configured_root,
-                    ActionCategory::WorktreeEdit,
-                    vec!["path"],
-                    false,
-                ),
+                path_clf(ActionCategory::WorktreeEdit, false),
             )))),
             CoreToolSpec::new(
                 fs_edit_hashline_def(),
@@ -530,12 +595,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             )
             .with_target_keys(["path"])
             .with_classifier(Arc::new(EditWithOptionalVerifyClassifier::new(Arc::new(
-                PathToolClassifier::new(
-                    &self.configured_root,
-                    ActionCategory::WorktreeEdit,
-                    vec!["path"],
-                    false,
-                ),
+                path_clf(ActionCategory::WorktreeEdit, false),
             )))),
             CoreToolSpec::new(
                 apply_patch_def(),
@@ -544,7 +604,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             )
             .with_target_keys(["cwd"])
             .with_classifier(Arc::new(EditWithOptionalVerifyClassifier::new(Arc::new(
-                PatchToolClassifier::new(&self.configured_root),
+                patch_clf(),
             )))),
             CoreToolSpec::new(
                 search_code_def(),
@@ -552,12 +612,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 Arc::clone(&executor),
             )
             .with_target_keys(["path"])
-            .with_classifier(Arc::new(PathToolClassifier::new(
-                &self.configured_root,
-                ActionCategory::Read,
-                vec!["path"],
-                true,
-            ))),
+            .with_classifier(Arc::new(path_clf(ActionCategory::Read, true))),
             CoreToolSpec::new(bash_def(), ActionCategory::HostShell, executor)
                 .with_target_keys(["command"])
                 .with_classifier(Arc::new(BashToolClassifier)),
@@ -873,7 +928,13 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         };
         let written = match self
             .effector
-            .fs_write(&resolved_str, parsed.content.as_bytes(), true, expect)
+            .fs_write_approved(
+                &resolved_str,
+                parsed.content.as_bytes(),
+                true,
+                expect,
+                ctx.approval.clone(),
+            )
             .await
         {
             Ok(w) => w,
@@ -1011,11 +1072,12 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
 
         let written = match self
             .effector
-            .fs_write(
+            .fs_write_approved(
                 &resolved_str,
                 updated_content.as_bytes(),
                 false,
                 WriteExpectation::Hash(live_fp.blake3_hex.clone()),
+                ctx.approval.clone(),
             )
             .await
         {
@@ -1584,7 +1646,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             tool: tool_label.to_string(),
             target: command.to_string(),
             taint: ctx.taint,
-            status: ReceiptStatus::Planned { pgid: None },
+            status: ReceiptStatus::Planned { pgid: None, op_id: None },
             timestamp_ms: now_millis(),
         };
         self.persist_continuum_receipt(&receipt_key, &initial_planned)?;
@@ -1599,6 +1661,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             spec,
         );
         req.timeout = timeout;
+        req.approval = ctx.approval.clone();
 
         let backend_for_planned = self.backend.clone();
         let receipt_key_for_planned = receipt_key.clone();
@@ -3072,6 +3135,7 @@ mod tests {
             taint: TaintLevel::TrustedUser,
             sandbox: None,
             tool_call_id: "tc-1".to_string(),
+            approval: None,
         }
     }
 
@@ -3458,6 +3522,7 @@ mod tests {
             taint: TaintLevel::TrustedUser,
             sandbox: Some(SandboxProfile::HostFull),
             tool_call_id: "tc-bash-ok".to_string(),
+            approval: None,
         };
         let ok_res = suite
             .execute(
@@ -3477,6 +3542,7 @@ mod tests {
             taint: TaintLevel::TrustedUser,
             sandbox: Some(SandboxProfile::HostFull),
             tool_call_id: "tc-bash-timeout".to_string(),
+            approval: None,
         };
         let timeout_res = suite
             .execute(
@@ -4240,6 +4306,7 @@ mod effector_tests {
             taint: TaintLevel::TrustedUser,
             sandbox: None,
             tool_call_id: "tc-eff".to_string(),
+            approval: None,
         }
     }
 
@@ -4266,6 +4333,7 @@ mod effector_tests {
                 EffectRequest::Search { .. } => "search",
                 EffectRequest::Exec { .. } => "exec",
                 EffectRequest::Cancel { .. } => "cancel",
+                EffectRequest::FsRealpath { .. } => "realpath",
             })
             .collect()
     }

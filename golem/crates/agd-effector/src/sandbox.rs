@@ -14,7 +14,7 @@ use crate::search::find_executable_in_path;
 const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
 
 /// Sensitive home-relative directories hidden via `--tmpfs` inside sandboxes.
-const SENSITIVE_HOME_DIRS: &[&str] = &[
+pub const SENSITIVE_HOME_DIRS: &[&str] = &[
     ".ssh",
     ".gnupg",
     ".aws",
@@ -27,7 +27,7 @@ const SENSITIVE_HOME_DIRS: &[&str] = &[
 ];
 
 /// Sensitive home-relative files hidden via `--ro-bind /dev/null` inside sandboxes.
-const SENSITIVE_HOME_FILES: &[&str] = &[".netrc", ".git-credentials"];
+pub const SENSITIVE_HOME_FILES: &[&str] = &[".netrc", ".git-credentials"];
 
 /// Allowlisted environment variables inherited from the parent process when present.
 const ENV_ALLOWLIST: &[&str] = &["PATH", "LANG", "TERM"];

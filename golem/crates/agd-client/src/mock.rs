@@ -142,6 +142,7 @@ mod tests {
                         Request::Hello {
                             protocol_version: 1,
                             client,
+                            ..
                         },
                 },
             ] => assert_eq!(client.name, "golem"),

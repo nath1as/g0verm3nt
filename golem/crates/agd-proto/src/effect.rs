@@ -280,6 +280,10 @@ pub enum EffectRequest {
     Cancel {
         op_id: u64,
     },
+    /// Resolve symlinks on the nearest existing ancestor of `path`.
+    FsRealpath {
+        path: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,6 +331,11 @@ pub enum EffectResponse {
         pgid: Option<u32>,
     },
     Cancelled,
+    /// Answer to [`EffectRequest::FsRealpath`]: the canonical form, or `None` when no ancestor
+    /// of the path can be resolved.
+    Realpath {
+        path: Option<String>,
+    },
     Error {
         code: EffectErrorCode,
         message: String,

@@ -1,0 +1,8 @@
+{
+  "kind": "effect",
+  "result": {
+    "res": "error",
+    "code": "denied_by_guard",
+    "message": "access to .env files is denied"
+  }
+}

@@ -99,6 +99,13 @@ impl Host {
     pub async fn execute(&self, op_id: u64, req: EffectRequest) -> EffectResponse {
         match req {
             EffectRequest::FsStat { path } => blocking(move || fs::stat(Path::new(&path))).await,
+            EffectRequest::FsRealpath { path } => {
+                blocking(move || EffectResponse::Realpath {
+                    path: fs::realpath_nearest(Path::new(&path))
+                        .map(|p| p.to_string_lossy().into_owned()),
+                })
+                .await
+            }
             EffectRequest::FsRead {
                 path,
                 max_bytes,

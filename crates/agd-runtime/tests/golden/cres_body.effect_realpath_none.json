@@ -1,0 +1,7 @@
+{
+  "kind": "effect",
+  "result": {
+    "res": "realpath",
+    "path": null
+  }
+}

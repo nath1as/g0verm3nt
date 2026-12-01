@@ -153,6 +153,15 @@ pub enum NowKind {
         worktree: String,
         files: Vec<String>,
     },
+    /// golem's own guard asks before running a server-requested operation on this machine.
+    /// Answered with `/approve <id>`, `/approve <id> always` or `/deny <id>`.
+    GuardQuestion {
+        operation: String,
+        subject: String,
+        why: String,
+        /// Whether "always" is offered (commands only).
+        can_always: bool,
+    },
 }
 
 /// Blocking human-attention item (`Now` lane): policy approvals, escalations, or 3-way merge conflicts.
@@ -244,6 +253,10 @@ pub enum UserAction {
     ApproveNow {
         id: String,
     },
+    /// `/approve <id> always`: approve and remember (guard questions about commands).
+    ApproveAlways {
+        id: String,
+    },
     DenyNow {
         id: String,
         note: String,
@@ -303,6 +316,10 @@ pub struct TuiState {
     /// Capabilities from the daemon's `Welcome`; `None` until known (all commands visible).
     #[serde(default)]
     pub capabilities: Option<Vec<String>>,
+    /// The daemon's pending approvals as displayed, by id (what an approval is remembered
+    /// against by the guard). Not part of the view.
+    #[serde(skip)]
+    pub approval_meta: std::collections::HashMap<String, agd_proto::PendingApproval>,
 }
 
 impl TuiState {
@@ -822,6 +839,23 @@ fn render_now_item(item: &NowItem, width: usize) -> String {
         NowKind::MergeConflict { worktree, files } => {
             format!("CONFLICT {worktree} ({} files)", files.len())
         }
+        NowKind::GuardQuestion {
+            operation,
+            subject,
+            why,
+            can_always,
+        } => {
+            let always = if *can_always {
+                " | /approve <id> always"
+            } else {
+                ""
+            };
+            let plain = format!(
+                " [{}] ASK {operation}: {subject} -- {why} (/approve <id> | /deny <id>{always})",
+                item.id
+            );
+            return format!("\x1b[1;35m{}\x1b[0m", truncate_plain(&plain, width));
+        }
     };
     let plain = format!(" [{}] {} — {} ({})", item.id, tag, item.title, item.detail);
     format!("\x1b[1;31m{}\x1b[0m", truncate_plain(&plain, width))
@@ -859,6 +893,15 @@ fn render_inspector_drawer(state: &TuiState, width: usize, max_rows: usize) -> V
             NowKind::Escalation { source, reason } => format!(
                 "NOW [{}] {} | source={} reason={} | {}",
                 item.id, item.title, source, reason, item.detail
+            ),
+            NowKind::GuardQuestion {
+                operation,
+                subject,
+                why,
+                ..
+            } => format!(
+                "NOW [{}] guard asks to {} | {} | why: {}",
+                item.id, operation, subject, why
             ),
             NowKind::MergeConflict { worktree, files } => format!(
                 "NOW [{}] {} | worktree={} files=[{}] | {}",

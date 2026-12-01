@@ -1,0 +1,11 @@
+{
+  "t": "sreq",
+  "id": 3,
+  "body": {
+    "kind": "effect",
+    "op": {
+      "op": "fs_realpath",
+      "path": "/home/u/proj/link/x"
+    }
+  }
+}
