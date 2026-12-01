@@ -67,15 +67,6 @@ impl ProviderCacheSpec {
                 cache_write_multiplier: 1.0,
                 cache_read_multiplier: 0.0,
             },
-            ProviderId::Agy => Self {
-                min_cache_tokens: 4_096,
-                cache_ttl_ms: 300_000,
-                supports_explicit_breakpoints: false,
-                supports_rolling_bp3: false,
-                supports_vision: false,
-                cache_write_multiplier: 1.0,
-                cache_read_multiplier: 0.0,
-            },
         }
     }
 
@@ -103,7 +94,7 @@ impl ProviderCacheSpec {
                     spec.supports_vision = false;
                 }
             }
-            ProviderId::Gemini | ProviderId::Agy => {
+            ProviderId::Gemini => {
                 spec.min_cache_tokens = 4_096;
             }
             ProviderId::Synthetic => {
@@ -283,7 +274,7 @@ impl ModelPricing {
                     Self::from_spec(0.50, 2.0, &spec)
                 }
             }
-            ProviderId::Local | ProviderId::Agy => Self {
+            ProviderId::Local => Self {
                 input_per_mtok_usd: 0.0,
                 cached_input_per_mtok_usd: 0.0,
                 cache_write_per_mtok_usd: 0.0,

@@ -12,10 +12,9 @@ use std::sync::Arc;
 use agd_core::redact::SecretRedactor;
 use agd_core::schema::{ModelId, ProviderId};
 use agd_providers::{
-    AgyCliDialect, AgyConfig, AnthropicConfig, AnthropicDialect, ChatCompletionsConfig,
-    ChatCompletionsDialect, CurlTransport, EndpointProfile, GeminiConfig, GeminiDialect,
-    HttpTransport, LocalSlotPolicy, ModelRouter, OpenAiResponsesConfig, OpenAiResponsesDialect,
-    find_agy_in_path,
+    AnthropicConfig, AnthropicDialect, ChatCompletionsConfig, ChatCompletionsDialect,
+    CurlTransport, EndpointProfile, GeminiConfig, GeminiDialect, HttpTransport, LocalSlotPolicy,
+    ModelRouter, OpenAiResponsesConfig, OpenAiResponsesDialect,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -36,7 +35,6 @@ const ENDPOINT_OPENAI: &str = "openai";
 const ENDPOINT_GEMINI: &str = "gemini";
 const ENDPOINT_SYNTHETIC: &str = "synthetic";
 const ENDPOINT_LOCAL: &str = "local";
-const ENDPOINT_AGY: &str = "agy";
 
 /// Errors returned while loading or parsing `config.toml`.
 #[derive(Debug, Error)]
@@ -225,35 +223,6 @@ impl Default for LocalProviderConfig {
     }
 }
 
-fn default_agy_bin() -> String {
-    "agy".to_string()
-}
-
-/// Official Antigravity CLI (`agy`) headless streaming bridge configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AgyProviderConfig {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default = "default_agy_bin")]
-    pub agy_bin: String,
-    #[serde(default = "default_true")]
-    pub sandbox: bool,
-    #[serde(default = "default_true")]
-    pub clean_conversations: bool,
-}
-
-impl Default for AgyProviderConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            agy_bin: default_agy_bin(),
-            sandbox: true,
-            clean_conversations: true,
-        }
-    }
-}
-
 /// Per-provider configuration container.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -263,7 +232,6 @@ pub struct ProvidersConfig {
     pub gemini: GeminiProviderConfig,
     pub synthetic: SyntheticProviderConfig,
     pub local: LocalProviderConfig,
-    pub agy: AgyProviderConfig,
 }
 
 /// Adaptive model-routing decider configuration (`[decider]` in `config.toml`).
@@ -273,7 +241,7 @@ pub struct DeciderConfig {
     /// Whether adaptive fast/deep decider routing is enabled.
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Optional non-generating Tier-2 classifier model alias (e.g., `"agy-lite"` or `"local"`).
+    /// Optional non-generating Tier-2 classifier model alias (e.g., `"haiku"` or `"local"`).
     pub router_model: Option<String>,
     /// Optional fast model alias for simple/bounded turns.
     pub fast_model: Option<String>,
@@ -409,20 +377,15 @@ impl AgdConfig {
     /// Build a [`ModelRouter`] backed by `transport`, registering `local` unconditionally and
     /// each cloud provider whenever an API key is configured in TOML or environment.
     pub fn build_model_router(&self, transport: Arc<dyn HttpTransport>) -> ModelRouter {
-        self.build_model_router_internal(transport, false)
+        self.build_model_router_internal(transport)
     }
 
-    fn build_model_router_internal(
-        &self,
-        transport: Arc<dyn HttpTransport>,
-        auto_detect_agy: bool,
-    ) -> ModelRouter {
+    fn build_model_router_internal(&self, transport: Arc<dyn HttpTransport>) -> ModelRouter {
         let mut router = ModelRouter::new(transport);
         let mut anthropic_registered = false;
         let mut openai_registered = false;
         let mut gemini_registered = false;
         let mut synthetic_registered = false;
-        let mut agy_registered = false;
 
         if let Some(key) = resolve_api_key(
             &self.providers.anthropic.api_key,
@@ -529,27 +492,6 @@ impl AgdConfig {
         );
 
         let default_spec = parse_model_spec(&self.default_model);
-        let default_wants_agy = default_spec
-            .as_ref()
-            .is_some_and(|m| m.provider == ProviderId::Agy);
-        if self.providers.agy.enabled
-            && (default_wants_agy
-                || (auto_detect_agy && find_agy_in_path(&self.providers.agy.agy_bin).is_some()))
-        {
-            let agy_cfg = AgyConfig {
-                agy_bin: self.providers.agy.agy_bin.clone(),
-                sandbox: self.providers.agy.sandbox,
-                clean_conversations: self.providers.agy.clean_conversations,
-            };
-            router.register_endpoint(EndpointProfile::new(
-                ENDPOINT_AGY,
-                ProviderId::Agy,
-                Arc::new(AgyCliDialect::new(agy_cfg)),
-                LocalSlotPolicy::UnboundedPool,
-            ));
-            register_agy_aliases(&mut router);
-            agy_registered = true;
-        }
 
         // Bind `default` and the configured `default_model` string when its provider is active.
         if let Some(model_id) = default_spec {
@@ -559,7 +501,6 @@ impl AgdConfig {
                 ProviderId::Gemini => (ENDPOINT_GEMINI, gemini_registered),
                 ProviderId::Synthetic => (ENDPOINT_SYNTHETIC, synthetic_registered),
                 ProviderId::Local => (ENDPOINT_LOCAL, true),
-                ProviderId::Agy => (ENDPOINT_AGY, agy_registered),
             };
             if is_registered {
                 router.register_alias(self.default_model.clone(), endpoint_id, model_id.clone());
@@ -570,9 +511,9 @@ impl AgdConfig {
         router
     }
 
-    /// Build a production [`ModelRouter`] backed by [`CurlTransport`] (and auto-detecting `agy` on `PATH`).
+    /// Build a production [`ModelRouter`] backed by [`CurlTransport`].
     pub fn build_live_model_router(&self) -> ModelRouter {
-        self.build_model_router_internal(Arc::new(CurlTransport::default()), true)
+        self.build_model_router_internal(Arc::new(CurlTransport::default()))
     }
 }
 
@@ -695,22 +636,6 @@ fn register_synthetic_aliases(router: &mut ModelRouter) {
     }
 }
 
-fn register_agy_aliases(router: &mut ModelRouter) {
-    let aliases = [
-        ("agy", "gemini-3.8-flash-high"),
-        ("agy-flash", "gemini-3.8-flash-high"),
-        ("agy-lite", "gemini-3.8-flash-low"),
-        ("agy-fast", "gemini-3.8-flash-low"),
-        ("agy-pro", "gemini-4-neon-medium"),
-        ("agy-neon", "gemini-4-neon-medium"),
-        ("agy-high", "gemini-4-neon-high"),
-    ];
-    for (short, full) in aliases {
-        let model = ModelId::new(ProviderId::Agy, full);
-        router.register_alias(short, ENDPOINT_AGY, model);
-    }
-}
-
 fn parse_model_spec(spec: &str) -> Option<ModelId> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
@@ -727,7 +652,6 @@ fn parse_model_spec(spec: &str) -> Option<ModelId> {
             "gemini" => ProviderId::Gemini,
             "synthetic" | "syn" => ProviderId::Synthetic,
             "local" => ProviderId::Local,
-            "agy" => ProviderId::Agy,
             _ => return None,
         };
         return Some(ModelId::new(provider, model_name));
@@ -747,10 +671,6 @@ fn parse_model_spec(spec: &str) -> Option<ModelId> {
         "deepseek" => ModelId::new(ProviderId::Synthetic, "deepseek-r1"),
         "kimi" => ModelId::new(ProviderId::Synthetic, "kimi-k3.1-pro"),
         "glm" => ModelId::new(ProviderId::Synthetic, "glm-4.5"),
-        "agy" | "agy-flash" => ModelId::new(ProviderId::Agy, "gemini-3.8-flash-high"),
-        "agy-lite" | "agy-fast" => ModelId::new(ProviderId::Agy, "gemini-3.8-flash-low"),
-        "agy-pro" | "agy-neon" => ModelId::new(ProviderId::Agy, "gemini-4-neon-medium"),
-        "agy-high" => ModelId::new(ProviderId::Agy, "gemini-4-neon-high"),
         "local" => ModelId::new(ProviderId::Local, "default"),
         _ if lower.starts_with("claude-") => ModelId::new(ProviderId::Anthropic, trimmed),
         _ if lower.starts_with("gpt-") || lower.starts_with("o3") || lower.starts_with("o4") => {
@@ -1113,13 +1033,13 @@ single_slot_allow_eviction = true
         let toml_src = r#"
 [decider]
 enabled = false
-router_model = "agy-lite"
+router_model = "haiku"
 fast_model = "local:qwen3-8b"
 deep_model = "anthropic:claude-opus-4-1"
 "#;
         let parsed = AgdConfig::from_toml_str(toml_src).unwrap();
         assert!(!parsed.decider.enabled);
-        assert_eq!(parsed.decider.router_model.as_deref(), Some("agy-lite"));
+        assert_eq!(parsed.decider.router_model.as_deref(), Some("haiku"));
         assert_eq!(parsed.decider.fast_model.as_deref(), Some("local:qwen3-8b"));
         assert_eq!(
             parsed.decider.deep_model.as_deref(),

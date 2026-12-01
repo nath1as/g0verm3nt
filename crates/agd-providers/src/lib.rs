@@ -9,7 +9,6 @@
 //!
 //! Coordinated by [`router::ModelRouter`] and [`router::LocalSlotGuard`].
 
-pub mod agy;
 pub mod anthropic;
 pub mod chat_completions;
 pub mod gemini;
@@ -17,7 +16,6 @@ pub mod openai_responses;
 pub mod router;
 pub mod types;
 
-pub use agy::{AgyCliDialect, AgyConfig, find_agy_in_path};
 pub use anthropic::{AnthropicConfig, AnthropicDialect};
 pub use chat_completions::{ChatCompletionsConfig, ChatCompletionsDialect};
 pub use gemini::{GeminiConfig, GeminiDialect};

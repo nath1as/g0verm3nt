@@ -691,7 +691,6 @@ fn format_model_id(model: &ModelId) -> String {
         ProviderId::Gemini => "gemini",
         ProviderId::Synthetic => "synthetic",
         ProviderId::Local => "local",
-        ProviderId::Agy => "agy",
     };
     format!("{prefix}:{}", model.model)
 }
@@ -1215,7 +1214,6 @@ fn resolve_initial_model_alias(router: &ModelRouter, configured: &str) -> String
     }
     for candidate in [
         "default",
-        "agy",
         "local",
         "local:default",
         "sonnet",

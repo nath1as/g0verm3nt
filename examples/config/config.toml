@@ -35,10 +35,3 @@ base_url = "http://127.0.0.1:8080/v1"
 # n_parallel = 2 reserves slot 0 for Continuum and slots 1+ for `agd infer --no-hooks` / subagents.
 n_parallel = 2
 single_slot_allow_eviction = false
-
-[providers.agy]
-# Official Antigravity CLI (`agy`) headless streaming bridge (`agy:<model>` or aliases `agy`, `agy-pro`, `agy-lite`).
-enabled = true
-agy_bin = "agy"
-sandbox = true
-clean_conversations = true

@@ -457,7 +457,6 @@ pub fn resolve_model_alias(alias: &str) -> Result<ModelId> {
             "gemini" => ProviderId::Gemini,
             "synthetic" | "syn" => ProviderId::Synthetic,
             "local" => ProviderId::Local,
-            "agy" => ProviderId::Agy,
             other => {
                 return Err(CliError::InvalidArgument(format!(
                     "unknown provider prefix `{other}` in `{trimmed}`"
@@ -484,10 +483,6 @@ pub fn resolve_model_alias(alias: &str) -> Result<ModelId> {
         "deepseek" => ModelId::new(ProviderId::Synthetic, "deepseek-r1"),
         "kimi" => ModelId::new(ProviderId::Synthetic, "kimi-k3.1-pro"),
         "glm" => ModelId::new(ProviderId::Synthetic, "glm-4.5"),
-        "agy" | "agy-flash" => ModelId::new(ProviderId::Agy, "gemini-3.8-flash-high"),
-        "agy-lite" | "agy-fast" => ModelId::new(ProviderId::Agy, "gemini-3.8-flash-low"),
-        "agy-pro" | "agy-neon" => ModelId::new(ProviderId::Agy, "gemini-4-neon-medium"),
-        "agy-high" => ModelId::new(ProviderId::Agy, "gemini-4-neon-high"),
         "local" => ModelId::new(ProviderId::Local, "default"),
         _ if lower.starts_with("claude-") => ModelId::new(ProviderId::Anthropic, trimmed),
         _ if lower.starts_with("gpt-") || lower.starts_with("o3") || lower.starts_with("o4") => {
