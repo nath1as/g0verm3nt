@@ -901,6 +901,8 @@ mod tests {
                     id: "t1".into(),
                     name: "bash".into(),
                     arguments: serde_json::json!({"cmd": "ls"}),
+                    malformed: None,
+                    repaired: false,
                 })],
                 tool_results: vec![ToolResult {
                     tool_call_id: "t1".into(),
@@ -1239,6 +1241,8 @@ mod tests {
                     id: "t1".into(),
                     name: "fetch".into(),
                     arguments: serde_json::json!({}),
+                    malformed: None,
+                    repaired: false,
                 })],
                 tool_results: vec![ToolResult {
                     tool_call_id: "t1".into(),
@@ -1381,6 +1385,8 @@ mod tests {
                     id: call_id.to_string(),
                     name: tool_name.to_string(),
                     arguments,
+                    malformed: None,
+                    repaired: false,
                 })],
                 tool_results: vec![ToolResult {
                     tool_call_id: call_id.to_string(),

@@ -1563,6 +1563,8 @@ mod tests {
                 }],
                 "verify_cmd": "grep -q expected_preview_line file.txt"
             }),
+            malformed: None,
+            repaired: false,
         };
 
         let outcome = dispatcher
@@ -1614,6 +1616,8 @@ mod tests {
                 }],
                 "verify_cmd": "grep -q missing_token file.txt"
             }),
+            malformed: None,
+            repaired: false,
         };
         let fail_outcome = dispatcher
             .dispatch_call(
@@ -1763,6 +1767,8 @@ mod tests {
                 "shard": "topic:rust",
                 "limit": 5
             }),
+            malformed: None,
+            repaired: false,
         };
 
         let outcome = dispatcher
@@ -1810,6 +1816,8 @@ mod tests {
                         id: "tc-1".to_string(),
                         name: "fs_read".to_string(),
                         arguments: json!({ "path": "Cargo.toml" }),
+                        malformed: None,
+                        repaired: false,
                     }),
                     ContentBlock::Text {
                         text: "Checked workspace dependencies in Cargo.toml.".to_string(),
@@ -1836,6 +1844,8 @@ mod tests {
                         id: "tc-2".to_string(),
                         name: TOOL_PREVIEW_EDIT.to_string(),
                         arguments: json!({}),
+                        malformed: None,
+                        repaired: false,
                     }),
                     ContentBlock::Text {
                         text: "Speculative preview edit passed verification.".to_string(),
@@ -1986,6 +1996,8 @@ mod tests {
                 id: "tc-search-m5".into(),
                 name: crate::engine::TOOL_SEARCH.into(),
                 arguments: json!({ "query": "preview_edit" }),
+                malformed: None,
+                repaired: false,
             },
         );
         assert!(!search.is_error);
@@ -2010,6 +2022,8 @@ mod tests {
                     arguments: json!({
                         "edits": [{ "path": "note.txt", "old_text": "before", "new_text": "after" }]
                     }),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await

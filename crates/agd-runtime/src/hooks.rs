@@ -1941,6 +1941,8 @@ mod tests {
                         id: "tc_1".into(),
                         name: "bash".into(),
                         arguments: serde_json::json!({"cmd": "git status"}),
+                        malformed: None,
+                        repaired: false,
                     }),
                 ],
                 tool_results: vec![ToolResult {

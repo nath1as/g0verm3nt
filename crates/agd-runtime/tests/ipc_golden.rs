@@ -603,7 +603,7 @@ fn agatho_report() -> agd_proto::AgathoReport {
             turns_completed: 9,
             tool_calls: 57,
             tool_errors: 3,
-            tools: vec![ToolCount { tool: "fs_read".into(), calls: 30, errors: 1 }],
+            tools: vec![ToolCount { tool: "fs_read".into(), calls: 30, errors: 1, malformed: 0, repaired: 0 }],
             edits_attempted: 6,
             edits_applied: 6,
             verify_runs: 5,

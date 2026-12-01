@@ -231,6 +231,8 @@ impl LinearBaseline {
                     id: id.clone(),
                     name: name.clone(),
                     arguments: args_placeholder(args.chars, args.hash),
+                    malformed: None,
+                    repaired: false,
                 }),
             })
             .collect();

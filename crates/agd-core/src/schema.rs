@@ -209,6 +209,24 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: serde_json::Value,
+    /// Set when the model's raw argument text was not a JSON object and could not be repaired.
+    /// `arguments` is then `{}`. The raw text lives only here (and in the live stream), never on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub malformed: Option<MalformedArgs>,
+    /// True when the arguments were reconstructed by a safe, schema-validated repair.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub repaired: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Raw argument text and parse error of a tool call whose arguments were not a JSON object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MalformedArgs {
+    pub raw: String,
+    pub error: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -5,16 +5,17 @@
 //! supports `llama.cpp` `cache_prompt` + `id_slot` pinning, decodes `reasoning_content`
 //! (`ReasoningKind::PlainText`), and accumulates streamed `delta.tool_calls`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
 use futures::StreamExt;
 use agd_core::pricing::UsageReport;
 use agd_core::resolve::PromptPlan;
 use agd_core::schema::{
-    ContentBlock, ImageAttachment, MessageRole, ProviderId, ReasoningBlob, ReasoningKind, ToolCall,
+    ContentBlock, ImageAttachment, MessageRole, ProviderId, ReasoningBlob, ReasoningKind,
 };
 use serde::{Deserialize, Serialize};
+use agd_core::tool_args::{schema_map, tool_call_from_raw};
 use serde_json::{Map, Value, json};
 
 use crate::types::{
@@ -215,7 +216,12 @@ impl ProviderDialect for ChatCompletionsDialect {
             let mut stream = transport.post_stream(req).await?;
 
             let mut parser = SseParser::new();
-            let mut state = ChatStreamState::new(self.inferred_provider(), model, started);
+            let mut state = ChatStreamState::new(
+                self.inferred_provider(),
+                model,
+                started,
+                schema_map(&plan.tools),
+            );
 
             while let Some(chunk_res) = stream.next().await {
                 let chunk = chunk_res?;
@@ -473,11 +479,18 @@ struct ChatStreamState {
     usage: Option<UsageReport>,
     saw_done: bool,
     saw_any_frame: bool,
+    schemas: HashMap<String, Value>,
 }
 
 impl ChatStreamState {
-    fn new(provider: ProviderId, model: &str, started: Instant) -> Self {
+    fn new(
+        provider: ProviderId,
+        model: &str,
+        started: Instant,
+        schemas: HashMap<String, Value>,
+    ) -> Self {
         Self {
+            schemas,
             provider,
             model: model.to_string(),
             started,
@@ -633,21 +646,12 @@ impl ChatStreamState {
             } else {
                 partial.id
             };
-            let arguments = if partial.arguments_buf.trim().is_empty() {
-                json!({})
-            } else {
-                serde_json::from_str(&partial.arguments_buf).map_err(|e| {
-                    ProviderError::Decode(format!(
-                        "invalid streamed tool_call JSON arguments for '{}': {e}",
-                        partial.name
-                    ))
-                })?
-            };
-            let call = ToolCall {
+            let call = tool_call_from_raw(
                 id,
-                name: partial.name,
-                arguments,
-            };
+                partial.name.clone(),
+                &partial.arguments_buf,
+                self.schemas.get(&partial.name),
+            );
             has_tools = true;
             on_event(StreamEvent::ToolUseCompleted { call: call.clone() });
             blocks.push(ContentBlock::ToolUse(call));
@@ -723,6 +727,7 @@ fn parse_chat_usage(usage: &Value, latency_ms: u64) -> UsageReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agd_core::schema::ToolCall;
     use crate::types::MockTransport;
     use agd_core::resolve::SystemBlock;
     use agd_core::schema::{TaintLevel, ToolDef, ToolResult};
@@ -756,6 +761,8 @@ mod tests {
                         id: "tc_1".into(),
                         name: "bash".into(),
                         arguments: json!({"cmd": "ls"}),
+                        malformed: None,
+                        repaired: false,
                     }),
                 ],
             ),
@@ -969,6 +976,8 @@ mod tests {
                 id: "call_a".into(),
                 name: "bash".into(),
                 arguments: json!({"cmd": "pwd"}),
+                malformed: None,
+                repaired: false,
             })
         );
         assert_eq!(
@@ -977,6 +986,8 @@ mod tests {
                 id: "call_b".into(),
                 name: "rg".into(),
                 arguments: json!({"pat": "main"}),
+                malformed: None,
+                repaired: false,
             })
         );
 
@@ -1028,6 +1039,38 @@ mod tests {
             assert_eq!(resp.usage.input_tokens, 100);
             assert_eq!(resp.usage.cached_input_tokens, 200);
             assert_eq!(resp.usage.output_tokens, 10);
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_tool_arguments_become_marked_calls_not_decode_errors() {
+        use crate::types::arg_cases::{CASES, check, tool};
+        for strict in [true, false] {
+            for (raw, repairable) in CASES {
+                let transport = MockTransport::new();
+                let args = serde_json::to_string(raw).unwrap();
+                transport.push_sse_chunks([
+                    format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_a\",\"function\":{{\"name\":\"read_file\",\"arguments\":{args}}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\n"),
+                    "data: [DONE]\n\n".to_string(),
+                ]);
+                let mut plan = plan_for_turns(false);
+                plan.tools = vec![tool(strict)];
+                let dialect = ChatCompletionsDialect::new(ChatCompletionsConfig::synthetic("k"));
+                let resp = dialect
+                    .generate(&transport, "m", &plan, &GenerateOptions::default(), &mut |_| {})
+                    .await
+                    .unwrap();
+                let call = resp
+                    .blocks
+                    .iter()
+                    .find_map(|b| match b {
+                        ContentBlock::ToolUse(c) => Some(c),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(call.id, "call_a");
+                check(call, raw, strict, *repairable);
+            }
         }
     }
 }

@@ -35,7 +35,7 @@ use agg::{
 };
 use baseline::{BaselineInput, LinearBaseline, TOOL_OUTPUT_CAP_CHARS};
 use events::{
-    AssistantMessage, CallPlan, EditResult, Sized, ToolEvent, TurnObserver, TurnStart,
+    ArgsIssue, AssistantMessage, CallPlan, EditResult, Sized, ToolEvent, TurnObserver, TurnStart,
 };
 use store::{MS_PER_DAY, MS_PER_HOUR, SCHEMA_SENTINEL, TelemetryStore, day_key, hour_key};
 
@@ -1117,6 +1117,11 @@ impl Telemetry {
                     omitted_lines: e.omitted_lines as u64,
                     edit,
                     verify_passed: e.verify_passed,
+                    args_issue: match e.args {
+                        ArgsIssue::None => String::new(),
+                        ArgsIssue::Repaired => "repaired".to_string(),
+                        ArgsIssue::Malformed => "malformed".to_string(),
+                    },
                     reread_after_elision: reread,
                     role: if subagent { ROLE_SUBAGENT.to_string() } else { String::new() },
                 }),

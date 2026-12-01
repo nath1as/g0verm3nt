@@ -1,15 +1,16 @@
 //! Anthropic (`/v1/messages`) and Synthetic Anthropic-compatible (`/anthropic/v1/messages`)
 //! streaming HTTP/SSE wire dialect.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
 use futures::StreamExt;
 use agd_core::pricing::UsageReport;
 use agd_core::resolve::PromptPlan;
 use agd_core::schema::{
-    ContentBlock, MessageRole, ProviderId, ReasoningBlob, ReasoningKind, ToolCall,
+    ContentBlock, MessageRole, ProviderId, ReasoningBlob, ReasoningKind,
 };
+use agd_core::tool_args::{schema_map, tool_call_from_raw};
 use serde_json::{Map, Value, json};
 
 use crate::types::{
@@ -324,7 +325,7 @@ impl ProviderDialect for AnthropicDialect {
             let mut stream = transport.post_stream(req).await?;
 
             let mut parser = SseParser::new();
-            let mut state = AnthropicStreamState::new(self.provider_id(), model);
+            let mut state = AnthropicStreamState::new(self.provider_id(), model, schema_map(&plan.tools));
 
             while let Some(chunk_res) = stream.next().await {
                 let chunk = chunk_res?;
@@ -370,11 +371,13 @@ struct AnthropicStreamState {
     stop_reason: Option<StopReason>,
     usage: UsageReport,
     saw_tool_use: bool,
+    schemas: HashMap<String, Value>,
 }
 
 impl AnthropicStreamState {
-    fn new(provider: ProviderId, model: &str) -> Self {
+    fn new(provider: ProviderId, model: &str, schemas: HashMap<String, Value>) -> Self {
         Self {
+            schemas,
             provider,
             model: model.to_string(),
             pending: BTreeMap::new(),
@@ -653,20 +656,19 @@ impl AnthropicStreamState {
                 input_json,
                 initial_input,
             } => {
-                let arguments = if input_json.trim().is_empty() {
-                    initial_input.unwrap_or_else(|| json!({}))
+                // Per the Anthropic streaming spec the accumulated `input_json_delta` text is
+                // authoritative whenever it is non-empty. The `input` in `content_block_start` is
+                // `{}` by spec and only used when no deltas arrived (some compatible providers
+                // send the whole input up front); an empty-object initial input is a no-op.
+                let raw = if input_json.trim().is_empty() {
+                    match initial_input {
+                        None | Some(Value::Null) => String::new(),
+                        Some(v) => v.to_string(),
+                    }
                 } else {
-                    serde_json::from_str(&input_json).map_err(|e| {
-                        ProviderError::Decode(format!(
-                            "invalid JSON arguments for tool_use `{name}`: {e}"
-                        ))
-                    })?
+                    input_json
                 };
-                let call = ToolCall {
-                    id,
-                    name,
-                    arguments,
-                };
+                let call = tool_call_from_raw(id, name.clone(), &raw, self.schemas.get(&name));
                 self.saw_tool_use = true;
                 on_event(StreamEvent::ToolUseCompleted { call: call.clone() });
                 self.blocks.push(ContentBlock::ToolUse(call));
@@ -711,6 +713,7 @@ fn map_anthropic_stop_reason(reason: &str) -> StopReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agd_core::schema::ToolCall;
     use agd_core::resolve::{CachePolicy, MaterializeInput, Resolve};
     use agd_core::schema::{
         AssistantStep, InputSource, ModelId, MountedShardView, Prop, ShardEntry, ShardId,
@@ -1088,5 +1091,80 @@ mod tests {
             }
             other => panic!("expected ContextOverflow, got {other:?}"),
         }
+    }
+
+    fn tool_use_sse(initial: &str, deltas: &[&str]) -> Vec<String> {
+        let mut v = vec![
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n".to_string(),
+            format!("event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read_file\",\"input\":{initial}}}}}\n\n"),
+        ];
+        for d in deltas {
+            let delta = json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":d}});
+            v.push(format!("event: content_block_delta\ndata: {delta}\n\n"));
+        }
+        v.push("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n".to_string());
+        v.push("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":3}}\n\n".to_string());
+        v.push("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string());
+        v
+    }
+
+    async fn anthropic_call(initial: &str, deltas: &[&str], strict: bool) -> ToolCall {
+        let transport = MockTransport::new();
+        transport.push_sse_chunks(tool_use_sse(initial, deltas));
+        let mut plan = sample_plan_with_three_breakpoints();
+        plan.tools = vec![crate::types::arg_cases::tool(strict)];
+        let dialect = AnthropicDialect::new(AnthropicConfig::anthropic("sk-ant-test"));
+        let resp = dialect
+            .generate(&transport, "claude-sonnet-4-6", &plan, &GenerateOptions::default(), &mut |_| {})
+            .await
+            .unwrap();
+        resp.blocks
+            .iter()
+            .find_map(|b| match b {
+                ContentBlock::ToolUse(c) => Some(c.clone()),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn malformed_tool_arguments_become_marked_calls_not_decode_errors() {
+        use crate::types::arg_cases::{CASES, check};
+        for strict in [true, false] {
+            for (raw, repairable) in CASES {
+                // Streamed in two pieces, as a real provider would.
+                let (a, b) = raw.split_at(raw.len() / 2);
+                let call = anthropic_call("{}", &[a, b], strict).await;
+                assert_eq!(call.id, "toolu_1");
+                check(&call, raw, strict, *repairable);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_input_and_delta_combinations_follow_the_streaming_spec() {
+        // Spec shape: `input: {}` then deltas. The deltas are the input.
+        let c = anthropic_call("{}", &["{\"path\":", "\"a\"}"], true).await;
+        assert_eq!(c.arguments, json!({"path":"a"}));
+        // Whole input up front, no deltas: used as is.
+        let c = anthropic_call("{\"path\":\"b\"}", &[], true).await;
+        assert_eq!(c.arguments, json!({"path":"b"}));
+        // Both: deltas are authoritative, the initial input is ignored (not merged, not appended).
+        let c = anthropic_call("{\"path\":\"up-front\"}", &["{\"path\":\"delta\"}"], true).await;
+        assert_eq!(c.arguments, json!({"path":"delta"}));
+        assert!(c.malformed.is_none());
+        // Neither: no arguments.
+        let c = anthropic_call("{}", &[], false).await;
+        assert_eq!(c.arguments, json!({}));
+        assert!(c.malformed.is_none());
+        // Empty-string deltas count as no deltas.
+        let c = anthropic_call("{\"path\":\"c\"}", &["", ""], true).await;
+        assert_eq!(c.arguments, json!({"path":"c"}));
+        // A non-object initial input is malformed, not a decode error.
+        let c = anthropic_call("[1]", &[], false).await;
+        assert!(c.malformed.is_some());
+        // Bad deltas are malformed even when a valid initial input exists (deltas win).
+        let c = anthropic_call("{\"path\":\"up-front\"}", &["{\"path\": /x"], true).await;
+        assert!(c.malformed.is_some());
     }
 }

@@ -199,6 +199,16 @@ pub struct ToolCount {
     pub tool: String,
     pub calls: u64,
     pub errors: u64,
+    /// Calls whose arguments were not a JSON object (answered with an error, not run).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub malformed: u64,
+    /// Calls whose arguments were reconstructed by a safe repair.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub repaired: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Quality proxies (measured).
@@ -212,6 +222,12 @@ pub struct QualitySection {
     pub tool_calls: u64,
     pub tool_errors: u64,
     pub tools: Vec<ToolCount>,
+    /// Tool calls with arguments that were not valid JSON objects (numbers only).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub malformed_tool_calls: u64,
+    /// Tool calls whose arguments a safe repair fixed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub repaired_tool_calls: u64,
     pub edits_attempted: u64,
     pub edits_applied: u64,
     pub edit_drift: u64,

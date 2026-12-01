@@ -4108,6 +4108,8 @@ mod tests {
                     id: "c-read".into(),
                     name: TOOL_FS_READ.into(),
                     arguments: json!({ "path": "src/secret.rs" }),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await
@@ -4133,6 +4135,8 @@ mod tests {
                     id: "c-cred".into(),
                     name: TOOL_FS_READ.into(),
                     arguments: json!({ "path": "~/.ssh/id_rsa" }),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await
@@ -4155,6 +4159,8 @@ mod tests {
                     id: "c-write".into(),
                     name: TOOL_FS_WRITE.into(),
                     arguments: json!({ "path": "notes/out.txt", "content": "hello\nworld\n" }),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await
@@ -4181,6 +4187,8 @@ mod tests {
                     id: "c-bash-ok".into(),
                     name: TOOL_BASH.into(),
                     arguments: json!({ "command": "printf 'dispatched-ok'" }),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await
@@ -4202,6 +4210,8 @@ mod tests {
                     id: "c-bash-rej".into(),
                     name: TOOL_BASH.into(),
                     arguments: json!({ "command": "rm -rf /tmp/nope" }),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await

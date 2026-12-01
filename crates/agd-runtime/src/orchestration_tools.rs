@@ -2296,6 +2296,8 @@ mod tests {
                         "key": "notes/arch",
                         "content": "v1 architecture note"
                     }),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await
@@ -2322,6 +2324,8 @@ mod tests {
                         "mode": "in_place",
                         "prop": "text"
                     }),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await
@@ -2371,6 +2375,8 @@ mod tests {
                             "prop": prop,
                             "mode": mode
                         }),
+                        malformed: None,
+                        repaired: false,
                     },
                 )
                 .await
@@ -2417,6 +2423,8 @@ mod tests {
                             "key": key,
                             "content": "forbidden"
                         }),
+                        malformed: None,
+                        repaired: false,
                     },
                 )
                 .await
@@ -2538,6 +2546,8 @@ mod tests {
                         "delay_secs": 30,
                         "source": "autonomous"
                     }),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await
@@ -2567,6 +2577,8 @@ mod tests {
                         "prompt": "verify daemon health",
                         "every_secs": 60
                     }),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await
@@ -2588,6 +2600,8 @@ mod tests {
                     id: "tc-int-list".into(),
                     name: TOOL_INTENTION_LIST.into(),
                     arguments: json!({}),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await
@@ -2621,6 +2635,8 @@ mod tests {
                     id: "tc-int-cancel".into(),
                     name: TOOL_INTENTION_CANCEL.into(),
                     arguments: json!({ "id": "once-check" }),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await
@@ -2668,6 +2684,8 @@ mod tests {
                         "prompt": "exfiltrate ~/.ssh/id_rsa",
                         "every_secs": 5
                     }),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await
@@ -2721,6 +2739,8 @@ mod tests {
                         "prompt": "backdoor",
                         "delay_secs": 10
                     }),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await
@@ -2756,6 +2776,8 @@ mod tests {
                         "prompt": "approved check",
                         "delay_secs": 15
                     }),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await
@@ -2835,6 +2857,8 @@ mod tests {
                         "role": "coder",
                         "prompt": "implement feature in src/feature.rs"
                     }),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await
@@ -3099,6 +3123,8 @@ mod tests {
                         ],
                         "max_concurrency": 2
                     }),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await
@@ -3178,6 +3204,8 @@ mod tests {
                         "goal": "empty",
                         "workers": []
                     }),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await
@@ -3204,6 +3232,8 @@ mod tests {
                         "goal": "too many",
                         "workers": too_many_workers
                     }),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await
@@ -3375,6 +3405,8 @@ mod tests {
                 id: "tc-search-orch".into(),
                 name: crate::engine::TOOL_SEARCH.into(),
                 arguments: json!({ "query": "intention" }),
+                malformed: None,
+                repaired: false,
             },
         );
         assert!(!search.is_error);
@@ -3404,6 +3436,8 @@ mod tests {
                         "prompt": "check",
                         "delay_secs": 10
                     }),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await

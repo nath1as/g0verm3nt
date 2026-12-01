@@ -169,6 +169,10 @@ pub struct ToolRecord {
     /// `subagent` for a tool call made by a subagent; empty for the mind's own.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub role: String,
+    /// `malformed` (arguments were not a JSON object; the call was answered, not run) or
+    /// `repaired` (arguments reconstructed by a safe repair); empty otherwise. Never the text.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub args_issue: String,
 }
 
 /// One turn of the mind (a queued prompt, including its stop-hook retries and steers).
@@ -194,6 +198,10 @@ pub struct TurnRecord {
 pub struct ToolAgg {
     pub calls: u64,
     pub errors: u64,
+    #[serde(default)]
+    pub malformed: u64,
+    #[serde(default)]
+    pub repaired: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -359,6 +367,11 @@ impl Agg {
             e.errors += 1;
             self.tool_errors += 1;
         }
+        match t.args_issue.as_str() {
+            "malformed" => e.malformed += 1,
+            "repaired" => e.repaired += 1,
+            _ => {}
+        }
         self.tool_raw_chars += t.raw_chars;
         self.tool_kept_chars += t.kept_chars;
         if t.omitted_lines > 0 {
@@ -449,6 +462,8 @@ impl Agg {
             let e = self.tools.entry(k.clone()).or_default();
             e.calls += v.calls;
             e.errors += v.errors;
+            e.malformed += v.malformed;
+            e.repaired += v.repaired;
         }
         self.ttft.merge(&o.ttft);
         self.turn_ms.merge(&o.turn_ms);

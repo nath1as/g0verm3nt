@@ -12,6 +12,7 @@ use agd_providers::router::{CallObservation, CallObserver, CallOutcome, CallerRo
 
 use super::agg::{CallRecord, ToolRecord};
 use super::events::{
+    ArgsIssue,
     AssistantMessage, AssistantPart, CallPlan, EditResult, Sized, ToolEvent, TurnObserver,
     TurnStart,
 };
@@ -124,6 +125,7 @@ fn tool_event(id: &str, name: &str, raw_chars: usize, kept: usize, omitted: usiz
         call_hash: hash,
         edit: None,
         verify_passed: None,
+        args: ArgsIssue::None,
     }
 }
 
@@ -762,7 +764,7 @@ fn records_hold_numbers_and_names_only() {
     for w in AgathoWindow::ALL {
         assert!(!serde_json::to_string(&r.t.report(w)).unwrap().contains("MARKER"));
     }
-    let _ = ToolRecord { ts_ms: 0, turn_id: None, tool: String::new(), ok: true, duration_ms: 0, raw_chars: 0, raw_lines: 0, kept_chars: 0, omitted_lines: 0, edit: None, verify_passed: None, reread_after_elision: false, role: String::new() };
+    let _ = ToolRecord { ts_ms: 0, turn_id: None, tool: String::new(), ok: true, duration_ms: 0, raw_chars: 0, raw_lines: 0, kept_chars: 0, omitted_lines: 0, edit: None, verify_passed: None, reread_after_elision: false, role: String::new(), args_issue: String::new() };
 }
 
 // ----- list prices, price source, subagents, timeouts, repeated reads --------------------
@@ -1104,4 +1106,41 @@ fn the_baseline_caps_a_repeated_read_at_the_tool_output_cap() {
     assert_eq!(baseline_prompt(100_000), baseline_prompt(30_000));
     assert!(baseline_prompt(30_000) > baseline_prompt(10_000) + 4_000);
     assert!(super::baseline::assumptions().iter().any(|a| a == "repeated reads counted in full for the baseline"));
+}
+
+#[test]
+fn malformed_and_repaired_tool_calls_are_counted_per_tool_without_any_text() {
+    let r = rig(fixed_cfg());
+    let m = sonnet();
+    r.t.begin_turn();
+    r.t.turn_started(&TurnStart { user: Sized::new(10, 1), pre_turn: None });
+    plan(&r.t, &m, &[tool_def()], Sized::new(100, 11), None);
+    r.clock.advance(100);
+    r.t.call_finished(&obs(&m, "mind", usage(10, 0, 0, 5), 100, None));
+    let mut bad = tool_event("a", "folder_open", 120, 120, 0, 1);
+    bad.is_error = true;
+    bad.args = ArgsIssue::Malformed;
+    r.t.tool_finished(&bad);
+    let mut bad2 = tool_event("b", "folder_open", 120, 120, 0, 2);
+    bad2.is_error = true;
+    bad2.args = ArgsIssue::Malformed;
+    r.t.tool_finished(&bad2);
+    let mut fixed = tool_event("c", "folder_open", 10, 10, 0, 3);
+    fixed.args = ArgsIssue::Repaired;
+    r.t.tool_finished(&fixed);
+    r.t.tool_finished(&tool_event("d", "fs_read", 10, 10, 0, 4));
+    r.t.end_turn(&TurnOutcome::Completed);
+    r.clock.advance(1_000);
+
+    let rep = r.t.report(AgathoWindow::Hour);
+    assert_eq!((rep.quality.malformed_tool_calls, rep.quality.repaired_tool_calls), (2, 1));
+    let fo = rep.quality.tools.iter().find(|t| t.tool == "folder_open").unwrap();
+    assert_eq!((fo.calls, fo.errors, fo.malformed, fo.repaired), (3, 2, 2, 1));
+    let rd = rep.quality.tools.iter().find(|t| t.tool == "fs_read").unwrap();
+    assert_eq!((rd.malformed, rd.repaired), (0, 0));
+    // Zero counts stay out of the serialised report; the stored rows carry names and numbers only.
+    let json = serde_json::to_string(&rd).unwrap();
+    assert!(!json.contains("malformed") && !json.contains("repaired"));
+    let rows = r.store.scan("raw/tool/", usize::MAX, false).unwrap();
+    assert!(rows.iter().any(|(_, v)| String::from_utf8_lossy(v).contains("\"args_issue\":\"malformed\"")));
 }

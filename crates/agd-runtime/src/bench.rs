@@ -926,6 +926,8 @@ fn run_linear_transcript(scenario: &WorkloadScenario) -> ScenarioMetrics {
                         id: tc.call_id.clone(),
                         name: tc.tool_name.clone(),
                         arguments: tc.arguments.clone(),
+                        malformed: None,
+                        repaired: false,
                     })
                 })
                 .collect();
@@ -1136,6 +1138,8 @@ fn run_linear_subagent(
                     id: format!("{}_tc_{t}", sub.id),
                     name: "bash".into(),
                     arguments: serde_json::json!({"cmd": "check"}),
+                    malformed: None,
+                    repaired: false,
                 })],
                 tool_results: vec![ToolResult {
                     tool_call_id: format!("{}_tc_{t}", sub.id),
@@ -1352,6 +1356,8 @@ fn run_naive_present(scenario: &WorkloadScenario) -> ScenarioMetrics {
                         id: tc.call_id.clone(),
                         name: tc.tool_name.clone(),
                         arguments: tc.arguments.clone(),
+                        malformed: None,
+                        repaired: false,
                     })
                 })
                 .collect();
@@ -1516,6 +1522,8 @@ fn run_naive_subagent(
                     id: format!("{}_naive_tc_{t}", sub.id),
                     name: "bash".into(),
                     arguments: serde_json::json!({"cmd": "test"}),
+                    malformed: None,
+                    repaired: false,
                 })],
                 tool_results: vec![ToolResult {
                     tool_call_id: format!("{}_naive_tc_{t}", sub.id),
@@ -1798,6 +1806,8 @@ fn run_cache_aware_present(scenario: &WorkloadScenario) -> ScenarioMetrics {
                     id: tc.call_id.clone(),
                     name: tc.tool_name.clone(),
                     arguments: tc.arguments.clone(),
+                    malformed: None,
+                    repaired: false,
                 }));
 
                 // Proactive deterministic elision + unchanged_residual receipt before entering Tier 2!
@@ -2038,6 +2048,8 @@ fn run_cache_aware_subagent(
                     id: format!("{}_aex_tc_{t}", sub.id),
                     name: "bash".into(),
                     arguments: serde_json::json!({"cmd": "check"}),
+                    malformed: None,
+                    repaired: false,
                 })],
                 tool_results: vec![ToolResult {
                     tool_call_id: format!("{}_aex_tc_{t}", sub.id),

@@ -26,7 +26,7 @@ use agd_core::backend::{ContinuumBackend, MountRecord, RecallHit, StoredFact};
 use agd_core::edit::TurnDiffTracker;
 use agd_core::elision::{ElisionConfig, elide_tool_output};
 use crate::telemetry::events::{
-    AssistantMessage, AssistantPart, CallPlan, EditResult, Sized, ToolEvent, TurnObserver,
+    ArgsIssue, AssistantMessage, AssistantPart, CallPlan, EditResult, Sized, ToolEvent, TurnObserver,
     TurnStart, fnv1a64,
 };
 use agd_core::policy::{
@@ -1206,6 +1206,30 @@ impl ToolDispatcher {
         }
     }
 
+    /// Error tool result for a call whose arguments were not a JSON object. The raw text shown to
+    /// the model is secret-redacted first and then cut to [`MALFORMED_ECHO_CHARS`] characters.
+    fn malformed_call_outcome(
+        &self,
+        call: &ToolCall,
+        m: &agd_core::schema::MalformedArgs,
+        taint: TaintLevel,
+    ) -> DispatchedToolOutcome {
+        let redacted = self.redactor.redact(&m.raw).text;
+        let mut shown: String = redacted.chars().take(MALFORMED_ECHO_CHARS).collect();
+        if redacted.chars().count() > MALFORMED_ECHO_CHARS {
+            shown.push_str("...");
+        }
+        DispatchedToolOutcome::from_result(ToolResult {
+            tool_call_id: call.id.clone(),
+            content: format!(
+                "arguments for {} were not valid JSON ({}). You sent: {}. Send the call again with a JSON object matching the tool's parameters.",
+                call.name, m.error, shown
+            ),
+            is_error: true,
+            taint,
+        })
+    }
+
     /// Execute a single [`ToolCall`] cleanly, returning `(ToolResult, post_tool_notices, epoch_delta)`.
     #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_call<B: ContinuumBackend>(
@@ -1220,6 +1244,11 @@ impl ToolDispatcher {
         tool_log_seq: &mut u64,
         call: &ToolCall,
     ) -> Result<DispatchedToolOutcome> {
+        // A call whose arguments never parsed is answered, never executed: no policy decision,
+        // approval, receipt or host access.
+        if let Some(m) = &call.malformed {
+            return Ok(self.malformed_call_outcome(call, m, taint));
+        }
         if self.registry.is_unavailable(&call.name) {
             return Ok(unavailable_tool_outcome(&call.id, &call.name, taint));
         }
@@ -1293,7 +1322,11 @@ impl ToolDispatcher {
 
         while idx < tool_calls.len() {
             let parallel_ok =
-                |c: &ToolCall| is_parallel_read_call(c) && !self.registry.is_unavailable(&c.name);
+                |c: &ToolCall| {
+                    c.malformed.is_none()
+                        && is_parallel_read_call(c)
+                        && !self.registry.is_unavailable(&c.name)
+                };
             if tool_calls.len() >= 2 && parallel_ok(&tool_calls[idx]) {
                 let mut end = idx + 1;
                 while end < tool_calls.len() && parallel_ok(&tool_calls[end]) {
@@ -2383,6 +2416,15 @@ struct PreparedParallelCall<'a> {
     receipt: ActionReceipt,
 }
 
+/// Longest stretch of a malformed call's raw argument text echoed back to the model.
+const MALFORMED_ECHO_CHARS: usize = 200;
+
+/// Consecutive all-malformed assistant messages after which a turn is stopped.
+const MAX_MALFORMED_STRIKES: usize = 3;
+
+const MALFORMED_STOP_NOTICE: &str =
+    "the model kept sending tool calls that are not valid JSON; stopped after 3 attempts";
+
 fn unavailable_tool_outcome(call_id: &str, name: &str, taint: TaintLevel) -> DispatchedToolOutcome {
     DispatchedToolOutcome::from_result(ToolResult {
         tool_call_id: call_id.to_string(),
@@ -3039,6 +3081,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
     let mut total_usage = UsageReport::default();
     let mut total_tokens_used: u64 = 0;
     let mut pending_steer: Option<String> = None;
+    let mut malformed_strikes: usize = 0;
     let mut last_effective_taint = TaintLevel::TrustedUser;
     let mut final_text = String::new();
     let started = Instant::now();
@@ -3355,6 +3398,16 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             })
             .collect();
 
+        // The raw text of a malformed call is shown to the model once (redacted, in the error
+        // result) and never stored: the persisted call keeps only the parse error.
+        for block in &mut response.blocks {
+            if let ContentBlock::ToolUse(call) = block
+                && let Some(m) = call.malformed.as_mut()
+            {
+                m.raw.clear();
+            }
+        }
+
         if tool_calls.is_empty() {
             for block in &response.blocks {
                 if let ContentBlock::Text { text } = block
@@ -3371,6 +3424,12 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             });
             current_exchange.outcome = TurnOutcome::Completed;
             break;
+        }
+
+        if tool_calls.iter().all(|c| c.malformed.is_some()) {
+            malformed_strikes += 1;
+        } else {
+            malformed_strikes = 0;
         }
 
         let commit_if_ok = extract_and_strip_commit_if_ok(&mut response.blocks);
@@ -3502,6 +3561,16 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             current_exchange.outcome = TurnOutcome::CancelledBySteer;
             break;
         }
+        if malformed_strikes >= MAX_MALFORMED_STRIKES {
+            if let Some(tx) = &params.event_tx {
+                let _ = tx.send(StreamEvent::TextDelta {
+                    text: MALFORMED_STOP_NOTICE.to_string(),
+                });
+            }
+            final_text = MALFORMED_STOP_NOTICE.to_string();
+            current_exchange.outcome = TurnOutcome::BudgetExhausted;
+            break;
+        }
     }
 
     // Persist completed/cancelled/budgeted StreamExchange to `stream/<seq>`.
@@ -3543,7 +3612,8 @@ fn tool_event(call: &ToolCall, outcome: &DispatchedToolOutcome) -> ToolEvent {
         .raw_stats
         .and_then(|r| r.baseline_full)
         .map(|(chars, hash)| Sized::new(chars, hash));
-    let is_edit = matches!(call.name.as_str(), "fs_edit_hashline" | "fs_write" | "apply_patch");
+    let is_edit = call.malformed.is_none()
+        && matches!(call.name.as_str(), "fs_edit_hashline" | "fs_write" | "apply_patch");
     let edit = is_edit.then(|| {
         if content.contains("external_drift_detected") {
             EditResult::Drift
@@ -3573,6 +3643,13 @@ fn tool_event(call: &ToolCall, outcome: &DispatchedToolOutcome) -> ToolEvent {
         call_hash: fnv1a64(&identity),
         edit,
         verify_passed,
+        args: if call.malformed.is_some() {
+            ArgsIssue::Malformed
+        } else if call.repaired {
+            ArgsIssue::Repaired
+        } else {
+            ArgsIssue::None
+        },
     }
 }
 
@@ -5647,6 +5724,8 @@ mod tests {
                     id: "c_old".into(),
                     name: "rg".into(),
                     arguments: json!({}),
+                    malformed: None,
+                    repaired: false,
                 })],
                 tool_results: vec![ToolResult {
                     tool_call_id: "c_old".into(),
@@ -5823,6 +5902,8 @@ mod tests {
                 id: "tc_search".into(),
                 name: TOOL_SEARCH.into(),
                 arguments: json!({ "query": "preview_edit" }),
+                malformed: None,
+                repaired: false,
             },
         );
         assert!(!search_res.is_error);
@@ -5847,6 +5928,8 @@ mod tests {
                     id: "tc_direct".into(),
                     name: "preview_edit".into(),
                     arguments: json!({ "path": "src/lib.rs" }),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await
@@ -5872,6 +5955,8 @@ mod tests {
                     id: "tc_denied".into(),
                     name: "preview_edit".into(),
                     arguments: json!({ "path": "~/.ssh/id_rsa" }),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await
@@ -5894,6 +5979,8 @@ mod tests {
                     id: "tc_mcp_direct".into(),
                     name: "mcp_ping".into(),
                     arguments: json!({}),
+                    malformed: None,
+                    repaired: false,
                 },
             )
             .await
@@ -5928,21 +6015,29 @@ mod tests {
                         id: "r_superseded".into(),
                         name: "fs_read".into(),
                         arguments: json!({ "path": "src/lib.rs" }),
+                        malformed: None,
+                        repaired: false,
                     }),
                     ContentBlock::ToolUse(ToolCall {
                         id: "r_unchanged".into(),
                         name: "fs_read".into(),
                         arguments: json!({ "path": "src/unchanged.rs" }),
+                        malformed: None,
+                        repaired: false,
                     }),
                     ContentBlock::ToolUse(ToolCall {
                         id: "b_pass".into(),
                         name: "bash".into(),
                         arguments: json!({ "command": "cargo test" }),
+                        malformed: None,
+                        repaired: false,
                     }),
                     ContentBlock::ToolUse(ToolCall {
                         id: "b_fail".into(),
                         name: "bash".into(),
                         arguments: json!({ "command": "cargo check" }),
+                        malformed: None,
+                        repaired: false,
                     }),
                 ],
                 tool_results: vec![
@@ -5992,6 +6087,8 @@ mod tests {
                         id: "e_lib".into(),
                         name: "fs_edit_hashline".into(),
                         arguments: json!({ "path": "src/lib.rs", "edits": [] }),
+                        malformed: None,
+                        repaired: false,
                     })],
                     tool_results: vec![ToolResult {
                         tool_call_id: "e_lib".into(),
@@ -6008,11 +6105,15 @@ mod tests {
                             id: "r_latest".into(),
                             name: "fs_read".into(),
                             arguments: json!({ "path": "src/lib.rs" }),
+                            malformed: None,
+                            repaired: false,
                         }),
                         ContentBlock::ToolUse(ToolCall {
                             id: "b_recent".into(),
                             name: "bash".into(),
                             arguments: json!({ "command": "echo recent" }),
+                            malformed: None,
+                            repaired: false,
                         }),
                     ],
                     tool_results: vec![
@@ -6266,6 +6367,8 @@ mod tests {
                 id: "1".into(),
                 name: "fs_edit_hashline".into(),
                 arguments: json!({ "path": "src/lib.rs" }),
+                malformed: None,
+                repaired: false,
             }],
             &[ToolResult {
                 tool_call_id: "1".into(),
@@ -6281,6 +6384,8 @@ mod tests {
                 id: "2".into(),
                 name: "fs_read".into(),
                 arguments: json!({ "path": "src/lib.rs" }),
+                malformed: None,
+                repaired: false,
             }],
             &[ToolResult {
                 tool_call_id: "2".into(),
@@ -6366,16 +6471,22 @@ mod tests {
                 id: "r1".into(),
                 name: "fs_read".into(),
                 arguments: json!({ "path": "a.rs" }),
+                malformed: None,
+                repaired: false,
             },
             ToolCall {
                 id: "r2".into(),
                 name: "fs_read".into(),
                 arguments: json!({ "path": "b.rs" }),
+                malformed: None,
+                repaired: false,
             },
             ToolCall {
                 id: "w1".into(),
                 name: "fs_write".into(),
                 arguments: json!({ "path": "c.rs", "content": "ok" }),
+                malformed: None,
+                repaired: false,
             },
         ];
 
@@ -6689,5 +6800,275 @@ mod tests {
         assert_eq!(e.raw.chars, "[unchanged_residual] a.rs".len());
         assert_eq!(e.kept_chars, e.raw.chars);
         assert_eq!(e.baseline_full.map(|s| s.chars), Some(5_000));
+    }
+
+    // ---- malformed tool-call arguments ----
+
+    fn sse_raw_tool_calls(calls: &[(&str, &str, &str)]) -> Vec<String> {
+        let mut chunks = vec![
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_raw\",\"model\":\"claude-sonnet-4-6\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":80,\"output_tokens\":0}}}\n\n".to_string(),
+        ];
+        for (idx, (id, name, raw)) in calls.iter().enumerate() {
+            let start = json!({
+                "type": "content_block_start", "index": idx,
+                "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}
+            });
+            chunks.push(format!("event: content_block_start\ndata: {start}\n\n"));
+            let delta = json!({
+                "type": "content_block_delta", "index": idx,
+                "delta": {"type": "input_json_delta", "partial_json": raw}
+            });
+            chunks.push(format!("event: content_block_delta\ndata: {delta}\n\n"));
+            chunks.push(format!(
+                "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{idx}}}\n\n"
+            ));
+        }
+        chunks.push("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":30}}\n\n".to_string());
+        chunks.push("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string());
+        chunks
+    }
+
+    fn folder_open_registry(runs: Arc<AtomicUsize>) -> ToolRegistry {
+        ToolRegistry::new().with_core_tool(
+            CoreToolSpec::new(
+                ToolDef {
+                    name: "folder_open".into(),
+                    description: "Open a folder".into(),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"]
+                    }),
+                },
+                ActionCategory::Read,
+                Arc::new(FnToolExecutor(move |_name, args: Value, _ctx| {
+                    let runs = Arc::clone(&runs);
+                    async move {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        let p = args.get("path").and_then(Value::as_str).unwrap_or("");
+                        Ok(RawToolOutput::ok(format!("opened {p}")))
+                    }
+                })),
+            )
+            .with_target_keys(["path"]),
+        )
+    }
+
+    fn malformed_engine(transport: &Arc<MockTransport>, runs: &Arc<AtomicUsize>) -> TurnEngine {
+        TurnEngine::new(
+            anthropic_router(Arc::clone(transport)),
+            folder_open_registry(Arc::clone(runs)),
+            PolicyConfig::default_personal(),
+            SecretRedactor::new(&["hunter2-secret-value".to_string()]),
+            ElisionConfig::default(),
+        )
+    }
+
+    /// The `input` of every tool_use block and the content of every tool_result in a request.
+    fn wire_tool_blocks(body: &Value) -> (Vec<Value>, Vec<String>) {
+        let (mut uses, mut results) = (Vec::new(), Vec::new());
+        for m in body["messages"].as_array().unwrap() {
+            let Some(parts) = m["content"].as_array() else { continue };
+            for p in parts {
+                match p["type"].as_str() {
+                    Some("tool_use") => uses.push(p["input"].clone()),
+                    Some("tool_result") => results.push(p["content"].to_string()),
+                    _ => {}
+                }
+            }
+        }
+        (uses, results)
+    }
+
+    #[tokio::test]
+    async fn malformed_call_gets_error_result_then_corrected_call_runs() {
+        let transport = Arc::new(MockTransport::new());
+        let raw = "{\"path\": /tmp/x/projB, mode: hunter2-secret-value";
+        transport.push_sse_chunks(sse_raw_tool_calls(&[("c1", "folder_open", raw)]));
+        transport.push_sse_chunks(sse_tool_calls_response(&[(
+            "c2",
+            "folder_open",
+            json!({"path": "/tmp/x/projB"}),
+        )]));
+        transport.push_sse_chunks(sse_text_response("done"));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut engine = malformed_engine(&transport, &runs);
+        let mut backend = InMemoryBackend::new();
+
+        let report = engine
+            .run_turn(&mut backend, TurnRequest::new("sonnet", "open it").with_now_ms(50_000), || None)
+            .await
+            .unwrap();
+
+        assert_eq!(report.outcome, TurnOutcome::Completed);
+        assert_eq!(report.final_text, "done");
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "only the corrected call ran");
+        let steps = &report.exchange.steps;
+        let tr = &steps[0].tool_results[0];
+        assert!(tr.is_error);
+        assert_eq!(tr.tool_call_id, "c1");
+        assert!(
+            tr.content.starts_with("arguments for folder_open were not valid JSON ("),
+            "{}",
+            tr.content
+        );
+        assert!(tr.content.contains("You sent: {\"path\": /tmp/x/projB"));
+        assert!(tr.content.ends_with(
+            "Send the call again with a JSON object matching the tool's parameters."
+        ));
+        // The secret inside the raw text is redacted in what the model sees.
+        assert!(!tr.content.contains("hunter2-secret-value"));
+        assert_eq!(steps[1].tool_results[0].content, "opened /tmp/x/projB");
+
+        // Stored history: empty object, parse error kept, raw text gone.
+        let stored = serde_json::to_string(&report.exchange).unwrap();
+        // The raw text appears only in the (redacted, capped) error result, not in the call.
+        assert_eq!(stored.matches("/tmp/x/projB, mode").count(), 1, "raw text only in the result");
+        assert!(!stored.contains("hunter2-secret-value"));
+        match &steps[0].blocks[0] {
+            ContentBlock::ToolUse(c) => {
+                assert_eq!(c.arguments, json!({}));
+                assert!(c.malformed.as_ref().is_some_and(|m| m.raw.is_empty() && !m.error.is_empty()));
+            }
+            other => panic!("{other:?}"),
+        }
+        let projected =
+            project_exchanges(&[report.exchange.clone()], &WireOptions::new(sonnet_model())).unwrap();
+        validate_wire_messages(&projected).unwrap();
+
+        // Next request: tool_use serialised with `{}`, followed by its error result.
+        let recorded = transport.take_recorded();
+        assert_eq!(recorded.len(), 3);
+        let body2: Value = serde_json::from_slice(&recorded[1].body).unwrap();
+        let (uses, results) = wire_tool_blocks(&body2);
+        assert_eq!(uses, vec![json!({})]);
+        assert_eq!(results.len(), 1);
+        assert!(results[0].contains("were not valid JSON"));
+        assert!(!results[0].contains("hunter2-secret-value"));
+        let uses_only = uses[0].to_string();
+        assert!(!uses_only.contains("projB"));
+    }
+
+    #[tokio::test]
+    async fn mixed_message_runs_the_valid_call_and_answers_the_malformed_one() {
+        let transport = Arc::new(MockTransport::new());
+        transport.push_sse_chunks(sse_raw_tool_calls(&[
+            ("ok1", "folder_open", "{\"path\": \"/a\"}"),
+            ("bad1", "folder_open", "[\"/b\"]"),
+        ]));
+        transport.push_sse_chunks(sse_text_response("done"));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut engine = malformed_engine(&transport, &runs);
+        let mut backend = InMemoryBackend::new();
+        let report = engine
+            .run_turn(&mut backend, TurnRequest::new("sonnet", "go").with_now_ms(50_000), || None)
+            .await
+            .unwrap();
+        assert_eq!(report.outcome, TurnOutcome::Completed);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let trs = &report.exchange.steps[0].tool_results;
+        assert_eq!(trs[0].content, "opened /a");
+        assert!(!trs[0].is_error);
+        assert!(trs[1].is_error);
+        assert!(trs[1].content.contains("expected a JSON object, got an array"));
+        assert_eq!(trs[1].tool_call_id, "bad1");
+        let recorded = transport.take_recorded();
+        let body2: Value = serde_json::from_slice(&recorded[1].body).unwrap();
+        let (uses, results) = wire_tool_blocks(&body2);
+        assert_eq!(uses, vec![json!({"path": "/a"}), json!({})]);
+        assert_eq!(results.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn repairable_call_runs_normally() {
+        let transport = Arc::new(MockTransport::new());
+        transport.push_sse_chunks(sse_raw_tool_calls(&[("c1", "folder_open", "{\"path\": /tmp/x y}")]));
+        transport.push_sse_chunks(sse_text_response("done"));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut engine = malformed_engine(&transport, &runs);
+        let mut backend = InMemoryBackend::new();
+        let report = engine
+            .run_turn(&mut backend, TurnRequest::new("sonnet", "go").with_now_ms(50_000), || None)
+            .await
+            .unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(report.exchange.steps[0].tool_results[0].content, "opened /tmp/x y");
+        match &report.exchange.steps[0].blocks[0] {
+            ContentBlock::ToolUse(c) => assert!(c.repaired && c.malformed.is_none()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn three_all_malformed_messages_stop_the_turn() {
+        let transport = Arc::new(MockTransport::new());
+        for i in 0..3 {
+            transport.push_sse_chunks(sse_raw_tool_calls(&[(&format!("c{i}"), "folder_open", "{\"path\": ")]));
+        }
+        // A fourth response must never be requested.
+        transport.push_sse_chunks(sse_text_response("never"));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut engine = malformed_engine(&transport, &runs);
+        let mut backend = InMemoryBackend::new();
+        let report = engine
+            .run_turn(&mut backend, TurnRequest::new("sonnet", "go").with_now_ms(50_000), || None)
+            .await
+            .unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert_eq!(report.outcome, TurnOutcome::BudgetExhausted);
+        assert_eq!(
+            report.final_text,
+            "the model kept sending tool calls that are not valid JSON; stopped after 3 attempts"
+        );
+        assert_eq!(report.exchange.steps.len(), 3);
+        assert_eq!(transport.take_recorded().len(), 3);
+        let projected =
+            project_exchanges(&[report.exchange.clone()], &WireOptions::new(sonnet_model())).unwrap();
+        validate_wire_messages(&projected).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_valid_message_resets_the_malformed_strike_count() {
+        let transport = Arc::new(MockTransport::new());
+        let bad = |id: &str| sse_raw_tool_calls(&[(id, "folder_open", "nope")]);
+        transport.push_sse_chunks(bad("a"));
+        transport.push_sse_chunks(bad("b"));
+        transport.push_sse_chunks(sse_tool_calls_response(&[("ok", "folder_open", json!({"path": "/z"}))]));
+        transport.push_sse_chunks(bad("c"));
+        transport.push_sse_chunks(bad("d"));
+        transport.push_sse_chunks(sse_text_response("finished"));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut engine = malformed_engine(&transport, &runs);
+        let mut backend = InMemoryBackend::new();
+        let report = engine
+            .run_turn(&mut backend, TurnRequest::new("sonnet", "go").with_now_ms(50_000), || None)
+            .await
+            .unwrap();
+        assert_eq!(report.outcome, TurnOutcome::Completed);
+        assert_eq!(report.final_text, "finished");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn malformed_echo_is_cut_to_200_characters() {
+        let long = format!("{{\"path\": {}", "x".repeat(500));
+        let call = ToolCall {
+            id: "c".into(),
+            name: "folder_open".into(),
+            arguments: json!({}),
+            malformed: Some(agd_core::schema::MalformedArgs { raw: long, error: "boom".into() }),
+            repaired: false,
+        };
+        let d = ToolDispatcher::new(
+            ToolRegistry::new(),
+            PolicyConfig::default_personal(),
+            SecretRedactor::new(&[]),
+            ElisionConfig::default(),
+        );
+        let out = d.malformed_call_outcome(&call, call.malformed.as_ref().unwrap(), TaintLevel::TrustedUser);
+        let shown = out.result.content.split("You sent: ").nth(1).unwrap();
+        let shown = shown.split(". Send the call again").next().unwrap();
+        assert_eq!(shown.chars().count(), 203);
+        assert!(shown.ends_with("..."));
     }
 }

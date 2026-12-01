@@ -7,8 +7,9 @@ use futures::StreamExt;
 use agd_core::pricing::UsageReport;
 use agd_core::resolve::PromptPlan;
 use agd_core::schema::{
-    ContentBlock, MessageRole, ProviderId, ReasoningBlob, ReasoningKind, ToolCall,
+    ContentBlock, MessageRole, ProviderId, ReasoningBlob, ReasoningKind,
 };
+use agd_core::tool_args::{schema_map, tool_call_from_raw};
 use serde_json::{Map, Value, json};
 
 use crate::types::{
@@ -303,7 +304,7 @@ impl ProviderDialect for GeminiDialect {
             let mut stream = transport.post_stream(req).await?;
 
             let mut parser = SseParser::new();
-            let mut state = GeminiStreamState::new(model);
+            let mut state = GeminiStreamState::new(model, schema_map(&plan.tools));
 
             while let Some(chunk_res) = stream.next().await {
                 let chunk = chunk_res?;
@@ -338,11 +339,13 @@ struct GeminiStreamState {
     usage: UsageReport,
     call_counter: usize,
     saw_tool_use: bool,
+    schemas: HashMap<String, Value>,
 }
 
 impl GeminiStreamState {
-    fn new(model: &str) -> Self {
+    fn new(model: &str, schemas: HashMap<String, Value>) -> Self {
         Self {
+            schemas,
             model: model.to_string(),
             active: None,
             blocks: Vec::new(),
@@ -438,7 +441,11 @@ impl GeminiStreamState {
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| ProviderError::Decode("missing name in Gemini functionCall".into()))?
                 .to_string();
-            let arguments = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+            let raw = match fc.get("args") {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Null) | None => String::new(),
+                Some(other) => other.to_string(),
+            };
             let id = fc
                 .get("id")
                 .and_then(|v| v.as_str())
@@ -449,11 +456,7 @@ impl GeminiStreamState {
                     id
                 });
 
-            let call = ToolCall {
-                id,
-                name,
-                arguments,
-            };
+            let call = tool_call_from_raw(id, name.clone(), &raw, self.schemas.get(&name));
             self.saw_tool_use = true;
             on_event(StreamEvent::ToolUseCompleted { call: call.clone() });
             self.blocks.push(ContentBlock::ToolUse(call));
@@ -610,6 +613,7 @@ fn map_gemini_finish_reason(reason: &str, saw_tool_use: bool) -> StopReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agd_core::schema::ToolCall;
     use agd_core::resolve::{CachePolicy, MaterializeInput, Resolve};
     use agd_core::schema::{
         AssistantStep, ImageAttachment, InputSource, ModelId, StreamExchange, TaintLevel,
@@ -928,5 +932,44 @@ mod tests {
                 "thoughtSignature": "sig_fc_only",
             })
         );
+    }
+
+    async fn gemini_call(args: Value, strict: bool) -> ToolCall {
+        use crate::types::arg_cases::tool;
+        let transport = MockTransport::new();
+        let frame = json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"read_file","args":args}}]},"finishReason":"STOP"}]});
+        transport.push_sse_chunks([format!("data: {frame}\n\n")]);
+        let mut plan = base_plan(Vec::new());
+        plan.tools = vec![tool(strict)];
+        let dialect = GeminiDialect::new(GeminiConfig::new("AIza-test"));
+        let resp = dialect
+            .generate(&transport, "gemini-2.5-pro", &plan, &GenerateOptions::default(), &mut |_| {})
+            .await
+            .unwrap();
+        resp.blocks
+            .iter()
+            .find_map(|b| match b {
+                ContentBlock::ToolUse(c) => Some(c.clone()),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn malformed_tool_arguments_become_marked_calls_not_decode_errors() {
+        use crate::types::arg_cases::{CASES, check};
+        for strict in [true, false] {
+            for (raw, repairable) in CASES {
+                let call = gemini_call(Value::String((*raw).to_string()), strict).await;
+                check(&call, raw, strict, *repairable);
+            }
+        }
+        // Real (non-string) values that are not objects.
+        let call = gemini_call(json!(["src/lib.rs"]), true).await;
+        crate::types::arg_cases::check(&call, r#"["src/lib.rs"]"#, true, false);
+        // Absent args and a proper object are untouched.
+        let call = gemini_call(json!({"path":"a"}), true).await;
+        assert_eq!(call.arguments, json!({"path":"a"}));
+        assert!(call.malformed.is_none() && !call.repaired);
     }
 }

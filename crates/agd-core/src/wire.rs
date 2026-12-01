@@ -435,11 +435,15 @@ mod tests {
                         id: "c1".into(),
                         name: "bash".into(),
                         arguments: serde_json::json!({"cmd": "ls"}),
+                        malformed: None,
+                        repaired: false,
                     }),
                     ContentBlock::ToolUse(ToolCall {
                         id: "c2".into(),
                         name: "bash".into(),
                         arguments: serde_json::json!({"cmd": "pwd"}),
+                        malformed: None,
+                        repaired: false,
                     }),
                 ],
                 tool_results: vec![ToolResult {
@@ -499,6 +503,8 @@ mod tests {
                     id: "t1".into(),
                     name: "bash".into(),
                     arguments: serde_json::json!({}),
+                    malformed: None,
+                    repaired: false,
                 })],
                 tool_results: vec![],
                 post_tool_notices: vec![],
@@ -531,6 +537,8 @@ mod tests {
                     id: "valid_id".into(),
                     name: "read".into(),
                     arguments: serde_json::json!({}),
+                    malformed: None,
+                    repaired: false,
                 })],
                 tool_results: vec![ToolResult {
                     tool_call_id: "orphan_id".into(),
@@ -651,6 +659,8 @@ mod tests {
                     id: "call_1".into(),
                     name: "read".into(),
                     arguments: serde_json::json!({}),
+                    malformed: None,
+                    repaired: false,
                 })],
                 tool_results: vec![ToolResult {
                     tool_call_id: "call_1".into(),
@@ -799,6 +809,8 @@ mod tests {
                     id: "expected".into(),
                     name: "bash".into(),
                     arguments: serde_json::json!({}),
+                    malformed: None,
+                    repaired: false,
                 })],
             ),
             WireMessage::new(
@@ -820,6 +832,8 @@ mod tests {
                 id: "open".into(),
                 name: "bash".into(),
                 arguments: serde_json::json!({}),
+                malformed: None,
+                repaired: false,
             })],
         )];
         assert!(validate_wire_messages(&trailing).is_err());

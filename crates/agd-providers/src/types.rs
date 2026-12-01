@@ -597,6 +597,48 @@ pub fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Shared cases for the per-dialect "malformed tool arguments" tests.
+#[cfg(test)]
+pub(crate) mod arg_cases {
+    use agd_core::schema::{ToolCall, ToolDef};
+    use serde_json::json;
+
+    /// `read_file`, with a strict schema (`path` is a required string) or a lax one.
+    pub fn tool(strict: bool) -> ToolDef {
+        ToolDef {
+            name: "read_file".into(),
+            description: "Read".into(),
+            input_schema: if strict {
+                json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]})
+            } else {
+                json!({"type":"object"})
+            },
+        }
+    }
+
+    /// Raw argument text and whether a strict schema lets the safe repair fix it.
+    pub const CASES: &[(&str, bool)] = &[
+        ("not json at all", false),
+        (r#"["src/lib.rs"]"#, false),
+        (r#"{"path":"src/li"#, false),
+        (r#"{"path": src/lib.rs}"#, true),
+    ];
+
+    pub fn check(call: &ToolCall, raw: &str, strict: bool, repairable: bool) {
+        assert_eq!(call.name, "read_file", "{raw}");
+        if strict && repairable {
+            assert_eq!(call.arguments, json!({"path":"src/lib.rs"}), "{raw}");
+            assert!(call.repaired && call.malformed.is_none(), "{raw}");
+        } else {
+            assert_eq!(call.arguments, json!({}), "{raw}");
+            assert!(!call.repaired, "{raw}");
+            let m = call.malformed.as_ref().unwrap_or_else(|| panic!("{raw} not marked"));
+            assert_eq!(m.raw, raw);
+            assert!(!m.error.is_empty());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

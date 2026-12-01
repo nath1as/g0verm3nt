@@ -134,6 +134,20 @@ pub struct ToolEvent {
     pub edit: Option<EditResult>,
     /// `Some(passed)` when the call ran a `verify_cmd`.
     pub verify_passed: Option<bool>,
+    /// What was wrong with the call's arguments, if anything.
+    pub args: ArgsIssue,
+}
+
+/// State of a tool call's arguments as the model sent them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArgsIssue {
+    /// Valid JSON object as sent.
+    #[default]
+    None,
+    /// Reconstructed by a safe repair.
+    Repaired,
+    /// Not a JSON object and not repairable; the call was answered, not run.
+    Malformed,
 }
 
 /// Receives what happens during the mind's turns. Called inline by the engine, so it must be

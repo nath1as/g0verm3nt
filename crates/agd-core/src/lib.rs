@@ -16,12 +16,13 @@ pub mod pricing;
 pub mod redact;
 pub mod resolve;
 pub mod schema;
+pub mod tool_args;
 pub mod wire;
 
 pub use backend::{ContinuumBackend, InMemoryBackend};
 pub use schema::{
     ActionReceipt, AssistantStep, AttentionLane, ContentBlock, CoreError, FocusPin, HookConfig,
-    HookEvent, HookVerdict, ImageAttachment, InputSource, MessageRole, ModelId, MountedShardView,
+    HookEvent, HookVerdict, ImageAttachment, InputSource, MalformedArgs, MessageRole, ModelId, MountedShardView,
     ObservedFile, Prop, ProviderId, ReasoningBlob, ReasoningKind, ReceiptStatus, ShardEntry,
     ShardId, StreamExchange, TaintLevel, ToolCall, ToolDef, ToolResult, TurnOutcome,
 };

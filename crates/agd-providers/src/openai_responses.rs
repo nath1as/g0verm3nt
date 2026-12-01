@@ -4,15 +4,17 @@
 //! execution, encrypted reasoning round-tripping (`reasoning.encrypted_content`),
 //! and SSE incremental decoding.
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use futures::StreamExt;
 use agd_core::pricing::UsageReport;
 use agd_core::resolve::PromptPlan;
 use agd_core::schema::{
-    ContentBlock, MessageRole, ProviderId, ReasoningBlob, ReasoningKind, ToolCall,
+    ContentBlock, MessageRole, ProviderId, ReasoningBlob, ReasoningKind,
 };
 use serde::{Deserialize, Serialize};
+use agd_core::tool_args::{schema_map, tool_call_from_raw};
 use serde_json::{Map, Value, json};
 
 use crate::types::{
@@ -184,7 +186,7 @@ impl ProviderDialect for OpenAiResponsesDialect {
             let mut stream = transport.post_stream(req).await?;
 
             let mut parser = SseParser::new();
-            let mut state = ResponsesStreamState::new(model, started);
+            let mut state = ResponsesStreamState::new(model, started, schema_map(&plan.tools));
 
             while let Some(chunk_res) = stream.next().await {
                 let chunk = chunk_res?;
@@ -406,11 +408,13 @@ struct ResponsesStreamState {
     saw_refusal: bool,
     saw_any_event: bool,
     finished_emitted: bool,
+    schemas: HashMap<String, Value>,
 }
 
 impl ResponsesStreamState {
-    fn new(model: &str, started: Instant) -> Self {
+    fn new(model: &str, started: Instant, schemas: HashMap<String, Value>) -> Self {
         Self {
+            schemas,
             model: model.to_string(),
             started,
             blocks: Vec::new(),
@@ -611,26 +615,12 @@ impl ResponsesStreamState {
                         ProviderError::Decode("OpenAI function_call item missing name".into())
                     })?
                     .to_string();
-                let arguments = match item.get("arguments") {
-                    Some(Value::String(s)) => {
-                        if s.trim().is_empty() {
-                            json!({})
-                        } else {
-                            serde_json::from_str(s).map_err(|e| {
-                                ProviderError::Decode(format!(
-                                    "invalid function_call arguments JSON for '{name}': {e}"
-                                ))
-                            })?
-                        }
-                    }
-                    Some(Value::Null) | None => json!({}),
-                    Some(other) => other.clone(),
+                let raw = match item.get("arguments") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Null) | None => String::new(),
+                    Some(other) => other.to_string(),
                 };
-                let call = ToolCall {
-                    id,
-                    name,
-                    arguments,
-                };
+                let call = tool_call_from_raw(id, name.clone(), &raw, self.schemas.get(&name));
                 on_event(StreamEvent::ToolUseCompleted { call: call.clone() });
                 self.blocks.push(ContentBlock::ToolUse(call));
             }
@@ -745,6 +735,7 @@ fn derive_stop_reason(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agd_core::schema::ToolCall;
     use crate::types::MockTransport;
     use agd_core::resolve::SystemBlock;
     use agd_core::schema::{ImageAttachment, TaintLevel, ToolDef, ToolResult};
@@ -809,6 +800,8 @@ mod tests {
                             id: "call_1".into(),
                             name: "bash".into(),
                             arguments: json!({"cmd": "ls"}),
+                            malformed: None,
+                            repaired: false,
                         }),
                     ],
                 ),
@@ -979,6 +972,8 @@ mod tests {
                 id: "call_42".into(),
                 name: "bash".into(),
                 arguments: json!({"cmd": "pwd"}),
+                malformed: None,
+                repaired: false,
             })
         );
 
@@ -1033,5 +1028,37 @@ mod tests {
             e,
             StreamEvent::Usage { usage } if usage.input_tokens == 120_000 && usage.cached_input_tokens == 20_000
         )));
+    }
+
+    #[tokio::test]
+    async fn malformed_tool_arguments_become_marked_calls_not_decode_errors() {
+        use crate::types::arg_cases::{CASES, check, tool};
+        for strict in [true, false] {
+            for (raw, repairable) in CASES {
+                let transport = MockTransport::new();
+                let item = json!({"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","call_id":"call_42","name":"read_file","arguments":raw}});
+                transport.push_sse_chunks([
+                    format!("event: response.output_item.done\ndata: {item}\n\n"),
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n".to_string(),
+                ]);
+                let mut plan = sample_plan();
+                plan.tools = vec![tool(strict)];
+                let dialect = OpenAiResponsesDialect::new(OpenAiResponsesConfig::new("sk"));
+                let resp = dialect
+                    .generate(&transport, "gpt-5", &plan, &GenerateOptions::default(), &mut |_| {})
+                    .await
+                    .unwrap();
+                let call = resp
+                    .blocks
+                    .iter()
+                    .find_map(|b| match b {
+                        ContentBlock::ToolUse(c) => Some(c),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(call.id, "call_42");
+                check(call, raw, strict, *repairable);
+            }
+        }
     }
 }

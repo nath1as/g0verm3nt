@@ -318,8 +318,12 @@ impl Telemetry {
                     tool: tool.clone(),
                     calls: t.calls,
                     errors: t.errors,
+                    malformed: t.malformed,
+                    repaired: t.repaired,
                 })
                 .collect(),
+            malformed_tool_calls: a.tools.values().map(|t| t.malformed).sum(),
+            repaired_tool_calls: a.tools.values().map(|t| t.repaired).sum(),
             edits_attempted: a.edits,
             edits_applied: a.edits_applied,
             edit_drift: a.edit_drift,

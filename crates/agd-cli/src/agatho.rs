@@ -246,7 +246,7 @@ pub fn render_agatho(r: &AgathoReport) -> String {
         format!("  re-read after trim    {}", ratio(x.rereads_after_elision, x.elided_outputs)),
         format!("  overflow recoveries   {}", x.overflow_recoveries),
     ];
-    let quality_col = vec![
+    let mut quality_col = vec![
         "QUALITY SIGNALS".to_string(),
         format!("  turns completed      {}", ratio(q.turns_completed, q.turns)),
         format!("  tool errors          {}", ratio(q.tool_errors, q.tool_calls)),
@@ -254,6 +254,14 @@ pub fn render_agatho(r: &AgathoReport) -> String {
         format!("  verify passed        {}", ratio(q.verify_passed, q.verify_runs)),
         format!("  interventions        {}", q.interventions),
     ];
+    if q.malformed_tool_calls > 0 || q.repaired_tool_calls > 0 {
+        let repaired = if q.repaired_tool_calls > 0 {
+            format!(" ({} repaired)", q.repaired_tool_calls)
+        } else {
+            String::new()
+        };
+        quality_col.push(format!("  malformed tool calls {}{repaired}", q.malformed_tool_calls));
+    }
     out.push_str(&two_cols(&ctx_col, &quality_col, 40));
     out.push('\n');
 
