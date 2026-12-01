@@ -1,0 +1,14 @@
+{
+  "res": "exec",
+  "exit_code": 0,
+  "stdout": {
+    "utf8": "ok\n"
+  },
+  "stderr": {
+    "base64": "//4="
+  },
+  "truncated": false,
+  "timed_out": false,
+  "cancelled": false,
+  "pgid": 4242
+}

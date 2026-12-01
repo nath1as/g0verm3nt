@@ -56,6 +56,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "agd-effector"
+version = "0.1.0"
+dependencies = [
+ "agd-proto",
+ "blake3",
+ "libc",
+ "thiserror",
+ "tokio",
+ "walkdir",
+]
+
+[[package]]
 name = "agd-proto"
 version = "0.1.0"
 dependencies = [
@@ -84,6 +96,7 @@ dependencies = [
  "agd-aex",
  "agd-client",
  "agd-core",
+ "agd-effector",
  "agd-proto",
  "agd-providers",
  "blake3",

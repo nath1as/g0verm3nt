@@ -1,0 +1,28 @@
+{
+  "op": "exec",
+  "argv": [
+    "cargo",
+    "test"
+  ],
+  "cwd": "/w",
+  "stdin": {
+    "utf8": "in"
+  },
+  "env": [
+    [
+      "RUST_LOG",
+      "debug"
+    ]
+  ],
+  "timeout_ms": 60000,
+  "max_output_bytes": 1048576,
+  "sandbox": "worktree_rw_net_disabled",
+  "sandbox_opts": {
+    "worktree_dir": "/w",
+    "home_dir": "/home/u",
+    "exempt_credential_paths": [
+      "/home/u/.kube"
+    ]
+  },
+  "approval": null
+}

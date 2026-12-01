@@ -1,0 +1,4 @@
+{
+  "op": "fs_stat",
+  "path": "/w/a.rs"
+}

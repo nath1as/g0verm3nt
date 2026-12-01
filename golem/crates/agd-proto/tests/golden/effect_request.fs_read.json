@@ -1,0 +1,6 @@
+{
+  "op": "fs_read",
+  "path": "/w/a.rs",
+  "max_bytes": 65536,
+  "if_hash_differs": "ab12"
+}

@@ -1,0 +1,10 @@
+{
+  "res": "read",
+  "content": {
+    "utf8": "hello"
+  },
+  "hash": "ab12",
+  "size": 5,
+  "mtime_ns": 1700000000123456789,
+  "truncated": false
+}

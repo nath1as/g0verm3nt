@@ -1,0 +1,6 @@
+{
+  "op": "search",
+  "dir": "/w",
+  "pattern": "needle",
+  "max_matches": 50
+}

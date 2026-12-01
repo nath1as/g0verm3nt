@@ -1,0 +1,10 @@
+{
+  "op": "fs_write",
+  "path": "/w/b.bin",
+  "content": {
+    "base64": "//4AgA=="
+  },
+  "create_dirs": false,
+  "expect": "absent",
+  "approval": null
+}

@@ -1,0 +1,7 @@
+{
+  "bwrap_path": "/usr/bin/bwrap",
+  "bwrap_available": true,
+  "bwrap_error": null,
+  "landlock_lsm_enabled": true,
+  "landlock_abi": 4
+}

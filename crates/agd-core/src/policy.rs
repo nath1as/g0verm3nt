@@ -90,57 +90,7 @@ impl<'de> Deserialize<'de> for Principal {
     }
 }
 
-/// Linux sandbox profile enforced by `agd-runtime` (`bwrap`/Landlock).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum SandboxProfile {
-    ReadOnly,
-    WorktreeRwNetDisabled,
-    NetDisabled,
-    HostFull,
-}
-
-impl SandboxProfile {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::ReadOnly => "read_only",
-            Self::WorktreeRwNetDisabled => "worktree_rw_net_disabled",
-            Self::NetDisabled => "net_disabled",
-            Self::HostFull => "host_full",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Result<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "read_only" | "readonly" | "read-only" => Ok(Self::ReadOnly),
-            "worktree_rw_net_disabled" | "worktree-rw-net-disabled" | "worktree_rw"
-            | "worktree-rw" => Ok(Self::WorktreeRwNetDisabled),
-            "net_disabled" | "net-disabled" => Ok(Self::NetDisabled),
-            "host_full" | "host-full" => Ok(Self::HostFull),
-            other => Err(CoreError::InvalidPolicy(format!(
-                "unknown sandbox profile '{other}'"
-            ))),
-        }
-    }
-}
-
-impl fmt::Display for SandboxProfile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl Serialize for SandboxProfile {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for SandboxProfile {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
-    }
-}
+pub use agd_proto::SandboxProfile;
 
 pub use agd_proto::ActionCategory;
 

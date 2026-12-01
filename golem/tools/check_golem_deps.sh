@@ -32,4 +32,4 @@ if [ -n "$outside" ]; then
     printf '  %s\n' "$outside" >&2
     exit 1
 fi
-echo "ok: golem depends only on agd-proto/agd-client and is self-contained"
+echo "ok: golem depends only on its own workspace crates (agd-proto, agd-client, agd-effector) and is self-contained"

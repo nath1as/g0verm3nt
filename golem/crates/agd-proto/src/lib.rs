@@ -4,6 +4,7 @@
 //! Leaf crate holding the `agathodaemon` wire types and frame codec. Depends on no
 //! other workspace crate so clients, gateways, and the daemon can share it.
 
+pub mod effect;
 pub mod error;
 pub mod ipc;
 pub mod policy;
@@ -11,6 +12,7 @@ pub mod scheduler;
 pub mod schema;
 pub mod usage;
 
+pub use effect::{SandboxCapabilities, SandboxProfile};
 pub use error::ProtoError;
 pub use ipc::*;
 pub use policy::ActionCategory;

@@ -1,0 +1,8 @@
+{
+  "res": "stat",
+  "exists": true,
+  "kind": "file",
+  "size": 12,
+  "mtime_ns": 1700000000123456789,
+  "is_symlink": false
+}

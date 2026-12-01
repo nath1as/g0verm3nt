@@ -1,0 +1,12 @@
+{
+  "op": "fs_write",
+  "path": "/w/a.rs",
+  "content": {
+    "utf8": "fn main() {}\n"
+  },
+  "create_dirs": true,
+  "expect": {
+    "hash": "ab12"
+  },
+  "approval": "appr-1"
+}

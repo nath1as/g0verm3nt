@@ -1,0 +1,17 @@
+{
+  "host_id": "0123456789abcdef0123456789abcdef",
+  "os": "linux",
+  "arch": "x86_64",
+  "home": "/home/u",
+  "workspace_root": "/home/u/proj",
+  "temp_dir": "/tmp",
+  "sandbox": {
+    "bwrap_path": "/usr/bin/bwrap",
+    "bwrap_available": true,
+    "bwrap_error": null,
+    "landlock_lsm_enabled": true,
+    "landlock_abi": 4
+  },
+  "has_git": true,
+  "has_rg": false
+}

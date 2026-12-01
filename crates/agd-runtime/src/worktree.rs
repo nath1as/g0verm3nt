@@ -1,18 +1,19 @@
 //! Live `rg` + `git` disk search, dirty-aware git worktrees (`git diff --binary HEAD`),
 //! optional CoW `target/` pre-seeding, and a serialized 3-way `git merge-tree` gate.
 
-use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
 use agd_core::policy::is_credential_path;
 use agd_core::schema::AttentionLane;
+pub use agd_effector::{
+    SearchMatch, SearchOutput, fallback_walkdir_search, find_executable_in_path, live_search,
+};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Mutex;
-use walkdir::{DirEntry, WalkDir};
 
 /// Unified error type for `agd-runtime::worktree`.
 #[derive(Debug, Error)]
@@ -27,25 +28,17 @@ pub enum WorktreeError {
     Io(#[from] std::io::Error),
 }
 
+impl From<agd_effector::SearchError> for WorktreeError {
+    fn from(err: agd_effector::SearchError) -> Self {
+        match err {
+            agd_effector::SearchError::InvalidInput(m) => Self::InvalidInput(m),
+            agd_effector::SearchError::Search { cmd, stderr } => Self::Search { cmd, stderr },
+            agd_effector::SearchError::Io(e) => Self::Io(e),
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, WorktreeError>;
-
-/// Single match returned by [`live_search`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SearchMatch {
-    pub path: PathBuf,
-    pub line_number: usize,
-    pub line: String,
-}
-
-/// Output returned by [`live_search`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SearchOutput {
-    pub matches: Vec<SearchMatch>,
-    pub truncated: bool,
-    pub used_ripgrep: bool,
-}
-
-/// Resolves the git repository top-level root for `dir`.
 pub async fn git_repo_root(dir: &Path) -> Result<PathBuf> {
     let raw = run_git_stdout(dir, &["rev-parse", "--show-toplevel"]).await?;
     let trimmed = raw.trim_end_matches(['\r', '\n']);
@@ -80,180 +73,6 @@ pub async fn git_common_dir_id(dir: &Path) -> Result<String> {
     let hash = blake3::hash(canonical.as_os_str().as_encoded_bytes());
     Ok(hash.to_hex().to_string())
 }
-
-/// Searches live files under `dir` using `rg` when available on `PATH`, falling back
-/// to pure-Rust `walkdir` traversal when `rg` is absent.
-pub async fn live_search(dir: &Path, pattern: &str, max_matches: usize) -> Result<SearchOutput> {
-    if pattern.is_empty() {
-        return Err(WorktreeError::InvalidInput(
-            "search pattern must not be empty".to_string(),
-        ));
-    }
-    if max_matches == 0 {
-        return Ok(SearchOutput {
-            matches: Vec::new(),
-            truncated: false,
-            used_ripgrep: false,
-        });
-    }
-
-    if let Some(rg_path) = find_executable_in_path("rg") {
-        return search_with_rg(&rg_path, dir, pattern, max_matches).await;
-    }
-
-    let dir_owned = dir.to_path_buf();
-    let pattern_owned = pattern.to_string();
-    tokio::task::spawn_blocking(move || fallback_walkdir_search(&dir_owned, &pattern_owned, max_matches))
-        .await
-        .map_err(|err| WorktreeError::Io(std::io::Error::other(err)))?
-}
-
-async fn search_with_rg(
-    rg_path: &Path,
-    dir: &Path,
-    pattern: &str,
-    max_matches: usize,
-) -> Result<SearchOutput> {
-    let max_count_str = max_matches.to_string();
-    let out = Command::new(rg_path)
-        .current_dir(dir)
-        .args([
-            "--line-number",
-            "--no-heading",
-            "--color=never",
-            "--with-filename",
-            "--max-count",
-            &max_count_str,
-            "--",
-            pattern,
-            ".",
-        ])
-        .output()
-        .await?;
-
-    match out.status.code() {
-        Some(0) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let mut matches = Vec::new();
-            let mut truncated = false;
-            for raw_line in stdout.lines() {
-                let mut parts = raw_line.splitn(3, ':');
-                let (Some(raw_path), Some(raw_lno), Some(text)) =
-                    (parts.next(), parts.next(), parts.next())
-                else {
-                    continue;
-                };
-                let Ok(line_number) = raw_lno.parse::<usize>() else {
-                    continue;
-                };
-                if matches.len() >= max_matches {
-                    truncated = true;
-                    break;
-                }
-                let clean_path = raw_path.strip_prefix("./").unwrap_or(raw_path);
-                matches.push(SearchMatch {
-                    path: PathBuf::from(clean_path),
-                    line_number,
-                    line: text.to_string(),
-                });
-            }
-            Ok(SearchOutput {
-                matches,
-                truncated,
-                used_ripgrep: true,
-            })
-        }
-        Some(1) => Ok(SearchOutput {
-            matches: Vec::new(),
-            truncated: false,
-            used_ripgrep: true,
-        }),
-        _ => Err(WorktreeError::Search {
-            cmd: "rg".to_string(),
-            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        }),
-    }
-}
-
-/// Pure-Rust `walkdir` search fallback used when `rg` is not installed.
-pub fn fallback_walkdir_search(
-    dir: &Path,
-    pattern: &str,
-    max_matches: usize,
-) -> Result<SearchOutput> {
-    if pattern.is_empty() {
-        return Err(WorktreeError::InvalidInput(
-            "search pattern must not be empty".to_string(),
-        ));
-    }
-    if max_matches == 0 {
-        return Ok(SearchOutput {
-            matches: Vec::new(),
-            truncated: false,
-            used_ripgrep: false,
-        });
-    }
-
-    let mut matches = Vec::new();
-    let mut truncated = false;
-
-    let walker = WalkDir::new(dir)
-        .sort_by_file_name()
-        .into_iter()
-        .filter_entry(|entry| !is_ignored_search_entry(entry));
-
-    'walk: for entry_res in walker {
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(entry.path()) else {
-            continue;
-        };
-        // Skip binary files quickly.
-        let probe_len = bytes.len().min(8192);
-        if bytes[..probe_len].contains(&0) {
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
-        let rel = entry
-            .path()
-            .strip_prefix(dir)
-            .unwrap_or(entry.path())
-            .to_path_buf();
-
-        for (idx, line) in text.lines().enumerate() {
-            if line.contains(pattern) {
-                if matches.len() >= max_matches {
-                    truncated = true;
-                    break 'walk;
-                }
-                matches.push(SearchMatch {
-                    path: rel.clone(),
-                    line_number: idx + 1,
-                    line: line.to_string(),
-                });
-            }
-        }
-    }
-
-    Ok(SearchOutput {
-        matches,
-        truncated,
-        used_ripgrep: false,
-    })
-}
-
-fn is_ignored_search_entry(entry: &DirEntry) -> bool {
-    entry.depth() > 0 && entry.file_name() == OsStr::new(".git")
-}
-
-/// Metadata tracking an isolated, dirty-initialized git worktree for a subagent/worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirtyWorktree {
     pub worker_id: String,
@@ -691,21 +510,6 @@ async fn run_git_env_bytes(
     }
 }
 
-fn find_executable_in_path(binary: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary);
-        if let Ok(meta) = std::fs::metadata(&candidate)
-            && meta.is_file()
-            && (meta.permissions().mode() & 0o111 != 0)
-        {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -922,30 +726,5 @@ mod tests {
         );
 
         mgr.cleanup_worktree(&wt).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn live_search_and_walkdir_fallback_find_expected_matches() {
-        let tmp = tempfile::tempdir().unwrap();
-        tokio::fs::create_dir_all(tmp.path().join(".git"))
-            .await
-            .unwrap();
-        tokio::fs::write(tmp.path().join(".git/ignored.txt"), "needle\n")
-            .await
-            .unwrap();
-        tokio::fs::write(tmp.path().join("src.rs"), "fn alpha() {}\nfn needle() {}\n")
-            .await
-            .unwrap();
-
-        let live = live_search(tmp.path(), "needle", 10).await.unwrap();
-        assert_eq!(live.matches.len(), 1);
-        assert_eq!(live.matches[0].path, PathBuf::from("src.rs"));
-        assert_eq!(live.matches[0].line_number, 2);
-
-        let fallback = fallback_walkdir_search(tmp.path(), "needle", 10).unwrap();
-        assert!(!fallback.used_ripgrep);
-        assert_eq!(fallback.matches.len(), 1);
-        assert_eq!(fallback.matches[0].path, PathBuf::from("src.rs"));
-        assert_eq!(fallback.matches[0].line_number, 2);
     }
 }

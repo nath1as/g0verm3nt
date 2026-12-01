@@ -1,0 +1,17 @@
+[package]
+name = "agd-effector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host effects (files, search, sandboxed commands) shared by the daemon and golem"
+
+[dependencies]
+agd-proto.workspace = true
+blake3.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

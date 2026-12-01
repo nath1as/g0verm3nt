@@ -1,0 +1,12 @@
+{
+  "res": "search",
+  "matches": [
+    {
+      "path": "src.rs",
+      "line_number": 2,
+      "line": "fn needle() {}"
+    }
+  ],
+  "truncated": false,
+  "used_ripgrep": true
+}
