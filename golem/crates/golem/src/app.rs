@@ -1,0 +1,1613 @@
+//! The interface core: [`App`] state and a pure update function.
+//!
+//! Nothing here does I/O or reads a clock: a key, a paste or a daemon event goes in (with the
+//! time as an argument), state changes, and a list of [`Action`]s comes out for the session
+//! loop to carry out. The key tables are in [`crate::keymap`]; drawing is in [`crate::view`].
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use agd_proto::{
+    ActionCategory, CAPABILITY_TRANSCRIPT_V1, DaemonStatusSnapshot, NoticeKind, PendingApproval,
+    SequencedTurnEvent, StreamSnapshotData, SubmitQueueMode, TaintLevel, TurnEventKind,
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use crate::commands;
+use crate::guard::{self, Question};
+use crate::input::InputBuf;
+use crate::keymap::{self, Act, Key, Lookup, Scope};
+use crate::transcript::Transcript;
+use crate::tui::{MountedShardBadge, SecretEntry, UserAction};
+
+/// Approval keys are ignored for this long after a box appears or changes.
+pub const APPROVAL_GUARD: Duration = Duration::from_millis(400);
+/// How long a one-line result or error stays on the message line.
+pub const MESSAGE_TTL: Duration = Duration::from_secs(5);
+/// Window for the second Ctrl-C.
+pub const CTRL_C_WINDOW: Duration = Duration::from_secs(1);
+const HISTORY_MAX: usize = 200;
+/// The approval box shows this many wrapped lines of the command before it says "truncated".
+pub const BOX_SUBJECT_LINES: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Insert,
+    Normal,
+    Command,
+    Search,
+    Secret,
+}
+
+impl Mode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Insert => "INSERT",
+            Mode::Normal => "NORMAL",
+            Mode::Command => "COMMAND",
+            Mode::Search => "SEARCH",
+            Mode::Secret => "SECRET",
+        }
+    }
+}
+
+/// What the session loop must do after an update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// A request for the daemon or the loop.
+    User(UserAction),
+    /// Put this text on the clipboard (OSC 52).
+    Copy(String),
+}
+
+/// A question waiting for the user: a daemon approval or this machine's own guard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Approval {
+    pub id: String,
+    /// What is being done, for example `run command`.
+    pub operation: String,
+    /// The command or path, already sanitised.
+    pub subject: String,
+    pub why: String,
+    pub taint: TaintLevel,
+    /// Whether `A` (always) is offered.
+    pub can_always: bool,
+    /// From golem's own guard (answered locally) rather than the daemon.
+    pub guard: bool,
+}
+
+fn category_text(c: ActionCategory) -> &'static str {
+    match c {
+        ActionCategory::Read => "read",
+        ActionCategory::WorktreeEdit => "edit files in the worktree",
+        ActionCategory::WorktreeTest => "run tests",
+        ActionCategory::HostShell => "run command",
+        ActionCategory::NetworkEgress => "use the network",
+        ActionCategory::CredentialPath => "access a credential path",
+        ActionCategory::CoreProtected => "change protected files",
+        ActionCategory::DesktopInput => "control the desktop",
+        ActionCategory::IntentionSet => "schedule an intention",
+        ActionCategory::McpDiscovery => "discover tools",
+        ActionCategory::Other => "perform an action",
+    }
+}
+
+impl Approval {
+    pub fn from_daemon(p: &PendingApproval) -> Self {
+        Self {
+            id: p.id.clone(),
+            operation: category_text(p.category).to_string(),
+            subject: guard::sanitize(&p.target),
+            why: guard::sanitize(&p.reason),
+            taint: p.taint,
+            can_always: false,
+            guard: false,
+        }
+    }
+
+    pub fn from_guard(id: String, q: &Question) -> Self {
+        Self {
+            id,
+            operation: guard::sanitize(&q.operation),
+            subject: guard::sanitize(&q.subject),
+            why: guard::sanitize(&q.why),
+            taint: TaintLevel::TrustedUser,
+            can_always: q.always.is_some(),
+            guard: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Overlay {
+    Help,
+    /// Pending approvals, queues and shards, optionally filtered.
+    Inspector(Option<String>),
+    /// One approval's command in full.
+    Approval(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct Message {
+    pub text: String,
+    pub error: bool,
+    pub expires: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingKind {
+    Start,
+    Steer,
+    FollowUp,
+}
+
+/// A prompt this golem sent that the daemon has not yet taken into the transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pending {
+    pub kind: PendingKind,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Ambient {
+    pub model: Option<String>,
+    pub taint: Option<TaintLevel>,
+    pub kv_pct: f64,
+    pub billed_usd: f64,
+    pub workers: usize,
+    pub mounted_shards: Vec<MountedShardBadge>,
+    pub queued_follow_ups: usize,
+}
+
+/// Where this session is connected and working, for the welcome block and the status line.
+#[derive(Debug, Clone, Default)]
+pub struct ConnInfo {
+    /// `local socket ~/.run/...` or `hosted`.
+    pub target: String,
+    /// Short label for the status line (`local`, `hosted`).
+    pub short: String,
+    pub workspace: String,
+    pub version: String,
+}
+
+/// One entry of the command menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuEntry {
+    /// The command line this entry completes to (with its trailing space when it takes an
+    /// argument).
+    pub fill: String,
+    /// What the menu shows.
+    pub label: String,
+    pub summary: String,
+    /// The command name or argument itself, to tell "exactly typed" from "completed".
+    pub name: String,
+    /// Selecting it runs the command (it takes no argument).
+    pub runs: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchState {
+    pub query: String,
+    pub matches: Vec<(usize, usize)>,
+    pub cur: Option<usize>,
+}
+
+/// Something the next draw must bring into view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reveal {
+    Selected,
+    Match { entry: usize, nth: usize },
+}
+
+/// Geometry the last draw produced, read by scrolling keys.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ViewGeom {
+    pub width: usize,
+    pub height: usize,
+    pub total: usize,
+    pub view_h: usize,
+}
+
+#[derive(Debug)]
+pub struct App {
+    pub conn: ConnInfo,
+    /// Capabilities from the daemon's `Welcome`; `None` until known (all commands visible).
+    pub capabilities: Option<Vec<String>>,
+    pub ambient: Ambient,
+    pub reconnecting: bool,
+    pub notice: Option<String>,
+
+    pub transcript: Transcript,
+    /// The turn state as the daemon reports it.
+    pub running: bool,
+    pub turn_started: Option<Instant>,
+    pub turn_in: u64,
+    pub turn_out: u64,
+    /// The daemon has no `transcript.v1`: the transcript is plain lines.
+    pub legacy: bool,
+
+    pub approvals: Vec<Approval>,
+    /// What the daemon's approvals looked like when shown (the guard remembers an approval
+    /// against it).
+    pub approval_meta: HashMap<String, PendingApproval>,
+    pub approval_cursor: usize,
+    approval_focus: Option<String>,
+    approval_guard_until: Option<Instant>,
+
+    pub mode: Mode,
+    pub input: InputBuf,
+    pub cmdline: InputBuf,
+    pub secret: Option<SecretEntry>,
+    history: Vec<String>,
+    hist_idx: Option<usize>,
+    hist_draft: String,
+    pub menu_selected: usize,
+    menu_dismissed: bool,
+    prefix: Vec<Key>,
+
+    pub overlay: Option<Overlay>,
+    pub overlay_scroll: usize,
+    pub msg: Option<Message>,
+    ctrl_c_until: Option<Instant>,
+
+    pub pending: Vec<Pending>,
+    pub search: Option<SearchState>,
+    search_origin: Option<(usize, bool)>,
+
+    pub top: usize,
+    pub follow: bool,
+    pub seen_bottom: usize,
+    pub reveal: Option<Reveal>,
+    pub geom: ViewGeom,
+    /// Entry at the top of the view (where a search starts looking).
+    pub top_entry: usize,
+    pub now: Instant,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self::new(Instant::now())
+    }
+}
+
+impl App {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            conn: ConnInfo::default(),
+            capabilities: None,
+            ambient: Ambient::default(),
+            reconnecting: false,
+            notice: None,
+            transcript: Transcript::new(),
+            running: false,
+            turn_started: None,
+            turn_in: 0,
+            turn_out: 0,
+            legacy: false,
+            approvals: Vec::new(),
+            approval_meta: HashMap::new(),
+            approval_cursor: 0,
+            approval_focus: None,
+            approval_guard_until: None,
+            mode: Mode::Insert,
+            input: InputBuf::new(),
+            cmdline: InputBuf::new(),
+            secret: None,
+            history: Vec::new(),
+            hist_idx: None,
+            hist_draft: String::new(),
+            menu_selected: 0,
+            menu_dismissed: false,
+            prefix: Vec::new(),
+            overlay: None,
+            overlay_scroll: 0,
+            msg: None,
+            ctrl_c_until: None,
+            pending: Vec::new(),
+            search: None,
+            search_origin: None,
+            top: 0,
+            follow: true,
+            seen_bottom: 0,
+            reveal: None,
+            geom: ViewGeom {
+                width: 80,
+                height: 24,
+                total: 0,
+                view_h: 16,
+            },
+            top_entry: 0,
+            now,
+        }
+    }
+
+    // ------------------------------------------------------------------ state queries
+
+    /// The mode shown in the status line.
+    pub fn current_mode(&self) -> Mode {
+        if self.secret.is_some() {
+            Mode::Secret
+        } else {
+            self.mode
+        }
+    }
+
+    pub fn set_capabilities(&mut self, capabilities: Vec<String>) {
+        self.capabilities = Some(capabilities);
+    }
+
+    pub fn history(&self) -> &[String] {
+        &self.history
+    }
+
+    pub fn current_approval(&self) -> Option<&Approval> {
+        self.approvals.get(self.approval_cursor)
+    }
+
+    /// Whether the approval box would show the command cut short (`o` opens it in full).
+    pub fn approval_truncated(&self) -> bool {
+        let Some(a) = self.current_approval() else {
+            return false;
+        };
+        let inner = self.geom.width.saturating_sub(8).max(8);
+        let lines = crate::markdown::wrap_plain(&a.subject, inner);
+        lines.len() > BOX_SUBJECT_LINES
+            || a.subject.ends_with("...") && a.subject.chars().count() > 400
+    }
+
+    /// Whether the guard window after a box appeared is still running.
+    pub fn approval_keys_locked(&self, now: Instant) -> bool {
+        self.approval_guard_until.is_some_and(|t| now < t)
+    }
+
+    /// The spinner runs only while a turn does.
+    pub fn spinner_active(&self) -> bool {
+        self.running
+    }
+
+    /// The next moment the app wants to be woken (message expiry, the end of the approval
+    /// guard window, the second-Ctrl-C window), `None` when idle.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        [
+            self.msg.as_ref().map(|m| m.expires),
+            self.approval_guard_until.filter(|t| *t > self.now),
+            self.ctrl_c_until,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// Time passes: expire the message and the guard window. Returns whether to redraw.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        self.now = now;
+        let mut changed = false;
+        if self.msg.as_ref().is_some_and(|m| now >= m.expires) {
+            self.msg = None;
+            changed = true;
+        }
+        if self.ctrl_c_until.is_some_and(|t| now >= t) {
+            self.ctrl_c_until = None;
+        }
+        if self.approval_guard_until.is_some_and(|t| now >= t) {
+            self.approval_guard_until = None;
+            changed = true;
+        }
+        changed || self.spinner_active()
+    }
+
+    pub fn message_text(&self) -> Option<&str> {
+        self.msg.as_ref().map(|m| m.text.as_str())
+    }
+
+    /// Every line of local output, oldest first (tests and diagnostics).
+    pub fn local_lines(&self) -> Vec<String> {
+        self.transcript
+            .entries
+            .iter()
+            .filter_map(|e| match &e.item {
+                crate::transcript::Item::Local(l) => Some(l.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    // ------------------------------------------------------------------ messages and output
+
+    pub fn flash(&mut self, text: impl Into<String>) {
+        self.msg = Some(Message {
+            text: text.into(),
+            error: false,
+            expires: self.now + MESSAGE_TTL,
+        });
+    }
+
+    pub fn flash_error(&mut self, text: impl Into<String>) {
+        self.msg = Some(Message {
+            text: text.into(),
+            error: true,
+            expires: self.now + MESSAGE_TTL,
+        });
+    }
+
+    /// Output of a local command: one line goes to the message line, more become a block in the
+    /// transcript (outside the conversation).
+    pub fn local_output(&mut self, lines: Vec<String>) {
+        match lines.len() {
+            0 => {}
+            1 => self.flash(lines.into_iter().next().unwrap_or_default()),
+            _ => {
+                self.transcript.push_local(lines);
+                self.follow = true;
+            }
+        }
+    }
+
+    /// A notice that stays in the transcript (connection changes, tools attached).
+    pub fn note(&mut self, kind: NoticeKind, text: impl Into<String>) {
+        self.transcript.push_note(kind, text);
+    }
+
+    /// Apply the local effect of a slash command.
+    pub fn apply_effect(&mut self, effect: commands::UiEffect) {
+        use commands::UiEffect;
+        match effect {
+            UiEffect::Nothing => {}
+            UiEffect::Lines(lines) => {
+                self.transcript.push_local(lines);
+                self.follow = true;
+            }
+            UiEffect::ToggleInspector => {
+                self.overlay = match self.overlay {
+                    Some(Overlay::Inspector(_)) => None,
+                    _ => Some(Overlay::Inspector(None)),
+                };
+                self.overlay_scroll = 0;
+            }
+            UiEffect::CloseInspector => {
+                if matches!(self.overlay, Some(Overlay::Inspector(_))) {
+                    self.overlay = None;
+                }
+            }
+            UiEffect::FilterInspector(filter) => {
+                self.overlay = Some(Overlay::Inspector(Some(filter)));
+                self.overlay_scroll = 0;
+            }
+            UiEffect::BeginSecretEntry(provider) => {
+                self.secret = Some(SecretEntry::new(provider));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ approvals
+
+    fn refocus(&mut self) {
+        if self.approval_cursor >= self.approvals.len() {
+            self.approval_cursor = self.approvals.len().saturating_sub(1);
+        }
+        let cur = self
+            .approvals
+            .get(self.approval_cursor)
+            .map(|a| a.id.clone());
+        if cur != self.approval_focus {
+            // A different box is on screen: its keys stay quiet for a moment, so a key meant for
+            // the previous one cannot answer it.
+            self.approval_guard_until = cur.as_ref().map(|_| self.now + APPROVAL_GUARD);
+            self.approval_focus = cur;
+        }
+        if self.approvals.is_empty() && matches!(self.overlay, Some(Overlay::Approval(_))) {
+            self.overlay = None;
+        }
+    }
+
+    pub fn push_approval(&mut self, a: Approval) {
+        if !self.approvals.iter().any(|x| x.id == a.id) {
+            self.approvals.push(a);
+        }
+        self.refocus();
+    }
+
+    pub fn remove_approval(&mut self, id: &str) {
+        self.approvals.retain(|a| a.id != id);
+        self.refocus();
+    }
+
+    pub fn remove_approvals_where(&mut self, f: impl Fn(&Approval) -> bool) {
+        self.approvals.retain(|a| !f(a));
+        self.refocus();
+    }
+
+    /// Approve by id, removing it from the list.
+    pub fn approve_now(&mut self, id: &str) -> Option<UserAction> {
+        let idx = self.approvals.iter().position(|a| a.id == id)?;
+        let removed = self.approvals.remove(idx);
+        self.refocus();
+        Some(UserAction::ApproveNow { id: removed.id })
+    }
+
+    /// Deny by id with a note routed back to the model.
+    pub fn deny_now_with_note(&mut self, id: &str, note: impl Into<String>) -> Option<UserAction> {
+        let idx = self.approvals.iter().position(|a| a.id == id)?;
+        let removed = self.approvals.remove(idx);
+        self.refocus();
+        Some(UserAction::DenyNow {
+            id: removed.id,
+            note: note.into(),
+        })
+    }
+
+    fn approval_act(&mut self, act: Act, now: Instant) -> Option<Vec<Action>> {
+        let cur = self.current_approval()?.clone();
+        let available = match act {
+            Act::Always => cur.can_always,
+            Act::OpenFull => self.approval_truncated(),
+            Act::NextApproval | Act::PrevApproval => self.approvals.len() > 1,
+            _ => true,
+        };
+        if !available {
+            return None;
+        }
+        if self.approval_keys_locked(now) {
+            return Some(Vec::new());
+        }
+        let out = match act {
+            Act::Yes => self.approve_now(&cur.id).map(Action::User),
+            Act::Always => self.approve_now(&cur.id).map(|a| match a {
+                UserAction::ApproveNow { id } => Action::User(UserAction::ApproveAlways { id }),
+                other => Action::User(other),
+            }),
+            Act::No => self
+                .deny_now_with_note(&cur.id, "denied by user")
+                .map(Action::User),
+            Act::OpenFull => {
+                self.overlay = Some(Overlay::Approval(cur.id.clone()));
+                self.overlay_scroll = 0;
+                None
+            }
+            Act::NextApproval => {
+                self.approval_cursor = (self.approval_cursor + 1) % self.approvals.len();
+                self.approval_guard_until = Some(now + APPROVAL_GUARD);
+                self.approval_focus = self.current_approval().map(|a| a.id.clone());
+                None
+            }
+            Act::PrevApproval => {
+                self.approval_cursor =
+                    (self.approval_cursor + self.approvals.len() - 1) % self.approvals.len();
+                self.approval_guard_until = Some(now + APPROVAL_GUARD);
+                self.approval_focus = self.current_approval().map(|a| a.id.clone());
+                None
+            }
+            _ => None,
+        };
+        Some(out.into_iter().collect())
+    }
+
+    // ------------------------------------------------------------------ daemon data
+
+    fn use_transcript(&self, snap: &StreamSnapshotData) -> bool {
+        match &self.capabilities {
+            Some(caps) => caps.iter().any(|c| c == CAPABILITY_TRANSCRIPT_V1),
+            None => !snap.transcript.is_empty(),
+        }
+    }
+
+    /// Replace the transcript and status with a snapshot's (keeping what is being typed).
+    pub fn load_snapshot(&mut self, snap: &StreamSnapshotData, now: Instant) {
+        self.now = now;
+        self.legacy = !self.use_transcript(snap);
+        if self.legacy {
+            self.transcript
+                .load_lines(&snap.committed_lines, &snap.provisional_buffer);
+        } else {
+            self.transcript.load_snapshot(
+                &snap.transcript,
+                snap.partial_text.as_deref(),
+                snap.partial_reasoning.as_deref(),
+            );
+        }
+        self.search = None;
+        self.reveal = None;
+        self.follow = true;
+        self.apply_status(&snap.status, now);
+    }
+
+    pub fn apply_status(&mut self, status: &DaemonStatusSnapshot, now: Instant) {
+        self.now = now;
+        self.set_running(!status.continuum_idle, now);
+        self.ambient.model = Some(status.active_model.clone());
+        self.ambient.taint = Some(status.effective_taint);
+        self.ambient.kv_pct = status.kv_cache_hit_pct;
+        self.ambient.billed_usd = status.total_billed_usd;
+        self.ambient.workers = status.active_workers;
+        self.ambient.queued_follow_ups = status.queued_follow_ups;
+        self.ambient.mounted_shards = status
+            .shards
+            .iter()
+            .map(|s| MountedShardBadge {
+                name: s.mount_name.clone(),
+                pinned: s.pinned,
+                stale: s.stale,
+                taint: s.taint,
+            })
+            .collect();
+        self.approval_meta = status
+            .pending_approvals
+            .iter()
+            .map(|p| (p.id.clone(), p.clone()))
+            .collect();
+        // Keep this machine's own guard questions: they never come from the daemon.
+        let guards: Vec<Approval> = self.approvals.iter().filter(|a| a.guard).cloned().collect();
+        self.approvals = status
+            .pending_approvals
+            .iter()
+            .map(Approval::from_daemon)
+            .collect();
+        self.approvals.extend(guards);
+        self.refocus();
+    }
+
+    pub fn set_running(&mut self, running: bool, now: Instant) {
+        if running && !self.running {
+            self.turn_started = Some(now);
+            self.turn_in = 0;
+            self.turn_out = 0;
+        }
+        if !running {
+            self.turn_started = None;
+        }
+        self.running = running;
+    }
+
+    /// Forget a prompt whose submission failed.
+    pub fn drop_pending(&mut self, text: &str) {
+        if let Some(i) = self.pending.iter().position(|p| p.text == text) {
+            self.pending.remove(i);
+        }
+    }
+
+    fn reconcile_user(&mut self, text: &str) {
+        // The daemon may have redacted the text, so fall back to the oldest start/follow-up.
+        let pos = self
+            .pending
+            .iter()
+            .position(|p| p.kind != PendingKind::Steer && p.text == text)
+            .or_else(|| {
+                self.pending
+                    .iter()
+                    .position(|p| p.kind != PendingKind::Steer)
+            });
+        if let Some(i) = pos {
+            self.pending.remove(i);
+        }
+    }
+
+    /// Apply one event from the daemon (already past the `last_seen` check).
+    pub fn on_turn_event(&mut self, ev: &SequencedTurnEvent, now: Instant) {
+        self.now = now;
+        match &ev.kind {
+            TurnEventKind::TurnStarted { .. } => {
+                if !self.running {
+                    self.set_running(true, now);
+                }
+                if self.legacy
+                    && let Some(i) = self
+                        .pending
+                        .iter()
+                        .position(|p| p.kind != PendingKind::Steer)
+                {
+                    let p = self.pending.remove(i);
+                    self.transcript.push(crate::transcript::Item::Daemon(
+                        agd_proto::TranscriptItem::User {
+                            text: p.text,
+                            source: "user".into(),
+                            queue_mode: SubmitQueueMode::StartOrSteer,
+                            ts_ms: ev.timestamp_ms,
+                        },
+                    ));
+                }
+            }
+            TurnEventKind::UserMessage { text, source, .. } => {
+                if source == "user" || source == "tui" {
+                    self.reconcile_user(text);
+                }
+                if !self.running {
+                    self.set_running(true, now);
+                }
+            }
+            TurnEventKind::SteerInjected { message } => {
+                if let Some(i) = self.pending.iter().position(|p| {
+                    p.kind == PendingKind::Steer
+                        && (message == &p.text || message.ends_with(&p.text))
+                }) {
+                    self.pending.remove(i);
+                }
+            }
+            TurnEventKind::Usage { usage, .. } => {
+                self.turn_in += usage.total_prompt_tokens();
+                self.turn_out += usage.output_tokens;
+            }
+            TurnEventKind::TurnFinished { .. } => {
+                self.pending.retain(|p| p.kind == PendingKind::FollowUp);
+                self.set_running(false, now);
+            }
+            TurnEventKind::StatusChanged { status } => self.apply_status(status, now),
+            TurnEventKind::ApprovalRequested { approval } => {
+                self.approval_meta
+                    .insert(approval.id.clone(), approval.clone());
+                self.push_approval(Approval::from_daemon(approval));
+            }
+            TurnEventKind::ApprovalResolved { id, .. } => self.remove_approval(id),
+            TurnEventKind::ModelChanged { model } => self.ambient.model = Some(model.clone()),
+            _ => {}
+        }
+        let before = self.transcript.entries.len();
+        if self.transcript.apply_event(ev) && self.follow {
+            let _ = before;
+        }
+    }
+
+    // ------------------------------------------------------------------ scrolling
+
+    fn max_top(&self) -> usize {
+        self.geom.total.saturating_sub(self.geom.view_h)
+    }
+
+    fn current_top(&self) -> usize {
+        if self.follow {
+            self.max_top()
+        } else {
+            self.top.min(self.max_top())
+        }
+    }
+
+    pub fn scroll_by(&mut self, delta: isize) {
+        let max_top = self.max_top();
+        let cur = self.current_top();
+        let new = if delta < 0 {
+            cur.saturating_sub(delta.unsigned_abs())
+        } else {
+            (cur + delta as usize).min(max_top)
+        };
+        self.top = new;
+        self.follow = new >= max_top;
+        if !self.follow {
+            self.seen_bottom = self.seen_bottom.max(new + self.geom.view_h);
+        }
+    }
+
+    // ------------------------------------------------------------------ key handling
+
+    /// A pasted text: inserted into the active line, never submitted.
+    pub fn on_paste(&mut self, text: &str, now: Instant) -> Vec<Action> {
+        self.now = now;
+        if let Some(entry) = self.secret.as_mut() {
+            for ch in text.chars() {
+                entry.push(ch);
+            }
+            return Vec::new();
+        }
+        match self.mode {
+            Mode::Insert => {
+                self.input.insert_str(text);
+                self.input_changed();
+            }
+            Mode::Command => {
+                self.cmdline.insert_str(&text.replace('\n', " "));
+                self.menu_selected = 0;
+            }
+            Mode::Search => {
+                self.cmdline.insert_str(&text.replace('\n', " "));
+                self.search_changed();
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    pub fn on_resize(&mut self, width: usize, height: usize) {
+        self.geom.width = width;
+        self.geom.height = height;
+    }
+
+    pub fn on_key(&mut self, ev: KeyEvent, now: Instant) -> Vec<Action> {
+        self.now = now;
+        if ev.kind == KeyEventKind::Release {
+            return Vec::new();
+        }
+        let key = Key::norm(ev);
+        let ctrl_c = key.code == KeyCode::Char('c') && key.mods == KeyModifiers::CONTROL;
+        let armed = self.ctrl_c_until.is_some_and(|t| now < t);
+        if !ctrl_c {
+            self.ctrl_c_until = None;
+        }
+        self.msg = None;
+
+        if self.overlay.is_some() {
+            return self.overlay_key(key);
+        }
+        if self.secret.is_some() {
+            return self.secret_key(key, ev);
+        }
+        match self.mode {
+            Mode::Insert => self.insert_key(key, ev, armed),
+            Mode::Normal => self.normal_key(key, armed),
+            Mode::Command | Mode::Search => self.line_key(key, ev),
+            Mode::Secret => Vec::new(),
+        }
+    }
+
+    fn ctrl_c_quit(&mut self, armed: bool) -> Vec<Action> {
+        if armed {
+            return vec![Action::User(UserAction::Quit)];
+        }
+        self.ctrl_c_until = Some(self.now + CTRL_C_WINDOW);
+        self.msg = Some(Message {
+            text: "press ctrl-c again to quit".into(),
+            error: false,
+            expires: self.now + CTRL_C_WINDOW,
+        });
+        Vec::new()
+    }
+
+    fn input_changed(&mut self) {
+        self.menu_selected = 0;
+        self.menu_dismissed = false;
+        self.hist_idx = None;
+    }
+
+    // ---- overlays
+
+    fn overlay_key(&mut self, key: Key) -> Vec<Action> {
+        let page = self.geom.height.saturating_sub(6).max(1);
+        match keymap::lookup(Scope::Overlay, &[key]) {
+            Lookup::Act(Act::CloseOverlay) => {
+                self.overlay = None;
+                self.overlay_scroll = 0;
+            }
+            Lookup::Act(Act::OverlayDown) => self.overlay_scroll += 1,
+            Lookup::Act(Act::OverlayUp) => {
+                self.overlay_scroll = self.overlay_scroll.saturating_sub(1)
+            }
+            Lookup::Act(Act::OverlayPageDown) => self.overlay_scroll += page,
+            Lookup::Act(Act::OverlayPageUp) => {
+                self.overlay_scroll = self.overlay_scroll.saturating_sub(page)
+            }
+            Lookup::Act(Act::OverlayTop) => self.overlay_scroll = 0,
+            Lookup::Act(Act::OverlayBottom) => self.overlay_scroll = usize::MAX / 2,
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    // ---- secret entry
+
+    fn secret_key(&mut self, key: Key, ev: KeyEvent) -> Vec<Action> {
+        match keymap::lookup(Scope::Secret, &[key]) {
+            Lookup::Act(Act::Submit) => {
+                let Some(mut entry) = self.secret.take() else {
+                    return Vec::new();
+                };
+                let provider = entry.provider().to_string();
+                match entry.take_secret() {
+                    Some(secret) => {
+                        return vec![Action::User(UserAction::SetProviderKey {
+                            provider,
+                            secret,
+                        })];
+                    }
+                    None => self.flash(format!("{provider}: no key entered, cancelled")),
+                }
+            }
+            Lookup::Act(Act::CancelSecret) => {
+                let provider = self.secret.as_ref().map(|e| e.provider().to_string());
+                // Dropping the entry zeroes the buffer.
+                self.secret = None;
+                if let Some(p) = provider {
+                    self.flash(format!("{p}: cancelled"));
+                }
+            }
+            Lookup::Act(Act::Backspace) => {
+                if let Some(e) = self.secret.as_mut() {
+                    e.pop();
+                }
+            }
+            _ => {
+                if let KeyCode::Char(c) = ev.code
+                    && !ev.modifiers.contains(KeyModifiers::CONTROL)
+                    && !ev.modifiers.contains(KeyModifiers::ALT)
+                    && let Some(e) = self.secret.as_mut()
+                {
+                    e.push(c);
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    // ---- INSERT
+
+    fn insert_key(&mut self, key: Key, ev: KeyEvent, armed: bool) -> Vec<Action> {
+        if self.menu_open()
+            && let Lookup::Act(act) = keymap::lookup(Scope::Menu, &[key])
+        {
+            return self.menu_act(act);
+        }
+        match keymap::lookup(Scope::Insert, &[key]) {
+            Lookup::Act(act) => self.insert_act(act, ev, armed),
+            _ => {
+                if let KeyCode::Char(c) = ev.code
+                    && !ev.modifiers.contains(KeyModifiers::CONTROL)
+                    && !ev.modifiers.contains(KeyModifiers::ALT)
+                {
+                    self.input.insert_char(c);
+                    self.input_changed();
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    fn insert_act(&mut self, act: Act, ev: KeyEvent, armed: bool) -> Vec<Action> {
+        match act {
+            Act::Submit => return self.submit(false),
+            Act::Queue => return self.submit(true),
+            Act::Newline => {
+                self.input.insert_char('\n');
+                self.input_changed();
+            }
+            Act::Up => {
+                if !self.input.is_multiline() {
+                    self.history_prev();
+                } else {
+                    self.input.up();
+                }
+            }
+            Act::Down => {
+                if !self.input.is_multiline() {
+                    self.history_next();
+                } else {
+                    self.input.down();
+                }
+            }
+            Act::ToNormal => {
+                if self.menu_open() {
+                    self.menu_dismissed = true;
+                } else {
+                    self.mode = Mode::Normal;
+                    self.prefix.clear();
+                }
+            }
+            Act::CtrlC => {
+                if self.input.is_empty() {
+                    return self.ctrl_c_quit(armed);
+                }
+                self.input.clear();
+                self.input_changed();
+            }
+            Act::CtrlD => {
+                if self.input.is_empty() {
+                    return vec![Action::User(UserAction::Quit)];
+                }
+                self.input.delete_forward();
+                self.input_changed();
+            }
+            Act::Help => {
+                if self.input.is_empty() {
+                    self.open_help();
+                } else if let KeyCode::Char(c) = ev.code {
+                    self.input.insert_char(c);
+                    self.input_changed();
+                }
+            }
+            Act::SlashMenu => {
+                self.input.insert_char('/');
+                self.input_changed();
+            }
+            Act::Paste => {}
+            edit => {
+                self.edit(edit, false);
+                if matches!(
+                    edit,
+                    Act::Backspace
+                        | Act::DeleteForward
+                        | Act::DeleteWordBack
+                        | Act::DeleteToStart
+                        | Act::DeleteToEnd
+                ) {
+                    self.input_changed();
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    /// Cursor and deletion keys on the input (or the command line when `line`).
+    fn edit(&mut self, act: Act, line: bool) {
+        let buf = if line {
+            &mut self.cmdline
+        } else {
+            &mut self.input
+        };
+        match act {
+            Act::Left => buf.left(),
+            Act::Right => buf.right(),
+            Act::WordLeft => buf.word_left(),
+            Act::WordRight => buf.word_right(),
+            Act::LineHome => buf.line_home(),
+            Act::LineEnd => buf.line_end_key(),
+            Act::Backspace => {
+                buf.backspace();
+            }
+            Act::DeleteForward => {
+                buf.delete_forward();
+            }
+            Act::DeleteWordBack => buf.delete_word_back(),
+            Act::DeleteToStart => buf.delete_to_line_start(),
+            Act::DeleteToEnd => buf.delete_to_line_end(),
+            _ => {}
+        }
+    }
+
+    fn open_help(&mut self) {
+        self.overlay = Some(Overlay::Help);
+        self.overlay_scroll = 0;
+    }
+
+    fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let idx = match self.hist_idx {
+            None => {
+                self.hist_draft = self.input.text().to_string();
+                self.history.len() - 1
+            }
+            Some(0) => 0,
+            Some(i) => i - 1,
+        };
+        self.hist_idx = Some(idx);
+        let text = self.history[idx].clone();
+        self.input.set(&text);
+        self.menu_selected = 0;
+        self.menu_dismissed = true;
+    }
+
+    fn history_next(&mut self) {
+        let Some(i) = self.hist_idx else {
+            return;
+        };
+        if i + 1 < self.history.len() {
+            self.hist_idx = Some(i + 1);
+            let text = self.history[i + 1].clone();
+            self.input.set(&text);
+        } else {
+            self.hist_idx = None;
+            let draft = std::mem::take(&mut self.hist_draft);
+            self.input.set(&draft);
+        }
+        self.menu_selected = 0;
+        self.menu_dismissed = true;
+    }
+
+    fn remember(&mut self, text: &str) {
+        let first = text
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(first.as_str(), "/provider" | "/login" | "/logout") {
+            return;
+        }
+        if self.history.last().map(String::as_str) != Some(text) {
+            self.history.push(text.to_string());
+            if self.history.len() > HISTORY_MAX {
+                self.history.remove(0);
+            }
+        }
+        self.hist_idx = None;
+    }
+
+    /// Enter / Alt-Enter on the prompt.
+    fn submit(&mut self, queue: bool) -> Vec<Action> {
+        use zeroize::Zeroize as _;
+        let mut raw = self.input.take();
+        self.input_changed();
+        let mut text = raw.trim().to_string();
+        raw.zeroize();
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let out = match text.strip_prefix('/') {
+            // `//text` is the escape for a prompt that starts with a literal slash.
+            Some(rest) if rest.starts_with('/') => {
+                let literal = rest.to_string();
+                self.remember(&text);
+                self.send_prompt(literal, queue)
+            }
+            Some(_) => {
+                if queue {
+                    self.flash_error("[error] slash commands run with Enter (use // for a literal leading slash)");
+                    Vec::new()
+                } else {
+                    self.remember(&text);
+                    self.run_command_line(&text)
+                }
+            }
+            None => {
+                self.remember(&text);
+                self.send_prompt(text.clone(), queue)
+            }
+        };
+        // A command line may have carried a key by mistake: nothing keeps a copy.
+        text.zeroize();
+        out
+    }
+
+    fn run_command_line(&mut self, line: &str) -> Vec<Action> {
+        commands::dispatch(self, line)
+            .map(|a| vec![Action::User(a)])
+            .unwrap_or_default()
+    }
+
+    fn send_prompt(&mut self, text: String, queue: bool) -> Vec<Action> {
+        self.follow = true;
+        if queue {
+            self.pending.push(Pending {
+                kind: PendingKind::FollowUp,
+                text: text.clone(),
+            });
+            vec![Action::User(UserAction::FollowUp(text))]
+        } else if self.running {
+            self.pending.push(Pending {
+                kind: PendingKind::Steer,
+                text: text.clone(),
+            });
+            vec![Action::User(UserAction::Steer(text))]
+        } else {
+            self.pending.push(Pending {
+                kind: PendingKind::Start,
+                text: text.clone(),
+            });
+            vec![Action::User(UserAction::StartTurn(text))]
+        }
+    }
+
+    // ---- command menu
+
+    /// The menu's entries for the active line (INSERT input starting with `/`, or the `:`
+    /// line), from the command registry.
+    pub fn menu_entries(&self) -> Vec<MenuEntry> {
+        let line = match self.mode {
+            Mode::Insert if self.secret.is_none() => {
+                let t = self.input.text();
+                if !t.starts_with('/') || t.contains('\n') || t.starts_with("//") {
+                    return Vec::new();
+                }
+                t.to_string()
+            }
+            Mode::Command => format!("/{}", self.cmdline.text()),
+            _ => return Vec::new(),
+        };
+        commands::menu(commands::COMMANDS, self, &line)
+    }
+
+    pub fn menu_open(&self) -> bool {
+        self.secret.is_none()
+            && !self.menu_dismissed
+            && matches!(self.mode, Mode::Insert | Mode::Command)
+            && self.overlay.is_none()
+            && !self.menu_entries().is_empty()
+    }
+
+    fn menu_act(&mut self, act: Act) -> Vec<Action> {
+        let entries = self.menu_entries();
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let n = entries.len();
+        let sel = self.menu_selected.min(n - 1);
+        match act {
+            Act::MenuNext => self.menu_selected = (sel + 1) % n,
+            Act::MenuPrev => self.menu_selected = (sel + n - 1) % n,
+            Act::MenuClose => self.menu_dismissed = true,
+            Act::MenuAccept => {
+                let entry = entries[sel].clone();
+                let typed = match self.mode {
+                    Mode::Command => format!("/{}", self.cmdline.text()),
+                    _ => self.input.text().to_string(),
+                };
+                // Exactly what was typed (a complete command): run it as typed.
+                let exact = typed.trim() == entry.fill.trim() || typed.trim() == entry.name;
+                let in_command = self.mode == Mode::Command;
+                let set = |app: &mut App, text: &str| {
+                    if in_command {
+                        app.cmdline.set(text.strip_prefix('/').unwrap_or(text));
+                    } else {
+                        app.input.set(text);
+                    }
+                };
+                if !exact {
+                    set(self, &entry.fill);
+                    self.menu_selected = 0;
+                }
+                if exact || entry.runs {
+                    return if in_command {
+                        self.command_submit()
+                    } else {
+                        self.submit(false)
+                    };
+                }
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    // ---- NORMAL
+
+    fn normal_key(&mut self, key: Key, armed: bool) -> Vec<Action> {
+        if self.prefix.is_empty()
+            && !self.approvals.is_empty()
+            && let Lookup::Act(act) = keymap::lookup(Scope::Approval, &[key])
+            && let Some(actions) = self.approval_act(act, self.now)
+        {
+            return actions;
+        }
+        let mut seq = self.prefix.clone();
+        seq.push(key);
+        match keymap::lookup(Scope::Normal, &seq) {
+            Lookup::Act(act) => {
+                self.prefix.clear();
+                self.normal_act(act, armed)
+            }
+            Lookup::Pending => {
+                self.prefix = seq;
+                Vec::new()
+            }
+            Lookup::None => {
+                self.prefix.clear();
+                Vec::new()
+            }
+        }
+    }
+
+    fn normal_act(&mut self, act: Act, armed: bool) -> Vec<Action> {
+        let half = (self.geom.view_h / 2).max(1) as isize;
+        let page = self.geom.view_h.saturating_sub(1).max(1) as isize;
+        match act {
+            Act::ScrollDown => self.scroll_by(1),
+            Act::ScrollUp => self.scroll_by(-1),
+            Act::HalfDown => self.scroll_by(half),
+            Act::HalfUp => self.scroll_by(-half),
+            Act::PageDown => self.scroll_by(page),
+            Act::PageUp => self.scroll_by(-page),
+            Act::Top => {
+                self.top = 0;
+                self.follow = false;
+                self.seen_bottom = self.seen_bottom.max(self.geom.view_h);
+            }
+            Act::Bottom => {
+                self.follow = true;
+                self.top = self.max_top();
+            }
+            Act::PrevItem => {
+                self.transcript.select_prev();
+                self.reveal = Some(Reveal::Selected);
+            }
+            Act::NextItem => {
+                self.transcript.select_next();
+                self.reveal = Some(Reveal::Selected);
+            }
+            Act::ToggleFold => match self.transcript.selected {
+                Some(i) => {
+                    if !self.transcript.toggle_fold(i) {
+                        self.flash("nothing to fold here");
+                    }
+                }
+                None => self.flash("no item selected ({ and } select one)"),
+            },
+            Act::UnfoldAll => self.transcript.set_all_expanded(true),
+            Act::FoldAll => self.transcript.set_all_expanded(false),
+            Act::Yank => match self
+                .transcript
+                .selected
+                .and_then(|i| self.transcript.entries.get(i))
+            {
+                Some(entry) => {
+                    let text = entry.text();
+                    self.flash(format!("copied {} characters", text.chars().count()));
+                    return vec![Action::Copy(text)];
+                }
+                None => self.flash("no item selected ({ and } select one)"),
+            },
+            Act::SearchStart => {
+                self.search_origin = Some((self.top, self.follow));
+                self.mode = Mode::Search;
+                self.cmdline.clear();
+                self.search = Some(SearchState::default());
+            }
+            Act::SearchNext => self.search_step(true),
+            Act::SearchPrev => self.search_step(false),
+            Act::CommandStart => {
+                self.mode = Mode::Command;
+                self.cmdline.clear();
+                self.menu_selected = 0;
+                self.menu_dismissed = false;
+            }
+            Act::InsertHere | Act::InsertAfter | Act::InsertEnd => {
+                self.mode = Mode::Insert;
+                self.input.end();
+            }
+            Act::InsertStart => {
+                self.mode = Mode::Insert;
+                self.input.start();
+            }
+            Act::Help => self.open_help(),
+            Act::QuitKeys => return vec![Action::User(UserAction::Quit)],
+            Act::Escape => {
+                self.prefix.clear();
+                self.search = None;
+            }
+            Act::CtrlC => return self.ctrl_c_quit(armed),
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    // ---- COMMAND and SEARCH lines
+
+    fn line_key(&mut self, key: Key, ev: KeyEvent) -> Vec<Action> {
+        if self.mode == Mode::Command && self.menu_open() {
+            // Tab completes when only one entry is left, else moves down like the menu says.
+            if key.code == KeyCode::Tab && key.mods.is_empty() && self.menu_entries().len() == 1 {
+                return self.menu_act(Act::MenuAccept);
+            }
+            if let Lookup::Act(act) = keymap::lookup(Scope::Menu, &[key]) {
+                if act == Act::MenuClose {
+                    return self.cancel_line();
+                }
+                return self.menu_act(act);
+            }
+        }
+        match keymap::lookup(Scope::Line, &[key]) {
+            Lookup::Act(Act::Submit) => {
+                if self.mode == Mode::Command {
+                    self.command_submit()
+                } else {
+                    self.search_submit();
+                    Vec::new()
+                }
+            }
+            Lookup::Act(Act::CancelLine) => self.cancel_line(),
+            Lookup::Act(Act::Backspace) => {
+                if self.cmdline.is_empty() {
+                    return self.cancel_line();
+                }
+                self.cmdline.backspace();
+                self.line_changed();
+                Vec::new()
+            }
+            Lookup::Act(act) => {
+                self.edit(act, true);
+                if matches!(
+                    act,
+                    Act::DeleteForward
+                        | Act::DeleteWordBack
+                        | Act::DeleteToStart
+                        | Act::DeleteToEnd
+                ) {
+                    self.line_changed();
+                }
+                Vec::new()
+            }
+            _ => {
+                if let KeyCode::Char(c) = ev.code
+                    && !ev.modifiers.contains(KeyModifiers::CONTROL)
+                    && !ev.modifiers.contains(KeyModifiers::ALT)
+                {
+                    self.cmdline.insert_char(c);
+                    self.line_changed();
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    fn line_changed(&mut self) {
+        self.menu_selected = 0;
+        self.menu_dismissed = false;
+        if self.mode == Mode::Search {
+            self.search_changed();
+        }
+    }
+
+    fn cancel_line(&mut self) -> Vec<Action> {
+        if self.mode == Mode::Search {
+            self.search = None;
+            if let Some((top, follow)) = self.search_origin.take() {
+                self.top = top;
+                self.follow = follow;
+            }
+        }
+        self.cmdline.clear();
+        self.mode = Mode::Normal;
+        Vec::new()
+    }
+
+    fn command_submit(&mut self) -> Vec<Action> {
+        use zeroize::Zeroize as _;
+        let mut text = self.cmdline.take();
+        self.mode = Mode::Normal;
+        let trimmed = text.trim();
+        let out = if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            let line = format!("/{trimmed}");
+            let out = self.run_command_line(&line);
+            let mut line = line;
+            line.zeroize();
+            out
+        };
+        text.zeroize();
+        out
+    }
+
+    // ---- search
+
+    fn search_changed(&mut self) {
+        let query = self.cmdline.text().to_string();
+        let matches = self.transcript.search(&query);
+        let cur = if matches.is_empty() {
+            None
+        } else {
+            let from = self.top_entry;
+            Some(matches.iter().position(|(e, _)| *e >= from).unwrap_or(0))
+        };
+        self.search = Some(SearchState {
+            query,
+            matches,
+            cur,
+        });
+        self.goto_match();
+    }
+
+    fn goto_match(&mut self) {
+        let Some(s) = &self.search else {
+            return;
+        };
+        let Some(cur) = s.cur else {
+            return;
+        };
+        let (entry, nth) = s.matches[cur];
+        // A match inside a folded item opens the fold (as Neovim does).
+        if let Some(e) = self.transcript.entries.get_mut(entry)
+            && e.foldable()
+            && !e.expanded
+        {
+            e.expanded = true;
+        }
+        self.transcript.selected = Some(entry);
+        self.reveal = Some(Reveal::Match { entry, nth });
+    }
+
+    fn search_submit(&mut self) {
+        self.mode = Mode::Normal;
+        self.search_origin = None;
+        match &self.search {
+            Some(s) if s.matches.is_empty() && !s.query.is_empty() => {
+                let q = s.query.clone();
+                self.search = None;
+                self.flash_error(format!("pattern not found: {q}"));
+            }
+            Some(s) if s.query.is_empty() => self.search = None,
+            Some(s) => {
+                let n = s.matches.len();
+                let c = s.cur.map_or(0, |c| c + 1);
+                self.flash(format!("[{c}/{n}] {}", s.query));
+            }
+            None => {}
+        }
+        self.cmdline.clear();
+    }
+
+    fn search_step(&mut self, forward: bool) {
+        let Some(s) = self.search.as_mut() else {
+            self.flash("no search (press / to search)");
+            return;
+        };
+        if s.matches.is_empty() {
+            return;
+        }
+        let n = s.matches.len();
+        let cur = s.cur.unwrap_or(0);
+        let next = if forward {
+            (cur + 1) % n
+        } else {
+            (cur + n - 1) % n
+        };
+        s.cur = Some(next);
+        let msg = format!("[{}/{}] {}", next + 1, n, s.query);
+        self.goto_match();
+        self.flash(msg);
+    }
+
+    // ---- inspector
+
+    pub fn inspector_lines(&self, filter: Option<&str>) -> Vec<String> {
+        let mut entries = Vec::new();
+        for a in &self.approvals {
+            entries.push(format!(
+                "approval [{}] {}: {} (why: {}){}",
+                a.id,
+                a.operation,
+                a.subject,
+                a.why,
+                if a.guard {
+                    " [this machine's guard]"
+                } else {
+                    ""
+                }
+            ));
+        }
+        for p in &self.pending {
+            let kind = match p.kind {
+                PendingKind::Start => "sent",
+                PendingKind::Steer => "steer",
+                PendingKind::FollowUp => "follow-up",
+            };
+            entries.push(format!("queued {kind}: {}", p.text));
+        }
+        if self.ambient.queued_follow_ups > 0 {
+            entries.push(format!(
+                "daemon has {} queued follow-up(s)",
+                self.ambient.queued_follow_ups
+            ));
+        }
+        for s in &self.ambient.mounted_shards {
+            entries.push(format!(
+                "shard {} taint={:?} pinned={} stale={}",
+                s.format_badge(),
+                s.taint,
+                s.pinned,
+                s.stale
+            ));
+        }
+        let mut out: Vec<String> = entries
+            .into_iter()
+            .filter(|l| filter.is_none_or(|f| l.contains(f)))
+            .collect();
+        if out.is_empty() {
+            out.push(match filter {
+                Some(f) => format!("(no matching approvals, queues or shards for '{f}')"),
+                None => "(no approvals, queues or mounted shards)".to_string(),
+            });
+        }
+        out
+    }
+}
+
+/// `OSC 52` clipboard sequence for `text`.
+pub fn osc52(text: &str) -> String {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(bytes.len() * 4 / 3 + 12);
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        out.push(B64[(n >> 18) as usize & 63] as char);
+        out.push(B64[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            B64[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    format!("\x1b]52;c;{out}\x07")
+}

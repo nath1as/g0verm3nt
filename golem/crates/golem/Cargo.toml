@@ -30,13 +30,17 @@ thiserror.workspace = true
 toml.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 zeroize = "1"
+ratatui.workspace = true
+crossterm.workspace = true
+pulldown-cmark.workspace = true
+unicode-width.workspace = true
+futures-util.workspace = true
 
 [dev-dependencies]
 agd-client = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 tokio-tungstenite.workspace = true
-futures-util.workspace = true
 
 [[test]]
 name = "hosted"

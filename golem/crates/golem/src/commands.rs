@@ -3,7 +3,8 @@
 //! `Welcome` is hidden and rejected locally. An unknown `/command` is a local error and is
 //! never submitted as a prompt (`//text` sends a literal leading slash).
 
-use crate::tui::{TuiState, UserAction};
+use crate::app::{App, MenuEntry};
+use crate::tui::UserAction;
 use agd_proto::{CAPABILITY_PROVIDERS, PROVIDER_IDS};
 
 /// Where the completions for an argument come from (data golem already holds).
@@ -11,7 +12,7 @@ use agd_proto::{CAPABILITY_PROVIDERS, PROVIDER_IDS};
 pub enum Completer {
     /// Names of the currently mounted shards.
     MountedShards,
-    /// Ids of pending approvals in the `Now` lane.
+    /// Ids of pending approvals.
     PendingApprovals,
     /// The provider ids (`anthropic`, `openai`, ...).
     ProviderNames,
@@ -24,7 +25,7 @@ pub struct ArgSpec {
     pub completer: Option<Completer>,
 }
 
-/// Purely local effect of a command, applied to the [`TuiState`] after `run` returns.
+/// Purely local effect of a command, applied to the [`App`] after `run` returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiEffect {
     Nothing,
@@ -50,7 +51,7 @@ pub enum Outcome {
 
 /// Mutable context handed to a command: the view state and the table it was found in.
 pub struct Ctx<'a> {
-    pub state: &'a mut TuiState,
+    pub state: &'a mut App,
     pub table: &'a [CommandSpec],
 }
 
@@ -98,7 +99,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/approve",
         aliases: &[],
-        summary: "Approve Now item (auto-picks sole item)",
+        summary: "Approve a pending approval (auto-picks a sole one)",
         usage: "/approve [id]",
         args: &[arg("id", false, Some(Completer::PendingApprovals))],
         requires: Some("approvals"),
@@ -107,7 +108,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/deny",
         aliases: &[],
-        summary: "Deny Now item with reason",
+        summary: "Deny a pending approval, with a reason",
         usage: "/deny <id> [reason]",
         args: &[
             arg("id", true, Some(Completer::PendingApprovals)),
@@ -200,7 +201,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/inspect",
         aliases: &[],
-        summary: "Toggle or filter inspector drawer",
+        summary: "Toggle or filter the inspector overlay",
         usage: "/inspect [id|off]",
         args: &[arg("id|off", false, None)],
         requires: None,
@@ -235,7 +236,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/help",
-        aliases: &["/?"],
+        aliases: &["/?", "/h"],
         summary: "Show this help",
         usage: "/help",
         args: &[],
@@ -244,8 +245,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/quit",
-        aliases: &["/q"],
-        summary: "Exit TUI",
+        aliases: &["/q", "/wq"],
+        summary: "Exit golem",
         usage: "/quit",
         args: &[],
         requires: None,
@@ -265,13 +266,13 @@ fn run_approve(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
         rest = head.trim();
     }
     let id = if rest.is_empty() {
-        if state.now_lane.len() != 1 {
+        if state.approvals.len() != 1 {
             return Outcome::Error(format!(
-                "[approve] specify an id ({} pending in Now lane)",
-                state.now_lane.len()
+                "[approve] specify an id ({} pending)",
+                state.approvals.len()
             ));
         }
-        state.now_lane[0].id.clone()
+        state.approvals[0].id.clone()
     } else {
         rest.to_string()
     };
@@ -280,7 +281,7 @@ fn run_approve(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
             Outcome::Request(UserAction::ApproveAlways { id })
         }
         Some(action) => Outcome::Request(action),
-        None => Outcome::Error(format!("[approve] no pending Now item with id '{id}'")),
+        None => Outcome::Error(format!("[approve] no pending approval with id '{id}'")),
     }
 }
 
@@ -292,7 +293,7 @@ fn run_deny(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
     let note = parts.next().unwrap_or("denied by user").trim();
     match ctx.state.deny_now_with_note(id, note) {
         Some(action) => Outcome::Request(action),
-        None => Outcome::Error(format!("[deny] no pending Now item with id '{id}'")),
+        None => Outcome::Error(format!("[deny] no pending approval with id '{id}'")),
     }
 }
 
@@ -353,7 +354,7 @@ fn run_model(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
         return Outcome::Error("[model] usage: /model <alias>".into());
     }
     let alias = args.rest.to_string();
-    ctx.state.ambient.active_model = Some(alias.clone());
+    ctx.state.ambient.model = Some(alias.clone());
     Outcome::Request(UserAction::SwitchModel { model: alias })
 }
 
@@ -472,7 +473,7 @@ fn run_quit(_ctx: &mut Ctx<'_>, _args: ParsedArgs<'_>) -> Outcome {
 
 /// `/help` output, generated from the table (hidden commands omitted).
 pub fn help_lines(table: &[CommandSpec], caps: Option<&[String]>) -> Vec<String> {
-    let mut lines = vec!["[help] Slash commands:".to_string()];
+    let mut lines = vec!["[help] Slash commands (also as :command in NORMAL mode):".to_string()];
     for spec in table.iter().filter(|s| s.is_visible(caps)) {
         let mut left = spec.usage.to_string();
         if !spec.aliases.is_empty() {
@@ -484,7 +485,7 @@ pub fn help_lines(table: &[CommandSpec], caps: Option<&[String]>) -> Vec<String>
         "  //text                            Send a literal leading slash as a prompt".into(),
     );
     lines.push(
-        "  Keys: Enter=steer, Alt+Enter=follow-up, Tab=complete, Up/Down/PgUp/PgDn=scroll, Esc=clear"
+        "  Keys: ? lists them. Esc for NORMAL mode, : for the command line (:model, :help, :q)"
             .into(),
     );
     lines
@@ -512,7 +513,7 @@ fn split_command(text: &str) -> (&str, &str) {
 }
 
 /// Parse and run one slash-command line against `table`, without applying the outcome.
-pub fn run_in(table: &[CommandSpec], state: &mut TuiState, text: &str) -> Outcome {
+pub fn run_in(table: &[CommandSpec], state: &mut App, text: &str) -> Outcome {
     let (name, rest) = split_command(text.trim());
     let Some(spec) = table.iter().find(|s| s.matches(name)) else {
         return Outcome::Error(format!("[error] unknown command: {name} (try /help)"));
@@ -536,11 +537,11 @@ pub fn run_in(table: &[CommandSpec], state: &mut TuiState, text: &str) -> Outcom
 
 /// Run a slash-command line and apply local effects and errors to `state`. Returns the
 /// action for the session loop, if any. Never returns an action for an unknown command.
-pub fn dispatch_in(table: &[CommandSpec], state: &mut TuiState, text: &str) -> Option<UserAction> {
+pub fn dispatch_in(table: &[CommandSpec], state: &mut App, text: &str) -> Option<UserAction> {
     match run_in(table, state, text) {
         Outcome::Request(action) => Some(action),
         Outcome::Error(msg) => {
-            state.commit_line(msg);
+            state.flash_error(msg);
             None
         }
         Outcome::Local(effect) => {
@@ -550,8 +551,90 @@ pub fn dispatch_in(table: &[CommandSpec], state: &mut TuiState, text: &str) -> O
     }
 }
 
-pub fn dispatch(state: &mut TuiState, text: &str) -> Option<UserAction> {
+pub fn dispatch(state: &mut App, text: &str) -> Option<UserAction> {
     dispatch_in(COMMANDS, state, text)
+}
+
+fn arg_pool(completer: Completer, state: &App) -> Vec<String> {
+    match completer {
+        Completer::MountedShards => state
+            .ambient
+            .mounted_shards
+            .iter()
+            .map(|b| b.name.clone())
+            .collect(),
+        Completer::PendingApprovals => state.approvals.iter().map(|i| i.id.clone()).collect(),
+        Completer::ProviderNames => PROVIDER_IDS.iter().map(|s| (*s).to_string()).collect(),
+    }
+}
+
+/// The entries of the command menu for `line` (which starts with `/`): matching commands with
+/// their summaries, exact matches first, or the completions of the first argument.
+pub fn menu(table: &[CommandSpec], state: &App, line: &str) -> Vec<MenuEntry> {
+    if !line.starts_with('/') {
+        return Vec::new();
+    }
+    let caps = state.capabilities.as_deref();
+    match line.split_once(char::is_whitespace) {
+        None => {
+            let mut out: Vec<(bool, MenuEntry)> = table
+                .iter()
+                .filter(|s| s.is_visible(caps))
+                .filter_map(|s| {
+                    let matched = std::iter::once(s.name)
+                        .chain(s.aliases.iter().copied())
+                        .find(|n| n.starts_with(line))?;
+                    let exact = std::iter::once(s.name)
+                        .chain(s.aliases.iter().copied())
+                        .any(|n| n == line);
+                    let fill = if s.args.is_empty() {
+                        s.name.to_string()
+                    } else {
+                        format!("{} ", s.name)
+                    };
+                    let name = if exact { line } else { matched };
+                    Some((
+                        exact,
+                        MenuEntry {
+                            fill,
+                            label: s.name.to_string(),
+                            summary: s.summary.to_string(),
+                            name: name.to_string(),
+                            runs: s.args.is_empty(),
+                        },
+                    ))
+                })
+                .collect();
+            out.sort_by_key(|(exact, _)| !*exact);
+            out.into_iter().map(|(_, e)| e).collect()
+        }
+        Some((cmd, tail)) => {
+            let Some(spec) = table.iter().find(|s| s.matches(cmd) && s.is_visible(caps)) else {
+                return Vec::new();
+            };
+            let partial = tail.trim_start();
+            if partial.contains(char::is_whitespace) {
+                return Vec::new();
+            }
+            let Some(arg) = spec.args.first() else {
+                return Vec::new();
+            };
+            let Some(completer) = arg.completer else {
+                return Vec::new();
+            };
+            arg_pool(completer, state)
+                .into_iter()
+                .filter(|p| p.starts_with(partial))
+                .map(|p| MenuEntry {
+                    fill: format!("{cmd} {p}"),
+                    label: p.clone(),
+                    summary: arg.name.to_string(),
+                    name: p,
+                    runs: false,
+                })
+                .collect()
+        }
+    }
 }
 
 fn common_prefix(items: &[String]) -> String {
@@ -569,7 +652,7 @@ fn common_prefix(items: &[String]) -> String {
 
 /// Tab completion of the command name, or of the first argument when its [`ArgSpec`] has a
 /// completer. Returns the new buffer if completion changes it.
-pub fn complete_in(table: &[CommandSpec], state: &TuiState, buf: &str) -> Option<String> {
+pub fn complete_in(table: &[CommandSpec], state: &App, buf: &str) -> Option<String> {
     if !buf.starts_with('/') {
         return None;
     }
@@ -596,18 +679,7 @@ pub fn complete_in(table: &[CommandSpec], state: &TuiState, buf: &str) -> Option
                 return None;
             }
             let completer = spec.args.first()?.completer?;
-            let pool: Vec<String> = match completer {
-                Completer::MountedShards => state
-                    .ambient
-                    .mounted_shards
-                    .iter()
-                    .map(|b| b.name.clone())
-                    .collect(),
-                Completer::PendingApprovals => {
-                    state.now_lane.iter().map(|i| i.id.clone()).collect()
-                }
-                Completer::ProviderNames => PROVIDER_IDS.iter().map(|s| (*s).to_string()).collect(),
-            };
+            let pool = arg_pool(completer, state);
             let matches: Vec<String> = pool
                 .into_iter()
                 .filter(|p| p.starts_with(partial))
@@ -621,27 +693,38 @@ pub fn complete_in(table: &[CommandSpec], state: &TuiState, buf: &str) -> Option
     (new != buf).then_some(new)
 }
 
-pub fn complete(state: &TuiState, buf: &str) -> Option<String> {
+pub fn complete(state: &App, buf: &str) -> Option<String> {
     complete_in(COMMANDS, state, buf)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::{MountedShardBadge, NowItem, NowKind};
+    use crate::app::Approval;
+    use crate::tui::MountedShardBadge;
     use agd_proto::TaintLevel;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::time::Instant;
 
-    fn approval(id: &str) -> NowItem {
-        NowItem {
+    fn approval(id: &str) -> Approval {
+        Approval {
             id: id.into(),
-            title: "t".into(),
-            detail: "d".into(),
-            kind: NowKind::PolicyApproval {
-                principal: "p".into(),
-                tool: "t".into(),
-                target: "x".into(),
-                taint: TaintLevel::TrustedUser,
-            },
+            operation: "t".into(),
+            subject: "x".into(),
+            why: "d".into(),
+            taint: TaintLevel::TrustedUser,
+            can_always: false,
+            guard: false,
+        }
+    }
+
+    fn press(app: &mut App, code: KeyCode) -> Vec<crate::app::Action> {
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE), Instant::now())
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
         }
     }
 
@@ -652,43 +735,43 @@ mod tests {
         Outcome::Error(s.into())
     }
 
-    fn run(state: &mut TuiState, line: &str) -> Outcome {
+    fn run(state: &mut App, line: &str) -> Outcome {
         run_in(COMMANDS, state, line)
     }
 
     #[test]
     fn every_command_parses_to_its_outcome() {
-        let mut s = TuiState::new();
-        s.push_now(approval("a1"));
+        let mut s = App::default();
+        s.push_approval(approval("a1"));
         // approve: sole item auto-picked
         assert_eq!(
             run(&mut s, "/approve"),
             req(UserAction::ApproveNow { id: "a1".into() })
         );
-        assert!(s.now_lane.is_empty());
+        assert!(s.approvals.is_empty());
         assert_eq!(
             run(&mut s, "/approve"),
-            err("[approve] specify an id (0 pending in Now lane)")
+            err("[approve] specify an id (0 pending)")
         );
         assert_eq!(
             run(&mut s, "/approve zz"),
-            err("[approve] no pending Now item with id 'zz'")
+            err("[approve] no pending approval with id 'zz'")
         );
-        s.push_now(approval("a2"));
+        s.push_approval(approval("a2"));
         assert_eq!(
             run(&mut s, "/approve a2"),
             req(UserAction::ApproveNow { id: "a2".into() })
         );
 
         // deny
-        s.push_now(approval("d1"));
+        s.push_approval(approval("d1"));
         assert_eq!(
             run(&mut s, "/deny"),
             err("[deny] usage: /deny <id> [reason]")
         );
         assert_eq!(
             run(&mut s, "/deny nope"),
-            err("[deny] no pending Now item with id 'nope'")
+            err("[deny] no pending approval with id 'nope'")
         );
         assert_eq!(
             run(&mut s, "/deny d1 too risky"),
@@ -697,7 +780,7 @@ mod tests {
                 note: "too risky".into()
             })
         );
-        s.push_now(approval("d2"));
+        s.push_approval(approval("d2"));
         assert_eq!(
             run(&mut s, "/deny d2"),
             req(UserAction::DenyNow {
@@ -776,7 +859,7 @@ mod tests {
                 model: "opus".into()
             })
         );
-        assert_eq!(s.ambient.active_model.as_deref(), Some("opus"));
+        assert_eq!(s.ambient.model.as_deref(), Some("opus"));
 
         // clean / status / intentions / quit
         assert_eq!(run(&mut s, "/clean"), req(UserAction::Clean));
@@ -816,31 +899,33 @@ mod tests {
 
     #[test]
     fn unknown_command_is_a_local_error_and_sends_nothing() {
-        let mut s = TuiState::new();
+        let mut s = App::default();
         assert_eq!(
             run(&mut s, "/nope"),
             err("[error] unknown command: /nope (try /help)")
         );
-        s.input_buffer = "/nope arg".into();
-        assert_eq!(s.handle_key_submit(crate::tui::SubmitMode::Steer), None);
-        assert!(
-            s.stream_lines
-                .last()
-                .unwrap()
-                .contains("unknown command: /nope")
-        );
+        type_text(&mut s, "/nope arg");
+        assert!(press(&mut s, KeyCode::Enter).is_empty());
+        assert!(s.message_text().unwrap().contains("unknown command: /nope"));
         // Alt+Enter must not smuggle it through either.
-        s.input_buffer = "/nope".into();
-        assert_eq!(s.handle_key_submit(crate::tui::SubmitMode::FollowUp), None);
+        type_text(&mut s, "/nope");
+        let acts = s.on_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            Instant::now(),
+        );
+        assert!(acts.is_empty());
+        assert!(s.input.is_empty());
     }
 
     #[test]
     fn double_slash_sends_a_literal_slash_prompt() {
-        let mut s = TuiState::new();
-        s.input_buffer = "//etc/hosts please".into();
+        let mut s = App::default();
+        type_text(&mut s, "//etc/hosts please");
         assert_eq!(
-            s.handle_key_submit(crate::tui::SubmitMode::Steer),
-            Some(UserAction::StartTurn("/etc/hosts please".into()))
+            press(&mut s, KeyCode::Enter),
+            vec![crate::app::Action::User(UserAction::StartTurn(
+                "/etc/hosts please".into()
+            ))]
         );
     }
 
@@ -870,7 +955,7 @@ mod tests {
     #[test]
     fn missing_capability_hides_and_rejects() {
         let table = gated_table();
-        let mut s = TuiState::new();
+        let mut s = App::default();
         s.capabilities = Some(vec!["subscribe".into()]);
         let help = help_lines(&table, s.capabilities.as_deref()).join("\n");
         assert!(help.contains("/open") && !help.contains("/gated"));
@@ -890,7 +975,7 @@ mod tests {
 
     #[test]
     fn real_table_is_gated_by_welcome_capabilities() {
-        let mut s = TuiState::new();
+        let mut s = App::default();
         s.capabilities = Some(vec!["subscribe".into()]);
         assert!(
             matches!(run(&mut s, "/mount x"), Outcome::Error(m) if m.contains("missing capability 'shards'"))
@@ -901,7 +986,7 @@ mod tests {
 
     #[test]
     fn help_and_hint_list_every_visible_command() {
-        let s = TuiState::new();
+        let s = App::default();
         let help = help_lines(COMMANDS, None).join("\n");
         let hint = hint_names(COMMANDS, None, "/");
         assert_eq!(hint.len(), COMMANDS.len());
@@ -913,19 +998,13 @@ mod tests {
                 assert!(help.contains(a));
             }
         }
-        let rendered = crate::tui::DiffRenderer::new().render(
-            &{
-                let mut s = s.clone();
-                s.input_buffer = "/".into();
-                s
-            },
-            400,
-            12,
-        );
+        let entries = menu(COMMANDS, &s, "/");
         for spec in COMMANDS {
             assert!(
-                rendered.contains(spec.name),
-                "hint line missing {}",
+                entries
+                    .iter()
+                    .any(|e| e.label == spec.name && e.summary == spec.summary),
+                "menu missing {}",
                 spec.name
             );
         }
@@ -933,7 +1012,7 @@ mod tests {
 
     #[test]
     fn tab_completes_names_and_first_argument() {
-        let mut s = TuiState::new();
+        let mut s = App::default();
         // unique prefix completes, with a space when the command takes arguments
         assert_eq!(complete(&s, "/mou").as_deref(), Some("/mount "));
         assert_eq!(complete(&s, "/cl").as_deref(), Some("/clean"));
@@ -950,7 +1029,7 @@ mod tests {
             stale: false,
             taint: TaintLevel::TrustedUser,
         }];
-        s.push_now(approval("apr-1"));
+        s.push_approval(approval("apr-1"));
         assert_eq!(complete(&s, "/unmount c").as_deref(), Some("/unmount core"));
         assert_eq!(complete(&s, "/refresh ").as_deref(), Some("/refresh core"));
         assert_eq!(
@@ -965,12 +1044,37 @@ mod tests {
             "no completer for shard slugs"
         );
 
-        // wired to the Tab key
-        s.input_buffer = "/unm".into();
-        assert_eq!(
-            s.handle_key(crate::tui::KeyEvent::Tab),
-            crate::tui::InputAction::Redraw
+        // The menu accepts a partial command by completing it (Enter on a strict prefix).
+        let mut s = App::default();
+        type_text(&mut s, "/unm");
+        assert!(press(&mut s, KeyCode::Enter).is_empty());
+        assert_eq!(s.input.text(), "/unmount ");
+    }
+
+    #[test]
+    fn menu_lists_matches_arguments_and_respects_capabilities() {
+        let mut s = App::default();
+        let names = |s: &App, line: &str| -> Vec<String> {
+            menu(COMMANDS, s, line)
+                .into_iter()
+                .map(|e| e.label)
+                .collect()
+        };
+        assert_eq!(names(&s, "/mo"), vec!["/mount", "/model"]);
+        // Aliases match too, exact first.
+        assert_eq!(names(&s, "/q"), vec!["/quit"]);
+        assert!(menu(COMMANDS, &s, "/q")[0].runs);
+        assert!(!menu(COMMANDS, &s, "/mount")[0].runs);
+        s.push_approval(approval("apr-1"));
+        let e = menu(COMMANDS, &s, "/approve a");
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].fill, "/approve apr-1");
+        s.capabilities = Some(vec!["subscribe".into()]);
+        assert!(
+            names(&s, "/mou").is_empty(),
+            "gated commands are not listed"
         );
-        assert_eq!(s.input_buffer, "/unmount ");
+        assert!(names(&s, "/").contains(&"/clean".to_string()));
+        assert!(menu(COMMANDS, &s, "plain").is_empty());
     }
 }

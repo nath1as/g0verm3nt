@@ -1,0 +1,30 @@
+
+ g╭ Help ────────────────────────────────────────────────────────────────────────────────────────╮
+ m│ INSERT (typing goes to the input box)                                                        │
+  │   Enter                    send (steers a running turn, otherwise starts one)                │
+ v│   Alt-Enter                queue as a follow-up                                              │
+ m│   Ctrl-J                   new line                                                          │
+  │   Shift-Enter              new line (where the terminal reports it)                          │
+ T│   Up                       previous prompt (one-line input), else move up                    │
+  │   Down                     next prompt (one-line input), else move down                      │
+  │   Left                     line editing                                                      │
+  │   Ctrl-A / Home            start of line                                                     │
+  │   Ctrl-E / End             end of line                                                       │
+  │   Alt-B                    word left                                                         │
+  │   Alt-F                    word right                                                        │
+  │   Ctrl-W                   delete the word before the cursor                                 │
+  │   Ctrl-U                   delete to the start of the line                                   │
+  │   Ctrl-K                   delete to the end of the line                                     │
+  │   Esc                      close the menu, otherwise NORMAL mode                             │
+  │   Ctrl-C                   clear the input; on an empty input press twice to quit            │
+  │   Ctrl-D                   quit (on an empty input)                                          │
+  │   ?                        help (on an empty input)                                          │
+  │   /                        command menu (as the first character)                             │
+  │   Paste                    inserted as text, newlines included; never sent by the paste      │
+  │                                                                                              │
+  │ NORMAL (the keyboard drives the transcript)                                                  │
+╭─│   j / Down                 scroll a line down                                                │─╮
+│ │   k / Up                   scroll a line up                                                  │ │
+╰─│   Ctrl-D                   half a page down                                                  │─╯
+ I╰ q close · j/k scroll ────────────────────────────────────────────────────────────────────────╯l
+ ? shortcuts · / commands · esc normal mode

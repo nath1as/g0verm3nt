@@ -60,12 +60,6 @@ MOCK_LOG="$TMP/mock.log"
 mkdir -p "$TMP/workspace"
 : > "$MOCK_LOG"
 
-plain() { # strip ANSI escapes, turning cursor-position moves into newlines
-  python3 -I -c 'import re,sys
-t=sys.stdin.read()
-t=re.sub(r"\x1b\[\d+;\d+H","\n",t)
-print(re.sub(r"\x1b\[[0-9;?]*[A-Za-z]","",t))'
-}
 requests() { wc -l < "$MOCK_LOG" | tr -d ' '; }
 wait_for() { # wait_for <seconds> <command...>
   local n=$(( $1 * 10 )); shift
@@ -114,8 +108,9 @@ if [[ $REAL == 1 ]]; then
   "$AGD" send --socket "$SOCK" --source smoke "Reply with one short sentence." >/dev/null
   check "real turn completes (llm_calls >= 1)" wait_for 90 calls_at_least 1
   wait_for 5 daemon_idle || true
-  SCREEN="$("$GOLEM" --socket "$SOCK" --once | plain)"
-  REPLY="$(printf '%s\n' "$SCREEN" | grep -v -e '^ *agd \[' -e '^User:' -e '^\[IDLE\]' -e '^ *$' || true)"
+  # --once prints one frame as plain text: the model's answer is a line starting with the bullet.
+  SCREEN="$("$GOLEM" --socket "$SOCK" --once)"
+  REPLY="$(printf '%s\n' "$SCREEN" | grep -E '^ ● .+' || true)"
   check "model reply is non-empty" test -n "$REPLY"
   status_json | python3 -I -c '
 import json,sys

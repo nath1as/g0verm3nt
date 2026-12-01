@@ -1,17 +1,9 @@
-//! POSIX raw terminal (`termios`) RAII guard, TTY detection, and window size queries.
+//! TTY detection, window size queries and the no-echo guard (`termios`). The interface itself
+//! takes the terminal through [`crate::term`].
 
 use std::fmt;
-use std::io::{self, Write};
+use std::io;
 use std::mem::MaybeUninit;
-
-/// ANSI escape sequence switching to the terminal alternate screen buffer.
-pub const ENTER_ALT_SCREEN: &str = "\x1b[?1049h";
-/// ANSI escape sequence returning from the alternate screen buffer.
-pub const LEAVE_ALT_SCREEN: &str = "\x1b[?1049l";
-/// ANSI escape sequence hiding the terminal cursor.
-pub const HIDE_CURSOR: &str = "\x1b[?25l";
-/// ANSI escape sequence restoring terminal cursor visibility.
-pub const SHOW_CURSOR: &str = "\x1b[?25h";
 
 /// Terminal dimensions in character columns and rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,84 +79,6 @@ fn set_termios(fd: libc::c_int, termios: &libc::termios) -> io::Result<()> {
     Ok(())
 }
 
-/// RAII guard placing `STDIN_FILENO` into raw input mode and restoring the saved
-/// `termios` unconditionally on drop.
-pub struct RawTtyGuard {
-    fd: libc::c_int,
-    original: libc::termios,
-    alt_screen_active: bool,
-}
-
-impl fmt::Debug for RawTtyGuard {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RawTtyGuard")
-            .field("fd", &self.fd)
-            .field("alt_screen_active", &self.alt_screen_active)
-            .finish_non_exhaustive()
-    }
-}
-
-impl RawTtyGuard {
-    /// Saves the current `STDIN_FILENO` `termios` and enables raw input mode
-    /// (`!(ICANON | ECHO | IEXTEN | ICRNL | IXON)`, `VMIN = 1`, `VTIME = 0`, preserving `OPOST`).
-    pub fn acquire_stdin() -> io::Result<Self> {
-        let fd = libc::STDIN_FILENO;
-        let original = get_termios(fd)?;
-        let mut raw = original;
-
-        raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::IEXTEN);
-        raw.c_iflag &= !(libc::ICRNL | libc::IXON);
-        raw.c_cc[libc::VMIN] = 1;
-        raw.c_cc[libc::VTIME] = 0;
-
-        set_termios(fd, &raw)?;
-        Ok(Self {
-            fd,
-            original,
-            alt_screen_active: false,
-        })
-    }
-
-    /// Switches stdout to the alternate screen and hides the cursor; automatically
-    /// reversed when this guard is dropped.
-    pub fn enter_alt_screen(&mut self) -> io::Result<()> {
-        if self.alt_screen_active {
-            return Ok(());
-        }
-        let mut stdout = io::stdout().lock();
-        stdout.write_all(ENTER_ALT_SCREEN.as_bytes())?;
-        stdout.write_all(HIDE_CURSOR.as_bytes())?;
-        stdout.flush()?;
-        self.alt_screen_active = true;
-        Ok(())
-    }
-
-    /// Explicitly leaves the alternate screen and restores the cursor if active.
-    pub fn leave_alt_screen(&mut self) -> io::Result<()> {
-        if !self.alt_screen_active {
-            return Ok(());
-        }
-        self.alt_screen_active = false;
-        let mut stdout = io::stdout().lock();
-        stdout.write_all(SHOW_CURSOR.as_bytes())?;
-        stdout.write_all(LEAVE_ALT_SCREEN.as_bytes())?;
-        stdout.flush()
-    }
-}
-
-impl Drop for RawTtyGuard {
-    fn drop(&mut self) {
-        if self.alt_screen_active {
-            let mut stdout = io::stdout().lock();
-            let _ = stdout.write_all(SHOW_CURSOR.as_bytes());
-            let _ = stdout.write_all(LEAVE_ALT_SCREEN.as_bytes());
-            let _ = stdout.flush();
-            self.alt_screen_active = false;
-        }
-        let _ = set_termios(self.fd, &self.original);
-    }
-}
-
 /// RAII guard turning terminal echo off on stdin (line mode stays on), restoring it on drop.
 /// Used to read a key without showing it (`golem provider set --prompt`).
 pub struct NoEchoGuard {
@@ -209,14 +123,6 @@ mod tests {
         if let Some(size) = terminal_size() {
             assert!(size.cols > 0);
             assert!(size.rows > 0);
-        }
-    }
-
-    #[test]
-    fn acquire_stdin_handles_non_tty_cleanly() {
-        if !is_stdin_tty() {
-            let err = RawTtyGuard::acquire_stdin().unwrap_err();
-            assert!(err.raw_os_error().is_some());
         }
     }
 }

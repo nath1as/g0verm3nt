@@ -10,13 +10,28 @@ and must refuse. Writes the ANSI-stripped output to OUTFILE (which run.sh greps 
 prints one PASS/FAIL line per expectation and exits non-zero if any fails. Dependency-free.
 """
 
+import fcntl
+import importlib.util
 import os
 import pty
 import re
 import select
+import struct
 import sys
+import termios
 import time
 
+
+def load_vt():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vt.py")
+    spec = importlib.util.spec_from_file_location("vt", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+vt = load_vt()
+COLS, ROWS = 100, 30
 ARG_TOKEN = "argform-token-0123456789"
 
 
@@ -28,11 +43,13 @@ class Session:
     def __init__(self, argv):
         pid, fd = pty.fork()
         if pid == 0:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
             os.environ["TERM"] = "xterm-256color"
             for name in ("SMOKE_KEY", "SMOKE_WRONG_KEY"):
                 os.environ.pop(name, None)
             os.execv(argv[0], argv)
         self.pid, self.fd, self.chunks = pid, fd, []
+        self.screen = vt.Screen(COLS, ROWS)
 
     def pump(self, seconds):
         end = time.time() + seconds
@@ -46,6 +63,7 @@ class Session:
                 if not data:
                     return
                 self.chunks.append(data)
+                self.screen.feed(data)
 
     def send(self, text, wait):
         os.write(self.fd, text.encode())
@@ -76,44 +94,48 @@ def main():
     s = Session([golem, "--socket", sock])
     s.pump(1.5)
 
+    scr = s.screen
+
     # 1. A key as a command argument is refused and not echoed back.
     s.send(f"/provider add synthetic {ARG_TOKEN}", 0.5)
     mark = len(s.raw())
     s.send("\r", 1.0)
-    after = strip(s.raw()[mark:])
-    check("argument form is refused with an explanation", "cannot be given as a command argument" in after)
-    check("the refused argument is not echoed after Enter", ARG_TOKEN not in after)
+    check("argument form is refused with an explanation", "cannot be given as a command argument" in scr.everything())
+    check("the refused argument is not on the screen after Enter", ARG_TOKEN not in scr.text())
+    check("the refused argument is not echoed in the output after Enter", ARG_TOKEN not in strip(s.raw()[mark:]))
 
     # 2. Masked entry of a wrong key: bullets, never the text, then the daemon's refusal.
     s.send("/provider add synthetic\r", 0.7)
-    check("prompt names the provider", "API key for synthetic:" in strip(s.raw()))
+    check("prompt names the provider", "API key for synthetic:" in scr.text())
+    check("the mode block reads SECRET", "SECRET" in scr.text())
     mark = len(s.raw())
     s.send(wrong, 0.7)
     typed = strip(s.raw()[mark:])
-    check("typed characters are shown as bullets", "•" in typed)
-    check("the wrong key is not on screen while typed", wrong not in typed)
+    check("typed characters are shown as bullets", "•" in scr.text() and scr.text().count("•") == len(wrong))
+    check("the wrong key is not on screen while typed", wrong not in typed and wrong not in scr.everything())
     s.send("\r", 4.0)
-    check("the daemon rejects the wrong key", "synthetic rejected the key (HTTP 401)" in strip(s.raw()))
+    check("the daemon rejects the wrong key", "synthetic rejected the key (HTTP 401)" in scr.everything())
 
     # 3. The right key, pasted in one write.
     s.send("/login synthetic\r", 0.7)
     mark = len(s.raw())
     s.send(key, 0.7)
-    check("the key is not on screen while pasted", key not in strip(s.raw()[mark:]))
+    check("the key is not on screen while pasted", key not in strip(s.raw()[mark:]) and key not in scr.everything())
     s.send("\r", 5.0)
     check(
         "key accepted, the configured default model is in use",
-        "synthetic: key accepted, using synthetic:test-model" in strip(s.raw()),
+        "synthetic: key accepted, using synthetic:test-model" in scr.everything(),
     )
 
     # 4. A turn succeeds with no restart; /provider shows where the key comes from.
     s.send("hello after the key\r", 4.0)
-    check("a turn succeeds", "Hello from mock synthetic." in strip(s.raw()))
+    check("a turn succeeds", "Hello from mock synthetic." in scr.everything())
     s.send("/provider\r", 1.5)
-    check("/provider lists the vault source", "synthetic: key from vault" in strip(s.raw()))
-    s.send("/quit\r", 1.5)
+    check("/provider lists the vault source", "synthetic: key from vault" in scr.everything())
+    s.send("\x1b", 0.6)
+    s.send(":q\r", 1.5)
     exited = s.finish() is not None
-    check("exits on /quit", exited)
+    check("exits on :q", exited)
 
     # 5. `golem provider set` on a terminal refuses.
     cli = Session([golem, "provider", "set", "synthetic", "--socket", sock])
@@ -122,7 +144,7 @@ def main():
     out = strip(cli.raw())
     check("`golem provider set` refuses a terminal on stdin", code not in (0, None) and "refusing to read a key from a terminal" in out)
 
-    text = strip(s.raw()) + "\n" + out
+    text = s.screen.everything() + "\n" + out
     with open(outfile, "w") as f:
         f.write(text)
     raw_all = s.raw() + cli.raw()

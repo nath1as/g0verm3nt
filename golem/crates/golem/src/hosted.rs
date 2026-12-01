@@ -14,8 +14,8 @@ use agd_proto::ClientInfo;
 
 use crate::cli::LoginArgs;
 use crate::{
-    ConnectFailure, GolemError, Result, TuiArgs, drive, frame_size, one_shot, render_once,
-    write_frame_to_stdout,
+    ConnectFailure, GolemError, Result, TuiArgs, conn_info, drive, frame_size, one_shot,
+    render_once_with, write_text_to_stdout,
 };
 
 /// One-line, human text for a hosted-access failure. `server` is the base URL in use.
@@ -96,34 +96,47 @@ pub async fn run_hosted(args: &TuiArgs) -> Result<()> {
 
 /// Render one frame from the hosted mind and return it (the `--once` path).
 pub async fn hosted_once_frame(creds: &Credentials, width: u16, height: u16) -> Result<String> {
-    let (mut client, _welcome) = connect_hosted(creds, info())
+    let (mut client, welcome) = connect_hosted(creds, info())
         .await
         .map_err(|e| to_golem(&e, &creds.server_url))?;
-    render_once(&mut client, width, height).await
+    render_once_with(
+        &mut client,
+        Some(welcome.capabilities),
+        conn_info("hosted".into(), "hosted", None),
+        width,
+        height,
+    )
+    .await
 }
 
 pub async fn run_hosted_with(args: &TuiArgs, creds: Credentials) -> Result<()> {
     if one_shot(args) {
         let (width, height) = frame_size(args);
         let frame = hosted_once_frame(&creds, width, height).await?;
-        return write_frame_to_stdout(&frame);
+        return write_text_to_stdout(&frame);
     }
     let (client, welcome) = connect_hosted(&creds, info())
         .await
         .map_err(|e| to_golem(&e, &creds.server_url))?;
     let reconnect_creds = creds.clone();
-    drive(client, welcome, args, move || {
-        let creds = reconnect_creds.clone();
-        async move {
-            connect_hosted(&creds, info())
-                .await
-                .map(|(client, _welcome)| client)
-                .map_err(|error| HostedFailure {
-                    error,
-                    server: creds.server_url.clone(),
-                })
-        }
-    })
+    drive(
+        client,
+        welcome,
+        args,
+        conn_info("hosted".into(), "hosted", Some(args)),
+        move || {
+            let creds = reconnect_creds.clone();
+            async move {
+                connect_hosted(&creds, info())
+                    .await
+                    .map(|(client, _welcome)| client)
+                    .map_err(|error| HostedFailure {
+                        error,
+                        server: creds.server_url.clone(),
+                    })
+            }
+        },
+    )
     .await
 }
 

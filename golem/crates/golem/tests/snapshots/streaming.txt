@@ -1,0 +1,30 @@
+ > run the tests and fix what fails
+
+ ✻ Thought
+
+ ● fs_read(Cargo.toml)
+   ⎿ 34 lines
+ ⠋ bash(cargo test)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ ⠋ Running bash… 12s · ↑ 1.9k ↓ 70
+ ⧗ queued: then update the changelog
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ > and                                                                                            │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ INSERT   syn:small:text  ~/Code/proj                                  63% cached  $0.0011  ● local
+ ? shortcuts · / commands · esc normal mode

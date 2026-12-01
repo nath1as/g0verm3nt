@@ -1,0 +1,1095 @@
+//! Drawing: the four regions (transcript, activity line, input box, status and message lines),
+//! the command menu, the approval box and the overlays, on ratatui.
+//!
+//! [`draw`] takes `&mut App` only to update what drawing learns (the geometry scrolling keys
+//! use, the wrap caches, the scroll position); it decides nothing about the app's behaviour.
+
+use agd_proto::{TaintLevel, ToolStatus, TranscriptItem};
+use ratatui::Frame;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use unicode_width::UnicodeWidthStr;
+
+use crate::app::{App, Approval, BOX_SUBJECT_LINES, Mode, Overlay, PendingKind, Reveal};
+use crate::items::{self, compact_tokens, user_lines};
+use crate::keymap::{self, HelpLine};
+use crate::markdown::{hard_wrap, text_width, wrap_plain};
+use crate::theme::Theme;
+use crate::transcript::Item;
+
+const MAX_INPUT_ROWS: usize = 8;
+const MENU_ROWS: usize = 8;
+
+fn spans_width(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(|s| text_width(&s.content)).sum()
+}
+
+fn short_home(path: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() && path == home => "~".to_string(),
+        Ok(home) if !home.is_empty() && path.starts_with(&format!("{home}/")) => {
+            format!("~{}", &path[home.len()..])
+        }
+        _ => path.to_string(),
+    }
+}
+
+/// `path` with the home directory shown as `~`.
+pub fn tilde(path: &str) -> String {
+    short_home(path)
+}
+
+fn spinner_frame(app: &App, theme: &Theme) -> &'static str {
+    let ms = app
+        .turn_started
+        .map_or(0, |t| app.now.saturating_duration_since(t).as_millis());
+    let frames = theme.glyphs.spinner;
+    frames[(ms / 100) as usize % frames.len()]
+}
+
+// ---------------------------------------------------------------------------- welcome
+
+fn welcome_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
+    let dim = theme.dim();
+    let row = |spans: Vec<Span<'static>>| {
+        let mut v = vec![Span::raw(" ")];
+        v.extend(spans);
+        Line::from(v)
+    };
+    let model = app.ambient.model.clone().unwrap_or_else(|| "n/a".into());
+    let mut out = vec![
+        Line::default(),
+        row(vec![Span::styled(
+            "golem",
+            theme.accent().patch(theme.bold()),
+        )]),
+        row(vec![Span::styled("minds for hire", dim)]),
+        Line::default(),
+    ];
+    let target = if app.conn.target.is_empty() {
+        "the daemon".to_string()
+    } else {
+        app.conn.target.clone()
+    };
+    let version = if app.conn.version.is_empty() {
+        String::new()
+    } else {
+        format!("v{} {} ", app.conn.version, theme.glyphs.sep)
+    };
+    out.push(row(vec![Span::styled(
+        format!("{version}connected to {target}"),
+        dim,
+    )]));
+    out.push(row(vec![
+        Span::styled("model ", dim),
+        Span::raw(model),
+        Span::styled(format!(" {} workspace ", theme.glyphs.sep), dim),
+        Span::raw(app.conn.workspace.clone()),
+    ]));
+    out.push(Line::default());
+    out.push(row(vec![Span::styled("Tips", theme.bold())]));
+    for tip in [
+        "? for shortcuts, / for commands",
+        "esc for NORMAL mode: j / k scroll, / searches, : runs a command",
+        "alt-enter queues a follow-up while a turn is running",
+    ] {
+        out.push(row(vec![Span::styled(format!("  {tip}"), dim)]));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------- approval box
+
+fn approval_box_lines(app: &App, a: &Approval, inner: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let dim = theme.dim();
+    let mut lines: Vec<Line<'static>> =
+        vec![Line::from(Span::styled(a.operation.clone(), theme.bold()))];
+    let subject = wrap_plain(&a.subject, inner.saturating_sub(2).max(4));
+    let truncated = app.approval_truncated();
+    for l in subject.iter().take(BOX_SUBJECT_LINES) {
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(l.clone(), theme.accent()),
+        ]));
+    }
+    if truncated {
+        lines.push(Line::from(Span::styled(
+            format!("  {} truncated, o opens it in full", theme.glyphs.ellipsis),
+            theme.warn(),
+        )));
+    }
+    for l in wrap_plain(&format!("why: {}", a.why), inner.max(4)) {
+        lines.push(Line::from(Span::styled(l, dim)));
+    }
+    if a.taint != TaintLevel::TrustedUser {
+        lines.push(Line::from(Span::styled(
+            format!("context taint: {}", taint_word(a.taint)),
+            theme.warn(),
+        )));
+    }
+    lines.push(Line::default());
+    let key = |k: &str, label: &str, live: bool| -> Vec<Span<'static>> {
+        let ks = if live { theme.bold() } else { dim };
+        vec![
+            Span::styled(format!(" {k} "), ks),
+            Span::styled(format!("{label}   "), if live { Style::new() } else { dim }),
+        ]
+    };
+    let mut keys: Vec<Span<'static>> = Vec::new();
+    if app.current_mode() != Mode::Normal {
+        keys.push(Span::styled("press esc, then y / n", theme.warn()));
+    } else {
+        let live = !app.approval_keys_locked(app.now);
+        keys.extend(key("y", "yes", live));
+        if a.can_always {
+            keys.extend(key("A", "yes, always for this command", live));
+        }
+        keys.extend(key("n", "no", live));
+        if app.approvals.len() > 1 {
+            keys.extend(key("]", "next", live));
+            keys.extend(key("[", "prev", live));
+        }
+        if truncated {
+            keys.extend(key("o", "open", live));
+        }
+    }
+    lines.push(Line::from(keys));
+    lines
+}
+
+fn taint_word(t: TaintLevel) -> &'static str {
+    match t {
+        TaintLevel::TrustedUser => "trusted",
+        TaintLevel::LocalRepo => "local repo",
+        TaintLevel::UntrustedExternal => "untrusted external",
+    }
+}
+
+// ---------------------------------------------------------------------------- status line
+
+struct Seg {
+    spans: Vec<Span<'static>>,
+    /// Higher is dropped first when the line is too narrow.
+    drop_rank: u8,
+}
+
+fn status_line(app: &App, width: usize, theme: &Theme) -> Line<'static> {
+    let dim = theme.dim();
+    let mode = app.current_mode();
+    let block = Span::styled(format!(" {} ", mode.label()), theme.mode_block(mode));
+    let mut left: Vec<Seg> = Vec::new();
+    left.push(Seg {
+        spans: vec![Span::raw(
+            app.ambient
+                .model
+                .clone()
+                .unwrap_or_else(|| "no model".into()),
+        )],
+        drop_rank: 3,
+    });
+    match app.ambient.taint {
+        Some(TaintLevel::LocalRepo) => left.push(Seg {
+            spans: vec![Span::styled("[local]", theme.warn())],
+            drop_rank: 1,
+        }),
+        Some(TaintLevel::UntrustedExternal) => left.push(Seg {
+            spans: vec![Span::styled("[untrusted]", theme.error())],
+            drop_rank: 1,
+        }),
+        _ => {}
+    }
+    if !app.approvals.is_empty() {
+        let n = app.approvals.len();
+        left.push(Seg {
+            spans: vec![Span::styled(
+                format!("{n} approval{}", if n == 1 { "" } else { "s" }),
+                theme.warn(),
+            )],
+            drop_rank: 0,
+        });
+    }
+    if !app.conn.workspace.is_empty() {
+        left.push(Seg {
+            spans: vec![Span::styled(app.conn.workspace.clone(), dim)],
+            drop_rank: 4,
+        });
+    }
+    let mut right: Vec<Seg> = Vec::new();
+    if app.ambient.kv_pct > 0.0 {
+        right.push(Seg {
+            spans: vec![Span::styled(
+                format!("{:.0}% cached", app.ambient.kv_pct),
+                dim,
+            )],
+            drop_rank: 5,
+        });
+    }
+    if app.ambient.billed_usd > 0.0 {
+        right.push(Seg {
+            spans: vec![Span::styled(format!("${:.4}", app.ambient.billed_usd), dim)],
+            drop_rank: 2,
+        });
+    }
+    let g = &theme.glyphs;
+    let conn = if app.reconnecting {
+        Span::styled(
+            format!("{} reconnecting…", g.dot_off).replace('…', g.ellipsis),
+            theme.warn(),
+        )
+    } else if let Some(n) = &app.notice {
+        Span::styled(format!("{} offline: {n}", g.dot_off), theme.error())
+    } else {
+        let label = if app.conn.short.is_empty() {
+            "connected"
+        } else {
+            &app.conn.short
+        };
+        Span::styled(format!("{} {label}", g.dot_on), theme.ok())
+    };
+    right.push(Seg {
+        spans: vec![conn],
+        drop_rank: 0,
+    });
+
+    let build = |left: &[Seg], right: &[Seg]| -> (usize, usize) {
+        let lw = text_width(&format!(" {} ", mode.label()))
+            + left
+                .iter()
+                .map(|s| 2 + spans_width(&s.spans))
+                .sum::<usize>();
+        let rw = right.iter().map(|s| spans_width(&s.spans)).sum::<usize>()
+            + right.len().saturating_sub(1) * 2;
+        (lw, rw)
+    };
+    loop {
+        let (lw, rw) = build(&left, &right);
+        if lw + rw + 2 <= width {
+            break;
+        }
+        // Drop the highest-ranked segment still present.
+        let l_max = left.iter().map(|s| s.drop_rank).max();
+        let r_max = right.iter().map(|s| s.drop_rank).max();
+        match (l_max, r_max) {
+            (Some(l), Some(r)) if l >= r && l > 0 => {
+                let i = left.iter().position(|s| s.drop_rank == l).unwrap_or(0);
+                left.remove(i);
+            }
+            (_, Some(r)) if r > 0 => {
+                let i = right.iter().position(|s| s.drop_rank == r).unwrap_or(0);
+                right.remove(i);
+            }
+            (Some(l), _) if l > 0 => {
+                let i = left.iter().position(|s| s.drop_rank == l).unwrap_or(0);
+                left.remove(i);
+            }
+            _ => break,
+        }
+    }
+    let (lw, rw) = build(&left, &right);
+    let mut spans = vec![block];
+    for s in left {
+        spans.push(Span::raw("  "));
+        spans.extend(s.spans);
+    }
+    let gap = width.saturating_sub(lw + rw + 1);
+    spans.push(Span::raw(" ".repeat(gap)));
+    let n = right.len();
+    for (i, s) in right.into_iter().enumerate() {
+        spans.extend(s.spans);
+        if i + 1 < n {
+            spans.push(Span::raw("  "));
+        }
+    }
+    Line::from(spans)
+}
+
+// ---------------------------------------------------------------------------- message line
+
+fn hint_text(app: &App) -> String {
+    let sep = " · ";
+    if app.secret.is_some() {
+        return ["enter store the key", "esc cancel"].join(sep);
+    }
+    match app.mode {
+        Mode::Insert => {
+            if !app.approvals.is_empty() {
+                "approval needed · esc then y / n".to_string()
+            } else if app.menu_open() {
+                ["tab next", "enter select", "esc close menu"].join(sep)
+            } else {
+                ["? shortcuts", "/ commands", "esc normal mode"].join(sep)
+            }
+        }
+        Mode::Normal => {
+            if let Some(s) = &app.search {
+                let c = s.cur.map_or(0, |c| c + 1);
+                return format!(
+                    "/{} [{c}/{}] · n next · N previous · esc clear",
+                    s.query,
+                    s.matches.len()
+                );
+            }
+            [
+                "j/k scroll",
+                "{ } select",
+                "za fold",
+                "/ search",
+                ": command",
+                "i insert",
+                "? help",
+            ]
+            .join(sep)
+        }
+        Mode::Command => ["tab complete", "enter run", "esc cancel"].join(sep),
+        Mode::Search => ["enter keep", "esc cancel"].join(sep),
+        Mode::Secret => String::new(),
+    }
+}
+
+/// Lines of the message area (1 to 3) and the cursor column when a line is being typed.
+fn message_lines(
+    app: &App,
+    width: usize,
+    theme: &Theme,
+) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
+    let w = width.max(4);
+    match app.current_mode() {
+        Mode::Command => {
+            let text = format!(":{}", app.cmdline.text());
+            let col = text_width(&format!(":{}", &app.cmdline.text()[..app.cmdline.cursor()]));
+            return (vec![Line::from(Span::raw(text))], Some((0, col)));
+        }
+        Mode::Search => {
+            let q = app.cmdline.text();
+            let mut spans = vec![Span::raw(format!("/{q}"))];
+            if let Some(s) = &app.search
+                && !q.is_empty()
+            {
+                let c = s.cur.map_or(0, |c| c + 1);
+                let tag = format!("  [{c}/{}]", s.matches.len());
+                spans.push(Span::styled(tag, theme.dim()));
+            }
+            let col = text_width(&format!("/{}", &q[..app.cmdline.cursor()]));
+            return (vec![Line::from(spans)], Some((0, col)));
+        }
+        _ => {}
+    }
+    if let Some(m) = &app.msg {
+        let style = if m.error { theme.error() } else { Style::new() };
+        let lines: Vec<Line<'static>> = wrap_plain(&items::scrub(&m.text), w.saturating_sub(1))
+            .into_iter()
+            .take(3)
+            .map(|l| Line::from(Span::styled(format!(" {l}"), style)))
+            .collect();
+        return (lines, None);
+    }
+    (
+        vec![Line::from(Span::styled(
+            format!(" {}", hint_text(app)),
+            theme.dim(),
+        ))],
+        None,
+    )
+}
+
+// ---------------------------------------------------------------------------- input box
+
+struct InputView {
+    lines: Vec<Line<'static>>,
+    cursor: (usize, usize),
+}
+
+fn input_view(app: &App, inner_w: usize, theme: &Theme) -> InputView {
+    if let Some(entry) = &app.secret {
+        let prefix = format!(" API key for {}: ", entry.provider());
+        let room = inner_w.saturating_sub(text_width(&prefix) + 1);
+        let n = entry.len().min(room);
+        let bullets = theme.glyphs.secret.repeat(n);
+        let col = text_width(&prefix) + n;
+        return InputView {
+            lines: vec![Line::from(vec![
+                Span::styled(prefix, theme.warn().patch(theme.bold())),
+                Span::raw(bullets),
+            ])],
+            cursor: (0, col),
+        };
+    }
+    let text_w = inner_w.saturating_sub(3).max(1);
+    let rows = app.input.rows(text_w);
+    let (crow, ccol) = app.input.cursor_cell(text_w);
+    let start = if rows.len() > MAX_INPUT_ROWS {
+        (crow + 1)
+            .saturating_sub(MAX_INPUT_ROWS)
+            .min(rows.len() - MAX_INPUT_ROWS)
+    } else {
+        0
+    };
+    let mut lines = Vec::new();
+    for (i, (s, e)) in rows.iter().enumerate().skip(start).take(MAX_INPUT_ROWS) {
+        let prefix = if i == 0 {
+            Span::styled(" > ", theme.accent().patch(theme.bold()))
+        } else {
+            Span::raw("   ")
+        };
+        let body = items::scrub(&app.input.text()[*s..*e]);
+        lines.push(Line::from(vec![prefix, Span::raw(body)]));
+    }
+    if app.input.is_empty() {
+        lines[0]
+            .spans
+            .push(Span::styled("type a message, / for commands", theme.dim()));
+    }
+    InputView {
+        lines,
+        cursor: (crow - start, ccol + 3),
+    }
+}
+
+// ---------------------------------------------------------------------------- transcript
+
+fn highlight_line(line: Line<'static>, query: &str, style: Style) -> Line<'static> {
+    let q: Vec<char> = query.to_lowercase().chars().collect();
+    if q.is_empty() {
+        return line;
+    }
+    let mut cells: Vec<(char, Style)> = Vec::new();
+    for s in &line.spans {
+        for c in s.content.chars() {
+            cells.push((c, s.style));
+        }
+    }
+    let lower: Vec<char> = cells
+        .iter()
+        .map(|(c, _)| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
+    let mut hit = false;
+    let mut i = 0;
+    while i + q.len() <= lower.len() {
+        if lower[i..i + q.len()] == q[..] {
+            for cell in &mut cells[i..i + q.len()] {
+                cell.1 = cell.1.patch(style);
+            }
+            hit = true;
+            i += q.len();
+        } else {
+            i += 1;
+        }
+    }
+    if !hit {
+        return line;
+    }
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (c, st) in cells {
+        match spans.last_mut() {
+            Some(last) if last.style == st => last.content.to_mut().push(c),
+            _ => spans.push(Span::styled(c.to_string(), st)),
+        }
+    }
+    Line::from(spans)
+}
+
+/// Lines below the transcript that belong to it but are not items yet: prompts sent from here
+/// that the daemon has not echoed back.
+fn pending_start_lines(app: &App, width: usize, theme: &Theme, gap: bool) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    for p in app.pending.iter().filter(|p| p.kind == PendingKind::Start) {
+        if gap || !out.is_empty() {
+            out.push(Line::default());
+        }
+        out.extend(user_lines(
+            &p.text,
+            "user",
+            agd_proto::SubmitQueueMode::StartOrSteer,
+            width,
+            theme,
+        ));
+    }
+    out
+}
+
+fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
+    let width = area.width as usize;
+    let view_h = area.height as usize;
+    if width == 0 || view_h == 0 {
+        return;
+    }
+    if app.transcript.is_empty() && app.pending.iter().all(|p| p.kind != PendingKind::Start) {
+        let lines = welcome_lines(app, theme);
+        app.geom.total = lines.len();
+        app.geom.view_h = view_h;
+        f.render_widget(Paragraph::new(lines), area);
+        return;
+    }
+    let layout = app.transcript.layout(width, theme);
+    let extra = pending_start_lines(app, width, theme, layout.total > 0);
+    let total = layout.total + extra.len();
+    let max_top = total.saturating_sub(view_h);
+
+    // Bring a selected item or a search hit into view.
+    if let Some(reveal) = app.reveal.take() {
+        let want = match reveal {
+            Reveal::Selected => app.transcript.selected.and_then(|i| {
+                let start = *layout.starts.get(i)?;
+                let end = layout
+                    .starts
+                    .get(i + 1)
+                    .copied()
+                    .unwrap_or(layout.live_start);
+                Some((start, end.max(start + 1)))
+            }),
+            Reveal::Match { entry, nth } => {
+                let q = app
+                    .search
+                    .as_ref()
+                    .map(|s| s.query.clone())
+                    .unwrap_or_default();
+                let off = app.transcript.match_line(entry, nth, &q, width, theme);
+                layout.starts.get(entry).map(|s| (s + off, s + off + 1))
+            }
+        };
+        if let Some((start, end)) = want {
+            let cur = if app.follow {
+                max_top
+            } else {
+                app.top.min(max_top)
+            };
+            let new = if start < cur {
+                start
+            } else if end > cur + view_h {
+                (end.saturating_sub(view_h)).min(start)
+            } else {
+                cur
+            };
+            app.top = new.min(max_top);
+            app.follow = app.top >= max_top;
+        }
+    }
+    let top = if app.follow {
+        max_top
+    } else {
+        app.top.min(max_top)
+    };
+    app.top = top;
+    if app.follow {
+        app.seen_bottom = total;
+    } else {
+        app.seen_bottom = app
+            .seen_bottom
+            .max(top + view_h)
+            .min(total.max(top + view_h));
+    }
+    app.geom.total = total;
+    app.geom.view_h = view_h;
+    app.top_entry = layout
+        .starts
+        .partition_point(|&s| s <= top)
+        .saturating_sub(1);
+
+    let visible = app.transcript.visible(&layout, top, view_h, width, theme);
+    let query = app
+        .search
+        .as_ref()
+        .map(|s| s.query.clone())
+        .filter(|q| !q.is_empty());
+    let selected = app.transcript.selected;
+    let frame = spinner_frame(app, theme);
+    let mut rows: Vec<Line<'static>> = Vec::with_capacity(view_h);
+    let mut first_of: Option<usize> = None;
+    for (mut line, entry) in visible {
+        if let Some(i) = entry {
+            let first = first_of != Some(i);
+            first_of = Some(i);
+            if first
+                && let Item::Daemon(TranscriptItem::Tool {
+                    status: ToolStatus::Running,
+                    ..
+                }) = &app.transcript.entries[i].item
+                && line.spans.len() > 1
+            {
+                line.spans[1] = Span::styled(format!("{frame} "), theme.running());
+            }
+            if selected == Some(i) && !line.spans.is_empty() {
+                line.spans[0] = Span::styled(theme.glyphs.gutter, theme.accent());
+            }
+            if let Some(q) = &query {
+                line = highlight_line(line, q, theme.highlight());
+            }
+        } else {
+            first_of = None;
+        }
+        rows.push(line);
+    }
+    let have = rows.len();
+    let mut at = top + have;
+    // Items past the layout's end: the pending prompts.
+    if at >= layout.total {
+        for l in extra
+            .into_iter()
+            .skip(at - layout.total)
+            .take(view_h - have)
+        {
+            rows.push(l);
+            at += 1;
+        }
+    }
+    let _ = at;
+    f.render_widget(Paragraph::new(rows), area);
+}
+
+// ---------------------------------------------------------------------------- overlays
+
+fn overlay_content(app: &App, inner_w: usize, theme: &Theme) -> (String, Vec<Line<'static>>) {
+    let dim = theme.dim();
+    match app.overlay.clone() {
+        Some(Overlay::Help) => {
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            for l in keymap::help_text() {
+                match l {
+                    HelpLine::Heading(h) => lines.push(Line::from(Span::styled(h, theme.bold()))),
+                    HelpLine::Blank => lines.push(Line::default()),
+                    HelpLine::Row { keys, desc } => {
+                        let key_w = 24usize.min(inner_w / 2);
+                        let first = format!("  {keys:<key_w$} ");
+                        let room = inner_w.saturating_sub(text_width(&first)).max(8);
+                        for (i, d) in wrap_plain(&desc, room).into_iter().enumerate() {
+                            let head = if i == 0 {
+                                first.clone()
+                            } else {
+                                " ".repeat(text_width(&first))
+                            };
+                            lines.push(Line::from(vec![
+                                Span::styled(head, theme.accent()),
+                                Span::raw(d),
+                            ]));
+                        }
+                    }
+                }
+            }
+            lines.push(Line::from(Span::styled(
+                "Slash commands (or :command)",
+                theme.bold(),
+            )));
+            for l in
+                crate::commands::help_lines(crate::commands::COMMANDS, app.capabilities.as_deref())
+                    .into_iter()
+                    .skip(1)
+            {
+                for w in wrap_plain(&l, inner_w.max(8)) {
+                    lines.push(Line::from(Span::raw(w)));
+                }
+            }
+            (" Help ".to_string(), lines)
+        }
+        Some(Overlay::Inspector(filter)) => {
+            let mut lines = Vec::new();
+            for l in app.inspector_lines(filter.as_deref()) {
+                for w in wrap_plain(&items::scrub(&l), inner_w.max(8)) {
+                    lines.push(Line::from(Span::raw(w)));
+                }
+            }
+            let title = match &filter {
+                Some(f) => format!(" Inspector ({f}) "),
+                None => " Inspector ".to_string(),
+            };
+            (title, lines)
+        }
+        Some(Overlay::Approval(id)) => {
+            let mut lines = Vec::new();
+            if let Some(a) = app.approvals.iter().find(|a| a.id == id) {
+                lines.push(Line::from(Span::styled(a.operation.clone(), theme.bold())));
+                lines.push(Line::default());
+                for l in a
+                    .subject
+                    .split('\n')
+                    .flat_map(|p| hard_wrap(p, inner_w.max(8)))
+                {
+                    lines.push(Line::from(Span::styled(l, theme.accent())));
+                }
+                lines.push(Line::default());
+                for l in wrap_plain(&format!("why: {}", a.why), inner_w.max(8)) {
+                    lines.push(Line::from(Span::styled(l, dim)));
+                }
+                if a.subject.ends_with("...") && a.subject.chars().count() > 400 {
+                    lines.push(Line::default());
+                    lines.push(Line::from(Span::styled(
+                        "(the text was longer than 400 characters; the rest is not shown)",
+                        theme.warn(),
+                    )));
+                }
+            }
+            (" Approval: the full command ".to_string(), lines)
+        }
+        None => (String::new(), Vec::new()),
+    }
+}
+
+fn draw_overlay(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
+    if app.overlay.is_none() || area.width < 10 || area.height < 5 {
+        return;
+    }
+    let w = area.width.saturating_sub(4).min(100);
+    let h = area.height.saturating_sub(2);
+    let rect = Rect::new(area.x + (area.width - w) / 2, area.y + 1, w, h);
+    let inner_w = (w as usize).saturating_sub(4);
+    let (title, lines) = overlay_content(app, inner_w, theme);
+    let view_h = (h as usize).saturating_sub(3);
+    let max_scroll = lines.len().saturating_sub(view_h);
+    app.overlay_scroll = app.overlay_scroll.min(max_scroll);
+    f.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .border_set(theme.glyphs.border)
+        .border_style(theme.dim())
+        .title(Span::styled(title, theme.bold()))
+        .title_bottom(Line::from(Span::styled(
+            if max_scroll > 0 {
+                " q close · j/k scroll "
+            } else {
+                " q close "
+            },
+            theme.dim(),
+        )));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let shown: Vec<Line<'static>> = lines
+        .into_iter()
+        .skip(app.overlay_scroll)
+        .take(view_h + 1)
+        .map(|l| {
+            let mut spans = vec![Span::raw(" ")];
+            spans.extend(l.spans);
+            Line::from(spans)
+        })
+        .collect();
+    f.render_widget(Paragraph::new(shown), inner);
+}
+
+fn draw_menu(f: &mut Frame, app: &App, area_above: Rect, theme: &Theme) {
+    let entries = app.menu_entries();
+    if entries.is_empty() || area_above.height == 0 {
+        return;
+    }
+    let slash = app.mode == Mode::Insert;
+    let rows = entries.len().min(MENU_ROWS).min(area_above.height as usize);
+    let sel = app.menu_selected.min(entries.len() - 1);
+    let start = if sel >= rows { sel + 1 - rows } else { 0 };
+    let name_w = entries
+        .iter()
+        .map(|e| text_width(&e.label) - usize::from(!slash && e.label.starts_with('/')))
+        .max()
+        .unwrap_or(0)
+        + 2;
+    let rect = Rect::new(
+        area_above.x,
+        area_above.y + area_above.height - rows as u16,
+        area_above.width,
+        rows as u16,
+    );
+    f.render_widget(Clear, rect);
+    let mut lines = Vec::new();
+    for (i, e) in entries.iter().enumerate().skip(start).take(rows) {
+        let label = if slash {
+            e.label.clone()
+        } else {
+            e.label.trim_start_matches('/').to_string()
+        };
+        let selected = i == sel;
+        let name_style = if selected {
+            theme.accent().patch(theme.bold())
+        } else {
+            Style::new()
+        };
+        let ascii = theme.glyphs.bar == "|";
+        let marker = match (selected, ascii) {
+            (true, false) => " ▸ ",
+            (true, true) => " > ",
+            (false, _) => "   ",
+        };
+        lines.push(Line::from(vec![
+            Span::styled(marker, theme.accent()),
+            Span::styled(format!("{label:<name_w$}"), name_style),
+            Span::styled(e.summary.clone(), theme.dim()),
+        ]));
+    }
+    f.render_widget(Paragraph::new(lines), rect);
+}
+
+// ---------------------------------------------------------------------------- the frame
+
+/// Draw the whole interface.
+pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme) {
+    let area = f.area();
+    app.on_resize(area.width as usize, area.height as usize);
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let w = area.width as usize;
+    let secret = app.secret.is_some();
+
+    // Bottom up: message line, status line, input box, queued lines, activity line, approval.
+    let (msg_lines, msg_cursor) = message_lines(app, w, theme);
+    let msg_h = (msg_lines.len() as u16)
+        .min(area.height.saturating_sub(1))
+        .max(1);
+    let inner_w = w.saturating_sub(2);
+    let iv = input_view(app, inner_w, theme);
+    let input_h = (iv.lines.len() as u16 + 2).min(area.height.saturating_sub(msg_h + 1).max(1));
+
+    let queued: Vec<Line<'static>> = app
+        .pending
+        .iter()
+        .filter(|p| p.kind != PendingKind::Start)
+        .flat_map(|p| {
+            let (g, label) = match p.kind {
+                PendingKind::Steer => (theme.glyphs.steer, "steer"),
+                _ => (theme.glyphs.queued, "queued"),
+            };
+            let text = items::scrub(&p.text).replace('\n', " ");
+            let line = format!(" {g} {label}: {text}");
+            let line = if text_width(&line) > w {
+                let mut s: String = line.chars().take(w.saturating_sub(1)).collect();
+                s.push_str(theme.glyphs.ellipsis);
+                s
+            } else {
+                line
+            };
+            [Line::from(Span::styled(line, theme.dim()))]
+        })
+        .collect();
+    let fixed = msg_h + 1 + input_h;
+    let avail = area.height.saturating_sub(fixed);
+    let activity_h = u16::from(app.running && avail >= 3);
+    let queued_h = (queued.len() as u16)
+        .min(avail.saturating_sub(activity_h + 2))
+        .min(4);
+
+    let approval = app.current_approval().cloned();
+    let abox_lines = approval
+        .as_ref()
+        .map(|a| approval_box_lines(app, a, w.saturating_sub(4), theme));
+    let abox_h = abox_lines.as_ref().map_or(0, |l| {
+        (l.len() as u16 + 2).min(avail.saturating_sub(activity_h + queued_h + 2))
+    });
+    let abox_h = if abox_h < 4 { 0 } else { abox_h };
+
+    let chunks = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(abox_h),
+        Constraint::Length(activity_h),
+        Constraint::Length(queued_h),
+        Constraint::Length(input_h),
+        Constraint::Length(1),
+        Constraint::Length(msg_h),
+    ])
+    .split(area);
+    let (t_area, a_area, act_area, q_area, in_area, st_area, m_area) = (
+        chunks[0], chunks[1], chunks[2], chunks[3], chunks[4], chunks[5], chunks[6],
+    );
+
+    draw_transcript(f, app, t_area, theme);
+
+    if let (Some(lines), true) = (abox_lines, abox_h > 0) {
+        let block = Block::bordered()
+            .border_set(theme.glyphs.border)
+            .border_style(theme.warn())
+            .title(Span::styled(
+                " Approval needed ",
+                theme.warn().patch(theme.bold()),
+            ))
+            .title_top(
+                Line::from(Span::styled(
+                    if app.approvals.len() > 1 {
+                        format!(" {} of {} ", app.approval_cursor + 1, app.approvals.len())
+                    } else {
+                        String::new()
+                    },
+                    theme.dim(),
+                ))
+                .right_aligned(),
+            );
+        let inner = block.inner(a_area);
+        f.render_widget(Clear, a_area);
+        f.render_widget(block, a_area);
+        let shown: Vec<Line<'static>> = lines
+            .into_iter()
+            .take(inner.height as usize)
+            .map(|l| {
+                let mut spans = vec![Span::raw(" ")];
+                spans.extend(l.spans);
+                Line::from(spans)
+            })
+            .collect();
+        f.render_widget(Paragraph::new(shown), inner);
+    }
+
+    if activity_h > 0 {
+        let label = if !app.approvals.is_empty() {
+            "Waiting for approval…".to_string()
+        } else if let Some(name) = app.transcript.running_tool_name() {
+            format!("Running {}…", items::scrub(name))
+        } else if !app.transcript.live.text.is_empty() {
+            "Writing…".to_string()
+        } else {
+            "Thinking…".to_string()
+        }
+        .replace('…', theme.glyphs.ellipsis);
+        let secs = app
+            .turn_started
+            .map_or(0, |t| app.now.saturating_duration_since(t).as_secs());
+        let g = &theme.glyphs;
+        let mut spans = vec![
+            Span::raw(" "),
+            Span::styled(format!("{} ", spinner_frame(app, theme)), theme.running()),
+            Span::styled(label, theme.bold()),
+            Span::styled(format!(" {secs}s"), theme.dim()),
+        ];
+        if app.turn_in + app.turn_out > 0 {
+            spans.push(Span::styled(
+                format!(
+                    " {} {} {} {} {}",
+                    g.sep,
+                    g.up,
+                    compact_tokens(app.turn_in),
+                    g.down,
+                    compact_tokens(app.turn_out)
+                ),
+                theme.dim(),
+            ));
+        }
+        if app
+            .capabilities
+            .as_ref()
+            .is_some_and(|c| c.iter().any(|c| c == "interrupt"))
+        {
+            spans.push(Span::styled(
+                format!(" {} esc to interrupt", g.sep),
+                theme.dim(),
+            ));
+        }
+        f.render_widget(Paragraph::new(Line::from(spans)), act_area);
+    }
+    if queued_h > 0 {
+        f.render_widget(
+            Paragraph::new(
+                queued
+                    .into_iter()
+                    .take(queued_h as usize)
+                    .collect::<Vec<_>>(),
+            ),
+            q_area,
+        );
+    }
+
+    // Input box.
+    let mode = app.current_mode();
+    let border_style = match mode {
+        Mode::Insert | Mode::Secret => Style::new(),
+        _ => theme.dim(),
+    };
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_set(theme.glyphs.border)
+        .border_style(border_style);
+    let unseen = if app.follow {
+        0
+    } else {
+        app.geom.total.saturating_sub(app.seen_bottom)
+    };
+    if unseen > 0 {
+        block = block.title_top(
+            Line::from(Span::styled(
+                format!(
+                    " {} {unseen} new line{} ",
+                    theme.glyphs.down,
+                    if unseen == 1 { "" } else { "s" }
+                ),
+                theme.accent(),
+            ))
+            .alignment(Alignment::Right),
+        );
+    }
+    let inner = block.inner(in_area);
+    f.render_widget(block, in_area);
+    let skip = iv.lines.len().saturating_sub(inner.height as usize);
+    f.render_widget(
+        Paragraph::new(iv.lines.into_iter().skip(skip).collect::<Vec<_>>()),
+        inner,
+    );
+
+    f.render_widget(Paragraph::new(status_line(app, w, theme)), st_area);
+    f.render_widget(Paragraph::new(msg_lines), m_area);
+
+    // The menu sits on top of the transcript, just above the input box.
+    if app.menu_open() && !secret {
+        let above = Rect::new(area.x, area.y, area.width, in_area.y.saturating_sub(area.y));
+        draw_menu(f, app, above, theme);
+    }
+    draw_overlay(f, app, area, theme);
+
+    // The cursor: in the prompt, or on the `:` / `/` line.
+    if app.overlay.is_none() {
+        match msg_cursor {
+            Some((row, col)) => {
+                f.set_cursor_position((
+                    m_area.x + (col as u16).min(m_area.width.saturating_sub(1)),
+                    m_area.y + row as u16,
+                ));
+            }
+            None if inner.width > 0 && inner.height > 0 => {
+                let row = iv
+                    .cursor
+                    .0
+                    .saturating_sub(skip)
+                    .min(inner.height as usize - 1);
+                let col = iv.cursor.1.min(inner.width as usize - 1);
+                f.set_cursor_position((inner.x + col as u16, inner.y + row as u16));
+            }
+            None => {}
+        }
+    }
+}
+
+/// The text of a buffer, one string per row, trailing spaces trimmed.
+pub fn buffer_lines(buf: &Buffer) -> Vec<String> {
+    let area = buf.area;
+    (0..area.height)
+        .map(|y| {
+            let mut row = String::new();
+            let mut skip = 0usize;
+            for x in 0..area.width {
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                if let Some(cell) = buf.cell((area.x + x, area.y + y)) {
+                    let sym = cell.symbol();
+                    skip = UnicodeWidthStr::width(sym).saturating_sub(1);
+                    row.push_str(sym);
+                }
+            }
+            row.trim_end().to_string()
+        })
+        .collect()
+}
+
+/// Render `app` once on a test backend and return the screen as plain text (the `--once`
+/// output and the reviewer snapshots).
+pub fn render_plain(app: &mut App, width: u16, height: u16, theme: &Theme) -> String {
+    let (w, h) = (width.max(1), height.max(1));
+    let mut terminal = match Terminal::new(TestBackend::new(w, h)) {
+        Ok(t) => t,
+        Err(_) => return String::new(),
+    };
+    // Draw twice: the first pass learns the geometry that keys such as scrolling rely on.
+    for _ in 0..2 {
+        let _ = terminal.draw(|f| draw(f, app, theme));
+    }
+    let lines = buffer_lines(terminal.backend().buffer());
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}

@@ -2,35 +2,55 @@
 
 Usage: python3 -I drive_golem.py GOLEM_BIN SOCKET OUTFILE
 
-Types a prompt, /status, an unknown command, a tab-completed /help and /quit, writes the
-ANSI-stripped screen text to OUTFILE, prints one PASS/FAIL line per expectation and exits
-non-zero if any fails. Dependency-free.
+Types a prompt, /status, an unknown command and a menu-completed /help, then leaves INSERT mode
+(Esc) and quits with `:q`. The terminal output goes through a small screen emulator (vt.py): golem
+redraws only the cells that changed, so assertions are on rows of the emulated screen. Writes
+every row that was ever shown (plus the final screen) to OUTFILE, prints one PASS/FAIL line per
+expectation and exits non-zero if any fails. Dependency-free.
 """
 
+import fcntl
+import importlib.util
 import os
 import pty
-import re
 import select
+import struct
 import sys
+import termios
 import time
 
+
+def load_vt():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vt.py")
+    spec = importlib.util.spec_from_file_location("vt", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+vt = load_vt()
+COLS, ROWS = 100, 30
+
 MUST_CONTAIN = [
-    ("typed prompt is shown", "ping from pty"),
+    ("typed prompt is shown", "> ping from pty"),
     ("pushed model reply is shown", "Hello from mock synthetic."),
     ("unknown command is rejected locally", "unknown command: /nope"),
     ("generated help lists commands", "/intentions"),
+    ("the status line shows the mode", "INSERT"),
+    ("normal mode is entered with esc", "NORMAL"),
 ]
-MUST_NOT_CONTAIN = [("no reconnect banner", "RECONNECTING")]
+MUST_NOT_CONTAIN = [("no reconnect banner", "reconnecting")]
 
 
 def main():
     golem, sock, outfile = sys.argv[1:4]
     pid, fd = pty.fork()
     if pid == 0:
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
         os.environ["TERM"] = "xterm-256color"
         os.execv(golem, [golem, "--socket", sock])
 
-    chunks = []
+    screen = vt.Screen(COLS, ROWS)
 
     def pump(seconds):
         end = time.time() + seconds
@@ -43,7 +63,7 @@ def main():
                     return
                 if not data:
                     return
-                chunks.append(data)
+                screen.feed(data)
 
     def send(text, wait):
         os.write(fd, text.encode())
@@ -53,9 +73,11 @@ def main():
     send("ping from pty\r", 4)
     send("/status\r", 1.5)
     send("/nope\r", 1.0)
-    send("/he\t", 0.5)
+    send("/he", 0.5)
+    send("\t", 0.3)  # the menu: Tab moves within it, it must not break anything
     send("\r", 1.0)
-    send("/quit\r", 1.5)
+    send("\x1b", 0.6)  # INSERT -> NORMAL (a pause, so it is not read as Alt-<next key>)
+    send(":q\r", 1.5)
 
     exited = False
     for _ in range(30):
@@ -68,13 +90,13 @@ def main():
         os.kill(pid, 9)
         os.waitpid(pid, 0)
 
-    text = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b" ", b"".join(chunks)).decode("utf-8", "replace")
+    text = screen.everything()
     with open(outfile, "w") as f:
         f.write(text)
 
     results = [(label, needle in text) for label, needle in MUST_CONTAIN]
     results += [(label, needle not in text) for label, needle in MUST_NOT_CONTAIN]
-    results.append(("exits on /quit", exited))
+    results.append(("exits on :q", exited))
     for label, ok in results:
         print(f"{'PASS' if ok else 'FAIL'}: pty: {label}")
     sys.exit(0 if all(ok for _, ok in results) else 1)

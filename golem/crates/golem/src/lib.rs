@@ -1,42 +1,56 @@
 #![deny(unsafe_code)]
 #![warn(clippy::all)]
 
-//! golem: the differential 3-lane terminal UI client for `agathodaemond`.
+//! golem: the terminal client for `agathodaemond` (Claude Code's screen, Neovim's modes).
 //!
 //! Depends only on `agd-proto` (wire types) and `agd-client` (transport); it contains no
 //! daemon or core logic.
 
+pub mod app;
 pub mod cli;
 pub mod commands;
 pub mod executor;
 pub mod guard;
 #[cfg(feature = "hosted")]
 pub mod hosted;
+pub mod input;
+pub mod items;
+pub mod keymap;
+pub mod markdown;
 pub mod provider_cli;
+pub mod term;
+pub mod theme;
+pub mod transcript;
 pub mod tty;
 pub mod tui;
+pub mod view;
 
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agd_client::{
     Client, ClientError, ServerMessage, Subscription, Transport, UnixClient, Welcome,
 };
 use agd_proto::{
-    ClientInfo, DaemonStatusSnapshot, SequencedTurnEvent, ShardId, StreamSnapshotData,
-    SubmitQueueMode, TurnEventKind, TurnOutcome,
+    ClientInfo, NoticeKind, SequencedTurnEvent, ShardId, StreamSnapshotData, SubmitQueueMode,
+    TurnEventKind,
 };
 use clap::Args;
+use crossterm::event::{Event, EventStream};
+use futures_util::StreamExt as _;
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
+use ratatui::{TerminalOptions, Viewport};
 use thiserror::Error;
 use tokio::sync::mpsc;
 
+use crate::app::{Action, App, Approval, ConnInfo, Mode};
 use crate::executor::{EffectEvent, EffectLink, PromptAnswer};
-use crate::tty::{RawTtyGuard, is_stdin_tty, is_stdout_tty, terminal_size};
-use crate::tui::{
-    DiffRenderer, InputAction, MountedShardBadge, NextItem, NextKind, NowItem, NowKind, TuiState,
-    UserAction, parse_key_sequence,
-};
+use crate::theme::Theme;
+use crate::tty::{is_stdin_tty, is_stdout_tty, terminal_size};
+use crate::tui::UserAction;
 
 /// Unified error type for golem.
 #[derive(Debug, Error)]
@@ -211,206 +225,58 @@ pub async fn fetch_snapshot<T: Transport>(client: &mut Client<T>) -> Result<Stre
     client.stream_snapshot().await.map_err(map_client_error)
 }
 
-/// Fetch one snapshot over `transport` and render it as a single full frame.
+/// The current time on the clock the session loop runs on (tokio's, so tests can pause it).
+fn clock() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
+
+/// Fetch one snapshot over `transport` and render it as one plain-text frame.
 pub async fn render_once<T: Transport>(
     client: &mut Client<T>,
     width: u16,
     height: u16,
 ) -> Result<String> {
+    render_once_with(client, None, ConnInfo::default(), width, height).await
+}
+
+/// [`render_once`] with the capabilities from the handshake and where the session is connected.
+pub async fn render_once_with<T: Transport>(
+    client: &mut Client<T>,
+    capabilities: Option<Vec<String>>,
+    conn: ConnInfo,
+    width: u16,
+    height: u16,
+) -> Result<String> {
     let snapshot = fetch_snapshot(client).await?;
-    let state = hydrate_tui_state(&snapshot);
-    Ok(DiffRenderer::new().render(&state, width, height))
+    let mut app = hydrate_app(&snapshot, capabilities);
+    app.conn = conn;
+    Ok(view::render_plain(
+        &mut app,
+        width,
+        height,
+        &Theme::from_env(),
+    ))
 }
 
-/// Hydrate a complete [`TuiState`] from a daemon [`StreamSnapshotData`] payload.
-pub fn hydrate_tui_state(snapshot: &StreamSnapshotData) -> TuiState {
-    let mut state = TuiState::new();
-    for line in &snapshot.committed_lines {
-        state.commit_line(line.clone());
-    }
-    if !snapshot.provisional_buffer.is_empty() {
-        state.begin_provisional_draft();
-        state.append_provisional_delta(&snapshot.provisional_buffer);
-    }
-    apply_status_to_tui(&mut state, &snapshot.status);
-    state
-}
-
-fn apply_status_to_tui(state: &mut TuiState, status: &DaemonStatusSnapshot) {
-    state.set_active(!status.continuum_idle);
-    state.ambient.active_model = Some(status.active_model.clone());
-    state.ambient.effective_taint = status.effective_taint;
-    let prev_kv = state.ambient.kv_cache_hit_pct;
-    state.ambient.kv_cache_hit_pct = status.kv_cache_hit_pct;
-    if (status.kv_cache_hit_pct - prev_kv).abs() >= 0.05 {
-        state.ambient.push_kv_sample(status.kv_cache_hit_pct);
-    }
-    state.ambient.total_billed_usd = status.total_billed_usd;
-    state.ambient.active_workers = status.active_workers;
-    state.ambient.mounted_shards = status
-        .shards
-        .iter()
-        .map(|s| MountedShardBadge {
-            name: s.mount_name.clone(),
-            pinned: s.pinned,
-            stale: s.stale,
-            taint: s.taint,
-        })
-        .collect();
-
-    state.approval_meta = status
-        .pending_approvals
-        .iter()
-        .map(|p| (p.id.clone(), p.clone()))
-        .collect();
-    // Keep this machine's own guard questions: they never come from the daemon.
-    let guard_questions: Vec<NowItem> = state
-        .now_lane
-        .iter()
-        .filter(|i| matches!(i.kind, NowKind::GuardQuestion { .. }))
-        .cloned()
-        .collect();
-    state.now_lane = status
-        .pending_approvals
-        .iter()
-        .map(|p| NowItem {
-            id: p.id.clone(),
-            title: format!("{:?}", p.category),
-            detail: p.reason.clone(),
-            kind: NowKind::PolicyApproval {
-                principal: "continuum".to_string(),
-                tool: format!("{:?}", p.category),
-                target: p.target.clone(),
-                taint: p.taint,
-            },
-        })
-        .collect();
-    state.now_lane.extend(guard_questions);
-
-    if status.queued_follow_ups == 0 {
-        state
-            .next_lane
-            .retain(|item| !matches!(item.kind, NextKind::QueuedFollowUp { .. }));
-    } else if !state
-        .next_lane
-        .iter()
-        .any(|item| matches!(item.kind, NextKind::QueuedFollowUp { .. }))
-    {
-        state.next_lane.push(NextItem {
-            id: "queued-followups".to_string(),
-            kind: NextKind::QueuedFollowUp {
-                source: "daemon".to_string(),
-                text: format!("{} queued follow-up(s)", status.queued_follow_ups),
-            },
-        });
-    }
-}
-
-fn apply_turn_event_to_tui(state: &mut TuiState, kind: TurnEventKind) {
-    match kind {
-        TurnEventKind::TurnStarted { .. } => {
-            state.set_active(true);
-        }
-        TurnEventKind::TextDelta { text } => {
-            state.append_provisional_delta(&text);
-        }
-        TurnEventKind::ReasoningDelta { .. } => {}
-        // Not rendered by this TUI yet (a later rewrite consumes transcript.v1).
-        TurnEventKind::UserMessage { .. } => {}
-        TurnEventKind::ToolCallStarted {
-            tool_call_id,
-            tool_name,
-            args_preview,
-        } => match args_preview {
-            Some(preview) => {
-                state.commit_line(format!("[tool] {tool_name} ({tool_call_id}) {preview}"))
-            }
-            None => state.commit_line(format!("[tool] {tool_name} ({tool_call_id})")),
-        },
-        TurnEventKind::ToolCallFinished {
-            tool_call_id,
-            is_error,
-            summary,
-        } => {
-            if is_error {
-                match summary {
-                    Some(summary) => {
-                        state.commit_line(format!("[tool_err] {tool_call_id}: {summary}"))
-                    }
-                    None => state.commit_line(format!("[tool_err] {tool_call_id}")),
-                }
-            }
-        }
-        TurnEventKind::StopBlocked {
-            reason,
-            retry_count,
-        } => {
-            state.discard_provisional_draft();
-            state.commit_line(format!("[stop_blocked #{retry_count}] {reason}"));
-        }
-        TurnEventKind::SteerInjected { message } => {
-            state.commit_line(format!("[steer] {message}"));
-        }
-        TurnEventKind::AttentionUpdate { lane, summary } => {
-            state.commit_line(format!("[{lane:?}] {summary}"));
-        }
-        TurnEventKind::TurnFinished { outcome } => {
-            state.commit_provisional_draft();
-            if !matches!(outcome, TurnOutcome::Completed) {
-                state.commit_line(format!("[turn] {outcome:?}"));
-            }
-        }
-        // Totals and cost arrive with `StatusChanged`.
-        TurnEventKind::Usage { .. } => {}
-        TurnEventKind::StatusChanged { status } => apply_status_to_tui(state, &status),
-        TurnEventKind::ApprovalRequested { approval } => {
-            state
-                .approval_meta
-                .insert(approval.id.clone(), approval.clone());
-            if !state.now_lane.iter().any(|i| i.id == approval.id) {
-                state.now_lane.push(NowItem {
-                    id: approval.id,
-                    title: format!("{:?}", approval.category),
-                    detail: approval.reason,
-                    kind: NowKind::PolicyApproval {
-                        principal: "continuum".to_string(),
-                        tool: format!("{:?}", approval.category),
-                        target: approval.target,
-                        taint: approval.taint,
-                    },
-                });
-            }
-        }
-        TurnEventKind::ApprovalResolved { id, .. } => {
-            state.now_lane.retain(|i| i.id != id);
-        }
-        TurnEventKind::ModelChanged { model } => {
-            state.ambient.active_model = Some(model);
-        }
-        TurnEventKind::RebasePerformed { trigger } => {
-            state.commit_line(format!("[rebase] {trigger}"));
-        }
-        // The session loop resubscribes on a gap.
-        TurnEventKind::Gap { .. } => {}
-    }
+/// Hydrate a complete [`App`] from a daemon [`StreamSnapshotData`] payload.
+pub fn hydrate_app(snapshot: &StreamSnapshotData, capabilities: Option<Vec<String>>) -> App {
+    let mut app = App::new(clock());
+    app.capabilities = capabilities;
+    app.load_snapshot(snapshot, clock());
+    app
 }
 
 /// Fold a [`Subscription`] into the view: a snapshot replaces the transcript (keeping what the
 /// user is typing); otherwise the replayed events are applied. Updates `last_seen`.
-fn apply_subscription(state: &mut TuiState, last_seen: &mut Option<u64>, sub: Subscription) {
+fn apply_subscription(app: &mut App, last_seen: &mut Option<u64>, sub: Subscription) {
     match sub.snapshot {
         Some(snapshot) => {
-            let mut fresh = hydrate_tui_state(&snapshot);
-            fresh.input_buffer = std::mem::take(&mut state.input_buffer);
-            fresh.inspector_open = state.inspector_open;
-            fresh.inspector_filter = state.inspector_filter.take();
-            fresh.ambient.reconnecting = state.ambient.reconnecting;
-            *state = fresh;
+            app.load_snapshot(&snapshot, clock());
             *last_seen = snapshot.latest_event_id.max(sub.latest_event_id);
         }
         None => {
             for ev in sub.events {
-                apply_sequenced_event(state, last_seen, ev);
+                apply_sequenced_event(app, last_seen, ev);
             }
             *last_seen = (*last_seen).max(sub.latest_event_id);
         }
@@ -419,11 +285,7 @@ fn apply_subscription(state: &mut TuiState, last_seen: &mut Option<u64>, sub: Su
 
 /// Apply one pushed event unless it is already reflected (`event_id <= last_seen`).
 /// `Gap` markers never advance `last_seen`.
-fn apply_sequenced_event(
-    state: &mut TuiState,
-    last_seen: &mut Option<u64>,
-    ev: SequencedTurnEvent,
-) {
+fn apply_sequenced_event(app: &mut App, last_seen: &mut Option<u64>, ev: SequencedTurnEvent) {
     if matches!(ev.kind, TurnEventKind::Gap { .. }) {
         return;
     }
@@ -431,41 +293,80 @@ fn apply_sequenced_event(
         return;
     }
     *last_seen = Some(ev.event_id);
-    apply_turn_event_to_tui(state, ev.kind);
+    app.on_turn_event(&ev, clock());
 }
 
-fn write_frame_to_stdout(frame: &str) -> Result<()> {
-    if frame.is_empty() {
+pub(crate) fn write_text_to_stdout(text: &str) -> Result<()> {
+    if text.is_empty() {
         return Ok(());
     }
     let mut stdout = io::stdout().lock();
-    stdout.write_all(frame.as_bytes())?;
+    stdout.write_all(text.as_bytes())?;
     stdout.flush()?;
     Ok(())
 }
 
-/// Terminal output and geometry used by [`session_loop`] (a seam for tests).
+/// Terminal output used by [`session_loop`] (a seam for tests).
 trait LoopIo {
-    fn size(&self) -> Option<(u16, u16)>;
-    fn draw(&mut self, frame: &str) -> Result<()>;
+    fn draw(&mut self, app: &mut App) -> Result<()>;
+    fn resize(&mut self, width: u16, height: u16);
+    fn copy(&mut self, text: &str) -> Result<()>;
 }
 
-struct StdoutIo;
+/// The real terminal: ratatui over crossterm, in a fixed full-screen viewport.
+struct TermIo {
+    terminal: Terminal<CrosstermBackend<io::Stdout>>,
+    theme: Theme,
+    cursor_mode: Option<Mode>,
+}
 
-impl LoopIo for StdoutIo {
-    fn size(&self) -> Option<(u16, u16)> {
-        terminal_size().map(|s| (s.cols, s.rows))
+impl TermIo {
+    fn new(width: u16, height: u16, theme: Theme) -> Result<Self> {
+        let terminal = Terminal::with_options(
+            CrosstermBackend::new(io::stdout()),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, width, height)),
+            },
+        )?;
+        Ok(Self {
+            terminal,
+            theme,
+            cursor_mode: None,
+        })
+    }
+}
+
+impl LoopIo for TermIo {
+    fn draw(&mut self, app: &mut App) -> Result<()> {
+        let theme = self.theme;
+        self.terminal.draw(|f| view::draw(f, app, &theme))?;
+        let mode = app.current_mode();
+        if self.cursor_mode != Some(mode) {
+            self.cursor_mode = Some(mode);
+            crossterm::execute!(self.terminal.backend_mut(), term::cursor_style(mode))?;
+        }
+        Ok(())
     }
 
-    fn draw(&mut self, frame: &str) -> Result<()> {
-        write_frame_to_stdout(frame)
+    fn resize(&mut self, width: u16, height: u16) {
+        let _ = self.terminal.resize(Rect::new(0, 0, width, height));
+    }
+
+    fn copy(&mut self, text: &str) -> Result<()> {
+        use std::io::Write as _;
+        let backend = self.terminal.backend_mut();
+        backend.write_all(app::osc52(text).as_bytes())?;
+        backend.flush()?;
+        Ok(())
     }
 }
 
 const RECONNECT_MIN: Duration = Duration::from_millis(500);
 const RECONNECT_MAX: Duration = Duration::from_secs(5);
-/// Local housekeeping tick (terminal resize). Sends nothing to the daemon.
-const RENDER_TICK: Duration = Duration::from_millis(100);
+/// Spinner frame interval, ticking only while a turn runs.
+const SPINNER_TICK: Duration = Duration::from_millis(100);
+/// How often to look for guard questions whose operation ended (only while one is on screen).
+const STALE_CHECK: Duration = Duration::from_millis(250);
 
 /// Next server-initiated message, or never when there is no connection.
 async fn recv_server_message<T: Transport>(
@@ -485,10 +386,19 @@ async fn recv_effect_event(effects: &mut Option<EffectLink>) -> Option<EffectEve
     }
 }
 
+/// The result line of a daemon call: errors in red, the rest plain.
+fn report(app: &mut App, text: String, is_error: bool) {
+    if is_error {
+        app.flash_error(text);
+    } else {
+        app.flash(text);
+    }
+}
+
 /// Carry out one user action against the daemon. Returns `true` to quit.
 async fn dispatch_action<T: Transport>(
     client: Option<&mut Client<T>>,
-    state: &mut TuiState,
+    app: &mut App,
     action: UserAction,
     preferred_model_override: &mut Option<String>,
     effects: &mut Option<EffectLink>,
@@ -507,180 +417,207 @@ async fn dispatch_action<T: Transport>(
     }
     match action {
         UserAction::Quit => return true,
-        UserAction::ScrollUp(_) | UserAction::ScrollDown(_) => return false,
         UserAction::SwitchModel { model } => {
             *preferred_model_override = Some(model.clone());
-            state.commit_line(format!("[model] active model set to {model}"));
+            app.flash(format!("[model] active model set to {model}"));
             return false;
         }
         _ => {}
     }
     let Some(client) = client else {
-        state.commit_line("[ipc_error] not connected; reconnecting");
+        app.flash_error("[ipc_error] not connected; reconnecting");
+        if let UserAction::StartTurn(t) | UserAction::Steer(t) | UserAction::FollowUp(t) = &action {
+            app.drop_pending(t);
+        }
         return false;
     };
     match action {
         UserAction::StartTurn(msg) => {
-            state.set_active(true);
-            state.commit_line(format!("User: {msg}"));
+            app.set_running(true, clock());
             if let Err(err) = client
-                .submit_prompt("tui", SubmitQueueMode::StartOrSteer, msg, preferred_model_override.clone())
+                .submit_prompt(
+                    "tui",
+                    SubmitQueueMode::StartOrSteer,
+                    msg.clone(),
+                    preferred_model_override.clone(),
+                )
                 .await
             {
-                state.commit_line(format!("[ipc_error] {err}"));
+                app.set_running(false, clock());
+                app.drop_pending(&msg);
+                app.flash_error(format!("[ipc_error] {err}"));
             }
         }
         UserAction::Steer(msg) => {
             if let Err(err) = client
-                .submit_prompt("tui", SubmitQueueMode::Steer, msg, preferred_model_override.clone())
+                .submit_prompt(
+                    "tui",
+                    SubmitQueueMode::Steer,
+                    msg.clone(),
+                    preferred_model_override.clone(),
+                )
                 .await
             {
-                state.commit_line(format!("[ipc_error] {err}"));
+                app.drop_pending(&msg);
+                app.flash_error(format!("[ipc_error] {err}"));
             }
         }
         UserAction::FollowUp(msg) => {
             if let Err(err) = client
-                .submit_prompt("tui", SubmitQueueMode::FollowUp, msg, preferred_model_override.clone())
+                .submit_prompt(
+                    "tui",
+                    SubmitQueueMode::FollowUp,
+                    msg.clone(),
+                    preferred_model_override.clone(),
+                )
                 .await
             {
-                state.commit_line(format!("[ipc_error] {err}"));
+                app.drop_pending(&msg);
+                app.flash_error(format!("[ipc_error] {err}"));
             }
         }
         UserAction::Clean => match client.clean().await {
-            Ok(rep) => {
-                state.commit_line(format!(
-                    "[clean] unmounted {} external shard(s); taint={:?}",
-                    rep.unmounted_external.len(),
-                    rep.effective_taint
-                ));
-            }
-            Err(err) => state.commit_line(format!("[clean_err] {err}")),
+            Ok(rep) => app.flash(format!(
+                "[clean] unmounted {} external shard(s); taint={:?}",
+                rep.unmounted_external.len(),
+                rep.effective_taint
+            )),
+            Err(err) => app.flash_error(format!("[clean_err] {err}")),
         },
         UserAction::ApproveNow { id } | UserAction::ApproveAlways { id } => {
             // What the user saw for this approval; the guard remembers it so the effect that
             // follows is not asked about a second time.
-            let shown = state.approval_meta.remove(&id);
+            let shown = app.approval_meta.remove(&id);
             match client.resolve_approval(id.clone(), true, None).await {
                 Ok(_) => {
                     if let (Some(link), Some(p)) = (effects.as_ref(), shown) {
-                        link.executor().remember_approval(&id, p.category, &p.target);
+                        link.executor()
+                            .remember_approval(&id, p.category, &p.target);
                     }
                 }
-                Err(err) => state.commit_line(format!("[approve_err] {err}")),
+                Err(err) => app.flash_error(format!("[approve_err] {err}")),
             }
         }
         UserAction::DenyNow { id, note } => {
             if let Err(err) = client.resolve_approval(id, false, Some(note)).await {
-                state.commit_line(format!("[deny_err] {err}"));
+                app.flash_error(format!("[deny_err] {err}"));
             }
         }
         UserAction::MountShard { shard, name, pin } => match parse_shard_slug(&shard) {
             Ok(shard_id) => match client.shard_mount(shard_id, name, pin).await {
-                Ok(msg) => state.commit_line(format!("[shard] {msg}")),
-                Err(err) => state.commit_line(format!("[shard_err] {err}")),
+                Ok(msg) => app.flash(format!("[shard] {msg}")),
+                Err(err) => app.flash_error(format!("[shard_err] {err}")),
             },
-            Err(err) => state.commit_line(format!("[shard_err] {err}")),
+            Err(err) => app.flash_error(format!("[shard_err] {err}")),
         },
         UserAction::UnmountShard { target } => match client.shard_unmount(target).await {
-            Ok(msg) => state.commit_line(format!("[shard] {msg}")),
-            Err(err) => state.commit_line(format!("[shard_err] {err}")),
+            Ok(msg) => app.flash(format!("[shard] {msg}")),
+            Err(err) => app.flash_error(format!("[shard_err] {err}")),
         },
         UserAction::RefreshShard { target } => match client.shard_refresh(target).await {
-            Ok(msg) => state.commit_line(format!("[shard] {msg}")),
-            Err(err) => state.commit_line(format!("[shard_err] {err}")),
+            Ok(msg) => app.flash(format!("[shard] {msg}")),
+            Err(err) => app.flash_error(format!("[shard_err] {err}")),
         },
         UserAction::Status => match client.status().await {
-            Ok(s) => state.commit_line(format!(
-                "[status] {} model={} taint={:?} workers={} approvals={} shards={} intentions={} queued={}/{} billed=${:.4}",
-                if s.continuum_idle { "idle" } else { "active" },
-                s.active_model,
-                s.effective_taint,
-                s.active_workers,
-                s.pending_approvals.len(),
-                s.shards.len(),
-                s.intentions_count,
-                s.queued_steers,
-                s.queued_follow_ups,
-                s.total_billed_usd
-            )),
-            Err(err) => state.commit_line(format!("[status_err] {err}")),
+            Ok(s) => app.local_output(vec![
+                format!(
+                    "[status] {} model={} taint={:?}",
+                    if s.continuum_idle { "idle" } else { "active" },
+                    s.active_model,
+                    s.effective_taint
+                ),
+                format!(
+                    "  workers={} approvals={} shards={} intentions={}",
+                    s.active_workers,
+                    s.pending_approvals.len(),
+                    s.shards.len(),
+                    s.intentions_count
+                ),
+                format!(
+                    "  queued steers={} follow-ups={} billed=${:.4}",
+                    s.queued_steers, s.queued_follow_ups, s.total_billed_usd
+                ),
+            ]),
+            Err(err) => app.flash_error(format!("[status_err] {err}")),
         },
         UserAction::ListIntentions => match client.intention_list().await {
-            Ok(list) if list.is_empty() => state.commit_line("[intentions] (none scheduled)"),
-            Ok(list) => {
-                for i in list {
-                    let on = if i.enabled { "" } else { " [DISABLED]" };
-                    state.commit_line(format!(
-                        "[intention] {} {:?} fired={}{on}: {}",
-                        i.id, i.schedule, i.fired_count, i.prompt
-                    ));
-                }
-            }
-            Err(err) => state.commit_line(format!("[intention_err] {err}")),
+            Ok(list) if list.is_empty() => app.flash("[intentions] (none scheduled)"),
+            Ok(list) => app.local_output(
+                list.into_iter()
+                    .map(|i| {
+                        let on = if i.enabled { "" } else { " [DISABLED]" };
+                        format!(
+                            "[intention] {} {:?} fired={}{on}: {}",
+                            i.id, i.schedule, i.fired_count, i.prompt
+                        )
+                    })
+                    .collect(),
+            ),
+            Err(err) => app.flash_error(format!("[intention_err] {err}")),
         },
         UserAction::CancelIntention { id } => match client.intention_cancel(id).await {
-            Ok(msg) => state.commit_line(format!("[intention] {msg}")),
-            Err(err) => state.commit_line(format!("[intention_err] {err}")),
+            Ok(msg) => app.flash(format!("[intention] {msg}")),
+            Err(err) => app.flash_error(format!("[intention_err] {err}")),
         },
         UserAction::ListShards => match client.shard_list().await {
-            Ok(shards) => {
-                if shards.is_empty() {
-                    state.commit_line("[shards] (none mounted)");
-                } else {
-                    for s in shards {
+            Ok(shards) if shards.is_empty() => app.flash("[shards] (none mounted)"),
+            Ok(shards) => app.local_output(
+                shards
+                    .into_iter()
+                    .map(|s| {
                         let pin = if s.pinned { " [PIN]" } else { "" };
                         let stale = if s.stale { " [STALE]" } else { "" };
-                        state.commit_line(format!(
+                        format!(
                             "[shard] {} -> {} ({:?}){pin}{stale}",
                             s.mount_name,
                             s.shard.slug(),
                             s.taint
-                        ));
-                    }
-                }
-            }
-            Err(err) => state.commit_line(format!("[shard_err] {err}")),
+                        )
+                    })
+                    .collect(),
+            ),
+            Err(err) => app.flash_error(format!("[shard_err] {err}")),
         },
         UserAction::ProviderList => match client.provider_list().await {
-            Ok(providers) => {
-                for p in providers {
-                    let default = p
-                        .default_model
-                        .map(|m| format!(" (default model {m})"))
-                        .unwrap_or_default();
-                    match p.source {
-                        Some(source) if p.configured => {
-                            state.commit_line(format!("[provider] {}: key from {source}{default}", p.id));
+            Ok(providers) => app.local_output(
+                providers
+                    .into_iter()
+                    .map(|p| {
+                        let default = p
+                            .default_model
+                            .map(|m| format!(" (default model {m})"))
+                            .unwrap_or_default();
+                        match p.source {
+                            Some(source) if p.configured => {
+                                format!("[provider] {}: key from {source}{default}", p.id)
+                            }
+                            _ => format!(
+                                "[provider] {}: no key (/provider add {}){default}",
+                                p.id, p.id
+                            ),
                         }
-                        _ => state.commit_line(format!(
-                            "[provider] {}: no key (/provider add {}){default}",
-                            p.id, p.id
-                        )),
-                    }
-                }
-            }
-            Err(err) => state.commit_line(format!("[provider_err] {}", remote_text(&err))),
+                    })
+                    .collect(),
+            ),
+            Err(err) => app.flash_error(format!("[provider_err] {}", remote_text(&err))),
         },
         UserAction::ProviderRemove { name } => match client.provider_clear(name.clone()).await {
-            Ok(detail) => state.commit_line(format!("{name}: {detail}")),
-            Err(err) => state.commit_line(format!("{name}: {}", remote_text(&err))),
+            Ok(detail) => report(app, format!("{name}: {detail}"), false),
+            Err(err) => report(app, format!("{name}: {}", remote_text(&err)), true),
         },
         UserAction::SetProviderKey { provider, secret } => {
             let result = client
                 .provider_set_credential(provider.clone(), secret.clone())
                 .await;
-            let text = match result {
-                Ok(detail) => detail,
-                Err(err) => remote_text(&err),
+            let (text, is_error) = match result {
+                Ok(detail) => (detail, false),
+                Err(err) => (remote_text(&err), true),
             };
             // The daemon never echoes a key; a misbehaving one still must not reach the screen.
             let text = text.replace(secret.expose(), "<redacted>");
-            state.commit_line(format!("{provider}: {text}"));
+            report(app, format!("{provider}: {text}"), is_error);
         }
-        UserAction::Quit
-        | UserAction::ScrollUp(_)
-        | UserAction::ScrollDown(_)
-        | UserAction::SwitchModel { .. } => unreachable!("handled above"),
+        UserAction::Quit | UserAction::SwitchModel { .. } => unreachable!("handled above"),
     }
     false
 }
@@ -693,22 +630,56 @@ fn remote_text(err: &ClientError) -> String {
     }
 }
 
-/// The interactive loop: a `select!` over keyboard input, pushed daemon events, a local
-/// housekeeping tick and, while disconnected, the reconnect timer. Nothing is polled: an idle
-/// loop sends no frames. `connect` must perform the handshake (not the subscription).
+/// When the loop next has to wake up on its own: the spinner frame while a turn runs, the end
+/// of a message or guard window, a look for stale guard questions while one is on screen.
+/// `None` when idle: nothing is polled and nothing is redrawn.
+fn next_wake(app: &App, guard_questions: bool, now: Instant) -> Option<Instant> {
+    let mut wake = app.next_deadline();
+    let mut earlier = |t: Instant| wake = Some(wake.map_or(t, |w| w.min(t)));
+    if app.spinner_active() {
+        earlier(now + SPINNER_TICK);
+    }
+    if guard_questions {
+        earlier(now + STALE_CHECK);
+    }
+    wake
+}
+
+/// Carry out what an update asked for. Returns `true` to quit.
+async fn run_actions<T: Transport>(
+    actions: Vec<Action>,
+    conn: &mut Option<Client<T>>,
+    app: &mut App,
+    io: &mut dyn LoopIo,
+    preferred_model_override: &mut Option<String>,
+    effects: &mut Option<EffectLink>,
+) -> Result<bool> {
+    for action in actions {
+        match action {
+            Action::User(a) => {
+                if dispatch_action(conn.as_mut(), app, a, preferred_model_override, effects).await {
+                    return Ok(true);
+                }
+            }
+            Action::Copy(text) => io.copy(&text)?,
+        }
+    }
+    Ok(false)
+}
+
+/// The interactive loop: a `select!` over terminal events, pushed daemon events, a wake-up
+/// timer that exists only while something animates or expires, and, while disconnected, the
+/// reconnect timer. Nothing is polled: an idle loop sends no frames and draws nothing.
+/// `connect` must perform the handshake (not the subscription).
 ///
-/// Returns the live client (if any) when the user quits or stdin closes.
-#[allow(clippy::too_many_arguments)]
+/// Returns the live client (if any) when the user quits or the terminal's input closes.
 async fn session_loop<T, C, Fut, E>(
     client: Client<T>,
     mut connect: C,
-    state: &mut TuiState,
+    app: &mut App,
     last_seen: &mut Option<u64>,
-    key_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    events: &mut mpsc::UnboundedReceiver<Event>,
     io: &mut dyn LoopIo,
-    renderer: &mut DiffRenderer,
-    mut width: u16,
-    mut height: u16,
     effects: &mut Option<EffectLink>,
 ) -> Result<Option<Client<T>>>
 where
@@ -721,47 +692,40 @@ where
     let mut gave_up = false;
     let mut backoff = RECONNECT_MIN;
     let mut reconnect_at = tokio::time::Instant::now();
-    let mut pending_bytes = Vec::new();
     let mut preferred_model_override: Option<String> = None;
-    let mut tick = tokio::time::interval(RENDER_TICK);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         let mut needs_render = false;
         let mut lost = false;
         let mut resubscribe = false;
+        let guard_questions = effects.is_some() && app.approvals.iter().any(|a| a.guard);
+        let wake = next_wake(app, guard_questions, clock());
+        let wake_at = wake.map(tokio::time::Instant::from_std);
 
         tokio::select! {
-            maybe_bytes = key_rx.recv() => {
-                let Some(bytes) = maybe_bytes else {
+            maybe_event = events.recv() => {
+                let Some(event) = maybe_event else {
                     break;
                 };
-                pending_bytes.extend_from_slice(&bytes);
-
-                let mut should_quit = false;
-                while let Some((key, consumed)) = parse_key_sequence(&pending_bytes) {
-                    pending_bytes.drain(..consumed);
-                    match state.handle_key(key) {
-                        InputAction::Noop => {}
-                        InputAction::Redraw => needs_render = true,
-                        InputAction::Dispatch(action) => {
-                            needs_render = true;
-                            if dispatch_action(conn.as_mut(), state, action, &mut preferred_model_override, effects).await {
-                                should_quit = true;
-                                break;
-                            }
-                        }
+                let now = clock();
+                let actions = match event {
+                    Event::Key(key) => {
+                        needs_render = true;
+                        app.on_key(key, now)
                     }
-                }
-                if should_quit {
+                    Event::Paste(text) => {
+                        needs_render = true;
+                        app.on_paste(&text, now)
+                    }
+                    Event::Resize(w, h) => {
+                        io.resize(w, h);
+                        needs_render = true;
+                        Vec::new()
+                    }
+                    _ => Vec::new(),
+                };
+                if run_actions(actions, &mut conn, app, io, &mut preferred_model_override, effects).await? {
                     break;
-                }
-                if !pending_bytes.is_empty()
-                    && let Err(err) = std::str::from_utf8(&pending_bytes)
-                    && let Some(bad_len) = err.error_len()
-                {
-                    let drop_n = err.valid_up_to() + bad_len;
-                    pending_bytes.drain(..drop_n.max(1));
                 }
             }
             msg = recv_server_message(&mut conn) => {
@@ -771,7 +735,7 @@ where
                             resubscribe = true;
                         } else {
                             let before = *last_seen;
-                            apply_sequenced_event(state, last_seen, ev);
+                            apply_sequenced_event(app, last_seen, ev);
                             needs_render = *last_seen != before;
                         }
                     }
@@ -799,70 +763,54 @@ where
                 Some(EffectEvent::Prompt(prompt)) => {
                     if let Some(link) = effects.as_mut() {
                         let (id, q) = link.show_prompt(prompt);
-                        state.commit_line(format!(
-                            "[guard] the mind wants to {}: {} ({}) -- /approve {id} | /deny {id}",
-                            q.operation, q.subject, q.why
-                        ));
-                        state.push_now(NowItem {
-                            id,
-                            title: q.operation.clone(),
-                            detail: q.why.clone(),
-                            kind: NowKind::GuardQuestion {
-                                operation: q.operation,
-                                subject: q.subject,
-                                why: q.why,
-                                can_always: q.always.is_some(),
-                            },
-                        });
+                        app.now = clock();
+                        app.push_approval(Approval::from_guard(id, &q));
                         needs_render = true;
                     }
                 }
                 None => {}
             },
-            _ = tick.tick() => {
+            _ = tokio::time::sleep_until(wake_at.unwrap_or_else(tokio::time::Instant::now)), if wake_at.is_some() => {
+                let now = clock();
                 if let Some(link) = effects.as_mut() {
                     let stale = link.take_stale_prompts();
                     if !stale.is_empty() {
-                        state.now_lane.retain(|i| !stale.contains(&i.id));
+                        app.now = now;
+                        app.remove_approvals_where(|a| stale.contains(&a.id));
                         needs_render = true;
                     }
                 }
-                if let Some((w, h)) = io.size()
-                    && (w != width || h != height)
-                {
-                    width = w;
-                    height = h;
-                    needs_render = true;
-                }
+                needs_render |= app.tick(now);
             }
             _ = tokio::time::sleep_until(reconnect_at), if conn.is_none() && !gave_up => {
                 match connect().await {
                     Ok(mut fresh) => {
-                    // A fresh connection has no effector attached: do it again.
-                    if let Some(link) = effects.as_ref() {
-                        fresh.set_handle_server_requests(true);
-                        if let Err(err) = fresh.effector_attach(link.executor().host_info().clone()).await {
-                            state.commit_line(format!("[effector] attach failed: {err}"));
+                        // A fresh connection has no effector attached: do it again.
+                        if let Some(link) = effects.as_ref() {
+                            fresh.set_handle_server_requests(true);
+                            if let Err(err) = fresh.effector_attach(link.executor().host_info().clone()).await {
+                                app.note(NoticeKind::Error, format!("[effector] attach failed: {err}"));
+                            }
+                        }
+                        match fresh.subscribe(*last_seen).await {
+                            Ok(sub) => {
+                                apply_subscription(app, last_seen, sub);
+                                app.reconnecting = false;
+                                app.notice = None;
+                                app.note(NoticeKind::Info, "connection restored");
+                                conn = Some(fresh);
+                                backoff = RECONNECT_MIN;
+                                needs_render = true;
+                            }
+                            Err(_) => {
+                                backoff = (backoff * 2).min(RECONNECT_MAX);
+                                reconnect_at = tokio::time::Instant::now() + backoff;
+                            }
                         }
                     }
-                    match fresh.subscribe(*last_seen).await {
-                        Ok(sub) => {
-                            apply_subscription(state, last_seen, sub);
-                            state.ambient.reconnecting = false;
-                            state.ambient.notice = None;
-                            conn = Some(fresh);
-                            backoff = RECONNECT_MIN;
-                            needs_render = true;
-                        }
-                        Err(_) => {
-                            backoff = (backoff * 2).min(RECONNECT_MAX);
-                            reconnect_at = tokio::time::Instant::now() + backoff;
-                        }
-                    }
-                }
-                Err(err) => {
+                    Err(err) => {
                         if let Some(msg) = err.message() {
-                            state.ambient.notice = Some(msg);
+                            app.notice = Some(msg);
                             needs_render = true;
                         }
                         if err.retryable() {
@@ -870,7 +818,7 @@ where
                             reconnect_at = tokio::time::Instant::now() + backoff;
                         } else {
                             gave_up = true;
-                            state.ambient.reconnecting = false;
+                            app.reconnecting = false;
                             needs_render = true;
                         }
                     }
@@ -881,7 +829,7 @@ where
         if resubscribe && let Some(client) = conn.as_mut() {
             match client.subscribe(*last_seen).await {
                 Ok(sub) => {
-                    apply_subscription(state, last_seen, sub);
+                    apply_subscription(app, last_seen, sub);
                     needs_render = true;
                 }
                 Err(_) => lost = true,
@@ -892,19 +840,18 @@ where
             // The server failed its waiters when the connection dropped: stop what is running.
             if let Some(link) = effects.as_mut() {
                 link.abort();
-                state
-                    .now_lane
-                    .retain(|i| !matches!(i.kind, NowKind::GuardQuestion { .. }));
+                app.now = clock();
+                app.remove_approvals_where(|a| a.guard);
             }
-            state.ambient.reconnecting = true;
+            app.reconnecting = true;
+            app.note(NoticeKind::Error, "connection lost; reconnecting");
             backoff = RECONNECT_MIN;
             reconnect_at = tokio::time::Instant::now() + backoff;
             needs_render = true;
         }
 
         if needs_render {
-            let frame = renderer.render(state, width, height);
-            io.draw(&frame)?;
+            io.draw(app)?;
         }
     }
     Ok(conn)
@@ -917,6 +864,26 @@ fn one_shot(args: &TuiArgs) -> bool {
 
 fn frame_size(args: &TuiArgs) -> (u16, u16) {
     terminal_size().map_or((args.width, args.height), |s| (s.cols, s.rows))
+}
+
+/// The workspace shown in the welcome block and the status line.
+fn workspace_label(args: Option<&TuiArgs>) -> String {
+    let dir = args
+        .and_then(|a| a.workspace.clone())
+        .or_else(|| std::env::current_dir().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    view::tilde(&dir)
+}
+
+/// What the interface says about where it is connected.
+pub(crate) fn conn_info(target: String, short: &str, args: Option<&TuiArgs>) -> ConnInfo {
+    ConnInfo {
+        target,
+        short: short.to_string(),
+        workspace: workspace_label(args),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+    }
 }
 
 /// Run the golem terminal UI (or a single frame when `--once` or not on a TTY).
@@ -978,10 +945,15 @@ async fn run_local(args: &TuiArgs, socket: &Path, hint_login: bool) -> Result<()
                 }
                 other => other,
             })?;
+    let conn = conn_info(
+        format!("local socket {}", view::tilde(&socket.to_string_lossy())),
+        "local",
+        Some(args),
+    );
     if one_shot(args) {
-        return write_once(&mut client, args).await;
+        return write_once(&mut client, &welcome, conn, args).await;
     }
-    drive(client, welcome, args, || async {
+    drive(client, welcome, args, conn, || async {
         UnixClient::connect_unix_with_capabilities(socket, info(), offered.clone())
             .await
             .map(|(client, _welcome)| client)
@@ -989,21 +961,33 @@ async fn run_local(args: &TuiArgs, socket: &Path, hint_login: bool) -> Result<()
     .await
 }
 
-/// Fetch one snapshot, render a full frame and write it to stdout.
-async fn write_once<T: Transport>(client: &mut Client<T>, args: &TuiArgs) -> Result<()> {
+/// Fetch one snapshot, render a full frame as plain text and write it to stdout.
+async fn write_once<T: Transport>(
+    client: &mut Client<T>,
+    welcome: &Welcome,
+    conn: ConnInfo,
+    args: &TuiArgs,
+) -> Result<()> {
     let (width, height) = frame_size(args);
-    let frame = render_once(client, width, height).await?;
-    write_frame_to_stdout(&frame)
+    let frame = render_once_with(
+        client,
+        Some(welcome.capabilities.clone()),
+        conn,
+        width,
+        height,
+    )
+    .await?;
+    write_text_to_stdout(&frame)
 }
 
 /// When the daemon offers `effector.v1`, become its effector client: start the executor (guard
 /// and host) on the workspace and attach. `None` when the daemon does not offer it or attaching
-/// failed; the reason is shown in the stream.
+/// failed; the reason is shown in the transcript.
 async fn attach_effector<T: Transport>(
     client: &mut Client<T>,
     welcome: &Welcome,
     args: &TuiArgs,
-    state: &mut TuiState,
+    app: &mut App,
 ) -> Option<EffectLink> {
     if !welcome
         .capabilities
@@ -1032,7 +1016,10 @@ async fn attach_effector<T: Transport>(
     let link = match setup {
         Ok(link) => link,
         Err(err) => {
-            state.commit_line(format!("[effector] not attaching: {err}"));
+            app.note(
+                NoticeKind::Error,
+                format!("[effector] not attaching: {err}"),
+            );
             return None;
         }
     };
@@ -1042,15 +1029,21 @@ async fn attach_effector<T: Transport>(
         .await
     {
         Ok(()) => {
-            state.commit_line(format!(
-                "[effector] tools run on this machine in {}",
-                guard::sanitize(&link.executor().host_info().workspace_root)
-            ));
+            app.note(
+                NoticeKind::Info,
+                format!(
+                    "[effector] tools run on this machine in {}",
+                    guard::sanitize(&link.executor().host_info().workspace_root)
+                ),
+            );
             Some(link)
         }
         Err(err) => {
             client.set_handle_server_requests(false);
-            state.commit_line(format!("[effector] attach failed: {err}"));
+            app.note(
+                NoticeKind::Error,
+                format!("[effector] attach failed: {err}"),
+            );
             None
         }
     }
@@ -1093,6 +1086,7 @@ async fn drive<T, C, Fut, E>(
     mut client: Client<T>,
     welcome: Welcome,
     args: &TuiArgs,
+    conn: ConnInfo,
     connect: C,
 ) -> Result<()>
 where
@@ -1101,70 +1095,81 @@ where
     Fut: Future<Output = std::result::Result<Client<T>, E>>,
     E: ConnectFailure,
 {
-    let mut renderer = DiffRenderer::new();
-    let mut state = TuiState::new();
-    state.set_capabilities(welcome.capabilities.clone());
+    let mut app = App::new(clock());
+    app.conn = conn;
+    app.set_capabilities(welcome.capabilities.clone());
     let mut last_seen_event_id = None;
     let subscription = client.subscribe(None).await.map_err(map_client_error)?;
-    apply_subscription(&mut state, &mut last_seen_event_id, subscription);
-    // After the subscription: its snapshot replaces the stream, and the attach notice must stay.
-    let mut effects = attach_effector(&mut client, &welcome, args, &mut state).await;
+    apply_subscription(&mut app, &mut last_seen_event_id, subscription);
+    // After the subscription: its snapshot replaces the transcript, and the attach notice must stay.
+    let mut effects = attach_effector(&mut client, &welcome, args, &mut app).await;
 
-    let mut tty_guard = RawTtyGuard::acquire_stdin()?;
-    tty_guard.enter_alt_screen()?;
-
+    term::install_panic_hook();
     let (width, height) = frame_size(args);
-    let initial_frame = renderer.render(&state, width, height);
-    write_frame_to_stdout(&initial_frame)?;
+    let mut io = TermIo::new(width, height, Theme::from_env())?;
+    let guard = term::TerminalGuard::enter()?;
+    // Clears the viewport without asking the terminal where its cursor is (no reply is
+    // guaranteed, and `Terminal::clear` would wait for one).
+    io.resize(width, height);
+    io.draw(&mut app)?;
 
-    let (key_tx, mut key_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    std::thread::spawn(move || {
-        let mut stdin = io::stdin();
-        let mut buf = [0u8; 256];
-        loop {
-            match stdin.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if key_tx.send(buf[..n].to_vec()).is_err() {
-                        break;
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Event>();
+    let reader = tokio::spawn(async move {
+        let mut stream = EventStream::new();
+        while let Some(Ok(event)) = stream.next().await {
+            if event_tx.send(event).is_err() {
+                break;
             }
         }
+    });
+
+    // A terminated or hung-up golem must not leave the terminal raw on the alternate screen.
+    let signals = tokio::spawn(async {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut term), Ok(mut hup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) else {
+            return;
+        };
+        let code = tokio::select! {
+            _ = term.recv() => 143,
+            _ = hup.recv() => 129,
+        };
+        let _ = term::restore();
+        std::process::exit(code);
     });
 
     let result = session_loop(
         client,
         connect,
-        &mut state,
+        &mut app,
         &mut last_seen_event_id,
-        &mut key_rx,
-        &mut StdoutIo,
-        &mut renderer,
-        width,
-        height,
+        &mut event_rx,
+        &mut io,
         &mut effects,
     )
     .await;
+    reader.abort();
+    signals.abort();
     // Quitting kills whatever the mind still has running on this machine.
     drop(effects);
 
-    let _ = tty_guard.leave_alt_screen();
-    drop(tty_guard);
+    drop(guard);
     if let Some(mut client) = result? {
         let _ = client.client_detach().await;
     }
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use agd_client::MockTransport;
-    use agd_proto::{ActionCategory, PendingApproval, TaintLevel, UsageReport};
+    use agd_proto::{
+        ActionCategory, DaemonStatusSnapshot, PendingApproval, TaintLevel, TurnOutcome, UsageReport,
+    };
     use agd_proto::{IpcRequest, IpcResponse};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     fn sample_snapshot() -> StreamSnapshotData {
         StreamSnapshotData {
@@ -1200,33 +1205,72 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tui_hydration_and_turn_events() {
-        let snap = sample_snapshot();
-        let mut state = hydrate_tui_state(&snap);
-        assert_eq!(state.ambient.status, crate::tui::ContinuumStatus::Active);
-        assert_eq!(state.ambient.effective_taint, TaintLevel::UntrustedExternal);
-        assert_eq!(state.now_lane.len(), 1);
-        assert_eq!(state.next_lane.len(), 1);
-        assert!(state.is_provisional());
+    fn ev_at(id: u64, kind: TurnEventKind) -> SequencedTurnEvent {
+        SequencedTurnEvent {
+            event_id: id,
+            timestamp_ms: id * 10,
+            kind,
+        }
+    }
 
-        apply_turn_event_to_tui(
-            &mut state,
-            TurnEventKind::TextDelta {
-                text: " +more".into(),
-            },
+    #[test]
+    fn hydration_and_turn_events_without_transcript_v1_fall_back_to_lines() {
+        let snap = sample_snapshot();
+        let mut app = hydrate_app(&snap, None);
+        assert!(app.legacy, "no structured transcript: plain lines");
+        assert!(app.running);
+        assert_eq!(app.ambient.taint, Some(TaintLevel::UntrustedExternal));
+        assert_eq!(app.approvals.len(), 1);
+        assert_eq!(app.approvals[0].operation, "run command");
+        assert_eq!(app.ambient.queued_follow_ups, 1);
+        assert_eq!(app.transcript.live.text, "partial reply");
+        assert!(matches!(
+            &app.transcript.entries[0].item,
+            crate::transcript::Item::Note { kind: NoticeKind::Info, text } if text == "User: ping"
+        ));
+
+        app.on_turn_event(
+            &ev_at(
+                8,
+                TurnEventKind::TextDelta {
+                    text: " +more".into(),
+                },
+            ),
+            clock(),
         );
-        apply_turn_event_to_tui(
-            &mut state,
-            TurnEventKind::TurnFinished {
-                outcome: TurnOutcome::Completed,
-            },
+        app.on_turn_event(
+            &ev_at(
+                9,
+                TurnEventKind::TurnFinished {
+                    outcome: TurnOutcome::Completed,
+                },
+            ),
+            clock(),
         );
-        assert!(!state.is_provisional());
-        assert!(
-            state
-                .stream_lines
-                .contains(&"partial reply +more".to_string())
+        assert!(app.transcript.live.text.is_empty());
+        assert!(app.transcript.daemon_items().iter().any(|i| matches!(
+            i,
+            agd_proto::TranscriptItem::Assistant { text } if text == "partial reply +more"
+        )));
+    }
+
+    #[test]
+    fn capability_gates_the_structured_transcript() {
+        let mut snap = sample_snapshot();
+        snap.transcript = vec![agd_proto::TranscriptItem::Assistant {
+            text: "structured".into(),
+        }];
+        snap.committed_lines = vec!["old line".into()];
+        let with = hydrate_app(&snap, Some(vec!["transcript.v1".into()]));
+        assert!(!with.legacy);
+        assert_eq!(with.transcript.daemon_items().len(), 1);
+        let without = hydrate_app(&snap, Some(vec!["subscribe".into()]));
+        assert!(without.legacy);
+        assert!(without.transcript.daemon_items().is_empty());
+        assert_eq!(
+            without.transcript.entries.len(),
+            1,
+            "committed_lines as notices"
         );
     }
 
@@ -1251,8 +1295,65 @@ mod tests {
             c.transport().requests()[..],
             [IpcRequest::StreamSnapshot]
         ));
-        assert!(frame.contains("User: ping"), "frame: {frame:?}");
-        assert!(frame.contains("partial reply"), "frame: {frame:?}");
+        assert!(frame.contains("User: ping"), "frame: {frame}");
+        assert!(frame.contains("partial reply"), "frame: {frame}");
+        assert!(!frame.contains('\x1b'), "plain text, no escape sequences");
+    }
+
+    #[tokio::test]
+    async fn render_once_shows_the_welcome_block_on_an_empty_transcript() {
+        let mut snap = sample_snapshot();
+        snap.committed_lines.clear();
+        snap.provisional_buffer.clear();
+        let mut t = MockTransport::new();
+        t.push_response(IpcResponse::StreamSnapshot(snap));
+        let mut c = Client::new(t);
+        let conn = ConnInfo {
+            target: "local socket /run/x.sock".into(),
+            short: "local".into(),
+            workspace: "~/proj".into(),
+            version: "0.1.0".into(),
+        };
+        let frame = render_once_with(&mut c, Some(vec!["transcript.v1".into()]), conn, 80, 24)
+            .await
+            .unwrap();
+        for needle in [
+            "golem",
+            "minds for hire",
+            "local socket /run/x.sock",
+            "sonnet",
+            "~/proj",
+            "Tips",
+        ] {
+            assert!(frame.contains(needle), "{needle}: {frame}");
+        }
+    }
+
+    #[tokio::test]
+    async fn render_once_shows_the_last_items_of_a_long_transcript() {
+        let mut snap = sample_snapshot();
+        snap.committed_lines.clear();
+        snap.provisional_buffer.clear();
+        snap.transcript = (0..200)
+            .map(|i| agd_proto::TranscriptItem::Assistant {
+                text: format!("answer number {i}"),
+            })
+            .collect();
+        let mut t = MockTransport::new();
+        t.push_response(IpcResponse::StreamSnapshot(snap));
+        let mut c = Client::new(t);
+        let frame = render_once_with(
+            &mut c,
+            Some(vec!["transcript.v1".into()]),
+            ConnInfo::default(),
+            80,
+            24,
+        )
+        .await
+        .unwrap();
+        assert!(frame.contains("answer number 199"), "{frame}");
+        assert!(!frame.contains("answer number 0\n") && !frame.contains("answer number 1\n"));
+        assert!(!frame.contains("minds for hire"));
     }
 
     #[tokio::test]
@@ -1269,15 +1370,18 @@ mod tests {
     // ---- session loop (subscribe / push / reconnect) ----
 
     use agd_client::Result as ClientResult;
-    use agd_proto::{Frame, SequencedTurnEvent};
+    use agd_proto::Frame;
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
     /// Transport with scripted incoming frames that never reports end-of-stream by itself:
     /// once the script is empty `recv` pends, like a quiet socket. `Close` ends the stream.
+    #[allow(clippy::large_enum_variant)]
     enum Step {
         Frame(Frame),
         Close,
+        /// Hold everything after this until the client has sent at least this many frames.
+        Gate(usize),
     }
 
     struct ScriptTransport {
@@ -1305,26 +1409,55 @@ mod tests {
         }
 
         async fn recv(&mut self) -> ClientResult<Option<Frame>> {
+            if let Some(Step::Gate(n)) = self.script.front() {
+                if self.sent.lock().unwrap().len() < *n {
+                    return std::future::pending().await;
+                }
+                self.script.pop_front();
+            }
             match self.script.pop_front() {
                 Some(Step::Frame(f)) => Ok(Some(f)),
                 Some(Step::Close) => Ok(None),
-                None => std::future::pending().await,
+                Some(Step::Gate(_)) | None => std::future::pending().await,
             }
         }
     }
 
-    #[derive(Default)]
+    /// Draws on a test backend and keeps every frame as text.
     struct CaptureIo {
+        terminal: Terminal<ratatui::backend::TestBackend>,
+        theme: Theme,
         frames: Vec<String>,
+        copied: Vec<String>,
+    }
+
+    impl Default for CaptureIo {
+        fn default() -> Self {
+            Self {
+                terminal: Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap(),
+                theme: Theme::new(false, true),
+                frames: Vec::new(),
+                copied: Vec::new(),
+            }
+        }
     }
 
     impl LoopIo for CaptureIo {
-        fn size(&self) -> Option<(u16, u16)> {
-            Some((100, 30))
+        fn draw(&mut self, app: &mut App) -> Result<()> {
+            let theme = self.theme;
+            let _ = self.terminal.draw(|f| view::draw(f, app, &theme));
+            self.frames
+                .push(view::buffer_lines(self.terminal.backend().buffer()).join("\n"));
+            Ok(())
         }
 
-        fn draw(&mut self, frame: &str) -> Result<()> {
-            self.frames.push(frame.to_string());
+        fn resize(&mut self, width: u16, height: u16) {
+            self.terminal.backend_mut().resize(width, height);
+            let _ = self.terminal.resize(Rect::new(0, 0, width, height));
+        }
+
+        fn copy(&mut self, text: &str) -> Result<()> {
+            self.copied.push(text.to_string());
             Ok(())
         }
     }
@@ -1334,7 +1467,7 @@ mod tests {
             id,
             body: SequencedTurnEvent {
                 event_id: id,
-                timestamp_ms: 0,
+                timestamp_ms: id * 10,
                 kind,
             },
         })
@@ -1378,27 +1511,41 @@ mod tests {
         (c, sent)
     }
 
+    fn key_event(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    /// Send `text` as key presses, then Enter.
+    fn type_line(tx: &mpsc::UnboundedSender<Event>, text: &str) {
+        for c in text.chars() {
+            tx.send(key_event(KeyCode::Char(c))).unwrap();
+        }
+        tx.send(key_event(KeyCode::Enter)).unwrap();
+    }
+
+    fn app_with_caps() -> App {
+        let mut app = App::new(clock());
+        app.set_capabilities(vec!["subscribe".into(), "transcript.v1".into()]);
+        app
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn idle_loop_sends_no_frames_for_five_seconds() {
+    async fn idle_loop_sends_no_frames_and_draws_nothing_for_five_seconds() {
         let (client, sent) = subscribed_client(vec![subscribed(1, None)]).await;
         assert_eq!(sent.lock().unwrap().len(), 1, "only the subscribe so far");
-        let (_key_tx, mut key_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let mut state = TuiState::new();
+        let (_key_tx, mut key_rx) = mpsc::unbounded_channel::<Event>();
+        let mut app = app_with_caps();
         let mut last_seen = None;
         let mut io = CaptureIo::default();
-        let mut renderer = DiffRenderer::new();
         let ran = tokio::time::timeout(
             Duration::from_secs(5),
             session_loop(
                 client,
                 || async { Err::<Client<ScriptTransport>, _>(ClientError::ConnectionClosed) },
-                &mut state,
+                &mut app,
                 &mut last_seen,
                 &mut key_rx,
                 &mut io,
-                &mut renderer,
-                100,
-                30,
                 &mut None,
             ),
         )
@@ -1409,30 +1556,82 @@ mod tests {
             1,
             "an idle loop must send nothing"
         );
-        assert!(io.frames.is_empty());
+        assert!(io.frames.is_empty(), "an idle loop must not redraw");
+        assert!(
+            next_wake(&app, false, clock()).is_none(),
+            "no timer is armed when idle"
+        );
+    }
+
+    #[test]
+    fn the_timer_exists_only_while_something_animates_or_expires() {
+        let now = clock();
+        let mut app = App::new(now);
+        assert_eq!(next_wake(&app, false, now), None);
+        // A running turn animates the spinner.
+        app.set_running(true, now);
+        assert_eq!(next_wake(&app, false, now), Some(now + SPINNER_TICK));
+        app.set_running(false, now);
+        assert_eq!(next_wake(&app, false, now), None);
+        // A transient message expires.
+        app.flash("hello");
+        assert_eq!(
+            next_wake(&app, false, now),
+            Some(now + crate::app::MESSAGE_TTL)
+        );
+        assert!(app.tick(now + crate::app::MESSAGE_TTL));
+        assert_eq!(next_wake(&app, false, now + crate::app::MESSAGE_TTL), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spinner_ticks_only_while_a_turn_runs() {
+        let (client, _sent) = subscribed_client(vec![
+            subscribed(1, None),
+            evt(2, TurnEventKind::TurnStarted { exchange_seq: 1 }),
+        ])
+        .await;
+        let (_key_tx, mut key_rx) = mpsc::unbounded_channel::<Event>();
+        let mut app = app_with_caps();
+        let mut last_seen = None;
+        let mut io = CaptureIo::default();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            session_loop(
+                client,
+                || async { Err::<Client<ScriptTransport>, _>(ClientError::ConnectionClosed) },
+                &mut app,
+                &mut last_seen,
+                &mut key_rx,
+                &mut io,
+                &mut None,
+            ),
+        )
+        .await;
+        assert!(
+            io.frames.len() >= 8,
+            "about ten spinner frames in a second: {}",
+            io.frames.len()
+        );
+        assert!(io.frames.last().unwrap().contains("Thinking"));
     }
 
     #[tokio::test(start_paused = true)]
     async fn unknown_slash_command_is_a_local_error_and_sends_no_frame() {
         let (client, sent) = subscribed_client(vec![subscribed(1, None)]).await;
-        let (key_tx, mut key_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        key_tx.send(b"/nope\r".to_vec()).unwrap();
-        let mut state = TuiState::new();
+        let (key_tx, mut key_rx) = mpsc::unbounded_channel::<Event>();
+        type_line(&key_tx, "/nope");
+        let mut app = app_with_caps();
         let mut last_seen = None;
         let mut io = CaptureIo::default();
-        let mut renderer = DiffRenderer::new();
         let ran = tokio::time::timeout(
             Duration::from_secs(2),
             session_loop(
                 client,
                 || async { Err::<Client<ScriptTransport>, _>(ClientError::ConnectionClosed) },
-                &mut state,
+                &mut app,
                 &mut last_seen,
                 &mut key_rx,
                 &mut io,
-                &mut renderer,
-                100,
-                30,
                 &mut None,
             ),
         )
@@ -1444,6 +1643,64 @@ mod tests {
             "only the subscribe; no prompt frame"
         );
         assert!(io.frames.concat().contains("unknown command: /nope"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_typed_prompt_is_sent_and_shown_once_reconciled_with_the_user_message_event() {
+        // The scripted daemon echoes the prompt as a UserMessage event after the submit ack.
+        let (client, sent) = subscribed_client(vec![
+            subscribed(1, None),
+            Step::Gate(2),
+            res(
+                2,
+                IpcResponse::Ack {
+                    accepted: true,
+                    detail: None,
+                },
+            ),
+            evt(
+                2,
+                TurnEventKind::UserMessage {
+                    text: "fix the test".into(),
+                    source: "user".into(),
+                    queue_mode: SubmitQueueMode::StartOrSteer,
+                },
+            ),
+            evt(3, TurnEventKind::TurnStarted { exchange_seq: 1 }),
+        ])
+        .await;
+        let (key_tx, mut key_rx) = mpsc::unbounded_channel::<Event>();
+        type_line(&key_tx, "fix the test");
+        let mut app = app_with_caps();
+        let mut last_seen = None;
+        let mut io = CaptureIo::default();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            session_loop(
+                client,
+                || async { Err::<Client<ScriptTransport>, _>(ClientError::ConnectionClosed) },
+                &mut app,
+                &mut last_seen,
+                &mut key_rx,
+                &mut io,
+                &mut None,
+            ),
+        )
+        .await;
+        assert_eq!(sent.lock().unwrap().len(), 2, "subscribe + prompt");
+        assert!(app.pending.is_empty(), "reconciled by the event");
+        let last = io.frames.last().unwrap();
+        assert_eq!(
+            last.matches("fix the test").count(),
+            1,
+            "shown exactly once:\n{last}"
+        );
+        // Every frame shows it at most once: no duplicate while the two views overlap.
+        assert!(
+            io.frames
+                .iter()
+                .all(|f| f.matches("> fix the test").count() <= 1)
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1472,23 +1729,19 @@ mod tests {
             ),
         ])
         .await;
-        let (_key_tx, mut key_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let mut state = TuiState::new();
+        let (_key_tx, mut key_rx) = mpsc::unbounded_channel::<Event>();
+        let mut app = app_with_caps();
         let mut last_seen = Some(4);
         let mut io = CaptureIo::default();
-        let mut renderer = DiffRenderer::new();
         let ran = tokio::time::timeout(
             Duration::from_secs(2),
             session_loop(
                 client,
                 || async { Err::<Client<ScriptTransport>, _>(ClientError::ConnectionClosed) },
-                &mut state,
+                &mut app,
                 &mut last_seen,
                 &mut key_rx,
                 &mut io,
-                &mut renderer,
-                100,
-                30,
                 &mut None,
             ),
         )
@@ -1496,10 +1749,10 @@ mod tests {
         assert!(ran.is_err());
         assert_eq!(last_seen, Some(7));
         let screen = io.frames.concat();
-        assert!(screen.contains("hello pushed world"), "{screen:?}");
+        assert!(screen.contains("hello pushed world"), "{screen}");
         assert!(!screen.contains("stale"));
-        assert_eq!(state.ambient.active_model.as_deref(), Some("sonnet"));
-        assert_eq!(state.now_lane.len(), 1);
+        assert_eq!(app.ambient.model.as_deref(), Some("sonnet"));
+        assert_eq!(app.approvals.len(), 1);
         assert_eq!(sent.lock().unwrap().len(), 1, "no polling requests");
     }
 
@@ -1517,11 +1770,10 @@ mod tests {
     async fn non_retryable_connect_failure_stops_retrying_and_shows_notice() {
         let (client, _sent) = subscribed_client(vec![subscribed(1, None), Step::Close]).await;
         let attempts = Arc::new(Mutex::new(0u32));
-        let (_key_tx, mut key_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let mut state = TuiState::new();
+        let (_key_tx, mut key_rx) = mpsc::unbounded_channel::<Event>();
+        let mut app = app_with_caps();
         let mut last_seen = None;
         let mut io = CaptureIo::default();
-        let mut renderer = DiffRenderer::new();
         let a2 = Arc::clone(&attempts);
         let connect = move || {
             let a2 = Arc::clone(&a2);
@@ -1535,13 +1787,10 @@ mod tests {
             session_loop(
                 client,
                 connect,
-                &mut state,
+                &mut app,
                 &mut last_seen,
                 &mut key_rx,
                 &mut io,
-                &mut renderer,
-                100,
-                30,
                 &mut None,
             ),
         )
@@ -1552,11 +1801,11 @@ mod tests {
             1,
             "no retry after a fatal failure"
         );
-        assert!(!state.ambient.reconnecting);
-        assert_eq!(state.ambient.notice.as_deref(), Some("no hosted mind yet"));
+        assert!(!app.reconnecting);
+        assert_eq!(app.notice.as_deref(), Some("no hosted mind yet"));
         let screen = io.frames.join("");
         assert!(
-            screen.contains("no hosted mind yet") && screen.contains("OFFLINE"),
+            screen.contains("no hosted mind yet") && screen.contains("offline"),
             "{screen}"
         );
     }
@@ -1622,11 +1871,10 @@ mod tests {
         let transports = Arc::new(Mutex::new(vec![t2]));
         let attempts = Arc::new(Mutex::new(0u32));
 
-        let (_key_tx, mut key_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let mut state = TuiState::new();
+        let (_key_tx, mut key_rx) = mpsc::unbounded_channel::<Event>();
+        let mut app = app_with_caps();
         let mut last_seen = None;
         let mut io = CaptureIo::default();
-        let mut renderer = DiffRenderer::new();
         let connect = {
             let transports = Arc::clone(&transports);
             let attempts = Arc::clone(&attempts);
@@ -1651,13 +1899,10 @@ mod tests {
             session_loop(
                 client,
                 connect,
-                &mut state,
+                &mut app,
                 &mut last_seen,
                 &mut key_rx,
                 &mut io,
-                &mut renderer,
-                100,
-                30,
                 &mut None,
             ),
         )
@@ -1686,17 +1931,22 @@ mod tests {
             other => panic!("unexpected frames on the new connection: {other:?}"),
         }
         assert_eq!(last_seen, Some(10));
-        assert!(!state.ambient.reconnecting);
+        assert!(!app.reconnecting);
         let screen = io.frames.concat();
         assert!(
-            screen.contains("RECONNECTING"),
-            "ambient bar must show reconnecting"
+            screen.contains("reconnecting"),
+            "the status line must show reconnecting"
+        );
+        assert!(
+            screen.contains("connection lost"),
+            "a notice in the transcript"
         );
         assert!(
             screen.contains("before drop"),
             "screen is kept while reconnecting"
         );
         assert!(screen.contains("and after"));
+        assert!(screen.contains("connection restored"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1730,23 +1980,19 @@ mod tests {
             ),
         ])
         .await;
-        let (_key_tx, mut key_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let mut state = TuiState::new();
+        let (_key_tx, mut key_rx) = mpsc::unbounded_channel::<Event>();
+        let mut app = App::new(clock());
         let mut last_seen = None;
         let mut io = CaptureIo::default();
-        let mut renderer = DiffRenderer::new();
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
             session_loop(
                 client,
                 || async { Err::<Client<ScriptTransport>, _>(ClientError::ConnectionClosed) },
-                &mut state,
+                &mut app,
                 &mut last_seen,
                 &mut key_rx,
                 &mut io,
-                &mut renderer,
-                100,
-                30,
                 &mut None,
             ),
         )
@@ -1767,54 +2013,62 @@ mod tests {
 
     #[test]
     fn rich_events_render_into_the_view() {
-        let mut state = TuiState::new();
-        apply_turn_event_to_tui(
-            &mut state,
-            TurnEventKind::ToolCallStarted {
-                tool_call_id: "t1".into(),
-                tool_name: "bash".into(),
-                args_preview: Some("{\"command\":\"ls\"}".into()),
-            },
+        let mut app = App::new(clock());
+        let now = clock();
+        app.on_turn_event(
+            &ev_at(
+                1,
+                TurnEventKind::ToolCallStarted {
+                    tool_call_id: "t1".into(),
+                    tool_name: "bash".into(),
+                    args_preview: Some("{\"command\":\"ls\"}".into()),
+                },
+            ),
+            now,
         );
-        apply_turn_event_to_tui(
-            &mut state,
-            TurnEventKind::ToolCallFinished {
-                tool_call_id: "t1".into(),
-                is_error: true,
-                summary: Some("exit 2".into()),
-            },
+        app.on_turn_event(
+            &ev_at(
+                2,
+                TurnEventKind::ToolCallFinished {
+                    tool_call_id: "t1".into(),
+                    is_error: true,
+                    summary: Some("exit 2".into()),
+                },
+            ),
+            now,
         );
-        apply_turn_event_to_tui(
-            &mut state,
-            TurnEventKind::ModelChanged {
-                model: "smart".into(),
-            },
+        app.on_turn_event(
+            &ev_at(
+                3,
+                TurnEventKind::ModelChanged {
+                    model: "smart".into(),
+                },
+            ),
+            now,
         );
-        apply_turn_event_to_tui(
-            &mut state,
-            TurnEventKind::RebasePerformed {
-                trigger: "free_clean".into(),
-            },
+        app.on_turn_event(
+            &ev_at(
+                4,
+                TurnEventKind::RebasePerformed {
+                    trigger: "free_clean".into(),
+                },
+            ),
+            now,
+        );
+        let items = app.transcript.daemon_items();
+        assert!(
+            matches!(&items[0], agd_proto::TranscriptItem::Tool { name, status: agd_proto::ToolStatus::Error, summary, .. }
+            if name == "bash" && summary.as_deref() == Some("exit 2"))
         );
         assert!(
-            state
-                .stream_lines
-                .iter()
-                .any(|l| l.contains("bash") && l.contains("command"))
+            matches!(&items[2], agd_proto::TranscriptItem::Notice { kind: NoticeKind::Rebase, text }
+            if text == "context rebased (free_clean)")
         );
-        assert!(
-            state
-                .stream_lines
-                .iter()
-                .any(|l| l.contains("[tool_err] t1: exit 2"))
-        );
-        assert!(
-            state
-                .stream_lines
-                .iter()
-                .any(|l| l == "[rebase] free_clean")
-        );
-        assert_eq!(state.ambient.active_model.as_deref(), Some("smart"));
+        assert_eq!(app.ambient.model.as_deref(), Some("smart"));
+        let screen = view::render_plain(&mut app, 100, 30, &Theme::new(false, true));
+        assert!(screen.contains("bash(ls)"), "{screen}");
+        assert!(screen.contains("exit 2"));
+        assert!(screen.contains("context rebased (free_clean)"));
     }
 
     // ---- effector client plumbing ----------------------------------------------------
@@ -1878,36 +2132,26 @@ mod tests {
         assert!(!outside.exists(), "nothing happens before the answer");
 
         // `/approve guard-7` as the user types it.
-        let mut state = TuiState::new();
-        state.push_now(NowItem {
-            id: id.clone(),
-            title: q.operation.clone(),
-            detail: q.why.clone(),
-            kind: NowKind::GuardQuestion {
-                operation: q.operation,
-                subject: q.subject,
-                why: q.why,
-                can_always: false,
-            },
-        });
-        state.input_buffer = "/approve guard-7".into();
-        let action = match state.handle_key(crate::tui::KeyEvent::Enter) {
-            InputAction::Dispatch(a) => a,
-            other => panic!("{other:?}"),
+        let mut app = App::new(clock());
+        app.push_approval(Approval::from_guard(id.clone(), &q));
+        app.input.set("/approve guard-7");
+        let actions = app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), clock());
+        let [Action::User(action)] = &actions[..] else {
+            panic!("{actions:?}")
         };
         let mut effects = Some(link);
         let mut model = None;
         // No daemon connection at all: a guard answer must not need one.
         let quit = dispatch_action::<agd_client::MockTransport>(
             None,
-            &mut state,
-            action,
+            &mut app,
+            action.clone(),
             &mut model,
             &mut effects,
         )
         .await;
         assert!(!quit);
-        assert!(state.now_lane.is_empty());
+        assert!(app.approvals.is_empty());
         let resp = op.await.unwrap();
         assert!(matches!(resp, EffectResponse::Written { .. }), "{resp:?}");
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "hi");
@@ -1932,7 +2176,7 @@ mod tests {
             panic!()
         };
         let (id, _) = link.show_prompt(prompt);
-        let mut state = TuiState::new();
+        let mut app = App::new(clock());
         let mut effects = Some(link);
         let mut model = None;
         let action = UserAction::DenyNow {
@@ -1941,7 +2185,7 @@ mod tests {
         };
         dispatch_action::<agd_client::MockTransport>(
             None,
-            &mut state,
+            &mut app,
             action,
             &mut model,
             &mut effects,
@@ -1981,7 +2225,7 @@ mod tests {
         let git = ws.join(".git/config").to_string_lossy().into_owned();
 
         // The daemon's status shows an approval; the user approves it.
-        let mut state = TuiState::new();
+        let mut app = App::new(clock());
         let status = DaemonStatusSnapshot {
             continuum_idle: false,
             active_model: "m".into(),
@@ -2005,11 +2249,12 @@ mod tests {
             intentions_count: 0,
             sleep_triggers: 0,
         };
-        apply_status_to_tui(&mut state, &status);
-        assert!(state.approval_meta.contains_key("apr-000009"));
-        state.input_buffer = "/approve apr-000009".into();
-        let InputAction::Dispatch(action) = state.handle_key(crate::tui::KeyEvent::Enter) else {
-            panic!()
+        app.apply_status(&status, clock());
+        assert!(app.approval_meta.contains_key("apr-000009"));
+        app.input.set("/approve apr-000009");
+        let actions = app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), clock());
+        let [Action::User(action)] = &actions[..] else {
+            panic!("{actions:?}")
         };
 
         // A scripted daemon that accepts the resolution.
@@ -2018,8 +2263,8 @@ mod tests {
         let mut model = None;
         dispatch_action(
             Some(&mut client),
-            &mut state,
-            action,
+            &mut app,
+            action.clone(),
             &mut model,
             &mut effects,
         )
@@ -2043,21 +2288,24 @@ mod tests {
 
     #[test]
     fn guard_questions_survive_status_updates() {
-        let mut state = TuiState::new();
-        state.push_now(NowItem {
+        let mut app = App::new(clock());
+        app.push_approval(Approval {
             id: "guard-1".into(),
-            title: "t".into(),
-            detail: "d".into(),
-            kind: NowKind::GuardQuestion {
-                operation: "run command".into(),
-                subject: "make".into(),
-                why: "no sandbox".into(),
-                can_always: true,
-            },
+            operation: "run command".into(),
+            subject: "make".into(),
+            why: "no sandbox".into(),
+            taint: TaintLevel::TrustedUser,
+            can_always: true,
+            guard: true,
         });
         let snap = sample_snapshot();
-        apply_status_to_tui(&mut state, &snap.status);
-        assert!(state.now_lane.iter().any(|i| i.id == "guard-1"));
+        app.apply_status(&snap.status, clock());
+        assert!(app.approvals.iter().any(|i| i.id == "guard-1"));
+        assert_eq!(
+            app.approvals.len(),
+            2,
+            "the daemon's approval and the guard's"
+        );
     }
 
     const PROVIDER_TEST_KEY: &str = "zq81-plainkey-not-a-known-prefix-77aa";
@@ -2065,31 +2313,31 @@ mod tests {
     async fn run_provider_action(
         action: UserAction,
         responses: Vec<IpcResponse>,
-    ) -> (TuiState, Vec<agd_proto::Request>) {
+    ) -> (App, Vec<agd_proto::Request>) {
         let mut mock = MockTransport::new();
         for r in responses {
             mock.push_response(r);
         }
         let mut client = Client::new(mock);
-        let mut state = TuiState::new();
+        let mut app = App::new(clock());
         let mut model = None;
         let mut effects = None;
         dispatch_action(
             Some(&mut client),
-            &mut state,
+            &mut app,
             action,
             &mut model,
             &mut effects,
         )
         .await;
         let sent = client.transport().requests().into_iter().cloned().collect();
-        (state, sent)
+        (app, sent)
     }
 
     #[tokio::test]
     async fn setting_a_key_shows_one_result_line_and_never_the_key() {
         let key = agd_proto::Secret::new(PROVIDER_TEST_KEY);
-        let (state, sent) = run_provider_action(
+        let (app, sent) = run_provider_action(
             UserAction::SetProviderKey {
                 provider: "synthetic".into(),
                 secret: key.clone(),
@@ -2101,16 +2349,17 @@ mod tests {
         )
         .await;
         assert_eq!(
-            state.stream_lines,
-            vec!["synthetic: key accepted, using synthetic:syn:small:text"]
+            app.message_text(),
+            Some("synthetic: key accepted, using synthetic:syn:small:text")
         );
+        assert!(!app.msg.as_ref().unwrap().error);
         assert!(
             matches!(&sent[0], agd_proto::Request::ProviderSetCredential { provider, secret }
             if provider == "synthetic" && *secret == key)
         );
 
         // A refusal is shown as one line; a daemon that wrongly echoes the key is scrubbed.
-        let (state, _) = run_provider_action(
+        let (app, _) = run_provider_action(
             UserAction::SetProviderKey {
                 provider: "synthetic".into(),
                 secret: key,
@@ -2121,16 +2370,16 @@ mod tests {
             }],
         )
         .await;
-        assert_eq!(state.stream_lines.len(), 1);
-        assert!(
-            state.stream_lines[0].starts_with("synthetic: synthetic rejected the key <redacted>")
-        );
-        assert!(!state.stream_lines[0].contains(PROVIDER_TEST_KEY));
+        let text = app.message_text().unwrap();
+        assert!(text.starts_with("synthetic: synthetic rejected the key <redacted>"));
+        assert!(!text.contains(PROVIDER_TEST_KEY));
+        assert!(app.msg.as_ref().unwrap().error);
+        assert!(app.local_lines().is_empty());
     }
 
     #[tokio::test]
     async fn provider_list_and_remove_print_state_and_source() {
-        let (state, _) = run_provider_action(
+        let (app, _) = run_provider_action(
             UserAction::ProviderList,
             vec![IpcResponse::ProviderList {
                 providers: vec![
@@ -2151,13 +2400,13 @@ mod tests {
         )
         .await;
         assert_eq!(
-            state.stream_lines,
+            app.local_lines(),
             vec![
                 "[provider] synthetic: key from vault (default model synthetic:syn:small:text)",
                 "[provider] openai: no key (/provider add openai)",
             ]
         );
-        let (state, sent) = run_provider_action(
+        let (app, sent) = run_provider_action(
             UserAction::ProviderRemove {
                 name: "synthetic".into(),
             },
@@ -2168,11 +2417,70 @@ mod tests {
         )
         .await;
         assert_eq!(
-            state.stream_lines,
-            vec!["synthetic: vault entry removed; no key remains"]
+            app.message_text(),
+            Some("synthetic: vault entry removed; no key remains")
         );
         assert!(
             matches!(&sent[0], agd_proto::Request::ProviderClear { provider } if provider == "synthetic")
+        );
+    }
+
+    #[test]
+    fn events_at_or_before_the_snapshots_latest_event_id_are_ignored() {
+        let mut snap = sample_snapshot();
+        snap.committed_lines.clear();
+        snap.provisional_buffer.clear();
+        snap.latest_event_id = Some(10);
+        snap.transcript = vec![agd_proto::TranscriptItem::Assistant {
+            text: "already there".into(),
+        }];
+        let mut app = App::new(clock());
+        app.set_capabilities(vec!["transcript.v1".into()]);
+        let mut last_seen = None;
+        apply_subscription(
+            &mut app,
+            &mut last_seen,
+            Subscription {
+                // A snapshot already reflects these; they must not be applied twice.
+                events: vec![ev_at(9, TurnEventKind::TextDelta { text: "dup".into() })],
+                latest_event_id: Some(10),
+                gap_detected: false,
+                snapshot: Some(snap),
+            },
+        );
+        assert_eq!(last_seen, Some(10));
+        assert!(app.transcript.live.text.is_empty());
+        for (id, delta) in [(9, "old"), (10, "edge"), (11, "new")] {
+            apply_sequenced_event(
+                &mut app,
+                &mut last_seen,
+                SequencedTurnEvent {
+                    event_id: id,
+                    timestamp_ms: id,
+                    kind: TurnEventKind::TextDelta { text: delta.into() },
+                },
+            );
+        }
+        assert_eq!(app.transcript.live.text, "new");
+        assert_eq!(last_seen, Some(11));
+        assert_eq!(app.transcript.daemon_items().len(), 1);
+    }
+
+    #[test]
+    fn effector_notice_stays_in_the_transcript() {
+        let mut app = App::new(clock());
+        app.note(
+            NoticeKind::Info,
+            "[effector] tools run on this machine in /w",
+        );
+        let screen = view::render_plain(&mut app, 100, 30, &Theme::new(false, true));
+        assert!(
+            screen.contains("tools run on this machine in /w"),
+            "{screen}"
+        );
+        assert!(
+            !screen.contains("minds for hire"),
+            "a notice replaces the welcome block"
         );
     }
 }
