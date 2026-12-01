@@ -1,0 +1,6 @@
+{
+  "type": "tool_call_finished",
+  "tool_call_id": "tc1",
+  "is_error": true,
+  "summary": "exit 1"
+}

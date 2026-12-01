@@ -25,3 +25,4 @@ tokio.workspace = true
 
 [dev-dependencies]
 agd-client = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }

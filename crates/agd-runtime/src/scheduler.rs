@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agd_core::backend::ContinuumBackend;
@@ -266,12 +266,33 @@ struct BrokerInner {
     entries: VecDeque<ApprovalEntry>,
 }
 
+/// Change notification delivered to an [`ApprovalBroker`] observer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ApprovalNotice {
+    Requested(PendingApproval),
+    /// Resolved by a client, rejected on timeout or rejected on shutdown.
+    Resolved { id: String, approved: bool },
+}
+
+/// Callback invoked (outside the broker's lock, on the thread that caused the change).
+pub type ApprovalObserver = Arc<dyn Fn(ApprovalNotice) + Send + Sync>;
+
+#[derive(Default)]
+struct ObserverSlot(RwLock<Option<ApprovalObserver>>);
+
+impl std::fmt::Debug for ObserverSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ObserverSlot")
+    }
+}
+
 /// Thread-safe broker bridging synchronous [`ApprovalHandler::decide`] calls
 /// with asynchronous TUI / IPC resolution in FIFO order, failing closed on timeout.
 #[derive(Debug)]
 pub struct ApprovalBroker {
     timeout: Duration,
     inner: Mutex<BrokerInner>,
+    observer: ObserverSlot,
 }
 
 impl ApprovalBroker {
@@ -279,6 +300,24 @@ impl ApprovalBroker {
         Self {
             timeout,
             inner: Mutex::new(BrokerInner::default()),
+            observer: ObserverSlot::default(),
+        }
+    }
+
+    /// Register the observer told about every request and resolution.
+    pub fn set_observer(&self, observer: ApprovalObserver) {
+        *self.observer.0.write().unwrap_or_else(|e| e.into_inner()) = Some(observer);
+    }
+
+    fn notify(&self, notice: ApprovalNotice) {
+        let observer = self
+            .observer
+            .0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(observer) = observer {
+            observer(notice);
         }
     }
 
@@ -309,6 +348,12 @@ impl ApprovalBroker {
             pos.and_then(|idx| guard.entries.remove(idx))
         };
         if let Some(entry) = entry {
+            let approved = !matches!(decision, ApprovalDecision::Reject { .. });
+            // Notify first so `Resolved` precedes anything the woken turn goes on to emit.
+            self.notify(ApprovalNotice::Resolved {
+                id: entry.pending.id.clone(),
+                approved,
+            });
             let _ = entry.tx.send(decision);
             true
         } else {
@@ -325,6 +370,10 @@ impl ApprovalBroker {
         for entry in drained {
             let _ = entry.tx.send(ApprovalDecision::Reject {
                 note: Some("daemon shutting down".to_string()),
+            });
+            self.notify(ApprovalNotice::Resolved {
+                id: entry.pending.id.clone(),
+                approved: false,
             });
         }
     }
@@ -345,7 +394,7 @@ impl ApprovalHandler for ApprovalBroker {
         };
 
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let id = {
+        let (id, announced) = {
             let mut guard = self.inner.lock().expect("approval broker mutex poisoned");
             guard.next_seq = guard.next_seq.saturating_add(1);
             let id = format!("apr-{:06}", guard.next_seq);
@@ -357,9 +406,13 @@ impl ApprovalHandler for ApprovalBroker {
                 taint: req.taint,
                 requested_ms: now_epoch_ms(),
             };
-            guard.entries.push_back(ApprovalEntry { pending, tx });
-            id
+            guard.entries.push_back(ApprovalEntry {
+                pending: pending.clone(),
+                tx,
+            });
+            (id, pending)
         };
+        self.notify(ApprovalNotice::Requested(announced));
 
         let recv_result = match Handle::try_current() {
             Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
@@ -368,11 +421,20 @@ impl ApprovalHandler for ApprovalBroker {
             _ => rx.recv_timeout(self.timeout),
         };
 
-        {
+        let timed_out = {
             let mut guard = self.inner.lock().expect("approval broker mutex poisoned");
-            if let Some(pos) = guard.entries.iter().position(|e| e.pending.id == id) {
-                guard.entries.remove(pos);
-            }
+            guard
+                .entries
+                .iter()
+                .position(|e| e.pending.id == id)
+                .map(|pos| guard.entries.remove(pos))
+                .is_some()
+        };
+        if timed_out {
+            self.notify(ApprovalNotice::Resolved {
+                id: id.clone(),
+                approved: false,
+            });
         }
 
         match recv_result {

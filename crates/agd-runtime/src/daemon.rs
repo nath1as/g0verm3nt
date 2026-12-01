@@ -20,6 +20,7 @@ use agd_core::decider::{
 };
 use agd_core::edit::{DriftKind, FileFingerprint, TurnDiffTracker};
 use agd_core::elision::ElisionConfig;
+use agd_core::redact::SecretRedactor;
 use agd_core::policy::{
     ActionCategory, McpPinRegistry, PolicyConfig, PolicyRule, Principal, RuleVerdict,
     SandboxProfile,
@@ -55,7 +56,9 @@ use crate::m5::{ConsolidationConfig, M5ToolSuite, consolidate_on_sleep};
 use crate::mcp::{McpClient, McpConfig, discover_and_verify_any};
 use crate::orchestration_tools::OrchestrationToolSuite;
 use crate::sandbox::SandboxedRunner;
-use crate::scheduler::{ApprovalBroker, IdleAction, IdleRestTracker, IntentionScheduler};
+use crate::scheduler::{
+    ApprovalBroker, ApprovalNotice, IdleAction, IdleRestTracker, IntentionScheduler,
+};
 use crate::tools::BuiltInToolSuite;
 
 const DEFAULT_EVENT_RING_CAPACITY: usize = 512;
@@ -473,13 +476,23 @@ impl LiveStreamTracker {
         inner.latest_event_id = Some(ev.event_id);
 
         match &ev.kind {
-            TurnEventKind::TurnStarted { .. } | TurnEventKind::ReasoningDelta { .. } => {}
+            // Pure telemetry: nothing is rendered into the committed transcript.
+            TurnEventKind::TurnStarted { .. }
+            | TurnEventKind::ReasoningDelta { .. }
+            | TurnEventKind::Usage { .. }
+            | TurnEventKind::StatusChanged { .. }
+            | TurnEventKind::ApprovalRequested { .. }
+            | TurnEventKind::ApprovalResolved { .. }
+            | TurnEventKind::ModelChanged { .. }
+            | TurnEventKind::RebasePerformed { .. }
+            | TurnEventKind::Gap { .. } => {}
             TurnEventKind::TextDelta { text } => {
                 inner.provisional_buffer.push_str(text);
             }
             TurnEventKind::ToolCallStarted {
                 tool_call_id,
                 tool_name,
+                ..
             } => {
                 self.flush_provisional_locked(&mut inner);
                 self.push_committed_line_locked(
@@ -490,6 +503,7 @@ impl LiveStreamTracker {
             TurnEventKind::ToolCallFinished {
                 tool_call_id,
                 is_error,
+                ..
             } => {
                 if *is_error {
                     self.push_committed_line_locked(
@@ -704,14 +718,30 @@ struct DaemonControlHandler {
     approval_broker: Arc<ApprovalBroker>,
     mailbox: Arc<Mutex<TurnMailbox>>,
     live_stream: Arc<LiveStreamTracker>,
-    active_model: Arc<RwLock<String>>,
-    active_workers: Arc<AtomicUsize>,
+    status: Arc<StatusPublisher>,
     pending_clean_rebase: Arc<AtomicBool>,
     wakeup_notify: Arc<Notify>,
     shutdown_tx: watch::Sender<bool>,
 }
 
-impl DaemonControlHandler {
+/// Builds [`DaemonStatusSnapshot`]s and publishes `StatusChanged` events (PROTOCOL-V1 section 6).
+struct StatusPublisher {
+    ipc_state: Arc<ContinuumIpcState>,
+    backend: SharedBackend<AexBackend>,
+    router: Arc<ModelRouter>,
+    scheduler: Arc<Mutex<IntentionScheduler>>,
+    approval_broker: Arc<ApprovalBroker>,
+    live_stream: Arc<LiveStreamTracker>,
+    active_model: Arc<RwLock<String>>,
+    active_workers: Arc<AtomicUsize>,
+    /// Applied to approval text in events (the `Status` request still shows it verbatim so a
+    /// human can judge what they approve).
+    redactor: SecretRedactor,
+    /// Last published snapshot; held across build + push so publications are serialized.
+    last: Mutex<Option<DaemonStatusSnapshot>>,
+}
+
+impl StatusPublisher {
     fn build_status(&self) -> Result<DaemonStatusSnapshot> {
         let continuum_idle = self.ipc_state.is_continuum_idle();
         let active_model = self
@@ -766,6 +796,40 @@ impl DaemonControlHandler {
             intentions_count,
             sleep_triggers: self.ipc_state.sleep_triggers(),
         })
+    }
+
+    /// Build the current snapshot and push `StatusChanged` if it differs from the last one
+    /// published. Never call this per text delta.
+    fn publish(&self) {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(status) = self.build_status() else {
+            return;
+        };
+        if last.as_ref() == Some(&status) {
+            return;
+        }
+        *last = Some(status.clone());
+        let mut event_status = status;
+        for approval in &mut event_status.pending_approvals {
+            self.redact_approval(approval);
+        }
+        self.live_stream.record_event(
+            &self.ipc_state.events,
+            TurnEventKind::StatusChanged {
+                status: event_status,
+            },
+        );
+    }
+
+    fn redact_approval(&self, approval: &mut agd_proto::PendingApproval) {
+        approval.target = self.redactor.redact(&approval.target).text;
+        approval.reason = self.redactor.redact(&approval.reason).text;
+    }
+}
+
+impl DaemonControlHandler {
+    fn build_status(&self) -> Result<DaemonStatusSnapshot> {
+        self.status.build_status()
     }
 
     fn handle_sync(&self, req: IpcRequest) -> std::result::Result<IpcResponse, (String, String)> {
@@ -1087,10 +1151,22 @@ impl DaemonControlHandler {
 impl ControlHandler for DaemonControlHandler {
     fn handle<'a>(&'a self, req: IpcRequest) -> ControlFuture<'a> {
         Box::pin(async move {
-            Ok(match self.handle_sync(req) {
+            let read_only = matches!(
+                req,
+                IpcRequest::Status
+                    | IpcRequest::StreamSnapshot
+                    | IpcRequest::ShardList
+                    | IpcRequest::IntentionList
+            );
+            let resp = match self.handle_sync(req) {
                 Ok(resp) => resp,
                 Err((code, message)) => IpcResponse::Error { code, message },
-            })
+            };
+            if !read_only {
+                // Queues, mounts, intentions, approvals or taint may have changed.
+                self.status.publish();
+            }
+            Ok(resp)
         })
     }
 }
@@ -1294,6 +1370,8 @@ struct TurnLoopResources {
     live_stream: Arc<LiveStreamTracker>,
     active_model: Arc<RwLock<String>>,
     active_workers: Arc<AtomicUsize>,
+    status: Arc<StatusPublisher>,
+    redactor: SecretRedactor,
     pending_clean_rebase: Arc<AtomicBool>,
     decider: DeciderConfig,
     fallback_model_alias: String,
@@ -1355,6 +1433,9 @@ async fn run_continuum_loop(mut res: TurnLoopResources) {
                 None
             }
         };
+
+        // Idle flag, queue counts and due intentions may have changed.
+        res.status.publish();
 
         if let Some(turn) = next_turn {
             idle_tracker.mark_active();
@@ -1603,7 +1684,21 @@ async fn execute_queued_turn(
 ) {
     let model_alias = match turn.model_alias {
         Some(alias) => {
-            *res.active_model.write().unwrap_or_else(|e| e.into_inner()) = alias.clone();
+            let changed = {
+                let mut active = res.active_model.write().unwrap_or_else(|e| e.into_inner());
+                let changed = *active != alias;
+                *active = alias.clone();
+                changed
+            };
+            if changed {
+                res.live_stream.record_event(
+                    &res.ipc_state.events,
+                    TurnEventKind::ModelChanged {
+                        model: alias.clone(),
+                    },
+                );
+                res.status.publish();
+            }
             alias
         }
         None => res
@@ -1762,6 +1857,8 @@ async fn execute_queued_turn(
 
         let live_for_stream = Arc::clone(&res.live_stream);
         let events_for_stream = Arc::clone(&res.ipc_state.events);
+        let redactor_for_stream = res.redactor.clone();
+        let status_for_stream = Arc::clone(&res.status);
         let stream_task = tokio::spawn(async move {
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
@@ -1783,9 +1880,47 @@ async fn execute_queued_turn(
                             TurnEventKind::ToolCallStarted {
                                 tool_call_id: call.id,
                                 tool_name: call.name,
+                                args_preview: redacted_preview(
+                                    &redactor_for_stream,
+                                    &call.arguments.to_string(),
+                                ),
                             },
                         );
                     }
+                    StreamEvent::ToolFinished {
+                        tool_call_id,
+                        is_error,
+                        content,
+                    } => {
+                        live_for_stream.record_event(
+                            &events_for_stream,
+                            TurnEventKind::ToolCallFinished {
+                                tool_call_id,
+                                is_error,
+                                summary: redacted_preview(&redactor_for_stream, &content),
+                            },
+                        );
+                        // Tool results can change the effective taint.
+                        status_for_stream.publish();
+                    }
+                    StreamEvent::CallCompleted { model, usage } => {
+                        live_for_stream.record_event(
+                            &events_for_stream,
+                            TurnEventKind::Usage {
+                                model: format_model_id(&model),
+                                usage,
+                            },
+                        );
+                    }
+                    StreamEvent::Rebased { trigger } => {
+                        live_for_stream.record_event(
+                            &events_for_stream,
+                            TurnEventKind::RebasePerformed { trigger },
+                        );
+                        status_for_stream.publish();
+                    }
+                    // `Usage` is a provider's partial/cumulative report; per-call usage
+                    // arrives as `CallCompleted`.
                     StreamEvent::ReasoningCompleted { .. }
                     | StreamEvent::Usage { .. }
                     | StreamEvent::Finished { .. } => {}
@@ -1795,6 +1930,7 @@ async fn execute_queued_turn(
 
         let ipc_for_steer = Arc::clone(&res.ipc_state);
         let live_for_steer = Arc::clone(&res.live_stream);
+        let status_for_steer = Arc::clone(&res.status);
         let mut backend_for_turn = res.backend.clone();
         let turn_res = res
             .engine
@@ -1806,6 +1942,7 @@ async fn execute_queued_turn(
                         message: msg.clone(),
                     },
                 );
+                status_for_steer.publish();
                 Some(msg)
             })
             .await;
@@ -1965,6 +2102,24 @@ fn finish_turn_mailbox_state(res: &TurnLoopResources) {
     if !has_more_queued {
         res.ipc_state.set_continuum_idle(true);
     }
+    // End of turn: usage totals, cost, idle flag and queue counts.
+    res.status.publish();
+}
+
+/// Redact `text` with the daemon's secret redactor, then cap it at 200 characters.
+/// Redaction runs on the whole text first so a secret cannot survive by being cut in half.
+fn redacted_preview(redactor: &SecretRedactor, text: &str) -> Option<String> {
+    const MAX_CHARS: usize = 200;
+    let redacted = redactor.redact(text).text;
+    if redacted.is_empty() {
+        return None;
+    }
+    if redacted.chars().count() <= MAX_CHARS {
+        return Some(redacted);
+    }
+    let mut out: String = redacted.chars().take(MAX_CHARS - 1).collect();
+    out.push('\u{2026}');
+    Some(out)
 }
 
 /// Live `agathodaemond` Continuum daemon host factory.
@@ -2119,6 +2274,7 @@ impl DaemonHost {
         registry = registry.with_pin_registry(pin_registry);
         registry.pin_server_deferred_tools("builtin");
 
+        let stream_redactor = redactor.clone();
         let engine = TurnEngine::new(
             Arc::clone(&router),
             registry,
@@ -2157,6 +2313,45 @@ impl DaemonHost {
         let pending_clean_rebase = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+        let status = Arc::new(StatusPublisher {
+            ipc_state: Arc::clone(&ipc_state),
+            backend: backend.clone(),
+            router: Arc::clone(&router),
+            scheduler: Arc::clone(&scheduler),
+            approval_broker: Arc::clone(&approval_broker),
+            live_stream: Arc::clone(&live_stream),
+            active_model: Arc::clone(&active_model),
+            active_workers: Arc::clone(&active_workers),
+            redactor: stream_redactor.clone(),
+            last: Mutex::new(None),
+        });
+        {
+            let live = Arc::clone(&live_stream);
+            let events = Arc::clone(&ipc_state.events);
+            // Weak: the broker owns the observer and the publisher owns the broker, and the
+            // publisher holds the store open; a strong cycle would leak the store lock.
+            let status = Arc::downgrade(&status);
+            approval_broker.set_observer(Arc::new(move |notice| {
+                let Some(status) = status.upgrade() else {
+                    return;
+                };
+                match notice {
+                    ApprovalNotice::Requested(mut approval) => {
+                        status.redact_approval(&mut approval);
+                        live.record_event(
+                            &events,
+                            TurnEventKind::ApprovalRequested { approval },
+                        )
+                    }
+                    ApprovalNotice::Resolved { id, approved } => live.record_event(
+                        &events,
+                        TurnEventKind::ApprovalResolved { id, approved },
+                    ),
+                };
+                status.publish();
+            }));
+        }
+
         let loop_res = TurnLoopResources {
             engine,
             backend: backend.clone(),
@@ -2170,6 +2365,8 @@ impl DaemonHost {
             live_stream: Arc::clone(&live_stream),
             active_model: Arc::clone(&active_model),
             active_workers: Arc::clone(&active_workers),
+            status: Arc::clone(&status),
+            redactor: stream_redactor,
             pending_clean_rebase: Arc::clone(&pending_clean_rebase),
             decider: agd_config.decider.clone(),
             fallback_model_alias: initial_model_alias.clone(),
@@ -2197,8 +2394,7 @@ impl DaemonHost {
             approval_broker: Arc::clone(&approval_broker),
             mailbox: Arc::clone(&mailbox),
             live_stream: Arc::clone(&live_stream),
-            active_model,
-            active_workers,
+            status,
             pending_clean_rebase,
             wakeup_notify: Arc::clone(&wakeup_notify),
             shutdown_tx: shutdown_tx.clone(),
@@ -2757,6 +2953,269 @@ mod tests {
         assert!(
             step2_body.contains("approved-ok"),
             "Step 2 LLM prompt must contain bash stdout 'approved-ok', got: {step2_body}"
+        );
+
+        drop(client);
+        daemon.shutdown().await.unwrap();
+    }
+
+    /// Subscribe on a fresh connection and collect every pushed event until `TurnFinished`.
+    async fn collect_events_until_turn_finished(
+        sock_path: &Path,
+    ) -> (
+        tokio::task::JoinHandle<Vec<crate::ipc::SequencedTurnEvent>>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let mut sub = crate::ipc::UnixIpcClient::connect_unix(
+            sock_path,
+            crate::ipc::ClientInfo::new("sub", "0"),
+        )
+        .await
+        .unwrap()
+        .0;
+        sub.subscribe(None).await.unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let _ = ready_tx.send(());
+            let mut events = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                let next = tokio::time::timeout_at(deadline, sub.next_event())
+                    .await
+                    .expect("timed out collecting events")
+                    .unwrap();
+                let Some(agd_client::ServerMessage::Event(ev)) = next else {
+                    break;
+                };
+                let done = matches!(ev.kind, TurnEventKind::TurnFinished { .. });
+                events.push(ev);
+                if done {
+                    // One more event may follow (end-of-turn StatusChanged); give it a moment.
+                    while let Ok(Ok(Some(agd_client::ServerMessage::Event(ev)))) =
+                        tokio::time::timeout(Duration::from_millis(300), sub.next_event()).await
+                    {
+                        events.push(ev);
+                    }
+                    break;
+                }
+            }
+            events
+        });
+        (handle, ready_rx)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pushed_events_cover_tool_usage_approval_and_status_with_secrets_redacted() {
+        const SECRET: &str = "sk-ant-test-daemon-secret-123456";
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("run/agathodaemond.sock");
+        let store_dir = dir.path().join("store");
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let mut policy = default_daemon_policy(false);
+        policy.rules.insert(
+            0,
+            PolicyRule {
+                principal: "*".to_string(),
+                tool: "bash".to_string(),
+                target: "*".to_string(),
+                min_taint: None,
+                categories: Some(vec![ActionCategory::HostShell]),
+                verdict: RuleVerdict::Ask {
+                    lane: AttentionLane::Now,
+                    reason: "confirm bash execution".to_string(),
+                },
+            },
+        );
+        let transport = Arc::new(MockTransport::new());
+        transport.push_sse_chunks(sse_tool_call_chunks(
+            "tc_bash_1",
+            "bash",
+            json!({ "command": format!("echo {SECRET}") }),
+        ));
+        transport.push_sse_chunks(sse_text_chunks("done"));
+
+        let cfg = DaemonHostConfig::new(&sock_path, &store_dir)
+            .with_workspace_root(&workspace)
+            .with_agd_config(anthropic_test_config())
+            .with_policy_config(policy)
+            .with_transport_override(transport.clone())
+            .with_approval_timeout(Duration::from_secs(15));
+        let daemon = DaemonHost::start(cfg).await.unwrap();
+        let mut client = crate::ipc::UnixIpcClient::connect_unix(
+            &sock_path,
+            crate::ipc::ClientInfo::new("test", "0"),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        let (collector, ready) = collect_events_until_turn_finished(&sock_path).await;
+        ready.await.unwrap();
+        client
+            .submit_prompt("tui", SubmitQueueMode::StartOrSteer, "run it", None)
+            .await
+            .unwrap();
+        let pending_id = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let st = client.status().await.unwrap();
+                if let Some(first) = st.pending_approvals.first() {
+                    // The Status request still shows the real command.
+                    assert!(first.target.contains(SECRET));
+                    break first.id.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+        client.resolve_approval(&pending_id, true, None).await.unwrap();
+
+        let events = collector.await.unwrap();
+        let json = serde_json::to_string(&events).unwrap();
+        assert!(!json.contains(SECRET), "secret leaked into events: {json}");
+        assert!(!json.contains("daemon-secret"), "secret fragment leaked: {json}");
+
+        let pos = |pred: &dyn Fn(&TurnEventKind) -> bool| {
+            events.iter().position(|e| pred(&e.kind)).expect("event missing")
+        };
+        let started = pos(&|k| matches!(k, TurnEventKind::TurnStarted { .. }));
+        let tool_started = pos(&|k| matches!(k, TurnEventKind::ToolCallStarted { .. }));
+        let approval_req = pos(&|k| matches!(k, TurnEventKind::ApprovalRequested { .. }));
+        let approval_res = pos(&|k| matches!(k, TurnEventKind::ApprovalResolved { approved: true, .. }));
+        let tool_finished = pos(&|k| matches!(k, TurnEventKind::ToolCallFinished { .. }));
+        let usage = pos(&|k| matches!(k, TurnEventKind::Usage { .. }));
+        let finished = pos(&|k| matches!(k, TurnEventKind::TurnFinished { .. }));
+        assert!(started < tool_started);
+        // ToolCallStarted travels through the stream-forwarding task while ApprovalRequested
+        // is recorded on the engine thread, so their relative order is not guaranteed.
+        assert!(started < approval_req && usage < tool_finished);
+        assert!(approval_req < approval_res && approval_res < tool_finished);
+        assert!(tool_started < tool_finished);
+        assert!(tool_finished < finished);
+        // Event ids are strictly increasing.
+        assert!(events.windows(2).all(|w| w[0].event_id < w[1].event_id));
+
+        match &events[tool_started].kind {
+            TurnEventKind::ToolCallStarted { args_preview, .. } => {
+                let p = args_preview.as_deref().expect("args_preview");
+                assert!(p.chars().count() <= 200);
+                assert!(p.contains("echo"), "preview should show the command: {p}");
+            }
+            _ => unreachable!(),
+        }
+        match &events[tool_finished].kind {
+            TurnEventKind::ToolCallFinished { summary, is_error, .. } => {
+                assert!(!is_error);
+                assert!(summary.as_deref().is_some_and(|s| s.chars().count() <= 200));
+            }
+            _ => unreachable!(),
+        }
+        // StatusChanged is published when the approval is requested, and again at turn end.
+        let status_after = |from: usize| {
+            events[from..]
+                .iter()
+                .any(|e| matches!(e.kind, TurnEventKind::StatusChanged { .. }))
+        };
+        assert!(
+            events[approval_req..approval_res]
+                .iter()
+                .any(|e| matches!(&e.kind, TurnEventKind::StatusChanged { status } if status.pending_approvals.len() == 1)),
+            "no StatusChanged with the pending approval"
+        );
+        assert!(status_after(finished), "no StatusChanged at turn end");
+        let last_status = events
+            .iter()
+            .rev()
+            .find_map(|e| match &e.kind {
+                TurnEventKind::StatusChanged { status } => Some(status.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(last_status.continuum_idle && last_status.pending_approvals.is_empty());
+        assert!(last_status.llm_calls >= 2);
+
+        drop(client);
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn status_changed_is_not_published_on_text_deltas() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("run/agathodaemond.sock");
+        let store_dir = dir.path().join("store");
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let mut chunks = vec![
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude-sonnet-4-5\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":60,\"cache_read_input_tokens\":20,\"cache_creation_input_tokens\":0,\"output_tokens\":0}}}\n\n".to_string(),
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n".to_string(),
+        ];
+        for i in 0..40 {
+            chunks.push(format!(
+                "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"w{i} \"}}}}\n\n"
+            ));
+        }
+        chunks.push("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n".to_string());
+        chunks.push("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":12}}\n\n".to_string());
+        chunks.push("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string());
+        let transport = Arc::new(MockTransport::new());
+        transport.push_sse_chunks(chunks);
+
+        let cfg = DaemonHostConfig::new(&sock_path, &store_dir)
+            .with_workspace_root(&workspace)
+            .with_agd_config(anthropic_test_config())
+            .with_transport_override(transport.clone());
+        let daemon = DaemonHost::start(cfg).await.unwrap();
+        let mut client = crate::ipc::UnixIpcClient::connect_unix(
+            &sock_path,
+            crate::ipc::ClientInfo::new("test", "0"),
+        )
+        .await
+        .unwrap()
+        .0;
+        let (collector, ready) = collect_events_until_turn_finished(&sock_path).await;
+        ready.await.unwrap();
+        client
+            .submit_prompt("tui", SubmitQueueMode::StartOrSteer, "stream a lot", None)
+            .await
+            .unwrap();
+        let events = collector.await.unwrap();
+
+        let deltas: Vec<usize> = events
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e.kind, TurnEventKind::TextDelta { .. }))
+            .map(|(i, _)| i)
+            .collect();
+        assert!(deltas.len() >= 40, "expected many text deltas, got {}", deltas.len());
+        let between = &events[deltas[0]..=*deltas.last().unwrap()];
+        assert!(
+            between
+                .iter()
+                .all(|e| !matches!(e.kind, TurnEventKind::StatusChanged { .. })),
+            "StatusChanged published while text was streaming"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.kind, TurnEventKind::Usage { .. })),
+            "per-call usage event missing"
+        );
+        let finished = events
+            .iter()
+            .position(|e| matches!(e.kind, TurnEventKind::TurnFinished { .. }))
+            .unwrap();
+        assert!(
+            events[finished..]
+                .iter()
+                .any(|e| matches!(e.kind, TurnEventKind::StatusChanged { .. })),
+            "no StatusChanged at turn end"
+        );
+        assert!(
+            events.iter().filter(|e| matches!(e.kind, TurnEventKind::StatusChanged { .. })).count() <= 4,
+            "status chatter: {events:?}"
         );
 
         drop(client);

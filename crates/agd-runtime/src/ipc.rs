@@ -11,13 +11,13 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 
@@ -266,6 +266,9 @@ impl SteeringQueue {
 pub struct TurnEventRingBuffer {
     capacity: usize,
     inner: Mutex<RingBufferInner>,
+    /// Fan-out to subscribed connections. `send` never blocks; a receiver that falls more
+    /// than `capacity` events behind observes `Lagged`.
+    broadcast: broadcast::Sender<SequencedTurnEvent>,
 }
 
 #[derive(Debug)]
@@ -283,7 +286,13 @@ impl TurnEventRingBuffer {
                 next_event_id: 1,
                 events: VecDeque::with_capacity(capacity),
             }),
+            broadcast: broadcast::channel(capacity.max(1)).0,
         }
+    }
+
+    /// Receive every event pushed from now on (see [`ContinuumIpcState::subscribe`]).
+    pub fn subscribe(&self) -> broadcast::Receiver<SequencedTurnEvent> {
+        self.broadcast.subscribe()
     }
 
     pub fn capacity(&self) -> usize {
@@ -308,6 +317,9 @@ impl TurnEventRingBuffer {
             }
             guard.events.push_back(item.clone());
         }
+        // Sent under the ring lock so broadcast order equals id order. A send with no
+        // receivers is not an error; this never blocks.
+        let _ = self.broadcast.send(item.clone());
         item
     }
 
@@ -388,11 +400,42 @@ pub struct ContinuumIpcState {
     continuum_id: Mutex<String>,
     detach_count: AtomicU64,
     sleep_triggers: AtomicU64,
+    limits: ConnectionLimits,
+}
+
+/// Per-connection back-pressure limits (PROTOCOL-V1 section 5).
+#[derive(Debug, Clone, Copy)]
+pub struct ConnectionLimits {
+    /// Bounded frame queue between a connection's producers and its socket writer.
+    pub queue_frames: usize,
+    /// A socket write that takes longer than this closes the connection.
+    pub write_timeout: Duration,
+}
+
+impl Default for ConnectionLimits {
+    fn default() -> Self {
+        Self {
+            queue_frames: 1024,
+            write_timeout: Duration::from_secs(10),
+        }
+    }
 }
 
 impl ContinuumIpcState {
+    /// Override the per-connection limits (tests use tiny values).
+    pub fn with_connection_limits(mut self, limits: ConnectionLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Receive every turn event pushed from now on.
+    pub fn subscribe(&self) -> broadcast::Receiver<SequencedTurnEvent> {
+        self.events.subscribe()
+    }
+
     pub fn new(event_ring_capacity: usize) -> Self {
         Self {
+            limits: ConnectionLimits::default(),
             steering: Arc::new(SteeringQueue::new()),
             events: Arc::new(TurnEventRingBuffer::new(event_ring_capacity)),
             continuum_idle: AtomicBool::new(true),
@@ -654,8 +697,8 @@ impl Drop for UnixIpcServer {
     }
 }
 
-/// Capabilities advertised in `welcome`. `subscribe` joins this list in chunk C4b.
-const SERVER_CAPABILITIES: &[&str] = &["infer", "shards", "intentions", "approvals"];
+/// Capabilities advertised in `welcome`.
+const SERVER_CAPABILITIES: &[&str] = &["subscribe", "infer", "shards", "intentions", "approvals"];
 
 fn error_res(id: u64, code: &str, message: impl Into<String>) -> Frame {
     Frame::Res {
@@ -668,8 +711,8 @@ fn error_res(id: u64, code: &str, message: impl Into<String>) -> Frame {
 }
 
 /// Read the next raw payload, or `None` if the daemon is shutting down.
-async fn read_next_payload(
-    stream: &mut UnixStream,
+async fn read_next_payload<R: tokio::io::AsyncRead + Unpin>(
+    stream: &mut R,
     max_frame_bytes: usize,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Option<std::result::Result<Option<Vec<u8>>, agd_client::ClientError>> {
@@ -779,6 +822,134 @@ async fn perform_handshake(
     }
 }
 
+/// Handle to a connection's bounded outgoing frame queue. Producers never block: a full
+/// queue marks the connection dead and it is closed.
+#[derive(Clone)]
+struct ConnSender {
+    tx: mpsc::Sender<Frame>,
+    dead: Arc<watch::Sender<bool>>,
+}
+
+impl ConnSender {
+    /// Queue `frame`; on a full or closed queue the connection is marked dead.
+    fn send(&self, frame: Frame) -> bool {
+        if self.tx.try_send(frame).is_err() {
+            let _ = self.dead.send(true);
+            return false;
+        }
+        true
+    }
+}
+
+/// Owns the socket's write half: writes queued frames, each bounded by `write_timeout`.
+/// Exits (marking the connection dead on failure) when every sender is gone or a write fails.
+async fn connection_writer(
+    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    mut rx: mpsc::Receiver<Frame>,
+    dead: Arc<watch::Sender<bool>>,
+    max_frame_bytes: usize,
+    write_timeout: Duration,
+) {
+    while let Some(frame) = rx.recv().await {
+        let write = write_frame(&mut write_half, &frame, max_frame_bytes);
+        match tokio::time::timeout(write_timeout, write).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(_) => {
+                let _ = dead.send(true);
+                return;
+            }
+        }
+    }
+}
+
+fn gap_event(state: &ContinuumIpcState) -> SequencedTurnEvent {
+    let latest = state.events.latest_event_id();
+    SequencedTurnEvent {
+        event_id: latest.unwrap_or(0),
+        timestamp_ms: now_epoch_ms(),
+        kind: TurnEventKind::Gap {
+            latest_event_id: latest,
+        },
+    }
+}
+
+/// Forward broadcast events with `event_id > cutoff` to one connection. On `Lagged`, queue
+/// one `Gap` and continue from the newest event. Ends when the connection is dead.
+async fn forward_events(
+    state: Arc<ContinuumIpcState>,
+    mut rx: broadcast::Receiver<SequencedTurnEvent>,
+    cutoff: u64,
+    out: ConnSender,
+) {
+    loop {
+        match rx.recv().await {
+            Ok(ev) => {
+                if ev.event_id > cutoff && !out.send(Frame::Evt { id: ev.event_id, body: ev }) {
+                    return;
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                rx = rx.resubscribe();
+                let gap = gap_event(&state);
+                if !out.send(Frame::Evt { id: gap.event_id, body: gap }) {
+                    return;
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+/// `Subscribe`: (1) subscribe to the broadcast, (2) replay, (3) snapshot on gap or fresh
+/// start, (4) queue the response, (5) start forwarding newer events.
+async fn handle_subscribe(
+    since_event_id: Option<u64>,
+    id: u64,
+    state: &Arc<ContinuumIpcState>,
+    control_handler: Option<&dyn ControlHandler>,
+    out: &ConnSender,
+    forwarder: &mut Option<JoinHandle<()>>,
+) {
+    if let Some(old) = forwarder.take() {
+        old.abort();
+    }
+    let rx = state.subscribe();
+    let replay = state.events.replay_since(since_event_id);
+    let mut snapshot = None;
+    if replay.gap_detected || since_event_id.is_none() {
+        snapshot = match control_handler {
+            Some(h) => match h.handle(IpcRequest::StreamSnapshot).await {
+                Ok(IpcResponse::StreamSnapshot(data)) => Some(data),
+                _ => None,
+            },
+            None => None,
+        };
+    }
+    // Everything up to here is covered by the response (replayed events or the snapshot).
+    let cutoff = replay
+        .latest_event_id
+        .max(snapshot.as_ref().and_then(|s| s.latest_event_id))
+        .unwrap_or(0);
+    let response = Frame::Res {
+        id,
+        body: IpcResponse::Subscribed {
+            events: replay.events,
+            latest_event_id: replay.latest_event_id,
+            gap_detected: replay.gap_detected,
+            snapshot,
+        },
+    };
+    if !out.send(response) {
+        return;
+    }
+    *forwarder = Some(tokio::spawn(forward_events(
+        Arc::clone(state),
+        rx,
+        cutoff,
+        out.clone(),
+    )));
+}
+
 async fn serve_peer_connection(
     mut stream: UnixStream,
     state: Arc<ContinuumIpcState>,
@@ -790,20 +961,41 @@ async fn serve_peer_connection(
     if !perform_handshake(&mut stream, &state, max_frame_bytes, shutdown_rx).await {
         return;
     }
-    loop {
-        let payload = match read_next_payload(&mut stream, max_frame_bytes, shutdown_rx).await {
-            Some(Ok(Some(p))) => p,
-            Some(Ok(None)) | None => return,
-            Some(Err(err)) => {
-                let _ = write_frame(&mut stream, &error_res(0, "bad_request", err.to_string()), max_frame_bytes).await;
-                return;
-            }
+    let limits = state.limits;
+    let (mut read_half, write_half) = stream.into_split();
+    let (tx, rx) = mpsc::channel::<Frame>(limits.queue_frames.max(1));
+    let (dead_tx, mut dead_rx) = watch::channel(false);
+    let dead_tx = Arc::new(dead_tx);
+    let out = ConnSender {
+        tx,
+        dead: Arc::clone(&dead_tx),
+    };
+    let writer = tokio::spawn(connection_writer(
+        write_half,
+        rx,
+        Arc::clone(&dead_tx),
+        max_frame_bytes,
+        limits.write_timeout,
+    ));
+    let mut forwarder: Option<JoinHandle<()>> = None;
+
+    'conn: loop {
+        let payload = tokio::select! {
+            _ = dead_rx.wait_for(|d| *d) => break 'conn,
+            p = read_next_payload(&mut read_half, max_frame_bytes, shutdown_rx) => match p {
+                Some(Ok(Some(p))) => p,
+                Some(Ok(None)) | None => break 'conn,
+                Some(Err(err)) => {
+                    out.send(error_res(0, "bad_request", err.to_string()));
+                    break 'conn;
+                }
+            },
         };
         let frame = match parse_frame(&payload) {
             Ok(f) => f,
             Err(msg) => {
-                let _ = write_frame(&mut stream, &error_res(0, "bad_request", msg), max_frame_bytes).await;
-                return;
+                out.send(error_res(0, "bad_request", msg));
+                break 'conn;
             }
         };
 
@@ -812,11 +1004,43 @@ async fn serve_peer_connection(
                 id,
                 body: IpcRequest::Hello { .. },
             } => error_res(id, "already_connected", "hello was already exchanged"),
-            Frame::Req { id, body } => Frame::Res {
+            Frame::Req {
                 id,
-                body: dispatch_request(body, &state, &infer_handler, control_handler.as_deref())
-                    .await,
-            },
+                body: IpcRequest::Subscribe { since_event_id },
+            } => {
+                handle_subscribe(
+                    since_event_id,
+                    id,
+                    &state,
+                    control_handler.as_deref(),
+                    &out,
+                    &mut forwarder,
+                )
+                .await;
+                continue;
+            }
+            Frame::Req {
+                id,
+                body: IpcRequest::Unsubscribe,
+            } => {
+                if let Some(old) = forwarder.take() {
+                    old.abort();
+                }
+                Frame::Res {
+                    id,
+                    body: IpcResponse::Ack {
+                        accepted: true,
+                        detail: Some("unsubscribed".into()),
+                    },
+                }
+            }
+            Frame::Req { id, body } => {
+                let body = tokio::select! {
+                    _ = dead_rx.wait_for(|d| *d) => break 'conn,
+                    b = dispatch_request(body, &state, &infer_handler, control_handler.as_deref()) => b,
+                };
+                Frame::Res { id, body }
+            }
             // The server never sends `sreq`, so a `cres` has nothing to answer; ignore it.
             Frame::Cres { .. } => continue,
             other => error_res(
@@ -825,10 +1049,17 @@ async fn serve_peer_connection(
                 "clients may only send req and cres frames",
             ),
         };
-        if write_frame(&mut stream, &reply, max_frame_bytes).await.is_err() {
-            return;
+        if !out.send(reply) {
+            break;
         }
     }
+
+    if let Some(f) = forwarder.take() {
+        f.abort();
+    }
+    // Let the writer drain what is already queued (bounded by its write timeout) and close.
+    drop(out);
+    let _ = writer.await;
 }
 
 async fn dispatch_control(
@@ -1253,6 +1484,309 @@ mod tests {
         server.shutdown().await;
     }
 
+    // ---- subscribe / push (PROTOCOL-V1 section 5) ----
+
+    use agd_client::ServerMessage;
+
+    /// Control handler that only answers `StreamSnapshot`.
+    struct SnapshotOnlyHandler {
+        state: Arc<ContinuumIpcState>,
+    }
+
+    impl ControlHandler for SnapshotOnlyHandler {
+        fn handle<'a>(&'a self, req: IpcRequest) -> ControlFuture<'a> {
+            Box::pin(async move {
+                match req {
+                    IpcRequest::StreamSnapshot => Ok(IpcResponse::StreamSnapshot(StreamSnapshotData {
+                        committed_lines: vec!["snap".into()],
+                        provisional_buffer: String::new(),
+                        status: test_status(),
+                        latest_event_id: self.state.events.latest_event_id(),
+                    })),
+                    other => Err(IpcError::InvalidConfig(format!("unexpected {other:?}"))),
+                }
+            })
+        }
+    }
+
+    fn test_status() -> DaemonStatusSnapshot {
+        DaemonStatusSnapshot {
+            continuum_idle: true,
+            active_model: "m".into(),
+            effective_taint: TaintLevel::TrustedUser,
+            kv_cache_hit_pct: 0.0,
+            total_billed_usd: 0.0,
+            total_usage: UsageReport::default(),
+            llm_calls: 0,
+            active_workers: 0,
+            pending_approvals: vec![],
+            queued_steers: 0,
+            queued_follow_ups: 0,
+            shards: vec![],
+            intentions_count: 0,
+            sleep_triggers: 0,
+        }
+    }
+
+    async fn subscribe_server(
+        state: &Arc<ContinuumIpcState>,
+        name: &str,
+    ) -> (tempfile::TempDir, PathBuf, UnixIpcServer) {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join(format!("{name}.sock"));
+        let server = UnixIpcServer::bind_with_control(
+            IpcServerConfig::new(&sock),
+            Arc::clone(state),
+            Arc::new(MockInferHandler::new()),
+            Arc::new(SnapshotOnlyHandler {
+                state: Arc::clone(state),
+            }),
+        )
+        .await
+        .unwrap();
+        (dir, sock, server)
+    }
+
+    async fn next_evt(client: &mut UnixIpcClient) -> SequencedTurnEvent {
+        match tokio::time::timeout(Duration::from_secs(5), client.next_event())
+            .await
+            .expect("timed out waiting for an event")
+            .unwrap()
+        {
+            Some(ServerMessage::Event(e)) => e,
+            other => panic!("expected event, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn subscribed_connection_gets_turn_events_in_order_without_polling() {
+        let state = Arc::new(ContinuumIpcState::new(64));
+        let (_dir, sock, server) = subscribe_server(&state, "order").await;
+        let mut client = UnixIpcClient::connect_unix(&sock, ClientInfo::new("t", "0"))
+            .await
+            .unwrap()
+            .0;
+        let sub = client.subscribe(None).await.unwrap();
+        assert!(sub.events.is_empty());
+        assert!(sub.snapshot.is_some(), "a fresh subscribe carries a snapshot");
+
+        state.events.push(TurnEventKind::TurnStarted { exchange_seq: 1 });
+        state.events.push(TurnEventKind::TextDelta { text: "a".into() });
+        state.events.push(TurnEventKind::TextDelta { text: "b".into() });
+        state.events.push(TurnEventKind::TurnFinished {
+            outcome: TurnOutcome::Completed,
+        });
+
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            got.push(next_evt(&mut client).await);
+        }
+        let ids: Vec<u64> = got.iter().map(|e| e.event_id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
+        assert!(matches!(got[0].kind, TurnEventKind::TurnStarted { .. }));
+        assert!(matches!(got[3].kind, TurnEventKind::TurnFinished { .. }));
+        // Only hello + subscribe were ever sent: no polling.
+        assert_eq!(client.requests_sent(), 2);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unsubscribed_connection_never_receives_events() {
+        let state = Arc::new(ContinuumIpcState::new(16));
+        let (_dir, sock, server) = subscribe_server(&state, "nosub").await;
+        let mut client = UnixIpcClient::connect_unix(&sock, ClientInfo::new("t", "0"))
+            .await
+            .unwrap()
+            .0;
+        state.events.push(TurnEventKind::TurnStarted { exchange_seq: 1 });
+        client.ping().await.unwrap();
+        // Subscribe then unsubscribe: later events must not arrive either.
+        client.subscribe(None).await.unwrap();
+        client.unsubscribe().await.unwrap();
+        state.events.push(TurnEventKind::TextDelta { text: "x".into() });
+        client.ping().await.unwrap();
+        let waited = tokio::time::timeout(Duration::from_millis(200), client.next_event()).await;
+        assert!(waited.is_err(), "no event may arrive: {waited:?}");
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn resubscribe_inside_ring_replays_exactly_missed_events_then_streams() {
+        let state = Arc::new(ContinuumIpcState::new(16));
+        let (_dir, sock, server) = subscribe_server(&state, "replay").await;
+        for i in 1..=5 {
+            state.events.push(TurnEventKind::TurnStarted { exchange_seq: i });
+        }
+        let mut client = UnixIpcClient::connect_unix(&sock, ClientInfo::new("t", "0"))
+            .await
+            .unwrap()
+            .0;
+        let sub = client.subscribe(Some(2)).await.unwrap();
+        assert!(!sub.gap_detected);
+        assert!(sub.snapshot.is_none());
+        let ids: Vec<u64> = sub.events.iter().map(|e| e.event_id).collect();
+        assert_eq!(ids, vec![3, 4, 5]);
+        assert_eq!(sub.latest_event_id, Some(5));
+
+        // A second Subscribe replaces the first; nothing is delivered twice.
+        let again = client.subscribe(Some(5)).await.unwrap();
+        assert!(again.events.is_empty());
+        state.events.push(TurnEventKind::TurnStarted { exchange_seq: 6 });
+        assert_eq!(next_evt(&mut client).await.event_id, 6);
+        state.events.push(TurnEventKind::TurnStarted { exchange_seq: 7 });
+        assert_eq!(next_evt(&mut client).await.event_id, 7);
+        let extra = tokio::time::timeout(Duration::from_millis(150), client.next_event()).await;
+        assert!(extra.is_err(), "duplicate delivery: {extra:?}");
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn resubscribe_outside_ring_reports_gap_and_snapshot() {
+        let state = Arc::new(ContinuumIpcState::new(3));
+        let (_dir, sock, server) = subscribe_server(&state, "gap").await;
+        for i in 1..=10 {
+            state.events.push(TurnEventKind::TurnStarted { exchange_seq: i });
+        }
+        let mut client = UnixIpcClient::connect_unix(&sock, ClientInfo::new("t", "0"))
+            .await
+            .unwrap()
+            .0;
+        let sub = client.subscribe(Some(2)).await.unwrap();
+        assert!(sub.gap_detected);
+        let snap = sub.snapshot.expect("gap must carry a snapshot");
+        assert_eq!(snap.latest_event_id, Some(10));
+        state.events.push(TurnEventKind::TurnStarted { exchange_seq: 11 });
+        assert_eq!(next_evt(&mut client).await.event_id, 11);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn full_connection_queue_marks_the_connection_dead_without_blocking() {
+        let (tx, _rx) = mpsc::channel::<Frame>(2);
+        let (dead_tx, dead_rx) = watch::channel(false);
+        let out = ConnSender {
+            tx,
+            dead: Arc::new(dead_tx),
+        };
+        let ping = || Frame::Res {
+            id: 1,
+            body: IpcResponse::Pong { continuum_idle: true },
+        };
+        assert!(out.send(ping()));
+        assert!(out.send(ping()));
+        assert!(!*dead_rx.borrow());
+        assert!(!out.send(ping()), "third frame overflows the 2-frame queue");
+        assert!(*dead_rx.borrow(), "overflow must close the connection");
+    }
+
+    #[tokio::test]
+    async fn lagging_subscriber_gets_one_gap_event_and_continues() {
+        // Current-thread runtime: the forwarder cannot run while we push synchronously, so
+        // the broadcast receiver (capacity 4) is guaranteed to lag.
+        let state = Arc::new(ContinuumIpcState::new(4));
+        let (_dir, sock, server) = subscribe_server(&state, "lag").await;
+        let mut client = UnixIpcClient::connect_unix(&sock, ClientInfo::new("t", "0"))
+            .await
+            .unwrap()
+            .0;
+        client.subscribe(None).await.unwrap();
+        // Let the forwarder start waiting.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for i in 1..=20 {
+            state.events.push(TurnEventKind::TurnStarted { exchange_seq: i });
+        }
+        let gap = next_evt(&mut client).await;
+        assert!(matches!(
+            gap.kind,
+            TurnEventKind::Gap {
+                latest_event_id: Some(_)
+            }
+        ));
+        // After the gap the stream continues from the newest event.
+        state.events.push(TurnEventKind::TurnStarted { exchange_seq: 21 });
+        loop {
+            let e = next_evt(&mut client).await;
+            if e.event_id == 21 {
+                break;
+            }
+        }
+        server.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_subscriber_never_delays_push_and_is_disconnected() {
+        let state = Arc::new(
+            ContinuumIpcState::new(64).with_connection_limits(ConnectionLimits {
+                queue_frames: 32,
+                write_timeout: Duration::from_millis(300),
+            }),
+        );
+        let (_dir, sock, server) = subscribe_server(&state, "stall").await;
+
+        // Healthy subscriber.
+        let mut healthy = UnixIpcClient::connect_unix(&sock, ClientInfo::new("t", "0"))
+            .await
+            .unwrap()
+            .0;
+        healthy.subscribe(None).await.unwrap();
+
+        // Stalled subscriber: raw socket that subscribes and then never reads.
+        let mut stalled = UnixStream::connect(&sock).await.unwrap();
+        send_json(
+            &mut stalled,
+            serde_json::json!({"t":"req","id":1,"body":{"kind":"hello","protocol_version":1,"client":{"name":"s","version":"0"}}}),
+        )
+        .await;
+        assert!(recv_json(&mut stalled).await.is_some());
+        send_json(
+            &mut stalled,
+            serde_json::json!({"t":"req","id":2,"body":{"kind":"subscribe"}}),
+        )
+        .await;
+        assert!(recv_json(&mut stalled).await.is_some());
+
+        let total = 400u64;
+        let reader = tokio::spawn(async move {
+            let mut ids = Vec::new();
+            while (ids.len() as u64) < total {
+                match tokio::time::timeout(Duration::from_secs(10), healthy.next_event()).await {
+                    Ok(Ok(Some(ServerMessage::Event(e)))) => ids.push(e.event_id),
+                    other => panic!("healthy subscriber starved: {other:?}"),
+                }
+            }
+            ids
+        });
+
+        // ~64 KiB per event: the stalled socket buffer fills quickly.
+        let big = "x".repeat(64 * 1024);
+        let mut worst = Duration::ZERO;
+        for _ in 0..total {
+            let t0 = std::time::Instant::now();
+            state.events.push(TurnEventKind::TextDelta { text: big.clone() });
+            worst = worst.max(t0.elapsed());
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(
+            worst < Duration::from_millis(100),
+            "push blocked for {worst:?} with a stalled subscriber"
+        );
+        let ids = reader.await.unwrap();
+        assert_eq!(ids, (1..=total).collect::<Vec<_>>(), "healthy subscriber lost events");
+
+        // The stalled connection must be closed by the server: draining reaches EOF/error.
+        let drained = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match read_payload(&mut stalled, DEFAULT_MAX_IPC_FRAME_BYTES).await {
+                    Ok(Some(_)) => continue,
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        })
+        .await;
+        assert!(drained.is_ok(), "stalled subscriber was not disconnected");
+        server.shutdown().await;
+    }
+
     #[tokio::test]
     async fn client_detach_is_noop_and_ring_buffer_replays_on_reattach() {
         let dir = tempfile::tempdir().unwrap();
@@ -1294,10 +1828,12 @@ mod tests {
         let e3 = state.events.push(TurnEventKind::ToolCallStarted {
             tool_call_id: "tc1".into(),
             tool_name: "bash".into(),
+            args_preview: None,
         });
         let e4 = state.events.push(TurnEventKind::ToolCallFinished {
             tool_call_id: "tc1".into(),
             is_error: false,
+            summary: None,
         });
 
         let mut client2 = UnixIpcClient::connect_unix(&sock_path, ClientInfo::new("test", "0")).await.unwrap().0;

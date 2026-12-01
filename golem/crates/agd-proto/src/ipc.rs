@@ -224,6 +224,13 @@ pub enum Request {
         protocol_version: u32,
         client: ClientInfo,
     },
+    /// Start (or replace) the event subscription on this connection.
+    Subscribe {
+        #[serde(default)]
+        since_event_id: Option<u64>,
+    },
+    /// Stop forwarding events on this connection.
+    Unsubscribe,
 }
 
 /// IPC responses returned over the local Unix domain socket.
@@ -264,6 +271,17 @@ pub enum Response {
         #[serde(default)]
         latest_event_id: Option<u64>,
     },
+    /// Answer to [`Request::Subscribe`]. Events pushed after this response have ids greater
+    /// than `latest_event_id` (and than the snapshot's, when present).
+    Subscribed {
+        events: Vec<SequencedTurnEvent>,
+        #[serde(default)]
+        latest_event_id: Option<u64>,
+        #[serde(default)]
+        gap_detected: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<StreamSnapshotData>,
+    },
     Error {
         code: String,
         message: String,
@@ -277,12 +295,36 @@ pub enum TurnEventKind {
     TurnStarted { exchange_seq: u64 },
     TextDelta { text: String },
     ReasoningDelta { text: String },
-    ToolCallStarted { tool_call_id: String, tool_name: String },
-    ToolCallFinished { tool_call_id: String, is_error: bool },
+    ToolCallStarted {
+        tool_call_id: String,
+        tool_name: String,
+        /// At most 200 characters of the call arguments, redacted by the daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        args_preview: Option<String>,
+    },
+    ToolCallFinished {
+        tool_call_id: String,
+        is_error: bool,
+        /// At most 200 characters of the tool output, redacted by the daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
     StopBlocked { reason: String, retry_count: usize },
     SteerInjected { message: String },
     AttentionUpdate { lane: AttentionLane, summary: String },
     TurnFinished { outcome: TurnOutcome },
+    /// After each LLM call.
+    Usage { model: String, usage: UsageReport },
+    /// Full status, published when any status field changes (see PROTOCOL-V1 section 6).
+    StatusChanged { status: DaemonStatusSnapshot },
+    ApprovalRequested { approval: PendingApproval },
+    ApprovalResolved { id: String, approved: bool },
+    /// The active model changed.
+    ModelChanged { model: String },
+    /// A context rebase happened at the start of a turn; `trigger` is the trigger's name.
+    RebasePerformed { trigger: String },
+    /// Pushed only to a subscriber that fell behind; never stored in the ring.
+    Gap { latest_event_id: Option<u64> },
 }
 
 /// Monotonically sequenced turn event stored inside [`TurnEventRingBuffer`].

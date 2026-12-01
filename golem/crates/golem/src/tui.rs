@@ -68,6 +68,9 @@ pub struct AmbientTelemetry {
     pub active_model: Option<String>,
     #[serde(default)]
     pub kv_history: Vec<u8>,
+    /// The daemon connection is down and being re-established; shown instead of the status.
+    #[serde(default)]
+    pub reconnecting: bool,
 }
 
 impl Default for AmbientTelemetry {
@@ -81,6 +84,7 @@ impl Default for AmbientTelemetry {
             total_billed_usd: 0.0,
             active_model: None,
             kv_history: Vec::new(),
+            reconnecting: false,
         }
     }
 }
@@ -852,7 +856,11 @@ fn render_ambient_bar(ambient: &AmbientTelemetry, width: usize) -> String {
     };
     let plain = format!(
         " agd [{}] | {} | {} | ${:.4} | W:{}{} | shards: {} ",
-        ambient.status.badge(),
+        if ambient.reconnecting {
+            "RECONNECTING"
+        } else {
+            ambient.status.badge()
+        },
         ambient.taint_badge(),
         kv_part,
         ambient.total_billed_usd,

@@ -1,0 +1,9 @@
+{
+  "event_id": 11,
+  "timestamp_ms": 1700000000123,
+  "kind": {
+    "type": "approval_resolved",
+    "id": "appr-1",
+    "approved": false
+  }
+}

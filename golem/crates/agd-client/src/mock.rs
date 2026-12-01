@@ -177,6 +177,7 @@ mod tests {
             continuum_idle: false,
         });
         let mut c = Client::new(t);
+        c.subscribed = true;
         assert!(!c.ping().await.unwrap());
         // The sreq was answered automatically with an unsupported cres.
         match c.transport().sent_frames() {
@@ -215,5 +216,94 @@ mod tests {
             c.transport().sent_frames(),
             [Frame::Cres { id: 3, .. }]
         ));
+    }
+
+    fn subscribed(events: Vec<SequencedTurnEvent>) -> Response {
+        Response::Subscribed {
+            latest_event_id: events.last().map(|e| e.event_id),
+            events,
+            gap_detected: false,
+            snapshot: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn events_while_not_subscribed_are_dropped() {
+        let mut t = MockTransport::new();
+        t.push_frame(Frame::Evt {
+            id: 5,
+            body: event(5),
+        });
+        t.push_response(Response::Pong {
+            continuum_idle: true,
+        });
+        let mut c = Client::new(t);
+        assert!(c.ping().await.unwrap());
+        assert!(!c.is_subscribed());
+        assert_eq!(c.next_event().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn subscribe_sends_since_and_enables_events() {
+        let mut t = MockTransport::new();
+        t.push_response(subscribed(vec![event(3), event(4)]));
+        t.push_frame(Frame::Evt {
+            id: 5,
+            body: event(5),
+        });
+        let mut c = Client::new(t);
+        let sub = c.subscribe(Some(2)).await.unwrap();
+        assert_eq!(sub.events.len(), 2);
+        assert!(c.is_subscribed());
+        assert!(matches!(
+            c.transport().requests()[..],
+            [Request::Subscribe {
+                since_event_id: Some(2)
+            }]
+        ));
+        assert_eq!(
+            c.next_event().await.unwrap(),
+            Some(ServerMessage::Event(event(5)))
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_overflow_drops_oldest_and_surfaces_one_gap() {
+        let mut t = MockTransport::new();
+        t.push_response(subscribed(vec![]));
+        for id in 1..=10u64 {
+            t.push_frame(Frame::Evt {
+                id,
+                body: event(id),
+            });
+        }
+        t.push_response(Response::Pong {
+            continuum_idle: true,
+        });
+        let mut c = Client::new(t);
+        c.subscribe(None).await.unwrap();
+        c.set_pending_capacity(4);
+        assert!(c.ping().await.unwrap());
+        let mut got = Vec::new();
+        while let Some(ServerMessage::Event(e)) = c.next_event().await.unwrap() {
+            got.push(e);
+        }
+        assert!(matches!(
+            got[0].kind,
+            TurnEventKind::Gap {
+                latest_event_id: Some(10)
+            }
+        ));
+        assert_eq!(
+            got.iter()
+                .filter(|e| matches!(e.kind, TurnEventKind::Gap { .. }))
+                .count(),
+            1
+        );
+        // The newest events survive, in order.
+        let ids: Vec<u64> = got[1..].iter().map(|e| e.event_id).collect();
+        assert_eq!(ids.last(), Some(&10));
+        assert!(ids.windows(2).all(|w| w[0] < w[1]));
+        assert!(ids.len() <= 4);
     }
 }

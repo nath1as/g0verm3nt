@@ -168,6 +168,9 @@ fn golden_ipc_request() {
         ("intention_cancel", IpcRequest::IntentionCancel { id: "i1".into() }),
         ("stream_snapshot", IpcRequest::StreamSnapshot),
         ("shutdown", IpcRequest::Shutdown),
+        ("subscribe", IpcRequest::Subscribe { since_event_id: Some(5) }),
+        ("subscribe_fresh", IpcRequest::Subscribe { since_event_id: None }),
+        ("unsubscribe", IpcRequest::Unsubscribe),
         (
             "hello",
             IpcRequest::Hello {
@@ -240,6 +243,29 @@ fn golden_ipc_response() {
             IpcResponse::Error { code: "bad_request".into(), message: "nope".into() },
         ),
         (
+            "subscribed",
+            IpcResponse::Subscribed {
+                events: vec![event(TurnEventKind::TurnStarted { exchange_seq: 3 })],
+                latest_event_id: Some(11),
+                gap_detected: false,
+                snapshot: None,
+            },
+        ),
+        (
+            "subscribed_snapshot",
+            IpcResponse::Subscribed {
+                events: vec![],
+                latest_event_id: Some(11),
+                gap_detected: true,
+                snapshot: Some(StreamSnapshotData {
+                    committed_lines: vec!["line one".into()],
+                    provisional_buffer: String::new(),
+                    status: status(),
+                    latest_event_id: Some(11),
+                }),
+            },
+        ),
+        (
             "welcome",
             IpcResponse::Welcome {
                 protocol_version: 1,
@@ -263,12 +289,35 @@ fn golden_turn_event_kind() {
         ("reasoning_delta", TurnEventKind::ReasoningDelta { text: "hmm".into() }),
         (
             "tool_call_started",
-            TurnEventKind::ToolCallStarted { tool_call_id: "tc1".into(), tool_name: "bash".into() },
+            TurnEventKind::ToolCallStarted { tool_call_id: "tc1".into(), tool_name: "bash".into(), args_preview: None },
         ),
         (
             "tool_call_finished",
-            TurnEventKind::ToolCallFinished { tool_call_id: "tc1".into(), is_error: false },
+            TurnEventKind::ToolCallFinished { tool_call_id: "tc1".into(), is_error: false, summary: None },
         ),
+        (
+            "tool_call_started_preview",
+            TurnEventKind::ToolCallStarted {
+                tool_call_id: "tc1".into(),
+                tool_name: "bash".into(),
+                args_preview: Some("{\"command\":\"ls\"}".into()),
+            },
+        ),
+        (
+            "tool_call_finished_summary",
+            TurnEventKind::ToolCallFinished {
+                tool_call_id: "tc1".into(),
+                is_error: true,
+                summary: Some("exit 1".into()),
+            },
+        ),
+        ("usage", TurnEventKind::Usage { model: "anthropic:claude-sonnet".into(), usage: usage() }),
+        ("status_changed", TurnEventKind::StatusChanged { status: status() }),
+        ("approval_requested", TurnEventKind::ApprovalRequested { approval: approval() }),
+        ("approval_resolved", TurnEventKind::ApprovalResolved { id: "appr-1".into(), approved: false }),
+        ("model_changed", TurnEventKind::ModelChanged { model: "smart".into() }),
+        ("rebase_performed", TurnEventKind::RebasePerformed { trigger: "free_ttl_expired".into() }),
+        ("gap", TurnEventKind::Gap { latest_event_id: Some(99) }),
         (
             "stop_blocked",
             TurnEventKind::StopBlocked { reason: "tests fail".into(), retry_count: 2 },

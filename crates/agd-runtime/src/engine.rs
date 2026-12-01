@@ -2878,6 +2878,13 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                 epoch_state.epoch_bank0_tools.as_deref(),
             );
             frozen_tools_count = frozen_tools.len();
+            if let Some(tx) = &params.event_tx {
+                let name = serde_json::to_value(&trigger)
+                    .ok()
+                    .and_then(|v| v.get("kind").and_then(|k| k.as_str().map(str::to_string)))
+                    .unwrap_or_else(|| format!("{trigger:?}"));
+                let _ = tx.send(StreamEvent::Rebased { trigger: name });
+            }
             rebased_trigger = Some(trigger);
             mat_input = build_materialize_input(
                 backend,
@@ -3049,6 +3056,12 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             break;
         };
 
+        if let Some(tx) = &params.event_tx {
+            let _ = tx.send(StreamEvent::CallCompleted {
+                model: target_model.clone(),
+                usage: response.usage,
+            });
+        }
         total_usage.accumulate(&response.usage);
         total_tokens_used = total_tokens_used.saturating_add(response.usage.total_tokens());
 
@@ -3134,6 +3147,15 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             .await?;
 
         last_effective_taint = batch.final_taint;
+        if let Some(tx) = &params.event_tx {
+            for outcome in &batch.outcomes {
+                let _ = tx.send(StreamEvent::ToolFinished {
+                    tool_call_id: outcome.result.tool_call_id.clone(),
+                    is_error: outcome.result.is_error,
+                    content: outcome.result.content.clone(),
+                });
+            }
+        }
         let mut step_results = Vec::with_capacity(batch.outcomes.len());
         let mut step_notices = Vec::new();
         for outcome in batch.outcomes {

@@ -1,0 +1,10 @@
+{
+  "event_id": 11,
+  "timestamp_ms": 1700000000123,
+  "kind": {
+    "type": "tool_call_finished",
+    "tool_call_id": "tc1",
+    "is_error": true,
+    "summary": "exit 1"
+  }
+}

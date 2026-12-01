@@ -10,7 +10,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use futures::Stream;
 use agd_core::pricing::UsageReport;
-use agd_core::schema::{ContentBlock, ReasoningBlob, ToolCall};
+use agd_core::schema::{ContentBlock, ModelId, ReasoningBlob, ToolCall};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -99,6 +99,18 @@ pub enum StreamEvent {
     ToolUseCompleted { call: ToolCall },
     Usage { usage: UsageReport },
     Finished { stop_reason: StopReason },
+    /// Emitted by the turn engine (never by a provider) after a tool batch ran: one per
+    /// call, in call order. `content` is the raw, unredacted tool output.
+    ToolFinished {
+        tool_call_id: String,
+        is_error: bool,
+        content: String,
+    },
+    /// Emitted by the turn engine after each completed LLM call (per-call usage).
+    CallCompleted { model: ModelId, usage: UsageReport },
+    /// Emitted by the turn engine when it performed a context rebase; `trigger` is the
+    /// `RebaseTrigger` kind name.
+    Rebased { trigger: String },
 }
 
 /// Assembled final response from a completed streaming or non-streaming dialect call.

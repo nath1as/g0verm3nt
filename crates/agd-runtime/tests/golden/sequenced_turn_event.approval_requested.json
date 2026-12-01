@@ -1,0 +1,15 @@
+{
+  "event_id": 11,
+  "timestamp_ms": 1700000000123,
+  "kind": {
+    "type": "approval_requested",
+    "approval": {
+      "id": "appr-1",
+      "category": "host_shell",
+      "target": "rm -rf /tmp/x",
+      "reason": "needs human",
+      "taint": "untrusted_external",
+      "requested_ms": 1700000000000
+    }
+  }
+}

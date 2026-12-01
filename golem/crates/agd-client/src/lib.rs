@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use agd_proto::{
     CleanReport, ClientInfo, DEFAULT_MAX_IPC_FRAME_BYTES, DaemonStatusSnapshot, Frame,
     InferRequest, InferResponse, Intention, IpcShardSummary, PROTOCOL_VERSION, Request, Response,
-    SequencedTurnEvent, ShardId, StreamSnapshotData, SubmitQueueMode,
+    SequencedTurnEvent, ShardId, StreamSnapshotData, SubmitQueueMode, TurnEventKind,
 };
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -59,6 +59,20 @@ pub struct EventReplay {
     pub latest_event_id: Option<u64>,
     pub gap_detected: bool,
 }
+
+/// Outcome of [`Client::subscribe`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Subscription {
+    /// Events missed since `since_event_id` (or all buffered events when it was `None`).
+    /// When `snapshot` is present the snapshot already reflects them: do not re-apply.
+    pub events: Vec<SequencedTurnEvent>,
+    pub latest_event_id: Option<u64>,
+    pub gap_detected: bool,
+    pub snapshot: Option<StreamSnapshotData>,
+}
+
+/// Maximum number of server messages [`Client`] buffers before dropping the oldest events.
+pub const MAX_PENDING_SERVER_MESSAGES: usize = 4096;
 
 /// The server's answer to the handshake (the body of a `welcome` response).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +172,10 @@ pub struct Client<T: Transport> {
     transport: T,
     next_id: u64,
     pending: VecDeque<ServerMessage>,
+    pending_cap: usize,
+    /// Highest event id seen, used for the synthetic gap marker.
+    newest_event_id: Option<u64>,
+    subscribed: bool,
     handle_server_requests: bool,
 }
 
@@ -181,8 +199,26 @@ impl<T: Transport> Client<T> {
             transport,
             next_id: 1,
             pending: VecDeque::new(),
+            pending_cap: MAX_PENDING_SERVER_MESSAGES,
+            newest_event_id: None,
+            subscribed: false,
             handle_server_requests: false,
         }
+    }
+
+    /// Number of requests sent so far, handshake included.
+    pub fn requests_sent(&self) -> u64 {
+        self.next_id - 1
+    }
+
+    /// Override the pending-message bound (tests).
+    pub fn set_pending_capacity(&mut self, cap: usize) {
+        self.pending_cap = cap.max(1);
+    }
+
+    /// Whether the last `Subscribe` succeeded and no `Unsubscribe` followed.
+    pub fn is_subscribed(&self) -> bool {
+        self.subscribed
     }
 
     /// Perform the handshake (`hello` as request id 1) and return the client and the
@@ -239,11 +275,21 @@ impl<T: Transport> Client<T> {
     pub async fn request(&mut self, req: Request) -> Result<Response> {
         let id = self.next_id;
         self.next_id += 1;
+        let is_subscribe = matches!(req, Request::Subscribe { .. });
+        let is_unsubscribe = matches!(req, Request::Unsubscribe);
         self.transport.send(Frame::Req { id, body: req }).await?;
         loop {
             match self.transport.recv().await? {
                 None => return Err(ClientError::ConnectionClosed),
-                Some(Frame::Res { id: rid, body }) if rid == id => return Ok(body),
+                Some(Frame::Res { id: rid, body }) if rid == id => {
+                    if is_subscribe && matches!(body, Response::Subscribed { .. }) {
+                        self.subscribed = true;
+                    } else if is_unsubscribe && matches!(body, Response::Ack { accepted: true, .. })
+                    {
+                        self.subscribed = false;
+                    }
+                    return Ok(body);
+                }
                 Some(Frame::Res { id: rid, .. }) => {
                     return Err(ClientError::Protocol(format!(
                         "response id {rid} does not match request id {id}"
@@ -287,7 +333,12 @@ impl<T: Transport> Client<T> {
     /// Handle a non-`res` frame read from the transport.
     async fn absorb(&mut self, frame: Frame) -> Result<()> {
         match frame {
-            Frame::Evt { body, .. } => self.pending.push_back(ServerMessage::Event(body)),
+            Frame::Evt { body, .. } => {
+                // Events are only ever sent to subscribed connections; drop strays.
+                if self.subscribed {
+                    self.push_event(body);
+                }
+            }
             Frame::Sreq { id, body } => {
                 if self.handle_server_requests {
                     self.pending.push_back(ServerMessage::Request { id, body });
@@ -304,6 +355,72 @@ impl<T: Transport> Client<T> {
             }
         }
         Ok(())
+    }
+
+    /// Queue an event, enforcing the pending bound: when full, drop the oldest queued event
+    /// and make sure exactly one synthetic [`TurnEventKind::Gap`] sits at the front so the
+    /// caller resubscribes.
+    fn push_event(&mut self, ev: SequencedTurnEvent) {
+        if !matches!(ev.kind, TurnEventKind::Gap { .. }) {
+            self.newest_event_id = Some(ev.event_id.max(self.newest_event_id.unwrap_or(0)));
+        }
+        if self.pending.len() >= self.pending_cap {
+            let is_gap = |m: &ServerMessage| {
+                matches!(m, ServerMessage::Event(e) if matches!(e.kind, TurnEventKind::Gap { .. }))
+            };
+            if let Some(pos) = self
+                .pending
+                .iter()
+                .position(|m| matches!(m, ServerMessage::Event(_)) && !is_gap(m))
+            {
+                self.pending.remove(pos);
+            }
+            if self.pending.front().is_some_and(is_gap) {
+                self.pending.pop_front();
+            }
+            {
+                self.pending.push_front(ServerMessage::Event(SequencedTurnEvent {
+                    event_id: self.newest_event_id.unwrap_or(0),
+                    timestamp_ms: 0,
+                    kind: TurnEventKind::Gap {
+                        latest_event_id: self.newest_event_id,
+                    },
+                }));
+            }
+        }
+        self.pending.push_back(ServerMessage::Event(ev));
+    }
+
+    /// Subscribe (or replace the subscription) from `since_event_id`. Events already
+    /// buffered from an earlier subscription are discarded: the answer covers them.
+    pub async fn subscribe(&mut self, since_event_id: Option<u64>) -> Result<Subscription> {
+        match self.request(Request::Subscribe { since_event_id }).await? {
+            Response::Subscribed {
+                events,
+                latest_event_id,
+                gap_detected,
+                snapshot,
+            } => {
+                self.pending
+                    .retain(|m| !matches!(m, ServerMessage::Event(_)));
+                Ok(Subscription {
+                    events,
+                    latest_event_id,
+                    gap_detected,
+                    snapshot,
+                })
+            }
+            Response::Error { code, message } => Err(ClientError::Remote { code, message }),
+            other => Err(ClientError::InvalidConfig(format!(
+                "unexpected response to Subscribe: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn unsubscribe(&mut self) -> Result<()> {
+        self.request_ack(Request::Unsubscribe, "Unsubscribe")
+            .await
+            .map(|_| ())
     }
 
     async fn request_ack(&mut self, req: Request, op: &str) -> Result<String> {
