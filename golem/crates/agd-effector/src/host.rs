@@ -14,7 +14,7 @@ use tokio::sync::watch;
 use crate::fs;
 use crate::run::{CommandOutput, RunSpec, RunStatus, run_command};
 use crate::sandbox::{
-    LocalConfinement, SandboxCommandSpec, SandboxError, probe_sandbox_capabilities,
+    ConfineOptions, LocalConfinement, SandboxCommandSpec, SandboxError, probe_sandbox_capabilities,
 };
 use crate::search::{SearchError, find_executable_in_path, live_search};
 
@@ -99,7 +99,8 @@ impl Host {
 
     /// Executes one operation. `op_id` names the op for [`EffectRequest::Cancel`].
     pub async fn execute(&self, op_id: u64, req: EffectRequest) -> EffectResponse {
-        self.execute_inner(op_id, req, None).await
+        self.execute_inner(op_id, req, None, ConfineOptions::default())
+            .await
     }
 
     /// Like [`Self::execute`], but an `Exec` runs with the client-chosen `confinement` (home
@@ -113,7 +114,25 @@ impl Host {
         if confinement.home.is_none() && !self.info.home.is_empty() {
             confinement.home = Some(PathBuf::from(&self.info.home));
         }
-        self.execute_inner(op_id, req, Some(confinement)).await
+        self.execute_inner(op_id, req, Some(confinement), ConfineOptions::default())
+            .await
+    }
+
+    /// Like [`Self::execute_with`], with the extra [`ConfineOptions`] (workspace read-only,
+    /// `.git` read-only, network left on). Like the confinement, the options never come from
+    /// the request.
+    pub async fn execute_planned(
+        &self,
+        op_id: u64,
+        req: EffectRequest,
+        mut confinement: LocalConfinement,
+        options: ConfineOptions,
+    ) -> EffectResponse {
+        if confinement.home.is_none() && !self.info.home.is_empty() {
+            confinement.home = Some(PathBuf::from(&self.info.home));
+        }
+        self.execute_inner(op_id, req, Some(confinement), options)
+            .await
     }
 
     async fn execute_inner(
@@ -121,6 +140,7 @@ impl Host {
         op_id: u64,
         req: EffectRequest,
         confinement: Option<LocalConfinement>,
+        confine_options: ConfineOptions,
     ) -> EffectResponse {
         match req {
             EffectRequest::FsStat { path } => blocking(move || fs::stat(Path::new(&path))).await,
@@ -200,6 +220,7 @@ impl Host {
                 let mut command = SandboxCommandSpec::new(program.clone(), cwd, sandbox);
                 command.args = args.to_vec();
                 command.confinement = confinement;
+                command.confine_options = confine_options;
                 command.extra_env = env.into_iter().collect::<BTreeMap<_, _>>();
                 command.worktree_dir = sandbox_opts.worktree_dir.map(PathBuf::from);
                 command.home_dir = sandbox_opts.home_dir.map(PathBuf::from);

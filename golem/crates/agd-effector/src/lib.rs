@@ -12,9 +12,10 @@ pub use fs::realpath_nearest;
 pub use host::Host;
 pub use run::{CommandOutput, RunSpec, RunStatus, run_command};
 pub use sandbox::{
-    BuiltCommand, LocalConfinement, Result, SENSITIVE_HOME_DIRS, SENSITIVE_HOME_FILES,
-    SandboxCommandSpec, SandboxError, build_sandboxed_command, enable_child_subreaper,
-    kill_process_group, probe_sandbox_capabilities, validate_profile_supported,
+    BuiltCommand, ConfineOptions, LocalConfinement, Result, SENSITIVE_HOME_DIRS,
+    SENSITIVE_HOME_FILES, SandboxCommandSpec, SandboxError, build_sandboxed_command,
+    enable_child_subreaper, kill_process_group, probe_sandbox_capabilities,
+    validate_profile_supported,
 };
 pub use search::{
     SearchError, SearchMatch, SearchOutput, fallback_walkdir_search, find_executable_in_path,

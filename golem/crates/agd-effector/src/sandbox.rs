@@ -181,6 +181,27 @@ pub struct LocalConfinement {
     pub read_only: Vec<PathBuf>,
 }
 
+/// Further client-chosen confinement for one run, on top of [`LocalConfinement`] (which it
+/// requires). Like `LocalConfinement` it is never part of an `EffectRequest`. The default is
+/// today's shape: workspace read-write, `.git` writable, network off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConfineOptions {
+    /// Do not bind the workspace read-write: it stays read-only like the rest of the file
+    /// system (`readonly` mode). Writes only land in the private `/tmp`.
+    pub workspace_read_only: bool,
+    /// Bind `<workspace>/.git` read-only on top of the writable workspace (`auto` mode).
+    pub git_read_only: bool,
+    /// Leave the network namespace alone (`confined-net`); everything else stays confined.
+    pub network: bool,
+}
+
+impl ConfineOptions {
+    /// Whether any option departs from the default shape.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Specification for building a sanitized, optionally sandboxed child command.
 #[derive(Debug, Clone)]
 pub struct SandboxCommandSpec {
@@ -200,6 +221,8 @@ pub struct SandboxCommandSpec {
     pub bwrap_path: Option<PathBuf>,
     /// Client-chosen home hiding (see [`LocalConfinement`]); `None` keeps the profile as is.
     pub confinement: Option<LocalConfinement>,
+    /// Extra client-chosen confinement; non-default values require `confinement`.
+    pub confine_options: ConfineOptions,
 }
 
 impl SandboxCommandSpec {
@@ -219,6 +242,7 @@ impl SandboxCommandSpec {
             home_dir: None,
             bwrap_path: None,
             confinement: None,
+            confine_options: ConfineOptions::default(),
         }
     }
 }
@@ -306,7 +330,11 @@ pub fn build_sandboxed_command(
         let home_dir = conf.home.clone().or(home).ok_or_else(|| {
             SandboxError::InvalidConfig("home confinement needs a home directory".to_string())
         })?;
-        args.extend(confinement_args(&home_dir, conf)?);
+        args.extend(confinement_args(&home_dir, conf, &spec.confine_options)?);
+    } else if !spec.confine_options.is_default() {
+        return Err(SandboxError::InvalidConfig(
+            "confinement options require a home confinement".to_string(),
+        ));
     } else if let Some(home_dir) = home {
         append_credential_hiding_args(&mut args, &home_dir, &spec.exempt_credential_paths, None);
     }
@@ -322,11 +350,29 @@ pub fn build_sandboxed_command(
                     "worktree_rw_net_disabled profile requires worktree_dir".to_string(),
                 )
             })?;
+            let opts = &spec.confine_options;
+            // Read-only mode still re-binds the workspace (it may live under the hidden home),
+            // just not writable.
             let rw_str = rw_dir.to_string_lossy().into_owned();
-            args.push("--bind".to_string());
+            args.push(if opts.workspace_read_only {
+                "--ro-bind".to_string()
+            } else {
+                "--bind".to_string()
+            });
             args.push(rw_str.clone());
             args.push(rw_str);
-            args.push("--unshare-net".to_string());
+            if opts.git_read_only
+                && !opts.workspace_read_only
+                && let Ok(git) = std::fs::canonicalize(rw_dir.join(".git"))
+            {
+                let git = git.to_string_lossy().into_owned();
+                args.push("--ro-bind".to_string());
+                args.push(git.clone());
+                args.push(git);
+            }
+            if !opts.network {
+                args.push("--unshare-net".to_string());
+            }
         }
         SandboxProfile::HostFull => unreachable!("handled above"),
     }
@@ -381,7 +427,11 @@ where
 
 /// bwrap arguments for [`LocalConfinement`]: hide other homes and secret stores, make the home
 /// an empty tmpfs, bind the read-only extras, then re-hide credential paths below them.
-fn confinement_args(home_dir: &Path, conf: &LocalConfinement) -> Result<Vec<String>> {
+fn confinement_args(
+    home_dir: &Path,
+    conf: &LocalConfinement,
+    opts: &ConfineOptions,
+) -> Result<Vec<String>> {
     if !home_dir.is_absolute() || home_dir.parent().is_none() {
         return Err(SandboxError::InvalidConfig(format!(
             "cannot hide home directory '{}'",
@@ -401,6 +451,15 @@ fn confinement_args(home_dir: &Path, conf: &LocalConfinement) -> Result<Vec<Stri
         {
             args.push("--tmpfs".to_string());
             args.push(canon.to_string_lossy().into_owned());
+        }
+    }
+    if opts.network {
+        // `/run` is hidden above; keep the resolver configuration that usually lives there.
+        let resolve = Path::new("/run/systemd/resolve");
+        if resolve.is_dir() {
+            args.push("--ro-bind".to_string());
+            args.push("/run/systemd/resolve".to_string());
+            args.push("/run/systemd/resolve".to_string());
         }
     }
     args.push("--tmpfs".to_string());
@@ -771,6 +830,90 @@ mod tests {
         assert!(!args.iter().any(|a| a.ends_with("/missing")));
         // Not allowed without the worktree profile.
         spec.profile = SandboxProfile::NetDisabled;
+        assert!(matches!(
+            build_sandboxed_command(&spec, &mock_caps(true)),
+            Err(SandboxError::InvalidConfig(_))
+        ));
+    }
+
+    fn shape_args(opts: ConfineOptions) -> (Vec<String>, String, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = base.join("home");
+        let wt = base.join("wt");
+        std::fs::create_dir_all(home.join(".cargo")).unwrap();
+        std::fs::create_dir_all(wt.join(".git")).unwrap();
+        let mut spec = SandboxCommandSpec::new("ls", &wt, SandboxProfile::WorktreeRwNetDisabled);
+        spec.worktree_dir = Some(wt.clone());
+        spec.confinement = Some(LocalConfinement {
+            home: Some(home.clone()),
+            read_only: vec![home.join(".cargo")],
+        });
+        spec.confine_options = opts;
+        let args = build_sandboxed_command(&spec, &mock_caps(true))
+            .unwrap()
+            .args;
+        // Keep the temp dir alive only for the build; the strings are what we inspect.
+        (
+            args,
+            wt.to_string_lossy().into_owned(),
+            home.to_string_lossy().into_owned(),
+        )
+    }
+
+    fn has(args: &[String], pat: &[&str]) -> bool {
+        args.windows(pat.len())
+            .any(|w| w.iter().zip(pat).all(|(a, b)| a == b))
+    }
+
+    #[test]
+    fn confine_options_shape_the_workspace_git_and_network_arguments() {
+        // Default: rw workspace, no ro .git, network unshared.
+        let (a, wt, _) = shape_args(ConfineOptions::default());
+        assert!(has(&a, &["--bind", &wt, &wt]));
+        assert!(!has(&a, &["--ro-bind", &format!("{wt}/.git")]));
+        assert!(a.contains(&"--unshare-net".to_string()));
+
+        // Read-only workspace: re-bound read-only, never read-write.
+        let (a, wt, _) = shape_args(ConfineOptions {
+            workspace_read_only: true,
+            ..Default::default()
+        });
+        assert!(has(&a, &["--ro-bind", &wt, &wt]));
+        assert!(!a.contains(&"--bind".to_string()));
+        assert!(a.contains(&"--unshare-net".to_string()));
+
+        // Auto: .git read-only after the read-write bind.
+        let (a, wt, _) = shape_args(ConfineOptions {
+            git_read_only: true,
+            ..Default::default()
+        });
+        let git = format!("{wt}/.git");
+        let rw = a
+            .windows(3)
+            .position(|w| w == ["--bind", &wt, &wt])
+            .unwrap();
+        let ro = a
+            .windows(3)
+            .position(|w| w == ["--ro-bind", &git, &git])
+            .unwrap();
+        assert!(rw < ro);
+
+        // confined-net: no --unshare-net, still pid/ipc isolated and home hidden.
+        let (a, _, home) = shape_args(ConfineOptions {
+            network: true,
+            ..Default::default()
+        });
+        assert!(!a.contains(&"--unshare-net".to_string()));
+        assert!(a.contains(&"--unshare-pid".to_string()));
+        assert!(has(&a, &["--tmpfs", &home]));
+    }
+
+    #[test]
+    fn confine_options_require_a_home_confinement() {
+        let mut spec = SandboxCommandSpec::new("ls", "/tmp", SandboxProfile::WorktreeRwNetDisabled);
+        spec.worktree_dir = Some(PathBuf::from("/tmp"));
+        spec.confine_options.network = true;
         assert!(matches!(
             build_sandboxed_command(&spec, &mock_caps(true)),
             Err(SandboxError::InvalidConfig(_))

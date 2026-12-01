@@ -1,0 +1,16 @@
+[package]
+name = "agd-permissions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Golem's permission engine: modes, rules, destructive-action analysis, secrets, audit log and undo journal"
+
+[dependencies]
+agd-effector.workspace = true
+agd-proto.workspace = true
+serde.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

@@ -31,6 +31,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "agd-permissions"
+version = "0.1.0"
+dependencies = [
+ "agd-effector",
+ "agd-proto",
+ "serde",
+ "tempfile",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "agd-proto"
 version = "0.1.0"
 dependencies = [

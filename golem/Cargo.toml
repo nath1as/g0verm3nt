@@ -4,6 +4,7 @@ members = [
     "crates/agd-proto",
     "crates/agd-client",
     "crates/agd-effector",
+    "crates/agd-permissions",
     "crates/golem",
 ]
 
