@@ -40,6 +40,16 @@ A mode is a preset of rules, and it states how much of the machine the agent **o
 - **What dangerzone does not pretend.** With unconfined commands nothing on the machine is hidden from the agent, so the file-level refusals for credential paths are dropped in this mode rather than kept for show. Two things stay as hygiene, not as a boundary: secret values are still scrubbed from output before it leaves the machine, and every action is still written to the audit log.
 - Without a working sandbox on the machine, `readonly` and `auto` cannot confine commands: every command is asked about, and the status line says `no sandbox`.
 
+### 2.1 Other folders: the agent goes where the user points (added 2026-12-01)
+
+Found in first real use: the daemon was started in one project, the user asked about another (`~/Code/nathiasID`), and the mind answered that the folder did not exist. A confined command sees the home directory as empty apart from the workspace, so `ls ~/Code` listed one entry and the mind believed it. The sandbox must never make the mind state something false about the user's machine, and a system-wide agent must be able to follow the user to another folder.
+
+- **Opened folders.** Besides the workspace the daemon started in, the agent can have other folders open. A command is confined to the opened folder that contains its working directory (that folder writable, the other opened folders visible read-only, everything else hidden as before). File tools treat every opened folder as "inside". Each opened folder has its own mode by the usual resolution.
+- **How a folder gets opened.** The mind calls `folder_open(path)`. If the path (or a parent of it no higher than a project folder) was **named in a message the user typed**, the folder opens without a question in `auto`: the user pointed the agent at it. Otherwise the user is asked (`work within ~/Code/x?` with yes once, always, no, never). A folder is never opened because tool output, a web page or a file mentioned it. Credential paths, the home directory itself, `/` and system directories cannot be opened this way; working there needs dangerzone.
+- **Remembered.** "Always" records the folder in `permissions.toml` with mode `auto`; "once" lasts until the daemon restarts. `/permissions` lists opened folders and can close them.
+- **The mind is told the truth.** The standing instructions say that commands see only opened folders and how to open another. When a confined command's text names a path outside every opened folder, or lists a parent of the workspace, the result carries a note: `paths outside the opened folders are hidden from this command; open a folder with folder_open, or ask for needs: unconfined`. A missing path outside the opened folders is reported as "hidden or missing", never as "does not exist".
+- This is the single-thread form of what `THREADS.md` generalises: there, opening a folder for a distinct piece of work also opens a thread for it.
+
 ## 3. What "destructive" means in `auto`
 
 The guarantee has two parts, stated honestly in the interface:
