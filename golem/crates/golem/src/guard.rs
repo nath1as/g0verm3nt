@@ -97,10 +97,35 @@ pub struct GuardConfig {
     pub roots: Vec<String>,
     #[serde(default)]
     pub exec: ExecMode,
+    /// Paths (absolute or `~/...`) an unprompted command can still read although its home
+    /// directory is hidden. `None` (key absent) means [`DEFAULT_SANDBOX_READ`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_read: Option<Vec<String>>,
     /// Remembered "always allow" rules.
     #[serde(default)]
     pub always: Vec<AlwaysRule>,
 }
+
+/// Common tool directories an unprompted command may read, used when `guard.toml` has no
+/// `sandbox_read` key.
+pub const DEFAULT_SANDBOX_READ: &[&str] = &[
+    "~/.cargo",
+    "~/.rustup",
+    "~/.gitconfig",
+    "~/.config/git",
+    "~/.local/bin",
+    "~/.local/share/fnm",
+    "~/.local/share/pnpm",
+    "~/.local/share/mise",
+    "~/.nvm",
+    "~/.pyenv",
+    "~/.bun",
+    "~/.deno",
+    "~/go",
+    "~/.npm",
+    "~/.cache/pip",
+    "~/.cache/uv",
+];
 
 impl GuardConfig {
     pub fn from_toml(text: &str) -> Result<Self, String> {

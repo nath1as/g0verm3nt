@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use agd_effector::Host;
+use agd_effector::{Host, LocalConfinement};
 use agd_proto::effect::{EffectErrorCode, EffectRequest, EffectResponse, FileContent, HostInfo};
 use agd_proto::{ActionCategory, CresBody, SreqBody, unsupported_cres_body};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -33,11 +33,28 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The hands the executor drives once the guard has allowed an operation.
 pub trait Backend: Send + Sync {
     fn execute<'a>(&'a self, op_id: u64, req: EffectRequest) -> BoxFuture<'a, EffectResponse>;
+
+    /// Like `execute`, but a command runs with its home directory hidden (client-chosen).
+    fn execute_confined<'a>(
+        &'a self,
+        op_id: u64,
+        req: EffectRequest,
+        confinement: LocalConfinement,
+    ) -> BoxFuture<'a, EffectResponse>;
 }
 
 impl Backend for Host {
     fn execute<'a>(&'a self, op_id: u64, req: EffectRequest) -> BoxFuture<'a, EffectResponse> {
         Box::pin(Host::execute(self, op_id, req))
+    }
+
+    fn execute_confined<'a>(
+        &'a self,
+        op_id: u64,
+        req: EffectRequest,
+        confinement: LocalConfinement,
+    ) -> BoxFuture<'a, EffectResponse> {
+        Box::pin(Host::execute_with(self, op_id, req, confinement))
     }
 }
 
@@ -177,9 +194,12 @@ impl Executor {
         let cancelled = cancelled_response(&req);
         match decision {
             Decision::Deny(reason) => error(EffectErrorCode::DeniedByGuard, reason),
-            Decision::Allow(_) => {
+            Decision::Allow(via) => {
+                // A command the policy let through without asking runs with home hidden; one
+                // the user approved (approval, rule, answered Ask) or `trust` runs as asked.
+                let confine = via == Via::Policy && self.confines_unprompted(&req);
                 tokio::select! {
-                    resp = self.run_allowed(op_id, req) => resp,
+                    resp = self.run_allowed(op_id, req, confine) => resp,
                     () = wait_cancelled(&mut cancel_rx) => cancelled,
                 }
             }
@@ -205,7 +225,7 @@ impl Executor {
                             self.remember_always(&question);
                         }
                         tokio::select! {
-                            resp = self.run_allowed(op_id, req) => resp,
+                            resp = self.run_allowed(op_id, req, false) => resp,
                             () = wait_cancelled(&mut cancel_rx) => cancelled,
                         }
                     }
@@ -228,6 +248,59 @@ impl Executor {
             approvals.consume(id);
         }
         decision
+    }
+
+    /// Whether `req` is an `Exec` the default table allowed without asking (so it must run with
+    /// home hidden). `exec = "trust"` also yields `Via::Policy` but is the user's explicit choice.
+    fn confines_unprompted(&self, req: &EffectRequest) -> bool {
+        matches!(req, EffectRequest::Exec { .. })
+            && matches!(lock(&self.config).exec, crate::guard::ExecMode::Sandboxed)
+    }
+
+    /// The home-hiding confinement for a command running with `worktree_dir` writable.
+    fn confinement(&self, worktree_dir: Option<&str>) -> LocalConfinement {
+        let config = lock(&self.config).clone();
+        let home = Path::new(&self.host.home);
+        let expand = |raw: &str| -> Option<PathBuf> {
+            let p = match raw.strip_prefix("~/") {
+                Some(rel) if !self.host.home.is_empty() => home.join(rel),
+                _ => PathBuf::from(raw),
+            };
+            p.is_absolute().then_some(p)
+        };
+        let listed: Vec<String> = match &config.sandbox_read {
+            Some(list) => list.clone(),
+            None => crate::guard::DEFAULT_SANDBOX_READ
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        };
+        let worktree = worktree_dir.and_then(|w| self.resolver.resolve(Path::new(w)));
+        let canon_cfg = self.resolver.resolve(&self.config_dir);
+        let mut read_only = Vec::new();
+        // Extra roots are read-only unless they are the directory this command may write.
+        for raw in listed.iter().chain(config.roots.iter()) {
+            let Some(path) = expand(raw) else { continue };
+            let canon = self.resolver.resolve(&path);
+            if config.roots.contains(raw) && canon.is_some() && canon == worktree {
+                continue;
+            }
+            // Never expose golem's own configuration (it may sit below a listed directory).
+            let hides_config = [Some(self.config_dir.as_path()), canon_cfg.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|c| {
+                    c.starts_with(&path) || canon.as_deref().is_some_and(|k| c.starts_with(k))
+                });
+            if hides_config {
+                continue;
+            }
+            read_only.push(path);
+        }
+        LocalConfinement {
+            home: (!self.host.home.is_empty()).then(|| PathBuf::from(&self.host.home)),
+            read_only,
+        }
     }
 
     fn remember_always(&self, question: &Question) {
@@ -253,12 +326,23 @@ impl Executor {
 
     /// The only call to the backend. Private: reachable solely from [`Self::handle`] after a
     /// guard decision.
-    async fn run_allowed(&self, op_id: u64, req: EffectRequest) -> EffectResponse {
+    async fn run_allowed(&self, op_id: u64, req: EffectRequest, confine: bool) -> EffectResponse {
         let search_dir = match &req {
             EffectRequest::Search { dir, .. } => Some(PathBuf::from(dir)),
             _ => None,
         };
-        let mut resp = self.backend.execute(op_id, req).await;
+        let mut resp = if confine {
+            let worktree = match &req {
+                EffectRequest::Exec { sandbox_opts, .. } => sandbox_opts.worktree_dir.clone(),
+                _ => None,
+            };
+            let confinement = self.confinement(worktree.as_deref());
+            let mut resp = self.backend.execute_confined(op_id, req, confinement).await;
+            note_hidden_home(&mut resp);
+            resp
+        } else {
+            self.backend.execute(op_id, req).await
+        };
         if let (EffectResponse::Search { matches, .. }, Some(dir)) = (&mut resp, search_dir) {
             // Never hand credential file contents to the server through a search.
             let home = Path::new(&self.host.home);
@@ -276,6 +360,28 @@ impl Executor {
             });
         }
         resp
+    }
+}
+
+/// Appended to the stderr of a failed home-hidden command so the failure is understandable.
+const HIDDEN_HOME_NOTE: &str = "[golem] this command ran with your home directory hidden; add paths to sandbox_read in guard.toml or approve it to run unconfined";
+
+/// Adds [`HIDDEN_HOME_NOTE`] to stderr when the command exited non-zero (never on success).
+fn note_hidden_home(resp: &mut EffectResponse) {
+    if let EffectResponse::Exec {
+        exit_code: Some(code),
+        stderr,
+        ..
+    } = resp
+        && *code != 0
+        && let Ok(mut bytes) = stderr.to_bytes()
+    {
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        bytes.extend_from_slice(HIDDEN_HOME_NOTE.as_bytes());
+        bytes.push(b'\n');
+        *stderr = FileContent::from_bytes(bytes);
     }
 }
 

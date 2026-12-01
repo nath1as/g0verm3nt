@@ -24,10 +24,27 @@ pub const SENSITIVE_HOME_DIRS: &[&str] = &[
     ".mozilla",
     ".config/chromium",
     ".config/google-chrome",
+    ".config/gh",
+    ".config/op",
+    ".config/doctl",
+    ".config/rclone",
+    ".azure",
+    ".terraform.d",
+    ".password-store",
+    ".local/share/keyrings",
 ];
 
 /// Sensitive home-relative files hidden via `--ro-bind /dev/null` inside sandboxes.
-pub const SENSITIVE_HOME_FILES: &[&str] = &[".netrc", ".git-credentials"];
+pub const SENSITIVE_HOME_FILES: &[&str] = &[
+    ".netrc",
+    ".git-credentials",
+    ".config/git/credentials",
+    ".cargo/credentials.toml",
+    ".cargo/credentials",
+    ".npmrc",
+    ".pypirc",
+    ".vault-token",
+];
 
 /// Allowlisted environment variables inherited from the parent process when present.
 const ENV_ALLOWLIST: &[&str] = &["PATH", "LANG", "TERM"];
@@ -151,6 +168,19 @@ pub fn validate_profile_supported(
     }
 }
 
+/// A stricter, client-chosen confinement for one run: the sandboxed command sees the user's home
+/// directory as an empty tmpfs, with only the worktree (read-write) and `read_only` paths bound
+/// back in. It is a local type on purpose: it is never part of an `EffectRequest`, so a server
+/// cannot select or loosen it. Only valid with [`SandboxProfile::WorktreeRwNetDisabled`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalConfinement {
+    /// Home directory to hide; `$HOME` when `None`.
+    pub home: Option<PathBuf>,
+    /// Extra paths bound read-only on top of the empty home (each only if it exists; symlinks
+    /// are resolved; a path that resolves into a credential path is skipped).
+    pub read_only: Vec<PathBuf>,
+}
+
 /// Specification for building a sanitized, optionally sandboxed child command.
 #[derive(Debug, Clone)]
 pub struct SandboxCommandSpec {
@@ -168,6 +198,8 @@ pub struct SandboxCommandSpec {
     pub home_dir: Option<PathBuf>,
     /// Optional override for the `bwrap` binary path.
     pub bwrap_path: Option<PathBuf>,
+    /// Client-chosen home hiding (see [`LocalConfinement`]); `None` keeps the profile as is.
+    pub confinement: Option<LocalConfinement>,
 }
 
 impl SandboxCommandSpec {
@@ -186,6 +218,7 @@ impl SandboxCommandSpec {
             exempt_credential_paths: Vec::new(),
             home_dir: None,
             bwrap_path: None,
+            confinement: None,
         }
     }
 }
@@ -264,8 +297,18 @@ pub fn build_sandboxed_command(
         .clone()
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
 
-    if let Some(home_dir) = home {
-        append_credential_hiding_args(&mut args, &home_dir, &spec.exempt_credential_paths);
+    if let Some(conf) = &spec.confinement {
+        if spec.profile != SandboxProfile::WorktreeRwNetDisabled {
+            return Err(SandboxError::InvalidConfig(
+                "home confinement requires the worktree_rw_net_disabled profile".to_string(),
+            ));
+        }
+        let home_dir = conf.home.clone().or(home).ok_or_else(|| {
+            SandboxError::InvalidConfig("home confinement needs a home directory".to_string())
+        })?;
+        args.extend(confinement_args(&home_dir, conf)?);
+    } else if let Some(home_dir) = home {
+        append_credential_hiding_args(&mut args, &home_dir, &spec.exempt_credential_paths, None);
     }
 
     match spec.profile {
@@ -336,14 +379,107 @@ where
     env
 }
 
+/// bwrap arguments for [`LocalConfinement`]: hide other homes and secret stores, make the home
+/// an empty tmpfs, bind the read-only extras, then re-hide credential paths below them.
+fn confinement_args(home_dir: &Path, conf: &LocalConfinement) -> Result<Vec<String>> {
+    if !home_dir.is_absolute() || home_dir.parent().is_none() {
+        return Err(SandboxError::InvalidConfig(format!(
+            "cannot hide home directory '{}'",
+            home_dir.display()
+        )));
+    }
+    let canon_home = std::fs::canonicalize(home_dir).unwrap_or_else(|_| home_dir.to_path_buf());
+    // Own process and IPC namespaces: the command cannot see or signal host processes.
+    let mut args = vec!["--unshare-pid".to_string(), "--unshare-ipc".to_string()];
+    // Other users' homes, root's home, runtime sockets, removable and data mounts and a few
+    // world-readable system stores go away. The workspace is bound afterwards, so a workspace
+    // that lives under one of these still appears.
+    for top in CONFINED_HIDDEN_DIRS {
+        if let Ok(canon) = std::fs::canonicalize(top)
+            && canon.is_dir()
+            && canon.parent().is_some()
+        {
+            args.push("--tmpfs".to_string());
+            args.push(canon.to_string_lossy().into_owned());
+        }
+    }
+    args.push("--tmpfs".to_string());
+    args.push(canon_home.to_string_lossy().into_owned());
+
+    let mut bound = Vec::new();
+    for path in &conf.read_only {
+        if !path.is_absolute() {
+            continue;
+        }
+        let Ok(canon) = std::fs::canonicalize(path) else {
+            continue;
+        };
+        if resolves_into_credential(path, &canon, home_dir, &canon_home) {
+            continue;
+        }
+        let dest = match path.strip_prefix(home_dir) {
+            Ok(rel) => canon_home.join(rel),
+            Err(_) => path.clone(),
+        };
+        args.push("--ro-bind".to_string());
+        args.push(canon.to_string_lossy().into_owned());
+        args.push(dest.to_string_lossy().into_owned());
+        bound.push(dest);
+    }
+    // A bound directory may contain credential paths (`~/.config` holds `gcloud`): hide them.
+    if !bound.is_empty() {
+        append_credential_hiding_args(&mut args, &canon_home, &[], Some(&bound));
+    }
+    Ok(args)
+}
+
+/// Directories hidden with an empty tmpfs under home confinement, when present.
+const CONFINED_HIDDEN_DIRS: &[&str] = &[
+    "/home",
+    "/root",
+    // Runtime sockets (the Docker socket, agent sockets) and other mounted volumes.
+    "/run",
+    "/mnt",
+    "/media",
+    "/srv",
+    "/var/tmp",
+    "/var/log",
+    "/var/backups",
+    "/var/spool",
+    "/var/mail",
+];
+
+fn resolves_into_credential(path: &Path, canon: &Path, home: &Path, canon_home: &Path) -> bool {
+    for form in [path, canon] {
+        if form
+            .file_name()
+            .is_some_and(|n| n.as_encoded_bytes().starts_with(b".env"))
+        {
+            return true;
+        }
+        for base in [home, canon_home] {
+            for rel in SENSITIVE_HOME_DIRS.iter().chain(SENSITIVE_HOME_FILES) {
+                if form.starts_with(base.join(rel)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn append_credential_hiding_args(
     args: &mut Vec<String>,
     home_dir: &Path,
     exempt_paths: &[PathBuf],
+    only_under: Option<&[PathBuf]>,
 ) {
     for rel in SENSITIVE_HOME_DIRS {
         let candidate = home_dir.join(rel);
-        if is_exempt(&candidate, exempt_paths) || !path_exists_no_follow(&candidate) {
+        if is_exempt(&candidate, exempt_paths)
+            || !path_exists_no_follow(&candidate)
+            || only_under.is_some_and(|b| !b.iter().any(|d| candidate.starts_with(d)))
+        {
             continue;
         }
         let target = candidate.to_string_lossy().into_owned();
@@ -359,7 +495,10 @@ fn append_credential_hiding_args(
 
     for rel in SENSITIVE_HOME_FILES {
         let candidate = home_dir.join(rel);
-        if is_exempt(&candidate, exempt_paths) || !path_exists_no_follow(&candidate) {
+        if is_exempt(&candidate, exempt_paths)
+            || !path_exists_no_follow(&candidate)
+            || only_under.is_some_and(|b| !b.iter().any(|d| candidate.starts_with(d)))
+        {
             continue;
         }
         let target = candidate.to_string_lossy().into_owned();
@@ -575,6 +714,67 @@ mod tests {
         // Verify `-- cargo test` tail.
         let sep_idx = args.iter().position(|a| a == "--").unwrap();
         assert_eq!(&args[sep_idx + 1..], &["cargo", "test"]);
+    }
+
+    #[test]
+    fn confined_argv_hides_home_binds_extras_read_only_then_worktree_read_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = base.join("home");
+        let wt = base.join("wt");
+        for d in [".cargo", ".ssh", ".config/gcloud", "wt-link-target"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        std::fs::create_dir_all(&wt).unwrap();
+        std::os::unix::fs::symlink(home.join(".ssh"), home.join("sneaky")).unwrap();
+        let mut spec = SandboxCommandSpec::new("ls", &wt, SandboxProfile::WorktreeRwNetDisabled);
+        spec.worktree_dir = Some(wt.clone());
+        spec.confinement = Some(LocalConfinement {
+            home: Some(home.clone()),
+            read_only: vec![
+                home.join(".cargo"),
+                home.join(".ssh"),
+                home.join("sneaky"),
+                home.join("missing"),
+                home.join(".config"),
+            ],
+        });
+        let args = build_sandboxed_command(&spec, &mock_caps(true))
+            .unwrap()
+            .args;
+        let h = home.to_string_lossy().into_owned();
+        let w = wt.to_string_lossy().into_owned();
+        let pos = |pat: &[&str]| {
+            args.windows(pat.len())
+                .position(|win| win.iter().zip(pat).all(|(a, b)| a == b))
+        };
+        let tmpfs_home = pos(&["--tmpfs", &h]).expect("home tmpfs");
+        let cargo = pos(&["--ro-bind", &format!("{h}/.cargo"), &format!("{h}/.cargo")]).unwrap();
+        let config = pos(&[
+            "--ro-bind",
+            &format!("{h}/.config"),
+            &format!("{h}/.config"),
+        ])
+        .unwrap();
+        let hide_gcloud = pos(&["--tmpfs", &format!("{h}/.config/gcloud")]).unwrap();
+        let rw = pos(&["--bind", &w, &w]).unwrap();
+        let net = pos(&["--unshare-net"]).unwrap();
+        assert!(tmpfs_home < cargo && cargo < config && config < hide_gcloud);
+        assert!(hide_gcloud < rw && rw < net);
+        assert!(pos(&["--ro-bind", "/", "/"]).unwrap() < tmpfs_home);
+        // Credential paths (directly or through a symlink) and missing paths are never bound.
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.ends_with("/.ssh") || a.ends_with("/sneaky"))
+        );
+        assert!(!args.iter().any(|a| a.ends_with("/missing")));
+        // Not allowed without the worktree profile.
+        spec.profile = SandboxProfile::NetDisabled;
+        assert!(matches!(
+            build_sandboxed_command(&spec, &mock_caps(true)),
+            Err(SandboxError::InvalidConfig(_))
+        ));
     }
 
     #[test]

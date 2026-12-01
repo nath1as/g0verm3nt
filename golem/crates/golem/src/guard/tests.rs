@@ -582,6 +582,7 @@ fn guard_toml_round_trip_and_strictness() {
         r#"
 roots = ["/srv/shared"]
 exec = "ask"
+sandbox_read = ["~/.cargo", "/opt/tools"]
 
 [[always]]
 workspace = "/ws"
@@ -592,9 +593,28 @@ command = "cargo test"
     assert_eq!(cfg.exec, ExecMode::Ask);
     assert_eq!(cfg.roots, vec!["/srv/shared".to_string()]);
     assert_eq!(
+        cfg.sandbox_read,
+        Some(vec!["~/.cargo".to_string(), "/opt/tools".to_string()])
+    );
+    assert_eq!(
         GuardConfig::from_toml(&cfg.to_toml().unwrap()).unwrap(),
         cfg
     );
+    // An absent key stays absent (default list); an empty list stays empty.
+    assert_eq!(GuardConfig::default().sandbox_read, None);
+    assert!(
+        !GuardConfig::default()
+            .to_toml()
+            .unwrap()
+            .contains("sandbox_read")
+    );
+    let empty = GuardConfig::from_toml("sandbox_read = []").unwrap();
+    assert_eq!(empty.sandbox_read, Some(vec![]));
+    assert_eq!(
+        GuardConfig::from_toml(&empty.to_toml().unwrap()).unwrap(),
+        empty
+    );
+    assert!(GuardConfig::from_toml("sandbox_read = \"x\"").is_err());
     assert_eq!(GuardConfig::from_toml("").unwrap(), GuardConfig::default());
     assert_eq!(GuardConfig::default().exec, ExecMode::Sandboxed);
     assert!(GuardConfig::from_toml("exec = \"yolo\"").is_err());

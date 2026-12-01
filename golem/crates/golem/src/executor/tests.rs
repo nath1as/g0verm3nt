@@ -10,6 +10,7 @@ use agd_proto::effect::{
 use agd_proto::{CresBody, SreqBody};
 
 use super::*;
+use crate::guard::AlwaysRule;
 
 /// A backend that counts executions and answers `Cancelled`-like noise.
 #[derive(Default)]
@@ -41,6 +42,15 @@ impl Backend for CountingBackend {
                 _ => EffectResponse::Cancelled,
             }
         })
+    }
+
+    fn execute_confined<'a>(
+        &'a self,
+        op_id: u64,
+        req: EffectRequest,
+        _confinement: LocalConfinement,
+    ) -> BoxFuture<'a, EffectResponse> {
+        self.execute(op_id, req)
     }
 }
 
@@ -496,4 +506,422 @@ async fn real_host_round_trip_through_the_guard() {
     let (_, resp) = next_result(&mut link).await;
     assert!(matches!(resp, EffectResponse::Written { .. }), "{resp:?}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "x");
+}
+
+// ============================================================================
+// Home hiding for unprompted commands (E2b)
+// ============================================================================
+
+/// Records whether each op arrived confined, and answers every `Exec` with `exit`.
+struct RecordingBackend {
+    log: Mutex<Vec<Option<LocalConfinement>>>,
+    exit: i32,
+}
+
+impl Backend for RecordingBackend {
+    fn execute<'a>(&'a self, _op_id: u64, req: EffectRequest) -> BoxFuture<'a, EffectResponse> {
+        lock(&self.log).push(None);
+        Box::pin(async move { exec_answer(&req, self.exit) })
+    }
+
+    fn execute_confined<'a>(
+        &'a self,
+        _op_id: u64,
+        req: EffectRequest,
+        confinement: LocalConfinement,
+    ) -> BoxFuture<'a, EffectResponse> {
+        lock(&self.log).push(Some(confinement));
+        Box::pin(async move { exec_answer(&req, self.exit) })
+    }
+}
+
+fn exec_answer(req: &EffectRequest, exit: i32) -> EffectResponse {
+    match req {
+        EffectRequest::Exec { .. } => EffectResponse::Exec {
+            exit_code: Some(exit),
+            stdout: FileContent::Utf8(String::new()),
+            stderr: FileContent::Utf8("boom".into()),
+            truncated: false,
+            timed_out: false,
+            cancelled: false,
+            pgid: None,
+        },
+        _ => EffectResponse::Cancelled,
+    }
+}
+
+fn recording_executor(
+    fx: &Fx,
+    config: GuardConfig,
+    prompter: Arc<dyn Prompter>,
+    exit: i32,
+) -> (Arc<Executor>, Arc<RecordingBackend>) {
+    let backend = Arc::new(RecordingBackend {
+        log: Mutex::new(Vec::new()),
+        exit,
+    });
+    let exec = Executor::new(
+        backend.clone(),
+        info(fx, true),
+        config,
+        None,
+        fx.cfg_dir.clone(),
+        prompter,
+        Arc::new(FsResolver),
+    );
+    (Arc::new(exec), backend)
+}
+
+fn sandboxed_exec(fx: &Fx, command: &str) -> EffectRequest {
+    exec_req(
+        &fx.ws.to_string_lossy(),
+        command,
+        SandboxProfile::WorktreeRwNetDisabled,
+        SandboxOpts {
+            worktree_dir: Some(fx.ws.to_string_lossy().into_owned()),
+            ..SandboxOpts::default()
+        },
+    )
+}
+
+fn stderr_of(resp: &EffectResponse) -> String {
+    match resp {
+        EffectResponse::Exec { stderr, .. } => {
+            String::from_utf8_lossy(&stderr.to_bytes().unwrap()).into_owned()
+        }
+        other => panic!("not an exec response: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn unprompted_commands_always_carry_the_home_hiding_confinement() {
+    let fx = fx();
+    let home = PathBuf::from(&info(&fx, true).home);
+    let extra_root = fx.ws.parent().unwrap().join("other-root");
+    std::fs::create_dir_all(&extra_root).unwrap();
+    let config = GuardConfig {
+        roots: vec![
+            extra_root.to_string_lossy().into_owned(),
+            fx.ws.to_string_lossy().into_owned(),
+        ],
+        sandbox_read: Some(vec!["~/mytools".into(), "/opt/x".into(), "relative".into()]),
+        ..GuardConfig::default()
+    };
+    let (exec, backend) =
+        recording_executor(&fx, config, FixedPrompter::new(PromptAnswer::Deny), 0);
+    let resp = exec.handle(1, sandboxed_exec(&fx, "true")).await;
+    assert_eq!(
+        stderr_of(&resp),
+        "boom",
+        "no note when the command succeeded"
+    );
+    let log = lock(&backend.log);
+    let conf = log[0]
+        .as_ref()
+        .expect("allow-without-prompt must be confined");
+    assert_eq!(conf.home.as_deref(), Some(home.as_path()));
+    // `~/` expanded, relative dropped, an extra root that is the worktree is not read-only,
+    // any other extra root is.
+    assert_eq!(
+        conf.read_only,
+        vec![home.join("mytools"), PathBuf::from("/opt/x"), extra_root]
+    );
+}
+
+#[tokio::test]
+async fn default_sandbox_read_list_applies_when_the_key_is_absent() {
+    let fx = fx();
+    let home = PathBuf::from(&info(&fx, true).home);
+    let (exec, backend) = recording_executor(
+        &fx,
+        GuardConfig::default(),
+        FixedPrompter::new(PromptAnswer::Deny),
+        0,
+    );
+    exec.handle(1, sandboxed_exec(&fx, "true")).await;
+    let log = lock(&backend.log);
+    let conf = log[0].as_ref().unwrap();
+    assert_eq!(
+        conf.read_only.len(),
+        crate::guard::DEFAULT_SANDBOX_READ.len()
+    );
+    assert!(conf.read_only.contains(&home.join(".cargo")));
+    assert!(conf.read_only.contains(&home.join(".cache/uv")));
+
+    // An explicit empty list means nothing extra.
+    let (exec, backend) = recording_executor(
+        &fx,
+        GuardConfig {
+            sandbox_read: Some(vec![]),
+            ..GuardConfig::default()
+        },
+        FixedPrompter::new(PromptAnswer::Deny),
+        0,
+    );
+    exec.handle(1, sandboxed_exec(&fx, "true")).await;
+    assert!(lock(&backend.log)[0].as_ref().unwrap().read_only.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_confined_command_gets_one_explanatory_stderr_line() {
+    let fx = fx();
+    let (exec, _) = recording_executor(
+        &fx,
+        GuardConfig::default(),
+        FixedPrompter::new(PromptAnswer::Deny),
+        3,
+    );
+    let resp = exec.handle(1, sandboxed_exec(&fx, "false")).await;
+    let err = stderr_of(&resp);
+    assert!(err.starts_with("boom\n[golem] this command ran with your home directory hidden"));
+    assert!(err.contains("sandbox_read in guard.toml"));
+    assert_eq!(err.lines().count(), 2);
+    assert!(err.len() < 300);
+}
+
+#[tokio::test]
+async fn commands_the_user_accepted_run_as_requested_and_unconfined() {
+    let fx = fx();
+    let host_full = |fx: &Fx, cmd: &str, approval: Option<&str>| {
+        let mut req = exec_req(
+            &fx.ws.to_string_lossy(),
+            cmd,
+            SandboxProfile::HostFull,
+            SandboxOpts::default(),
+        );
+        if let EffectRequest::Exec { approval: a, .. } = &mut req {
+            *a = approval.map(str::to_string);
+        }
+        req
+    };
+
+    // Approval match.
+    let (exec, backend) = recording_executor(
+        &fx,
+        GuardConfig::default(),
+        FixedPrompter::new(PromptAnswer::Deny),
+        1,
+    );
+    exec.remember_approval("apr-1", ActionCategory::HostShell, "make deploy");
+    let resp = exec
+        .handle(1, host_full(&fx, "make deploy", Some("apr-1")))
+        .await;
+    assert_eq!(stderr_of(&resp), "boom", "no note for unconfined commands");
+    assert_eq!(*lock(&backend.log), vec![None]);
+
+    // Answered Ask.
+    let (exec, backend) = recording_executor(
+        &fx,
+        GuardConfig::default(),
+        FixedPrompter::new(PromptAnswer::Allow),
+        1,
+    );
+    exec.handle(1, host_full(&fx, "make deploy", None)).await;
+    assert_eq!(*lock(&backend.log), vec![None]);
+
+    // Always rule.
+    let argv = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "make deploy".to_string(),
+    ];
+    let (exec, backend) = recording_executor(
+        &fx,
+        GuardConfig {
+            always: vec![AlwaysRule::for_argv(&fx.ws.to_string_lossy(), &argv)],
+            ..GuardConfig::default()
+        },
+        FixedPrompter::new(PromptAnswer::Deny),
+        1,
+    );
+    exec.handle(1, host_full(&fx, "make deploy", None)).await;
+    // Trust mode.
+    let (exec2, backend2) =
+        recording_executor(&fx, trust(), FixedPrompter::new(PromptAnswer::Deny), 1);
+    exec2.handle(1, sandboxed_exec(&fx, "make deploy")).await;
+    assert_eq!(*lock(&backend.log), vec![None]);
+    assert_eq!(*lock(&backend2.log), vec![None]);
+}
+
+// ---- real bwrap ------------------------------------------------------------
+
+struct Jail {
+    fx: Fx,
+    home: PathBuf,
+    exec: Arc<Executor>,
+}
+
+/// An executor over a real host whose HostInfo points at a temp HOME (never the real one).
+/// `None` when bwrap cannot run here.
+fn jail(sandbox_read: Vec<String>) -> Option<Jail> {
+    let fx = fx();
+    let host = Host::probe(&fx.ws);
+    if !host.info().sandbox.bwrap_available {
+        eprintln!("skipping: bwrap is not available here");
+        return None;
+    }
+    let mut hi = host.info().clone();
+    let home = fx.ws.parent().unwrap().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    hi.home = home.to_string_lossy().into_owned();
+    let exec = Executor::new(
+        Arc::new(host),
+        hi,
+        GuardConfig {
+            sandbox_read: Some(sandbox_read),
+            ..GuardConfig::default()
+        },
+        None,
+        fx.cfg_dir.clone(),
+        Arc::new(NoTerminal),
+        Arc::new(FsResolver),
+    );
+    Some(Jail {
+        fx,
+        home,
+        exec: Arc::new(exec),
+    })
+}
+
+async fn run_in(j: &Jail, req: EffectRequest) -> (Option<i32>, String, String) {
+    match j.exec.handle(1, req).await {
+        EffectResponse::Exec {
+            exit_code,
+            stdout,
+            stderr,
+            ..
+        } => (
+            exit_code,
+            String::from_utf8_lossy(&stdout.to_bytes().unwrap()).into_owned(),
+            String::from_utf8_lossy(&stderr.to_bytes().unwrap()).into_owned(),
+        ),
+        other => panic!("unexpected response {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn unprompted_command_cannot_read_home_but_works_in_the_workspace() {
+    let tools = "tools";
+    let Some(j) = jail(vec![format!("~/{tools}")]) else {
+        return;
+    };
+    let h = &j.home;
+    std::fs::write(h.join("secret.txt"), "TOP-SECRET-HOME").unwrap();
+    std::fs::create_dir_all(h.join(tools)).unwrap();
+    std::fs::write(h.join(tools).join("tool.txt"), "TOOL-DATA").unwrap();
+    std::fs::create_dir_all(h.join(".ssh")).unwrap();
+    std::fs::write(h.join(".ssh/id"), "SSH-KEY").unwrap();
+    std::fs::write(j.fx.ws.join("in.txt"), "WS-DATA").unwrap();
+    let hs = h.to_string_lossy();
+
+    // The secret in home is invisible, and says so on stderr.
+    let cmd = format!("ls {hs}; cat {hs}/secret.txt; cat {hs}/.ssh/id");
+    let (code, out, err) = run_in(&j, sandboxed_exec(&j.fx, &cmd)).await;
+    assert!(
+        !out.contains("TOP-SECRET-HOME") && !err.contains("TOP-SECRET-HOME"),
+        "{out}{err}"
+    );
+    assert!(!out.contains("SSH-KEY") && !err.contains("SSH-KEY"));
+    assert!(!out.contains("secret.txt"), "home must look empty: {out}");
+    assert_ne!(code, Some(0));
+    assert!(err.contains("home directory hidden"), "{err}");
+
+    // The workspace is readable and writable; writes land on the real disk.
+    let cmd = "cat in.txt && echo NEW > out.txt";
+    let (code, out, err) = run_in(&j, sandboxed_exec(&j.fx, cmd)).await;
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "WS-DATA");
+    assert!(!err.contains("[golem]"), "no note on success: {err}");
+    assert_eq!(
+        std::fs::read_to_string(j.fx.ws.join("out.txt")).unwrap(),
+        "NEW\n"
+    );
+
+    // A sandbox_read path is readable but not writable.
+    let cmd = format!("cat {hs}/{tools}/tool.txt; echo x > {hs}/{tools}/new.txt");
+    let (code, out, _) = run_in(&j, sandboxed_exec(&j.fx, &cmd)).await;
+    assert!(out.contains("TOOL-DATA"), "{out}");
+    assert_ne!(code, Some(0), "write to a read-only path must fail");
+    assert!(!h.join(tools).join("new.txt").exists());
+
+    // Other users' homes are gone: /home is empty inside (the temp HOME is not under /home).
+    let (_, out, _) = run_in(&j, sandboxed_exec(&j.fx, "ls -A /home | wc -l")).await;
+    assert_eq!(out.trim(), "0", "/home must be an empty tmpfs");
+
+    // Still no network.
+    // (/proc/net/dev reflects the sandbox's own network namespace.)
+    let cmd = "tail -n +3 /proc/net/dev | grep -v '^ *lo:' | wc -l";
+    let (_, out, _) = run_in(&j, sandboxed_exec(&j.fx, cmd)).await;
+    assert_eq!(out.trim(), "0", "network interfaces visible: {out}");
+}
+
+#[tokio::test]
+async fn a_credential_path_in_sandbox_read_is_never_bound() {
+    let Some(j) = jail(vec![
+        "~/.ssh".into(),
+        "~/.aws/credentials".into(),
+        "~/.config".into(),
+    ]) else {
+        return;
+    };
+    let h = &j.home;
+    std::fs::create_dir_all(h.join(".ssh")).unwrap();
+    std::fs::write(h.join(".ssh/id"), "SSH-KEY").unwrap();
+    std::fs::create_dir_all(h.join(".aws")).unwrap();
+    std::fs::write(h.join(".aws/credentials"), "AWS-KEY").unwrap();
+    // A listed ancestor of a credential directory is bound, but the credential below it is not.
+    std::fs::create_dir_all(h.join(".config/gcloud")).unwrap();
+    std::fs::write(h.join(".config/gcloud/tok"), "GCLOUD-TOKEN").unwrap();
+    std::fs::write(h.join(".config/ok.txt"), "CONFIG-OK").unwrap();
+    // A symlink that leads into a credential path is resolved first and skipped as well.
+    std::os::unix::fs::symlink(h.join(".ssh"), h.join("sneaky")).unwrap();
+    let hs = h.to_string_lossy();
+    let cmd = format!(
+        "cat {hs}/.ssh/id {hs}/.aws/credentials {hs}/.config/gcloud/tok {hs}/sneaky/id; cat {hs}/.config/ok.txt"
+    );
+    let (_, out, err) = run_in(&j, sandboxed_exec(&j.fx, &cmd)).await;
+    for secret in ["SSH-KEY", "AWS-KEY", "GCLOUD-TOKEN"] {
+        assert!(
+            !out.contains(secret) && !err.contains(secret),
+            "{secret} leaked: {out}{err}"
+        );
+    }
+    assert!(
+        out.contains("CONFIG-OK"),
+        "the non-credential part is readable: {out}"
+    );
+
+    let mut spec_list = vec!["~/sneaky".to_string()];
+    spec_list.push("~/missing".into());
+    let j2 = jail(spec_list).unwrap();
+    std::fs::create_dir_all(j2.home.join(".ssh")).unwrap();
+    std::fs::write(j2.home.join(".ssh/id"), "SSH-KEY").unwrap();
+    std::os::unix::fs::symlink(j2.home.join(".ssh"), j2.home.join("sneaky")).unwrap();
+    let cmd = format!("cat {0}/sneaky/id {0}/.ssh/id", j2.home.display());
+    let (_, out, err) = run_in(&j2, sandboxed_exec(&j2.fx, &cmd)).await;
+    assert!(
+        !out.contains("SSH-KEY") && !err.contains("SSH-KEY"),
+        "{out}{err}"
+    );
+}
+
+#[tokio::test]
+async fn an_approved_command_is_not_confined() {
+    let Some(j) = jail(vec![]) else { return };
+    std::fs::write(j.home.join("secret.txt"), "TOP-SECRET-HOME").unwrap();
+    let cmd = format!("cat {}/secret.txt", j.home.display());
+    j.exec
+        .remember_approval("apr-1", ActionCategory::HostShell, &cmd);
+    let mut req = exec_req(
+        &j.fx.ws.to_string_lossy(),
+        &cmd,
+        SandboxProfile::HostFull,
+        SandboxOpts::default(),
+    );
+    if let EffectRequest::Exec { approval, .. } = &mut req {
+        *approval = Some("apr-1".into());
+    }
+    let (code, out, err) = run_in(&j, req).await;
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "TOP-SECRET-HOME");
 }
