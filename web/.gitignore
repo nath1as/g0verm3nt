@@ -1,0 +1,14 @@
+node_modules
+.svelte-kit
+.wrangler
+.output
+build
+dist
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+.env
+.env.*
+!.env.example
+*.pem
+*.log

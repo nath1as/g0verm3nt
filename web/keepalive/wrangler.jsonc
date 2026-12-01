@@ -1,0 +1,11 @@
+{
+	"$schema": "../node_modules/wrangler/config-schema.json",
+	"name": "xenosynthesis-keepalive",
+	"main": "index.ts",
+	"compatibility_date": "2026-11-01",
+	"triggers": { "crons": ["17 4 * * *"] },
+	"vars": {
+		// PLACEHOLDER: the owner fills this in. SUPABASE_SERVICE_ROLE_KEY is set with `wrangler secret put`.
+		"PUBLIC_SUPABASE_URL": "https://YOUR-PROJECT-REF.supabase.co"
+	}
+}

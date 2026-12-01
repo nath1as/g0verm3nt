@@ -1,0 +1,23 @@
+# Copy to .dev.vars (git-ignored) for local development. Never commit real values.
+# With none of the Supabase values set, `pnpm dev` still serves every page and /signin shows a
+# "not configured" message.
+
+# Supabase project (Settings -> API). The URL and anon key are public; the service-role key is a SECRET
+# and is used only in server code.
+PUBLIC_SUPABASE_URL=
+PUBLIC_SUPABASE_ANON_KEY=
+SUPABASE_SERVICE_ROLE_KEY=
+
+# Ed25519 signing key for golem access tokens. Run `pnpm gen:jwk` and paste the two lines it prints.
+JWT_PRIVATE_JWK=
+JWT_KID=
+# Optional, these are the defaults:
+# JWT_ISSUER=https://xenosynthesis.com
+# JWT_AUDIENCE=agd-gateway
+
+# Comma-separated addresses that may open /admin.
+ADMIN_EMAILS=
+
+# Optional: Turnstile site key. The bot check itself is enabled in the Supabase dashboard
+# (Auth -> Attack Protection -> CAPTCHA) and is left off in local development.
+PUBLIC_TURNSTILE_SITE_KEY=

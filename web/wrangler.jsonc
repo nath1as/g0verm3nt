@@ -1,0 +1,22 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "xenosynthesis-web",
+	"main": ".svelte-kit/cloudflare/_worker.js",
+	"compatibility_date": "2026-11-01",
+	"compatibility_flags": ["nodejs_compat"],
+	"assets": {
+		"binding": "ASSETS",
+		"directory": ".svelte-kit/cloudflare"
+	},
+	"vars": {
+		"JWT_ISSUER": "https://xenosynthesis.com",
+		"JWT_AUDIENCE": "agd-gateway",
+		// PLACEHOLDER: the owner fills these in (public values, not secrets). Secrets are set with
+		// `wrangler secret put` (SUPABASE_SERVICE_ROLE_KEY, JWT_PRIVATE_JWK) - see README.
+		"PUBLIC_SUPABASE_URL": "https://YOUR-PROJECT-REF.supabase.co",
+		"PUBLIC_SUPABASE_ANON_KEY": "REPLACE-WITH-ANON-KEY",
+		"JWT_KID": "REPLACE-WITH-KID",
+		"ADMIN_EMAILS": "",
+		"PUBLIC_TURNSTILE_SITE_KEY": ""
+	}
+}
