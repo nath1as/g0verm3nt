@@ -255,6 +255,9 @@ fn golden_ipc_response() {
                 provisional_buffer: "partial".into(),
                 status: status(),
                 latest_event_id: Some(11),
+                transcript: vec![],
+                partial_text: None,
+                partial_reasoning: None,
             }),
         ),
         (
@@ -281,6 +284,9 @@ fn golden_ipc_response() {
                     provisional_buffer: String::new(),
                     status: status(),
                     latest_event_id: Some(11),
+                    transcript: vec![],
+                    partial_text: None,
+                    partial_reasoning: None,
                 }),
             },
         ),
@@ -372,6 +378,14 @@ fn golden_turn_event_kind() {
         (
             "turn_finished_completed",
             TurnEventKind::TurnFinished { outcome: TurnOutcome::Completed },
+        ),
+        (
+            "user_message",
+            TurnEventKind::UserMessage {
+                text: "hello".into(),
+                source: "cron".into(),
+                queue_mode: SubmitQueueMode::FollowUp,
+            },
         ),
     ];
     for (name, value) in &cases {
@@ -559,4 +573,95 @@ fn provider_request_debug_and_golden_never_reveal_more_than_the_wire_carries() {
     assert!(debug.contains("<redacted>"), "{debug}");
     let pretty = format!("{req:#?}");
     assert!(!pretty.contains("sk-FAKE"), "{pretty}");
+}
+
+#[test]
+fn golden_transcript_items() {
+    use agd_proto::{NoticeKind, ToolStatus, TranscriptItem};
+    let notice = |name: &str, kind| (format!("notice_{name}"), TranscriptItem::Notice { kind, text: "text".into() });
+    let mut cases: Vec<(String, TranscriptItem)> = vec![
+        (
+            "user".into(),
+            TranscriptItem::User {
+                text: "hello".into(),
+                source: "cron".into(),
+                queue_mode: SubmitQueueMode::StartOrSteer,
+                ts_ms: 1_700_000_000_000,
+            },
+        ),
+        ("assistant".into(), TranscriptItem::Assistant { text: "hi there".into() }),
+        ("reasoning".into(), TranscriptItem::Reasoning { text: "hmm".into(), duration_ms: 4000 }),
+        (
+            "tool_running".into(),
+            TranscriptItem::Tool {
+                tool_call_id: "tc1".into(),
+                name: "bash".into(),
+                args_preview: Some("{\"command\":\"ls\"}".into()),
+                status: ToolStatus::Running,
+                summary: None,
+            },
+        ),
+        (
+            "tool_ok".into(),
+            TranscriptItem::Tool {
+                tool_call_id: "tc1".into(),
+                name: "bash".into(),
+                args_preview: None,
+                status: ToolStatus::Ok,
+                summary: Some("3 files".into()),
+            },
+        ),
+        (
+            "tool_error".into(),
+            TranscriptItem::Tool {
+                tool_call_id: "tc2".into(),
+                name: "bash".into(),
+                args_preview: None,
+                status: ToolStatus::Error,
+                summary: Some("not run".into()),
+            },
+        ),
+        (
+            "turn_end".into(),
+            TranscriptItem::TurnEnd {
+                outcome: TurnOutcome::Completed,
+                usage: usage(),
+                model: "anthropic:claude-sonnet".into(),
+                duration_ms: 3200,
+            },
+        ),
+    ];
+    cases.push(notice("stop_blocked", NoticeKind::StopBlocked));
+    cases.push(notice("steer", NoticeKind::Steer));
+    cases.push(notice("rebase", NoticeKind::Rebase));
+    cases.push(notice("model_changed", NoticeKind::ModelChanged));
+    cases.push(notice("attention", NoticeKind::Attention));
+    cases.push(notice("info", NoticeKind::Info));
+    cases.push(notice("error", NoticeKind::Error));
+    for (name, value) in &cases {
+        check(&format!("transcript_item.{name}"), value);
+    }
+}
+
+#[test]
+fn golden_stream_snapshot_with_transcript() {
+    use agd_proto::TranscriptItem;
+    let snap = IpcResponse::StreamSnapshot(StreamSnapshotData {
+        committed_lines: vec!["User: hi".into()],
+        provisional_buffer: "part".into(),
+        status: status(),
+        latest_event_id: Some(12),
+        transcript: vec![
+            TranscriptItem::User {
+                text: "hi".into(),
+                source: "user".into(),
+                queue_mode: SubmitQueueMode::StartOrSteer,
+                ts_ms: 1,
+            },
+            TranscriptItem::Assistant { text: "yo".into() },
+        ],
+        partial_text: Some("part".into()),
+        partial_reasoning: Some("thinking".into()),
+    });
+    check("ipc_response.stream_snapshot_transcript", &snap);
 }

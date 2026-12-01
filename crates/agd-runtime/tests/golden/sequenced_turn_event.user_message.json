@@ -1,0 +1,10 @@
+{
+  "event_id": 11,
+  "timestamp_ms": 1700000000123,
+  "kind": {
+    "type": "user_message",
+    "text": "hello",
+    "source": "cron",
+    "queue_mode": "follow_up"
+  }
+}

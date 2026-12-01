@@ -1598,6 +1598,9 @@ mod tests {
                         provisional_buffer: String::new(),
                         status: test_status(),
                         latest_event_id: self.state.events.latest_event_id(),
+                        transcript: vec![],
+                        partial_text: None,
+                        partial_reasoning: None,
                     })),
                     other => Err(IpcError::InvalidConfig(format!("unexpected {other:?}"))),
                 }
@@ -2090,6 +2093,9 @@ mod tests {
                             sleep_triggers: 0,
                         },
                         latest_event_id: Some(3),
+                        transcript: vec![],
+                        partial_text: None,
+                        partial_reasoning: None,
                     })),
                     IpcRequest::Shutdown => {
                         self.shutdown_called.store(true, Ordering::Release);

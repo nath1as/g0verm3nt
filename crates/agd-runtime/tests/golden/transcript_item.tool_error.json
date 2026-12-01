@@ -1,0 +1,7 @@
+{
+  "type": "tool",
+  "tool_call_id": "tc2",
+  "name": "bash",
+  "status": "error",
+  "summary": "not run"
+}

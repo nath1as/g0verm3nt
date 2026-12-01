@@ -1,0 +1,7 @@
+{
+  "type": "tool",
+  "tool_call_id": "tc1",
+  "name": "bash",
+  "status": "ok",
+  "summary": "3 files"
+}

@@ -315,6 +315,8 @@ fn apply_turn_event_to_tui(state: &mut TuiState, kind: TurnEventKind) {
             state.append_provisional_delta(&text);
         }
         TurnEventKind::ReasoningDelta { .. } => {}
+        // Not rendered by this TUI yet (a later rewrite consumes transcript.v1).
+        TurnEventKind::UserMessage { .. } => {}
         TurnEventKind::ToolCallStarted {
             tool_call_id,
             tool_name,
@@ -1192,6 +1194,9 @@ mod tests {
                 sleep_triggers: 0,
             },
             latest_event_id: Some(7),
+            transcript: vec![],
+            partial_text: None,
+            partial_reasoning: None,
         }
     }
 
@@ -1701,6 +1706,9 @@ mod tests {
             provisional_buffer: String::new(),
             status: sample_snapshot().status,
             latest_event_id: Some(50),
+            transcript: vec![],
+            partial_text: None,
+            partial_reasoning: None,
         };
         let (client, sent) = subscribed_client(vec![
             subscribed(1, None),

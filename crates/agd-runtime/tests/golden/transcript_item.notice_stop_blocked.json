@@ -1,0 +1,5 @@
+{
+  "type": "notice",
+  "kind": "stop_blocked",
+  "text": "text"
+}

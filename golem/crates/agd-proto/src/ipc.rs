@@ -108,6 +108,86 @@ pub struct StreamSnapshotData {
     pub status: DaemonStatusSnapshot,
     #[serde(default)]
     pub latest_event_id: Option<u64>,
+    /// Structured transcript, most recent [`MAX_TRANSCRIPT_ITEMS`] items (needs `transcript.v1`).
+    /// Absent on the wire when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transcript: Vec<TranscriptItem>,
+    /// Assistant text of the turn in progress, not yet committed as an `Assistant` item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_text: Option<String>,
+    /// Reasoning text of the turn in progress, not yet committed as a `Reasoning` item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_reasoning: Option<String>,
+}
+
+/// Capability string for the structured transcript (`TranscriptItem`, `UserMessage`).
+pub const CAPABILITY_TRANSCRIPT_V1: &str = "transcript.v1";
+
+/// Number of transcript items the daemon keeps and sends in a snapshot.
+pub const MAX_TRANSCRIPT_ITEMS: usize = 2_000;
+
+/// State of a [`TranscriptItem::Tool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolStatus {
+    Running,
+    Ok,
+    Error,
+}
+
+/// Kind of a [`TranscriptItem::Notice`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeKind {
+    StopBlocked,
+    Steer,
+    Rebase,
+    ModelChanged,
+    Attention,
+    Info,
+    Error,
+}
+
+/// One structured entry of the conversation transcript (see `docs/specs/GOLEM-UX.md` section 5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TranscriptItem {
+    User {
+        text: String,
+        /// `user` for the interactive user, else the source tag (for example `cron`).
+        source: String,
+        queue_mode: SubmitQueueMode,
+        ts_ms: u64,
+    },
+    Assistant {
+        text: String,
+    },
+    Reasoning {
+        text: String,
+        duration_ms: u64,
+    },
+    /// Created `running`, updated in place (same position) when the call finishes.
+    Tool {
+        tool_call_id: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        args_preview: Option<String>,
+        status: ToolStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+    Notice {
+        kind: NoticeKind,
+        text: String,
+    },
+    TurnEnd {
+        outcome: TurnOutcome,
+        /// Usage accumulated over all LLM calls of the turn.
+        usage: UsageReport,
+        /// Model of the turn's last LLM call (empty when none was reported).
+        model: String,
+        duration_ms: u64,
+    },
 }
 
 /// Wire protocol version spoken by this build.
@@ -417,6 +497,13 @@ pub enum TurnEventKind {
     /// A context rebase happened at the start of a turn; `trigger` is the trigger's name.
     RebasePerformed {
         trigger: String,
+    },
+    /// The daemon took a prompt into a turn (also one submitted by another connection or a
+    /// schedule). `source` is `user` for the interactive user, else the source tag.
+    UserMessage {
+        text: String,
+        source: String,
+        queue_mode: SubmitQueueMode,
     },
     /// Pushed only to a subscriber that fell behind; never stored in the ring.
     Gap {

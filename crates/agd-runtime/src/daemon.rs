@@ -54,6 +54,7 @@ use crate::ipc::{
     IpcRequest, IpcResponse, IpcServerConfig, IpcShardSummary, StreamSnapshotData,
     SubmitQueueMode, TurnEventKind, UnixIpcServer,
 };
+use agd_proto::{MAX_TRANSCRIPT_ITEMS, NoticeKind, ToolStatus, TranscriptItem, UsageReport};
 use crate::m5::{ConsolidationConfig, M5ToolSuite, consolidate_on_sleep};
 use crate::mcp::{McpClient, McpConfig, discover_and_verify_any};
 use crate::orchestration_tools::OrchestrationToolSuite;
@@ -432,6 +433,7 @@ pub fn default_daemon_policy(bwrap_available: bool) -> PolicyConfig {
 #[derive(Debug, Clone)]
 struct QueuedTurn {
     source: InputSource,
+    queue_mode: SubmitQueueMode,
     user_text: String,
     model_alias: Option<String>,
 }
@@ -445,19 +447,41 @@ struct TurnMailbox {
 #[derive(Debug, Default)]
 struct LiveStreamInner {
     committed_lines: Vec<String>,
+    /// Assistant text of the turn in progress (also `partial_text` of the snapshot).
     provisional_buffer: String,
     latest_event_id: Option<u64>,
+    /// Structured transcript, bounded to `MAX_TRANSCRIPT_ITEMS`.
+    items: Vec<TranscriptItem>,
+    /// Reasoning of the turn in progress and the event times of its first and last delta.
+    partial_reasoning: String,
+    reasoning_first_ms: u64,
+    reasoning_last_ms: u64,
+    /// Per-turn accumulators for the `TurnEnd` item.
+    turn_started_ms: Option<u64>,
+    turn_usage: UsageReport,
+    turn_model: String,
 }
 
 /// Synchronized live display stream + sequenced event recorder (`TurnEventRingBuffer`).
 #[derive(Debug)]
 struct LiveStreamTracker {
     max_committed_lines: usize,
+    redactor: SecretRedactor,
     inner: Mutex<LiveStreamInner>,
 }
 
 impl LiveStreamTracker {
-    fn new(max_committed_lines: usize, initial_lines: Vec<String>) -> Self {
+    fn new(
+        max_committed_lines: usize,
+        initial_lines: Vec<String>,
+        initial_items: Vec<TranscriptItem>,
+        redactor: SecretRedactor,
+    ) -> Self {
+        let mut items = initial_items;
+        if items.len() > MAX_TRANSCRIPT_ITEMS {
+            let excess = items.len() - MAX_TRANSCRIPT_ITEMS;
+            items.drain(..excess);
+        }
         let mut lines = initial_lines;
         if lines.len() > max_committed_lines {
             let excess = lines.len() - max_committed_lines;
@@ -465,10 +489,13 @@ impl LiveStreamTracker {
         }
         Self {
             max_committed_lines,
+            redactor,
             inner: Mutex::new(LiveStreamInner {
                 committed_lines: lines,
                 provisional_buffer: String::new(),
                 latest_event_id: None,
+                items,
+                ..LiveStreamInner::default()
             }),
         }
     }
@@ -481,27 +508,71 @@ impl LiveStreamTracker {
         }
     }
 
+    fn push_item_locked(&self, inner: &mut LiveStreamInner, item: TranscriptItem) {
+        inner.items.push(item);
+        if inner.items.len() > MAX_TRANSCRIPT_ITEMS {
+            let excess = inner.items.len() - MAX_TRANSCRIPT_ITEMS;
+            inner.items.drain(..excess);
+        }
+    }
+
+    fn push_notice_locked(&self, inner: &mut LiveStreamInner, kind: NoticeKind, text: &str) {
+        let text = self.redactor.redact(text).text;
+        self.push_item_locked(inner, TranscriptItem::Notice { kind, text });
+    }
+
+    /// Commit the reasoning of the turn in progress as one `Reasoning` item.
+    fn commit_reasoning_locked(&self, inner: &mut LiveStreamInner) {
+        if inner.partial_reasoning.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut inner.partial_reasoning);
+        let duration_ms = inner.reasoning_last_ms.saturating_sub(inner.reasoning_first_ms);
+        let text = self.redactor.redact(&text).text;
+        self.push_item_locked(inner, TranscriptItem::Reasoning { text, duration_ms });
+    }
+
     fn flush_provisional_locked(&self, inner: &mut LiveStreamInner) {
+        self.commit_reasoning_locked(inner);
         if inner.provisional_buffer.is_empty() {
             return;
         }
         let text = std::mem::take(&mut inner.provisional_buffer);
+        let redacted = self.redactor.redact(&text).text;
+        self.push_item_locked(inner, TranscriptItem::Assistant { text: redacted });
         for line in text.split('\n') {
             self.push_committed_line_locked(inner, line.to_string());
         }
     }
 
-    fn push_user_line(&self, text: &str) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        self.flush_provisional_locked(&mut inner);
+    /// Commit a prompt taken into a turn: lines (as before) and a `User` item.
+    fn push_user_locked(
+        &self,
+        inner: &mut LiveStreamInner,
+        text: &str,
+        source: &str,
+        queue_mode: SubmitQueueMode,
+        ts_ms: u64,
+    ) {
+        self.flush_provisional_locked(inner);
         for (idx, line) in text.split('\n').enumerate() {
             let formatted = if idx == 0 {
                 format!("User: {line}")
             } else {
                 format!("  {line}")
             };
-            self.push_committed_line_locked(&mut inner, formatted);
+            self.push_committed_line_locked(inner, formatted);
         }
+        let text = self.redactor.redact(text).text;
+        self.push_item_locked(
+            inner,
+            TranscriptItem::User {
+                text,
+                source: source.to_string(),
+                queue_mode,
+                ts_ms,
+            },
+        );
     }
 
     fn record_event(
@@ -514,25 +585,70 @@ impl LiveStreamTracker {
         inner.latest_event_id = Some(ev.event_id);
 
         match &ev.kind {
-            // Pure telemetry: nothing is rendered into the committed transcript.
-            TurnEventKind::TurnStarted { .. }
-            | TurnEventKind::ReasoningDelta { .. }
-            | TurnEventKind::Usage { .. }
-            | TurnEventKind::StatusChanged { .. }
+            // Pure telemetry: nothing is rendered into the committed lines.
+            TurnEventKind::StatusChanged { .. }
             | TurnEventKind::ApprovalRequested { .. }
             | TurnEventKind::ApprovalResolved { .. }
-            | TurnEventKind::ModelChanged { .. }
-            | TurnEventKind::RebasePerformed { .. }
             | TurnEventKind::Gap { .. } => {}
+            TurnEventKind::TurnStarted { .. } => {
+                inner.turn_started_ms.get_or_insert(ev.timestamp_ms);
+            }
+            TurnEventKind::UserMessage {
+                text,
+                source,
+                queue_mode,
+            } => {
+                inner.turn_started_ms = Some(ev.timestamp_ms);
+                inner.turn_usage = UsageReport::default();
+                inner.turn_model.clear();
+                self.push_user_locked(&mut inner, text, source, *queue_mode, ev.timestamp_ms);
+            }
+            TurnEventKind::ReasoningDelta { text } => {
+                if inner.partial_reasoning.is_empty() {
+                    inner.reasoning_first_ms = ev.timestamp_ms;
+                }
+                inner.reasoning_last_ms = ev.timestamp_ms;
+                inner.partial_reasoning.push_str(text);
+            }
+            TurnEventKind::Usage { model, usage } => {
+                inner.turn_usage.accumulate(usage);
+                inner.turn_model = model.clone();
+            }
+            TurnEventKind::ModelChanged { model } => {
+                self.push_notice_locked(
+                    &mut inner,
+                    NoticeKind::ModelChanged,
+                    &format!("model changed to {model}"),
+                );
+            }
+            TurnEventKind::RebasePerformed { trigger } => {
+                self.push_notice_locked(
+                    &mut inner,
+                    NoticeKind::Rebase,
+                    &format!("context rebased ({trigger})"),
+                );
+            }
             TurnEventKind::TextDelta { text } => {
+                // Reasoning precedes the answer text: it is complete once text starts.
+                self.commit_reasoning_locked(&mut inner);
                 inner.provisional_buffer.push_str(text);
             }
             TurnEventKind::ToolCallStarted {
                 tool_call_id,
                 tool_name,
-                ..
+                args_preview,
             } => {
                 self.flush_provisional_locked(&mut inner);
+                self.push_item_locked(
+                    &mut inner,
+                    TranscriptItem::Tool {
+                        tool_call_id: tool_call_id.clone(),
+                        name: tool_name.clone(),
+                        args_preview: args_preview.clone(),
+                        status: ToolStatus::Running,
+                        summary: None,
+                    },
+                );
                 self.push_committed_line_locked(
                     &mut inner,
                     format!("[tool] {tool_name} ({tool_call_id})"),
@@ -541,8 +657,25 @@ impl LiveStreamTracker {
             TurnEventKind::ToolCallFinished {
                 tool_call_id,
                 is_error,
-                ..
+                summary,
             } => {
+                let found = inner.items.iter_mut().rev().find_map(|item| match item {
+                    TranscriptItem::Tool {
+                        tool_call_id: id,
+                        status,
+                        summary,
+                        ..
+                    } if id == tool_call_id => Some((status, summary)),
+                    _ => None,
+                });
+                if let Some((status, item_summary)) = found {
+                    *status = if *is_error {
+                        ToolStatus::Error
+                    } else {
+                        ToolStatus::Ok
+                    };
+                    *item_summary = summary.clone();
+                }
                 if *is_error {
                     self.push_committed_line_locked(
                         &mut inner,
@@ -555,6 +688,12 @@ impl LiveStreamTracker {
                 retry_count,
             } => {
                 inner.provisional_buffer.clear();
+                self.commit_reasoning_locked(&mut inner);
+                self.push_notice_locked(
+                    &mut inner,
+                    NoticeKind::StopBlocked,
+                    &format!("stop blocked: {reason}"),
+                );
                 self.push_committed_line_locked(
                     &mut inner,
                     format!("[stop_blocked #{retry_count}] {reason}"),
@@ -562,13 +701,34 @@ impl LiveStreamTracker {
             }
             TurnEventKind::SteerInjected { message } => {
                 self.flush_provisional_locked(&mut inner);
+                self.push_notice_locked(&mut inner, NoticeKind::Steer, message);
                 self.push_committed_line_locked(&mut inner, format!("[steer] {message}"));
             }
             TurnEventKind::AttentionUpdate { lane, summary } => {
+                self.push_notice_locked(&mut inner, NoticeKind::Attention, summary);
                 self.push_committed_line_locked(&mut inner, format!("[{lane:?}] {summary}"));
             }
             TurnEventKind::TurnFinished { outcome } => {
                 self.flush_provisional_locked(&mut inner);
+                // Calls that never reported a finish (skipped) must not stay running.
+                for item in inner.items.iter_mut().rev() {
+                    if let TranscriptItem::Tool {
+                        status, summary, ..
+                    } = item
+                        && *status == ToolStatus::Running
+                    {
+                        *status = ToolStatus::Error;
+                        *summary = Some("not run".to_string());
+                    }
+                }
+                let started = inner.turn_started_ms.take().unwrap_or(ev.timestamp_ms);
+                let end = TranscriptItem::TurnEnd {
+                    outcome: outcome.clone(),
+                    usage: std::mem::take(&mut inner.turn_usage),
+                    model: std::mem::take(&mut inner.turn_model),
+                    duration_ms: ev.timestamp_ms.saturating_sub(started),
+                };
+                self.push_item_locked(&mut inner, end);
                 if !matches!(outcome, TurnOutcome::Completed) {
                     self.push_committed_line_locked(&mut inner, format!("[turn] {outcome:?}"));
                 }
@@ -594,6 +754,8 @@ impl LiveStreamTracker {
             for line in final_text.split('\n') {
                 self.push_committed_line_locked(&mut inner, line.to_string());
             }
+            let text = self.redactor.redact(final_text).text;
+            self.push_item_locked(&mut inner, TranscriptItem::Assistant { text });
         }
     }
 
@@ -602,13 +764,21 @@ impl LiveStreamTracker {
         inner.provisional_buffer.clear();
     }
 
-    fn snapshot(&self) -> (Vec<String>, String, Option<u64>) {
+    /// Fill the stream part of a snapshot; `status` is supplied by the caller.
+    fn snapshot_with_status(&self, status: DaemonStatusSnapshot) -> StreamSnapshotData {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            inner.committed_lines.clone(),
-            inner.provisional_buffer.clone(),
-            inner.latest_event_id,
-        )
+        let partial = |s: &str| {
+            (!s.is_empty()).then(|| self.redactor.redact(s).text)
+        };
+        StreamSnapshotData {
+            committed_lines: inner.committed_lines.clone(),
+            provisional_buffer: inner.provisional_buffer.clone(),
+            status,
+            latest_event_id: inner.latest_event_id,
+            transcript: inner.items.clone(),
+            partial_text: partial(&inner.provisional_buffer),
+            partial_reasoning: partial(&inner.partial_reasoning),
+        }
     }
 }
 
@@ -931,6 +1101,7 @@ impl DaemonControlHandler {
                         } else {
                             mb.prompts.push_back(QueuedTurn {
                                 source: parse_input_source(&source),
+                                queue_mode: mode,
                                 user_text: message,
                                 model_alias,
                             });
@@ -1165,17 +1336,12 @@ impl DaemonControlHandler {
                 }
             }
             IpcRequest::StreamSnapshot => {
-                let (committed_lines, provisional_buffer, latest_event_id) =
-                    self.live_stream.snapshot();
                 let status = self
                     .build_status()
                     .map_err(|e| ("status_error".into(), e.to_string()))?;
-                Ok(IpcResponse::StreamSnapshot(StreamSnapshotData {
-                    committed_lines,
-                    provisional_buffer,
-                    status,
-                    latest_event_id,
-                }))
+                Ok(IpcResponse::StreamSnapshot(
+                    self.live_stream.snapshot_with_status(status),
+                ))
             }
             IpcRequest::Shutdown => {
                 let _ = self.shutdown_tx.send(true);
@@ -1313,6 +1479,16 @@ impl ControlHandler for DaemonControlHandler {
     }
 }
 
+/// Source tag shown with a user message: `user` for the interactive user.
+fn input_source_tag(source: &InputSource) -> String {
+    match source {
+        InputSource::InteractiveUser => "user".to_string(),
+        InputSource::ExternalEvent { tag } => tag.clone(),
+        InputSource::Intention { id } => format!("intention:{id}"),
+        InputSource::HookRetry => "hook_retry".to_string(),
+    }
+}
+
 fn parse_input_source(source: &str) -> InputSource {
     let trimmed = source.trim();
     if trimmed.is_empty()
@@ -1424,6 +1600,63 @@ fn exchanges_to_display_lines(exchanges: &[StreamExchange]) -> Vec<String> {
         }
     }
     lines
+}
+
+/// Rebuild structured items from persisted exchanges after a restart. Recoverable: user
+/// message (source tag, timestamp; queue mode is not stored and reads `start_or_steer`),
+/// assistant text, tool calls with their result status and summary, and a notice for a turn that
+/// did not complete. Not recoverable: reasoning (stored only as provider blobs), per-turn usage,
+/// model and duration (so no `TurnEnd` items), and notices for rebase/model change/attention.
+fn exchanges_to_transcript_items(
+    exchanges: &[StreamExchange],
+    redactor: &SecretRedactor,
+) -> Vec<TranscriptItem> {
+    let mut items = Vec::new();
+    for ex in exchanges {
+        items.push(TranscriptItem::User {
+            text: redactor.redact(&ex.user_text).text,
+            source: input_source_tag(&ex.source),
+            queue_mode: SubmitQueueMode::StartOrSteer,
+            ts_ms: ex.timestamp_ms,
+        });
+        for step in &ex.steps {
+            for block in &step.blocks {
+                match block {
+                    ContentBlock::Text { text } => items.push(TranscriptItem::Assistant {
+                        text: redactor.redact(text).text,
+                    }),
+                    ContentBlock::ToolUse(call) => {
+                        let result = step
+                            .tool_results
+                            .iter()
+                            .find(|r| r.tool_call_id == call.id);
+                        items.push(TranscriptItem::Tool {
+                            tool_call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            args_preview: redacted_preview(redactor, &call.arguments.to_string()),
+                            status: match result {
+                                Some(r) if r.is_error => ToolStatus::Error,
+                                Some(_) => ToolStatus::Ok,
+                                None => ToolStatus::Error,
+                            },
+                            summary: match result {
+                                Some(r) => redacted_preview(redactor, &r.content),
+                                None => Some("not run".to_string()),
+                            },
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !matches!(ex.outcome, TurnOutcome::Completed) {
+            items.push(TranscriptItem::Notice {
+                kind: NoticeKind::Info,
+                text: format!("turn {:?}", ex.outcome),
+            });
+        }
+    }
+    items
 }
 
 /// Startup warnings (no key values): config problems plus the model the daemon fell back to.
@@ -1657,6 +1890,7 @@ async fn run_continuum_loop(mut res: TurnLoopResources) {
                 res.ipc_state.set_continuum_idle(false);
                 Some(QueuedTurn {
                     source: InputSource::InteractiveUser,
+                    queue_mode: SubmitQueueMode::FollowUp,
                     user_text: follow_up,
                     model_alias: None,
                 })
@@ -1665,6 +1899,7 @@ async fn run_continuum_loop(mut res: TurnLoopResources) {
                 res.ipc_state.set_continuum_idle(false);
                 Some(QueuedTurn {
                     source: InputSource::InteractiveUser,
+                    queue_mode: SubmitQueueMode::Steer,
                     user_text: steer,
                     model_alias: None,
                 })
@@ -1995,7 +2230,14 @@ async fn execute_queued_turn(
         }
     }
 
-    res.live_stream.push_user_line(&turn.user_text);
+    res.live_stream.record_event(
+        &res.ipc_state.events,
+        TurnEventKind::UserMessage {
+            text: turn.user_text.clone(),
+            source: input_source_tag(&turn.source),
+            queue_mode: turn.queue_mode,
+        },
+    );
 
     let mirror_path = res.mirror.active_epoch_path();
     let hook_ctx = HookContext::new(&res.continuum_id)
@@ -2501,6 +2743,7 @@ impl DaemonHost {
         let existing_exchanges = load_sorted_stream_exchanges(&backend)?;
         let mirror_path = mirror.recover_and_sync(&existing_exchanges, &cfg.continuum_id)?;
         let initial_lines = exchanges_to_display_lines(&existing_exchanges);
+        let initial_items = exchanges_to_transcript_items(&existing_exchanges, &redactor);
 
         let mut scheduler_inner = IntentionScheduler::new();
         scheduler_inner.load_from_backend(&backend)?;
@@ -2512,6 +2755,7 @@ impl DaemonHost {
         }
         let mut capabilities = feature_capabilities(client_mode);
         capabilities.push(agd_proto::CAPABILITY_PROVIDERS.to_string());
+        capabilities.push(agd_proto::CAPABILITY_TRANSCRIPT_V1.to_string());
         ipc_state.set_feature_capabilities(capabilities);
         // No dedicated Continuum id exists yet: use the hex of the Continuum History id.
         ipc_state.set_continuum_id(
@@ -2524,6 +2768,8 @@ impl DaemonHost {
         let live_stream = Arc::new(LiveStreamTracker::new(
             DEFAULT_MAX_COMMITTED_LINES,
             initial_lines,
+            initial_items,
+            redactor.clone(),
         ));
         let wakeup_notify = Arc::new(Notify::new());
         let shared_diff_tracker = Arc::new(Mutex::new(TurnDiffTracker::new()));
@@ -3983,5 +4229,409 @@ mod tests {
         let parsed_mcp = McpConfig::from_toml(&raw_mcp).unwrap();
         assert!(parsed_mcp.servers.contains_key("remote_docs"));
         assert!(parsed_mcp.servers["remote_docs"].is_http());
+    }
+
+    // ---- structured transcript ----
+
+    const TSECRET: &str = "sk-ant-test-daemon-secret-123456";
+
+    fn live() -> (LiveStreamTracker, crate::ipc::TurnEventRingBuffer) {
+        (
+            LiveStreamTracker::new(
+                100,
+                Vec::new(),
+                Vec::new(),
+                SecretRedactor::new(&[TSECRET.to_string()]),
+            ),
+            crate::ipc::TurnEventRingBuffer::new(4096),
+        )
+    }
+
+    fn tstatus() -> DaemonStatusSnapshot {
+        DaemonStatusSnapshot {
+            continuum_idle: true,
+            active_model: "m".into(),
+            effective_taint: TaintLevel::TrustedUser,
+            kv_cache_hit_pct: 0.0,
+            total_billed_usd: 0.0,
+            total_usage: UsageReport::default(),
+            llm_calls: 0,
+            active_workers: 0,
+            pending_approvals: Vec::new(),
+            queued_steers: 0,
+            queued_follow_ups: 0,
+            shards: Vec::new(),
+            intentions_count: 0,
+            sleep_triggers: 0,
+        }
+    }
+
+    fn items(live: &LiveStreamTracker) -> Vec<TranscriptItem> {
+        live.inner.lock().unwrap().items.clone()
+    }
+
+    fn user_msg(text: &str) -> TurnEventKind {
+        TurnEventKind::UserMessage {
+            text: text.into(),
+            source: "user".into(),
+            queue_mode: SubmitQueueMode::StartOrSteer,
+        }
+    }
+
+    fn tool_started(id: &str) -> TurnEventKind {
+        TurnEventKind::ToolCallStarted {
+            tool_call_id: id.into(),
+            tool_name: "fs_read".into(),
+            args_preview: Some("{\"path\":\"a\"}".into()),
+        }
+    }
+
+    #[test]
+    fn transcript_item_kinds_and_tool_update_in_place() {
+        let (l, ev) = live();
+        l.record_event(&ev, TurnEventKind::TurnStarted { exchange_seq: 1 });
+        l.record_event(&ev, user_msg("hello\nworld"));
+        l.record_event(&ev, TurnEventKind::ReasoningDelta { text: "think ".into() });
+        l.record_event(&ev, TurnEventKind::ReasoningDelta { text: "more".into() });
+        l.record_event(&ev, TurnEventKind::TextDelta { text: "let me ".into() });
+        l.record_event(&ev, tool_started("t1"));
+        l.record_event(&ev, tool_started("t2"));
+        l.record_event(
+            &ev,
+            TurnEventKind::ToolCallFinished {
+                tool_call_id: "t1".into(),
+                is_error: false,
+                summary: Some("ok!".into()),
+            },
+        );
+        l.record_event(
+            &ev,
+            TurnEventKind::ToolCallFinished {
+                tool_call_id: "t2".into(),
+                is_error: true,
+                summary: Some("boom".into()),
+            },
+        );
+        l.record_event(&ev, TurnEventKind::RebasePerformed { trigger: "ttl".into() });
+        l.record_event(&ev, TurnEventKind::ModelChanged { model: "m2".into() });
+        l.record_event(
+            &ev,
+            TurnEventKind::AttentionUpdate {
+                lane: AttentionLane::Now,
+                summary: "look".into(),
+            },
+        );
+        l.record_event(&ev, TurnEventKind::SteerInjected { message: "go left".into() });
+        l.record_event(
+            &ev,
+            TurnEventKind::StopBlocked {
+                reason: "verify".into(),
+                retry_count: 1,
+            },
+        );
+        for n in [10u64, 5] {
+            l.record_event(
+                &ev,
+                TurnEventKind::Usage {
+                    model: "mod".into(),
+                    usage: UsageReport {
+                        input_tokens: n,
+                        output_tokens: 1,
+                        ..UsageReport::default()
+                    },
+                },
+            );
+        }
+        l.record_event(&ev, TurnEventKind::TextDelta { text: "done".into() });
+        l.record_event(&ev, TurnEventKind::TurnFinished { outcome: TurnOutcome::Completed });
+
+        let it = items(&l);
+        assert!(matches!(&it[0], TranscriptItem::User { text, source, queue_mode, .. }
+            if text == "hello\nworld" && source == "user" && *queue_mode == SubmitQueueMode::StartOrSteer));
+        assert!(matches!(&it[1], TranscriptItem::Reasoning { text, .. } if text == "think more"));
+        assert!(matches!(&it[2], TranscriptItem::Assistant { text } if text == "let me "));
+        assert!(matches!(&it[3], TranscriptItem::Tool { tool_call_id, status: ToolStatus::Ok, summary, .. }
+            if tool_call_id == "t1" && summary.as_deref() == Some("ok!")));
+        assert!(matches!(&it[4], TranscriptItem::Tool { tool_call_id, status: ToolStatus::Error, summary, .. }
+            if tool_call_id == "t2" && summary.as_deref() == Some("boom")));
+        let kinds: Vec<NoticeKind> = it
+            .iter()
+            .filter_map(|i| match i {
+                TranscriptItem::Notice { kind, .. } => Some(*kind),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                NoticeKind::Rebase,
+                NoticeKind::ModelChanged,
+                NoticeKind::Attention,
+                NoticeKind::Steer,
+                NoticeKind::StopBlocked
+            ]
+        );
+        match it.last().unwrap() {
+            TranscriptItem::TurnEnd { outcome, usage, model, .. } => {
+                assert_eq!(*outcome, TurnOutcome::Completed);
+                assert_eq!(usage.input_tokens, 15);
+                assert_eq!(usage.output_tokens, 2);
+                assert_eq!(model, "mod");
+            }
+            other => panic!("expected TurnEnd, got {other:?}"),
+        }
+        // "done" was committed before the TurnEnd.
+        assert!(matches!(&it[it.len() - 2], TranscriptItem::Assistant { text } if text == "done"));
+        // Lines unchanged by the items.
+        let lines = l.inner.lock().unwrap().committed_lines.clone();
+        assert_eq!(lines[0], "User: hello");
+        assert_eq!(lines[1], "  world");
+    }
+
+    #[test]
+    fn reasoning_duration_spans_first_to_last_delta() {
+        let (l, ev) = live();
+        l.record_event(&ev, TurnEventKind::ReasoningDelta { text: "a".into() });
+        std::thread::sleep(Duration::from_millis(30));
+        l.record_event(&ev, TurnEventKind::ReasoningDelta { text: "b".into() });
+        l.record_event(&ev, TurnEventKind::TextDelta { text: "x".into() });
+        match &items(&l)[0] {
+            TranscriptItem::Reasoning { duration_ms, .. } => assert!(*duration_ms >= 25),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn partial_text_and_reasoning_visible_then_committed() {
+        let (l, ev) = live();
+        let status = || tstatus();
+        l.record_event(&ev, user_msg("q"));
+        l.record_event(&ev, TurnEventKind::ReasoningDelta { text: "hmm".into() });
+        let s = l.snapshot_with_status(status());
+        assert_eq!(s.partial_reasoning.as_deref(), Some("hmm"));
+        assert_eq!(s.partial_text, None);
+        l.record_event(&ev, TurnEventKind::TextDelta { text: "par".into() });
+        l.record_event(&ev, TurnEventKind::TextDelta { text: "tial".into() });
+        let s = l.snapshot_with_status(status());
+        assert_eq!(s.partial_text.as_deref(), Some("partial"));
+        assert_eq!(s.partial_reasoning, None, "reasoning commits once text starts");
+        assert_eq!(s.transcript.len(), 2); // User, Reasoning
+        l.record_event(&ev, TurnEventKind::TurnFinished { outcome: TurnOutcome::Completed });
+        let s = l.snapshot_with_status(status());
+        assert_eq!(s.partial_text, None);
+        assert!(matches!(&s.transcript[2], TranscriptItem::Assistant { text } if text == "partial"));
+    }
+
+    #[test]
+    fn stop_blocked_discards_partial_text_like_the_lines() {
+        let (l, ev) = live();
+        l.record_event(&ev, TurnEventKind::TextDelta { text: "draft".into() });
+        l.record_event(
+            &ev,
+            TurnEventKind::StopBlocked {
+                reason: "r".into(),
+                retry_count: 1,
+            },
+        );
+        assert!(
+            !items(&l)
+                .iter()
+                .any(|i| matches!(i, TranscriptItem::Assistant { .. }))
+        );
+    }
+
+    #[test]
+    fn tools_left_running_are_closed_at_turn_end() {
+        let (l, ev) = live();
+        l.record_event(&ev, tool_started("t1"));
+        assert!(matches!(&items(&l)[0], TranscriptItem::Tool { status: ToolStatus::Running, .. }));
+        l.record_event(&ev, TurnEventKind::TurnFinished { outcome: TurnOutcome::Completed });
+        assert!(matches!(&items(&l)[0], TranscriptItem::Tool { status: ToolStatus::Error, summary, .. }
+            if summary.as_deref() == Some("not run")));
+    }
+
+    #[test]
+    fn transcript_is_bounded_to_the_most_recent_items() {
+        let (l, ev) = live();
+        for i in 0..(MAX_TRANSCRIPT_ITEMS + 50) {
+            l.record_event(&ev, user_msg(&format!("m{i}")));
+        }
+        let it = items(&l);
+        assert_eq!(it.len(), MAX_TRANSCRIPT_ITEMS);
+        assert!(matches!(&it[0], TranscriptItem::User { text, .. } if text == "m50"));
+    }
+
+    #[test]
+    fn items_redact_secrets_in_user_assistant_reasoning_and_snapshot_partials() {
+        let (l, ev) = live();
+        l.record_event(&ev, user_msg(&format!("use {TSECRET} now")));
+        l.record_event(&ev, TurnEventKind::ReasoningDelta { text: format!("key {TSECRET}") });
+        // Secret split across deltas is still caught: redaction happens on the whole text.
+        l.record_event(&ev, TurnEventKind::TextDelta { text: "sk-ant-test-dae".into() });
+        l.record_event(&ev, TurnEventKind::TextDelta { text: "mon-secret-123456".into() });
+        let s = l.snapshot_with_status(tstatus());
+        assert!(!serde_json::to_string(&s.partial_text).unwrap().contains("daemon-secret"));
+        l.record_event(&ev, TurnEventKind::TurnFinished { outcome: TurnOutcome::Completed });
+        let json = serde_json::to_string(&items(&l)).unwrap();
+        assert!(!json.contains("daemon-secret"), "leak: {json}");
+    }
+
+    #[test]
+    fn restart_rebuilds_items_from_exchanges() {
+        use agd_core::schema::{AssistantStep, ToolCall, ToolResult};
+        let model = ModelId {
+            provider: ProviderId::Anthropic,
+            model: "m".into(),
+        };
+        let ex = StreamExchange {
+            seq: 1,
+            source: InputSource::ExternalEvent { tag: "cron".into() },
+            user_text: format!("hi {TSECRET}"),
+            pre_turn_context: None,
+            images: vec![],
+            taint: TaintLevel::TrustedUser,
+            steps: vec![AssistantStep {
+                model,
+                blocks: vec![
+                    ContentBlock::ToolUse(ToolCall {
+                        id: "c1".into(),
+                        name: "fs_read".into(),
+                        arguments: json!({"path": "a"}),
+                    }),
+                    ContentBlock::ToolUse(ToolCall {
+                        id: "c2".into(),
+                        name: "fs_read".into(),
+                        arguments: json!({"path": "b"}),
+                    }),
+                    ContentBlock::Text { text: "answer".into() },
+                ],
+                tool_results: vec![ToolResult {
+                    tool_call_id: "c1".into(),
+                    content: "contents".into(),
+                    is_error: false,
+                    taint: TaintLevel::TrustedUser,
+                }],
+                post_tool_notices: vec![],
+            }],
+            outcome: TurnOutcome::BudgetExhausted,
+            timestamp_ms: 77,
+        };
+        let r = SecretRedactor::new(&[TSECRET.to_string()]);
+        let it = exchanges_to_transcript_items(&[ex], &r);
+        assert!(matches!(&it[0], TranscriptItem::User { source, ts_ms: 77, text, .. }
+            if source == "cron" && !text.contains("daemon-secret")));
+        assert!(matches!(&it[1], TranscriptItem::Tool { status: ToolStatus::Ok, summary, .. }
+            if summary.as_deref() == Some("contents")));
+        assert!(matches!(&it[2], TranscriptItem::Tool { status: ToolStatus::Error, .. }));
+        assert!(matches!(&it[3], TranscriptItem::Assistant { text } if text == "answer"));
+        assert!(matches!(&it[4], TranscriptItem::Notice { kind: NoticeKind::Info, .. }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn snapshot_transcript_after_turn_and_user_message_event_for_other_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("run/agathodaemond.sock");
+        let store_dir = dir.path().join("store");
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("note.txt"), "initial line\n").unwrap();
+
+        let transport = Arc::new(MockTransport::new());
+        transport.push_sse_chunks(sse_tool_call_chunks(
+            "tc_read_1",
+            "fs_read",
+            json!({"path": "note.txt"}),
+        ));
+        transport.push_sse_chunks(sse_text_chunks("read done"));
+        let cfg = DaemonHostConfig::new(&sock_path, &store_dir)
+            .with_workspace_root(&workspace)
+            .with_agd_config(anthropic_test_config())
+            .with_transport_override(transport.clone());
+        let daemon = DaemonHost::start(cfg).await.unwrap();
+        let mut client = crate::ipc::UnixIpcClient::connect_unix(
+            &sock_path,
+            crate::ipc::ClientInfo::new("test", "0"),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        let (collector, ready) = collect_events_until_turn_finished(&sock_path).await;
+        ready.await.unwrap();
+        client
+            .submit_prompt("cron", SubmitQueueMode::StartOrSteer, "read note.txt", None)
+            .await
+            .unwrap();
+        let events = collector.await.unwrap();
+        let um = events
+            .iter()
+            .position(|e| matches!(&e.kind, TurnEventKind::UserMessage { text, source, queue_mode }
+                if text == "read note.txt" && source == "cron" && *queue_mode == SubmitQueueMode::StartOrSteer))
+            .expect("subscriber must see UserMessage");
+        let started = events
+            .iter()
+            .position(|e| matches!(e.kind, TurnEventKind::ToolCallStarted { .. }))
+            .unwrap();
+        assert!(um < started);
+
+        let snap = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let s = client.stream_snapshot().await.unwrap();
+                if s.status.continuum_idle
+                    && s.transcript
+                        .iter()
+                        .any(|i| matches!(i, TranscriptItem::TurnEnd { .. }))
+                {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let tags: Vec<&str> = snap
+            .transcript
+            .iter()
+            .map(|i| match i {
+                TranscriptItem::User { .. } => "user",
+                TranscriptItem::Assistant { .. } => "assistant",
+                TranscriptItem::Reasoning { .. } => "reasoning",
+                TranscriptItem::Tool { status: ToolStatus::Ok, .. } => "tool_ok",
+                TranscriptItem::Tool { .. } => "tool_other",
+                TranscriptItem::Notice { .. } => "notice",
+                TranscriptItem::TurnEnd { .. } => "turn_end",
+            })
+            .filter(|t| *t != "reasoning" && *t != "notice")
+            .collect();
+        assert_eq!(tags, ["user", "tool_ok", "assistant", "turn_end"], "{:?}", snap.transcript);
+        assert!(matches!(&snap.transcript[0], TranscriptItem::User { source, .. } if source == "cron"));
+        assert!(snap.transcript.iter().any(
+            |i| matches!(i, TranscriptItem::Assistant { text } if text == "read done")
+        ));
+        match snap.transcript.last().unwrap() {
+            TranscriptItem::TurnEnd { usage, outcome, .. } => {
+                assert_eq!(*outcome, TurnOutcome::Completed);
+                assert!(usage.input_tokens > 0, "usage accumulated");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(snap.partial_text.is_none());
+        assert!(
+            snap.committed_lines.iter().any(|l| l.contains("read done")),
+            "legacy lines still present"
+        );
+        // Subscribed carries the transcript too.
+        let (mut sub, welcome) = crate::ipc::UnixIpcClient::connect_unix(
+            &sock_path,
+            crate::ipc::ClientInfo::new("sub2", "0"),
+        )
+        .await
+        .unwrap();
+        let _ = welcome;
+        let subscribed = sub.subscribe(None).await.unwrap();
+        assert!(!subscribed.snapshot.expect("snapshot").transcript.is_empty());
+
+        drop(client);
+        daemon.shutdown().await.unwrap();
     }
 }

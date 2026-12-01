@@ -1,0 +1,6 @@
+{
+  "type": "user_message",
+  "text": "hello",
+  "source": "cron",
+  "queue_mode": "follow_up"
+}

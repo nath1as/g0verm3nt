@@ -99,6 +99,9 @@ fn snapshot() -> StreamSnapshotData {
             sleep_triggers: 0,
         },
         latest_event_id: None,
+        transcript: vec![],
+        partial_text: None,
+        partial_reasoning: None,
     }
 }
 

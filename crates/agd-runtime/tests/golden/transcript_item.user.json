@@ -1,0 +1,7 @@
+{
+  "type": "user",
+  "text": "hello",
+  "source": "cron",
+  "queue_mode": "start_or_steer",
+  "ts_ms": 1700000000000
+}

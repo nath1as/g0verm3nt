@@ -1,0 +1,16 @@
+{
+  "type": "turn_end",
+  "outcome": {
+    "kind": "completed"
+  },
+  "usage": {
+    "input_tokens": 100,
+    "cached_input_tokens": 200,
+    "cache_write_tokens": 30,
+    "output_tokens": 40,
+    "reasoning_tokens": 5,
+    "latency_ms": 1234
+  },
+  "model": "anthropic:claude-sonnet",
+  "duration_ms": 3200
+}

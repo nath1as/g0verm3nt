@@ -85,6 +85,9 @@ pub enum Command {
     Deny(ApprovalActionArgs),
     /// Query Continuum status, mounted shards, taint, and cost telemetry.
     Status(StatusArgs),
+    /// Print the daemon's stream snapshot (structured transcript included) as JSON.
+    #[command(hide = true)]
+    Snapshot(SnapshotArgs),
     /// Gracefully shut down the running `agathodaemond` daemon.
     Shutdown(ShutdownArgs),
     /// Run or inspect empirical A/B/C KV-cache and cost benchmarks.
@@ -362,6 +365,16 @@ pub struct StatusArgs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct SnapshotArgs {
+    /// Emit JSON (the only format; accepted for symmetry with `status --json`).
+    #[arg(long)]
+    pub json: bool,
+    /// Path to the `agathodaemond` Unix domain socket.
+    #[arg(long, value_name = "PATH")]
+    pub socket: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct ShutdownArgs {
     /// Path to the `agathodaemond` Unix domain socket.
     #[arg(long, value_name = "PATH")]
@@ -541,6 +554,7 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Command::Approve(args) => run_approval(args, true).await,
         Command::Deny(args) => run_approval(args, false).await,
         Command::Status(args) => run_status(args).await,
+        Command::Snapshot(args) => run_snapshot(args).await,
         Command::Shutdown(args) => run_shutdown(args).await,
         Command::Bench(args) => run_bench(args).await,
     }
@@ -924,6 +938,14 @@ async fn run_status(args: StatusArgs) -> Result<()> {
             status.sleep_triggers
         );
     }
+    Ok(())
+}
+
+async fn run_snapshot(args: SnapshotArgs) -> Result<()> {
+    let socket = args.socket.unwrap_or_else(default_socket_path);
+    let mut client = connect_client(&socket).await?;
+    let snapshot = client.stream_snapshot().await.map_err(map_ipc_error)?;
+    println!("{}", serde_json::to_string_pretty(&snapshot)?);
     Ok(())
 }
 

@@ -131,6 +131,19 @@ import json,sys
 r=json.loads(open(sys.argv[1]).readline())
 sys.exit(0 if (r["path"]=="/v1/messages" and r["auth"]=="Bearer " and r["stream"] is True and r["model"]=="test-model") else 1)' "$MOCK_LOG"
 
+  snapshot_has_user_and_assistant() {
+    "$AGD" snapshot --json --socket "$SOCK" > "$TMP/snapshot.json" || return 1
+    python3 -I -c '
+import json,sys
+t=json.load(sys.stdin).get("transcript",[])
+u=[i for i in t if i["type"]=="user"]
+a=[i for i in t if i["type"]=="assistant"]
+sys.exit(0 if (u and "Say hello." in u[0]["text"]
+               and any("Hello from mock synthetic." in i["text"] for i in a)) else 1)' < "$TMP/snapshot.json"
+  }
+  check "snapshot transcript has the user item and the mock reply as an assistant item" \
+    wait_for 5 snapshot_has_user_and_assistant
+
   echo "== golem --once"
   check "golem --once shows the mock reply" wait_for 5 golem_once_has "Hello from mock synthetic."
 
