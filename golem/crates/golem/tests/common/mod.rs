@@ -449,6 +449,7 @@ pub fn permissions_data(
             no_sandbox: false,
         },
         workspace: "~/Code/proj".into(),
+        folders: Vec::new(),
         rules: rows,
         decisions: vec![
             d(

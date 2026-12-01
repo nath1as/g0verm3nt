@@ -536,3 +536,113 @@ async fn a_policy_approval_the_user_gave_unlocks_the_engine_question_once() {
     let r = with_taint(TaintLevel::UntrustedExternal, fx.eff.call(forged)).await;
     assert!(error_of(&r).unwrap().1.contains("nobody answered"), "{r:?}");
 }
+
+// ============================================================================
+// Other folders: the agent follows the user to another project (local daemon, real sandbox)
+// ============================================================================
+
+mod other_folders {
+    use agd_core::backend::InMemoryBackend;
+    use agd_core::policy::Principal;
+    use serde_json::json;
+
+    use super::*;
+    use crate::engine::{SharedBackend, ToolExecutionContext, ToolExecutor};
+    use crate::tools::{BuiltInToolSuite, HIDDEN_PATHS_NOTE, TOOL_BASH, TOOL_FOLDER_OPEN, TOOL_FS_READ, TOOL_FS_WRITE};
+
+    fn tool_ctx() -> ToolExecutionContext {
+        ToolExecutionContext {
+            principal: Principal::Continuum,
+            taint: TaintLevel::TrustedUser,
+            sandbox: None,
+            tool_call_id: "tc".into(),
+            approval: None,
+        }
+    }
+
+    async fn call(
+        suite: &BuiltInToolSuite<InMemoryBackend>,
+        tool: &str,
+        args: serde_json::Value,
+    ) -> crate::engine::RawToolOutput {
+        suite.execute(tool, args, &tool_ctx()).await.unwrap()
+    }
+
+    /// The failure that started this: the daemon runs in project A, the user asks about the
+    /// sibling project B, and `ls ~/Code` showed only A.
+    #[tokio::test]
+    async fn the_mind_follows_the_user_to_a_sibling_folder() {
+        let fx = fx(Duration::from_millis(300), |_, _| {});
+        if !fx.sandbox() {
+            eprintln!("skipping: no working bwrap");
+            return;
+        }
+        let parent = fx.ws.parent().unwrap().to_path_buf();
+        let b = parent.join("nathiasID");
+        std::fs::create_dir_all(b.join(".git")).unwrap();
+        std::fs::write(b.join("README.md"), "project B\n").unwrap();
+        let secret_note = parent.join("elsewhere");
+        std::fs::create_dir_all(&secret_note).unwrap();
+        std::fs::write(fx.ws.join("notes.txt"), format!("see {}", secret_note.display())).unwrap();
+
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = BuiltInToolSuite::new(&fx.ws, backend)
+            .with_effector(fx.eff.clone())
+            .with_project_id("p");
+
+        // Before: the confined `ls <parent>` lists only the workspace, and the result says why.
+        let out = call(&suite, TOOL_BASH, json!({"command": format!("ls {}/", parent.display())})).await;
+        assert!(out.content.contains("ws") && !out.content.contains("nathiasID"), "{}", out.content);
+        assert!(out.content.contains(HIDDEN_PATHS_NOTE), "{}", out.content);
+        // The instructions say the same, in tier 1's list.
+        let list = crate::folder_index::FolderIndexSource::new(fx.eff.clone()).render().unwrap();
+        assert!(!list.contains("nathiasID"), "{list}");
+
+        // The user types B's path; the mind opens it: no question.
+        suite.note_user_text(&format!("what is in {}?", b.display()));
+        let out = call(&suite, TOOL_FOLDER_OPEN, json!({"path": b.to_string_lossy()})).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("README.md"), "{}", out.content);
+        assert_eq!(fx.requested(), 0, "the user named it: nothing was asked");
+        let list = crate::folder_index::FolderIndexSource::new(fx.eff.clone()).render().unwrap();
+        assert!(list.contains("nathiasID"), "{list}");
+
+        // Now the listing shows B, a command in B works, a file tool reads there.
+        let out = call(&suite, TOOL_BASH, json!({"command": format!("ls {}/", parent.display())})).await;
+        assert!(out.content.contains("nathiasID"), "{}", out.content);
+        let out = call(&suite, TOOL_BASH, json!({"command": "ls && cat README.md", "cwd": b.to_string_lossy()})).await;
+        assert!(out.content.contains("project B"), "{}", out.content);
+        assert!(!out.content.contains(HIDDEN_PATHS_NOTE), "{}", out.content);
+        let out = call(&suite, TOOL_FS_READ, json!({"path": b.join("README.md").to_string_lossy()})).await;
+        assert!(!out.is_error && out.content.contains("project B"), "{}", out.content);
+
+        // A write in B is allowed in auto and lands; so does one made by a command in B; .git
+        // is protected for commands.
+        let out = call(
+            &suite,
+            TOOL_FS_WRITE,
+            json!({"path": b.join("new.txt").to_string_lossy(), "content": "written\n"}),
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(std::fs::read_to_string(b.join("new.txt")).unwrap(), "written\n");
+        let out = call(&suite, TOOL_BASH, json!({"command": "echo hi > made.txt", "cwd": b.to_string_lossy()})).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(std::fs::read_to_string(b.join("made.txt")).unwrap(), "hi\n");
+        let out = call(&suite, TOOL_BASH, json!({"command": "echo x > .git/evil", "cwd": b.to_string_lossy()})).await;
+        assert!(out.is_error && !b.join(".git/evil").exists(), "{}", out.content);
+        assert_eq!(fx.requested(), 0);
+
+        // A path that only a file mentioned is not user-named: the user is asked (nobody is
+        // there to answer, so it fails), and nothing opens.
+        let out = call(&suite, TOOL_FOLDER_OPEN, json!({"path": secret_note.to_string_lossy()})).await;
+        assert!(out.is_error && out.content.contains("nobody answered"), "{}", out.content);
+        assert_eq!(fx.requested(), 1);
+        // The credential places are refused outright.
+        let out = call(&suite, TOOL_FOLDER_OPEN, json!({"path": "~/.ssh"})).await;
+        assert!(out.is_error, "{}", out.content);
+        let out = call(&suite, TOOL_FOLDER_OPEN, json!({"path": "/"})).await;
+        assert!(out.is_error && out.content.contains("root directory"), "{}", out.content);
+        assert_eq!(fx.requested(), 1);
+    }
+}

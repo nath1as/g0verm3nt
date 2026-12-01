@@ -1,0 +1,18 @@
+{
+  "kind": "effect",
+  "result": {
+    "res": "folder",
+    "path": "/home/u/other",
+    "entries": [
+      "src/",
+      "README.md"
+    ],
+    "entries_truncated": false,
+    "opened": [
+      {
+        "path": "/home/u/other",
+        "mode": "auto"
+      }
+    ]
+  }
+}

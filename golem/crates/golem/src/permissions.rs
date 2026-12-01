@@ -31,6 +31,24 @@ pub enum RuleGroup {
     OtherFolder,
 }
 
+/// One opened folder (besides the workspace) for the overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderRow {
+    /// Canonical path (what close and mode changes take).
+    pub path: String,
+    /// `~/Code/other`.
+    pub shown: String,
+    pub mode: Mode,
+    /// Recorded in `permissions.toml`, or open until golem ends.
+    pub persisted: bool,
+}
+
+impl FolderRow {
+    pub fn source_text(&self) -> &'static str {
+        if self.persisted { "kept" } else { "for now" }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleRow {
     /// Index into the configuration's rule list (what edit and delete take).
@@ -86,6 +104,8 @@ pub struct PermData {
     pub mode_text: String,
     pub status: PermStatus,
     pub workspace: String,
+    /// The folders open besides the workspace, by path.
+    pub folders: Vec<FolderRow>,
     /// Rules in display order: this folder, the system, other folders.
     pub rules: Vec<RuleRow>,
     /// The last twenty decisions, newest first.
@@ -132,16 +152,29 @@ impl PermView {
 
     /// New data from the engine: the selection stays where it can.
     pub fn set_data(&mut self, data: PermData) {
-        self.selected = self.selected.min(data.rules.len().saturating_sub(1));
+        self.selected = self
+            .selected
+            .min((data.folders.len() + data.rules.len()).saturating_sub(1));
         self.data = data;
     }
 
+    /// Rows the selection moves over: the opened folders, then the rules.
+    pub fn rows(&self) -> usize {
+        self.data.folders.len() + self.data.rules.len()
+    }
+
     pub fn selected_rule(&self) -> Option<&RuleRow> {
-        self.data.rules.get(self.selected)
+        self.selected
+            .checked_sub(self.data.folders.len())
+            .and_then(|i| self.data.rules.get(i))
+    }
+
+    pub fn selected_folder(&self) -> Option<&FolderRow> {
+        self.data.folders.get(self.selected)
     }
 
     pub fn step(&mut self, delta: isize) {
-        let n = self.data.rules.len();
+        let n = self.rows();
         if n == 0 {
             return;
         }
@@ -193,6 +226,16 @@ pub const MODE_CHOICES: &[(&str, &str)] = &[
         "dangerzone",
         "owns it: no sandbox, no questions (you will type the word dangerzone)",
     ),
+];
+
+/// The modes an opened folder can be given from the overlay (dangerzone is turned on with its
+/// confirmation word, for the folder golem runs in).
+pub const FOLDER_MODE_CHOICES: &[(&str, &str)] = &[
+    (
+        "readonly",
+        "observes: reads it, changes nothing, commands run read-only",
+    ),
+    ("auto", "works within it: writes there, commands confined"),
 ];
 
 /// Where a mode applies, for the scope picker.
@@ -330,9 +373,38 @@ pub fn overlay_lines(
             dim,
         )));
     }
+    let mut sel_line = None;
+    let bar = theme.glyphs.bar == "|";
+    if !d.folders.is_empty() {
+        out.push(Line::default());
+        out.push(Line::from(Span::styled(
+            "Opened folders (the agent works within these as well; x closes, m changes the mode)",
+            theme.bold(),
+        )));
+        for (i, f) in d.folders.iter().enumerate() {
+            let selected = i == view.selected;
+            if selected {
+                sel_line = Some(out.len());
+            }
+            let marker = match (selected, bar) {
+                (true, true) => ">",
+                (true, false) => "▸",
+                _ => " ",
+            };
+            let style = if selected {
+                theme.highlight()
+            } else {
+                ratatui::style::Style::new()
+            };
+            out.push(Line::from(vec![
+                Span::styled(format!("   {marker} "), dim),
+                Span::styled(f.shown.clone(), style),
+                Span::styled(format!("  {} · {}", f.mode, f.source_text()), dim),
+            ]));
+        }
+    }
     out.push(Line::default());
     out.push(Line::from(Span::styled("Rules", theme.bold())));
-    let mut sel_line = None;
     if d.rules.is_empty() {
         out.push(Line::from(Span::styled(
             "  none: the mode decides everything (a adds one)",
@@ -350,7 +422,7 @@ pub fn overlay_lines(
             };
             out.push(Line::from(Span::styled(format!("  {name}"), dim)));
         }
-        let selected = i == view.selected;
+        let selected = i + d.folders.len() == view.selected;
         if selected {
             sel_line = Some(out.len());
         }

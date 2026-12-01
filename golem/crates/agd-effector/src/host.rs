@@ -188,6 +188,12 @@ impl Host {
     ) -> EffectResponse {
         match req {
             EffectRequest::FsStat { path } => blocking(move || fs::stat(Path::new(&path))).await,
+            EffectRequest::FolderOpen { .. } => EffectResponse::Error {
+                code: EffectErrorCode::Unsupported,
+                message:
+                    "opening a folder is a decision of the permission engine, not of the hands"
+                        .to_string(),
+            },
             EffectRequest::FsRealpath { path } => {
                 blocking(move || EffectResponse::Realpath {
                     path: fs::realpath_nearest(Path::new(&path))

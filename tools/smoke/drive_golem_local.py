@@ -1,12 +1,14 @@
 """Drive golem against a LOCAL-mode daemon through a pty: plain commands run without a question.
 
-Usage: python3 -I drive_golem_local.py GOLEM_BIN SOCKET WORKSPACE OUTFILE
+Usage: python3 -I drive_golem_local.py GOLEM_BIN SOCKET WORKSPACE OUTFILE SIBLING
 
 The daemon runs its tools itself (`effector = "local"`, the default) and decides through the same
 permission engine and files as golem. The scripted model (see mock_anthropic.py, marker
 `SMOKE-TOOLS`) runs, in order: a plain command (`grep -c hello ...`: no question), `rm -rf build`
-(destructive: the approval box is answered `y`), and a command that uses the secret
-SMOKE_TOKEN (asked about: answered `y`), then replies. The driver types the prompt, answers every
+(destructive: the approval box is answered `y`), a command that uses the secret
+SMOKE_TOKEN (asked about: answered `y`), then lists the parent folder (told the sandbox hides it)
+and opens, with folder_open, the sibling project the prompt names (no box), reads and writes there,
+then replies. The driver types the prompt, answers every
 approval box it sees in the same way as drive_golem_effects.py (Esc, wait out the box's guard
 window, `y`) and records what each box showed. Prints one PASS/FAIL line per expectation.
 Dependency-free.
@@ -37,7 +39,7 @@ FINAL_REPLY = "local scenario done"
 
 
 def main():
-    golem, sock, workspace, outfile = sys.argv[1:5]
+    golem, sock, workspace, outfile, sibling = sys.argv[1:6]
     pid, fd = pty.fork()
     if pid == 0:
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
@@ -89,7 +91,8 @@ def main():
     pump(2.0)
     os.write(fd, b"i")  # golem starts in NORMAL mode: `i` goes to the prompt
     pump(0.3)
-    os.write(fd, b"SMOKE-TOOLS please run the checks\r")
+    # The user names the sibling project in the prompt: the model may then open it unasked.
+    os.write(fd, f"SMOKE-TOOLS please run the checks and look at {sibling}\r".encode())
     pump(40, lambda: FINAL_REPLY in screen.everything() and len(boxes) >= 2)
     pump(1.0)
     os.write(fd, b"\x1b")

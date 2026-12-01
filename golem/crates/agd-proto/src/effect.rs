@@ -104,6 +104,14 @@ pub struct HostInfo {
     pub has_rg: bool,
 }
 
+/// An opened folder as the mind is told about it: canonical path and the mode in force
+/// (`readonly`, `auto` or `dangerzone`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderEntry {
+    pub path: String,
+    pub mode: String,
+}
+
 /// File or command-output bytes: `Utf8` whenever the bytes are valid UTF-8, else `Base64`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -288,6 +296,15 @@ pub enum EffectRequest {
     FsRealpath {
         path: String,
     },
+    /// Open another folder for the agent to work within (`folder_open`). `path` is absolute (the
+    /// mind's `~` already expanded); the executing side resolves symlinks itself and decides.
+    /// `user_named` is the server's claim that the user typed this path to the mind: only a
+    /// claim, the executing side confirms it against what its own user typed.
+    FolderOpen {
+        path: String,
+        #[serde(default)]
+        user_named: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,6 +356,15 @@ pub enum EffectResponse {
     /// of the path can be resolved.
     Realpath {
         path: Option<String>,
+    },
+    /// Answer to [`EffectRequest::FolderOpen`]: the folder (canonical), a capped listing of its
+    /// top-level entries (directories end in `/`) and every folder now open besides the
+    /// workspace.
+    Folder {
+        path: String,
+        entries: Vec<String>,
+        entries_truncated: bool,
+        opened: Vec<FolderEntry>,
     },
     Error {
         code: EffectErrorCode,

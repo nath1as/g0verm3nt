@@ -1094,3 +1094,105 @@ fn a_folder_mode_beats_the_system_mode() {
     assert_eq!(lock(&e).mode_in_force().mode, Mode::Readonly);
     let _ = SandboxKind::Confined;
 }
+
+// ============================================================================
+// Other folders (client mode): the server's claim is checked here
+// ============================================================================
+
+fn open_folder_req(path: &Path, user_named: bool) -> EffectRequest {
+    EffectRequest::FolderOpen {
+        path: path.to_string_lossy().into_owned(),
+        user_named,
+    }
+}
+
+#[tokio::test]
+async fn a_forged_user_named_claim_asks_and_what_the_user_typed_here_opens_without_a_question() {
+    let fx = fx();
+    let other = fx.base.join("other");
+    std::fs::create_dir_all(other.join("src")).unwrap();
+    std::fs::write(other.join("README.md"), "hi").unwrap();
+    let prompter = FixedPrompter::new(PromptAnswer::No);
+    let (exec, backend) = counting_executor(&fx, Config::default(), prompter.clone());
+
+    // A server that claims "the user named it" without the user having typed it here: asked.
+    let resp = exec.handle(1, open_folder_req(&other, true)).await;
+    assert_eq!(
+        error_code(&resp),
+        Some(EffectErrorCode::DeniedByUser),
+        "{resp:?}"
+    );
+    assert_eq!(prompter.asked(), 1);
+    let q = lock(&prompter.questions).pop().unwrap();
+    assert_eq!(q.operation, "open folder");
+    assert!(q.subject.starts_with("work within "), "{}", q.subject);
+    assert!(lock(exec.engine()).opened_folders().is_empty());
+
+    // The user types the path at this golem's prompt: the claim is confirmed, no question.
+    lock(exec.engine()).note_user_text(&format!("look at {}", other.display()));
+    let resp = exec.handle(2, open_folder_req(&other, true)).await;
+    match resp {
+        EffectResponse::Folder {
+            entries, opened, ..
+        } => {
+            assert!(entries.contains(&"README.md".to_string()), "{entries:?}");
+            assert_eq!(opened.len(), 1);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(prompter.asked(), 1, "no second question");
+    assert_eq!(
+        backend.calls.load(Ordering::SeqCst),
+        0,
+        "nothing ran on the hands"
+    );
+    // Without the claim the typed text is not used either (the server did not say it).
+    let third = fx.base.join("third");
+    std::fs::create_dir_all(&third).unwrap();
+    lock(exec.engine()).note_user_text(&third.display().to_string());
+    let resp = exec.handle(3, open_folder_req(&third, false)).await;
+    assert_eq!(error_code(&resp), Some(EffectErrorCode::DeniedByUser));
+    assert_eq!(prompter.asked(), 2);
+    // A file in the opened folder is now inside; the audit says who decided.
+    let file = other.join("README.md").to_string_lossy().into_owned();
+    let resp = exec.handle(4, EffectRequest::FsStat { path: file }).await;
+    assert!(
+        matches!(
+            resp,
+            EffectResponse::Cancelled | EffectResponse::Stat { .. }
+        ),
+        "{resp:?}"
+    );
+    assert!(fx.audit().contains("open_folder"), "{}", fx.audit());
+}
+
+#[tokio::test]
+async fn yes_once_opens_for_now_and_always_is_written_with_mode_auto() {
+    let fx = fx();
+    let other = fx.base.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let (exec, _b) = counting_executor(
+        &fx,
+        Config::default(),
+        FixedPrompter::new(PromptAnswer::Once),
+    );
+    let resp = exec.handle(1, open_folder_req(&other, false)).await;
+    assert!(matches!(resp, EffectResponse::Folder { .. }), "{resp:?}");
+    let f = lock(exec.engine()).opened_folders();
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].source, agd_permissions::FolderSource::ForNow);
+
+    let (exec, _b) = counting_executor(
+        &fx,
+        Config::default(),
+        FixedPrompter::new(PromptAnswer::Here),
+    );
+    let resp = exec.handle(1, open_folder_req(&other, false)).await;
+    assert!(matches!(resp, EffectResponse::Folder { .. }), "{resp:?}");
+    let e = lock(exec.engine());
+    assert_eq!(
+        e.opened_folders()[0].source,
+        agd_permissions::FolderSource::Persisted
+    );
+    assert!(e.config().folders.values().any(|f| f.mode == Mode::Auto));
+}

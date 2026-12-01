@@ -371,6 +371,8 @@ pub(crate) struct Local {
     /// The secret index (names and descriptions) the daemon was last told about; `None` until
     /// it was sent on this connection.
     pub sent_index: Option<Vec<agd_proto::SecretEntry>>,
+    /// The opened folders the daemon was last told about (client-effector mode).
+    pub sent_folders: Option<Vec<agd_proto::effect::FolderEntry>>,
 }
 
 impl Local {
@@ -429,11 +431,16 @@ async fn sync_secret_index<T: Transport>(client: Option<&mut Client<T>>, local: 
         return;
     };
     let index = perms.secret_index();
-    if local.sent_index.as_ref() == Some(&index) {
-        return;
+    if local.sent_index.as_ref() != Some(&index) {
+        let _ = client.secret_index(index.clone()).await;
+        local.sent_index = Some(index);
     }
-    let _ = client.secret_index(index.clone()).await;
-    local.sent_index = Some(index);
+    // The folders open on this machine, so the mind is told which ones commands can see.
+    let folders = perms.opened_entries();
+    if local.sent_folders.as_ref() != Some(&folders) {
+        let _ = client.opened_folders(folders.clone()).await;
+        local.sent_folders = Some(folders);
+    }
 }
 
 /// Approves a daemon approval. `answer` is sent along only for a question of the daemon's
@@ -491,10 +498,14 @@ async fn dispatch_action<T: Transport>(
     // here, with or without a daemon.
     let secrets_touched = matches!(
         action,
-        UserAction::SecretStore { .. } | UserAction::SecretRemove { .. }
+        UserAction::SecretStore { .. }
+            | UserAction::SecretRemove { .. }
+            | UserAction::FolderOpen { .. }
+            | UserAction::FolderClose { .. }
+            | UserAction::PermFolderMode { .. }
     );
     let mut client = client;
-    let Some(action) = local_action(app, local.perms.as_ref(), action) else {
+    let Some(action) = local_action(app, local.perms.as_ref(), local.link.is_some(), action) else {
         if secrets_touched {
             sync_secret_index(client.as_deref_mut(), local).await;
         }
@@ -522,11 +533,15 @@ async fn dispatch_action<T: Transport>(
         }
         return false;
     };
-    // The mind learns the secret names before it is next asked anything.
-    if matches!(
-        action,
-        UserAction::StartTurn(_) | UserAction::Steer(_) | UserAction::FollowUp(_)
-    ) {
+    // The mind learns the secret names before it is next asked anything, and the engine on
+    // this machine learns what the user typed (a path in it lets the agent open that folder
+    // without a question; only text typed here counts, never anything the daemon says).
+    if let UserAction::StartTurn(text) | UserAction::Steer(text) | UserAction::FollowUp(text) =
+        &action
+    {
+        if let Some(perms) = local.perms.as_ref() {
+            perms.note_user_text(text);
+        }
         sync_secret_index(Some(&mut *client), local).await;
     }
     match action {
@@ -716,7 +731,10 @@ async fn dispatch_action<T: Transport>(
         | UserAction::Undo { .. }
         | UserAction::SecretList
         | UserAction::SecretRemove { .. }
-        | UserAction::SecretStore { .. } => unreachable!("handled by local_action"),
+        | UserAction::SecretStore { .. }
+        | UserAction::FolderOpen { .. }
+        | UserAction::FolderClose { .. }
+        | UserAction::PermFolderMode { .. } => unreachable!("handled by local_action"),
     }
     false
 }
@@ -739,7 +757,7 @@ async fn load_choices<T: Transport>(
             Ok(providers) => app.picker_loaded(list, picker::provider_choices(&providers)),
             Err(err) => app.picker_failed(list, format!("[provider_err] {}", remote_text(&err))),
         },
-        RemoteList::Undo | RemoteList::Secrets => {
+        RemoteList::Undo | RemoteList::Secrets | RemoteList::Folders => {
             unreachable!("local lists are loaded by local_action")
         }
         RemoteList::Intentions => match client.intention_list().await {
@@ -952,6 +970,7 @@ where
                         }
                         // The new daemon connection knows no index yet.
                         local.sent_index = None;
+                        local.sent_folders = None;
                         sync_secret_index(Some(&mut fresh), local).await;
                         match fresh.subscribe(*last_seen).await {
                             Ok(sub) => {
@@ -1306,6 +1325,7 @@ where
         link,
         perms,
         sent_index: None,
+        sent_folders: None,
     };
     sync_secret_index(Some(&mut client), &mut local).await;
 
@@ -2451,6 +2471,7 @@ mod tests {
         };
         let mut effects = Local {
             sent_index: None,
+            sent_folders: None,
             link: Some(link),
             perms: Some(perms),
         };
@@ -2494,6 +2515,7 @@ mod tests {
         let mut app = App::new(clock());
         let mut effects = Local {
             sent_index: None,
+            sent_folders: None,
             link: Some(link),
             perms: Some(perms),
         };
@@ -2588,6 +2610,7 @@ mod tests {
         let mut client = scripted_client_acking_resolve().await;
         let mut effects = Local {
             sent_index: None,
+            sent_folders: None,
             link: Some(link),
             perms: Some(perms),
         };
@@ -2875,14 +2898,16 @@ mod tests {
             .unwrap();
         sync_secret_index(Some(&mut client), &mut local).await;
         let sent: Vec<Request> = client.transport().requests().into_iter().cloned().collect();
-        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent.len(), 3, "{sent:?}");
         let Request::SecretIndex { secrets } = &sent[0] else {
             panic!("{sent:?}")
         };
         assert_eq!(secrets.len(), 1);
         assert_eq!(secrets[0].name, "GITHUB_TOKEN");
         assert_eq!(secrets[0].description, "GitHub token for gh");
-        let Request::SecretIndex { secrets } = &sent[1] else {
+        // The opened folders are told once as well (none yet).
+        assert_eq!(sent[1], Request::OpenedFolders { folders: vec![] });
+        let Request::SecretIndex { secrets } = &sent[2] else {
             panic!("{sent:?}")
         };
         assert_eq!(secrets.len(), 2);
@@ -3536,6 +3561,7 @@ mod tests {
                 link: None,
                 perms: Some(perms),
                 sent_index: None,
+                sent_folders: None,
             },
             ws,
         )

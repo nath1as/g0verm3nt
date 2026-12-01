@@ -32,6 +32,8 @@ pub enum Choices {
     UndoEntries,
     /// The names of the stored secrets (read from golem's own secrets file).
     Secrets,
+    /// The opened folders (read from golem's own engine), for `/folder close`.
+    Folders,
 }
 
 impl Choices {
@@ -43,6 +45,7 @@ impl Choices {
             Choices::Intentions => Some(RemoteList::Intentions),
             Choices::UndoEntries => Some(RemoteList::Undo),
             Choices::Secrets => Some(RemoteList::Secrets),
+            Choices::Folders => Some(RemoteList::Folders),
             _ => None,
         }
     }
@@ -92,7 +95,8 @@ impl Choices {
             | Choices::Providers
             | Choices::Intentions
             | Choices::UndoEntries
-            | Choices::Secrets => {
+            | Choices::Secrets
+            | Choices::Folders => {
                 let remote = self.remote();
                 if let Some(cached) = remote.and_then(|r| state.choice_cache.get(&r)) {
                     return cached.clone();
@@ -132,6 +136,14 @@ const SECRET_SUBCOMMANDS: &[(&str, &str)] = &[
     ),
     ("list", "list the secrets (names and descriptions only)"),
     ("remove", "remove a secret"),
+];
+
+const FOLDER_SUBCOMMANDS: &[(&str, &str)] = &[
+    (
+        "open",
+        "open a folder for the agent (--always keeps it open across restarts)",
+    ),
+    ("close", "close an opened folder"),
 ];
 
 const PROVIDER_SUBCOMMANDS: &[(&str, &str)] = &[
@@ -356,6 +368,21 @@ pub static COMMANDS: &[CommandSpec] = &[
         }],
         requires: None,
         run: run_secret,
+    },
+    CommandSpec {
+        name: "/folder",
+        aliases: &[],
+        hidden_aliases: &[],
+        summary: "Open or close another folder for the agent to work in",
+        usage: "/folder [open [--always] <path> | close <path>]",
+        args: &[ArgSpec {
+            name: "subcommand",
+            required: false,
+            choices: Some(Choices::Static(FOLDER_SUBCOMMANDS)),
+            then: &[("close", Choices::Folders)],
+        }],
+        requires: None,
+        run: run_folder,
     },
     CommandSpec {
         name: "/intentions",
@@ -590,6 +617,24 @@ fn run_permissions(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
             rule.folder = None;
             Outcome::Request(UserAction::PermAddRule { rule, system })
         }
+        // `m` on an opened folder: the mode picker, then the change for that folder.
+        "pick-folder-mode" => {
+            let Some(mode) = parse_mode(rest.trim()) else {
+                return Outcome::Error(PERM_USAGE.into());
+            };
+            let Some(folder) = ctx.state.perm.as_ref().and_then(|v| v.selected_folder()) else {
+                return Outcome::Error("[permissions] select an opened folder first".into());
+            };
+            if mode == agd_permissions::Mode::Dangerzone {
+                return Outcome::Error(
+                    "[permissions] dangerzone for a folder is turned on with /permissions mode dangerzone while golem runs in it".into(),
+                );
+            }
+            Outcome::Request(UserAction::PermFolderMode {
+                path: folder.path.clone(),
+                mode,
+            })
+        }
         // The steps of the guided flow in the overlay; typed by hand they work too.
         "pick-mode" => {
             let Some(mode) = parse_mode(rest.trim()) else {
@@ -727,6 +772,32 @@ fn run_secret(_ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
             Err(refusal) => refusal,
         },
         _ => Outcome::Error(SECRET_USAGE.into()),
+    }
+}
+
+const FOLDER_USAGE: &str = "[folder] usage: /folder [open [--always] <path> | close <path>]";
+
+fn run_folder(_ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
+    let (sub, rest) = split_command(args.rest);
+    match sub {
+        "" | "list" if rest.is_empty() => Outcome::Request(UserAction::PermOpen),
+        "open" => {
+            let (always, path) = match rest.strip_prefix("--always") {
+                Some(p) if p.is_empty() || p.starts_with(char::is_whitespace) => (true, p.trim()),
+                _ => (false, rest.trim()),
+            };
+            if path.is_empty() {
+                return Outcome::Error(FOLDER_USAGE.into());
+            }
+            Outcome::Request(UserAction::FolderOpen {
+                path: path.to_string(),
+                always,
+            })
+        }
+        "close" if !rest.trim().is_empty() => Outcome::Request(UserAction::FolderClose {
+            path: rest.trim().to_string(),
+        }),
+        _ => Outcome::Error(FOLDER_USAGE.into()),
     }
 }
 
@@ -1456,7 +1527,8 @@ mod tests {
         let mut s = App::default();
         // unique prefix completes, with a space when the command takes arguments
         assert_eq!(complete(&s, "/mod").as_deref(), Some("/model "));
-        assert_eq!(complete(&s, "/fo").as_deref(), Some("/forget-untrusted"));
+        assert_eq!(complete(&s, "/for").as_deref(), Some("/forget-untrusted"));
+        assert_eq!(complete(&s, "/fol").as_deref(), Some("/folder "));
         assert_eq!(complete(&s, "/co").as_deref(), Some("/context"));
         assert_eq!(complete(&s, "/ag").as_deref(), Some("/agatho "));
         assert_eq!(

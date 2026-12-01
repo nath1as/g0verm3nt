@@ -380,6 +380,14 @@ pub enum Request {
     SecretIndex {
         secrets: Vec<SecretEntry>,
     },
+    /// Client-effector mode: the folders open on the client besides the workspace (canonical
+    /// path and mode), so the mind is told which folders commands can see. Sent after
+    /// `EffectorAttach` and whenever the list changes (the user opened or closed one); the newest
+    /// list replaces the previous one. Answered with `Ack`; an older daemon answers with an
+    /// error that callers ignore.
+    OpenedFolders {
+        folders: Vec<crate::effect::FolderEntry>,
+    },
     /// List the model providers and where each one's key comes from. Needs the `providers`
     /// capability in the server's `Welcome`.
     ProviderList,

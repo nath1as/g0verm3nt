@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use agd_proto::effect::{
-    EffectErrorCode, EffectRequest, EffectResponse, FileContent, FileKind, HostInfo,
+    EffectErrorCode, EffectRequest, EffectResponse, FileContent, FileKind, FolderEntry, HostInfo,
     SandboxCapabilities, SearchHit, WriteExpectation,
 };
 
@@ -25,6 +25,11 @@ pub(crate) struct RecordingEffector {
     requests: Mutex<Vec<EffectRequest>>,
     exec: Mutex<Option<ExecHandler>>,
     clock: Mutex<i128>,
+    /// The folders `opened_folders` reports; a `FolderOpen` answers with the paths and opens
+    /// nothing unless `folder_reply` says otherwise.
+    opened: Mutex<Vec<FolderEntry>>,
+    folder_reply: Mutex<Option<EffectResponse>>,
+    typed: Mutex<Vec<String>>,
 }
 
 fn host_info(workspace_root: &str) -> HostInfo {
@@ -63,6 +68,9 @@ impl RecordingEffector {
             requests: Mutex::new(Vec::new()),
             exec: Mutex::new(None),
             clock: Mutex::new(10_000),
+            opened: Mutex::new(Vec::new()),
+            folder_reply: Mutex::new(None),
+            typed: Mutex::new(Vec::new()),
         }
     }
 
@@ -85,6 +93,25 @@ impl RecordingEffector {
         f: impl FnMut(&EffectRequest, &mut Files) -> EffectResponse + Send + 'static,
     ) {
         *self.exec.lock().unwrap() = Some(Box::new(f));
+    }
+
+    pub(crate) fn set_opened(&self, folders: &[&str]) {
+        *self.opened.lock().unwrap() = folders
+            .iter()
+            .map(|p| FolderEntry {
+                path: (*p).to_string(),
+                mode: "auto".to_string(),
+            })
+            .collect();
+    }
+
+    pub(crate) fn set_folder_reply(&self, reply: EffectResponse) {
+        *self.folder_reply.lock().unwrap() = Some(reply);
+    }
+
+    /// The text `note_user_text` was told.
+    pub(crate) fn typed(&self) -> Vec<String> {
+        self.typed.lock().unwrap().clone()
     }
 
     pub(crate) fn requests(&self) -> Vec<EffectRequest> {
@@ -274,6 +301,15 @@ impl RecordingEffector {
             }
             EffectRequest::FsRealpath { path } => EffectResponse::Realpath { path: Some(path) },
             EffectRequest::Cancel { .. } => EffectResponse::Cancelled,
+            EffectRequest::FolderOpen { .. } => self
+                .folder_reply
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or(EffectResponse::Error {
+                    code: EffectErrorCode::Unsupported,
+                    message: "recording effector".to_string(),
+                }),
         }
     }
 }
@@ -285,5 +321,13 @@ impl Effector for RecordingEffector {
 
     fn call<'a>(&'a self, req: EffectRequest) -> EffectFuture<'a> {
         Box::pin(async move { self.handle(req) })
+    }
+
+    fn opened_folders(&self) -> Vec<FolderEntry> {
+        self.opened.lock().unwrap().clone()
+    }
+
+    fn note_user_text(&self, text: &str) {
+        self.typed.lock().unwrap().push(text.to_string());
     }
 }

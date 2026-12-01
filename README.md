@@ -69,7 +69,9 @@ machine through golem (`effector = "client"`): `~/.config/golem/permissions.toml
 the audit log and the undo journal. In the default `auto` mode a plain command runs confined to the
 workspace (no network, home hidden, `.git/` read-only) without a question; destructive commands,
 writes outside the folder, network, no sandbox and secrets ask, and `/permissions` in golem changes
-all of it. `policy.toml` stays the daemon's own layer: it tightens things when the context holds
+all of it. The agent follows you to other folders: the mind opens one with `folder_open` (without a
+question when you typed the path, otherwise it asks; credential paths, `/` and your home directory
+itself are never opened this way), and `/folder open|close` and `/permissions` manage them. `policy.toml` stays the daemon's own layer: it tightens things when the context holds
 untrusted content. See [golem/README.md](golem/README.md) (Permissions, Secrets).
 
 ## Smoke test

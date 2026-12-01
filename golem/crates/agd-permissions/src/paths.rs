@@ -122,6 +122,11 @@ pub trait PathResolver: Send + Sync {
     fn is_file(&self, path: &Path) -> bool {
         std::fs::metadata(path).is_ok_and(|m| m.is_file())
     }
+
+    /// Whether `path` names an existing directory.
+    fn is_dir(&self, path: &Path) -> bool {
+        std::fs::metadata(path).is_ok_and(|m| m.is_dir())
+    }
 }
 
 /// [`PathResolver`] over the real file system.
@@ -138,16 +143,20 @@ impl PathResolver for FsResolver {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Place {
     Protected(Protection),
-    /// Inside the workspace root; `git` when under a `.git` component.
+    /// Inside the workspace root or an opened folder (`folder`, the deepest one containing the
+    /// path); `git` when under a `.git` component of it.
     Inside {
         git: bool,
+        folder: PathBuf,
     },
     Outside,
 }
 
-/// Judges `raw` (untrusted). `Err` is a denial reason for a path that cannot be judged.
+/// Judges `raw` (untrusted) against the folders the agent works within (`roots`: the canonical
+/// workspace and every opened folder). `Err` is a denial reason for a path that cannot be judged.
 pub fn place(
     raw: &str,
+    roots: &[PathBuf],
     host: &HostInfo,
     dirs: &Dirs,
     resolver: &dyn PathResolver,
@@ -167,13 +176,23 @@ pub fn place(
             return Ok(Place::Protected(p));
         }
     }
-    let root = PathBuf::from(&host.workspace_root);
-    let canon_root = resolver.resolve(&root).unwrap_or(root);
-    if let Ok(rel) = resolved.strip_prefix(&canon_root) {
+    if let Some(root) = containing_root(&resolved, roots) {
+        let rel = resolved.strip_prefix(root).unwrap_or(&resolved);
         let git = rel.components().any(|c| c.as_os_str() == ".git");
-        return Ok(Place::Inside { git });
+        return Ok(Place::Inside {
+            git,
+            folder: root.clone(),
+        });
     }
     Ok(Place::Outside)
+}
+
+/// The deepest of `roots` that contains `path`.
+pub fn containing_root<'a>(path: &Path, roots: &'a [PathBuf]) -> Option<&'a PathBuf> {
+    roots
+        .iter()
+        .filter(|r| path.starts_with(r))
+        .max_by_key(|r| r.components().count())
 }
 
 /// The protection that covers `path` (already in one of its forms), if any.

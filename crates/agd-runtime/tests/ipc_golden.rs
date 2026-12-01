@@ -202,6 +202,15 @@ fn golden_ipc_request() {
             },
         ),
         (
+            "opened_folders",
+            IpcRequest::OpenedFolders {
+                folders: vec![agd_proto::effect::FolderEntry {
+                    path: "/home/me/Code/other".into(),
+                    mode: "auto".into(),
+                }],
+            },
+        ),
+        (
             "intention_add",
             IpcRequest::IntentionAdd {
                 intention: Intention::interval("i1", "check mail", 60_000, 1_700_000_060_000, 1_700_000_000_000),
@@ -806,6 +815,10 @@ fn golden_effect_bodies_and_frames() {
     let ops: Vec<(&str, EffectRequest)> = vec![
         ("fs_realpath", EffectRequest::FsRealpath { path: "/home/u/proj/link/x".into() }),
         (
+            "folder_open",
+            EffectRequest::FolderOpen { path: "/home/u/other".into(), user_named: true },
+        ),
+        (
             "fs_write_approved",
             EffectRequest::FsWrite {
                 path: "/home/u/proj/a.txt".into(),
@@ -860,6 +873,18 @@ fn golden_effect_bodies_and_frames() {
     let results: Vec<(&str, EffectResponse)> = vec![
         ("realpath", EffectResponse::Realpath { path: Some("/home/u/proj/x".into()) }),
         ("realpath_none", EffectResponse::Realpath { path: None }),
+        (
+            "folder",
+            EffectResponse::Folder {
+                path: "/home/u/other".into(),
+                entries: vec!["src/".into(), "README.md".into()],
+                entries_truncated: false,
+                opened: vec![agd_proto::effect::FolderEntry {
+                    path: "/home/u/other".into(),
+                    mode: "auto".into(),
+                }],
+            },
+        ),
         ("cancelled", EffectResponse::Cancelled),
         (
             "denied_by_guard",

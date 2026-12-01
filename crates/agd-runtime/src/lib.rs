@@ -26,6 +26,7 @@ pub mod orchestration_tools;
 pub mod prices;
 pub mod providers;
 pub mod sandbox;
+pub mod folder_index;
 pub mod secret_index;
 pub mod scheduler;
 pub mod store_file;

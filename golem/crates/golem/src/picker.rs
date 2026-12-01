@@ -23,6 +23,8 @@ pub enum RemoteList {
     Undo,
     /// Stored secrets (names only, from golem's own secrets file).
     Secrets,
+    /// The opened folders (from golem's own engine).
+    Folders,
 }
 
 /// One row of a picker (or one completion of an argument).
@@ -462,6 +464,13 @@ pub fn secret_choices(list: &[(String, String, Option<String>)]) -> Vec<Choice> 
             }
             Choice::new(name.clone(), d)
         })
+        .collect()
+}
+
+/// Rows of `/folder close`: the opened folders with their modes.
+pub fn folder_choices(rows: &[crate::permissions::FolderRow]) -> Vec<Choice> {
+    rows.iter()
+        .map(|r| Choice::new(r.path.clone(), format!("{} · {}", r.mode, r.source_text())))
         .collect()
 }
 

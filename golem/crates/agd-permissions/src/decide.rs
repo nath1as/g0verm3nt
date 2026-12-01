@@ -20,9 +20,12 @@ use crate::config::{
     command_specificity, first_deny, path_rule_specificity, resolve_mode,
 };
 use crate::destructive::analyze_command;
+use crate::folders::{UserNamed, refusal};
 use crate::glob::{self, GlobMode};
 use crate::ops::{ExecOp, Operation};
-use crate::paths::{Dirs, PathResolver, Place, display_command, place, sanitize};
+use crate::paths::{
+    Dirs, PathResolver, Place, containing_root, display_command, normalize_lexical, place, sanitize,
+};
 use crate::plan::{Confinement, ExecPlan, read_only_extras};
 use crate::secrets::SecretStore;
 
@@ -50,6 +53,11 @@ pub struct Env<'a> {
     /// secret is asked about even when a rule binds it. `deny` rules and the hard refusals
     /// apply as always. Never makes anything looser.
     pub untrusted: bool,
+    /// The folders opened besides the workspace (canonical; see
+    /// [`crate::Engine::opened_folders`]). Inside means inside the workspace or any of them.
+    pub opened: &'a [PathBuf],
+    /// What the user typed to the agent (see [`UserNamed`]); consulted only to open a folder.
+    pub named: &'a UserNamed,
 }
 
 /// Who decided, for the audit log and `/permissions`.
@@ -94,6 +102,9 @@ pub struct Allowed {
     /// How to run an `Exec`; `None` for every other operation.
     pub plan: Option<ExecPlan>,
     pub consume: Vec<Consume>,
+    /// An allowed `OpenFolder`: the canonical folder the engine must now count as opened (it
+    /// does so when it records the decision).
+    pub opens: Option<PathBuf>,
 }
 
 /// A refused operation.
@@ -124,6 +135,9 @@ pub struct Offered {
     pub no: bool,
     /// A system-wide `deny` rule for the same target.
     pub never: Option<Rule>,
+    /// What "always here" does when it is not a rule (opening a folder writes the folder with
+    /// mode `auto`): shown in place of the rule's line.
+    pub always_text: Option<String>,
 }
 
 impl Offered {
@@ -155,6 +169,7 @@ impl Offered {
             always_everywhere: None,
             no: true,
             never: None,
+            always_text: None,
         }
     }
 
@@ -165,6 +180,7 @@ impl Offered {
             always_everywhere: Some(allow),
             no: true,
             never: Some(deny),
+            always_text: None,
         }
     }
 }
@@ -232,27 +248,52 @@ fn deny(reason: impl Into<String>, decider: Decider) -> Decision {
 
 struct Ctx<'a> {
     env: &'a Env<'a>,
+    /// The mode in force for the folder the operation touches.
     mode: ModeInfo,
+    /// The folder the operation touches: the workspace, or the opened folder containing its
+    /// path (rules, "always here" and the exec plan are scoped to it).
     workspace: PathBuf,
     ws_str: String,
+    /// The real workspace and every opened folder, canonical.
+    roots: Vec<PathBuf>,
 }
 
 /// Decides what to do with `op`.
 pub fn decide(op: &Operation, env: &Env<'_>) -> Decision {
     let root = PathBuf::from(&env.host.workspace_root);
-    let workspace = env.resolver.resolve(&root).unwrap_or(root);
+    let real_workspace = env.resolver.resolve(&root).unwrap_or(root);
+    let mut roots = vec![real_workspace.clone()];
+    roots.extend(env.opened.iter().cloned());
+    // The folder the operation touches decides the mode, the rules and the sandbox.
+    let touched = match op {
+        Operation::Stat { path }
+        | Operation::Realpath { path }
+        | Operation::Read { path }
+        | Operation::Write { path, .. }
+        | Operation::Delete { path } => Some(path.as_str()),
+        Operation::Search { dir } => Some(dir.as_str()),
+        Operation::Exec(e) => Some(e.cwd.as_str()),
+        Operation::OpenFolder { .. } | Operation::Cancel => None,
+    };
+    let workspace = touched
+        .filter(|raw| Path::new(raw).is_absolute())
+        .and_then(|raw| env.resolver.resolve(Path::new(raw)))
+        .and_then(|resolved| containing_root(&resolved, &roots).cloned())
+        .unwrap_or(real_workspace);
     let mode = resolve_mode(env.config, &workspace, env.resolver);
     let ctx = Ctx {
         env,
         mode,
         ws_str: workspace.to_string_lossy().into_owned(),
         workspace,
+        roots,
     };
     match op {
         Operation::Cancel => Decision::Allow(Allowed {
             decider: Decider::Policy("cancel".into()),
             plan: None,
             consume: vec![],
+            opens: None,
         }),
         Operation::Stat { path } | Operation::Realpath { path } | Operation::Read { path } => {
             decide_file(op, path, Action::Read, &ctx)
@@ -261,6 +302,7 @@ pub fn decide(op: &Operation, env: &Env<'_>) -> Decision {
         Operation::Write { path, .. } => decide_file(op, path, Action::Write, &ctx),
         Operation::Delete { path } => decide_file(op, path, Action::Delete, &ctx),
         Operation::Exec(e) => decide_exec(op, e, &ctx),
+        Operation::OpenFolder { path, user_named } => decide_open(op, path, *user_named, &ctx),
     }
 }
 
@@ -272,6 +314,7 @@ fn operation_label(op: &Operation) -> &'static str {
         Operation::Write { .. } => "write file",
         Operation::Delete { .. } => "delete file",
         Operation::Exec(_) => "run command",
+        Operation::OpenFolder { .. } => "open folder",
         Operation::Cancel => "cancel",
     }
 }
@@ -282,7 +325,7 @@ fn decide_file(op: &Operation, raw: &str, action: Action, ctx: &Ctx<'_>) -> Deci
     let env = ctx.env;
     let write = action != Action::Read;
     let dz = ctx.mode.mode == Mode::Dangerzone && !env.untrusted;
-    let place = match place(raw, env.host, env.dirs, env.resolver) {
+    let place = match place(raw, &ctx.roots, env.host, env.dirs, env.resolver) {
         Ok(p) => p,
         Err(reason) => return deny(reason.clone(), Decider::HardRefusal(reason)),
     };
@@ -310,6 +353,7 @@ fn decide_file(op: &Operation, raw: &str, action: Action, ctx: &Ctx<'_>) -> Deci
             decider,
             plan: None,
             consume: vec![],
+            opens: None,
         })
     };
     if dz {
@@ -344,6 +388,7 @@ fn decide_file(op: &Operation, raw: &str, action: Action, ctx: &Ctx<'_>) -> Deci
                     .unwrap_or(Decider::Answer),
                 plan: None,
                 consume,
+                opens: None,
             }),
             None => Decision::Ask(q),
         }
@@ -353,7 +398,7 @@ fn decide_file(op: &Operation, raw: &str, action: Action, ctx: &Ctx<'_>) -> Deci
             if rule.decision == RuleDecision::Allow
                 && env.untrusted
                 && write
-                && !matches!(place, Place::Inside { git: false }) =>
+                && !matches!(place, Place::Inside { git: false, .. }) =>
         {
             return ask(
                 "untrusted content is in context: a rule alone does not allow this write",
@@ -382,9 +427,127 @@ fn decide_file(op: &Operation, raw: &str, action: Action, ctx: &Ctx<'_>) -> Deci
             ),
             mode,
         ),
-        (_, Place::Inside { git: false }) => allowed(mode),
-        (_, Place::Inside { git: true }) => ask("the path is inside a .git directory", mode),
+        (_, Place::Inside { git: false, .. }) => allowed(mode),
+        (_, Place::Inside { git: true, .. }) => ask("the path is inside a .git directory", mode),
         _ => ask("the path is outside the workspace", mode),
+    }
+}
+
+// ---- opening a folder ----------------------------------------------------------------------
+
+/// `folder_open`: may the agent work within `raw`? Allowed without a question when the folder is
+/// inside the workspace or an opened folder already, when the folder's own mode is `dangerzone`,
+/// or when the user typed the path (`claim`, confirmed by the engine's own record); asked about
+/// otherwise; refused for `/`, the home directory, system and credential paths, golem's own
+/// directories and any folder that contains the workspace.
+fn decide_open(op: &Operation, raw: &str, claim: bool, ctx: &Ctx<'_>) -> Decision {
+    let env = ctx.env;
+    let refuse = |reason: String| deny(reason.clone(), Decider::HardRefusal(reason));
+    if raw.is_empty() || raw.contains('\0') {
+        return refuse("invalid path".to_string());
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return refuse(format!("path '{}' is not absolute", sanitize(raw)));
+    }
+    let Some(resolved) = env.resolver.resolve(path) else {
+        return refuse(format!("path '{}' cannot be resolved", sanitize(raw)));
+    };
+    if !env.resolver.is_dir(&resolved) {
+        return deny(
+            format!("'{}' is not an existing folder", sanitize(raw)),
+            Decider::Policy("not a folder".into()),
+        );
+    }
+    for form in [normalize_lexical(path), resolved.clone()] {
+        if let Some(why) = refusal(&form, env.host, env.dirs, env.resolver) {
+            return refuse(format!("cannot open {}: {why}", sanitize(raw)));
+        }
+    }
+    let workspace = &ctx.roots[0];
+    if workspace.starts_with(&resolved) && *workspace != resolved {
+        return refuse(format!(
+            "cannot open {}: it contains the workspace folder",
+            sanitize(raw)
+        ));
+    }
+    let allowed = |decider: Decider, opens: Option<PathBuf>| {
+        Decision::Allow(Allowed {
+            decider,
+            plan: None,
+            consume: vec![],
+            opens,
+        })
+    };
+    if resolved.starts_with(workspace) {
+        return allowed(Decider::Policy("inside the workspace".into()), None);
+    }
+    if env.opened.iter().any(|o| resolved.starts_with(o)) {
+        return allowed(Decider::Policy("already open".into()), None);
+    }
+    // A deny rule on files in the folder keeps it closed.
+    let home = Path::new(&env.host.home);
+    let probe = resolved.join("x");
+    let found = applicable(env.config, &resolved, env.resolver, Action::Read, |r| {
+        path_rule_specificity(r, &probe, &resolved, home)
+            .or_else(|| path_rule_specificity(r, &resolved, &resolved, home))
+    });
+    if let Some(rule) = first_deny(&found) {
+        return deny(
+            format!("denied by a rule: {}", rule.describe()),
+            Decider::Rule(rule.clone()),
+        );
+    }
+    let mode = resolve_mode(env.config, &resolved, env.resolver);
+    if mode.mode == Mode::Dangerzone && !env.untrusted {
+        return allowed(Decider::Mode(mode), Some(resolved));
+    }
+    if claim && env.named.covers(&resolved) {
+        return allowed(
+            Decider::Policy("the user named this path".into()),
+            Some(resolved),
+        );
+    }
+    let shown = resolved.to_string_lossy().into_owned();
+    let pattern = format!("{}/**", glob::escape(&shown));
+    let mut offered = Offered::for_rule(
+        Rule::new(Action::Read, pattern.clone(), RuleDecision::Allow),
+        Rule::new(Action::Read, pattern, RuleDecision::Deny),
+        &shown,
+    );
+    offered.always_everywhere = None;
+    offered.always_text = Some(format!(
+        "keep {} open, mode {}",
+        sanitize(&shown),
+        if mode.mode == Mode::Readonly {
+            "readonly"
+        } else {
+            "auto"
+        }
+    ));
+    let q = Question {
+        id: 0,
+        operation: "open folder".to_string(),
+        subject: sanitize(&format!("work within {shown}?")),
+        why: sanitize(if claim {
+            "this path was not typed by you in this session"
+        } else {
+            "the folder is outside the opened folders and you did not name it"
+        }),
+        offered,
+        plan: None,
+        decided_by: Decider::Mode(mode),
+        op: op.clone(),
+        stage: Stage::Path,
+    };
+    match unlock(&q, ctx, false) {
+        Some(consume) => Decision::Allow(Allowed {
+            decider: Decider::Answer,
+            plan: None,
+            consume,
+            opens: Some(resolved),
+        }),
+        None => Decision::Ask(q),
     }
 }
 
@@ -440,7 +603,7 @@ fn decide_exec(op: &Operation, e: &ExecOp, ctx: &Ctx<'_>) -> Decision {
         return deny("empty command", Decider::Policy("empty command".into()));
     }
     // The working directory is judged like any path.
-    let cwd_place = match place(&e.cwd, env.host, env.dirs, env.resolver) {
+    let cwd_place = match place(&e.cwd, &ctx.roots, env.host, env.dirs, env.resolver) {
         Ok(p) => p,
         Err(reason) => return deny(reason.clone(), Decider::HardRefusal(reason)),
     };
@@ -574,6 +737,15 @@ fn decide_exec(op: &Operation, e: &ExecOp, ctx: &Ctx<'_>) -> Decision {
                 Vec::new()
             },
             workspace: ctx.workspace.clone(),
+            other_folders: if confined {
+                ctx.roots
+                    .iter()
+                    .filter(|r| !r.starts_with(&ctx.workspace))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            },
             secrets: secret_names.clone(),
         }
     };
@@ -583,6 +755,7 @@ fn decide_exec(op: &Operation, e: &ExecOp, ctx: &Ctx<'_>) -> Decision {
             decider: Decider::Mode(ctx.mode.clone()),
             plan: Some(make_plan(Confinement::Unconfined, false)),
             consume: vec![],
+            opens: None,
         });
     }
 
@@ -648,8 +821,8 @@ fn decide_exec(op: &Operation, e: &ExecOp, ctx: &Ctx<'_>) -> Decision {
     if !matches!(cwd_place, Place::Inside { .. }) {
         if let Some(d) = stage_ask(
             Stage::Cwd,
-            "the working directory is outside the workspace".to_string(),
-            Decider::Policy("working directory outside the workspace".into()),
+            "the working directory is outside the opened folders".to_string(),
+            Decider::Policy("working directory outside the opened folders".into()),
             Offered::once_only(),
             yes_plan.clone(),
             false,
@@ -792,6 +965,7 @@ fn decide_exec(op: &Operation, e: &ExecOp, ctx: &Ctx<'_>) -> Decision {
         decider,
         plan: Some(make_plan(want, git_w)),
         consume,
+        opens: None,
     })
 }
 

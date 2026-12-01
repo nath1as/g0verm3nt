@@ -13,7 +13,7 @@ use std::pin::Pin;
 use agd_effector::{ConfineOptions, Host, LocalConfinement};
 use agd_proto::ActionCategory;
 use agd_proto::effect::{
-    EffectErrorCode, EffectRequest, EffectResponse, FileContent, HostInfo, SearchHit,
+    EffectErrorCode, EffectRequest, EffectResponse, FileContent, FolderEntry, HostInfo, SearchHit,
 };
 
 use crate::approvals::{Approvals, OnceGrant, OnceGrants};
@@ -23,9 +23,12 @@ use crate::config::{
     resolve_mode,
 };
 use crate::decide::{Allowed, Answer, Consume, Decider, Decision, Denied, Env, Question, decide};
+use crate::folders::{FolderSource, OpenedFolder, UserNamed, list_entries, refusal};
 use crate::journal::{ChangeKind, Journal};
 use crate::ops::Operation;
-use crate::paths::{Dirs, FsResolver, PathResolver, display_command, protection};
+use crate::paths::{
+    Dirs, FsResolver, PathResolver, containing_root, display_command, normalize_lexical, protection,
+};
 use crate::plan::ExecPlan;
 use crate::secrets::{Scrubber, SecretInfo, SecretStore, SecretValue};
 
@@ -79,7 +82,14 @@ pub struct Engine {
     reload_errors: Vec<String>,
     hostfull_default: bool,
     notices: Vec<String>,
+    /// Folders opened for this process only (canonical); they end with the process.
+    opened_once: Vec<PathBuf>,
+    /// What the user typed to the agent (in memory only).
+    named: UserNamed,
 }
+
+/// Most top-level entries `folder_open` lists back.
+const LISTING_CAP: usize = 40;
 
 impl Engine {
     /// Opens the engine over the user's files in `dirs`: migrates `guard.toml` on first run,
@@ -101,6 +111,8 @@ impl Engine {
             failed_stamp: [None, None],
             reload_errors: Vec::new(),
             hostfull_default: false,
+            opened_once: Vec::new(),
+            named: UserNamed::default(),
             notices: if matches!(migration, crate::config::Migration::Migrated(_)) {
                 vec![
                     "guard.toml was migrated into permissions.toml (guard.toml is no longer read)"
@@ -148,6 +160,8 @@ impl Engine {
             failed_stamp: [None, None],
             reload_errors: Vec::new(),
             hostfull_default: false,
+            opened_once: Vec::new(),
+            named: UserNamed::default(),
             notices: Vec::new(),
         }
     }
@@ -347,6 +361,209 @@ impl Engine {
         Ok(Some(change))
     }
 
+    // ---- opened folders ------------------------------------------------------------------
+
+    fn canonical_workspace(&self) -> PathBuf {
+        let root = PathBuf::from(&self.host.workspace_root);
+        self.resolver.resolve(&root).unwrap_or(root)
+    }
+
+    /// The folders open besides the workspace, sorted by path: every `[folders."<path>"]` entry
+    /// of `permissions.toml` that is an existing folder (persisted), and the folders opened for
+    /// this process only. Left out: folders inside the workspace, folders that contain it, and
+    /// anything that may never be opened (see [`crate::folders::refusal`]).
+    pub fn opened_folders(&self) -> Vec<OpenedFolder> {
+        let ws = self.canonical_workspace();
+        let mut out: Vec<OpenedFolder> = Vec::new();
+        let candidates = self
+            .config
+            .folders
+            .keys()
+            .map(|k| (PathBuf::from(k), FolderSource::Persisted))
+            .chain(
+                self.opened_once
+                    .iter()
+                    .map(|p| (p.clone(), FolderSource::ForNow)),
+            );
+        for (raw, source) in candidates {
+            let path = self.resolver.resolve(&raw).unwrap_or(raw);
+            if path.starts_with(&ws)
+                || ws.starts_with(&path)
+                || !self.resolver.is_dir(&path)
+                || refusal(&path, &self.host, &self.dirs, self.resolver.as_ref()).is_some()
+                || out.iter().any(|o| o.path == path)
+            {
+                continue;
+            }
+            let mode = resolve_mode(&self.config, &path, self.resolver.as_ref()).mode;
+            out.push(OpenedFolder { path, mode, source });
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        out
+    }
+
+    /// The opened folders as the mind is told about them.
+    pub fn opened_entries(&self) -> Vec<FolderEntry> {
+        self.opened_folders()
+            .into_iter()
+            .map(|f| FolderEntry {
+                path: f.path.to_string_lossy().into_owned(),
+                mode: f.mode.as_str().to_string(),
+            })
+            .collect()
+    }
+
+    /// The mode in force for the folder that contains `path` (the workspace's when none does).
+    pub fn mode_for(&self, path: &Path) -> Mode {
+        let ws = self.canonical_workspace();
+        let mut roots = vec![ws.clone()];
+        roots.extend(self.opened_folders().into_iter().map(|f| f.path));
+        let resolved = self
+            .resolver
+            .resolve(path)
+            .unwrap_or_else(|| path.to_path_buf());
+        let folder = containing_root(&resolved, &roots).cloned().unwrap_or(ws);
+        resolve_mode(&self.config, &folder, self.resolver.as_ref()).mode
+    }
+
+    /// Opens a folder on the user's own say-so (`/folder open`): no question, but the same
+    /// refusals as `folder_open`. `persist` records it in `permissions.toml` (mode `auto`, or
+    /// `readonly` where that is already the mode in force for it); otherwise it stays open until
+    /// the process ends.
+    pub fn open_folder(&mut self, path: &Path, persist: bool) -> Result<OpenedFolder, ConfigError> {
+        if !path.is_absolute() {
+            return Err(ConfigError(format!(
+                "'{}' is not an absolute path",
+                path.display()
+            )));
+        }
+        let resolved = self
+            .resolver
+            .resolve(path)
+            .ok_or_else(|| ConfigError(format!("'{}' cannot be resolved", path.display())))?;
+        if !self.resolver.is_dir(&resolved) {
+            return Err(ConfigError(format!(
+                "'{}' is not an existing folder",
+                path.display()
+            )));
+        }
+        for form in [normalize_lexical(path), resolved.clone()] {
+            if let Some(why) = refusal(&form, &self.host, &self.dirs, self.resolver.as_ref()) {
+                return Err(ConfigError(format!(
+                    "cannot open {}: {why}",
+                    path.display()
+                )));
+            }
+        }
+        let ws = self.canonical_workspace();
+        if resolved.starts_with(&ws) {
+            return Err(ConfigError(format!(
+                "{} is inside the workspace already",
+                resolved.display()
+            )));
+        }
+        if ws.starts_with(&resolved) {
+            return Err(ConfigError(format!(
+                "cannot open {}: it contains the workspace folder",
+                resolved.display()
+            )));
+        }
+        if persist {
+            let mode = match resolve_mode(&self.config, &resolved, self.resolver.as_ref()).mode {
+                Mode::Readonly => Mode::Readonly,
+                _ => Mode::Auto,
+            };
+            self.set_mode(&Scope::Folder(resolved.clone()), mode)?;
+        } else if !self.opened_once.contains(&resolved) {
+            self.opened_once.push(resolved.clone());
+        }
+        self.opened_folders()
+            .into_iter()
+            .find(|f| f.path == resolved)
+            .ok_or_else(|| ConfigError(format!("{} could not be opened", resolved.display())))
+    }
+
+    /// Closes an opened folder: forgets it for now and removes its entry from
+    /// `permissions.toml`. `false` when it was not open.
+    pub fn close_folder(&mut self, path: &Path) -> Result<bool, ConfigError> {
+        let resolved = self
+            .resolver
+            .resolve(path)
+            .unwrap_or_else(|| path.to_path_buf());
+        let before = self.opened_once.len();
+        self.opened_once.retain(|p| *p != resolved && p != path);
+        let mut closed = self.opened_once.len() != before;
+        let keys: Vec<String> = self
+            .config
+            .folders
+            .keys()
+            .filter(|k| {
+                let kp = PathBuf::from(k);
+                kp == resolved
+                    || kp == path
+                    || self.resolver.resolve(&kp).as_ref() == Some(&resolved)
+            })
+            .cloned()
+            .collect();
+        for key in keys {
+            let change = self.config.clear_folder_mode(Path::new(&key))?;
+            self.apply(&change)?;
+            closed = true;
+        }
+        Ok(closed)
+    }
+
+    /// Changes the mode of an opened folder (a folder opened for now becomes persisted: a mode
+    /// is a configuration entry).
+    pub fn set_folder_mode(
+        &mut self,
+        path: &Path,
+        mode: Mode,
+    ) -> Result<ConfigChange, ConfigError> {
+        let resolved = self
+            .resolver
+            .resolve(path)
+            .unwrap_or_else(|| path.to_path_buf());
+        if !self.opened_folders().iter().any(|f| f.path == resolved) {
+            return Err(ConfigError(format!(
+                "{} is not an opened folder",
+                resolved.display()
+            )));
+        }
+        self.opened_once.retain(|p| *p != resolved);
+        self.set_mode(&Scope::Folder(resolved), mode)
+    }
+
+    /// Records the paths in `text`, which the user typed to the agent. Only the user's own typed
+    /// text belongs here: never tool output, file or web content or text another source injected
+    /// (see [`UserNamed`]).
+    pub fn note_user_text(&mut self, text: &str) {
+        let resolver = Arc::clone(&self.resolver);
+        self.named
+            .note(text, &self.host, &self.dirs, resolver.as_ref());
+    }
+
+    /// The record of what the user typed (read-only view).
+    pub fn user_named(&self) -> &UserNamed {
+        &self.named
+    }
+
+    /// The answer to an allowed `FolderOpen`: the folder, its top-level listing and the opened
+    /// list now.
+    fn folder_response(&self, path: &str) -> EffectResponse {
+        let resolved = self
+            .resolver
+            .resolve(Path::new(path))
+            .unwrap_or_else(|| PathBuf::from(path));
+        let (entries, entries_truncated) = list_entries(&resolved, LISTING_CAP);
+        EffectResponse::Folder {
+            path: resolved.to_string_lossy().into_owned(),
+            entries,
+            entries_truncated,
+            opened: self.opened_entries(),
+        }
+    }
+
     // ---- secrets -------------------------------------------------------------------------
 
     pub fn add_secret(
@@ -450,6 +667,7 @@ impl Engine {
     fn decide_owned(&mut self, owner: Option<u64>, op: &Operation, untrusted: bool) -> Decision {
         self.refresh();
         self.expire_questions();
+        let opened: Vec<PathBuf> = self.opened_folders().into_iter().map(|f| f.path).collect();
         let mut decision = {
             let env = Env {
                 host: &self.host,
@@ -461,6 +679,8 @@ impl Engine {
                 resolver: self.resolver.as_ref(),
                 hostfull_means_default: self.hostfull_default,
                 untrusted,
+                opened: &opened,
+                named: &self.named,
             };
             decide(op, &env)
         };
@@ -470,6 +690,11 @@ impl Engine {
                     Consume::Approval(id) => self.approvals.consume(id),
                     Consume::Once(g) => self.once.remove(g),
                 }
+            }
+            if let Some(folder) = &a.opens
+                && !self.opened_once.contains(folder)
+            {
+                self.opened_once.push(folder.clone());
             }
         }
         if let Decision::Ask(q) = &mut decision {
@@ -497,6 +722,7 @@ impl Engine {
             | Operation::Write { path, .. }
             | Operation::Delete { path } => path.clone(),
             Operation::Search { dir } => dir.clone(),
+            Operation::OpenFolder { path, .. } => format!("open folder {path}"),
             Operation::Exec(e) => {
                 let mut s = display_command(&e.argv);
                 if !e.secrets.is_empty() {
@@ -566,6 +792,20 @@ impl Engine {
                     stage: question.stage.clone(),
                 });
             }
+            Answer::AlwaysHere if matches!(op, Operation::OpenFolder { .. }) => {
+                // "Always" for a folder: keep it open, with mode `auto` (`readonly` where the
+                // mode in force for it is already readonly), in permissions.toml.
+                if let Operation::OpenFolder { path, .. } = &op
+                    && let Some(target) = self.resolver.resolve(Path::new(path))
+                {
+                    let mode =
+                        match resolve_mode(&self.config, &target, self.resolver.as_ref()).mode {
+                            Mode::Readonly => Mode::Readonly,
+                            _ => Mode::Auto,
+                        };
+                    change = Some(self.set_mode(&Scope::Folder(target), mode)?);
+                }
+            }
             Answer::AlwaysHere | Answer::AlwaysEverywhere => {
                 let rule = if answer == Answer::AlwaysHere {
                     question.offered.always_here.clone()
@@ -622,7 +862,18 @@ impl Engine {
     /// task and awaited without holding the engine): the request rewritten to the plan, the
     /// secrets to inject, the journal, the scrubber and the output filters.
     pub fn prepare(&self, req: &EffectRequest, allowed: &Allowed) -> Prepared {
-        let dz = self.mode_in_force().mode == Mode::Dangerzone;
+        let search_dir = match req {
+            EffectRequest::Search { dir, .. } => Some(Path::new(dir.as_str())),
+            _ => None,
+        };
+        let dz = match search_dir {
+            Some(dir) => self.mode_for(dir),
+            None => self.mode_in_force().mode,
+        } == Mode::Dangerzone;
+        let folder = match req {
+            EffectRequest::FolderOpen { path, .. } => Some(self.folder_response(path)),
+            _ => None,
+        };
         let (request, secret_env) = match (&allowed.plan, req) {
             (Some(plan), EffectRequest::Exec { .. }) => (
                 plan.prepare_request(req),
@@ -631,6 +882,7 @@ impl Engine {
             _ => (req.clone(), Vec::new()),
         };
         Prepared {
+            folder,
             request,
             plan: allowed.plan.clone(),
             secret_env,
@@ -745,6 +997,8 @@ impl Hands for Host {
 
 /// An allowed request, ready to run. See [`Prepared::run`].
 pub struct Prepared {
+    /// The answer to an allowed `FolderOpen` (nothing runs on the hands for it).
+    folder: Option<EffectResponse>,
     request: EffectRequest,
     plan: Option<ExecPlan>,
     secret_env: Vec<(String, SecretValue)>,
@@ -798,6 +1052,7 @@ impl Prepared {
         on_spawned: Option<&(dyn Fn(Option<u32>) + Send + Sync)>,
     ) -> EffectResponse {
         let Prepared {
+            folder,
             mut request,
             plan,
             secret_env,
@@ -805,6 +1060,9 @@ impl Prepared {
             journal,
             filter,
         } = self;
+        if let Some(resp) = folder {
+            return resp;
+        }
         match &mut request {
             EffectRequest::FsWrite { path, .. } => {
                 let target = PathBuf::from(path.clone());

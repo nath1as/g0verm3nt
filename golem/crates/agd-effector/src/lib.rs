@@ -14,7 +14,7 @@ pub use run::{CommandOutput, RunSpec, RunStatus, run_command};
 pub use sandbox::{
     BuiltCommand, ConfineOptions, LocalConfinement, Result, SENSITIVE_HOME_DIRS,
     SENSITIVE_HOME_FILES, SandboxCommandSpec, SandboxError, build_sandboxed_command,
-    enable_child_subreaper, kill_process_group, probe_sandbox_capabilities,
+    confined_hides, enable_child_subreaper, kill_process_group, probe_sandbox_capabilities,
     validate_profile_supported,
 };
 pub use search::{

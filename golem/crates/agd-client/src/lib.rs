@@ -703,6 +703,18 @@ impl<T: Transport> Client<T> {
             .map(|_| ())
     }
 
+    /// Tells the daemon which folders are open on this machine besides the workspace (only
+    /// meaningful with a client effector; an older daemon answers with an error that callers
+    /// ignore).
+    pub async fn opened_folders(
+        &mut self,
+        folders: Vec<agd_proto::effect::FolderEntry>,
+    ) -> Result<()> {
+        self.request_ack(Request::OpenedFolders { folders }, "OpenedFolders")
+            .await
+            .map(|_| ())
+    }
+
     /// Become the Continuum's effector client (the daemon must offer `effector.v1`). Set
     /// [`Client::set_handle_server_requests`] first so the `sreq`s are surfaced.
     pub async fn effector_attach(&mut self, host: HostInfo) -> Result<()> {

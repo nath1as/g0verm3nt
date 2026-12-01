@@ -50,8 +50,12 @@ pub struct ExecPlan {
     /// Paths bound read-only on top of the hidden home (the `sandbox_read` list, minus anything
     /// that contains golem's own state).
     pub read_only_extras: Vec<PathBuf>,
-    /// The workspace root (canonical).
+    /// The folder the command works in: the workspace, or the opened folder that contains the
+    /// working directory (canonical). It is the one bound writable (per its mode).
     pub workspace: PathBuf,
+    /// The other folders the agent has open (the workspace among them when the command runs in
+    /// an opened folder): visible to a confined command, read-only.
+    pub other_folders: Vec<PathBuf>,
     /// Names of the secrets to inject as environment variables (see
     /// `SecretStore::injection`).
     pub secrets: Vec<String>,
@@ -70,7 +74,12 @@ impl ExecPlan {
     pub fn local_confinement(&self) -> Option<LocalConfinement> {
         (self.confinement != Confinement::Unconfined && self.hide_home).then(|| LocalConfinement {
             home: self.home.clone(),
-            read_only: self.read_only_extras.clone(),
+            read_only: self
+                .read_only_extras
+                .iter()
+                .chain(&self.other_folders)
+                .cloned()
+                .collect(),
         })
     }
 

@@ -1006,6 +1006,11 @@ struct DaemonControlHandler {
     hosted: bool,
     /// Client-effector mode: the secret index golem sent (see `Request::SecretIndex`).
     secret_index: Option<crate::secret_index::SentIndex>,
+    /// Client-effector mode: where the list of opened folders golem sent goes.
+    remote_effector: Option<Arc<RemoteEffector>>,
+    /// Records the absolute and `~` paths in text the user typed, so the mind may open those
+    /// folders without a question (see `BuiltInToolSuite::note_user_text`).
+    note_user_text: Arc<dyn Fn(&str) + Send + Sync>,
     telemetry: Arc<Telemetry>,
 }
 
@@ -1220,6 +1225,11 @@ impl DaemonControlHandler {
                     return Err(("invalid_model".into(), err.to_string()));
                 }
 
+                // Only the user's own typed text names folders: a prompt from the interactive
+                // client, or an untagged follow-up (tagged ones come from other sources).
+                if typed_by_user(mode, &source) {
+                    (self.note_user_text)(&message);
+                }
                 let detail = match mode {
                     SubmitQueueMode::StartOrSteer | SubmitQueueMode::Steer => {
                         let mut mb = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
@@ -1438,6 +1448,19 @@ impl DaemonControlHandler {
                 None => Ok(IpcResponse::Ack {
                     accepted: false,
                     detail: Some("this daemon reads the secrets file itself".into()),
+                }),
+            },
+            IpcRequest::OpenedFolders { folders } => match &self.remote_effector {
+                Some(remote) => {
+                    remote.set_opened_folders(folders);
+                    Ok(IpcResponse::Ack {
+                        accepted: true,
+                        detail: Some("opened folders updated".into()),
+                    })
+                }
+                None => Ok(IpcResponse::Ack {
+                    accepted: false,
+                    detail: Some("this daemon keeps the opened folders itself".into()),
                 }),
             },
             IpcRequest::IntentionAdd { intention } => {
@@ -1673,6 +1696,17 @@ impl ControlHandler for DaemonControlHandler {
             }
             Ok(resp)
         })
+    }
+}
+
+/// Whether a submitted prompt is text the user typed (so the paths in it may name folders): a
+/// prompt or steer from the interactive client, or an untagged follow-up. Follow-ups from other
+/// sources are tagged (`[source] ...`) and never count, and neither does an external event or an
+/// intention.
+fn typed_by_user(mode: SubmitQueueMode, source: &str) -> bool {
+    match mode {
+        SubmitQueueMode::FollowUp => source == "tui" || source == "cli",
+        _ => matches!(parse_input_source(source), InputSource::InteractiveUser),
     }
 }
 
@@ -3083,8 +3117,8 @@ impl DaemonHost {
         let scheduler = Arc::new(Mutex::new(scheduler_inner));
 
         let ipc_state = Arc::new(ContinuumIpcState::new(cfg.event_ring_capacity.max(16)));
-        if let Some(remote) = remote_effector {
-            ipc_state.enable_remote_effector(remote);
+        if let Some(remote) = &remote_effector {
+            ipc_state.enable_remote_effector(Arc::clone(remote));
         }
         let mut capabilities = feature_capabilities(client_mode);
         capabilities.push(agd_proto::CAPABILITY_PROVIDERS.to_string());
@@ -3123,6 +3157,12 @@ impl DaemonHost {
         if client_mode {
             builtin_suite = builtin_suite.with_policy_root_from_host();
         }
+        let notes_suite = builtin_suite.clone();
+        let note_user_text: Arc<dyn Fn(&str) + Send + Sync> =
+            Arc::new(move |text| notes_suite.note_user_text(text));
+        let folder_index = crate::folder_index::FolderIndexSource::new(Arc::clone(
+            builtin_suite.effector(),
+        ));
         builtin_suite.register_into(&mut registry);
 
         // Client mode: `preview_edit` (daemon-side worktree) is not registered; `shard_recall`
@@ -3234,6 +3274,7 @@ impl DaemonHost {
         .with_approval_handler(Arc::clone(&approval_broker) as Arc<dyn ApprovalHandler>)
         .with_observer(Arc::clone(&telemetry) as Arc<dyn crate::telemetry::events::TurnObserver>)
         .with_secret_index(index_source)
+        .with_folder_index(folder_index)
         .with_config(TurnEngineConfig {
             budget_tokens: agd_config.budget_tokens,
             ..TurnEngineConfig::default()
@@ -3407,6 +3448,8 @@ impl DaemonHost {
             default_model: agd_config.default_model.clone(),
             hosted: client_mode,
             secret_index: client_mode.then(|| sent_index.clone()),
+            remote_effector,
+            note_user_text,
             telemetry: Arc::clone(&telemetry),
         });
 
@@ -3631,6 +3674,24 @@ impl Drop for RunningDaemon {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_users_own_typed_text_can_name_folders() {
+        use agd_proto::SubmitQueueMode as M;
+        for source in ["tui", "cli", "interactive", ""] {
+            assert!(typed_by_user(M::StartOrSteer, source), "{source:?}");
+            assert!(typed_by_user(M::Steer, source), "{source:?}");
+        }
+        assert!(typed_by_user(M::FollowUp, "tui") && typed_by_user(M::FollowUp, "cli"));
+        // A follow-up from another source is tagged and does not count; neither do events,
+        // intentions or any steer that another source injected.
+        for source in ["mail", "intention:nightly", "scheduled:cron", "web", "hook_retry"] {
+            assert!(!typed_by_user(M::StartOrSteer, source), "{source:?}");
+            assert!(!typed_by_user(M::Steer, source), "{source:?}");
+            assert!(!typed_by_user(M::FollowUp, source), "{source:?}");
+        }
+        assert!(!typed_by_user(M::FollowUp, "interactive"));
+    }
+
     use super::*;
     use agd_core::schema::ProviderId;
     use crate::scheduler::Intention;

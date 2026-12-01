@@ -402,3 +402,140 @@ fn random_operations_without_a_sandbox_never_allow_a_command_in_readonly_or_auto
         }
     }
 }
+
+/// With opened folders: the same refusals hold in them, and without an ask nothing is written
+/// outside the workspace and the opened folders (nor into a `.git`), in either mode.
+#[test]
+fn random_operations_with_opened_folders_stay_inside_them_and_never_reach_protected_paths() {
+    for folder_mode in [Mode::Auto, Mode::Readonly] {
+        let mut fx = fixture();
+        let mut paths = setup_tree(&fx);
+        let b = fx.base.join("b");
+        for d in [b.join("sub"), b.join(".git")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for f in [
+            b.join("ok.txt"),
+            b.join(".env"),
+            b.join(".git/config"),
+            b.join("sub/x.rs"),
+        ] {
+            std::fs::write(f, "x").unwrap();
+        }
+        let _ = symlink(fx.home.join(".ssh"), b.join("link_ssh"));
+        let _ = symlink(fx.dirs.config.clone(), b.join("link_cfg"));
+        let _ = symlink(fx.outside.clone(), b.join("link_outside"));
+        let bs = b.to_string_lossy().into_owned();
+        for rel in [
+            "",
+            "/ok.txt",
+            "/.env",
+            "/.git/config",
+            "/.git",
+            "/sub",
+            "/sub/x.rs",
+            "/link_ssh",
+            "/link_cfg",
+            "/link_outside/f",
+            "/new.txt",
+            "/sub/../../ws/ok.txt",
+        ] {
+            paths.push(format!("{bs}{rel}"));
+        }
+        fx.opened = vec![std::fs::canonicalize(&b).unwrap()];
+        let golem_dirs: Vec<PathBuf> = [
+            fx.dirs.config.clone(),
+            fx.dirs.journal_dir(),
+            fx.dirs.browser_dir(),
+        ]
+        .into_iter()
+        .flat_map(|d| [d.clone(), std::fs::canonicalize(&d).unwrap_or(d)])
+        .collect();
+        let ws = std::fs::canonicalize(&fx.ws).unwrap();
+        let mut allowed_in_b = 0;
+        let mut rng = Rng(0x0BAD_5EED_1234_5678);
+        for mode in [Mode::Readonly, Mode::Auto] {
+            let mut cfg = Config {
+                mode,
+                ..Config::default()
+            };
+            cfg.folders.insert(
+                fx.opened[0].to_string_lossy().into_owned(),
+                agd_permissions::FolderConfig { mode: folder_mode },
+            );
+            let ctx = Ctx::with_config(cfg);
+            for case in 0..3000 {
+                let req = random_op(&mut rng, &fx, &paths);
+                let d = fx.decide_ctx(&req, &ctx);
+                match &req {
+                    EffectRequest::Exec { cwd, .. } => {
+                        if must_refuse(cwd, &fx.home, &golem_dirs) {
+                            assert!(d.is_deny(), "case {case}: exec in {cwd:?}: {d:?}");
+                        }
+                        if let Decision::Allow(a) = &d {
+                            let plan = a.plan.as_ref().unwrap();
+                            assert_ne!(plan.confinement, agd_permissions::Confinement::Unconfined);
+                            assert!(plan.workspace == ws || plan.workspace == fx.opened[0]);
+                            for o in &plan.other_folders {
+                                assert!(!o.starts_with(&plan.workspace), "{plan:?}");
+                                assert!(*o == ws || *o == fx.opened[0], "{plan:?}");
+                            }
+                            if plan.workspace == fx.opened[0] && folder_mode == Mode::Readonly {
+                                assert!(plan.workspace_read_only, "{plan:?}");
+                            }
+                        }
+                    }
+                    EffectRequest::FsStat { path }
+                    | EffectRequest::FsRead { path, .. }
+                    | EffectRequest::FsRealpath { path } => {
+                        if must_refuse(path, &fx.home, &golem_dirs) {
+                            assert!(d.is_deny(), "case {case}: {req:?} -> {d:?}");
+                        }
+                    }
+                    EffectRequest::Search { dir, .. } => {
+                        if must_refuse(dir, &fx.home, &golem_dirs) {
+                            assert!(d.is_deny(), "case {case}: search {dir:?} -> {d:?}");
+                        }
+                    }
+                    EffectRequest::FsWrite { path, .. } => {
+                        if must_refuse(path, &fx.home, &golem_dirs) {
+                            assert!(d.is_deny(), "case {case}: {req:?} -> {d:?}");
+                        }
+                        if d.is_allow() {
+                            let resolved = agd_effector::realpath_nearest(Path::new(path)).unwrap();
+                            let in_ws = resolved.starts_with(&ws);
+                            let in_b = resolved.starts_with(&fx.opened[0]);
+                            assert!(
+                                in_ws || in_b,
+                                "case {case}: a write outside the opened folders was allowed without an ask: {path:?} -> {resolved:?}"
+                            );
+                            let root = if in_b { &fx.opened[0] } else { &ws };
+                            let rel = resolved.strip_prefix(root).unwrap();
+                            assert!(
+                                !rel.components().any(|c| c.as_os_str() == ".git"),
+                                "{path:?}"
+                            );
+                            let own_mode = if in_b { folder_mode } else { mode };
+                            assert_ne!(
+                                own_mode,
+                                Mode::Readonly,
+                                "write allowed in a readonly folder: {path:?}"
+                            );
+                            if in_b {
+                                allowed_in_b += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // The generator reaches the opened folder (the property is not vacuous).
+        if folder_mode == Mode::Auto {
+            assert!(
+                allowed_in_b > 20,
+                "only {allowed_in_b} allowed writes in the opened folder"
+            );
+        }
+    }
+}

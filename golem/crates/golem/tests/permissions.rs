@@ -1135,3 +1135,116 @@ fn modifier_keys_are_not_typed_into_the_secret_or_confirmation() {
     r.press(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
     assert_eq!(r.app.secret.as_ref().unwrap().len(), 0);
 }
+
+// ---------------------------------------------------------------------- opened folders
+
+fn with_folders(mut d: golem::permissions::PermData) -> golem::permissions::PermData {
+    d.folders = vec![
+        golem::permissions::FolderRow {
+            path: "/home/me/Code/other".into(),
+            shown: "~/Code/other".into(),
+            mode: PMode::Auto,
+            persisted: true,
+        },
+        golem::permissions::FolderRow {
+            path: "/home/me/Code/scratch".into(),
+            shown: "~/Code/scratch".into(),
+            mode: PMode::Readonly,
+            persisted: false,
+        },
+    ];
+    d
+}
+
+#[test]
+fn the_overlay_lists_opened_folders_with_their_modes_and_whether_they_are_kept() {
+    let mut r = Rig::new();
+    open(&mut r, with_folders(sample(PMode::Auto, false)));
+    let s = r.screen(100, 34);
+    assert!(s.contains("Opened folders"), "{s}");
+    assert!(
+        s.contains("~/Code/other") && s.contains("auto · kept"),
+        "{s}"
+    );
+    assert!(
+        s.contains("~/Code/scratch") && s.contains("readonly · for now"),
+        "{s}"
+    );
+    // Without any, the section is not there.
+    let mut r = Rig::new();
+    open(&mut r, sample(PMode::Auto, false));
+    assert!(!r.screen(100, 30).contains("Opened folders"));
+}
+
+#[test]
+fn x_closes_the_selected_folder_and_m_changes_its_mode() {
+    let mut r = Rig::new();
+    open(&mut r, with_folders(sample(PMode::Auto, false)));
+    // The folders come first in the selection; the rules after them.
+    assert_eq!(r.app.perm.as_ref().unwrap().selected, 0);
+    r.keys("j");
+    assert_eq!(
+        r.keys("x"),
+        user(UserAction::FolderClose {
+            path: "/home/me/Code/scratch".into()
+        })
+    );
+    // `m` on a folder row opens the folder's mode picker, not the system/folder one.
+    let acts = r.keys("m");
+    assert!(acts.is_empty(), "{acts:?}");
+    assert!(r.app.picker.is_some());
+    assert_eq!(
+        type_line_in_picker(&mut r, "readonly"),
+        user(UserAction::PermFolderMode {
+            path: "/home/me/Code/scratch".into(),
+            mode: PMode::Readonly
+        })
+    );
+    // On a rule row, x says what it closes, dd still deletes the rule.
+    r.keys("jj");
+    assert!(r.keys("x").is_empty());
+    assert_eq!(r.keys("dd"), user(UserAction::PermDeleteRule { index: 1 }));
+    // G goes to the last row of the combined list.
+    r.keys("gg");
+    r.keys("G");
+    assert_eq!(r.app.perm.as_ref().unwrap().selected, 4);
+}
+
+fn type_line_in_picker(r: &mut Rig, choice: &str) -> Vec<Action> {
+    r.keys(choice);
+    r.code(KeyCode::Enter)
+}
+
+#[test]
+fn the_folder_command_forms() {
+    let mut r = Rig::new();
+    assert_eq!(
+        type_line(&mut r, "/folder open ~/Code/other"),
+        user(UserAction::FolderOpen {
+            path: "~/Code/other".into(),
+            always: false
+        })
+    );
+    assert_eq!(
+        type_line(&mut r, "/folder open --always ~/Code/other"),
+        user(UserAction::FolderOpen {
+            path: "~/Code/other".into(),
+            always: true
+        })
+    );
+    assert_eq!(
+        type_line(&mut r, "/folder close ~/Code/other"),
+        user(UserAction::FolderClose {
+            path: "~/Code/other".into()
+        })
+    );
+    assert_eq!(type_line(&mut r, "/folder"), user(UserAction::PermOpen));
+    for bad in ["/folder open", "/folder open --always", "/folder nonsense"] {
+        let mut r = Rig::new();
+        let acts = type_line(&mut r, bad);
+        assert!(
+            acts.iter().all(|a| !matches!(a, Action::User(_))),
+            "{bad}: {acts:?}"
+        );
+    }
+}

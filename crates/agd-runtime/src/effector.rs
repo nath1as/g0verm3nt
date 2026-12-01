@@ -132,6 +132,19 @@ pub trait Effector: Send + Sync {
     fn canonicalize_nearest<'a>(&'a self, _path: &'a str) -> EffectFuture<'a, Option<String>> {
         Box::pin(async { None })
     }
+
+    /// The folders open besides the workspace (canonical path and mode), as far as the daemon
+    /// knows: the permission engine's list for a local daemon, the list the client sent (and the
+    /// answers to `FolderOpen`) for a client effector. Empty by default.
+    fn opened_folders(&self) -> Vec<agd_proto::effect::FolderEntry> {
+        Vec::new()
+    }
+
+    /// Tells the permission engine behind this effector what the user typed to the mind (the
+    /// user's own typed text only), so a `folder_open` for a path in it needs no question. A
+    /// client effector's engine lives on the client and keeps its own record; the default does
+    /// nothing.
+    fn note_user_text(&self, _text: &str) {}
 }
 
 /// Converts the answer to an `Exec` request into what the receipt code works with, reporting
@@ -208,6 +221,12 @@ impl<E: Effector + ?Sized> Effector for Arc<E> {
     }
     fn canonicalize_nearest<'a>(&'a self, path: &'a str) -> EffectFuture<'a, Option<String>> {
         (**self).canonicalize_nearest(path)
+    }
+    fn opened_folders(&self) -> Vec<agd_proto::effect::FolderEntry> {
+        (**self).opened_folders()
+    }
+    fn note_user_text(&self, text: &str) {
+        (**self).note_user_text(text)
     }
 }
 

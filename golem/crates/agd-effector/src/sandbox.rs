@@ -508,6 +508,17 @@ const CONFINED_HIDDEN_DIRS: &[&str] = &[
     "/var/mail",
 ];
 
+/// Whether a confined command (home hidden, see [`LocalConfinement`]) cannot see `path` unless
+/// the path is inside a folder bound back in: it lies under `home` or under one of the directories
+/// emptied for the run (`/home`, `/root`, `/run`, `/mnt`, ...). Lexical: the caller passes the
+/// canonical form when it has one.
+pub fn confined_hides(path: &Path, home: &Path) -> bool {
+    if !home.as_os_str().is_empty() && home.parent().is_some() && path.starts_with(home) {
+        return true;
+    }
+    CONFINED_HIDDEN_DIRS.iter().any(|d| path.starts_with(d))
+}
+
 fn resolves_into_credential(path: &Path, canon: &Path, home: &Path, canon_home: &Path) -> bool {
     for form in [path, canon] {
         if form
@@ -834,6 +845,52 @@ mod tests {
             build_sandboxed_command(&spec, &mock_caps(true)),
             Err(SandboxError::InvalidConfig(_))
         ));
+    }
+
+    #[test]
+    fn several_folders_are_bound_one_read_write_and_the_others_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = base.join("home");
+        let (a, b, c) = (
+            home.join("Code/a"),
+            home.join("Code/b"),
+            base.join("srv-like/c"),
+        );
+        for d in [&a, &b, &c] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // The command works in `a`; `b` and `c` (one outside the home directory) are visible
+        // read-only, bound before the writable one.
+        let mut spec = SandboxCommandSpec::new("ls", &a, SandboxProfile::WorktreeRwNetDisabled);
+        spec.worktree_dir = Some(a.clone());
+        spec.confinement = Some(LocalConfinement {
+            home: Some(home.clone()),
+            read_only: vec![b.clone(), c.clone()],
+        });
+        let args = build_sandboxed_command(&spec, &mock_caps(true))
+            .unwrap()
+            .args;
+        let pos = |pat: &[&str]| {
+            args.windows(pat.len())
+                .position(|w| w.iter().zip(pat).all(|(x, y)| x == y))
+        };
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let tmpfs_home = pos(&["--tmpfs", &s(&home)]).expect("home hidden");
+        let ro_b = pos(&["--ro-bind", &s(&b), &s(&b)]).expect("b read-only");
+        let ro_c = pos(&["--ro-bind", &s(&c), &s(&c)]).expect("c read-only");
+        let rw_a = pos(&["--bind", &s(&a), &s(&a)]).expect("a writable");
+        assert!(tmpfs_home < ro_b && ro_b < rw_a && ro_c < rw_a);
+        assert!(pos(&["--bind", &s(&b), &s(&b)]).is_none());
+        assert!(pos(&["--bind", &s(&c), &s(&c)]).is_none());
+        // The same rule decides what a confined command cannot see.
+        assert!(confined_hides(&home.join("Code/other"), &home));
+        assert!(confined_hides(
+            Path::new("/home/x/y"),
+            Path::new("/nonexistent")
+        ));
+        assert!(!confined_hides(Path::new("/usr/bin"), &home));
+        assert!(!confined_hides(&home, Path::new("")));
     }
 
     fn shape_args(opts: ConfineOptions) -> (Vec<String>, String, String) {

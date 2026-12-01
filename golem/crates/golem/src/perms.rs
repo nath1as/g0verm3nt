@@ -16,7 +16,7 @@ use agd_permissions::{
 };
 
 use crate::permissions::{
-    DecisionRow, PermData, PermStatus, RuleGroup, RuleRow, UndoRow, mode_words,
+    DecisionRow, FolderRow, PermData, PermStatus, RuleGroup, RuleRow, UndoRow, mode_words,
 };
 
 /// Golem's workspace-wide permission state: the engine and the host it decides for.
@@ -136,9 +136,78 @@ impl Perms {
                 no_sandbox: !e.host().sandbox.bwrap_available,
             },
             workspace: crate::view::tilde(&ws.to_string_lossy()),
+            folders: folder_rows(&e, &home),
             rules,
             decisions,
         }
+    }
+
+    // ---- opened folders ------------------------------------------------------------------
+
+    /// The folders open besides the workspace, for the overlay and `/folder close`.
+    pub fn folder_rows(&self) -> Vec<FolderRow> {
+        let mut e = self.e();
+        e.refresh();
+        let home = std::path::PathBuf::from(&e.host().home);
+        folder_rows(&e, &home)
+    }
+
+    /// `/folder open`: opens a folder for the agent on the user's own say-so. A folder opened
+    /// for now lives in this process's engine, which only decides for a daemon that runs its
+    /// effects through golem (`executes_here`); for a local daemon the folder is recorded in
+    /// `permissions.toml`, which that daemon reads.
+    pub fn folder_open(
+        &self,
+        text: &str,
+        always: bool,
+        executes_here: bool,
+    ) -> Result<String, String> {
+        let mut e = self.e();
+        let path = absolute(text, e.host());
+        let persist = always || !executes_here;
+        let f = e.open_folder(&path, persist).map_err(|e| e.to_string())?;
+        let home = e.host().home.clone();
+        Ok(format!(
+            "[folder] {} is open for the agent ({}, {})",
+            shown_path(&f.path, &home),
+            f.mode,
+            if persist { "kept" } else { "until golem ends" }
+        ))
+    }
+
+    /// `/folder close` and `x` in the overlay.
+    pub fn folder_close(&self, text: &str) -> Result<String, String> {
+        let mut e = self.e();
+        let path = absolute(text, e.host());
+        match e.close_folder(&path) {
+            Ok(true) => Ok(format!(
+                "[folder] {} closed",
+                shown_path(&path, &e.host().home)
+            )),
+            Ok(false) => Err(format!("{} is not an opened folder", path.display())),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn folder_mode(&self, text: &str, mode: Mode) -> Result<String, String> {
+        let mut e = self.e();
+        let path = absolute(text, e.host());
+        e.set_folder_mode(&path, mode)
+            .map(|c| c.summary)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Records the paths in what the user typed to the agent, so that opening those folders
+    /// needs no question. Only text the user typed at this prompt belongs here.
+    pub fn note_user_text(&self, text: &str) {
+        self.e().note_user_text(text);
+    }
+
+    /// The opened folders as sent to a daemon with a client effector.
+    pub fn opened_entries(&self) -> Vec<agd_proto::effect::FolderEntry> {
+        let mut e = self.e();
+        e.refresh();
+        e.opened_entries()
     }
 
     /// The audit log, newest first.
@@ -314,6 +383,45 @@ impl Perms {
     }
 }
 
+fn folder_rows(e: &Engine, home: &std::path::Path) -> Vec<FolderRow> {
+    let home_s = home.to_string_lossy();
+    e.opened_folders()
+        .into_iter()
+        .map(|f| FolderRow {
+            shown: shown_path(&f.path, &home_s),
+            path: f.path.to_string_lossy().into_owned(),
+            mode: f.mode,
+            persisted: f.source == agd_permissions::FolderSource::Persisted,
+        })
+        .collect()
+}
+
+fn shown_path(p: &Path, home: &str) -> String {
+    match p.strip_prefix(home) {
+        Ok(rel) if !home.is_empty() && !rel.as_os_str().is_empty() => {
+            format!("~/{}", rel.display())
+        }
+        _ => p.display().to_string(),
+    }
+}
+
+/// A path as the user typed it: `~` expanded, relative to the workspace.
+fn absolute(text: &str, host: &agd_proto::effect::HostInfo) -> std::path::PathBuf {
+    let text = text.trim();
+    let p = if text == "~" {
+        std::path::PathBuf::from(&host.home)
+    } else if let Some(rest) = text.strip_prefix("~/") {
+        Path::new(&host.home).join(rest)
+    } else {
+        std::path::PathBuf::from(text)
+    };
+    if p.is_absolute() {
+        p
+    } else {
+        Path::new(&host.workspace_root).join(p)
+    }
+}
+
 /// What `/undo` was asked to restore.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum UndoTarget {
@@ -339,6 +447,7 @@ const NO_PERMS: &str = "[permissions] not available: golem could not open its pe
 pub(crate) fn local_action(
     app: &mut App,
     perms: Option<&Perms>,
+    executes_here: bool,
     action: UserAction,
 ) -> Option<UserAction> {
     use crate::picker::RemoteList;
@@ -351,11 +460,14 @@ pub(crate) fn local_action(
             | UserAction::PermDeleteRule { .. }
             | UserAction::PermUndoConfig
             | UserAction::PermAuditLog
+            | UserAction::FolderOpen { .. }
+            | UserAction::FolderClose { .. }
+            | UserAction::PermFolderMode { .. }
             | UserAction::Undo { .. }
             | UserAction::SecretList
             | UserAction::SecretRemove { .. }
             | UserAction::SecretStore { .. }
-            | UserAction::LoadChoices(RemoteList::Undo | RemoteList::Secrets)
+            | UserAction::LoadChoices(RemoteList::Undo | RemoteList::Secrets | RemoteList::Folders)
     );
     if !local {
         return Some(action);
@@ -407,6 +519,18 @@ pub(crate) fn local_action(
             report(app, result);
         }
         UserAction::PermAuditLog => app.perm_log_loaded(perms.audit_log()),
+        UserAction::FolderOpen { path, always } => {
+            let result = perms.folder_open(&path, always, executes_here);
+            report(app, result);
+        }
+        UserAction::FolderClose { path } => {
+            let result = perms.folder_close(&path);
+            report(app, result);
+        }
+        UserAction::PermFolderMode { path, mode } => {
+            let result = perms.folder_mode(&path, mode);
+            report(app, result);
+        }
         UserAction::Undo { target, force } => {
             let entry = match perms.resolve_undo(&target) {
                 Ok(e) => e,
@@ -477,6 +601,14 @@ pub(crate) fn local_action(
                 app.picker_failed(list, "[undo] nothing to undo: no journalled file changes yet");
             } else {
                 app.picker_loaded(list, crate::picker::undo_choices(&rows));
+            }
+        }
+        UserAction::LoadChoices(list @ RemoteList::Folders) => {
+            let rows = perms.folder_rows();
+            if rows.is_empty() {
+                app.picker_failed(list, "[folder] no folders are open besides the workspace");
+            } else {
+                app.picker_loaded(list, crate::picker::folder_choices(&rows));
             }
         }
         UserAction::LoadChoices(list @ RemoteList::Secrets) => {

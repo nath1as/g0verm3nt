@@ -13,6 +13,7 @@ pub enum OpKind {
     Delete,
     Exec,
     Cancel,
+    OpenFolder,
 }
 
 impl OpKind {
@@ -26,6 +27,7 @@ impl OpKind {
             OpKind::Delete => "delete",
             OpKind::Exec => "exec",
             OpKind::Cancel => "cancel",
+            OpKind::OpenFolder => "open_folder",
         }
     }
 }
@@ -69,6 +71,12 @@ pub enum Operation {
     },
     Exec(ExecOp),
     Cancel,
+    /// Open another folder for the agent to work within. `user_named` is the requester's claim
+    /// that the user typed the path; the engine confirms it against its own record.
+    OpenFolder {
+        path: String,
+        user_named: bool,
+    },
 }
 
 impl Operation {
@@ -103,6 +111,10 @@ impl Operation {
                 approval: approval.clone(),
             }),
             EffectRequest::Cancel { .. } => Operation::Cancel,
+            EffectRequest::FolderOpen { path, user_named } => Operation::OpenFolder {
+                path: path.clone(),
+                user_named: *user_named,
+            },
         }
     }
 
@@ -124,6 +136,7 @@ impl Operation {
             Operation::Delete { .. } => OpKind::Delete,
             Operation::Exec(_) => OpKind::Exec,
             Operation::Cancel => OpKind::Cancel,
+            Operation::OpenFolder { .. } => OpKind::OpenFolder,
         }
     }
 

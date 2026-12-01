@@ -64,6 +64,21 @@
 //!    unconfined), the secrets from `engine.secrets().injection(&plan.secrets)`, and
 //!    `engine.scrubber().stream()` for chunked output.
 //!
+//! # Opened folders
+//!
+//! Besides the workspace the engine knows *opened folders* ([`Engine::opened_folders`]): the
+//! `[folders."<path>"]` entries of `permissions.toml` that are existing folders, and the ones
+//! opened for this process only. "Inside" for file operations is inside the workspace or any of
+//! them; a command is confined to the opened folder that holds its working directory (the plan's
+//! `workspace`, writable by that folder's own mode) and the others are visible read-only
+//! (`ExecPlan::other_folders`). `EffectRequest::FolderOpen` (the mind's `folder_open`) is
+//! decided like any operation: refused for `/`, the home directory, system and credential paths
+//! and golem's own directories ([`folders::refusal`]); allowed without a question when the
+//! requester claims the user named the path **and** the engine's own record of what the user
+//! typed ([`Engine::note_user_text`], fed with the user's typed text only) covers it; otherwise
+//! asked (yes once, always = a folder entry with mode `auto`, no, never). [`Engine::open_folder`]
+//! / [`Engine::close_folder`] / [`Engine::set_folder_mode`] are the user's own controls.
+//!
 //! # Rules in force
 //!
 //! Evaluation order: hard refusals (credential paths, the secrets file, golem's configuration, the
@@ -95,6 +110,7 @@ pub mod config;
 pub mod decide;
 pub mod destructive;
 pub mod engine;
+pub mod folders;
 pub mod glob;
 pub mod journal;
 pub mod ops;
@@ -107,6 +123,7 @@ mod util;
 pub use config::*;
 pub use decide::*;
 pub use engine::*;
+pub use folders::{FolderSource, OpenedFolder, UserNamed};
 pub use ops::*;
 pub use paths::{Dirs, FsResolver, PathResolver};
 pub use plan::*;
@@ -121,6 +138,7 @@ pub(crate) fn decide_label(op: &Operation) -> String {
         | Operation::Write { path, .. }
         | Operation::Delete { path } => paths::sanitize(path),
         Operation::Search { dir } => paths::sanitize(dir),
+        Operation::OpenFolder { path, .. } => paths::sanitize(path),
         Operation::Cancel => String::new(),
     }
 }

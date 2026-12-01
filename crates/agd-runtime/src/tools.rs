@@ -41,7 +41,9 @@ use agd_core::schema::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use agd_proto::effect::{HostInfo, WriteExpectation};
+use agd_proto::effect::{
+    EffectErrorCode, EffectRequest, EffectResponse, HostInfo, WriteExpectation,
+};
 
 use crate::effector::{
     EffectError, Effector, EffectorExt, ExecSpec, LocalEffector, NO_HOST_MESSAGE, mtime_to_u64,
@@ -62,6 +64,12 @@ pub const TOOL_FS_EDIT_HASHLINE: &str = "fs_edit_hashline";
 pub const TOOL_APPLY_PATCH: &str = "apply_patch";
 pub const TOOL_SEARCH_CODE: &str = "search_code";
 pub const TOOL_BASH: &str = "bash";
+pub const TOOL_FOLDER_OPEN: &str = "folder_open";
+
+/// Appended to the result of a confined command whose text names a path the sandbox hides.
+pub const HIDDEN_PATHS_NOTE: &str = "paths outside the opened folders are hidden from this command; open a folder with folder_open, or ask for needs: unconfined";
+/// What a file tool says about a path it cannot find outside the opened folders.
+const HIDDEN_OR_MISSING: &str = "hidden or missing (outside the opened folders); use folder_open";
 
 const DEFAULT_BASH_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_SEARCH_MAX_MATCHES: usize = 100;
@@ -280,15 +288,90 @@ impl ToolPolicyClassifier for BashToolClassifier {
 struct HostCtx {
     root: PathBuf,
     home: String,
+    /// The folders open besides the workspace (canonical).
+    opened: Vec<PathBuf>,
 }
 
 impl HostCtx {
-    fn from_info(info: &HostInfo) -> Self {
+    fn from_info(info: &HostInfo, opened: Vec<PathBuf>) -> Self {
         Self {
             root: normalize_lexical(Path::new(&info.workspace_root)),
             home: info.home.clone(),
+            opened,
         }
     }
+
+    /// Whether `path` is inside the workspace or an opened folder.
+    fn inside_folders(&self, path: &Path) -> bool {
+        path.starts_with(&self.root) || self.opened.iter().any(|o| path.starts_with(o))
+    }
+
+    /// Whether a confined command cannot see `path`: outside every opened folder, in the part of
+    /// the machine the sandbox empties.
+    fn hidden_from_commands(&self, path: &Path) -> bool {
+        !self.inside_folders(path)
+            && agd_effector::confined_hides(path, Path::new(&self.home))
+            && !self.visible_tool_dir(path)
+    }
+
+    /// The tool directories a confined command may still read (the default `sandbox_read` list).
+    fn visible_tool_dir(&self, path: &Path) -> bool {
+        if self.home.is_empty() {
+            return false;
+        }
+        agd_permissions::DEFAULT_SANDBOX_READ.iter().any(|raw| {
+            raw.strip_prefix("~/")
+                .is_some_and(|rel| path.starts_with(Path::new(&self.home).join(rel)))
+        })
+    }
+
+    /// The message for a path that was not found: "hidden or missing" outside the opened
+    /// folders (where the sandbox hides things), the plain `plain` text elsewhere.
+    fn missing(&self, path: &Path, plain: String) -> String {
+        if self.hidden_from_commands(path) {
+            format!("'{}': {HIDDEN_OR_MISSING}", path.display())
+        } else {
+            plain
+        }
+    }
+}
+
+/// Whether a confined command's text names a path outside every opened folder that the sandbox
+/// hides (an absolute or `~` path, or a `..` that leaves the folder it runs in), or lists or
+/// enters a folder above the workspace.
+fn names_hidden_path(command: &str, cwd: &Path, host: &HostCtx) -> bool {
+    let separators = |c: char| {
+        c.is_whitespace()
+            || matches!(c, '"' | '\'' | '`' | ';' | '|' | '&' | '(' | ')' | '<' | '>' | '=' | ':' | ',' | '{' | '}')
+    };
+    for word in command.split(separators) {
+        let word = if word.ends_with("..") {
+            word
+        } else {
+            word.trim_end_matches(['.', '*'])
+        };
+        let cand = if word == "~" || word.starts_with("~/") {
+            expand_tilde_in(word, &host.home)
+        } else if word.starts_with('/') {
+            PathBuf::from(word)
+        } else if word == ".." || word.starts_with("../") || word.contains("/../") || word.ends_with("/..") {
+            cwd.join(word)
+        } else {
+            continue;
+        };
+        if !cand.is_absolute() {
+            continue;
+        }
+        let cand = normalize_lexical(&cand);
+        if host.hidden_from_commands(&cand) {
+            return true;
+        }
+        // A folder above the workspace shows only what was bound back into it.
+        if cand.parent().is_some() && host.root.starts_with(&cand) && cand != host.root {
+            return true;
+        }
+    }
+    false
 }
 
 type EpochReadKey = (String, Option<usize>, Option<usize>, bool);
@@ -309,6 +392,8 @@ pub struct BuiltInToolSuite<B: ContinuumBackend + Send + 'static> {
     project_id_cache: Arc<Mutex<Option<String>>>,
     /// Classify tool targets against the attached host's workspace root (client-effector mode).
     policy_root_from_host: bool,
+    /// What the user typed to the mind (see [`Self::note_user_text`]).
+    user_named: Arc<Mutex<agd_permissions::UserNamed>>,
 }
 
 impl<B: ContinuumBackend + Send + 'static> Clone for BuiltInToolSuite<B> {
@@ -326,6 +411,7 @@ impl<B: ContinuumBackend + Send + 'static> Clone for BuiltInToolSuite<B> {
             default_timeout: self.default_timeout,
             project_id_cache: Arc::clone(&self.project_id_cache),
             policy_root_from_host: self.policy_root_from_host,
+            user_named: Arc::clone(&self.user_named),
         }
     }
 }
@@ -371,7 +457,32 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             default_timeout: Duration::from_millis(DEFAULT_BASH_TIMEOUT_MS),
             project_id_cache: Arc::new(Mutex::new(None)),
             policy_root_from_host: false,
+            user_named: Arc::new(Mutex::new(agd_permissions::UserNamed::default())),
         }
+    }
+
+    /// Records the absolute and `~` paths in `text`, which the user typed to the mind: a
+    /// `folder_open` for a path in it needs no question. Call this with the user's own typed
+    /// text only, never tool output, file or web content or text another source injected. The
+    /// record is in memory and ends with the process; a local daemon's permission engine is
+    /// told as well.
+    pub fn note_user_text(&self, text: &str) {
+        let home = self
+            .effector
+            .host()
+            .map(|h| h.home)
+            .or_else(|| std::env::var("HOME").ok())
+            .unwrap_or_default();
+        self.user_named
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .note_lexical(text, &home);
+        self.effector.note_user_text(text);
+    }
+
+    /// The record handle, to share with the daemon's input path.
+    pub fn user_named(&self) -> Arc<Mutex<agd_permissions::UserNamed>> {
+        Arc::clone(&self.user_named)
     }
 
     /// Classify tool targets (for policy and approvals) against the attached host's workspace
@@ -544,7 +655,13 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
         }
-        Ok(HostCtx::from_info(&info))
+        let opened = self
+            .effector
+            .opened_folders()
+            .into_iter()
+            .map(|f| PathBuf::from(f.path))
+            .collect();
+        Ok(HostCtx::from_info(&info, opened))
     }
 
     /// Build [`CoreToolSpec`] descriptors for all six built-in tools backed by `self`.
@@ -613,6 +730,13 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             )
             .with_target_keys(["path"])
             .with_classifier(Arc::new(path_clf(ActionCategory::Read, true))),
+            CoreToolSpec::new(
+                folder_open_def(),
+                ActionCategory::Read,
+                Arc::clone(&executor),
+            )
+            .with_target_keys(["path"])
+            .with_classifier(Arc::new(path_clf(ActionCategory::Read, false))),
             CoreToolSpec::new(bash_def(), ActionCategory::HostShell, executor)
                 .with_target_keys(["command"])
                 .with_classifier(Arc::new(BashToolClassifier)),
@@ -655,10 +779,13 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         let stat = match self.effector.fs_stat(&resolved_str).await {
             Ok(st) if st.exists => st,
             Ok(_) => {
-                return Ok(RawToolOutput::err(format!(
-                    "failed to stat '{}': {}",
-                    resolved.display(),
-                    missing_path_error()
+                return Ok(RawToolOutput::err(host.missing(
+                    &resolved,
+                    format!(
+                        "failed to stat '{}': {}",
+                        resolved.display(),
+                        missing_path_error()
+                    ),
                 ))
                 .with_taint(TaintLevel::LocalRepo));
             }
@@ -1050,6 +1177,10 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             Err(err) => {
                 if err.is_not_found() {
                     let _ = self.check_tracked_drift(&relpath, None);
+                    return Ok(RawToolOutput::err(host.missing(
+                        &resolved,
+                        format!("failed to read '{relpath}': {err}"),
+                    )));
                 }
                 return Ok(RawToolOutput::err(format!(
                     "failed to read '{relpath}': {err}"
@@ -1337,10 +1468,13 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         let stat = match self.effector.fs_stat(&target_str).await {
             Ok(st) if st.exists => st,
             Ok(_) => {
-                return Ok(RawToolOutput::err(format!(
-                    "failed to stat search path '{}': {}",
-                    target.display(),
-                    missing_path_error()
+                return Ok(RawToolOutput::err(host.missing(
+                    &target,
+                    format!(
+                        "failed to stat search path '{}': {}",
+                        target.display(),
+                        missing_path_error()
+                    ),
                 ))
                 .with_taint(TaintLevel::LocalRepo));
             }
@@ -1481,10 +1615,13 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 )));
             }
             Ok(_) => {
-                return Ok(RawToolOutput::err(format!(
-                    "bash cwd '{}' does not exist: {}",
-                    effective_cwd.display(),
-                    missing_path_error()
+                return Ok(RawToolOutput::err(host.missing(
+                    &effective_cwd,
+                    format!(
+                        "bash cwd '{}' does not exist: {}",
+                        effective_cwd.display(),
+                        missing_path_error()
+                    ),
                 )));
             }
             Err(err) => {
@@ -1582,6 +1719,11 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         {
             sections.push(hint.to_string());
         }
+        if profile != SandboxProfile::HostFull
+            && names_hidden_path(&parsed.command, &effective_cwd, &host)
+        {
+            sections.push(HIDDEN_PATHS_NOTE.to_string());
+        }
         let mut raw_out = RawToolOutput {
             content: sections.join("\n"),
             is_error,
@@ -1596,6 +1738,75 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             ));
         }
         Ok(raw_out)
+    }
+
+    async fn exec_folder_open(&self, args: Value) -> EngineResult<RawToolOutput> {
+        let parsed: FolderOpenArgs = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(err) => {
+                return Ok(RawToolOutput::err(format!(
+                    "invalid folder_open arguments: {err}"
+                )));
+            }
+        };
+        let raw = parsed.path.trim();
+        if raw.is_empty() {
+            return Ok(RawToolOutput::err("folder_open requires a non-empty 'path'"));
+        }
+        let host = match self.attached_host() {
+            Ok(c) => c,
+            Err(out) => return Ok(out.with_taint(TaintLevel::LocalRepo)),
+        };
+        // `~` and relative paths are resolved here with the host's home and workspace; the
+        // symlinks are resolved on the machine with the hands, which also decides.
+        let resolved = match self.resolve_and_guard_path(&host, raw).await {
+            Ok(p) => p,
+            Err(msg) => return Ok(RawToolOutput::err(msg).with_taint(TaintLevel::LocalRepo)),
+        };
+        let canonical = canonicalize_nearest_existing(&*self.effector, &resolved).await;
+        // The claim that the user typed this path (the executing side confirms it): in the
+        // record, by the path the mind gave or by where it leads.
+        let claim = {
+            let named = self.user_named.lock().unwrap_or_else(|e| e.into_inner());
+            named.covers(&resolved) || canonical.as_deref().is_some_and(|c| named.covers(c))
+        };
+        let resp = self
+            .effector
+            .call(EffectRequest::FolderOpen {
+                path: resolved.to_string_lossy().into_owned(),
+                user_named: claim,
+            })
+            .await;
+        Ok(match resp {
+            EffectResponse::Folder {
+                path,
+                entries,
+                entries_truncated,
+                opened,
+            } => {
+                let mut lines = vec![format!("opened {path}")];
+                let more = if entries_truncated { ", ..." } else { "" };
+                if entries.is_empty() {
+                    lines.push("(empty)".to_string());
+                } else {
+                    lines.push(format!("entries: {}{more}", entries.join("  ")));
+                }
+                let all: Vec<String> = opened.iter().map(|f| f.path.clone()).collect();
+                lines.push(format!("opened folders besides the workspace: {}", all.join(", ")));
+                RawToolOutput::ok(lines.join("\n")).with_taint(TaintLevel::LocalRepo)
+            }
+            EffectResponse::Error { code, message } => {
+                let text = match code {
+                    EffectErrorCode::DeniedByGuard | EffectErrorCode::DeniedByUser => {
+                        format!("folder_open was not done: {message}")
+                    }
+                    _ => format!("folder_open failed: {message}"),
+                };
+                RawToolOutput::err(text).with_taint(TaintLevel::LocalRepo)
+            }
+            other => RawToolOutput::err(format!("folder_open: unexpected answer {other:?}"))
+                .with_taint(TaintLevel::LocalRepo),
+        })
     }
 
     async fn run_inline_verify(
@@ -2101,6 +2312,7 @@ impl<B: ContinuumBackend + Send + 'static> ToolExecutor for BuiltInToolSuite<B> 
                 TOOL_APPLY_PATCH => self.exec_apply_patch(args, ctx).await,
                 TOOL_SEARCH_CODE => self.exec_search_code(args).await,
                 TOOL_BASH => self.exec_bash(args, ctx).await,
+                TOOL_FOLDER_OPEN => self.exec_folder_open(args).await,
                 other => Err(EngineError::Tool {
                     tool: other.to_string(),
                     message: format!("unknown built-in tool '{other}'"),
@@ -2281,7 +2493,7 @@ fn search_code_def() -> ToolDef {
 fn bash_def() -> ToolDef {
     ToolDef {
         name: TOOL_BASH.into(),
-        description: "Run a shell command confined to the workspace: writes only inside it, no network, home hidden. Ask for more with `needs`; the user is asked unless a rule allows it.".into(),
+        description: "Run a shell command confined to the workspace: writes only inside it, no network, home hidden. Ask for more with `needs`; the user is asked unless a rule allows it. Commands see only the opened folders (listed in context). Another folder is opened with `folder_open`.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -2300,6 +2512,20 @@ fn bash_def() -> ToolDef {
                 }
             },
             "required": ["command"]
+        }),
+    }
+}
+
+fn folder_open_def() -> ToolDef {
+    ToolDef {
+        name: TOOL_FOLDER_OPEN.into(),
+        description: "Open another folder to work in (a project the user points at). Commands and file tools then work there; the user is asked unless they named the path.".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "Folder to open; `~` allowed." }
+            },
+            "required": ["path"]
         }),
     }
 }
@@ -2575,6 +2801,11 @@ struct SearchCodeArgs {
     path: Option<String>,
     #[serde(default = "default_max_matches")]
     max_matches: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct FolderOpenArgs {
+    path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4502,6 +4733,7 @@ mod effector_tests {
                 EffectRequest::Exec { .. } => "exec",
                 EffectRequest::Cancel { .. } => "cancel",
                 EffectRequest::FsRealpath { .. } => "realpath",
+                EffectRequest::FolderOpen { .. } => "folder_open",
             })
             .collect()
     }
@@ -4896,6 +5128,188 @@ mod effector_tests {
         assert!(!out.content.contains("retry with needs"), "{}", out.content);
     }
 
+    fn folder_reply(path: &str) -> EffectResponse {
+        EffectResponse::Folder {
+            path: path.to_string(),
+            entries: vec!["src/".into(), "README.md".into()],
+            entries_truncated: false,
+            opened: vec![agd_proto::effect::FolderEntry {
+                path: path.to_string(),
+                mode: "auto".into(),
+            }],
+        }
+    }
+
+    async fn run_bash_text(opened: &[&str], command: &str, needs: Option<&str>) -> String {
+        let rec = Arc::new(RecordingEffector::new(&[("/ws/keep", "")]));
+        rec.set_exec_handler(|_, _| exec_ok("fine\n"));
+        rec.set_opened(opened);
+        let (suite, _b) = suite_on(&rec);
+        let mut args = json!({ "command": command });
+        if let Some(n) = needs {
+            args["needs"] = json!(n);
+        }
+        let tool_ctx = ToolExecutionContext {
+            sandbox: Some(if needs.is_some() {
+                SandboxProfile::HostFull
+            } else {
+                SandboxProfile::WorktreeRwNetDisabled
+            }),
+            ..ctx()
+        };
+        suite
+            .execute(TOOL_BASH, args, &tool_ctx)
+            .await
+            .unwrap()
+            .content
+    }
+
+    #[tokio::test]
+    async fn a_confined_command_naming_a_hidden_path_carries_the_note() {
+        let note = HIDDEN_PATHS_NOTE;
+        assert_eq!(
+            note,
+            "paths outside the opened folders are hidden from this command; open a folder with folder_open, or ask for needs: unconfined"
+        );
+        // The failure that started this: listing the parent folder of the project.
+        let out = run_bash_text(&[], "ls /home/tester/Code/", None).await;
+        assert!(out.contains(note), "{out}");
+        for cmd in [
+            "ls ~/Code",
+            "cd /home/tester/Code && ls",
+            "cat /home/tester/Code/other/README.md",
+            "git -C /home/tester/Code/other log",
+            "ls --color=auto /home/tester/Code/other",
+        ] {
+            let out = run_bash_text(&[], cmd, None).await;
+            assert!(out.contains(note), "{cmd}: {out}");
+        }
+        // Inside the workspace or an opened folder, or somewhere the sandbox shows: no note.
+        for cmd in [
+            "ls /ws/src",
+            "ls /home/tester/Code/other/src",
+            "cat /etc/hosts",
+            "ls ~/.cargo/bin",
+            "echo hi > /tmp/x",
+            "ls ..",
+            "echo https://example.com/a/b",
+            "ls src",
+        ] {
+            let out = run_bash_text(&["/home/tester/Code/other"], cmd, None).await;
+            assert!(!out.contains(note), "{cmd}: {out}");
+        }
+        // Asked for and given the whole machine: nothing is hidden.
+        let out = run_bash_text(&[], "ls /home/tester/Code/", Some("unconfined")).await;
+        assert!(!out.contains(note), "{out}");
+    }
+
+    #[tokio::test]
+    async fn folder_open_sends_the_users_claim_only_for_what_the_user_typed() {
+        let rec = Arc::new(RecordingEffector::new(&[("/ws/keep", "")]));
+        rec.set_folder_reply(folder_reply("/home/tester/Code/b"));
+        let (suite, _b) = suite_on(&rec);
+        let claims = |rec: &RecordingEffector| -> Vec<(String, bool)> {
+            rec.requests()
+                .into_iter()
+                .filter_map(|r| match r {
+                    EffectRequest::FolderOpen { path, user_named } => Some((path, user_named)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let open = |path: &str| {
+            let suite = Arc::clone(&suite);
+            let path = path.to_string();
+            async move {
+                suite
+                    .execute(TOOL_FOLDER_OPEN, json!({ "path": path }), &ctx())
+                    .await
+                    .unwrap()
+            }
+        };
+        // Nothing typed: no claim. A path that only a file or a command's output mentioned is
+        // not recorded either (only `note_user_text` records, and the daemon calls it with the
+        // user's typed text only).
+        let out = open("~/Code/b").await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("opened /home/tester/Code/b"), "{}", out.content);
+        assert!(out.content.contains("src/") && out.content.contains("README.md"));
+        assert_eq!(claims(&rec), [("/home/tester/Code/b".to_string(), false)]);
+        // The user types the path (with ~): a claim for it and for folders below it.
+        suite.note_user_text("what is in ~/Code/b?");
+        assert_eq!(rec.typed(), ["what is in ~/Code/b?"]);
+        open("/home/tester/Code/b").await;
+        open("~/Code/b/src").await;
+        // Its parent and a sibling are not covered.
+        open("~/Code").await;
+        open("~/Code/c").await;
+        let got = claims(&rec);
+        assert_eq!(
+            got[1..],
+            [
+                ("/home/tester/Code/b".to_string(), true),
+                ("/home/tester/Code/b/src".to_string(), true),
+                ("/home/tester/Code".to_string(), false),
+                ("/home/tester/Code/c".to_string(), false),
+            ]
+        );
+        // `..` cannot walk out of what was typed.
+        open("~/Code/b/../c").await;
+        assert!(!claims(&rec).last().unwrap().1);
+    }
+
+    #[tokio::test]
+    async fn folder_open_refuses_credentials_and_reports_denials() {
+        let rec = Arc::new(RecordingEffector::new(&[("/ws/keep", "")]));
+        let (suite, _b) = suite_on(&rec);
+        let out = suite
+            .execute(TOOL_FOLDER_OPEN, json!({ "path": "~/.ssh" }), &ctx())
+            .await
+            .unwrap();
+        assert!(out.is_error && out.content.contains("credential"), "{}", out.content);
+        assert!(rec.requests().is_empty(), "nothing is sent for a credential path");
+        rec.set_folder_reply(EffectResponse::Error {
+            code: agd_proto::effect::EffectErrorCode::DeniedByUser,
+            message: "the user declined to open folder".into(),
+        });
+        let out = suite
+            .execute(TOOL_FOLDER_OPEN, json!({ "path": "~/Code/b" }), &ctx())
+            .await
+            .unwrap();
+        assert!(out.is_error && out.content.starts_with("folder_open was not done"), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn a_missing_path_outside_the_opened_folders_is_hidden_or_missing_never_not_found() {
+        let rec = Arc::new(RecordingEffector::new(&[("/ws/keep", "")]));
+        let (suite, _b) = suite_on(&rec);
+        let hidden = "hidden or missing (outside the opened folders); use folder_open";
+        let out = suite
+            .execute(TOOL_FS_READ, json!({ "path": "~/Code/b/README.md" }), &ctx())
+            .await
+            .unwrap();
+        assert!(out.is_error && out.content.contains(hidden), "{}", out.content);
+        assert!(!out.content.to_lowercase().contains("no such file"), "{}", out.content);
+        let out = suite
+            .execute(TOOL_SEARCH_CODE, json!({ "pattern": "x", "path": "~/Code/b" }), &ctx())
+            .await
+            .unwrap();
+        assert!(out.content.contains(hidden), "{}", out.content);
+        // Inside the workspace a missing file is plainly missing.
+        let out = suite
+            .execute(TOOL_FS_READ, json!({ "path": "nope.rs" }), &ctx())
+            .await
+            .unwrap();
+        assert!(!out.content.contains("hidden or missing"), "{}", out.content);
+        // Inside an opened folder too.
+        rec.set_opened(&["/home/tester/Code/b"]);
+        let out = suite
+            .execute(TOOL_FS_READ, json!({ "path": "~/Code/b/README.md" }), &ctx())
+            .await
+            .unwrap();
+        assert!(!out.content.contains("hidden or missing"), "{}", out.content);
+    }
+
     #[test]
     fn the_bash_tool_definition_is_small_and_stable() {
         let def = bash_def();
@@ -4903,9 +5317,9 @@ mod effector_tests {
         // It sits in the cached prefix: changing it is a deliberate act (update both numbers).
         assert_eq!(
             text,
-            r#"{"name":"bash","description":"Run a shell command confined to the workspace: writes only inside it, no network, home hidden. Ask for more with `needs`; the user is asked unless a rule allows it.","input_schema":{"properties":{"command":{"type":"string"},"cwd":{"type":"string"},"needs":{"description":"network: still confined, network on. unconfined: no sandbox (home and the rest of the machine).","enum":["network","unconfined"],"type":"string"},"secrets":{"description":"Names of secrets from the secret index; set as environment variables for this command, never shown.","items":{"type":"string"},"type":"array"},"timeout_ms":{"default":30000,"minimum":1,"type":"integer"}},"required":["command"],"type":"object"}}"#
+            r#"{"name":"bash","description":"Run a shell command confined to the workspace: writes only inside it, no network, home hidden. Ask for more with `needs`; the user is asked unless a rule allows it. Commands see only the opened folders (listed in context). Another folder is opened with `folder_open`.","input_schema":{"properties":{"command":{"type":"string"},"cwd":{"type":"string"},"needs":{"description":"network: still confined, network on. unconfined: no sandbox (home and the rest of the machine).","enum":["network","unconfined"],"type":"string"},"secrets":{"description":"Names of secrets from the secret index; set as environment variables for this command, never shown.","items":{"type":"string"},"type":"array"},"timeout_ms":{"default":30000,"minimum":1,"type":"integer"}},"required":["command"],"type":"object"}}"#
         );
-        assert!(text.len() < 800, "{} bytes", text.len());
+        assert!(text.len() < 840, "{} bytes", text.len());
     }
 
     #[tokio::test]

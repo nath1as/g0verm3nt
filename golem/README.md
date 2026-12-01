@@ -135,6 +135,47 @@ cargo publish`, `sudo cargo publish`, `sh -c 'cargo publish'` and
 whole text or every simple command in it is covered; a command that cannot be
 analysed is never allowed by a rule narrower than `*`.
 
+### Other folders: the agent goes where you point
+
+The agent is not tied to the folder it started in. Besides the workspace it can
+have **other folders open**: file tools treat every opened folder as inside, and
+a command is confined to the opened folder that holds its working directory (that
+folder writable by its own mode, the workspace and the other opened folders
+visible read-only, your home directory otherwise hidden). Each opened folder has
+its own mode by the usual resolution (`readonly` system-wide means a readonly
+folder); its `.git/` is protected like the workspace's.
+
+- **How the agent opens one.** The mind calls `folder_open(path)`. If the path (or
+  a folder above it that is itself below a path you typed) was **in a message you
+  typed**, it opens without a question in `auto` and `dangerzone` and the mind
+  gets the folder's top-level listing. Otherwise you are asked `work within
+  ~/Code/x?` (yes once, always, no, never; "always" writes the folder with mode
+  `auto` to `permissions.toml`, "never" keeps it closed with a deny rule). A path
+  that a tool result, a file, a web page or another source mentioned never counts,
+  and naming a folder does not open the folders above it. With a hosted mind,
+  golem checks the server's claim "the user named it" against what you typed in
+  this golem, and asks when it cannot confirm.
+- **What cannot be opened.** `/`, your home directory itself, system directories
+  (`/etc`, `/usr`, ...), credential paths, golem's own configuration, state and
+  data directories, any folder that contains the workspace or one of those, and a
+  symlink to any of them. Working there needs dangerzone.
+- **The mind is told the truth.** Its tool guidance says commands see only the
+  opened folders (listed in the context, next to the secret index) and that
+  `folder_open` opens another. A confined command that names a hidden path (an
+  absolute or `~` path outside every opened folder, a `..` that leaves it, a
+  folder above the workspace) gets the result note `paths outside the opened
+  folders are hidden from this command; open a folder with folder_open, or ask for
+  needs: unconfined`, and a file tool reports such a path as `hidden or missing
+  (outside the opened folders); use folder_open`, never as plain "not found".
+- **You can do it yourself.** `/folder open [--always] <path>` and `/folder close
+  <path>` (a picker of the opened folders). `/permissions` lists the opened folders
+  with their modes and whether they are kept (a `permissions.toml` entry) or open
+  for now; `x` closes the selected one, `m` changes its mode. A folder opened for
+  now ends with the golem (or daemon) process; with a local daemon `/folder open`
+  keeps the folder, because the daemon's own memory is out of golem's reach.
+  A `[folders."<path>"]` entry in `permissions.toml` counts as an opened folder
+  while it is an existing folder outside the workspace that does not contain it.
+
 ### Undo: `/undo`
 
 Every file the mind writes is journalled before it changes (the previous

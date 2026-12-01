@@ -275,7 +275,7 @@ fn engine_question(q: &Question, home: &str, untrusted: bool) -> EngineQuestion 
             },
             Answer::AlwaysHere => OfferedAnswer {
                 answer: ApprovalAnswer::Here,
-                rule: rule(&o.always_here),
+                rule: o.always_text.clone().or_else(|| rule(&o.always_here)),
             },
             Answer::AlwaysEverywhere => OfferedAnswer {
                 answer: ApprovalAnswer::Everywhere,
@@ -387,6 +387,16 @@ impl Effector for GuardedEffector {
             let mut sink: SpawnedFn<'_> = Box::new(|_| {});
             exec_response_into_run(resp, &mut sink)
         })
+    }
+
+    fn opened_folders(&self) -> Vec<agd_proto::effect::FolderEntry> {
+        let mut e = lock(&self.engine);
+        e.refresh();
+        e.opened_entries()
+    }
+
+    fn note_user_text(&self, text: &str) {
+        lock(&self.engine).note_user_text(text);
     }
 
     fn canonicalize_nearest<'a>(&'a self, path: &'a str) -> EffectFuture<'a, Option<String>> {

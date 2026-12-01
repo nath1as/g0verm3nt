@@ -2652,6 +2652,8 @@ pub struct TurnEngine {
     /// Where the index of usable secrets (names and descriptions) comes from. It is rendered
     /// into the head of the Tier 1 message and changes only when the index changes.
     pub secret_index: Option<crate::secret_index::SecretIndexSource>,
+    /// Where the list of opened folders comes from (rendered next to the secret index).
+    pub folder_index: Option<crate::folder_index::FolderIndexSource>,
 }
 
 impl TurnEngine {
@@ -2671,7 +2673,14 @@ impl TurnEngine {
             diff_tracker: TurnDiffTracker::new(),
             observer: None,
             secret_index: None,
+            folder_index: None,
         }
+    }
+
+    /// Tell the mind which folders commands can see (see [`crate::folder_index`]).
+    pub fn with_folder_index(mut self, source: crate::folder_index::FolderIndexSource) -> Self {
+        self.folder_index = Some(source);
+        self
     }
 
     /// Tell the mind which secrets it may use by name (see [`crate::secret_index`]).
@@ -2782,6 +2791,7 @@ impl TurnEngine {
             allowed_bank0_tools: req.allowed_bank0_tools,
             observer: self.observer.clone(),
             secret_index: self.secret_index.clone(),
+            folder_index: self.folder_index.clone(),
         };
 
         execute_turn_loop(
@@ -2869,6 +2879,7 @@ struct TurnLoopParams {
     allowed_bank0_tools: Option<Vec<String>>,
     observer: Option<Arc<dyn TurnObserver>>,
     secret_index: Option<crate::secret_index::SecretIndexSource>,
+    folder_index: Option<crate::folder_index::FolderIndexSource>,
 }
 
 fn apply_bank0_filter(base: Vec<ToolDef>, allow: Option<&[String]>) -> Vec<ToolDef> {
@@ -3066,7 +3077,10 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             &current_exchange,
             open_tool_loop_model.is_some(),
         )?;
-        mat_input.tier1_preface = params.secret_index.as_ref().and_then(|s| s.render());
+        mat_input.tier1_preface = crate::folder_index::tier1_head(
+            params.secret_index.as_ref(),
+            params.folder_index.as_ref(),
+        );
 
         let mut plan = resolve.materialize(&mat_input)?;
 
@@ -3121,7 +3135,10 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                 &current_exchange,
                 false,
             )?;
-            mat_input.tier1_preface = params.secret_index.as_ref().and_then(|s| s.render());
+            mat_input.tier1_preface = crate::folder_index::tier1_head(
+            params.secret_index.as_ref(),
+            params.folder_index.as_ref(),
+        );
             plan = resolve.materialize(&mat_input)?;
         }
 
@@ -4313,6 +4330,7 @@ pub async fn spawn_subagent<B: ContinuumBackend>(
         // Calls and tool calls of the subagent are recorded with role `subagent`.
         observer: config.subagent_observer.0.as_ref().and_then(|o| o.for_subagent()),
         secret_index: None,
+        folder_index: None,
     };
 
     let mut no_steer = || None;

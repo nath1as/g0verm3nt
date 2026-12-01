@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 use agd_permissions::approvals::{Approvals, OnceGrants};
 use agd_permissions::secrets::SecretStore;
-use agd_permissions::{Config, Decision, Dirs, Engine, Env, FsResolver, Operation, decide};
+use agd_permissions::{
+    Config, Decision, Dirs, Engine, Env, FsResolver, Operation, UserNamed, decide,
+};
 use agd_proto::effect::{
     EffectRequest, FileContent, HostInfo, SandboxCapabilities, SandboxOpts, SandboxProfile,
     WriteExpectation,
@@ -18,6 +20,8 @@ pub struct Fx {
     pub outside: PathBuf,
     pub dirs: Dirs,
     pub host: HostInfo,
+    /// Opened folders (canonical) the decisions are made with.
+    pub opened: Vec<PathBuf>,
 }
 
 pub fn caps(bwrap: bool) -> SandboxCapabilities {
@@ -63,6 +67,7 @@ pub fn fixture_with(bwrap: bool) -> Fx {
         outside,
         dirs,
         host,
+        opened: Vec::new(),
     }
 }
 
@@ -113,6 +118,8 @@ impl Fx {
             resolver: &FsResolver,
             hostfull_means_default: false,
             untrusted,
+            opened: &self.opened,
+            named: &UserNamed::default(),
         };
         decide(op, &env)
     }

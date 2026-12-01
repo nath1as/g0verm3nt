@@ -42,6 +42,21 @@ pub enum UserAction {
         system: bool,
         typed: Vec<String>,
     },
+    /// `/folder open <path>`: open a folder for the agent without it asking (`always` records
+    /// it in `permissions.toml`; otherwise it stays open until golem ends).
+    FolderOpen {
+        path: String,
+        always: bool,
+    },
+    /// `/folder close <path>` or `x` in `/permissions`.
+    FolderClose {
+        path: String,
+    },
+    /// `m` on an opened folder in `/permissions`.
+    PermFolderMode {
+        path: String,
+        mode: agd_permissions::Mode,
+    },
     /// A new rule; `system` makes it a system rule, else it applies to golem's workspace folder
     /// (the handler sets the rule's folder).
     PermAddRule {

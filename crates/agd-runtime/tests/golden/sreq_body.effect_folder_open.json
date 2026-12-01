@@ -1,0 +1,8 @@
+{
+  "kind": "effect",
+  "op": {
+    "op": "folder_open",
+    "path": "/home/u/other",
+    "user_named": true
+  }
+}

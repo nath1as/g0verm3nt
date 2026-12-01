@@ -111,13 +111,24 @@ TOML
   # One scripted tool turn for the local-mode permissions scenario (answered only for a prompt
   # holding the marker; every other request gets the fixed reply).
   SMOKE_TOKEN_VALUE="smoke-tok-$(python3 -I -c 'import secrets; print(secrets.token_hex(12))')"
-  python3 -I - "$TMP/local_script.json" <<'PY'
+  # A project next to the daemon's workspace: the user names it in the prompt, the model lists the
+  # parent folder (and is told the sandbox hides it), then opens it with folder_open.
+  SIBLING="$TMP/sibling_project"
+  mkdir -p "$SIBLING"
+  printf 'sibling readme smoke\n' > "$SIBLING/README.md"
+  python3 -I - "$TMP/local_script.json" "$SIBLING" "$TMP/workspace" <<'PY'
 import json, sys
+sibling, workspace = sys.argv[2], sys.argv[3]
 secret_cmd = 'echo "token=$SMOKE_TOKEN"; printf %s "$SMOKE_TOKEN" | base64 -w0; echo'
 json.dump({"marker": "SMOKE-TOOLS", "script": [
     {"tool": "bash", "id": "toolu_local_grep", "input": {"command": "grep -c hello smoke_input.txt"}},
     {"tool": "bash", "id": "toolu_local_rm", "input": {"command": "rm -rf build"}},
     {"tool": "bash", "id": "toolu_local_secret", "input": {"command": secret_cmd, "secrets": ["SMOKE_TOKEN"]}},
+    {"tool": "bash", "id": "toolu_local_ls", "input": {"command": "ls " + workspace.rsplit("/", 1)[0] + "/"}},
+    {"tool": "folder_open", "id": "toolu_local_open", "input": {"path": sibling}},
+    {"tool": "bash", "id": "toolu_local_sibcat", "input": {"command": "cat README.md", "cwd": sibling}},
+    {"tool": "fs_read", "id": "toolu_local_sibread", "input": {"path": sibling + "/README.md"}},
+    {"tool": "fs_write", "id": "toolu_local_sibwrite", "input": {"path": sibling + "/made_by_mind.txt", "content": "from the mind\n"}},
     {"text": "local scenario done"},
 ]}, open(sys.argv[1], "w"))
 PY
@@ -215,7 +226,7 @@ sys.exit(0 if len(gets)==1 and gets[0]["path"].startswith("/openai/v1/models") a
     || fail "golem secret set stored SMOKE_TOKEN in the shared secrets file"
   printf 'hello\nhello\nbye\n' > "$TMP/workspace/smoke_input.txt"
   mkdir -p "$TMP/workspace/build"; : > "$TMP/workspace/build/artifact"
-  env "${GOLEM_XDG1[@]}" python3 -I "$HERE/drive_golem_local.py" "$GOLEM" "$SOCK" "$TMP/workspace" "$TMP/pty_local.txt" \
+  env "${GOLEM_XDG1[@]}" python3 -I "$HERE/drive_golem_local.py" "$GOLEM" "$SOCK" "$TMP/workspace" "$TMP/pty_local.txt" "$SIBLING" \
       > "$TMP/pty_local.out" 2>&1 \
     && pass "local-mode pty driver expectations" || fail "local-mode pty driver expectations"
   sed 's/^/    /' "$TMP/pty_local.out"
@@ -232,6 +243,16 @@ sys.exit(0 if t is not None and eval(sys.argv[3]) else 1)' "$MOCK_LOG" "$1" "$2"
     bash -c "[[ ! -e '$TMP/workspace/build' ]]"
   check "secret command: the model got [REDACTED] and no value" \
     local_result toolu_local_secret '"[REDACTED]" in t["content"] and not t["is_error"] and "smoke-tok-" not in t["content"]'
+  check "other folders: a confined ls of the parent did not list the sibling and carried the hidden-paths note" \
+    local_result toolu_local_ls '"sibling_project" not in t["content"] and "paths outside the opened folders are hidden from this command; open a folder with folder_open, or ask for needs: unconfined" in t["content"]'
+  check "other folders: folder_open of the path the user typed opened it (listing returned) without a question" \
+    local_result toolu_local_open 'not t["is_error"] and "README.md" in t["content"] and "opened" in t["content"]'
+  check "other folders: a command in the sibling read its file, with no note" \
+    local_result toolu_local_sibcat 'not t["is_error"] and "sibling readme smoke" in t["content"] and "are hidden from this command" not in t["content"]'
+  check "other folders: fs_read in the sibling worked" \
+    local_result toolu_local_sibread 'not t["is_error"] and "sibling readme smoke" in t["content"]'
+  check "other folders: fs_write in the sibling landed (auto mode, no question)" \
+    bash -c "[[ \$(cat '$SIBLING/made_by_mind.txt') == 'from the mind' ]]"
   LOCAL_AUDIT="$XDG1/config/golem/audit.log"
   check "audit log (one log for golem and the daemon): the plain command was allowed by the mode, with no question" bash -c "
     grep -qP 'exec\tallow\tmode: auto.*grep -c hello' '$LOCAL_AUDIT' &&
@@ -354,7 +375,11 @@ TOML
   MOCK_ACCEPT_KEY="$SMOKE_KEY" python3 -I "$HERE/mock_anthropic.py" "$PORT3" "$MOCK3_LOG" &
   MOCK3_PID=$!
   wait_for 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT3" 2>/dev/null || { fail "third mock server did not start"; exit 1; }
-  env -u SYNTHETIC_API_KEY AGD_VAULT_KEY="$VAULT_KEY" "$AGD" daemon --socket "$SOCK3" --store "$TMP/store3" \
+  # golem's files stay under the temp directory too: a provider-marked secret in the real
+  # ~/.config/golem/secrets.toml would otherwise give this "no key" daemon a key.
+  mkdir -p "$TMP/xdg3/config" "$TMP/xdg3/state" "$TMP/xdg3/data"
+  env -u SYNTHETIC_API_KEY XDG_CONFIG_HOME="$TMP/xdg3/config" XDG_STATE_HOME="$TMP/xdg3/state" \
+    XDG_DATA_HOME="$TMP/xdg3/data" AGD_VAULT_KEY="$VAULT_KEY" "$AGD" daemon --socket "$SOCK3" --store "$TMP/store3" \
     --config "$TMP/config3.toml" --workspace "$TMP/daemon_ws3" >"$TMP/daemon3.log" 2>&1 &
   check "no-key daemon socket appears" wait_for 15 test -S "$SOCK3"
   check "no-key daemon starts on a fallback model (not $MODEL)" bash -c \

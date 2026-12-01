@@ -324,7 +324,7 @@ impl Approval {
                 },
                 Answer::AlwaysHere => GuardChoice {
                     answer: GuardAnswer::Here,
-                    rule: rule_text(&o.always_here),
+                    rule: o.always_text.clone().or_else(|| rule_text(&o.always_here)),
                 },
                 Answer::AlwaysEverywhere => GuardChoice {
                     answer: GuardAnswer::Everywhere,
@@ -1748,12 +1748,26 @@ impl App {
             Lookup::Act(Act::PermPrev) => view.step(-1),
             Lookup::Act(Act::PermTop) => view.selected = 0,
             Lookup::Act(Act::PermBottom) => {
-                view.selected = view.data.rules.len().saturating_sub(1);
+                view.selected = view.rows().saturating_sub(1);
             }
             Lookup::Act(Act::PermMode) => {
+                if view.selected_folder().is_some() {
+                    return self.open_perm_picker(
+                        "/permissions pick-folder-mode",
+                        crate::permissions::FOLDER_MODE_CHOICES,
+                    );
+                }
                 return self
                     .open_perm_picker("/permissions pick-mode", crate::permissions::MODE_CHOICES);
             }
+            Lookup::Act(Act::PermClose) => match view.selected_folder() {
+                Some(f) => {
+                    return vec![Action::User(UserAction::FolderClose {
+                        path: f.path.clone(),
+                    })];
+                }
+                None => self.flash("select an opened folder to close it (dd deletes a rule)"),
+            },
             Lookup::Act(Act::PermAdd) => return self.perm_begin(false),
             Lookup::Act(Act::PermEdit) => return self.perm_begin(true),
             Lookup::Act(Act::PermDelete) => match view.selected_rule() {
@@ -1762,7 +1776,14 @@ impl App {
                         index: row.index,
                     })];
                 }
-                None => self.flash("no rule selected"),
+                None => {
+                    let msg = if view.selected_folder().is_some() {
+                        "x closes an opened folder (dd deletes a rule)"
+                    } else {
+                        "no rule selected"
+                    };
+                    self.flash(msg);
+                }
             },
             Lookup::Act(Act::PermUndo) => return vec![Action::User(UserAction::PermUndoConfig)],
             Lookup::Act(Act::PermLog) => return vec![Action::User(UserAction::PermAuditLog)],
