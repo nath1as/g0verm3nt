@@ -403,6 +403,7 @@ pub struct ContinuumIpcState {
     sleep_triggers: AtomicU64,
     limits: ConnectionLimits,
     remote_effector: OnceLock<Arc<RemoteEffector>>,
+    features: OnceLock<Vec<String>>,
 }
 
 /// Per-connection back-pressure limits (PROTOCOL-V1 section 5).
@@ -445,7 +446,19 @@ impl ContinuumIpcState {
             detach_count: AtomicU64::new(0),
             sleep_triggers: AtomicU64::new(0),
             remote_effector: OnceLock::new(),
+            features: OnceLock::new(),
         }
+    }
+
+    /// Feature strings (`subagents`, `preview_edit`, ...) advertised in `Welcome.capabilities`
+    /// after the fixed ones. Set once by the daemon from what it actually registered.
+    pub fn set_feature_capabilities(&self, features: Vec<String>) {
+        let _ = self.features.set(features);
+    }
+
+    /// The feature strings advertised in `Welcome.capabilities`.
+    pub fn feature_capabilities(&self) -> &[String] {
+        self.features.get().map(Vec::as_slice).unwrap_or(&[])
     }
 
     /// Turns on client-effector mode: `Welcome` advertises `effector.v1` and an
@@ -817,6 +830,7 @@ async fn perform_handshake(
                     capabilities: SERVER_CAPABILITIES
                         .iter()
                         .map(|c| (*c).to_string())
+                        .chain(state.feature_capabilities().iter().cloned())
                         .chain(
                             state
                                 .remote_effector()

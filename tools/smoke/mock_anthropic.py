@@ -142,6 +142,7 @@ def make_handler(log, script):
                 "model": body.get("model"),
                 "stream": body.get("stream"),
                 "tools": len(body.get("tools") or []),
+                "tool_names": [t.get("name") for t in (body.get("tools") or [])],
                 "messages": len(body.get("messages") or []),
             }
             if script:

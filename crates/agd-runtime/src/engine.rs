@@ -509,7 +509,15 @@ pub struct ToolRegistry {
     deferred_entries: HashMap<String, RegisteredDeferredTool>,
     pins: Mutex<McpPinRegistry>,
     strict_mcp_pinning: bool,
+    /// Tool names that must never run (hosted profile); see [`Self::with_hosted_profile`].
+    unavailable: HashSet<String>,
 }
+
+/// Tools that act on the daemon's own machine and are therefore refused for a hosted mind
+/// (client-effector mode): speculative edit previews and subagent/swarm workers (both need a
+/// daemon-side worktree) and desktop control.
+pub const HOSTED_UNAVAILABLE_TOOLS: &[&str] =
+    &["preview_edit", "subagent_spawn", "swarm_run", "computer_use"];
 
 impl Default for ToolRegistry {
     fn default() -> Self {
@@ -529,6 +537,7 @@ impl ToolRegistry {
             deferred_entries: HashMap::new(),
             pins: Mutex::new(McpPinRegistry::new()),
             strict_mcp_pinning: true,
+            unavailable: HashSet::new(),
         };
         for def in builtin_continuum_tool_defs() {
             registry.insert_core_def(def);
@@ -548,6 +557,36 @@ impl ToolRegistry {
 
     pub fn strict_mcp_pinning(&self) -> bool {
         self.strict_mcp_pinning
+    }
+
+    /// Switch to the hosted profile: the tools in [`HOSTED_UNAVAILABLE_TOOLS`] are removed from
+    /// the registry if present, are refused with a normal tool error if the model asks for them
+    /// anyway, and the `tool_search` description stops naming them.
+    pub fn with_hosted_profile(mut self) -> Self {
+        for name in HOSTED_UNAVAILABLE_TOOLS {
+            self.unavailable.insert((*name).to_string());
+            self.core_order.retain(|n| n != name);
+            self.core_defs.remove(*name);
+            self.core_entries.remove(*name);
+        }
+        let unavailable = self.unavailable.clone();
+        self.deferred_order.retain(|id| {
+            !unavailable.contains(id.rsplit(':').next().unwrap_or(id.as_str()))
+        });
+        self.deferred_entries
+            .retain(|_, e| !unavailable.contains(e.def.name.as_str()));
+        if let Some(def) = self.core_defs.get_mut(TOOL_SEARCH) {
+            def.description = TOOL_SEARCH_DESCRIPTION_HOSTED.into();
+        }
+        self
+    }
+
+    /// `true` when `name` (bare or `server:tool`) is refused by the hosted profile.
+    pub fn is_unavailable(&self, name: &str) -> bool {
+        !self.unavailable.is_empty()
+            && self
+                .unavailable
+                .contains(name.rsplit(':').next().unwrap_or(name))
     }
 
     fn insert_core_def(&mut self, def: ToolDef) {
@@ -919,6 +958,10 @@ fn canonical_deferred_tool_id(server_id: &str, name: &str) -> String {
     }
 }
 
+const TOOL_SEARCH_DESCRIPTION: &str = "Search pinned Bank-1 (preview_edit, swarm_run, intention_set, intention_list, intention_cancel) & MCP/desktop tools.";
+const TOOL_SEARCH_DESCRIPTION_HOSTED: &str =
+    "Search pinned Bank-1 (intention_set, intention_list, intention_cancel) & MCP tools.";
+
 fn builtin_continuum_tool_defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
@@ -971,7 +1014,7 @@ fn builtin_continuum_tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: TOOL_SEARCH.into(),
-            description: "Search pinned Bank-1 (preview_edit, swarm_run, intention_set, intention_list, intention_cancel) & MCP/desktop tools.".into(),
+            description: TOOL_SEARCH_DESCRIPTION.into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1159,6 +1202,9 @@ impl ToolDispatcher {
         tool_log_seq: &mut u64,
         call: &ToolCall,
     ) -> Result<DispatchedToolOutcome> {
+        if self.registry.is_unavailable(&call.name) {
+            return Ok(unavailable_tool_outcome(&call.id, &call.name, taint));
+        }
         match call.name.as_str() {
             TOOL_SEARCH => {
                 let res = self.dispatch_tool_search(principal, role, taint, call);
@@ -1228,9 +1274,11 @@ impl ToolDispatcher {
         let mut idx = 0;
 
         while idx < tool_calls.len() {
-            if tool_calls.len() >= 2 && is_parallel_read_call(&tool_calls[idx]) {
+            let parallel_ok =
+                |c: &ToolCall| is_parallel_read_call(c) && !self.registry.is_unavailable(&c.name);
+            if tool_calls.len() >= 2 && parallel_ok(&tool_calls[idx]) {
                 let mut end = idx + 1;
-                while end < tool_calls.len() && is_parallel_read_call(&tool_calls[end]) {
+                while end < tool_calls.len() && parallel_ok(&tool_calls[end]) {
                     end += 1;
                 }
                 let slice = &tool_calls[idx..end];
@@ -1512,6 +1560,9 @@ impl ToolDispatcher {
             .cloned()
             .unwrap_or_else(|| json!({}));
 
+        if self.registry.is_unavailable(tool_id) {
+            return Ok(unavailable_tool_outcome(&call.id, tool_id, taint));
+        }
         let entry = match self.registry.resolve_deferred(tool_id) {
             Ok(e) => e.clone(),
             Err(msg) => {
@@ -2261,6 +2312,15 @@ struct PreparedParallelCall<'a> {
     ctx: ToolExecutionContext,
     receipt_key: String,
     receipt: ActionReceipt,
+}
+
+fn unavailable_tool_outcome(call_id: &str, name: &str, taint: TaintLevel) -> DispatchedToolOutcome {
+    DispatchedToolOutcome::from_result(ToolResult {
+        tool_call_id: call_id.to_string(),
+        content: format!("tool \"{name}\" is not available for a hosted mind"),
+        is_error: true,
+        taint,
+    })
 }
 
 fn is_parallel_read_call(call: &ToolCall) -> bool {

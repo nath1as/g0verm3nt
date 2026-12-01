@@ -1320,6 +1320,34 @@ fn startup_warnings(
     out
 }
 
+/// Warnings for features that are switched off in client-effector mode: one per enabled stdio
+/// MCP server (HTTP servers stay), and one if `hooks.toml` defines any hook.
+fn hosted_profile_warnings(mcp: &McpConfig, hooks: &HooksConfig) -> Vec<String> {
+    let mut out: Vec<String> = mcp
+        .enabled_servers()
+        .filter(|(_, c)| !c.is_http())
+        .map(|(name, _)| {
+            format!("MCP stdio server \"{name}\" is not available in client-effector mode")
+        })
+        .collect();
+    if !hooks.hooks.is_empty() {
+        out.push("hooks are not available in client-effector mode; hooks.toml is ignored".to_string());
+    }
+    out
+}
+
+/// Feature strings for `Welcome.capabilities`: what this daemon can do, so a client can tell.
+/// Client-effector mode cannot do any of the host-bound features.
+fn feature_capabilities(client_mode: bool) -> Vec<String> {
+    if client_mode {
+        return Vec::new();
+    }
+    ["subagents", "preview_edit", "desktop", "mcp_stdio", "hooks"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
 fn resolve_initial_model_alias(router: &ModelRouter, configured: &str) -> String {
     if router.resolve_alias(configured).is_ok() {
         return configured.to_string();
@@ -1394,6 +1422,8 @@ fn save_pin_registry(store_dir: &Path, pins: &McpPinRegistry) {
 }
 
 struct TurnLoopResources {
+    /// Client-effector mode: host-bound tools are unavailable and must not be mentioned.
+    hosted: bool,
     engine: TurnEngine,
     backend: SharedBackend<AexBackend>,
     builtin_suite: BuiltInToolSuite<AexBackend>,
@@ -1692,17 +1722,31 @@ async fn run_three_tier_decider(
         requested_alias.to_string()
     };
 
-    let bank1_hint = if final_decision.activate_bank1_tools.is_empty() {
+    let bank1_tools: Vec<&String> = final_decision
+        .activate_bank1_tools
+        .iter()
+        .filter(|t| !(res.hosted && crate::engine::HOSTED_UNAVAILABLE_TOOLS.contains(&t.as_str())))
+        .collect();
+    let bank1_hint = if bank1_tools.is_empty() {
         None
     } else {
         Some(format!(
             "[decider_bank1_active: {} directly callable without tool_search]",
-            final_decision.activate_bank1_tools.join(", ")
+            bank1_tools
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         ))
     };
 
     let epoch_bank0 = select_epoch_bank0_tools(&input, &final_decision).map(|mut names| {
-        for always in ["subagent_spawn", "call_deferred"] {
+        let always_on: &[&str] = if res.hosted {
+            &["call_deferred"]
+        } else {
+            &["subagent_spawn", "call_deferred"]
+        };
+        for always in always_on.iter().copied() {
             if !names.contains(&always) {
                 names.push(always);
             }
@@ -2217,13 +2261,21 @@ impl DaemonHost {
         let bwrap_available = sandbox_runner.capabilities.bwrap_available;
         let policy_config =
             load_policy_or_default(cfg.policy_config, cfg.policy_path.as_deref(), bwrap_available)?;
-        let hooks_config = match cfg.hooks_config {
+        let mut hooks_config = match cfg.hooks_config {
             Some(h) => h,
             None => match &cfg.hooks_path {
                 Some(p) => HooksConfig::load_or_default(p)?,
                 None => HooksConfig::default(),
             },
         };
+        let mcp_config = load_mcp_config_or_default(cfg.mcp_path.as_deref());
+        if client_mode {
+            // Hooks run commands on the daemon's machine and are not routed through the effector.
+            for line in hosted_profile_warnings(&mcp_config, &hooks_config) {
+                eprintln!("agd: warning: {line}");
+            }
+            hooks_config = HooksConfig::default();
+        }
         let redactor = agd_config.build_secret_redactor();
         let router = if let Some(r) = cfg.router_override {
             r
@@ -2257,6 +2309,7 @@ impl DaemonHost {
         if let Some(remote) = remote_effector {
             ipc_state.enable_remote_effector(remote);
         }
+        ipc_state.set_feature_capabilities(feature_capabilities(client_mode));
         // No dedicated Continuum id exists yet: use the hex of the Continuum History id.
         ipc_state.set_continuum_id(
             agd_aex::shard_history_id(&ShardId::Continuum)
@@ -2285,6 +2338,8 @@ impl DaemonHost {
         }
         builtin_suite.register_into(&mut registry);
 
+        // Client mode: `preview_edit` (daemon-side worktree) is not registered; `shard_recall`
+        // is backend-only and stays.
         let m5_suite = M5ToolSuite::new_with_runner(
             &cfg.workspace_root,
             backend.clone(),
@@ -2326,15 +2381,19 @@ impl DaemonHost {
         }
         orch_suite.register_banked_into(&mut registry);
 
-        let desktop = Arc::new(DesktopController::with_defaults(
-            policy_config.desktop_allowlist.clone(),
-            None,
-        ));
-        registry.register_deferred_tool(desktop.deferred_tool_spec());
+        if !client_mode {
+            let desktop = Arc::new(DesktopController::with_defaults(
+                policy_config.desktop_allowlist.clone(),
+                None,
+            ));
+            registry.register_deferred_tool(desktop.deferred_tool_spec());
+        }
 
-        let mcp_config = load_mcp_config_or_default(cfg.mcp_path.as_deref());
         let mut mcp_clients = Vec::new();
         for (server_id, server_cfg) in mcp_config.enabled_servers() {
+            if client_mode && !server_cfg.is_http() {
+                continue;
+            }
             match McpClient::connect(server_id, server_cfg).await {
                 Ok(client) => {
                     match discover_and_verify_any(server_id, &client, &mut pin_registry, true).await
@@ -2359,6 +2418,9 @@ impl DaemonHost {
         save_pin_registry(&cfg.store_dir, &pin_registry);
         registry = registry.with_pin_registry(pin_registry);
         registry.pin_server_deferred_tools("builtin");
+        if client_mode {
+            registry = registry.with_hosted_profile();
+        }
 
         let stream_redactor = redactor.clone();
         let engine = TurnEngine::new(
@@ -2439,6 +2501,7 @@ impl DaemonHost {
         }
 
         let loop_res = TurnLoopResources {
+            hosted: client_mode,
             engine,
             backend: backend.clone(),
             builtin_suite,
@@ -2764,6 +2827,47 @@ mod tests {
         let detached = RecordingEffector::new(&[("/ws/a.txt", "x")]).without_host();
         assert_eq!(scan_external_drift_notices(&detached, &tracker).await, None);
         assert!(detached.requests().is_empty());
+    }
+
+    #[test]
+    fn hosted_profile_warnings_name_stdio_servers_and_hooks_only() {
+        use crate::hooks::HookEntry;
+        let mcp = McpConfig::from_toml(
+            "[servers.files]\ncommand = \"mcp-files\"\n\
+             [servers.remote]\nurl = \"http://127.0.0.1:9/mcp\"\n\
+             [servers.off]\ncommand = \"x\"\nenabled = false\n",
+        )
+        .unwrap();
+        let none = HooksConfig::default();
+        assert_eq!(
+            hosted_profile_warnings(&mcp, &none),
+            vec!["MCP stdio server \"files\" is not available in client-effector mode".to_string()]
+        );
+        let hooks = HooksConfig {
+            hooks: vec![HookEntry {
+                name: "h".into(),
+                event: agd_core::schema::HookEvent::Wake,
+                command: vec!["true".into()],
+                timeout_ms: 1,
+                max_stdout_bytes: 1,
+                max_taint: agd_core::schema::TaintLevel::UntrustedExternal,
+                fail_closed: false,
+            }],
+            ..HooksConfig::default()
+        };
+        let w = hosted_profile_warnings(&McpConfig::default(), &hooks);
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("hooks"), "{w:?}");
+        assert!(hosted_profile_warnings(&McpConfig::default(), &none).is_empty());
+    }
+
+    #[test]
+    fn feature_capabilities_are_empty_in_client_mode() {
+        assert!(feature_capabilities(true).is_empty());
+        let local = feature_capabilities(false);
+        for f in ["subagents", "preview_edit", "desktop", "mcp_stdio", "hooks"] {
+            assert!(local.iter().any(|c| c == f));
+        }
     }
 
     #[test]

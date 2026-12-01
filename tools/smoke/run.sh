@@ -195,6 +195,13 @@ import json,sys
 lines=[json.loads(l) for l in open(sys.argv[1])]
 ok=len(lines)==2 and any(t["tool_use_id"]=="toolu_smoke_w" and not t["is_error"] for t in lines[-1]["tool_results"])
 sys.exit(0 if ok else 1)' "$MOCK2_LOG"
+  check "client-mode request lists the routed tools but not preview_edit, computer_use or the subagent tools" \
+    python3 -I -c '
+import json,sys
+lines=[json.loads(l) for l in open(sys.argv[1])]
+names=set(n for l in lines for n in l["tool_names"])
+bad={"preview_edit","computer_use","subagent_spawn","swarm_run"}
+sys.exit(0 if lines and "fs_write" in names and not (names & bad) else 1)' "$MOCK2_LOG"
 fi
 
 echo

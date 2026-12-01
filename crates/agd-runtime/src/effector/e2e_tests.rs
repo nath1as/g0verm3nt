@@ -68,6 +68,15 @@ struct World {
 }
 
 async fn start(mode: EffectorMode, policy: Option<PolicyConfig>) -> World {
+    start_with(mode, policy, |_, cfg| cfg).await
+}
+
+/// Like [`start`], with a hook to adjust the daemon config (given the temp base directory).
+async fn start_with(
+    mode: EffectorMode,
+    policy: Option<PolicyConfig>,
+    tweak: impl FnOnce(&Path, DaemonHostConfig) -> DaemonHostConfig,
+) -> World {
     let dir = tempfile::tempdir().unwrap();
     let base = std::fs::canonicalize(dir.path()).unwrap();
     let sock = base.join("run/agathodaemond.sock");
@@ -101,6 +110,7 @@ async fn start(mode: EffectorMode, policy: Option<PolicyConfig>) -> World {
     if let Some(p) = policy {
         cfg = cfg.with_policy_config(p);
     }
+    let cfg = tweak(&base, cfg);
     let daemon = DaemonHost::start(cfg).await.unwrap();
     World {
         _dir: dir,
@@ -180,6 +190,16 @@ impl Backend for SpyBackend {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = EffectResponse> + Send + 'a>> {
         self.seen.lock().unwrap().push(req.clone());
         Box::pin(self.host.execute(op_id, req))
+    }
+
+    fn execute_confined<'a>(
+        &'a self,
+        op_id: u64,
+        req: EffectRequest,
+        confinement: agd_effector::LocalConfinement,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = EffectResponse> + Send + 'a>> {
+        self.seen.lock().unwrap().push(req.clone());
+        Box::pin(self.host.execute_with(op_id, req, confinement))
     }
 }
 
@@ -635,4 +655,163 @@ async fn a_second_effector_client_replaces_the_first_over_the_socket() {
     let _ = world.shutdown_and_receipts().await;
     first.disconnect();
     second.disconnect();
+}
+
+
+// ---- hosted profile (E3) ------------------------------------------------------
+
+const DISABLED_TOOLS: [&str; 4] = ["preview_edit", "computer_use", "subagent_spawn", "swarm_run"];
+
+fn tool_names(req: &serde_json::Value) -> Vec<String> {
+    req["tools"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+async fn welcome_capabilities(world: &World) -> Vec<String> {
+    UnixIpcClient::connect_unix(&world.sock, ClientInfo::new("test", "0"))
+        .await
+        .unwrap()
+        .1
+        .capabilities
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosted_profile_hides_host_bound_tools_from_the_model_and_the_welcome() {
+    // Client mode: nothing host-bound anywhere in the request or the capabilities.
+    let world = start(EffectorMode::Client, None).await;
+    let caps = welcome_capabilities(&world).await;
+    assert!(caps.iter().any(|c| c == "effector.v1"), "{caps:?}");
+    for c in ["subagents", "preview_edit", "desktop", "mcp_stdio", "hooks"] {
+        assert!(!caps.iter().any(|x| x == c), "client mode advertises {c}: {caps:?}");
+    }
+    world.transport.push_sse_chunks(sse_text("hello"));
+    let mut client = world.ipc().await;
+    world.run_turn(&mut client, "say hello", "hello").await;
+    let reqs = world.requests();
+    let body = serde_json::to_string(&reqs[0]).unwrap();
+    for name in DISABLED_TOOLS {
+        assert!(!body.contains(name), "client-mode request mentions {name}");
+    }
+    assert!(tool_names(&reqs[0]).iter().any(|n| n == "fs_read"));
+    assert!(tool_names(&reqs[0]).iter().any(|n| n == "tool_search"));
+    drop(client);
+    let _ = world.shutdown_and_receipts().await;
+
+    // Local mode: unchanged.
+    let world = start(EffectorMode::Local, None).await;
+    let caps = welcome_capabilities(&world).await;
+    for c in ["subagents", "preview_edit", "desktop", "mcp_stdio", "hooks"] {
+        assert!(caps.iter().any(|x| x == c), "local mode lacks {c}: {caps:?}");
+    }
+    assert!(!caps.iter().any(|c| c == "effector.v1"));
+    world.transport.push_sse_chunks(sse_text("hello"));
+    let mut client = world.ipc().await;
+    world.run_turn(&mut client, "say hello", "hello").await;
+    let reqs = world.requests();
+    let names = tool_names(&reqs[0]);
+    assert!(names.iter().any(|n| n == "subagent_spawn"), "{names:?}");
+    let body = serde_json::to_string(&reqs[0]).unwrap();
+    assert!(body.contains("preview_edit"));
+    drop(client);
+    let _ = world.shutdown_and_receipts().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosted_profile_tool_search_atlas_has_no_host_bound_tools() {
+    for (mode, expect) in [(EffectorMode::Client, false), (EffectorMode::Local, true)] {
+        let world = start(mode, None).await;
+        world.transport.push_sse_chunks(sse_tool("s1", "tool_search", json!({"query": "preview_edit"})));
+        world.transport.push_sse_chunks(sse_tool("s2", "tool_search", json!({"query": "swarm"})));
+        world.transport.push_sse_chunks(sse_tool("s3", "tool_search", json!({"query": "computer"})));
+        world.transport.push_sse_chunks(sse_text("searched"));
+        let mut client = world.ipc().await;
+        world.run_turn(&mut client, "search the atlas", "searched").await;
+        let reqs = world.requests();
+        let last = serde_json::to_string(reqs.last().unwrap()).unwrap();
+        // The tool results live in the last request's messages (after the tool definitions).
+        let results: String = reqs
+            .last()
+            .unwrap()["messages"]
+            .to_string();
+        for name in ["builtin:preview_edit", "builtin:swarm_run", "computer_use"] {
+            assert_eq!(results.contains(name), expect, "{mode:?} {name}: {results}");
+        }
+        assert_eq!(last.contains("subagent_spawn"), expect);
+        drop(client);
+        let _ = world.shutdown_and_receipts().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosted_profile_refuses_disabled_tools_without_constructing_a_host() {
+    let world = start(EffectorMode::Client, None).await;
+    let calls: [(&str, serde_json::Value); 6] = [
+        ("preview_edit", json!({"patch": "x"})),
+        ("computer_use", json!({"action": "screenshot"})),
+        ("subagent_spawn", json!({"role": "coder", "prompt": "do it"})),
+        ("swarm_run", json!({"goal": "g", "workers": []})),
+        ("call_deferred", json!({"tool_id": "builtin:preview_edit", "args": {}})),
+        ("call_deferred", json!({"tool_id": "desktop:computer_use", "args": {}})),
+    ];
+    for (i, (name, args)) in calls.iter().enumerate() {
+        world.transport.push_sse_chunks(sse_tool(&format!("d{i}"), name, args.clone()));
+    }
+    world.transport.push_sse_chunks(sse_text("refused all"));
+    let mut client = world.ipc().await;
+    world.run_turn(&mut client, "try the disabled tools", "refused all").await;
+    let reqs = world.requests();
+    let last = reqs.last().unwrap()["messages"].to_string();
+    assert_eq!(last.matches("is not available for a hosted mind").count(), 6, "{last}");
+    for t in ["preview_edit", "computer_use", "subagent_spawn", "swarm_run"] {
+        assert!(last.contains(&format!("tool \\\"{t}\\\" is not available")) || last.contains(&format!("\"builtin:{t}\\\"")) || last.contains(&format!("desktop:{t}")), "{t}: {last}");
+    }
+    assert_eq!(world.hosts_built.load(Ordering::SeqCst), 0, "a Host was constructed");
+    drop(client);
+    let receipts = world.shutdown_and_receipts().await;
+    assert!(receipts.is_empty(), "refused calls must not leave receipts: {receipts:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosted_profile_does_not_spawn_stdio_mcp_or_run_hooks() {
+    use crate::hooks::{HookEntry, HooksConfig};
+    for (mode, expect) in [(EffectorMode::Client, false), (EffectorMode::Local, true)] {
+        let hook_marker = Arc::new(Mutex::new(PathBuf::new()));
+        let mcp_marker = Arc::new(Mutex::new(PathBuf::new()));
+        let (hm, mm) = (Arc::clone(&hook_marker), Arc::clone(&mcp_marker));
+        let world = start_with(mode, None, move |base, cfg| {
+            let hook_path = base.join("hook-ran");
+            let mcp_path = base.join("mcp-spawned");
+            *hm.lock().unwrap() = hook_path.clone();
+            *mm.lock().unwrap() = mcp_path.clone();
+            let toml = format!(
+                "[servers.stdio_one]\ncommand = \"sh\"\nargs = [\"-c\", \"touch {}; exec cat\"]\ntimeout_ms = 500\n",
+                mcp_path.display()
+            );
+            std::fs::write(base.join("mcp.toml"), toml).unwrap();
+            let hooks = HooksConfig {
+                hooks: vec![HookEntry {
+                    name: "marker".into(),
+                    event: agd_core::schema::HookEvent::Wake,
+                    command: vec![
+                        "sh".into(),
+                        "-c".into(),
+                        format!("touch {}; echo '{{}}'", hook_path.display()),
+                    ],
+                    timeout_ms: 5_000,
+                    max_stdout_bytes: 4096,
+                    max_taint: agd_core::schema::TaintLevel::UntrustedExternal,
+                    fail_closed: false,
+                }],
+                ..HooksConfig::default()
+            };
+            cfg.with_mcp_path(base.join("mcp.toml")).with_hooks_config(hooks)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(hook_marker.lock().unwrap().exists(), expect, "{mode:?} hook");
+        assert_eq!(mcp_marker.lock().unwrap().exists(), expect, "{mode:?} stdio mcp");
+        let _ = world.shutdown_and_receipts().await;
+    }
 }
