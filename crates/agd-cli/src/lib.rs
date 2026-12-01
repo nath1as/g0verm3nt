@@ -579,7 +579,7 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
     }
 }
 
-/// Locate the `golem` binary: next to the current executable first, then on `PATH`.
+/// Locate the `golem` binary: next to the current executable, then `$GOLEM_BIN`, then `PATH`.
 fn golem_program() -> std::ffi::OsString {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -588,6 +588,9 @@ fn golem_program() -> std::ffi::OsString {
         if candidate.is_file() {
             return candidate.into_os_string();
         }
+    }
+    if let Some(bin) = std::env::var_os("GOLEM_BIN") {
+        return bin;
     }
     std::ffi::OsString::from("golem")
 }

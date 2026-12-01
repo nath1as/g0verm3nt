@@ -1,13 +1,13 @@
-//! Runs `tools/check_golem_deps.sh` so the dependency gate is part of `cargo test`.
+//! Runs `golem/tools/check_golem_deps.sh` so the dependency gate is part of `cargo test`.
 
 use std::path::Path;
 use std::process::Command;
 
 #[test]
 fn golem_has_no_server_side_dependencies() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let golem_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let out = Command::new("bash")
-        .arg(root.join("tools/check_golem_deps.sh"))
+        .arg(golem_dir.join("tools/check_golem_deps.sh"))
         .output()
         .expect("run check_golem_deps.sh");
     assert!(

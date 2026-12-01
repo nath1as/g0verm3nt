@@ -92,10 +92,10 @@ Local owner mode is the same binary pair over the Unix socket, with `LocalEffect
 - **Acceptance:** ipc tests pass through `agd-client`; `cargo tree -p agd-client` shows only `agd-proto` from this workspace.
 
 ### C3. `golem` crate — Sonnet
-- Move `agd-cli/src/tui.rs`, `agd-runtime/src/tty.rs` and the TUI loop (`agd-cli/src/lib.rs` about lines 765–1012) into `crates/golem`.
+- Move `agd-cli/src/tui.rs`, `agd-runtime/src/tty.rs` and the TUI loop (`agd-cli/src/lib.rs` about lines 765–1012) into `golem/crates/golem`.
 - `agd tui` execs `golem` with the same arguments.
 - The duplicated model alias table moves with the TUI for now; C6 removes it.
-- Add `tools/check_golem_deps.sh`: fails if `cargo tree -p golem` contains `agd-core`, `agd-runtime`, `agd-aex`, `agd-providers` or `cnt`. Run it from the test suite.
+- Add `golem/tools/check_golem_deps.sh`: fails if `cargo tree -p golem` contains `agd-core`, `agd-runtime`, `agd-aex`, `agd-providers` or `cnt`. Run it from the test suite.
 - **Acceptance:** TUI tests pass in their new home; dependency gate passes; `golem --once` renders against `MockTransport`.
 
 ## 6. Phase 2: protocol v1 — Fable spec, Sonnet implements, Fable review
