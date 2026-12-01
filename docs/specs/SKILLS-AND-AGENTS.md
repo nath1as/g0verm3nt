@@ -45,7 +45,7 @@ The four roles the daemon has today (explore, plan, verify, code) become built-i
 
 ## 2. Saving
 
-- **"Save this as a skill."** The mind writes the skill from what was just done: a name, a one-line description that says when to use it, the steps, and any files. Golem saves it under `skills/<name>/` and shows the path and a short preview. Saying it again with the same name updates it; the previous version is kept in the undo journal.
+- **"Save this as a skill", or the mind's own initiative (section 9).** The mind writes the skill from what was just done: a name, a one-line description that says when to use it, the steps, and any files. Golem saves it under `skills/<name>/` and shows the path and a short preview. Saying it again with the same name updates it; the previous version is kept in the undo journal.
 - **Agent types** are saved the same way, by the user ("save this as an agent type called reviewer") or by the mind (section 4).
 - `/skills` and `/agents` open overlays: name, description, origin (yours, built-in, found online with its source, a folder's), times used, last used. Keys: Enter to read, `e` to open in `$EDITOR`, `dd` to delete (to the undo journal), `/` to filter. `/skill save <name>` and `/agent save <name>` are the explicit commands.
 
@@ -93,7 +93,7 @@ The folders are on the user's machine in both cases. With a hosted mind, golem s
 - Agent types: a type cannot exceed its creator's tools, mode or models; the mind cannot overwrite a user type; a mind-made type is marked.
 - Hosted: the index and loads go through golem; a skill's script runs on the user's machine under the permission engine.
 
-## 9. Open questions for the owner
+## 9. Decided by the owner (2026-12-01)
 
-1. **Default online sources.** Which registries should be on the default list? (The proposal: none until the user adds one, so nothing is fetched from places the user has not chosen.)
-2. **Should the mind save skills on its own** when it notices it has solved the same kind of task twice, or only when the user says so? (The proposal: it suggests, the user confirms.)
+1. **Default online sources: the popular ones.** The default `skills.toml` ships with a short list of well-known public skill collections. The list is chosen at build time from what is actually popular and maintained then (checked on the web, not from memory), shown to the owner before it ships, and editable by the user. Every install still records source and hash and follows the permission rule of section 3.
+2. **The mind saves skills on its own.** When it has done the same kind of task twice, or finishes something clearly reusable, it writes the skill without being asked, marks it `made by the mind`, and says so in one line (`saved skill release-notes · /skills to review · u to undo`). It never overwrites a skill the user wrote; it saves under a new name or proposes a change as a diff. Mind-made skills unused for 90 days are listed for clean-up, as mind-made agent types are.
