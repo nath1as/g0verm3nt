@@ -32,6 +32,35 @@ cargo run -p agd-cli -- infer --no-hooks --model sonnet "Summarize git diff"
 cargo run -p agd-cli -- status
 ```
 
+## Running with Synthetic
+
+```bash
+export SYNTHETIC_API_KEY=...          # or [providers.synthetic] api_key in config.toml
+cargo build --offline && (cd golem && cargo build --offline)
+target/debug/agd daemon               # default_model = synthetic:syn:small:text
+target/debug/agd tui                  # or: golem/target/debug/golem
+```
+
+Model specs: `synthetic:<model>` sends `<model>` verbatim (`synthetic:hf:zai-org/GLM-5.3`,
+`synthetic:syn:large:text`); bare `hf:...`, `syn:large:*` and `syn:small:*` work too. Short aliases:
+`syn-large`, `syn-small`/`flash`, `kimi`, `glm`, `deepseek`. The live model list is
+`GET https://api.synthetic.new/openai/v1/models`. The daemon prints `agd: warning: ...` to stderr at
+startup if `default_model` is unknown or lacks an API key, or if config.toml has an unknown
+`[providers.<name>]` section.
+
+## Smoke test
+
+```bash
+bash tools/smoke/run.sh          # builds both workspaces, runs daemon + golem against a mock provider
+SYNTHETIC_API_KEY=... bash tools/smoke/run.sh --real   # real Synthetic, syn:small:text
+```
+
+The default mode starts `tools/smoke/mock_anthropic.py` and an `agd daemon` in a temp dir and checks
+`agd status`, `agd send`, `golem --once`, a pty-driven interactive golem session
+(`tools/smoke/drive_golem.py`) and `agd tui --once`, printing PASS/FAIL per check (non-zero exit on
+any failure; the temp dir, daemon and mock are always cleaned up). `--real` skips the mock and only
+checks that a turn completes with a non-empty reply, printing the reported token usage.
+
 ## Configuration & Data Paths (XDG)
 
 - `~/.config/agathodaemon/config.toml` — Default model, token/USD budgets, provider endpoints & slot policies (`AGD_MODEL`, `AGD_LOCAL_URL`).

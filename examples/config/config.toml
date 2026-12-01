@@ -1,7 +1,15 @@
 # agathodaemond runtime configuration (AgdConfig)
 # Matches crates/agd-runtime/src/config.rs exactly.
 
-default_model = "anthropic:claude-sonnet-4-5"
+# Synthetic (api.synthetic.new) model ids are `hf:<org>/<name>`, plus stable aliases that are
+# sent verbatim. Accepted specs:
+#   synthetic:syn:large:text   syn:{large,small}:{text,vision}   (also bare, e.g. syn:small:text)
+#   synthetic:hf:zai-org/GLM-5.3   (bare hf:... works too)
+# Short aliases: syn-large = syn:large:text, syn-small = flash = syn:small:text,
+#   kimi = hf:moonshotai/Kimi-K3.1-Pro, glm = hf:zai-org/GLM-5.3,
+#   deepseek = hf:deepseek-ai/DeepSeek-V4.1-Flash-1017
+# The live model list is: GET https://api.synthetic.new/openai/v1/models
+default_model = "synthetic:syn:small:text"  # cheap/fast; use syn-large for the big model
 budget_tokens = 128000
 # daily_budget_usd = 25.0
 idle_sleep_grace_ms = 30000

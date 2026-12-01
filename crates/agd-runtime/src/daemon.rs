@@ -1284,6 +1284,28 @@ fn exchanges_to_display_lines(exchanges: &[StreamExchange]) -> Vec<String> {
     lines
 }
 
+/// Startup warnings (no key values): config problems plus the model the daemon fell back to.
+fn startup_warnings(
+    config: &AgdConfig,
+    router: &ModelRouter,
+    initial_alias: &str,
+    raw_config_toml: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(raw) = raw_config_toml {
+        out.extend(crate::config::unknown_provider_section_warnings(raw));
+    }
+    let default_warnings = config.default_model_warnings();
+    let fell_back = router.resolve_alias(&config.default_model).is_err();
+    if fell_back || !default_warnings.is_empty() {
+        out.extend(default_warnings);
+        if fell_back {
+            out.push(format!("falling back to model \"{initial_alias}\""));
+        }
+    }
+    out
+}
+
 fn resolve_initial_model_alias(router: &ModelRouter, configured: &str) -> String {
     if router.resolve_alias(configured).is_ok() {
         return configured.to_string();
@@ -2140,6 +2162,10 @@ impl DaemonHost {
         let reconciled_receipts_on_boot = reconcile_planned_receipts_on_boot(&mut backend)?;
 
         // 3. Config, policy, hooks, redactor, router.
+        let raw_config_toml = match (&cfg.agd_config, cfg.config_path.as_deref()) {
+            (None, Some(p)) => std::fs::read_to_string(p).ok(),
+            _ => None,
+        };
         let agd_config = match cfg.agd_config {
             Some(c) => c,
             None => AgdConfig::load_from_path_or_default(cfg.config_path.as_deref())?,
@@ -2165,6 +2191,14 @@ impl DaemonHost {
         };
 
         let initial_model_alias = resolve_initial_model_alias(&router, &agd_config.default_model);
+        for line in startup_warnings(
+            &agd_config,
+            &router,
+            &initial_model_alias,
+            raw_config_toml.as_deref(),
+        ) {
+            eprintln!("agd: warning: {line}");
+        }
 
         // 4. JsonlExchangeMirror, IntentionScheduler, IPC state & wakeup channels.
         let mut mirror = JsonlExchangeMirror::open(cfg.store_dir.join("mirror"))?;
@@ -2630,6 +2664,39 @@ mod tests {
         };
         cfg.providers.anthropic.api_key = Some("sk-ant-test-daemon-secret-123456".to_string());
         cfg
+    }
+
+    #[test]
+    fn startup_warnings_cover_bad_default_unknown_section_and_fallback() {
+        let mut cfg = AgdConfig {
+            default_model: "agy:gemini-3".to_string(),
+            ..AgdConfig::default()
+        };
+        cfg.providers.synthetic.api_key_env = "AGD_TEST_UNSET_SYNTHETIC_KEY".into();
+        let router = cfg.build_model_router(Arc::new(MockTransport::new()));
+        let alias = resolve_initial_model_alias(&router, &cfg.default_model);
+        assert_eq!(alias, "local");
+        let w = startup_warnings(&cfg, &router, &alias, Some("[providers.agy]\n"));
+        assert_eq!(
+            w,
+            vec![
+                "unknown provider section \"agy\" in config.toml is ignored".to_string(),
+                "default_model \"agy:gemini-3\" is not a known model spec".to_string(),
+                "falling back to model \"local\"".to_string(),
+            ]
+        );
+
+        cfg.default_model = "synthetic:syn:small:text".to_string();
+        let router = cfg.build_model_router(Arc::new(MockTransport::new()));
+        let w = startup_warnings(&cfg, &router, "local", None);
+        assert_eq!(w.len(), 2);
+        assert!(w[0].contains("needs provider synthetic, but no API key is configured"));
+        assert!(w[0].contains("AGD_TEST_UNSET_SYNTHETIC_KEY"));
+        assert_eq!(w[1], "falling back to model \"local\"");
+
+        cfg.providers.synthetic.api_key = Some("k-not-printed-123".into());
+        let router = cfg.build_model_router(Arc::new(MockTransport::new()));
+        assert!(startup_warnings(&cfg, &router, "synthetic:syn:small:text", None).is_empty());
     }
 
     fn sse_text_chunks(text: &str) -> Vec<String> {

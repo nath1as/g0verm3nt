@@ -19,7 +19,7 @@ use agd_providers::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-const DEFAULT_MODEL: &str = "anthropic:claude-sonnet-4-5";
+const DEFAULT_MODEL: &str = "synthetic:syn:small:text";
 const DEFAULT_BUDGET_TOKENS: usize = 128_000;
 const DEFAULT_IDLE_SLEEP_GRACE_MS: u64 = 30_000;
 
@@ -511,10 +511,80 @@ impl AgdConfig {
         router
     }
 
+    /// Warnings about `default_model`: unparseable spec, or its provider has no API key.
+    /// Never contains key values.
+    pub fn default_model_warnings(&self) -> Vec<String> {
+        let spec = &self.default_model;
+        let Some(model) = parse_model_spec(spec) else {
+            return vec![format!(
+                "default_model \"{spec}\" is not a known model spec"
+            )];
+        };
+        let (name, key, env) = match model.provider {
+            ProviderId::Anthropic => (
+                "anthropic",
+                resolve_api_key(
+                    &self.providers.anthropic.api_key,
+                    Some(&self.providers.anthropic.api_key_env),
+                ),
+                &self.providers.anthropic.api_key_env,
+            ),
+            ProviderId::OpenAi => (
+                "openai",
+                resolve_api_key(
+                    &self.providers.openai.api_key,
+                    Some(&self.providers.openai.api_key_env),
+                ),
+                &self.providers.openai.api_key_env,
+            ),
+            ProviderId::Gemini => (
+                "gemini",
+                resolve_api_key(
+                    &self.providers.gemini.api_key,
+                    Some(&self.providers.gemini.api_key_env),
+                ),
+                &self.providers.gemini.api_key_env,
+            ),
+            ProviderId::Synthetic => (
+                "synthetic",
+                resolve_api_key(
+                    &self.providers.synthetic.api_key,
+                    Some(&self.providers.synthetic.api_key_env),
+                ),
+                &self.providers.synthetic.api_key_env,
+            ),
+            ProviderId::Local => return Vec::new(),
+        };
+        if key.is_some() {
+            return Vec::new();
+        }
+        vec![format!(
+            "default_model \"{spec}\" needs provider {name}, but no API key is configured \
+             (set {env} or providers.{name}.api_key)"
+        )]
+    }
+
     /// Build a production [`ModelRouter`] backed by [`CurlTransport`].
     pub fn build_live_model_router(&self) -> ModelRouter {
         self.build_model_router_internal(Arc::new(CurlTransport::default()))
     }
+}
+
+const KNOWN_PROVIDER_SECTIONS: [&str; 5] = ["anthropic", "openai", "gemini", "synthetic", "local"];
+
+/// Warnings for `[providers.<name>]` tables in raw config TOML that this build does not know.
+pub fn unknown_provider_section_warnings(raw_toml: &str) -> Vec<String> {
+    let Ok(value) = toml::from_str::<toml::Value>(raw_toml) else {
+        return Vec::new();
+    };
+    let Some(providers) = value.get("providers").and_then(toml::Value::as_table) else {
+        return Vec::new();
+    };
+    providers
+        .keys()
+        .filter(|k| !KNOWN_PROVIDER_SECTIONS.contains(&k.as_str()))
+        .map(|k| format!("unknown provider section \"{k}\" in config.toml is ignored"))
+        .collect()
 }
 
 /// Default `config.toml` path (`~/.config/agathodaemon/config.toml`).
@@ -622,24 +692,63 @@ fn register_gemini_aliases(router: &mut ModelRouter) {
     router.register_alias("gemini:gemini-2.5-flash", ENDPOINT_GEMINI, flash);
 }
 
+/// Short Synthetic aliases: `(alias, model string sent to the API)`.
+/// The live model list is `GET https://api.synthetic.new/openai/v1/models`.
+const SYNTHETIC_SHORT_ALIASES: [(&str, &str); 6] = [
+    ("syn-large", "syn:large:text"),
+    ("syn-small", "syn:small:text"),
+    ("flash", "syn:small:text"),
+    ("kimi", "hf:moonshotai/Kimi-K3.1-Pro"),
+    ("glm", "hf:zai-org/GLM-5.3"),
+    ("deepseek", "hf:deepseek-ai/DeepSeek-V4.1-Flash-1017"),
+];
+
+/// Synthetic's own stable aliases, sent verbatim as the model string.
+const SYNTHETIC_STABLE_MODELS: [&str; 4] = [
+    "syn:large:text",
+    "syn:small:text",
+    "syn:large:vision",
+    "syn:small:vision",
+];
+
 fn register_synthetic_aliases(router: &mut ModelRouter) {
-    let models = [
-        ("deepseek", "deepseek-r1"),
-        ("kimi", "kimi-k3.1-pro"),
-        ("glm", "glm-4.5"),
-    ];
-    for (short, full) in models {
-        let model = ModelId::new(ProviderId::Synthetic, full);
-        router.register_alias(short, ENDPOINT_SYNTHETIC, model.clone());
-        router.register_alias(format!("synthetic:{full}"), ENDPOINT_SYNTHETIC, model.clone());
-        router.register_alias(format!("syn:{full}"), ENDPOINT_SYNTHETIC, model);
+    let mut register = |alias: String, full: &str| {
+        router.register_alias(
+            alias,
+            ENDPOINT_SYNTHETIC,
+            ModelId::new(ProviderId::Synthetic, full),
+        );
+    };
+    for (short, full) in SYNTHETIC_SHORT_ALIASES {
+        register(short.to_string(), full);
+        register(format!("synthetic:{full}"), full);
+        if full.starts_with("hf:") {
+            register(full.to_string(), full);
+        }
+    }
+    for full in SYNTHETIC_STABLE_MODELS {
+        register(full.to_string(), full);
+        register(format!("synthetic:{full}"), full);
     }
 }
 
-fn parse_model_spec(spec: &str) -> Option<ModelId> {
+/// Parse a `provider:model` spec or short alias into a [`ModelId`]; `None` when the spec is empty
+/// or names an unknown provider prefix.
+///
+/// Synthetic rules: `synthetic:<anything>` keeps `<anything>` verbatim; bare `hf:...`,
+/// `syn:large:...` and `syn:small:...` are Synthetic model strings sent whole; other `syn:<x>`
+/// is a provider prefix.
+pub fn parse_model_spec(spec: &str) -> Option<ModelId> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("hf:")
+        || lower.starts_with("syn:large:")
+        || lower.starts_with("syn:small:")
+    {
+        return Some(ModelId::new(ProviderId::Synthetic, trimmed));
     }
     if let Some((provider_raw, model_name)) = trimmed.split_once(':') {
         let model_name = model_name.trim();
@@ -657,7 +766,12 @@ fn parse_model_spec(spec: &str) -> Option<ModelId> {
         return Some(ModelId::new(provider, model_name));
     }
 
-    let lower = trimmed.to_ascii_lowercase();
+    if let Some((_, full)) = SYNTHETIC_SHORT_ALIASES
+        .iter()
+        .find(|(short, _)| *short == lower)
+    {
+        return Some(ModelId::new(ProviderId::Synthetic, *full));
+    }
     let resolved = match lower.as_str() {
         "sonnet" => ModelId::new(ProviderId::Anthropic, "claude-sonnet-4-5"),
         "opus" => ModelId::new(ProviderId::Anthropic, "claude-opus-4-1"),
@@ -668,9 +782,9 @@ fn parse_model_spec(spec: &str) -> Option<ModelId> {
         "o3" => ModelId::new(ProviderId::OpenAi, "o3"),
         "gemini" | "gemini-pro" => ModelId::new(ProviderId::Gemini, "gemini-2.5-pro"),
         "gemini-flash" => ModelId::new(ProviderId::Gemini, "gemini-2.5-flash"),
-        "deepseek" => ModelId::new(ProviderId::Synthetic, "deepseek-r1"),
-        "kimi" => ModelId::new(ProviderId::Synthetic, "kimi-k3.1-pro"),
-        "glm" => ModelId::new(ProviderId::Synthetic, "glm-4.5"),
+        "gemini-flash-lite" | "gemini-lite" => {
+            ModelId::new(ProviderId::Gemini, "gemini-2.5-flash-lite")
+        }
         "local" => ModelId::new(ProviderId::Local, "default"),
         _ if lower.starts_with("claude-") => ModelId::new(ProviderId::Anthropic, trimmed),
         _ if lower.starts_with("gpt-") || lower.starts_with("o3") || lower.starts_with("o4") => {
@@ -716,9 +830,107 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_model_specs_parse_verbatim() {
+        let syn = |m: &str| Some(ModelId::new(ProviderId::Synthetic, m));
+        assert_eq!(
+            parse_model_spec("synthetic:syn:large:text"),
+            syn("syn:large:text")
+        );
+        assert_eq!(
+            parse_model_spec("synthetic:hf:zai-org/GLM-5.3"),
+            syn("hf:zai-org/GLM-5.3")
+        );
+        assert_eq!(
+            parse_model_spec("syn:small:vision"),
+            syn("syn:small:vision")
+        );
+        assert_eq!(parse_model_spec("syn:large:text"), syn("syn:large:text"));
+        assert_eq!(
+            parse_model_spec("hf:moonshotai/Kimi-K3.1-Pro"),
+            syn("hf:moonshotai/Kimi-K3.1-Pro")
+        );
+        assert_eq!(parse_model_spec("syn-large"), syn("syn:large:text"));
+        assert_eq!(parse_model_spec("syn-small"), syn("syn:small:text"));
+        assert_eq!(parse_model_spec("flash"), syn("syn:small:text"));
+        assert_eq!(parse_model_spec("kimi"), syn("hf:moonshotai/Kimi-K3.1-Pro"));
+        assert_eq!(parse_model_spec("glm"), syn("hf:zai-org/GLM-5.3"));
+        assert_eq!(
+            parse_model_spec("deepseek"),
+            syn("hf:deepseek-ai/DeepSeek-V4.1-Flash-1017")
+        );
+        // Other `syn:<x>` stays a provider prefix.
+        assert_eq!(parse_model_spec("syn:custom"), syn("custom"));
+        assert_eq!(parse_model_spec("agy:gemini-3"), None);
+        assert_eq!(parse_model_spec(""), None);
+    }
+
+    #[test]
+    fn synthetic_aliases_register_with_verbatim_models() {
+        let cfg = AgdConfig {
+            providers: ProvidersConfig {
+                synthetic: SyntheticProviderConfig {
+                    api_key: Some("syn-test-key-123456789".into()),
+                    ..SyntheticProviderConfig::default()
+                },
+                ..ProvidersConfig::default()
+            },
+            ..AgdConfig::default()
+        };
+        let router = cfg.build_model_router(Arc::new(MockTransport::default()));
+        for alias in ["syn-large", "syn:large:text", "synthetic:syn:large:text"] {
+            let (_, model) = router.resolve_alias(alias).unwrap();
+            assert_eq!(model.model, "syn:large:text", "{alias}");
+        }
+        for alias in ["flash", "syn-small", "default"] {
+            let (_, model) = router.resolve_alias(alias).unwrap();
+            assert_eq!(model.model, "syn:small:text", "{alias}");
+        }
+        let (_, model) = router.resolve_alias("glm").unwrap();
+        assert_eq!(model.model, "hf:zai-org/GLM-5.3");
+    }
+
+    #[test]
+    fn default_model_warnings_detect_bad_spec_and_missing_key() {
+        let mut cfg = AgdConfig::default();
+        cfg.providers.synthetic.api_key_env = "AGD_TEST_UNSET_SYNTHETIC_KEY".into();
+        // Default model is synthetic and no key is set.
+        assert_eq!(
+            cfg.default_model_warnings(),
+            vec![
+                "default_model \"synthetic:syn:small:text\" needs provider synthetic, but no API \
+                 key is configured (set AGD_TEST_UNSET_SYNTHETIC_KEY or providers.synthetic.api_key)"
+            ]
+        );
+        cfg.providers.synthetic.api_key = Some("secret-value-xyz".into());
+        assert!(cfg.default_model_warnings().is_empty());
+
+        cfg.default_model = "agy:gemini-3".into();
+        let w = cfg.default_model_warnings();
+        assert_eq!(
+            w,
+            vec!["default_model \"agy:gemini-3\" is not a known model spec"]
+        );
+        assert!(!w.concat().contains("secret-value-xyz"));
+
+        cfg.default_model = "local".into();
+        assert!(cfg.default_model_warnings().is_empty());
+    }
+
+    #[test]
+    fn unknown_provider_sections_are_reported() {
+        let raw = "[providers.agy]\napi_key = \"x\"\n[providers.synthetic]\n[providers.local]\n";
+        assert_eq!(
+            unknown_provider_section_warnings(raw),
+            vec!["unknown provider section \"agy\" in config.toml is ignored"]
+        );
+        assert!(unknown_provider_section_warnings("default_model = \"local\"").is_empty());
+        assert!(unknown_provider_section_warnings("not toml [[").is_empty());
+    }
+
+    #[test]
     fn defaults_and_toml_parsing_cover_all_fields() {
         let def = AgdConfig::default();
-        assert_eq!(def.default_model, "anthropic:claude-sonnet-4-5");
+        assert_eq!(def.default_model, "synthetic:syn:small:text");
         assert_eq!(def.budget_tokens, 128_000);
         assert!(def.daily_budget_usd.is_none());
         assert_eq!(def.idle_sleep_grace_ms, 30_000);

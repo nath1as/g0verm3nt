@@ -426,10 +426,31 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_hf_ids_classify_case_insensitively() {
+        let price = |m: &str| ModelPricing::for_model(&ModelId::new(ProviderId::Synthetic, m));
+        approx_eq(
+            price("hf:deepseek-ai/DeepSeek-V4.1-Flash-1017").input_per_mtok_usd,
+            0.27,
+        );
+        approx_eq(
+            price("hf:moonshotai/Kimi-K3.1-Pro").input_per_mtok_usd,
+            0.60,
+        );
+        approx_eq(price("hf:zai-org/GLM-5.3").input_per_mtok_usd, 0.50);
+        // Stable aliases fall through to the generic Synthetic default.
+        approx_eq(price("syn:large:text").input_per_mtok_usd, 0.50);
+        let spec = ProviderCacheSpec::for_model(&ModelId::new(
+            ProviderId::Synthetic,
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        ));
+        assert!(!spec.supports_vision);
+    }
+
+    #[test]
     fn ledger_accumulates_models_and_checks_budgets() {
         let mut ledger = CostLedger::new();
         let sonnet = ModelId::new(ProviderId::Anthropic, "claude-sonnet-4-5");
-        let kimi = ModelId::new(ProviderId::Synthetic, "kimi-k3.1-pro");
+        let kimi = ModelId::new(ProviderId::Synthetic, "hf:moonshotai/Kimi-K3.1-Pro");
         let local = ModelId::new(ProviderId::Local, "llama-3.3-70b");
 
         let c1 = ledger.record(

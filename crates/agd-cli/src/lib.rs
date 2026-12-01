@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agd_core::pricing::{ModelPricing, UsageReportExt};
-use agd_core::schema::{CoreError, ModelId, ProviderId, ShardId, TaintLevel};
+use agd_core::schema::{CoreError, ModelId, ShardId, TaintLevel};
 use agd_providers::ProviderError;
 use agd_runtime::config::{default_config_path, default_hooks_path};
 use agd_runtime::daemon::{DaemonHost, DaemonHostConfig};
@@ -434,54 +434,20 @@ pub fn resolve_model_alias(alias: &str) -> Result<ModelId> {
         ));
     }
 
-    if let Some((provider_raw, model_name)) = trimmed.split_once(':') {
-        let model_name = model_name.trim();
-        if model_name.is_empty() {
-            return Err(CliError::InvalidArgument(format!(
-                "missing model name in `{trimmed}`"
-            )));
-        }
-        let provider = match provider_raw.trim().to_ascii_lowercase().as_str() {
-            "anthropic" => ProviderId::Anthropic,
-            "openai" => ProviderId::OpenAi,
-            "gemini" => ProviderId::Gemini,
-            "synthetic" | "syn" => ProviderId::Synthetic,
-            "local" => ProviderId::Local,
-            other => {
-                return Err(CliError::InvalidArgument(format!(
-                    "unknown provider prefix `{other}` in `{trimmed}`"
-                )));
-            }
-        };
-        return Ok(ModelId::new(provider, model_name));
+    if let Some(model) = agd_runtime::config::parse_model_spec(trimmed) {
+        return Ok(model);
     }
-
-    let lower = trimmed.to_ascii_lowercase();
-    let resolved = match lower.as_str() {
-        "sonnet" => ModelId::new(ProviderId::Anthropic, "claude-sonnet-4-5"),
-        "opus" => ModelId::new(ProviderId::Anthropic, "claude-opus-4-1"),
-        "haiku" => ModelId::new(ProviderId::Anthropic, "claude-haiku-4-5"),
-        "gpt-4o" => ModelId::new(ProviderId::OpenAi, "gpt-4o"),
-        "gpt-4.1" => ModelId::new(ProviderId::OpenAi, "gpt-4.1"),
-        "gpt-5" => ModelId::new(ProviderId::OpenAi, "gpt-5"),
-        "o3" => ModelId::new(ProviderId::OpenAi, "o3"),
-        "gemini" | "gemini-pro" => ModelId::new(ProviderId::Gemini, "gemini-2.5-pro"),
-        "gemini-flash" => ModelId::new(ProviderId::Gemini, "gemini-2.5-flash"),
-        "gemini-flash-lite" | "gemini-lite" => {
-            ModelId::new(ProviderId::Gemini, "gemini-2.5-flash-lite")
-        }
-        "deepseek" => ModelId::new(ProviderId::Synthetic, "deepseek-r1"),
-        "kimi" => ModelId::new(ProviderId::Synthetic, "kimi-k3.1-pro"),
-        "glm" => ModelId::new(ProviderId::Synthetic, "glm-4.5"),
-        "local" => ModelId::new(ProviderId::Local, "default"),
-        _ if lower.starts_with("claude-") => ModelId::new(ProviderId::Anthropic, trimmed),
-        _ if lower.starts_with("gpt-") || lower.starts_with("o3") || lower.starts_with("o4") => {
-            ModelId::new(ProviderId::OpenAi, trimmed)
-        }
-        _ if lower.starts_with("gemini-") => ModelId::new(ProviderId::Gemini, trimmed),
-        _ => ModelId::new(ProviderId::Local, trimmed),
-    };
-    Ok(resolved)
+    // Only a `prefix:model` spec can fail to parse (empty model name or unknown provider).
+    let (provider_raw, model_name) = trimmed.split_once(':').unwrap_or((trimmed, ""));
+    if model_name.trim().is_empty() {
+        return Err(CliError::InvalidArgument(format!(
+            "missing model name in `{trimmed}`"
+        )));
+    }
+    Err(CliError::InvalidArgument(format!(
+        "unknown provider prefix `{}` in `{trimmed}`",
+        provider_raw.trim().to_ascii_lowercase()
+    )))
 }
 
 /// Parse a shard slug (`continuum`, `project:<id>`, `topic:<slug>`, `external:<source>`,
@@ -996,6 +962,7 @@ async fn run_bench(args: BenchArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agd_core::schema::ProviderId;
 
     #[test]
     fn parses_infer_no_hooks_model_and_json() {
@@ -1322,9 +1289,18 @@ mod tests {
             ModelId::new(ProviderId::Gemini, "gemini-2.5-flash-lite")
         );
         assert_eq!(
-            resolve_model_alias("synthetic:kimi-k3.1-pro").unwrap(),
-            ModelId::new(ProviderId::Synthetic, "kimi-k3.1-pro")
+            resolve_model_alias("synthetic:hf:zai-org/GLM-5.3").unwrap(),
+            ModelId::new(ProviderId::Synthetic, "hf:zai-org/GLM-5.3")
         );
+        assert_eq!(
+            resolve_model_alias("syn:large:text").unwrap(),
+            ModelId::new(ProviderId::Synthetic, "syn:large:text")
+        );
+        assert_eq!(
+            resolve_model_alias("kimi").unwrap(),
+            ModelId::new(ProviderId::Synthetic, "hf:moonshotai/Kimi-K3.1-Pro")
+        );
+        assert!(resolve_model_alias("agy:gemini-x").is_err());
         assert_eq!(
             resolve_model_alias("local:qwen3-32b").unwrap(),
             ModelId::new(ProviderId::Local, "qwen3-32b")
