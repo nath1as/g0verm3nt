@@ -943,7 +943,7 @@ fn render_ambient_bar(ambient: &AmbientTelemetry, width: usize) -> String {
         .map(|n| format!(" | {n}"))
         .unwrap_or_default();
     let plain = format!(
-        " agd [{}] | {} | {} | ${:.4} | W:{}{} | shards: {}{} ",
+        " golem [{}] | {} | {} | ${:.4} | W:{}{} | shards: {}{} ",
         if ambient.reconnecting {
             "RECONNECTING"
         } else if ambient.notice.is_some() {

@@ -743,6 +743,7 @@ fn format_model_id(model: &ModelId) -> String {
         ProviderId::Gemini => "gemini",
         ProviderId::Synthetic => "synthetic",
         ProviderId::Local => "local",
+        ProviderId::Agy => "agy",
     };
     format!("{prefix}:{}", model.model)
 }

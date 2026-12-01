@@ -58,7 +58,7 @@ impl ProviderCacheSpec {
                 cache_write_multiplier: 1.0,
                 cache_read_multiplier: 0.50,
             },
-            ProviderId::Local => Self {
+            ProviderId::Local | ProviderId::Agy => Self {
                 min_cache_tokens: 0,
                 cache_ttl_ms: 0,
                 supports_explicit_breakpoints: false,
@@ -113,7 +113,7 @@ impl ProviderCacheSpec {
                     spec.cache_read_multiplier = 0.25;
                 }
             }
-            ProviderId::Local => {
+            ProviderId::Local | ProviderId::Agy => {
                 if name.contains("-vl")
                     || name.contains("vision")
                     || name.contains("llava")
@@ -239,7 +239,7 @@ impl ModelPricing {
                     Self::from_spec(0.50, 2.0, &spec)
                 }
             }
-            ProviderId::Local => Self {
+            ProviderId::Local | ProviderId::Agy => Self {
                 input_per_mtok_usd: 0.0,
                 cached_input_per_mtok_usd: 0.0,
                 cache_write_per_mtok_usd: 0.0,

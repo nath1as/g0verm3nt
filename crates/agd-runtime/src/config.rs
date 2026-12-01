@@ -807,7 +807,7 @@ fn provider_endpoint_id(provider: ProviderId) -> Option<&'static str> {
         ProviderId::OpenAi => Some(ENDPOINT_OPENAI),
         ProviderId::Gemini => Some(ENDPOINT_GEMINI),
         ProviderId::Synthetic => Some(ENDPOINT_SYNTHETIC),
-        ProviderId::Local => None,
+        ProviderId::Local | ProviderId::Agy => None,
     }
 }
 
