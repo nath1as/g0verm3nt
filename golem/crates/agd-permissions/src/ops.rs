@@ -76,6 +76,9 @@ pub enum Operation {
     OpenFolder {
         path: String,
         user_named: bool,
+        /// Opened implicitly because a tool call referred to a path the user typed: allowed only
+        /// on the engine's own record, never asked about.
+        implicit: bool,
     },
 }
 
@@ -111,9 +114,14 @@ impl Operation {
                 approval: approval.clone(),
             }),
             EffectRequest::Cancel { .. } => Operation::Cancel,
-            EffectRequest::FolderOpen { path, user_named } => Operation::OpenFolder {
+            EffectRequest::FolderOpen {
+                path,
+                user_named,
+                implicit,
+            } => Operation::OpenFolder {
                 path: path.clone(),
                 user_named: *user_named,
+                implicit: *implicit,
             },
         }
     }

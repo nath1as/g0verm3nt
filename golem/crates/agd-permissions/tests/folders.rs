@@ -18,6 +18,7 @@ fn open_req(path: &Path, user_named: bool) -> EffectRequest {
     EffectRequest::FolderOpen {
         path: path.to_string_lossy().into_owned(),
         user_named,
+        implicit: false,
     }
 }
 

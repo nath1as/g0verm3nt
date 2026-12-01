@@ -7,7 +7,7 @@ permission engine and files as golem. The scripted model (see mock_anthropic.py,
 `SMOKE-TOOLS`) runs, in order: a plain command (`grep -c hello ...`: no question), `rm -rf build`
 (destructive: the approval box is answered `y`), a command that uses the secret
 SMOKE_TOKEN (asked about: answered `y`), then lists the parent folder (told the sandbox hides it)
-and opens, with folder_open, the sibling project the prompt names (no box), reads and writes there,
+and, with `ls -la` and needs=unconfined but no folder_open call, lists the sibling project the prompt names (no box: it runs confined and the folder is opened for the user's named path), reads and writes there,
 then replies. The driver types the prompt, answers every
 approval box it sees in the same way as drive_golem_effects.py (Esc, wait out the box's guard
 window, `y`) and records what each box showed. Prints one PASS/FAIL line per expectation.
@@ -128,6 +128,10 @@ def main():
         (
             "each box offered the five answers, as golem's own guard questions do",
             len(boxes) == 2 and all(all(w in b for w in five) for b in boxes),
+        ),
+        (
+            "the transcript told the user the sibling was opened (you named it)",
+            "for this work" in text and "you named it" in text,
         ),
         ("exits on :q", exited),
     ]

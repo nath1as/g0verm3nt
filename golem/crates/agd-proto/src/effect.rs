@@ -304,6 +304,12 @@ pub enum EffectRequest {
         path: String,
         #[serde(default)]
         user_named: bool,
+        /// Set when the server opens the folder on its own because a tool call refers to a
+        /// path the user typed (no `folder_open` call by the mind). The executing side then
+        /// opens it only when its own record of the user's typing covers it, and never asks a
+        /// question about it: when it does not, the request is simply refused.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        implicit: bool,
     },
 }
 

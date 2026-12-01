@@ -112,7 +112,9 @@ TOML
   # holding the marker; every other request gets the fixed reply).
   SMOKE_TOKEN_VALUE="smoke-tok-$(python3 -I -c 'import secrets; print(secrets.token_hex(12))')"
   # A project next to the daemon's workspace: the user names it in the prompt, the model lists the
-  # parent folder (and is told the sandbox hides it), then opens it with folder_open.
+  # parent folder (and is told the sandbox hides it), then, as the cheap real model did, runs
+  # `ls -la <sibling>` with needs=unconfined without calling folder_open: nothing is asked, it runs
+  # confined and the sibling is opened for the rest of the turn.
   SIBLING="$TMP/sibling_project"
   mkdir -p "$SIBLING"
   printf 'sibling readme smoke\n' > "$SIBLING/README.md"
@@ -125,7 +127,7 @@ json.dump({"marker": "SMOKE-TOOLS", "script": [
     {"tool": "bash", "id": "toolu_local_rm", "input": {"command": "rm -rf build"}},
     {"tool": "bash", "id": "toolu_local_secret", "input": {"command": secret_cmd, "secrets": ["SMOKE_TOKEN"]}},
     {"tool": "bash", "id": "toolu_local_ls", "input": {"command": "ls " + workspace.rsplit("/", 1)[0] + "/"}},
-    {"tool": "folder_open", "id": "toolu_local_open", "input": {"path": sibling}},
+    {"tool": "bash", "id": "toolu_local_open", "input": {"command": "ls -la " + sibling, "needs": "unconfined"}},
     {"tool": "bash", "id": "toolu_local_sibcat", "input": {"command": "cat README.md", "cwd": sibling}},
     {"tool": "fs_read", "id": "toolu_local_sibread", "input": {"path": sibling + "/README.md"}},
     {"tool": "fs_write", "id": "toolu_local_sibwrite", "input": {"path": sibling + "/made_by_mind.txt", "content": "from the mind\n"}},
@@ -245,8 +247,8 @@ sys.exit(0 if t is not None and eval(sys.argv[3]) else 1)' "$MOCK_LOG" "$1" "$2"
     local_result toolu_local_secret '"[REDACTED]" in t["content"] and not t["is_error"] and "smoke-tok-" not in t["content"]'
   check "other folders: a confined ls of the parent did not list the sibling and carried the hidden-paths note" \
     local_result toolu_local_ls '"sibling_project" not in t["content"] and "paths outside the opened folders are hidden from this command; open a folder with folder_open, or ask for needs: unconfined" in t["content"]'
-  check "other folders: folder_open of the path the user typed opened it (listing returned) without a question" \
-    local_result toolu_local_open 'not t["is_error"] and "README.md" in t["content"] and "opened" in t["content"]'
+  check "other folders: bash ls with needs=unconfined on the sibling the user typed (no folder_open) listed it, confined, without a question" \
+    local_result toolu_local_open 'not t["is_error"] and "README.md" in t["content"] and "ran confined: " in t["content"] and "is open, so needs: unconfined was not required" in t["content"]'
   check "other folders: a command in the sibling read its file, with no note" \
     local_result toolu_local_sibcat 'not t["is_error"] and "sibling readme smoke" in t["content"] and "are hidden from this command" not in t["content"]'
   check "other folders: fs_read in the sibling worked" \

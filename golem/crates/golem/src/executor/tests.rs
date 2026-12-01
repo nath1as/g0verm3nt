@@ -1103,6 +1103,7 @@ fn open_folder_req(path: &Path, user_named: bool) -> EffectRequest {
     EffectRequest::FolderOpen {
         path: path.to_string_lossy().into_owned(),
         user_named,
+        implicit: false,
     }
 }
 
@@ -1164,6 +1165,73 @@ async fn a_forged_user_named_claim_asks_and_what_the_user_typed_here_opens_witho
         "{resp:?}"
     );
     assert!(fx.audit().contains("open_folder"), "{}", fx.audit());
+}
+
+fn implicit_open_req(path: &Path) -> EffectRequest {
+    EffectRequest::FolderOpen {
+        path: path.to_string_lossy().into_owned(),
+        user_named: true,
+        implicit: true,
+    }
+}
+
+/// Client mode: the daemon opens a folder on its own when a tool call refers to a path the user
+/// typed. Golem applies the rule against what was typed in this golem; a daemon's claim alone
+/// opens nothing, and nothing is ever asked about it.
+#[tokio::test]
+async fn an_implicit_opening_needs_what_the_user_typed_here_and_never_asks() {
+    let fx = fx();
+    let other = fx.base.join("other");
+    std::fs::create_dir_all(other.join("src")).unwrap();
+    let file = fx.base.join("afile");
+    std::fs::write(&file, "x").unwrap();
+    let prompter = FixedPrompter::new(PromptAnswer::No);
+    let (exec, _backend) = counting_executor(&fx, Config::default(), prompter.clone());
+
+    // A forged claim: refused, no question, nothing opened.
+    let resp = exec.handle(1, implicit_open_req(&other)).await;
+    assert!(error_code(&resp).is_some(), "{resp:?}");
+    assert_eq!(prompter.asked(), 0, "an implicit opening never asks");
+    assert!(lock(exec.engine()).opened_folders().is_empty());
+    // The read that follows asks, as before.
+    let resp = exec
+        .handle(
+            2,
+            EffectRequest::FsStat {
+                path: other.join("src").to_string_lossy().into_owned(),
+            },
+        )
+        .await;
+    let _ = resp;
+    assert_eq!(prompter.asked(), 1);
+
+    // Typed here: it opens, with no question; a folder below the typed one opens too.
+    lock(exec.engine()).note_user_text(&format!("look at {}", other.display()));
+    let resp = exec.handle(3, implicit_open_req(&other)).await;
+    assert!(matches!(resp, EffectResponse::Folder { .. }), "{resp:?}");
+    assert_eq!(prompter.asked(), 1);
+    assert_eq!(lock(exec.engine()).opened_folders().len(), 1);
+
+    // A typed file opens nothing.
+    lock(exec.engine()).note_user_text(&file.display().to_string());
+    let resp = exec.handle(4, implicit_open_req(&file)).await;
+    assert!(error_code(&resp).is_some(), "{resp:?}");
+    assert_eq!(lock(exec.engine()).opened_folders().len(), 1);
+
+    // The refusal list holds: the home directory and system directories.
+    lock(exec.engine()).note_user_text("~ /etc /");
+    for p in ["/etc", "/"] {
+        let resp = exec.handle(5, implicit_open_req(Path::new(p))).await;
+        assert!(error_code(&resp).is_some(), "{p}: {resp:?}");
+    }
+    assert_eq!(prompter.asked(), 1);
+    assert_eq!(lock(exec.engine()).opened_folders().len(), 1);
+
+    // Closing it forgets what covered it.
+    assert!(lock(exec.engine()).close_folder(&other).unwrap());
+    let resp = exec.handle(6, implicit_open_req(&other)).await;
+    assert!(error_code(&resp).is_some(), "{resp:?}");
+    assert!(lock(exec.engine()).opened_folders().is_empty());
 }
 
 #[tokio::test]

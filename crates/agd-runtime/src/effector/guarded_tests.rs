@@ -646,3 +646,337 @@ mod other_folders {
         assert_eq!(fx.requested(), 1);
     }
 }
+
+// ============================================================================
+// Implicit opening: the user named a folder, the mind did not call folder_open
+// ============================================================================
+
+mod implicit_opening {
+    use agd_core::backend::InMemoryBackend;
+    use agd_core::policy::Principal;
+    use serde_json::json;
+
+    use super::*;
+    use crate::engine::{RawToolOutput, SharedBackend, ToolExecutionContext, ToolExecutor};
+    use crate::tools::{BuiltInToolSuite, TOOL_BASH, TOOL_FS_READ, TOOL_SEARCH_CODE};
+
+    const RAN_CONFINED: &str = "so needs: unconfined was not required";
+
+    struct World {
+        fx: Fx,
+        suite: BuiltInToolSuite<InMemoryBackend>,
+        b: PathBuf,
+        notices: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl World {
+        fn new(timeout: Duration, setup: impl FnOnce(&Dirs, &agd_proto::effect::HostInfo)) -> Option<Self> {
+            let fx = fx(timeout, setup);
+            if !fx.sandbox() {
+                eprintln!("skipping: no working bwrap");
+                return None;
+            }
+            let parent = fx.ws.parent().unwrap().to_path_buf();
+            let b = parent.join("projB");
+            std::fs::create_dir_all(b.join("my proj")).unwrap();
+            std::fs::create_dir_all(b.join(".git")).unwrap();
+            std::fs::write(b.join("README.md"), "project B\n").unwrap();
+            std::fs::write(b.join("file"), "a plain file\n").unwrap();
+            std::fs::write(b.join("my proj/inner.txt"), "inner\n").unwrap();
+            let notices: Arc<Mutex<Vec<String>>> = Arc::default();
+            let sink = Arc::clone(&notices);
+            let suite = BuiltInToolSuite::new(&fx.ws, SharedBackend::new(InMemoryBackend::new()))
+                .with_effector(fx.eff.clone())
+                .with_project_id("p")
+                .with_notice_sink(Arc::new(move |t: &str| sink.lock().unwrap().push(t.to_string())));
+            Some(Self { fx, suite, b, notices })
+        }
+
+        async fn call(&self, tool: &str, args: serde_json::Value) -> RawToolOutput {
+            self.call_as(tool, args, TaintLevel::TrustedUser).await
+        }
+
+        async fn call_as(&self, tool: &str, args: serde_json::Value, taint: TaintLevel) -> RawToolOutput {
+            let ctx = ToolExecutionContext {
+                principal: Principal::Continuum,
+                taint,
+                sandbox: None,
+                tool_call_id: "tc".into(),
+                approval: None,
+            };
+            self.suite.execute(tool, args, &ctx).await.unwrap()
+        }
+
+        fn type_text(&self, text: &str) {
+            self.suite.note_user_text(text);
+        }
+
+        fn opened(&self) -> Vec<String> {
+            self.fx.eff.opened_folders().into_iter().map(|f| f.path).collect()
+        }
+
+        fn b_is_open(&self) -> bool {
+            self.opened().iter().any(|p| Path::new(p) == self.b)
+        }
+
+        fn notices(&self) -> Vec<String> {
+            self.notices.lock().unwrap().clone()
+        }
+    }
+
+    /// The transcript that started this: the daemon is in project A, the user typed the path of
+    /// sibling B, and the cheap model ran `bash ls -la B` with `needs: unconfined` without ever
+    /// calling folder_open. Nothing is asked, nothing runs unconfined, B is listed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bash_ls_with_needs_unconfined_on_a_named_sibling_runs_confined_without_a_question() {
+        let Some(w) = World::new(Duration::from_millis(300), |_, _| {}) else {
+            return;
+        };
+        let b = w.b.display().to_string();
+        w.type_text(&format!("Look at the project in {b} and tell me which files it has."));
+        let out = w
+            .call(TOOL_BASH, json!({"command": format!("ls -la {b}"), "needs": "unconfined"}))
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(w.fx.requested(), 0, "nothing was asked: {}", out.content);
+        assert!(out.content.contains("README.md") && out.content.contains("my proj"), "{}", out.content);
+        assert!(
+            out.content.contains(&format!(
+                "ran confined: {b} is open, so needs: unconfined was not required"
+            )),
+            "{}",
+            out.content
+        );
+        assert_eq!(
+            w.notices(),
+            [format!("opened {b} for this work (you named it); /folder close {b} to undo")]
+        );
+        assert!(w.b_is_open(), "{:?}", w.opened());
+        // Tier 1 lists it on the next call.
+        let list = crate::folder_index::FolderIndexSource::new(w.fx.eff.clone()).render().unwrap();
+        assert!(list.contains(&format!("- {b}")), "{list}");
+        // Asked again for the same command, the normal question is raised (nobody answers).
+        let again = w
+            .call(TOOL_BASH, json!({"command": format!("ls -la {b}"), "needs": "unconfined"}))
+            .await;
+        assert!(again.is_error && again.content.contains("nobody answered"), "{}", again.content);
+        assert_eq!(w.fx.requested(), 1);
+        // Opening it once is announced once.
+        assert_eq!(w.notices().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fs_read_and_search_code_in_a_named_folder_need_no_folder_open() {
+        let Some(w) = World::new(Duration::from_millis(300), |_, _| {}) else {
+            return;
+        };
+        let b = w.b.display().to_string();
+        w.type_text(&format!("what is in {b}?"));
+        let out = w.call(TOOL_FS_READ, json!({"path": format!("{b}/README.md")})).await;
+        assert!(!out.is_error && out.content.contains("project B"), "{}", out.content);
+        assert_eq!(w.fx.requested(), 0);
+        assert!(w.b_is_open());
+        assert_eq!(w.notices().len(), 1);
+        // A second tool in the same folder: no second notice.
+        let out = w.call(TOOL_SEARCH_CODE, json!({"pattern": "inner", "path": b.clone()})).await;
+        assert!(out.content.contains("inner"), "{}", out.content);
+        assert_eq!(w.notices().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bash_with_cwd_in_a_named_folder_and_cd_into_it_work_and_can_write_there() {
+        let Some(w) = World::new(Duration::from_millis(300), |_, _| {}) else {
+            return;
+        };
+        let b = w.b.display().to_string();
+        w.type_text(&format!("work in {b}"));
+        let out = w.call(TOOL_BASH, json!({"command": "ls", "cwd": b.clone()})).await;
+        assert!(!out.is_error && out.content.contains("README.md"), "{}", out.content);
+        assert_eq!(w.fx.requested(), 0);
+        assert!(w.b_is_open());
+
+        // `cd B && ls` from the workspace, asking for unconfined: confined, in B (writable).
+        let out = w
+            .call(
+                TOOL_BASH,
+                json!({"command": format!("cd {b} && echo hi > made.txt && ls"), "needs": "unconfined"}),
+            )
+            .await;
+        assert!(!out.is_error && out.content.contains("made.txt"), "{}", out.content);
+        assert!(out.content.contains(RAN_CONFINED), "{}", out.content);
+        assert_eq!(std::fs::read_to_string(w.b.join("made.txt")).unwrap(), "hi\n");
+        assert_eq!(w.fx.requested(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_quoted_path_with_spaces_inside_a_named_folder_is_read_as_one_path() {
+        let Some(w) = World::new(Duration::from_millis(300), |_, _| {}) else {
+            return;
+        };
+        let b = w.b.display().to_string();
+        w.type_text(&format!("look at {b}"));
+        let out = w
+            .call(
+                TOOL_BASH,
+                json!({"command": format!("cat \"{b}/my proj/inner.txt\""), "needs": "unconfined"}),
+            )
+            .await;
+        assert!(!out.is_error && out.content.contains("inner"), "{}", out.content);
+        assert!(out.content.contains(RAN_CONFINED), "{}", out.content);
+        assert_eq!(w.fx.requested(), 0);
+    }
+
+    /// Only the user's own typed text opens anything: a path that only a file or a command's
+    /// output mentioned still asks, and `needs: unconfined` outside what the user named asks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn what_the_user_did_not_type_still_asks() {
+        let Some(w) = World::new(Duration::from_millis(300), |_, _| {}) else {
+            return;
+        };
+        let b = w.b.display().to_string();
+        let elsewhere = w.fx.ws.parent().unwrap().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(w.fx.ws.join("notes.txt"), format!("see {b}")).unwrap();
+        // A tool result mentions B (nobody typed it).
+        let out = w.call(TOOL_BASH, json!({"command": "cat notes.txt"})).await;
+        assert!(out.content.contains(&b), "{}", out.content);
+        let out = w.call(TOOL_FS_READ, json!({"path": format!("{b}/README.md")})).await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(!w.b_is_open());
+        assert!(w.notices().is_empty());
+        let out = w
+            .call(TOOL_BASH, json!({"command": format!("ls {b}"), "needs": "unconfined"}))
+            .await;
+        assert!(out.is_error && out.content.contains("nobody answered"), "{}", out.content);
+        assert!(w.fx.requested() >= 2);
+        // The user types B; a path outside it, with needs unconfined, still asks and is not run
+        // confined instead.
+        w.type_text(&format!("look at {b}"));
+        let before = w.fx.requested();
+        let out = w
+            .call(
+                TOOL_BASH,
+                json!({"command": format!("ls {b} {}", elsewhere.display()), "needs": "unconfined"}),
+            )
+            .await;
+        assert!(out.is_error && out.content.contains("nobody answered"), "{}", out.content);
+        assert!(!out.content.contains(RAN_CONFINED));
+        assert_eq!(w.fx.requested(), before + 1);
+        // A sibling of B that shares a name prefix is not below it.
+        let out = w.call(TOOL_FS_READ, json!({"path": format!("{b}-other/x")})).await;
+        assert!(out.is_error);
+        assert!(!w.opened().iter().any(|p| p.ends_with("projB-other")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_typed_file_path_opens_no_folder_and_the_read_asks_as_before() {
+        let Some(w) = World::new(Duration::from_millis(300), |_, _| {}) else {
+            return;
+        };
+        let file = w.b.join("file");
+        w.type_text(&format!("read {}", file.display()));
+        let out = w.call(TOOL_FS_READ, json!({"path": file.to_string_lossy()})).await;
+        assert!(out.is_error && out.content.contains("nobody answered"), "{}", out.content);
+        assert_eq!(w.fx.requested(), 1, "the read asked");
+        assert!(!w.b_is_open() && w.opened().is_empty());
+        assert!(w.notices().is_empty());
+        // The folder around it is not covered either.
+        let out = w
+            .call(TOOL_FS_READ, json!({"path": w.b.join("README.md").to_string_lossy()}))
+            .await;
+        assert!(out.is_error);
+        assert!(w.opened().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn typing_the_home_directory_or_a_system_directory_opens_nothing() {
+        let Some(w) = World::new(Duration::from_millis(300), |_, _| {}) else {
+            return;
+        };
+        let home = w.fx.eff.host().unwrap().home;
+        w.type_text(&format!("look at ~ and {home} and /etc and /usr/share and /"));
+        let out = w.call(TOOL_FS_READ, json!({"path": "/etc/hostname"})).await;
+        let _ = out;
+        let out = w.call(TOOL_BASH, json!({"command": "ls /etc ~ /usr/share /", "needs": "unconfined"})).await;
+        assert!(out.is_error && out.content.contains("nobody answered"), "{}", out.content);
+        assert!(w.opened().is_empty(), "{:?}", w.opened());
+        assert!(w.notices().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn in_dangerzone_the_command_runs_as_asked() {
+        let Some(w) = World::new(Duration::from_millis(300), dangerzone_setup) else {
+            return;
+        };
+        let b = w.b.display().to_string();
+        w.type_text(&format!("look at {b}"));
+        let out = w
+            .call(TOOL_BASH, json!({"command": format!("ls {b}"), "needs": "unconfined"}))
+            .await;
+        assert!(!out.is_error && out.content.contains("README.md"), "{}", out.content);
+        assert!(!out.content.contains("ran confined"), "{}", out.content);
+        assert_eq!(w.fx.requested(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn in_readonly_the_implicitly_opened_folder_is_readonly() {
+        let Some(w) = World::new(Duration::from_millis(300), |dirs, info| {
+            std::fs::create_dir_all(&dirs.config).unwrap();
+            let mut e = Engine::open(dirs.clone(), info.clone()).unwrap();
+            e.set_mode(&agd_permissions::Scope::System, agd_permissions::Mode::Readonly).unwrap();
+        }) else {
+            return;
+        };
+        let b = w.b.display().to_string();
+        w.type_text(&format!("look at {b}"));
+        let out = w.call(TOOL_BASH, json!({"command": format!("ls {b}")})).await;
+        assert!(!out.is_error && out.content.contains("README.md"), "{}", out.content);
+        let entry = w.fx.eff.opened_folders().into_iter().find(|f| Path::new(&f.path) == w.b).unwrap();
+        assert_eq!(entry.mode, "readonly");
+        let out = w.call(TOOL_BASH, json!({"command": format!("echo x > {b}/new.txt")})).await;
+        assert!(out.is_error && !w.b.join("new.txt").exists(), "{}", out.content);
+    }
+
+    /// Under an untrusted context the existing `folder_open` rule applies unchanged: a path the
+    /// user typed opens (the typed path is the user's own say-so, whatever the context holds).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn under_untrusted_content_a_typed_folder_still_opens_as_folder_open_would() {
+        let Some(w) = World::new(Duration::from_millis(300), |_, _| {}) else {
+            return;
+        };
+        let b = w.b.display().to_string();
+        w.type_text(&format!("look at {b}"));
+        let out = w
+            .call_as(TOOL_BASH, json!({"command": format!("ls {b}")}), TaintLevel::UntrustedExternal)
+            .await;
+        assert!(!out.is_error && out.content.contains("README.md"), "{}", out.content);
+        assert!(w.b_is_open());
+        assert_eq!(w.fx.requested(), 0);
+    }
+
+    /// `/folder close` undoes it for good: what the user typed earlier does not reopen it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_folder_the_user_closed_is_not_opened_again_by_what_they_typed_before() {
+        let Some(w) = World::new(Duration::from_millis(300), |_, _| {}) else {
+            return;
+        };
+        let b = w.b.display().to_string();
+        w.type_text(&format!("look at {b}"));
+        w.call(TOOL_BASH, json!({"command": format!("ls {b}")})).await;
+        assert!(w.b_is_open());
+        assert!(lock_engine(&w.fx).close_folder(&w.b).unwrap());
+        assert!(!w.b_is_open());
+        let out = w.call(TOOL_FS_READ, json!({"path": format!("{b}/README.md")})).await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(!w.b_is_open());
+        // Typing it again is a new say-so.
+        w.type_text(&format!("again {b}"));
+        let out = w.call(TOOL_FS_READ, json!({"path": format!("{b}/README.md")})).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(w.b_is_open());
+    }
+
+    fn lock_engine(fx: &Fx) -> std::sync::MutexGuard<'_, Engine> {
+        fx.eff.engine().lock().unwrap()
+    }
+}

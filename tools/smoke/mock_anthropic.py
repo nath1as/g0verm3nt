@@ -27,7 +27,7 @@ shapes as SCRIPTFILE); afterwards it goes back to the fixed reply. This lets one
 the plain checks and one scripted tool turn.
 
 The log line of a scripted run also records `tool_results`: the tool_result blocks of the last
-message (tool_use_id, is_error and the first 200 characters of the content), so a test can see
+message (tool_use_id, is_error and the first 400 characters of the content), so a test can see
 what the daemon sent back. Dependency-free.
 """
 
@@ -117,7 +117,7 @@ def scripted_events(model, entry):
 
 
 def tool_results(body):
-    """The tool_result blocks of the last message, content cut to 200 characters."""
+    """The tool_result blocks of the last message, content cut to 400 characters."""
     messages = body.get("messages") or []
     if not messages or not isinstance(messages[-1].get("content"), list):
         return []
@@ -132,7 +132,7 @@ def tool_results(body):
             {
                 "tool_use_id": block.get("tool_use_id"),
                 "is_error": bool(block.get("is_error")),
-                "content": (content or "")[:200],
+                "content": (content or "")[:400],
             }
         )
     return out

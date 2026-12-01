@@ -1149,3 +1149,78 @@ pub fn analyze(command: &str, opts: &AnalyzeOptions<'_>) -> Analysis {
         unanalysable: a.unanalysable,
     }
 }
+
+/// The words of a command line that may name a place, for deciding which folders a tool call
+/// refers to (see [`path_words`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathWords {
+    /// Every literal word (quotes and escapes resolved; command substitutions, `sh -c` scripts
+    /// and redirect targets included; words that contain an unquoted expansion left out), with
+    /// the value of `--flag=VALUE` and `NAME=VALUE` taken out as a word of its own. Whether a
+    /// word is a path is for the caller to judge.
+    pub words: Vec<String>,
+    /// The target of a `cd <target>` that is the first command of the line (followed by `&&`,
+    /// `;` or a newline, or ending the line).
+    pub leading_cd: Option<String>,
+    /// The line cannot be read with confidence (it does not lex, or is nested too deeply).
+    pub opaque: bool,
+}
+
+/// Lexes `command` with the analyser's own lexer and returns the words that may name a place.
+pub fn path_words(command: &str) -> PathWords {
+    let mut out = PathWords::default();
+    collect_words(command, 0, true, &mut out);
+    out
+}
+
+fn collect_words(src: &str, depth: usize, top: bool, out: &mut PathWords) {
+    if depth > MAX_DEPTH {
+        out.opaque = true;
+        return;
+    }
+    let lexed = match lex(src) {
+        Ok(l) => l,
+        Err(_) => {
+            out.opaque = true;
+            return;
+        }
+    };
+    for sub in &lexed.subs {
+        collect_words(sub, depth + 1, false, out);
+    }
+    if top {
+        let mut it = lexed.toks.iter();
+        if let (Some(Tok::Word(a)), Some(Tok::Word(b))) = (it.next(), it.next())
+            && a.text == "cd"
+            && !a.expands
+            && !b.expands
+            && matches!(
+                it.next(),
+                None | Some(Tok::Op(Op::And | Op::Semi | Op::Newline))
+            )
+        {
+            out.leading_cd = Some(b.text.clone());
+        }
+    }
+    let mut prev_dash_c = false;
+    for tok in &lexed.toks {
+        let Tok::Word(w) = tok else {
+            prev_dash_c = false;
+            continue;
+        };
+        if prev_dash_c {
+            collect_words(&w.text, depth + 1, false, out);
+        }
+        prev_dash_c = matches!(w.text.as_str(), "-c" | "-lc" | "-ic" | "-ec");
+        if w.expands || w.text.is_empty() {
+            continue;
+        }
+        out.words.push(w.text.clone());
+        if let Some((name, value)) = w.text.split_once('=')
+            && !value.is_empty()
+            && (name.starts_with('-') || is_assignment(w))
+        {
+            out.words.push(value.to_string());
+        }
+    }
+}

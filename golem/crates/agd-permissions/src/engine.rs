@@ -490,6 +490,9 @@ impl Engine {
             .resolver
             .resolve(path)
             .unwrap_or_else(|| path.to_path_buf());
+        // What the user typed no longer opens it again by itself (implicit opening).
+        self.named.forget_covering(&resolved);
+        self.named.forget_covering(path);
         let before = self.opened_once.len();
         self.opened_once.retain(|p| *p != resolved && p != path);
         let mut closed = self.opened_once.len() != before;

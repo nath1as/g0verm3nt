@@ -399,6 +399,13 @@ impl Effector for GuardedEffector {
         lock(&self.engine).note_user_text(text);
     }
 
+    fn workspace_mode(&self) -> Option<String> {
+        let mut e = lock(&self.engine);
+        e.refresh();
+        let ws = std::path::PathBuf::from(&self.host.info().workspace_root);
+        Some(e.mode_for(&ws).as_str().to_string())
+    }
+
     fn canonicalize_nearest<'a>(&'a self, path: &'a str) -> EffectFuture<'a, Option<String>> {
         Box::pin(async move {
             // Resolving a symlink reads nothing: the answer is a path, so it needs no decision.

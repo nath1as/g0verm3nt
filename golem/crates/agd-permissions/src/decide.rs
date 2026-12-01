@@ -302,7 +302,11 @@ pub fn decide(op: &Operation, env: &Env<'_>) -> Decision {
         Operation::Write { path, .. } => decide_file(op, path, Action::Write, &ctx),
         Operation::Delete { path } => decide_file(op, path, Action::Delete, &ctx),
         Operation::Exec(e) => decide_exec(op, e, &ctx),
-        Operation::OpenFolder { path, user_named } => decide_open(op, path, *user_named, &ctx),
+        Operation::OpenFolder {
+            path,
+            user_named,
+            implicit,
+        } => decide_open(op, path, *user_named, *implicit, &ctx),
     }
 }
 
@@ -438,9 +442,9 @@ fn decide_file(op: &Operation, raw: &str, action: Action, ctx: &Ctx<'_>) -> Deci
 /// `folder_open`: may the agent work within `raw`? Allowed without a question when the folder is
 /// inside the workspace or an opened folder already, when the folder's own mode is `dangerzone`,
 /// or when the user typed the path (`claim`, confirmed by the engine's own record); asked about
-/// otherwise; refused for `/`, the home directory, system and credential paths, golem's own
+/// otherwise (an `implicit` opening is never asked about: refused unless the record covers it); refused for `/`, the home directory, system and credential paths, golem's own
 /// directories and any folder that contains the workspace.
-fn decide_open(op: &Operation, raw: &str, claim: bool, ctx: &Ctx<'_>) -> Decision {
+fn decide_open(op: &Operation, raw: &str, claim: bool, implicit: bool, ctx: &Ctx<'_>) -> Decision {
     let env = ctx.env;
     let refuse = |reason: String| deny(reason.clone(), Decider::HardRefusal(reason));
     if raw.is_empty() || raw.contains('\0') {
@@ -496,6 +500,21 @@ fn decide_open(op: &Operation, raw: &str, claim: bool, ctx: &Ctx<'_>) -> Decisio
         return deny(
             format!("denied by a rule: {}", rule.describe()),
             Decider::Rule(rule.clone()),
+        );
+    }
+    // An implicit opening (a tool call referred to a path the user typed) is allowed on the
+    // engine's own record of the user's typing and on nothing else: no mode, no claim alone,
+    // and never a question.
+    if implicit {
+        if env.named.covers(&resolved) {
+            return allowed(
+                Decider::Policy("the user named this path".into()),
+                Some(resolved),
+            );
+        }
+        return deny(
+            "the folder is outside the opened folders and you did not name it".to_string(),
+            Decider::Policy("not named by the user".into()),
         );
     }
     let mode = resolve_mode(env.config, &resolved, env.resolver);

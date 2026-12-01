@@ -3157,6 +3157,21 @@ impl DaemonHost {
         if client_mode {
             builtin_suite = builtin_suite.with_policy_root_from_host();
         }
+        // A folder opened because a tool call referred to a path the user typed: one line in
+        // the transcript for the user (a notice item, never a message the mind sees).
+        {
+            let live = Arc::clone(&live_stream);
+            let events = Arc::clone(&ipc_state.events);
+            builtin_suite = builtin_suite.with_notice_sink(Arc::new(move |text: &str| {
+                live.record_event(
+                    &events,
+                    TurnEventKind::AttentionUpdate {
+                        lane: AttentionLane::Ambient,
+                        summary: text.to_string(),
+                    },
+                );
+            }));
+        }
         let notes_suite = builtin_suite.clone();
         let note_user_text: Arc<dyn Fn(&str) + Send + Sync> =
             Arc::new(move |text| notes_suite.note_user_text(text));

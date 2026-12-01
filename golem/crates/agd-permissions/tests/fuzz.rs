@@ -539,3 +539,179 @@ fn random_operations_with_opened_folders_stay_inside_them_and_never_reach_protec
         }
     }
 }
+
+/// Implicit opening (a tool call refers to a place the user typed): over random typed text and
+/// random places, a folder is only ever opened when the user's own typed text covers it, never a
+/// refused folder (the home directory, `/`, system and credential paths, golem's own files,
+/// folders that contain them or the workspace), never a file, never from anything but typed
+/// text, and never with a question.
+#[test]
+fn implicit_opening_never_opens_a_refused_folder_or_anything_the_user_did_not_type() {
+    let fx = fixture();
+    let _ = setup_tree(&fx);
+    let home = fx.home.to_string_lossy().into_owned();
+    let mut dirs_ok: Vec<String> = Vec::new();
+    for name in ["b", "c", "d", "b/sub", "b/.git", "e"] {
+        let d = fx.base.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("f"), "x").unwrap();
+        dirs_ok.push(d.to_string_lossy().into_owned());
+    }
+    let _ = symlink(fx.home.join(".ssh"), fx.base.join("b/link_ssh"));
+    let _ = symlink(&fx.outside, fx.base.join("b/link_out"));
+    let _ = symlink(fx.base.join("c"), fx.base.join("e/to_c"));
+    let b = fx.base.join("b").to_string_lossy().into_owned();
+    // What a user might type: openable folders, refused places, files, spelling variants.
+    let mut typed_pool: Vec<String> = dirs_ok.clone();
+    typed_pool.extend([
+        format!("{b}/f"),
+        format!("{b}/../c"),
+        format!("{b}/link_ssh"),
+        format!("{b}/link_out"),
+        format!("{}/to_c", fx.base.join("e").display()),
+        "~".into(),
+        "~/".into(),
+        home.clone(),
+        "/".into(),
+        "/etc".into(),
+        "/usr/share".into(),
+        "/tmp".into(),
+        "/home".into(),
+        fx.base.to_string_lossy().into_owned(),
+        fx.ws.to_string_lossy().into_owned(),
+        fx.ws.join("src").to_string_lossy().into_owned(),
+        format!("{home}/.ssh"),
+        "~/.ssh".into(),
+        format!("{home}/.config"),
+        fx.dirs.config.to_string_lossy().into_owned(),
+        fx.dirs.journal_dir().to_string_lossy().into_owned(),
+        fx.outside.to_string_lossy().into_owned(),
+        "relative/dir".into(),
+        "https://example.com/x".into(),
+    ]);
+    let mut places: Vec<String> = typed_pool.clone();
+    for p in typed_pool.clone() {
+        places.push(format!("{p}/nope"));
+        places.push(format!("{p}/sub/../f"));
+    }
+    let golem_dirs: Vec<PathBuf> = [
+        fx.dirs.config.clone(),
+        fx.dirs.journal_dir(),
+        fx.dirs.browser_dir(),
+    ]
+    .into_iter()
+    .flat_map(|d| [d.clone(), std::fs::canonicalize(&d).unwrap_or(d)])
+    .collect();
+    let ws = std::fs::canonicalize(&fx.ws).unwrap();
+
+    let mut rng = Rng(0x1A71_C17_5EED_0001);
+    let mut engine = fx.engine(Config::default());
+    let mut typed: Vec<String> = Vec::new();
+    let mut opened_ever = 0;
+    for case in 0..4000 {
+        match rng.below(10) {
+            0 | 1 => {
+                // The user types something (the only way a place gets named).
+                let a = rng.pick(&typed_pool).clone();
+                let second = rng.pick(&typed_pool).clone();
+                let text = format!("look at {a} and tell me, then \"{second}\".");
+                engine.note_user_text(&text);
+                typed.push(a);
+                typed.push(second);
+            }
+            2 if case % 5 == 0 => {
+                // The user closes everything: what covered it is forgotten.
+                for f in engine.opened_folders() {
+                    engine.close_folder(&f.path).unwrap();
+                }
+                typed.clear();
+                // A fresh engine keeps the oracle simple.
+                engine = fx.engine(Config::default());
+            }
+            _ => {
+                let path = rng.pick(&places).clone();
+                let claim = rng.below(2) == 0;
+                let op = Operation::OpenFolder {
+                    path: path.clone(),
+                    user_named: claim,
+                    implicit: true,
+                };
+                let d = engine.decide_op(&op);
+                assert!(
+                    !matches!(d, Decision::Ask(_)),
+                    "case {case}: asked about an implicit opening of {path:?}"
+                );
+                if let Decision::Allow(a) = d
+                    && let Some(f) = a.opens
+                {
+                    opened_ever += 1;
+                    let fs = f.to_string_lossy().into_owned();
+                    assert!(f.is_dir(), "case {case}: opened a non-folder {fs}");
+                    assert!(
+                        !must_refuse(&fs, &fx.home, &golem_dirs),
+                        "case {case}: opened a protected folder {fs}"
+                    );
+                    for refused in [
+                        &fx.home,
+                        Path::new("/"),
+                        Path::new("/etc"),
+                        Path::new("/usr"),
+                        Path::new("/tmp"),
+                        Path::new("/home"),
+                    ] {
+                        assert_ne!(f.as_path(), refused, "case {case}");
+                    }
+                    assert!(
+                        !ws.starts_with(&f) && !f.starts_with(&ws),
+                        "case {case}: {fs}"
+                    );
+                    assert!(
+                        !f.starts_with("/etc") && !f.starts_with("/usr"),
+                        "case {case}: {fs}"
+                    );
+                    // Covered by something the user typed (lexically or after resolving).
+                    let covered = typed.iter().any(|t| {
+                        let t = t.trim_end_matches('/');
+                        let lexical = Path::new(t);
+                        let resolved = agd_effector::realpath_nearest(lexical);
+                        t.starts_with('/')
+                            && (f.starts_with(lexical)
+                                || resolved.as_deref().is_some_and(|r| f.starts_with(r)))
+                    });
+                    assert!(
+                        covered,
+                        "case {case}: {fs} opened but never typed (typed {typed:?})"
+                    );
+                }
+                // Whatever is open is covered and not refused.
+                for o in engine.opened_folders() {
+                    assert!(
+                        !must_refuse(&o.path.to_string_lossy(), &fx.home, &golem_dirs),
+                        "{o:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        opened_ever > 20,
+        "only {opened_ever} implicit openings: the property is vacuous"
+    );
+
+    // Nothing typed at all: nothing opens, whatever the claim says.
+    let mut engine = fx.engine(Config::default());
+    for path in places.iter().take(200) {
+        for claim in [true, false] {
+            let d = engine.decide_op(&Operation::OpenFolder {
+                path: path.clone(),
+                user_named: claim,
+                implicit: true,
+            });
+            assert!(
+                d.is_deny() || matches!(&d, Decision::Allow(a) if a.opens.is_none()),
+                "{path:?} -> {d:?}"
+            );
+        }
+    }
+    assert!(engine.opened_folders().is_empty());
+}

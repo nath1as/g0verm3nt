@@ -394,7 +394,20 @@ pub struct BuiltInToolSuite<B: ContinuumBackend + Send + 'static> {
     policy_root_from_host: bool,
     /// What the user typed to the mind (see [`Self::note_user_text`]).
     user_named: Arc<Mutex<agd_permissions::UserNamed>>,
+    /// Where the one-line notice goes when a folder is opened implicitly (the daemon puts it in
+    /// the transcript; the mind never sees it).
+    notice_sink: Option<NoticeSink>,
+    /// Typed paths an implicit opening was refused for, until the user types again.
+    implicit_failed: Arc<Mutex<BTreeSet<String>>>,
+    /// The commands that already ran confined in place of `needs: unconfined` (when the model
+    /// asks for the same command again the normal question is raised).
+    downgraded: Arc<Mutex<std::collections::VecDeque<(String, String)>>>,
 }
+
+/// Receives the notices a tool call wants shown to the user.
+pub type NoticeSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+mod implicit;
 
 impl<B: ContinuumBackend + Send + 'static> Clone for BuiltInToolSuite<B> {
     fn clone(&self) -> Self {
@@ -412,6 +425,9 @@ impl<B: ContinuumBackend + Send + 'static> Clone for BuiltInToolSuite<B> {
             project_id_cache: Arc::clone(&self.project_id_cache),
             policy_root_from_host: self.policy_root_from_host,
             user_named: Arc::clone(&self.user_named),
+            notice_sink: self.notice_sink.clone(),
+            implicit_failed: Arc::clone(&self.implicit_failed),
+            downgraded: Arc::clone(&self.downgraded),
         }
     }
 }
@@ -458,7 +474,16 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             project_id_cache: Arc::new(Mutex::new(None)),
             policy_root_from_host: false,
             user_named: Arc::new(Mutex::new(agd_permissions::UserNamed::default())),
+            notice_sink: None,
+            implicit_failed: Arc::default(),
+            downgraded: Arc::default(),
         }
+    }
+
+    /// Where the notice about an implicitly opened folder goes.
+    pub fn with_notice_sink(mut self, sink: NoticeSink) -> Self {
+        self.notice_sink = Some(sink);
+        self
     }
 
     /// Records the absolute and `~` paths in `text`, which the user typed to the mind: a
@@ -477,6 +502,10 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .note_lexical(text, &home);
+        self.implicit_failed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.effector.note_user_text(text);
     }
 
@@ -1632,10 +1661,32 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             }
         }
 
+        let mut effective_cwd = effective_cwd;
+        let mut ran_confined: Option<String> = None;
         let requested = match parsed.needs.as_deref().map(str::trim) {
             None | Some("") => self.default_sandbox,
             Some("network") => SandboxProfile::ReadOnly,
-            Some("unconfined") => SandboxProfile::HostFull,
+            Some("unconfined") => {
+                // Everything the command refers to is in a folder that is open (the user named
+                // it): it does not need the whole machine. Run it confined and say so; asked
+                // again, the normal question is raised.
+                match self
+                    .confine_instead_of_unconfined(&parsed.command, &effective_cwd, &host)
+                    .await
+                {
+                    Some(d) => {
+                        if let Some(cwd) = d.cwd {
+                            effective_cwd = cwd;
+                        }
+                        ran_confined = Some(format!(
+                            "ran confined: {} is open, so needs: unconfined was not required",
+                            d.folder
+                        ));
+                        self.default_sandbox
+                    }
+                    None => SandboxProfile::HostFull,
+                }
+            }
             Some(other) => {
                 return Ok(RawToolOutput::err(format!(
                     "invalid bash needs '{other}': use \"network\" or \"unconfined\", or leave it out"
@@ -1724,6 +1775,10 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         {
             sections.push(HIDDEN_PATHS_NOTE.to_string());
         }
+        if let Some(line) = ran_confined {
+            // First: it explains why the command was not run as asked.
+            sections.insert(0, line);
+        }
         let mut raw_out = RawToolOutput {
             content: sections.join("\n"),
             is_error,
@@ -1775,6 +1830,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             .call(EffectRequest::FolderOpen {
                 path: resolved.to_string_lossy().into_owned(),
                 user_named: claim,
+                implicit: false,
             })
             .await;
         Ok(match resp {
@@ -2305,6 +2361,9 @@ impl<B: ContinuumBackend + Send + 'static> ToolExecutor for BuiltInToolSuite<B> 
         // The context's taint is known to the effector for the whole call: under untrusted
         // content the permission engine asks where it would have allowed.
         Box::pin(crate::effector::with_taint(ctx.taint, async move {
+            // A folder the user named that this call refers to is opened first, as
+            // `folder_open` would (so the call is decided with it open).
+            self.open_referenced(tool_name, &args).await;
             match tool_name {
                 TOOL_FS_READ => self.exec_fs_read(args).await,
                 TOOL_FS_WRITE => self.exec_fs_write(args, ctx).await,
@@ -2503,7 +2562,7 @@ fn bash_def() -> ToolDef {
                 "needs": {
                     "type": "string",
                     "enum": ["network", "unconfined"],
-                    "description": "network: still confined, network on. unconfined: no sandbox (home and the rest of the machine)."
+                    "description": "network: still confined, network on. unconfined: no sandbox (home and the rest of the machine); not needed for paths in a folder the user mentioned."
                 },
                 "secrets": {
                     "type": "array",
@@ -5212,7 +5271,7 @@ mod effector_tests {
             rec.requests()
                 .into_iter()
                 .filter_map(|r| match r {
-                    EffectRequest::FolderOpen { path, user_named } => Some((path, user_named)),
+                    EffectRequest::FolderOpen { path, user_named, .. } => Some((path, user_named)),
                     _ => None,
                 })
                 .collect()
@@ -5256,6 +5315,50 @@ mod effector_tests {
         // `..` cannot walk out of what was typed.
         open("~/Code/b/../c").await;
         assert!(!claims(&rec).last().unwrap().1);
+    }
+
+    /// Implicit opening as the daemon sends it (the same request serves client mode, where
+    /// golem's engine decides on what was typed in that golem).
+    #[tokio::test]
+    async fn a_place_below_what_the_user_typed_is_opened_with_an_implicit_request_and_nothing_else_is() {
+        let rec = Arc::new(RecordingEffector::new(&[("/ws/keep", "")]));
+        let (suite, _b) = suite_on(&rec);
+        let opens = |rec: &RecordingEffector| -> Vec<(String, bool, bool)> {
+            rec.requests()
+                .into_iter()
+                .filter_map(|r| match r {
+                    EffectRequest::FolderOpen { path, user_named, implicit } => {
+                        Some((path, user_named, implicit))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let bash = |cmd: &str| {
+            let suite = Arc::clone(&suite);
+            let cmd = cmd.to_string();
+            async move { suite.execute(TOOL_BASH, json!({ "command": cmd }), &ctx()).await.unwrap() }
+        };
+        // Nothing typed: nothing is sent, whatever the command names.
+        bash("ls /home/tester/Code/b/src").await;
+        assert!(opens(&rec).is_empty());
+        suite.note_user_text("look at ~/Code/b please");
+        // Not below it, a URL, a flag, a plain word, a sibling with the same prefix: nothing.
+        bash("ls /home/tester/Code/c https://x.example/home/tester/Code/b --out src /home/tester/Code/b-2").await;
+        assert!(opens(&rec).is_empty(), "{:?}", opens(&rec));
+        // Below it: the folder the user typed, implicit.
+        bash("ls /home/tester/Code/b/src").await;
+        assert_eq!(opens(&rec), [("/home/tester/Code/b".to_string(), true, true)]);
+        // Refused (the mock refuses): not sent again until the user types again.
+        bash("cat /home/tester/Code/b/README.md").await;
+        assert_eq!(opens(&rec).len(), 1);
+        suite.note_user_text("still ~/Code/b");
+        bash("cat /home/tester/Code/b/README.md").await;
+        assert_eq!(opens(&rec).len(), 2);
+        // Once open (the answer lists it), a place inside it sends nothing.
+        rec.set_opened(&["/home/tester/Code/b"]);
+        bash("cat /home/tester/Code/b/README.md").await;
+        assert_eq!(opens(&rec).len(), 2);
     }
 
     #[tokio::test]
@@ -5317,9 +5420,9 @@ mod effector_tests {
         // It sits in the cached prefix: changing it is a deliberate act (update both numbers).
         assert_eq!(
             text,
-            r#"{"name":"bash","description":"Run a shell command confined to the workspace: writes only inside it, no network, home hidden. Ask for more with `needs`; the user is asked unless a rule allows it. Commands see only the opened folders (listed in context). Another folder is opened with `folder_open`.","input_schema":{"properties":{"command":{"type":"string"},"cwd":{"type":"string"},"needs":{"description":"network: still confined, network on. unconfined: no sandbox (home and the rest of the machine).","enum":["network","unconfined"],"type":"string"},"secrets":{"description":"Names of secrets from the secret index; set as environment variables for this command, never shown.","items":{"type":"string"},"type":"array"},"timeout_ms":{"default":30000,"minimum":1,"type":"integer"}},"required":["command"],"type":"object"}}"#
+            r#"{"name":"bash","description":"Run a shell command confined to the workspace: writes only inside it, no network, home hidden. Ask for more with `needs`; the user is asked unless a rule allows it. Commands see only the opened folders (listed in context). Another folder is opened with `folder_open`.","input_schema":{"properties":{"command":{"type":"string"},"cwd":{"type":"string"},"needs":{"description":"network: still confined, network on. unconfined: no sandbox (home and the rest of the machine); not needed for paths in a folder the user mentioned.","enum":["network","unconfined"],"type":"string"},"secrets":{"description":"Names of secrets from the secret index; set as environment variables for this command, never shown.","items":{"type":"string"},"type":"array"},"timeout_ms":{"default":30000,"minimum":1,"type":"integer"}},"required":["command"],"type":"object"}}"#
         );
-        assert!(text.len() < 840, "{} bytes", text.len());
+        assert!(text.len() < 920, "{} bytes", text.len());
     }
 
     #[tokio::test]

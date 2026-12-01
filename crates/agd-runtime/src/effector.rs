@@ -145,6 +145,13 @@ pub trait Effector: Send + Sync {
     /// client effector's engine lives on the client and keeps its own record; the default does
     /// nothing.
     fn note_user_text(&self, _text: &str) {}
+
+    /// The permission mode in force for the workspace (`readonly`, `auto` or `dangerzone`), as
+    /// far as the daemon knows: the engine's answer for a local daemon, `None` for a client
+    /// effector (its engine lives on the client).
+    fn workspace_mode(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Converts the answer to an `Exec` request into what the receipt code works with, reporting
@@ -227,6 +234,9 @@ impl<E: Effector + ?Sized> Effector for Arc<E> {
     }
     fn note_user_text(&self, text: &str) {
         (**self).note_user_text(text)
+    }
+    fn workspace_mode(&self) -> Option<String> {
+        (**self).workspace_mode()
     }
 }
 

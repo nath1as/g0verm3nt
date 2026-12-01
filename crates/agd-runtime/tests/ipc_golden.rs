@@ -816,7 +816,7 @@ fn golden_effect_bodies_and_frames() {
         ("fs_realpath", EffectRequest::FsRealpath { path: "/home/u/proj/link/x".into() }),
         (
             "folder_open",
-            EffectRequest::FolderOpen { path: "/home/u/other".into(), user_named: true },
+            EffectRequest::FolderOpen { path: "/home/u/other".into(), user_named: true, implicit: false },
         ),
         (
             "fs_write_approved",

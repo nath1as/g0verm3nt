@@ -200,6 +200,22 @@ impl UserNamed {
         self.paths.iter().any(|p| folder.starts_with(p))
     }
 
+    /// The most specific typed path that `path` is at or below (the folder an implicit opening
+    /// opens), if any.
+    pub fn covering(&self, path: &Path) -> Option<&Path> {
+        self.paths
+            .iter()
+            .filter(|p| path.starts_with(p))
+            .max_by_key(|p| p.components().count())
+            .map(PathBuf::as_path)
+    }
+
+    /// Forgets every typed path that covers `folder`: the user closed the folder, so what they
+    /// typed earlier no longer opens it again by itself.
+    pub fn forget_covering(&mut self, folder: &Path) {
+        self.paths.retain(|p| !folder.starts_with(p));
+    }
+
     pub fn len(&self) -> usize {
         self.paths.len()
     }
@@ -257,6 +273,16 @@ fn path_tokens(text: &str) -> Vec<String> {
     out
 }
 
+/// `path` with the home directory written as `~`.
+pub fn shorten_home(path: &str, home: &str) -> String {
+    match Path::new(path).strip_prefix(home) {
+        Ok(rel) if !home.is_empty() && !rel.as_os_str().is_empty() => {
+            format!("~/{}", rel.display())
+        }
+        _ => path.to_string(),
+    }
+}
+
 /// The text listing the opened folders for the mind (the stable head of tier 1, next to the
 /// secret index): compact, `~`-shortened, sorted, at most `max` folders besides the workspace.
 pub fn render_opened(
@@ -265,14 +291,7 @@ pub fn render_opened(
     home: &str,
     max: usize,
 ) -> String {
-    let short = |p: &str| -> String {
-        match Path::new(p).strip_prefix(home) {
-            Ok(rel) if !home.is_empty() && !rel.as_os_str().is_empty() => {
-                format!("~/{}", rel.display())
-            }
-            _ => p.to_string(),
-        }
-    };
+    let short = |p: &str| shorten_home(p, home);
     let mut sorted: Vec<&agd_proto::effect::FolderEntry> = folders.iter().collect();
     sorted.sort_by(|a, b| a.path.cmp(&b.path));
     sorted.dedup_by(|a, b| a.path == b.path);
