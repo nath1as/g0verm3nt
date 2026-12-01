@@ -238,3 +238,64 @@ Highly customizable rule chain evaluated in `agd-core` top-to-bottom per `(princ
 | **M3 — Daemon, Protected Kernel, Remaining Providers & TUI** | `agathodaemond` (`daemon.lock`, `SO_PEERCRED`, `PR_SET_CHILD_SUBREAPER`, receipts), `policy.toml` + scoped `TaintLevel` + `/clean` + 3-tier secret redactor + fail-closed `bwrap`/Landlock, `OpenAiResponsesDialect` + `GeminiDialect`, and hand-rolled ANSI diff-renderer TUI (`Now`/`Next`/`Ambient`, `steer`/`followUp`). | Daily-driver TUI + daemon surviving `SIGKILL` recovery with clean policy enforcement and zero hash-corrupting redaction false positives. |
 | **M4 — Subagents/Swarms, MCP, Desktop v1 & Intentions** | Isolated `agent:*`/`swarm:*` child `Present`s + dirty-aware git worktrees (`git diff --binary HEAD`, 3-way merge gate, CoW/`sccache`), `rmcp` MCP client (discovery SHA-256 pinning + `tool_search`/`call_deferred`), `computer-use-linux` AT-SPI desktop (isolated desktop + window allowlists), external event triggers / Intentions scheduler + zero-cost Rest. | Parallel swarm + live MCP + AT-SPI desktop action running cleanly under `policy.toml`. |
 | **M5 — Phase 2 Extensions (Data-Driven Only)** | 3-tier System-1 calibrated classifier (`strands-decider`/Jev + Henning gate), `Sketches` derivation recall (if cross-month eval needs it), idle `FrontierMemory` dreaming consolidation, `gortex`-style `preview_edit` in `Future`, `harness2` budgeted self-evolution. | Only built where M2–M4 telemetry demonstrates clear value. |
+
+---
+
+## 11. Jarvis: the small decider (planned)
+
+*Added 2026-12-01. A planned component, not built. The name is the owner's; it is our own design and uses nothing from the OpenJarvis project.*
+
+### 11.1 What it is
+
+The mind (the large model working through the Continuum) is expensive and should spend its tokens on the work. Around that work sit many small decisions that do not need it: who should do this, what belongs in context, is this safe, is this finished, what is this thread called. **Jarvis is the one place those decisions are made**: a service inside the daemon that answers small, typed questions quickly and cheaply. The mind is the cortex; Jarvis is the reflexes.
+
+It generalises the existing three-tier turn decider (`agd-core/src/decider.rs`): rules first, a small model only when the rules are unsure. Today that decider answers one question (which model tier and tools for this turn). Jarvis answers many, through one interface.
+
+### 11.2 The interface
+
+Every question has the same shape:
+
+| Part | Meaning |
+|---|---|
+| A typed question with a **closed set of answers** | `Route{…}` → agent type, tier; `Belongs{…}` → thread id or new; `Destructive{…}` → yes, no, unsure. Never free text that is acted on. |
+| Rules | A deterministic answer with a confidence. Free and instant. Most questions end here. |
+| A small model | Asked only when the rules are unsure, with a deadline of a few hundred milliseconds. |
+| A fallback | What happens on timeout, a malformed answer or low confidence. Always the cautious choice. |
+| A record | Question kind, answer, who answered (rules or model), confidence, time, and later the outcome. Numbers and names only, in the telemetry History. |
+
+### 11.3 Where it sits
+
+| Area | Decisions | Replaces today | Risk if wrong |
+|---|---|---|---|
+| **Chores** | Thread and turn titles, one-line activity and progress text, upward summaries, notification wording | The mind writing them, or nothing | Low: cosmetic |
+| **Routing** | Agent type, model tier, skills shortlist, tool subset, which thread a request belongs to | Rules only; one model for everything | Medium: a hard task on a weak worker. Mitigated by "doubt goes up" and re-running one level up on failure signs |
+| **Context** | What to recall from memory, what a rebuild may drop, what from a turn is worth keeping as durable memory, compaction summaries, which lines of a large output matter for this task | Fixed rules and deterministic trimming | High for quality: the mind works on what it is given. Introduced last, one decision at a time, each behind an experiment |
+| **Safety, as a second opinion** | Is this command destructive, is this page action irreversible, does this outside text try to instruct the mind | Pattern lists | Low by construction: Jarvis may only **add** caution (turn an allow into an ask, mark content untrusted). It can never grant, approve or lower a mode |
+| **Supervision** | Is the task actually finished before stopping, is a worker looping or failing and should be re-run higher, is a scheduled intention still relevant | Stop hooks and rules | Medium: a wrong "not finished" costs a retry; a wrong "finished" is caught by the user |
+| **Housekeeping** | "This was done twice, save it as a skill", duplicate skills, a password typed into the conversation, a plain-language request that is really a command | Nothing | Low |
+
+### 11.4 Rules it lives by
+
+1. **Never on the path of a guarantee.** Permissions, the sandbox, site binding of passwords and the wire state machine stay deterministic code. Jarvis advises; where safety is concerned it can only make things stricter.
+2. **Never blocks.** Deadline, then the fallback. A slow or absent Jarvis makes the system slightly less clever, never stuck.
+3. **Sees little.** Each question carries only what it needs (the request, an index of names and descriptions, sizes), not the conversation or file content, except the context decisions, which are scoped per question and stated in the spec for each.
+4. **Counts against us.** Every Jarvis call is recorded under its own role and added to the actual side of the savings estimate. It has to pay for itself.
+5. **Measured per decision kind.** `/agatho` shows, for each kind: how often rules answered and how often the model, cost, latency, and outcomes. A decision kind is switched on for real work only with an experiment arm that shows it helps.
+
+### 11.5 Where the small model runs
+
+In order of when each becomes sensible:
+
+1. A cheap hosted model on the user's own key (the flash tier). Works today through `decider.router_model`.
+2. A small model on the user's machine, reached through golem, for users who run one. Needed for the safety second opinions to stay on the machine with the guard.
+3. **Our own small model**, trained on the recorded decisions and their outcomes. This is what makes the system improve with use. On a hosted service it runs on our servers, so it is a cost per tenant that the savings it produces must exceed; it is trained only on data whose owner agreed.
+
+### 11.6 Order of introduction
+
+1. The interface and the record, with the existing turn decision moved onto it (no behaviour change).
+2. Chores: titles, activity lines, summaries. Pure saving, no quality risk.
+3. Routing: agent types, tiers, skills, threads (`docs/specs/SKILLS-AND-AGENTS.md` section 10, `docs/specs/THREADS.md`).
+4. Safety second opinions, with the permission engine and the browser.
+5. Supervision.
+6. Context decisions, one at a time, each with its own experiment.
+7. Our own model, once enough recorded decisions exist.
