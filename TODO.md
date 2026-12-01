@@ -16,6 +16,7 @@ programming:
 https://sgiannopoulos.github.io/blog/machine-code-programming/
 
 models:
+https://x.com/fraserpricee/status/2100357683060613259
 https://arxiv.org/abs/2611.21885
 https://thinkingmachines.ai/news/inkling-2-mini/
 https://www.frontiermemory.com/blog
@@ -26,8 +27,16 @@ https://x.com/dcolascione/status/2125811640524525730
 https://x.com/viviencheng__/status/2125631050319831474
 https://x.com/dcolascione/status/2125763755539837308
 https://x.com/MozarellaPesto/status/2126692725361959321
+https://arxiv.org/abs/2611.27425
 
 https://x.com/hturan/status/2125609297895903294
+weight as code!
+https://weights-as-code.pages.dev/
+
+
+creativity: (define in terms of abstraction)
+discovering new within the old
+re-composition!
 
 
 model plan:
@@ -43,6 +52,7 @@ https://chrhenning.com/blog/2026/introduction-to-uncertainty/
 
 use anything from: 
 Hermes Agent
+https://github.com/NousResearch/hermes-agent/tree/0e427d788d253630d38a3a51cd76849e73cd6925
 ZCode
 Grok Build
 Oh My Pi

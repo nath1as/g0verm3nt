@@ -1,0 +1,29 @@
+check
+https://arxiv.org/abs/2611.33896
+https://www.reddit.com/r/BestGitHubRepos/comments/1y3dmdq/openjarvis_personal_ai_on_personal_devices_15k/
+https://www.reddit.com/r/SmallModel/comments/1y91eri/karpathy_says_1b_models_can_beat_most_current_llms/
+
+window on present (presnt is all context of current state, history is all history) has to have some informational-theory ratio of being optimal
+
+can we compress even the output to provide to just diffs/binary?
+just give the entropy
+
+
+full semantic  compression with analitic Abstraction
+
+
+# plan
+we develop this as a online service for customers
+we use it ourselves and improve
+
+separation of logic vs tui
+i use tui
+
+https://orca.dev/bots
+typed subagents
+swarm of different colors
+
+
+Did you realize that a simple lookup table, acting on a suitable starting state, is sufficient for producing intelligence? This is actually how our computers work: the CPU (or GPU) has a table in which it associates machine code instructions with operations on memory. The program itself is just a pattern in memory that is being executed by repeatedly applying the same, unchanging lookup table.
+The shortest lookup table that can be used to execute any possible program on a Turing machine tape was discovered by @stephen_wolfram
+, it has only 2 states and 3 symbols. He also discovered a cellular automaton, rule 110, which can execute arbitrary programs by replacing a single black or white pixel based the pixel values of itself and its left and right neighbors. In principle, you can take any LLM and compile it into a form that can be executed by Wolfram's automaton.
