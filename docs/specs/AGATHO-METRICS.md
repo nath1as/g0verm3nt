@@ -84,12 +84,12 @@ None of these proves equal quality. Together they show whether the mind is strug
 
 - **Storage.** Records are append-only in the tenant's own aeXistence store, in a History the daemon owns for telemetry. It is never mounted, never listed among shards, never searched by recall and never materialised into a prompt. Raw records are kept 90 days (configurable); hourly and daily roll-ups are kept indefinitely. Totals survive a daemon restart (today's ledger starts from zero at every start; it is seeded from the roll-ups).
 - **Overhead.** Recording and the incremental baseline step must cost well under a millisecond per tool call and a few milliseconds per LLM call, and must never fail a turn: any telemetry error is counted and swallowed.
-- **Protocol.** `Request::AgathoReport { window }` with `window` one of `turn`, `session`, `day`, `week`, `all` → `Response::AgathoReport { report }`. The report is a typed struct with sections `cost`, `cache`, `context`, `savings` (each figure tagged with its kind and, for estimates, the assumptions and sample size), `quality`, `latency`, `per_model`, `verified` (section 6, optional) and `notes` (data problems: unknown prices, small samples, telemetry errors). Capability `agatho.v1`. Golden fixtures.
+- **Protocol.** `Request::AgathoReport { window }` with `window` one of `turn`, `hour`, `day`, `week`, `all` (there are no sessions in this agent; windows are spans of time) → `Response::AgathoReport { report }`. The report is a typed struct with sections `cost`, `cache`, `context`, `savings` (each figure tagged with its kind and, for estimates, the assumptions and sample size), `quality`, `latency`, `per_model`, `verified` (section 6, optional) and `notes` (data problems: unknown prices, small samples, telemetry errors). Capability `agatho.v1`. Golden fixtures.
 - **CLI.** `agd agatho [--window W] [--json]`.
-- **Golem.** `/agatho [window]` opens an overlay (default window `session`):
+- **Golem.** `/agatho [window]` opens an overlay (default window `day`):
 
 ```text
- agatho · session · 41 calls · 9 turns · 2h 14m                          w window · y copy json · q close
+ agatho · day · 41 calls · 9 turns                          w window · y copy json · q close
 
  COST                                   CACHE
    billed            $0.0412              hit rate           71%

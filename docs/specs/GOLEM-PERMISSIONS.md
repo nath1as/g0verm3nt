@@ -23,17 +23,21 @@ Files, all under `$XDG_CONFIG_HOME/golem/` and mode `0600`:
 
 ## 2. Modes
 
-A mode is a preset of rules. The mode in force is chosen by the most specific match: a session override, else the nearest configured parent folder of the workspace, else the global mode (default `auto`).
+A mode is a preset of rules, and it states how much of the machine the agent **owns**: it observes (`readonly`), it works within a folder (`auto`), or it owns it (`dangerzone`). The mode in force is chosen by the most specific match: the nearest configured parent folder of the workspace, else the system-wide mode (default `auto`).
+
+**There are no sessions.** The agent is one continuous mind with a changing context, so nothing here is scoped to a session and nothing resets when golem exits. A setting holds until the user changes it. The only scopes are a folder and the whole system.
 
 | Mode | Files | Commands | Network | Asks when |
 |---|---|---|---|---|
 | `readonly` | Read inside the workspace; no writes anywhere | Run confined with the workspace mounted read-only and the home directory hidden; a command that needs to write fails | Off | Reading outside the workspace |
 | `auto` (default) | Read and write inside the workspace, except `.git/` internals | Run confined: writes only inside the workspace, home hidden | Off | A destructive action (section 3); writing outside the workspace or into `.git/`; a command that needs the network or no sandbox; using a secret |
-| `dangerzone` | Read and write anywhere except credential paths and golem's own files | Run unconfined, with network | On | Never (credential paths and the secrets file are still refused, and say so) |
+| `dangerzone` | Read and write anywhere | Run unconfined, with network | On | Never. Secrets are used without asking. The agent owns the folder, or the system. |
 
-- **Dangerzone per folder**: `dangerzone` configured for a folder applies only while golem's workspace is that folder or inside it. Everything else on the system keeps its own mode.
+- **Dangerzone per folder**: `dangerzone` configured for a folder applies only while golem's workspace is that folder or inside it. Everything else on the system keeps its own mode. Note that commands there run unconfined, so they can reach the rest of the machine; the folder decides *when* the agent has that power, not how far a command can reach.
+- **Dangerzone for the system**: the agent owns the machine. Every folder is in dangerzone unless it has a stricter mode of its own (`readonly` or `auto` configured on a folder still wins there).
 - A middle step exists for folders that need the network but not the whole machine: `auto` plus the rule `network = allow`.
-- **Turning dangerzone on is deliberate.** `/permissions mode dangerzone` asks the user to type the word `dangerzone`; for the session it lasts until golem exits; `--folder` makes it permanent for that folder; making it the global mode requires typing it twice and is discouraged in the text. While it is in force the status line shows a red `DANGERZONE` block.
+- **Turning dangerzone on is deliberate and lasting.** `/permissions mode dangerzone` applies to the current folder and asks the user to type the word `dangerzone`; `--system` applies it to the whole machine and asks for the word twice. It stays on until the user turns it off. While it is in force the status line shows a red `DANGERZONE` block (`DANGERZONE · system` when system-wide).
+- **What dangerzone does not pretend.** With unconfined commands nothing on the machine is hidden from the agent, so the file-level refusals for credential paths are dropped in this mode rather than kept for show. Two things stay as hygiene, not as a boundary: secret values are still scrubbed from output before it leaves the machine, and every action is still written to the audit log.
 - Without a working sandbox on the machine, `readonly` and `auto` cannot confine commands: every command is asked about, and the status line says `no sandbox`.
 
 ## 3. What "destructive" means in `auto`
@@ -75,12 +79,12 @@ decision = "ask"
 ```
 
 - `action = "exec"` rules may add `sandbox = "confined" | "confined-net" | "unconfined"`.
-- Order of evaluation, first decisive result wins: built-in hard refusals (credential paths, the secrets file, golem's own configuration) → `deny` rules → session rules → folder rules → global rules → the mode. Among rules of one scope the most specific match wins; `ask` beats `allow` on a tie.
-- A prompt offers: **yes once**, **always here** (a folder rule for this exact command or path pattern), **always everywhere** (a global rule), **no**, **never** (a deny rule). Every rule created this way appears in `/permissions`.
+- Order of evaluation, first decisive result wins: built-in hard refusals (credential paths, the secrets file, golem's own configuration; these apply in `readonly` and `auto`) → `deny` rules → folder rules → system rules → the mode. Among rules of one scope the most specific match wins; `ask` beats `allow` on a tie.
+- A prompt offers: **yes once**, **always here** (a folder rule for this exact command or path pattern), **always everywhere** (a system rule), **no**, **never** (a deny rule). Every rule created this way appears in `/permissions`.
 - An approval or rule covers the command text only; environment variables set by the server and a working directory outside the workspace are always asked about separately (unchanged from today).
 
 ### `/permissions`
-An overlay with three parts: the mode in force and why (`auto · from folder ~/Code/proj`), the rules grouped by scope, and the last twenty decisions with the rule that decided each. Keys: `m` change mode (picker with the three modes and their one-line meanings; scope picker: session, this folder, global), `a` add a rule (guided: action, match, decision, scope), `dd` delete the selected rule, `e` edit, `u` undo the last rule change, `l` the full audit log, `q` close. `/permissions mode <name> [--folder] [--global]` and `/permissions allow|ask|deny <action> <match> [--folder] [--global]` do the same from the command line. `/undo [n]` restores journalled file changes.
+An overlay with three parts: the mode in force and why (`auto · from folder ~/Code/proj`), the rules grouped by scope, and the last twenty decisions with the rule that decided each. Keys: `m` change mode (picker with the three modes and their one-line meanings; scope picker: this folder, the system), `a` add a rule (guided: action, match, decision, scope), `dd` delete the selected rule, `e` edit, `u` undo the last rule change, `l` the full audit log, `q` close. `/permissions mode <name> [--system]` and `/permissions allow|ask|deny <action> <match> [--system]` (the current folder is the default scope) do the same from the command line. `/undo [n]` restores journalled file changes.
 
 ## 5. Secrets
 
@@ -100,21 +104,22 @@ provider = "synthetic"         # also offered to a local daemon as that provider
 - **Adding.** `/secret add NAME` (masked entry, as for provider keys), `/secret list` (names and descriptions only), `/secret remove NAME`; `golem secret set NAME` reads from standard input. Golem never prints a value.
 - **What the mind knows.** The list of names and descriptions, so it can ask for one. Never a value.
 - **Using.** The mind's command tool gains an optional list of secret names. Golem's permission engine decides (`action = "secret"`): by default **ask**, showing the command and the secret's name; "always here" creates a rule binding that secret to that command pattern in that folder. On allow, golem sets the secret as an environment variable of that one command.
-- **Keeping it from the mind.** Golem scans the command's output for every secret value (and its common encodings: base64, hex, URL-encoded) and replaces it before the result leaves the machine. The server never receives a value. A command can still leak a secret deliberately in ways no scan catches, which is why use is asked about by default and why `dangerzone` does **not** make secrets automatic: secret use always needs a rule or an answer.
+- **Keeping it from the mind.** Golem scans the command's output for every secret value (and its common encodings: base64, hex, URL-encoded) and replaces it before the result leaves the machine. The server never receives a value through golem's own channels. A command can still leak a secret deliberately in ways no scan catches, which is why use is asked about by default in `readonly` and `auto`.
+- **In dangerzone the agent owns the secrets too.** Any secret may be used by any command without a prompt. Output scrubbing still runs.
 - **Provider keys.** A secret marked `provider = "<id>"` is offered to a **local** daemon as that provider's key (source shown as `secrets file`), so one file serves the model keys and the tools. A hosted mind's provider keys stay in the server vault (`/provider add`).
-- The secrets file and the undo journal are on the list of paths no file operation or command may read, in every mode.
+- The secrets file and the undo journal are on the list of paths no file operation or confined command may read in `readonly` and `auto`.
 
 ## 6. Tests and acceptance
 
 - Mode table: one test per cell, on the engine's pure decision function, with and without a sandbox.
-- Mode resolution: session over folder over global; nearest parent folder; a symlinked workspace resolves to its canonical folder; a `permissions.toml` placed inside a workspace is ignored.
-- Dangerzone: the confirmation word; session scope ends with the process; per-folder applies inside and not outside; credential paths and the secrets file still refused; secret use still asked.
+- Mode resolution: folder over system; nearest parent folder; a stricter folder mode inside a system-wide dangerzone; a symlinked workspace resolves to its canonical folder; a `permissions.toml` placed inside a workspace is ignored.
+- Dangerzone: the confirmation word (twice for the system); it persists across restarts of golem and the daemon until turned off; per-folder applies inside and not outside; secrets used without a prompt; output scrubbing and the audit log still active; no setting anywhere is scoped to a session.
 - Destructive patterns: each listed pattern asked in `auto`; near misses allowed; `.git/` read-only for ordinary commands and writable for recognised git commands (checked with the real sandbox where available).
 - Undo journal: write, overwrite and delete restored exactly; limits enforced; the journal path unreadable to the mind.
 - Rules: precedence, specificity, the five prompt answers each creating the stated rule, edit and delete, migration from `guard.toml`.
 - Secrets: masked entry guarantees; a command receives the variable only when allowed; output scanning replaces the value and its encodings; the value appears nowhere in what is sent to the server, in the audit log, in the transcript or in any rendered frame (grep-style test with a real exchange); the names list reaches the mind; a local daemon picks up a provider-marked secret.
 - The local daemon path decides through the same engine: a local-mode end-to-end test where a write outside the workspace is asked about in golem and a `readonly` folder refuses a write.
-- Fuzz: random effect requests in each mode never produce an allowed operation on a credential path, the secrets file or golem's configuration.
+- Fuzz: random effect requests in `readonly` and `auto` never produce an allowed operation on a credential path, the secrets file or golem's configuration.
 - Audit log lines for each decision kind, with no content or secret values.
 - `/permissions` and `/undo` rendering and keys; text snapshot `permissions.txt`; the status-line blocks.
 - Both workspaces build without warnings; all tests and the smoke script pass.
