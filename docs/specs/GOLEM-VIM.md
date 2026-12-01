@@ -11,7 +11,7 @@ Golem has two text buffers, treated as two Vim windows:
 | **Transcript** (top) | The rendered transcript as plain text, one buffer line per displayed row | No |
 | **Prompt** (bottom, the input box) | What the user is writing | Yes |
 
-NORMAL mode has a real cursor in the focused window. The status line shows the mode, and for a pending command the keys typed so far (`2d`, `"ay`), as Vim's `showcmd` does.
+**Golem starts in NORMAL mode**, focused on the transcript with the cursor on its last line. NORMAL mode has a real cursor in the focused window. The status line shows the mode, and for a pending command the keys typed so far (`2d`, `"ay`), as Vim's `showcmd` does.
 
 - **Esc from INSERT** goes to NORMAL in the prompt window when the prompt has text, and to the transcript window when the prompt is empty (there is nothing to edit; the user wants to read). If an approval is pending, Esc goes to the approval box instead (section 6).
 - `Ctrl-w j` / `Ctrl-w k` / `Ctrl-w w` move between the windows. `i a I A o O` in the transcript window go to the prompt in INSERT mode.

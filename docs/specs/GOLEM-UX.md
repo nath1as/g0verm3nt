@@ -54,7 +54,10 @@ While the view is at the bottom it follows new output. If the user has scrolled 
 
 The mode is always visible in the status line, and the cursor shape follows it (bar in INSERT, block in NORMAL).
 
-### INSERT (the starting mode): typing goes to the input box
+### INSERT: typing goes to the input box
+
+*Golem starts in NORMAL mode (decided 2026-12-01), with the cursor at the end of the transcript; `i` begins typing.*
+
 | Key | Action |
 |---|---|
 | Enter | Send (steers a running turn, otherwise starts one) |
