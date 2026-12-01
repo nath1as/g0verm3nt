@@ -1,9 +1,10 @@
 <svelte:head>
-	<title>xenosynthesis</title>
-	<meta name="description" content="golem is a terminal client for a long-running AI mind. Early access, by invitation." />
+	<title>xenosynthesis: minds for hire</title>
+	<meta name="description" content="Minds for hire. golem is a terminal client for a long-running AI mind. Early access, by invitation." />
 </svelte:head>
 
-<h1>A mind that stays, and a terminal that gives it hands.</h1>
+<h1>Minds for hire.</h1>
+<p class="lead">A mind that stays, and a terminal that gives it hands.</p>
 <p class="lead">
 	<strong>xenosynthesis</strong> is building a long-running AI mind that keeps its own memory, and
 	<strong>golem</strong>, the terminal client you use to talk to it and let it work on your machine.
