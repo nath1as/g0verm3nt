@@ -1,0 +1,53 @@
+{
+  "kind": "stream_snapshot",
+  "committed_lines": [
+    "line one",
+    "line two"
+  ],
+  "provisional_buffer": "partial",
+  "status": {
+    "continuum_idle": false,
+    "active_model": "claude-sonnet",
+    "effective_taint": "local_repo",
+    "kv_cache_hit_pct": 87.5,
+    "total_billed_usd": 1.25,
+    "total_usage": {
+      "input_tokens": 100,
+      "cached_input_tokens": 200,
+      "cache_write_tokens": 30,
+      "output_tokens": 40,
+      "reasoning_tokens": 5,
+      "latency_ms": 1234
+    },
+    "llm_calls": 7,
+    "active_workers": 2,
+    "pending_approvals": [
+      {
+        "id": "appr-1",
+        "category": "host_shell",
+        "target": "rm -rf /tmp/x",
+        "reason": "needs human",
+        "taint": "untrusted_external",
+        "requested_ms": 1700000000000
+      }
+    ],
+    "queued_steers": 1,
+    "queued_follow_ups": 3,
+    "shards": [
+      {
+        "mount_name": "proj",
+        "shard": {
+          "kind": "project",
+          "id": "abc123"
+        },
+        "pinned_time": 42,
+        "pinned": true,
+        "stale": false,
+        "taint": "local_repo"
+      }
+    ],
+    "intentions_count": 4,
+    "sleep_triggers": 9
+  },
+  "latest_event_id": 11
+}

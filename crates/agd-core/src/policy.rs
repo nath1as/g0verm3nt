@@ -142,22 +142,7 @@ impl<'de> Deserialize<'de> for SandboxProfile {
     }
 }
 
-/// Coarse capability category used for policy matching and monotone taint attenuation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ActionCategory {
-    Read,
-    WorktreeEdit,
-    WorktreeTest,
-    HostShell,
-    NetworkEgress,
-    CredentialPath,
-    CoreProtected,
-    DesktopInput,
-    IntentionSet,
-    McpDiscovery,
-    Other,
-}
+pub use agd_proto::ActionCategory;
 
 /// Policy evaluation input for a single requested action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

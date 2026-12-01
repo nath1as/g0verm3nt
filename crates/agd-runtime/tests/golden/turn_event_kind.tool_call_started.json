@@ -1,0 +1,5 @@
+{
+  "type": "tool_call_started",
+  "tool_call_id": "tc1",
+  "tool_name": "bash"
+}

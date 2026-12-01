@@ -1,0 +1,7 @@
+{
+  "kind": "submit_prompt",
+  "source": "tui",
+  "mode": "start_or_steer",
+  "message": "do it",
+  "model_alias": "smart"
+}

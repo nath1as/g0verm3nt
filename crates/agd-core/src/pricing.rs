@@ -130,23 +130,19 @@ impl ProviderCacheSpec {
     }
 }
 
-/// Exact token and latency telemetry reported by a provider call.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UsageReport {
-    pub input_tokens: u64,
-    pub cached_input_tokens: u64,
-    pub cache_write_tokens: u64,
-    pub output_tokens: u64,
-    pub reasoning_tokens: u64,
-    pub latency_ms: u64,
-}
+pub use agd_proto::UsageReport;
 
-impl UsageReport {
+/// Cost computation for [`UsageReport`] (needs [`ModelPricing`], which lives in this crate).
+pub trait UsageReportExt {
     /// Compute the exact billed USD cost of this call under `pricing`.
     ///
     /// Note: `reasoning_tokens` is a telemetry breakdown of `output_tokens` and is
     /// already billed via `output_tokens`.
-    pub fn cost_usd(&self, pricing: &ModelPricing) -> f64 {
+    fn cost_usd(&self, pricing: &ModelPricing) -> f64;
+}
+
+impl UsageReportExt for UsageReport {
+    fn cost_usd(&self, pricing: &ModelPricing) -> f64 {
         const PER_MTOK: f64 = 1_000_000.0;
         let input_cost = (self.input_tokens as f64 / PER_MTOK) * pricing.input_per_mtok_usd;
         let cached_cost =
@@ -155,37 +151,6 @@ impl UsageReport {
             (self.cache_write_tokens as f64 / PER_MTOK) * pricing.cache_write_per_mtok_usd;
         let output_cost = (self.output_tokens as f64 / PER_MTOK) * pricing.output_per_mtok_usd;
         input_cost + cached_cost + write_cost + output_cost
-    }
-
-    /// Fraction of prompt input tokens served from KV prefix cache:
-    /// `cached / (input + cached + cache_write)`. Returns `0.0` when total prompt tokens is `0`.
-    pub fn cache_hit_ratio(&self) -> f64 {
-        let total = self.total_prompt_tokens();
-        if total == 0 {
-            0.0
-        } else {
-            self.cached_input_tokens as f64 / total as f64
-        }
-    }
-
-    /// Total prompt tokens (`input + cached_input + cache_write`).
-    pub fn total_prompt_tokens(&self) -> u64 {
-        self.input_tokens + self.cached_input_tokens + self.cache_write_tokens
-    }
-
-    /// Total billed tokens (`total_prompt_tokens + output_tokens`).
-    pub fn total_tokens(&self) -> u64 {
-        self.total_prompt_tokens() + self.output_tokens
-    }
-
-    /// Accumulate `other` into `self`.
-    pub fn accumulate(&mut self, other: &Self) {
-        self.input_tokens += other.input_tokens;
-        self.cached_input_tokens += other.cached_input_tokens;
-        self.cache_write_tokens += other.cache_write_tokens;
-        self.output_tokens += other.output_tokens;
-        self.reasoning_tokens += other.reasoning_tokens;
-        self.latency_ms += other.latency_ms;
     }
 }
 

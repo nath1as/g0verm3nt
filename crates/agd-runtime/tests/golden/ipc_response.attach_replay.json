@@ -1,0 +1,15 @@
+{
+  "kind": "attach_replay",
+  "events": [
+    {
+      "event_id": 11,
+      "timestamp_ms": 1700000000123,
+      "kind": {
+        "type": "turn_started",
+        "exchange_seq": 3
+      }
+    }
+  ],
+  "latest_event_id": 11,
+  "gap_detected": true
+}

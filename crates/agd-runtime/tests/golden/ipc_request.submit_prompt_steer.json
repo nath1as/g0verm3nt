@@ -1,0 +1,7 @@
+{
+  "kind": "submit_prompt",
+  "source": "cli",
+  "mode": "steer",
+  "message": "now",
+  "model_alias": null
+}

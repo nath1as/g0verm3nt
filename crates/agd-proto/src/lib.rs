@@ -1,0 +1,19 @@
+#![forbid(unsafe_code)]
+#![warn(clippy::all)]
+
+//! Leaf crate holding the `agathodaemon` wire types and frame codec. Depends on no
+//! other workspace crate so clients, gateways, and the daemon can share it.
+
+pub mod error;
+pub mod ipc;
+pub mod policy;
+pub mod scheduler;
+pub mod schema;
+pub mod usage;
+
+pub use error::ProtoError;
+pub use ipc::*;
+pub use policy::ActionCategory;
+pub use scheduler::{Intention, IntentionSchedule, PendingApproval};
+pub use schema::{AttentionLane, ShardId, TaintLevel, TurnOutcome};
+pub use usage::UsageReport;

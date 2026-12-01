@@ -1,0 +1,7 @@
+{
+  "type": "turn_finished",
+  "outcome": {
+    "kind": "blocked_by_stop",
+    "reason": "r"
+  }
+}

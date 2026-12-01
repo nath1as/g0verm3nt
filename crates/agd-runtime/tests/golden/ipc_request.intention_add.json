@@ -1,0 +1,16 @@
+{
+  "kind": "intention_add",
+  "intention": {
+    "id": "i1",
+    "prompt": "check mail",
+    "source": "intention",
+    "schedule": {
+      "kind": "interval",
+      "interval_ms": 60000,
+      "next_fire_ms": 1700000060000
+    },
+    "enabled": true,
+    "created_ms": 1700000000000,
+    "fired_count": 0
+  }
+}

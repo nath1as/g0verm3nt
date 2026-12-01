@@ -1,0 +1,7 @@
+{
+  "kind": "submit_prompt",
+  "source": "cli",
+  "mode": "follow_up",
+  "message": "later",
+  "model_alias": null
+}

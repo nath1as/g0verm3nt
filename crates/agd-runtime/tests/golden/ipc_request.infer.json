@@ -1,0 +1,10 @@
+{
+  "kind": "infer",
+  "model_alias": "fast",
+  "system_prompt": "be brief",
+  "prompt": "hello",
+  "json_mode": true,
+  "no_hooks": true,
+  "max_output_tokens": 256,
+  "temperature": 0.5
+}

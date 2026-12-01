@@ -9,7 +9,7 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agd_core::pricing::ModelPricing;
+use agd_core::pricing::{ModelPricing, UsageReportExt};
 use agd_core::schema::{CoreError, ModelId, ProviderId, ShardId, TaintLevel, TurnOutcome};
 use agd_providers::ProviderError;
 use agd_runtime::config::{default_config_path, default_hooks_path};

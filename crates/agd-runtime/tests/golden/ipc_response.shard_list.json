@@ -1,0 +1,16 @@
+{
+  "kind": "shard_list",
+  "shards": [
+    {
+      "mount_name": "proj",
+      "shard": {
+        "kind": "project",
+        "id": "abc123"
+      },
+      "pinned_time": 42,
+      "pinned": true,
+      "stale": false,
+      "taint": "local_repo"
+    }
+  ]
+}

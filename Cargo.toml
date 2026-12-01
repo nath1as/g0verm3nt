@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/agd-aex",
     "crates/agd-core",
+    "crates/agd-proto",
     "crates/agd-providers",
     "crates/agd-runtime",
     "crates/agd-cli",
@@ -16,6 +17,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 agd-aex = { path = "crates/agd-aex" }
 agd-core = { path = "crates/agd-core" }
+agd-proto = { path = "crates/agd-proto" }
 agd-providers = { path = "crates/agd-providers" }
 agd-runtime = { path = "crates/agd-runtime" }
 aho-corasick = "1.1.5"

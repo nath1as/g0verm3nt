@@ -1,0 +1,6 @@
+{
+  "type": "turn_finished",
+  "outcome": {
+    "kind": "completed"
+  }
+}

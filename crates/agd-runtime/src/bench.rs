@@ -2925,6 +2925,7 @@ pub fn long_horizon_idle_ttl() -> WorkloadScenario {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agd_core::pricing::UsageReportExt;
 
     fn approx_eq(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-9, "expected {b}, got {a}");

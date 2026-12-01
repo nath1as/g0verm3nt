@@ -188,4 +188,6 @@ To be written as an addendum to `docs/aexistence-requirements.md`:
 
 ## 13. Order
 
-H1, H2 → C1 → C2 → C3 → C4a–c → C5 → E1 → E2 → E3 → (C6–C13, P1–P4 in parallel) → E4 → T1 → T2 → T3–T5. The aeXistence brief (phase 7) can be sent as soon as this plan is accepted.
+*Owner's test providers (2026-12-01): Synthetic (API key, works today) and a ChatGPT subscription. The second needs P1 and the local part of P3, so those two are pulled forward to directly after C5. The default model moves from `anthropic:` to a Synthetic model once C1 has landed.*
+
+H1, H2 → C1 → C2 → C3 → C4a–c → C5 → P1 → P3 (local) → E1 → E2 → E3 → (C6–C13, P2, P4 in parallel) → E4 → T1 → T2 → T3–T5. The aeXistence brief (phase 7) can be sent as soon as this plan is accepted.

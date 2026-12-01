@@ -1,0 +1,11 @@
+{
+  "event_id": 11,
+  "timestamp_ms": 1700000000123,
+  "kind": {
+    "type": "turn_finished",
+    "outcome": {
+      "kind": "blocked_by_stop",
+      "reason": "r"
+    }
+  }
+}

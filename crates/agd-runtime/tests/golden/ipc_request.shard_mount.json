@@ -1,0 +1,9 @@
+{
+  "kind": "shard_mount",
+  "shard": {
+    "kind": "external",
+    "id": "web"
+  },
+  "mount_name": "w",
+  "pinned": true
+}

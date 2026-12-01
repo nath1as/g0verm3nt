@@ -1,0 +1,8 @@
+{
+  "kind": "clean",
+  "unmounted_external": [
+    "web"
+  ],
+  "effective_taint": "trusted_user",
+  "rebased": true
+}

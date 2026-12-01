@@ -518,7 +518,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use bytes::Bytes;
-    use agd_core::pricing::ModelPricing;
+    use agd_core::pricing::{ModelPricing, UsageReportExt};
     use agd_core::resolve::SystemBlock;
     use agd_core::schema::{ContentBlock, MessageRole, TaintLevel};
     use agd_core::wire::WireMessage;

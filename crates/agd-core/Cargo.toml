@@ -6,6 +6,7 @@ license.workspace = true
 description = "Pure zero-IO domain core for the agathodaemon Continuum harness"
 
 [dependencies]
+agd-proto.workspace = true
 aho-corasick.workspace = true
 blake3.workspace = true
 serde.workspace = true

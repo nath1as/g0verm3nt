@@ -1,0 +1,8 @@
+{
+  "event_id": 11,
+  "timestamp_ms": 1700000000123,
+  "kind": {
+    "type": "steer_injected",
+    "message": "left"
+  }
+}

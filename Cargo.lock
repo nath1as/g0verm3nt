@@ -35,6 +35,7 @@ dependencies = [
 name = "agd-core"
 version = "0.1.0"
 dependencies = [
+ "agd-proto",
  "aho-corasick",
  "blake3",
  "serde",
@@ -42,6 +43,15 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
+]
+
+[[package]]
+name = "agd-proto"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -63,6 +73,7 @@ version = "0.1.0"
 dependencies = [
  "agd-aex",
  "agd-core",
+ "agd-proto",
  "agd-providers",
  "blake3",
  "bytes",
