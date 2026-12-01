@@ -8,14 +8,18 @@
 //!   surrounding hashlines on mismatch for 1-turn self-correction.
 //! - [`TOOL_APPLY_PATCH`] (`apply_patch`) — unified diff path validation + `git apply --check` /
 //!   `git apply` under a clean `env_clear()` environment.
-//! - [`TOOL_SEARCH_CODE`] (`search_code`) — live `rg`/`walkdir` code search via [`live_search`].
-//! - [`TOOL_BASH`] (`bash`) — `/bin/sh -c` execution via [`SandboxedRunner`] with durable
+//! - [`TOOL_SEARCH_CODE`] (`search_code`) — live `rg`/`walkdir` code search via the effector's
+//!   `Search` operation.
+//! - [`TOOL_BASH`] (`bash`) — `/bin/sh -c` execution through the [`Effector`] with durable
 //!   `Planned` -> `Observed` / `Indeterminate` [`ActionReceipt`] tracking in `ShardId::Continuum`.
+//!
+//! Every file, search and process effect goes through [`Effector`]; this module performs no
+//! direct host access (see `docs/specs/EFFECTOR.md`, section 4). Workspace root and home come
+//! from [`Effector::host`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -36,17 +40,21 @@ use agd_core::schema::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
+use agd_proto::effect::{HostInfo, WriteExpectation};
+
+use crate::effector::{
+    EffectError, Effector, EffectorExt, ExecSpec, LocalEffector, NO_HOST_MESSAGE, mtime_to_u64,
+};
 use crate::engine::{
     CoreToolSpec, EngineError, EngineFuture, RawToolOutput, Result as EngineResult, SharedBackend,
     ToolExecutionContext, ToolExecutor, ToolPolicyClassifier, ToolRegistry,
 };
 use crate::sandbox::{
     CommandOutput, RunRequest, SandboxCapabilities, SandboxCommandSpec, SandboxedRunner,
+    run_with_receipt_on,
 };
-use crate::worktree::{SearchOutput, git_common_dir_id, live_search};
+use crate::worktree::git_common_dir_id_via;
 
 pub const TOOL_FS_READ: &str = "fs_read";
 pub const TOOL_FS_WRITE: &str = "fs_write";
@@ -236,17 +244,33 @@ impl ToolPolicyClassifier for BashToolClassifier {
     }
 }
 
+/// Host facts a tool call resolves paths against.
+struct HostCtx {
+    root: PathBuf,
+    home: String,
+}
+
+impl HostCtx {
+    fn from_info(info: &HostInfo) -> Self {
+        Self {
+            root: normalize_lexical(Path::new(&info.workspace_root)),
+            home: info.home.clone(),
+        }
+    }
+}
+
 type EpochReadKey = (String, Option<usize>, Option<usize>, bool);
 type EpochReadCache = Arc<Mutex<BTreeMap<EpochReadKey, String>>>;
 
 /// Complete built-in computer-wide tool suite bound to a workspace and shared Continuum backend.
 pub struct BuiltInToolSuite<B: ContinuumBackend + Send + 'static> {
-    workspace_root: PathBuf,
+    configured_root: PathBuf,
     backend: SharedBackend<B>,
     diff_tracker: Arc<Mutex<TurnDiffTracker>>,
     pending_reread: Arc<Mutex<BTreeSet<String>>>,
     epoch_read_cache: EpochReadCache,
-    sandbox_runner: Arc<SandboxedRunner>,
+    effector: Arc<dyn Effector>,
+    host_key: Arc<Mutex<Option<(String, String)>>>,
     default_sandbox: SandboxProfile,
     receipt_seq: Arc<AtomicU64>,
     default_timeout: Duration,
@@ -256,12 +280,13 @@ pub struct BuiltInToolSuite<B: ContinuumBackend + Send + 'static> {
 impl<B: ContinuumBackend + Send + 'static> Clone for BuiltInToolSuite<B> {
     fn clone(&self) -> Self {
         Self {
-            workspace_root: self.workspace_root.clone(),
+            configured_root: self.configured_root.clone(),
             backend: self.backend.clone(),
             diff_tracker: Arc::clone(&self.diff_tracker),
             pending_reread: Arc::clone(&self.pending_reread),
             epoch_read_cache: Arc::clone(&self.epoch_read_cache),
-            sandbox_runner: Arc::clone(&self.sandbox_runner),
+            effector: Arc::clone(&self.effector),
+            host_key: Arc::clone(&self.host_key),
             default_sandbox: self.default_sandbox,
             receipt_seq: Arc::clone(&self.receipt_seq),
             default_timeout: self.default_timeout,
@@ -273,7 +298,7 @@ impl<B: ContinuumBackend + Send + 'static> Clone for BuiltInToolSuite<B> {
 impl<B: ContinuumBackend + Send + 'static> fmt::Debug for BuiltInToolSuite<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BuiltInToolSuite")
-            .field("workspace_root", &self.workspace_root)
+            .field("workspace_root", &self.configured_root)
             .field("default_sandbox", &self.default_sandbox)
             .field("default_timeout", &self.default_timeout)
             .finish_non_exhaustive()
@@ -281,15 +306,20 @@ impl<B: ContinuumBackend + Send + 'static> fmt::Debug for BuiltInToolSuite<B> {
 }
 
 impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
-    /// Construct a new built-in tool suite rooted at `workspace_root` using `backend`.
+    /// Construct a new built-in tool suite rooted at `workspace_root` using `backend`, running
+    /// its effects through a [`LocalEffector`] (probed once) rooted there. Use
+    /// [`Self::with_effector`] to attach another effector.
     pub fn new(workspace_root: impl Into<PathBuf>, backend: SharedBackend<B>) -> Self {
+        let configured_root: PathBuf = workspace_root.into();
+        let effector: Arc<dyn Effector> = Arc::new(LocalEffector::probe(&configured_root));
         Self {
-            workspace_root: workspace_root.into(),
+            configured_root,
             backend,
             diff_tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
             pending_reread: Arc::new(Mutex::new(BTreeSet::new())),
             epoch_read_cache: Arc::new(Mutex::new(BTreeMap::new())),
-            sandbox_runner: Arc::new(SandboxedRunner::probe()),
+            effector,
+            host_key: Arc::new(Mutex::new(None)),
             default_sandbox: SandboxProfile::HostFull,
             receipt_seq: Arc::new(AtomicU64::new(1)),
             default_timeout: Duration::from_millis(DEFAULT_BASH_TIMEOUT_MS),
@@ -303,15 +333,26 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         self
     }
 
-    /// Override the [`SandboxedRunner`] used by `bash`.
-    pub fn with_sandbox_runner(mut self, sandbox_runner: Arc<SandboxedRunner>) -> Self {
-        self.sandbox_runner = sandbox_runner;
+    /// Run all effects through `effector` (the daemon passes one shared [`LocalEffector`]).
+    pub fn with_effector(mut self, effector: Arc<dyn Effector>) -> Self {
+        self.effector = effector;
         self
     }
 
-    /// Construct a [`SandboxedRunner`] from explicit [`SandboxCapabilities`].
+    /// Use the sandbox capabilities of `sandbox_runner` with a [`LocalEffector`] rooted at this
+    /// suite's workspace.
+    pub fn with_sandbox_runner(mut self, sandbox_runner: Arc<SandboxedRunner>) -> Self {
+        self.effector = Arc::new(LocalEffector::with_capabilities(
+            &self.configured_root,
+            sandbox_runner.capabilities.clone(),
+        ));
+        self
+    }
+
+    /// Use explicit [`SandboxCapabilities`] with a [`LocalEffector`] rooted at this suite's
+    /// workspace.
     pub fn with_sandbox_capabilities(mut self, caps: SandboxCapabilities) -> Self {
-        self.sandbox_runner = Arc::new(SandboxedRunner::new(caps));
+        self.effector = Arc::new(LocalEffector::with_capabilities(&self.configured_root, caps));
         self
     }
 
@@ -344,8 +385,14 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         self
     }
 
+    /// The workspace root this suite was configured with (used for policy classifiers). Effects
+    /// resolve against [`Effector::host`] instead.
     pub fn workspace_root(&self) -> &Path {
-        &self.workspace_root
+        &self.configured_root
+    }
+
+    pub fn effector(&self) -> &Arc<dyn Effector> {
+        &self.effector
     }
 
     pub fn backend(&self) -> &SharedBackend<B> {
@@ -354,10 +401,6 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
 
     pub fn diff_tracker(&self) -> &Arc<Mutex<TurnDiffTracker>> {
         &self.diff_tracker
-    }
-
-    pub fn sandbox_runner(&self) -> &Arc<SandboxedRunner> {
-        &self.sandbox_runner
     }
 
     pub fn receipt_seq(&self) -> &Arc<AtomicU64> {
@@ -384,23 +427,70 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             }
         }
 
-        let computed = match git_common_dir_id(&self.workspace_root).await {
-            Ok(id) => id,
-            Err(_) => {
-                let canon = tokio::fs::canonicalize(&self.workspace_root)
-                    .await
-                    .unwrap_or_else(|_| normalize_lexical(&self.workspace_root));
-                blake3::hash(canon.as_os_str().as_encoded_bytes())
-                    .to_hex()
-                    .to_string()
-            }
+        // The host reports a canonical workspace root; without a host nothing is cached.
+        let attached = self.effector.host();
+        let root = match &attached {
+            Some(info) => PathBuf::from(&info.workspace_root),
+            None => normalize_lexical(&self.configured_root),
         };
+        let computed = match git_common_dir_id_via(&*self.effector, &root).await {
+            Ok(id) => id,
+            Err(_) => blake3::hash(root.as_os_str().as_encoded_bytes())
+                .to_hex()
+                .to_string(),
+        };
+        if attached.is_none() {
+            return computed;
+        }
 
         let mut guard = self
             .project_id_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard.get_or_insert_with(|| computed).clone()
+    }
+
+    /// Returns the attached host's root and home, or the "no client is attached" tool error.
+    /// When the attached host's `(host_id, workspace_root)` differs from the previous one, the
+    /// residual read cache, the diff tracker baselines and the project id are reset.
+    fn attached_host(&self) -> std::result::Result<HostCtx, RawToolOutput> {
+        let Some(info) = self.effector.host() else {
+            return Err(RawToolOutput::err(NO_HOST_MESSAGE));
+        };
+        let key = (info.host_id.clone(), info.workspace_root.clone());
+        let changed = {
+            let mut guard = self.host_key.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(prev) if prev == &key => false,
+                Some(_) => {
+                    *guard = Some(key);
+                    true
+                }
+                None => {
+                    *guard = Some(key);
+                    false
+                }
+            }
+        };
+        if changed {
+            self.epoch_read_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.diff_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset_epoch();
+            self.pending_reread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            *self
+                .project_id_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        Ok(HostCtx::from_info(&info))
     }
 
     /// Build [`CoreToolSpec`] descriptors for all six built-in tools backed by `self`.
@@ -414,7 +504,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             )
             .with_target_keys(["path"])
             .with_classifier(Arc::new(PathToolClassifier::new(
-                &self.workspace_root,
+                &self.configured_root,
                 ActionCategory::Read,
                 vec!["path"],
                 false,
@@ -427,7 +517,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             .with_target_keys(["path"])
             .with_classifier(Arc::new(EditWithOptionalVerifyClassifier::new(Arc::new(
                 PathToolClassifier::new(
-                    &self.workspace_root,
+                    &self.configured_root,
                     ActionCategory::WorktreeEdit,
                     vec!["path"],
                     false,
@@ -441,7 +531,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             .with_target_keys(["path"])
             .with_classifier(Arc::new(EditWithOptionalVerifyClassifier::new(Arc::new(
                 PathToolClassifier::new(
-                    &self.workspace_root,
+                    &self.configured_root,
                     ActionCategory::WorktreeEdit,
                     vec!["path"],
                     false,
@@ -454,7 +544,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             )
             .with_target_keys(["cwd"])
             .with_classifier(Arc::new(EditWithOptionalVerifyClassifier::new(Arc::new(
-                PatchToolClassifier::new(&self.workspace_root),
+                PatchToolClassifier::new(&self.configured_root),
             )))),
             CoreToolSpec::new(
                 search_code_def(),
@@ -463,7 +553,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             )
             .with_target_keys(["path"])
             .with_classifier(Arc::new(PathToolClassifier::new(
-                &self.workspace_root,
+                &self.configured_root,
                 ActionCategory::Read,
                 vec!["path"],
                 true,
@@ -495,15 +585,28 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             return Ok(RawToolOutput::err("fs_read requires a non-empty 'path'"));
         }
 
-        let resolved = match self.resolve_and_guard_path(&parsed.path).await {
+        let host = match self.attached_host() {
+            Ok(c) => c,
+            Err(out) => return Ok(out.with_taint(TaintLevel::LocalRepo)),
+        };
+        let resolved = match self.resolve_and_guard_path(&host, &parsed.path).await {
             Ok(p) => p,
             Err(err_msg) => {
                 return Ok(RawToolOutput::err(err_msg).with_taint(TaintLevel::LocalRepo));
             }
         };
+        let resolved_str = resolved.to_string_lossy().into_owned();
 
-        let meta = match tokio::fs::metadata(&resolved).await {
-            Ok(m) => m,
+        let stat = match self.effector.fs_stat(&resolved_str).await {
+            Ok(st) if st.exists => st,
+            Ok(_) => {
+                return Ok(RawToolOutput::err(format!(
+                    "failed to stat '{}': {}",
+                    resolved.display(),
+                    missing_path_error()
+                ))
+                .with_taint(TaintLevel::LocalRepo));
+            }
             Err(err) => {
                 return Ok(RawToolOutput::err(format!(
                     "failed to stat '{}': {err}",
@@ -512,7 +615,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 .with_taint(TaintLevel::LocalRepo));
             }
         };
-        if !meta.is_file() {
+        if !stat.is_file() {
             return Ok(RawToolOutput::err(format!(
                 "path '{}' is not a regular file",
                 resolved.display()
@@ -520,8 +623,8 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             .with_taint(TaintLevel::LocalRepo));
         }
 
-        let bytes = match tokio::fs::read(&resolved).await {
-            Ok(b) => b,
+        let file = match self.effector.fs_read(&resolved_str).await {
+            Ok(f) => f,
             Err(err) => {
                 return Ok(RawToolOutput::err(format!(
                     "failed to read '{}': {err}",
@@ -530,6 +633,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 .with_taint(TaintLevel::LocalRepo));
             }
         };
+        let bytes = file.bytes;
         let content = match String::from_utf8(bytes.clone()) {
             Ok(text) => text,
             Err(_) => {
@@ -541,8 +645,8 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             }
         };
 
-        let relpath = self.relpath_for(&resolved).await;
-        let mtime_ns = metadata_mtime_ns(&meta);
+        let relpath = self.relpath_for(&host, &resolved).await;
+        let mtime_ns = mtime_to_u64(file.mtime_ns);
         let fp = FileFingerprint::from_bytes(&bytes, mtime_ns);
 
         let lines: Vec<&str> = content.lines().collect();
@@ -704,15 +808,21 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             return Ok(RawToolOutput::err("fs_write requires a non-empty 'path'"));
         }
 
-        let resolved = match self.resolve_and_guard_path(&parsed.path).await {
+        let host = match self.attached_host() {
+            Ok(c) => c,
+            Err(out) => return Ok(out),
+        };
+        let resolved = match self.resolve_and_guard_path(&host, &parsed.path).await {
             Ok(p) => p,
             Err(err_msg) => return Ok(RawToolOutput::err(err_msg)),
         };
-        let relpath = self.relpath_for(&resolved).await;
+        let resolved_str = resolved.to_string_lossy().into_owned();
+        let relpath = self.relpath_for(&host, &resolved).await;
 
-        let existed_before = match tokio::fs::symlink_metadata(&resolved).await {
-            Ok(meta) => {
-                if !meta.is_file() {
+        // A symlink (even a dangling one) is "not a regular file", as `symlink_metadata` saw it.
+        let existed_before = match self.effector.fs_stat(&resolved_str).await {
+            Ok(st) if st.exists || st.is_symlink => {
+                if st.is_symlink || !st.is_file() {
                     return Ok(RawToolOutput::err(format!(
                         "target '{}' exists and is not a regular file",
                         resolved.display()
@@ -720,7 +830,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 }
                 true
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Ok(_) => false,
             Err(err) => {
                 return Ok(RawToolOutput::err(format!(
                     "failed to stat '{}': {err}",
@@ -736,7 +846,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         }
 
         let live_state = if existed_before {
-            match read_live_fingerprint(&resolved).await {
+            match read_live_fingerprint(&*self.effector, &resolved).await {
                 Ok(info) => Some(info),
                 Err(err) => {
                     return Ok(RawToolOutput::err(format!(
@@ -755,30 +865,26 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             return Ok(drift_err);
         }
 
-        if let Some(parent) = resolved.parent()
-            && let Err(err) = tokio::fs::create_dir_all(parent).await
+        // Atomic write (temp file + rename); the host checks the expectation just before the
+        // rename, so a file that changed since we read it is refused instead of clobbered.
+        let expect = match &live_state {
+            Some((fp, _)) => WriteExpectation::Hash(fp.blake3_hex.clone()),
+            None => WriteExpectation::Absent,
+        };
+        let written = match self
+            .effector
+            .fs_write(&resolved_str, parsed.content.as_bytes(), true, expect)
+            .await
         {
-            return Ok(RawToolOutput::err(format!(
-                "failed to create parent directory '{}': {err}",
-                parent.display()
-            )));
-        }
-
-        if let Err(err) = tokio::fs::write(&resolved, parsed.content.as_bytes()).await {
-            return Ok(RawToolOutput::err(format!(
-                "failed to write '{relpath}': {err}"
-            )));
-        }
-
-        let meta = match tokio::fs::metadata(&resolved).await {
-            Ok(m) => m,
+            Ok(w) => w,
             Err(err) => {
                 return Ok(RawToolOutput::err(format!(
-                    "wrote '{relpath}' but failed to stat updated file: {err}"
+                    "failed to write '{relpath}': {err}"
                 )));
             }
         };
-        let new_fp = FileFingerprint::from_bytes(parsed.content.as_bytes(), metadata_mtime_ns(&meta));
+        let new_fp =
+            FileFingerprint::from_bytes(parsed.content.as_bytes(), mtime_to_u64(written.mtime_ns));
 
         {
             let mut tracker = self
@@ -836,11 +942,16 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             ));
         }
 
-        let resolved = match self.resolve_and_guard_path(&parsed.path).await {
+        let host = match self.attached_host() {
+            Ok(c) => c,
+            Err(out) => return Ok(out),
+        };
+        let resolved = match self.resolve_and_guard_path(&host, &parsed.path).await {
             Ok(p) => p,
             Err(err_msg) => return Ok(RawToolOutput::err(err_msg)),
         };
-        let relpath = self.relpath_for(&resolved).await;
+        let resolved_str = resolved.to_string_lossy().into_owned();
+        let relpath = self.relpath_for(&host, &resolved).await;
 
         let mut converted_edits = Vec::with_capacity(parsed.edits.len());
         for (idx, item) in parsed.edits.iter().enumerate() {
@@ -854,10 +965,10 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             }
         }
 
-        let live_state = match read_live_fingerprint(&resolved).await {
+        let live_state = match read_live_fingerprint(&*self.effector, &resolved).await {
             Ok(info) => info,
             Err(err) => {
-                if err.kind() == std::io::ErrorKind::NotFound {
+                if err.is_not_found() {
                     let _ = self.check_tracked_drift(&relpath, None);
                 }
                 return Ok(RawToolOutput::err(format!(
@@ -898,21 +1009,27 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             Err(err) => return Err(EngineError::Core(err)),
         };
 
-        if let Err(err) = tokio::fs::write(&resolved, updated_content.as_bytes()).await {
-            return Ok(RawToolOutput::err(format!(
-                "failed to write updated '{relpath}': {err}"
-            )));
-        }
-
-        let meta = match tokio::fs::metadata(&resolved).await {
-            Ok(m) => m,
+        let written = match self
+            .effector
+            .fs_write(
+                &resolved_str,
+                updated_content.as_bytes(),
+                false,
+                WriteExpectation::Hash(live_fp.blake3_hex.clone()),
+            )
+            .await
+        {
+            Ok(w) => w,
             Err(err) => {
                 return Ok(RawToolOutput::err(format!(
-                    "edited '{relpath}' but failed to stat updated file: {err}"
+                    "failed to write updated '{relpath}': {err}"
                 )));
             }
         };
-        let new_fp = FileFingerprint::from_bytes(updated_content.as_bytes(), metadata_mtime_ns(&meta));
+        let new_fp = FileFingerprint::from_bytes(
+            updated_content.as_bytes(),
+            mtime_to_u64(written.mtime_ns),
+        );
 
         {
             let mut tracker = self
@@ -982,14 +1099,18 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             ));
         }
 
+        let host = match self.attached_host() {
+            Ok(c) => c,
+            Err(out) => return Ok(out),
+        };
         let effective_cwd = match parsed.cwd.as_deref() {
             Some(raw) if !raw.trim().is_empty() => {
-                match self.resolve_relative_contained_dir(raw).await {
+                match self.resolve_relative_contained_dir(&host, raw).await {
                     Ok(dir) => dir,
                     Err(msg) => return Ok(RawToolOutput::err(msg)),
                 }
             }
-            _ => normalize_lexical(&self.workspace_root),
+            _ => host.root.clone(),
         };
 
         let touched_paths = extract_patch_paths(&parsed.patch);
@@ -999,17 +1120,19 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             ));
         }
 
-        let norm_workspace = normalize_lexical(&self.workspace_root);
+        let norm_workspace = host.root.clone();
         let mut validated_targets = Vec::with_capacity(touched_paths.len());
 
         for raw_rel in &touched_paths {
-            if let Err(msg) = validate_patch_relpath(raw_rel, &effective_cwd, &norm_workspace).await
+            if let Err(msg) =
+                validate_patch_relpath(&*self.effector, raw_rel, &effective_cwd, &norm_workspace)
+                    .await
             {
                 return Ok(RawToolOutput::err(msg));
             }
             let target_abs = normalize_lexical(&effective_cwd.join(raw_rel));
-            let relpath = self.relpath_for(&target_abs).await;
-            let pre_state = read_live_fingerprint(&target_abs).await.ok();
+            let relpath = self.relpath_for(&host, &target_abs).await;
+            let pre_state = read_live_fingerprint(&*self.effector, &target_abs).await.ok();
             if let Some(drift_err) = self.check_tracked_drift(
                 &relpath,
                 pre_state.as_ref().map(|(fp, _)| fp.clone()),
@@ -1019,21 +1142,31 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             validated_targets.push((target_abs, relpath, pre_state));
         }
 
-        if let Err(err_output) =
-            run_git_apply(&effective_cwd, &["apply", "--check"], parsed.patch.as_bytes()).await
+        if let Err(err_output) = run_git_apply(
+            &*self.effector,
+            &effective_cwd,
+            &["apply", "--check"],
+            parsed.patch.as_bytes(),
+        )
+        .await
         {
             return Ok(err_output);
         }
 
-        if let Err(err_output) =
-            run_git_apply(&effective_cwd, &["apply"], parsed.patch.as_bytes()).await
+        if let Err(err_output) = run_git_apply(
+            &*self.effector,
+            &effective_cwd,
+            &["apply"],
+            parsed.patch.as_bytes(),
+        )
+        .await
         {
             return Ok(err_output);
         }
 
         let mut changed_relpaths = Vec::with_capacity(validated_targets.len());
         for (target_abs, relpath, pre_state) in validated_targets {
-            let post_state = read_live_fingerprint(&target_abs).await.ok();
+            let post_state = read_live_fingerprint(&*self.effector, &target_abs).await.ok();
             {
                 let mut tracker = self
                     .diff_tracker
@@ -1103,16 +1236,33 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             ));
         }
 
-        let target = match parsed.path.as_deref() {
-            Some(raw) if !raw.trim().is_empty() => match self.resolve_and_guard_path(raw).await {
-                Ok(p) => p,
-                Err(msg) => return Ok(RawToolOutput::err(msg).with_taint(TaintLevel::LocalRepo)),
-            },
-            _ => normalize_lexical(&self.workspace_root),
+        let host = match self.attached_host() {
+            Ok(c) => c,
+            Err(out) => return Ok(out.with_taint(TaintLevel::LocalRepo)),
         };
+        let target = match parsed.path.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                match self.resolve_and_guard_path(&host, raw).await {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        return Ok(RawToolOutput::err(msg).with_taint(TaintLevel::LocalRepo));
+                    }
+                }
+            }
+            _ => host.root.clone(),
+        };
+        let target_str = target.to_string_lossy().into_owned();
 
-        let meta = match tokio::fs::metadata(&target).await {
-            Ok(m) => m,
+        let stat = match self.effector.fs_stat(&target_str).await {
+            Ok(st) if st.exists => st,
+            Ok(_) => {
+                return Ok(RawToolOutput::err(format!(
+                    "failed to stat search path '{}': {}",
+                    target.display(),
+                    missing_path_error()
+                ))
+                .with_taint(TaintLevel::LocalRepo));
+            }
             Err(err) => {
                 return Ok(RawToolOutput::err(format!(
                     "failed to stat search path '{}': {err}",
@@ -1122,9 +1272,18 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             }
         };
 
-        if meta.is_file() {
-            let content = match tokio::fs::read_to_string(&target).await {
-                Ok(s) => s,
+        if stat.is_file() {
+            let content = match self.effector.fs_read(&target_str).await {
+                Ok(f) => match String::from_utf8(f.bytes) {
+                    Ok(text) => text,
+                    Err(_) => {
+                        return Ok(RawToolOutput::err(format!(
+                            "failed to read '{}': stream did not contain valid UTF-8",
+                            target.display()
+                        ))
+                        .with_taint(TaintLevel::LocalRepo));
+                    }
+                },
                 Err(err) => {
                     return Ok(RawToolOutput::err(format!(
                         "failed to read '{}': {err}",
@@ -1133,7 +1292,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                     .with_taint(TaintLevel::LocalRepo));
                 }
             };
-            let rel = self.relpath_for(&target).await;
+            let rel = self.relpath_for(&host, &target).await;
             let mut lines = Vec::new();
             let mut truncated = false;
             for (idx, line) in content.lines().enumerate() {
@@ -1157,16 +1316,19 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             return Ok(RawToolOutput::ok(lines.join("\n")).with_taint(TaintLevel::LocalRepo));
         }
 
-        let search_out: SearchOutput =
-            match live_search(&target, &parsed.pattern, parsed.max_matches).await {
-                Ok(out) => out,
-                Err(err) => {
-                    return Ok(RawToolOutput::err(format!("search_code failed: {err}"))
-                        .with_taint(TaintLevel::LocalRepo));
-                }
-            };
+        let search_out = match self
+            .effector
+            .search(&target_str, &parsed.pattern, parsed.max_matches)
+            .await
+        {
+            Ok(out) => out,
+            Err(err) => {
+                return Ok(RawToolOutput::err(format!("search_code failed: {err}"))
+                    .with_taint(TaintLevel::LocalRepo));
+            }
+        };
 
-        let norm_ws = normalize_lexical(&self.workspace_root);
+        let norm_ws = host.root.clone();
         let norm_target = normalize_lexical(&target);
         let prefix = norm_target.strip_prefix(&norm_ws).ok();
 
@@ -1174,7 +1336,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         for m in &search_out.matches {
             let display_path = match prefix {
                 Some(p) if !p.as_os_str().is_empty() => p.join(&m.path),
-                Some(_) => m.path.clone(),
+                Some(_) => PathBuf::from(&m.path),
                 None => norm_target.join(&m.path),
             };
             let display_str = display_path.to_string_lossy().replace('\\', "/");
@@ -1212,19 +1374,36 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             return Ok(RawToolOutput::err("bash requires a non-empty 'command'"));
         }
 
-        let effective_cwd = match parsed.cwd.as_deref() {
-            Some(raw) if !raw.trim().is_empty() => match self.resolve_and_guard_path(raw).await {
-                Ok(p) => p,
-                Err(msg) => return Ok(RawToolOutput::err(msg)),
-            },
-            _ => normalize_lexical(&self.workspace_root),
+        let host = match self.attached_host() {
+            Ok(c) => c,
+            Err(out) => return Ok(out),
         };
-        match tokio::fs::metadata(&effective_cwd).await {
-            Ok(m) if m.is_dir() => {}
-            Ok(_) => {
+        let effective_cwd = match parsed.cwd.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                match self.resolve_and_guard_path(&host, raw).await {
+                    Ok(p) => p,
+                    Err(msg) => return Ok(RawToolOutput::err(msg)),
+                }
+            }
+            _ => host.root.clone(),
+        };
+        match self
+            .effector
+            .fs_stat(&effective_cwd.to_string_lossy())
+            .await
+        {
+            Ok(st) if st.is_dir() => {}
+            Ok(st) if st.exists => {
                 return Ok(RawToolOutput::err(format!(
                     "bash cwd '{}' is not a directory",
                     effective_cwd.display()
+                )));
+            }
+            Ok(_) => {
+                return Ok(RawToolOutput::err(format!(
+                    "bash cwd '{}' does not exist: {}",
+                    effective_cwd.display(),
+                    missing_path_error()
                 )));
             }
             Err(err) => {
@@ -1245,6 +1424,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 TOOL_BASH,
                 &parsed.command,
                 &effective_cwd,
+                &host.root,
                 profile,
                 timeout,
                 ctx,
@@ -1325,7 +1505,11 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             return Ok(None);
         };
 
-        let effective_cwd = normalize_lexical(&self.workspace_root);
+        let host = match self.attached_host() {
+            Ok(h) => h,
+            Err(out) => return Ok(Some((1, out.content))),
+        };
+        let effective_cwd = host.root.clone();
         let effective_sandbox = match ctx.sandbox {
             Some(SandboxProfile::HostFull) | None => self.default_sandbox,
             Some(other) => other,
@@ -1335,6 +1519,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 "verify_cmd",
                 cmd,
                 &effective_cwd,
+                &host.root,
                 effective_sandbox,
                 self.default_timeout,
                 ctx,
@@ -1379,13 +1564,14 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         tool_label: &str,
         command: &str,
         cwd: &Path,
+        workspace_root: &Path,
         profile: SandboxProfile,
         timeout: Duration,
         ctx: &ToolExecutionContext,
     ) -> EngineResult<ShellOutcome> {
         let mut spec = SandboxCommandSpec::new("/bin/sh", cwd, profile);
         spec.args = vec!["-c".to_string(), command.to_string()];
-        spec.worktree_dir = Some(normalize_lexical(&self.workspace_root));
+        spec.worktree_dir = Some(normalize_lexical(workspace_root));
 
         let seq = self.allocate_receipt_seq()?;
         let receipt_key = keys::receipt(seq);
@@ -1419,25 +1605,23 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         let planned_persist_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let planned_persist_err_c = Arc::clone(&planned_persist_err);
 
-        let run_res = self
-            .sandbox_runner
-            .run_with_receipt(req, move |planned_with_pgid| {
-                if let Ok(bytes) = serde_json::to_vec(&planned_with_pgid) {
-                    let mut b = backend_for_planned.clone();
-                    if let Err(err) = b.put_in_place(
-                        &ShardId::Continuum,
-                        &receipt_key_for_planned,
-                        Prop::Json,
-                        &bytes,
-                    ) {
-                        let mut g = planned_persist_err_c
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        *g = Some(err.to_string());
-                    }
+        let run_res = run_with_receipt_on(&*self.effector, req, None, move |planned_with_pgid| {
+            if let Ok(bytes) = serde_json::to_vec(&planned_with_pgid) {
+                let mut b = backend_for_planned.clone();
+                if let Err(err) = b.put_in_place(
+                    &ShardId::Continuum,
+                    &receipt_key_for_planned,
+                    Prop::Json,
+                    &bytes,
+                ) {
+                    let mut g = planned_persist_err_c
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *g = Some(err.to_string());
                 }
-            })
-            .await;
+            }
+        })
+        .await;
 
         if let Some(err_msg) = planned_persist_err
             .lock()
@@ -1498,19 +1682,23 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         Ok(())
     }
 
-    async fn resolve_and_guard_path(&self, raw: &str) -> std::result::Result<PathBuf, String> {
+    async fn resolve_and_guard_path(
+        &self,
+        host: &HostCtx,
+        raw: &str,
+    ) -> std::result::Result<PathBuf, String> {
         let trimmed = raw.trim();
         if is_sensitive_path_str(trimmed) {
             return Err(format!("access to credential path '{trimmed}' is blocked"));
         }
 
-        let resolved = resolve_lexical_path(&self.workspace_root, trimmed);
+        let resolved = resolve_lexical_path_in(&host.root, trimmed, &host.home);
         let resolved_str = resolved.to_string_lossy();
         if is_sensitive_path_str(&resolved_str) {
             return Err(format!("access to credential path '{trimmed}' is blocked"));
         }
 
-        if let Some(canon) = canonicalize_nearest_existing(&resolved).await {
+        if let Some(canon) = canonicalize_nearest_existing(&*self.effector, &resolved).await {
             let canon_str = canon.to_string_lossy();
             if is_sensitive_path_str(&canon_str) {
                 return Err(format!("access to credential path '{trimmed}' is blocked"));
@@ -1522,34 +1710,34 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
 
     async fn resolve_relative_contained_dir(
         &self,
+        host: &HostCtx,
         raw: &str,
     ) -> std::result::Result<PathBuf, String> {
-        let resolved = self.resolve_and_guard_path(raw).await?;
-        let candidate_path = expand_tilde(raw.trim());
+        let resolved = self.resolve_and_guard_path(host, raw).await?;
+        let candidate_path = expand_tilde_in(raw.trim(), &host.home);
         if candidate_path.is_relative() {
-            let norm_ws = normalize_lexical(&self.workspace_root);
+            let norm_ws = host.root.clone();
             if !resolved.starts_with(&norm_ws) {
                 return Err(format!(
                     "relative path '{raw}' escapes workspace root '{}'",
-                    self.workspace_root.display()
+                    host.root.display()
                 ));
             }
         }
         Ok(resolved)
     }
 
-    async fn relpath_for(&self, resolved: &Path) -> String {
-        let norm_ws = normalize_lexical(&self.workspace_root);
+    async fn relpath_for(&self, host: &HostCtx, resolved: &Path) -> String {
+        let norm_ws = host.root.clone();
         let norm_target = normalize_lexical(resolved);
         if let Ok(rel) = norm_target.strip_prefix(&norm_ws) {
             let s = rel.to_string_lossy().replace('\\', "/");
             return if s.is_empty() { ".".to_string() } else { s };
         }
 
-        if let (Ok(canon_ws), Some(canon_target)) = (
-            tokio::fs::canonicalize(&self.workspace_root).await,
-            canonicalize_nearest_existing(resolved).await,
-        ) && let Ok(rel) = canon_target.strip_prefix(&canon_ws)
+        // The host reports a canonical workspace root.
+        if let Some(canon_target) = canonicalize_nearest_existing(&*self.effector, resolved).await
+            && let Ok(rel) = canon_target.strip_prefix(&host.root)
         {
             let s = rel.to_string_lossy().replace('\\', "/");
             return if s.is_empty() { ".".to_string() } else { s };
@@ -1673,6 +1861,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         if candidate_paths.is_empty() || max_total_bytes == 0 {
             return None;
         }
+        let host = self.attached_host().ok()?;
 
         let mut seen_relpaths = BTreeSet::new();
         let mut blocks = Vec::new();
@@ -1682,13 +1871,14 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             if blocks.len() >= 3 {
                 break;
             }
-            let Ok(resolved) = self.resolve_and_guard_path(raw_path).await else {
+            let Ok(resolved) = self.resolve_and_guard_path(&host, raw_path).await else {
                 continue;
             };
-            let Ok(meta) = tokio::fs::metadata(&resolved).await else {
+            let resolved_str = resolved.to_string_lossy().into_owned();
+            let Ok(stat) = self.effector.fs_stat(&resolved_str).await else {
                 continue;
             };
-            if !meta.is_file() || meta.len() > 32_768 {
+            if !stat.is_file() || stat.size > 32_768 {
                 continue;
             }
             let verdict = policy.evaluate(&PolicyRequest {
@@ -1701,18 +1891,19 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             if !matches!(verdict, PolicyVerdict::Allow) {
                 continue;
             }
-            let Ok(bytes) = tokio::fs::read(&resolved).await else {
+            let Ok(file) = self.effector.fs_read(&resolved_str).await else {
                 continue;
             };
+            let bytes = file.bytes;
             let Ok(content) = String::from_utf8(bytes.clone()) else {
                 continue;
             };
 
-            let relpath = self.relpath_for(&resolved).await;
+            let relpath = self.relpath_for(&host, &resolved).await;
             if !seen_relpaths.insert(relpath.clone()) {
                 continue;
             }
-            let mtime_ns = metadata_mtime_ns(&meta);
+            let mtime_ns = mtime_to_u64(file.mtime_ns);
             let fp = FileFingerprint::from_bytes(&bytes, mtime_ns);
             let cache_key = (relpath.clone(), None, None, true);
             {
@@ -2243,15 +2434,22 @@ fn is_core_protected_path(raw_rel: &str, resolved_str: &str) -> bool {
     false
 }
 
+/// Expands a leading `~` using the daemon's own `HOME`. Only the policy classifiers use this;
+/// tool effects expand against the attached host's home ([`expand_tilde_in`]).
 fn expand_tilde(raw: &str) -> PathBuf {
-    if raw == "~"
-        && let Some(home) = std::env::var_os("HOME")
-    {
+    let home = std::env::var("HOME").unwrap_or_default();
+    expand_tilde_in(raw, &home)
+}
+
+/// Expands a leading `~` using `home` (the host's home directory; empty means unknown).
+fn expand_tilde_in(raw: &str, home: &str) -> PathBuf {
+    if home.is_empty() {
+        return PathBuf::from(raw);
+    }
+    if raw == "~" {
         return PathBuf::from(home);
     }
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
-    {
+    if let Some(rest) = raw.strip_prefix("~/") {
         return PathBuf::from(home).join(rest);
     }
     PathBuf::from(raw)
@@ -2259,6 +2457,16 @@ fn expand_tilde(raw: &str) -> PathBuf {
 
 fn resolve_lexical_path(base: &Path, raw: &str) -> PathBuf {
     let candidate = expand_tilde(raw.trim());
+    let joined = if candidate.is_absolute() {
+        candidate
+    } else {
+        base.join(candidate)
+    };
+    normalize_lexical(&joined)
+}
+
+fn resolve_lexical_path_in(base: &Path, raw: &str, home: &str) -> PathBuf {
+    let candidate = expand_tilde_in(raw.trim(), home);
     let joined = if candidate.is_absolute() {
         candidate
     } else {
@@ -2290,41 +2498,27 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-async fn canonicalize_nearest_existing(path: &Path) -> Option<PathBuf> {
-    let mut current = path.to_path_buf();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    loop {
-        match tokio::fs::canonicalize(&current).await {
-            Ok(mut canon) => {
-                for seg in tail.into_iter().rev() {
-                    canon.push(seg);
-                }
-                return Some(canon);
-            }
-            Err(_) => {
-                let name = current.file_name()?.to_os_string();
-                tail.push(name);
-                if !current.pop() {
-                    return None;
-                }
-            }
-        }
-    }
+/// Canonical form of the nearest existing ancestor of `path` (symlinks resolved), when the
+/// effector can provide it. See [`Effector::canonicalize_nearest`].
+async fn canonicalize_nearest_existing(effector: &dyn Effector, path: &Path) -> Option<PathBuf> {
+    effector
+        .canonicalize_nearest(&path.to_string_lossy())
+        .await
+        .map(PathBuf::from)
 }
 
-fn metadata_mtime_ns(meta: &std::fs::Metadata) -> u64 {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+/// The I/O error text a missing path used to produce (`ENOENT`).
+fn missing_path_error() -> std::io::Error {
+    std::io::Error::from_raw_os_error(libc::ENOENT)
 }
 
-async fn read_live_fingerprint(path: &Path) -> std::io::Result<(FileFingerprint, Vec<u8>)> {
-    let meta = tokio::fs::metadata(path).await?;
-    let bytes = tokio::fs::read(path).await?;
-    let mtime_ns = metadata_mtime_ns(&meta);
-    Ok((FileFingerprint::from_bytes(&bytes, mtime_ns), bytes))
+async fn read_live_fingerprint(
+    effector: &dyn Effector,
+    path: &Path,
+) -> std::result::Result<(FileFingerprint, Vec<u8>), EffectError> {
+    let file = effector.fs_read(&path.to_string_lossy()).await?;
+    let mtime_ns = mtime_to_u64(file.mtime_ns);
+    Ok((FileFingerprint::from_bytes(&file.bytes, mtime_ns), file.bytes))
 }
 
 const AUTO_FOLD_SYMBOL_PREFIXES: &[&str] = &[
@@ -2766,6 +2960,7 @@ fn unescape_c_quoted(input: &str) -> String {
 }
 
 async fn validate_patch_relpath(
+    effector: &dyn Effector,
     raw_rel: &str,
     effective_cwd: &Path,
     norm_workspace: &Path,
@@ -2803,7 +2998,7 @@ async fn validate_patch_relpath(
         return Err(format!("blocked credential path in patch: '{raw_rel}'"));
     }
 
-    if let Some(canon) = canonicalize_nearest_existing(&joined).await {
+    if let Some(canon) = canonicalize_nearest_existing(effector, &joined).await {
         let canon_str = canon.to_string_lossy();
         if is_sensitive_path_str(&canon_str) {
             return Err(format!("blocked credential path in patch: '{raw_rel}'"));
@@ -2814,46 +3009,31 @@ async fn validate_patch_relpath(
 }
 
 async fn run_git_apply(
+    effector: &dyn Effector,
     cwd: &Path,
     args: &[&str],
     patch_bytes: &[u8],
 ) -> std::result::Result<(), RawToolOutput> {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(cwd);
-    cmd.args(args);
-    cmd.env_clear();
-    if let Some(path) = std::env::var_os("PATH") {
-        cmd.env("PATH", path);
-    }
-    cmd.stdin(Stdio::piped());
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    cmd.kill_on_drop(true);
+    let mut argv = vec!["git".to_string()];
+    argv.extend(args.iter().map(|a| (*a).to_string()));
+    let mut spec = ExecSpec::new(
+        argv,
+        cwd.to_string_lossy().into_owned(),
+        SandboxProfile::HostFull,
+    );
+    spec.stdin = Some(patch_bytes.to_vec());
+    spec.timeout = Duration::from_secs(600);
 
-    let mut child = cmd.spawn().map_err(|err| {
+    let out = effector.exec(spec).await.map_err(|err| {
         RawToolOutput::err(format!("failed to spawn 'git {}': {err}", args.join(" ")))
     })?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(err) = stdin.write_all(patch_bytes).await {
-            return Err(RawToolOutput::err(format!(
-                "failed to write patch to 'git {}': {err}",
-                args.join(" ")
-            )));
-        }
-        let _ = stdin.shutdown().await;
-    }
-
-    let out = child.wait_with_output().await.map_err(|err| {
-        RawToolOutput::err(format!("failed to wait on 'git {}': {err}", args.join(" ")))
-    })?;
-
-    if out.status.success() {
+    if out.exit_code == Some(0) {
         Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let code = out.status.code();
+        let code = out.exit_code;
         let payload = json!({
             "error": "git_apply_failed",
             "command": format!("git {}", args.join(" ")),
@@ -2878,6 +3058,7 @@ fn now_millis() -> u64 {
 mod tests {
     use super::*;
     use agd_core::backend::InMemoryBackend;
+    use tokio::process::Command;
     use agd_core::elision::ElisionConfig;
     use agd_core::policy::{PolicyConfig, Principal};
     use agd_core::redact::SecretRedactor;
@@ -4039,5 +4220,510 @@ mod tests {
             .prehydrate_paths(&candidates, &policy, &principal, TaintLevel::TrustedUser, 8_192)
             .await;
         assert!(third.is_some());
+    }
+}
+
+/// E1b: every tool runs against a recording effector backed by an in-memory file map. The
+/// recording effector performs no host access, so these prove the tools do none either.
+#[cfg(test)]
+mod effector_tests {
+    use super::*;
+    use agd_core::backend::InMemoryBackend;
+    use agd_core::policy::{PolicyConfig, Principal};
+    use agd_proto::effect::{EffectRequest, EffectResponse, FileContent};
+
+    use crate::effector::testing::RecordingEffector;
+
+    fn ctx() -> ToolExecutionContext {
+        ToolExecutionContext {
+            principal: Principal::Continuum,
+            taint: TaintLevel::TrustedUser,
+            sandbox: None,
+            tool_call_id: "tc-eff".to_string(),
+        }
+    }
+
+    fn suite_on(
+        rec: &Arc<RecordingEffector>,
+    ) -> (
+        Arc<BuiltInToolSuite<InMemoryBackend>>,
+        SharedBackend<InMemoryBackend>,
+    ) {
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = BuiltInToolSuite::new("/ws", backend.clone())
+            .with_effector(rec.clone())
+            .with_project_id("proj-test");
+        (Arc::new(suite), backend)
+    }
+
+    fn ops(rec: &RecordingEffector) -> Vec<&'static str> {
+        rec.requests()
+            .iter()
+            .map(|r| match r {
+                EffectRequest::FsStat { .. } => "stat",
+                EffectRequest::FsRead { .. } => "read",
+                EffectRequest::FsWrite { .. } => "write",
+                EffectRequest::Search { .. } => "search",
+                EffectRequest::Exec { .. } => "exec",
+                EffectRequest::Cancel { .. } => "cancel",
+            })
+            .collect()
+    }
+
+    fn exec_ok(stdout: &str) -> EffectResponse {
+        EffectResponse::Exec {
+            exit_code: Some(0),
+            stdout: FileContent::Utf8(stdout.to_string()),
+            stderr: FileContent::Utf8(String::new()),
+            truncated: false,
+            timed_out: false,
+            cancelled: false,
+            pgid: Some(777),
+        }
+    }
+
+    fn argv_of(req: &EffectRequest) -> Vec<String> {
+        match req {
+            EffectRequest::Exec { argv, .. } => argv.clone(),
+            other => panic!("not an exec: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn fs_read_goes_through_effector() {
+        let rec = Arc::new(RecordingEffector::new(&[("/ws/src/lib.rs", "one\ntwo\nthree\n")]));
+        let (suite, backend) = suite_on(&rec);
+
+        let out = suite
+            .execute(TOOL_FS_READ, json!({ "path": "src/lib.rs" }), &ctx())
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.starts_with("1:"), "{}", out.content);
+        assert_eq!(out.taint, TaintLevel::LocalRepo);
+        assert_eq!(ops(&rec), vec!["stat", "read"]);
+        assert!(matches!(
+            &rec.requests()[0],
+            EffectRequest::FsStat { path } if path == "/ws/src/lib.rs"
+        ));
+        assert!(matches!(
+            &rec.requests()[1],
+            EffectRequest::FsRead { path, max_bytes: u64::MAX, if_hash_differs: None }
+                if path == "/ws/src/lib.rs"
+        ));
+        let fact = backend
+            .get(
+                &ShardId::Project("proj-test".to_string()),
+                &keys::observed("src/lib.rs"),
+                &Prop::Json,
+            )
+            .unwrap()
+            .expect("ObservedFile recorded");
+        let observed: ObservedFile = serde_json::from_slice(&fact.value).unwrap();
+        assert_eq!(observed.relpath, "src/lib.rs");
+        assert_eq!(
+            observed.blake3_hex,
+            blake3::hash(b"one\ntwo\nthree\n").to_hex().to_string()
+        );
+
+        // Missing file keeps the original error text.
+        let missing = suite
+            .execute(TOOL_FS_READ, json!({ "path": "nope.rs" }), &ctx())
+            .await
+            .unwrap();
+        assert!(missing.is_error);
+        assert_eq!(
+            missing.content,
+            "failed to stat '/ws/nope.rs': No such file or directory (os error 2)"
+        );
+    }
+
+    #[tokio::test]
+    async fn fs_write_goes_through_effector_with_verify_cmd() {
+        let rec = Arc::new(RecordingEffector::new(&[]));
+        rec.set_exec_handler(|_, _| exec_ok("verify ok\n"));
+        let (suite, _backend) = suite_on(&rec);
+
+        let out = suite
+            .execute(
+                TOOL_FS_WRITE,
+                json!({ "path": "notes/out.txt", "content": "hello\n", "verify_cmd": "cargo check" }),
+                &ctx(),
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.starts_with("created notes/out.txt (6 bytes, 1 lines)"));
+        assert!(out.content.contains("[verify_cmd exit=0]\nverify ok"));
+        assert_eq!(rec.file("/ws/notes/out.txt").as_deref(), Some("hello\n"));
+        assert_eq!(ops(&rec), vec!["stat", "write", "exec"]);
+        let reqs = rec.requests();
+        assert!(matches!(
+            &reqs[1],
+            EffectRequest::FsWrite {
+                path,
+                create_dirs: true,
+                expect: WriteExpectation::Absent,
+                ..
+            } if path == "/ws/notes/out.txt"
+        ));
+        match &reqs[2] {
+            EffectRequest::Exec {
+                argv,
+                cwd,
+                sandbox,
+                sandbox_opts,
+                ..
+            } => {
+                assert_eq!(argv, &["/bin/sh", "-c", "cargo check"]);
+                assert_eq!(cwd, "/ws");
+                assert_eq!(*sandbox, SandboxProfile::HostFull);
+                assert_eq!(sandbox_opts.worktree_dir.as_deref(), Some("/ws"));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // Overwrite: reads the live file and expects its hash at write time.
+        rec.clear_requests();
+        let out = suite
+            .execute(
+                TOOL_FS_WRITE,
+                json!({ "path": "notes/out.txt", "content": "second\n" }),
+                &ctx(),
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(rec.file("/ws/notes/out.txt").as_deref(), Some("second\n"));
+        assert_eq!(ops(&rec), vec!["stat", "read", "write"]);
+        let want = blake3::hash(b"hello\n").to_hex().to_string();
+        assert!(matches!(
+            &rec.requests()[2],
+            EffectRequest::FsWrite { expect: WriteExpectation::Hash(h), create_dirs: true, .. }
+                if h == &want
+        ));
+    }
+
+    #[tokio::test]
+    async fn fs_edit_hashline_goes_through_effector() {
+        let rec = Arc::new(RecordingEffector::new(&[("/ws/a.txt", "one\ntwo\nthree\n")]));
+        let (suite, _backend) = suite_on(&rec);
+
+        let out = suite
+            .execute(
+                TOOL_FS_EDIT_HASHLINE,
+                json!({
+                    "path": "a.txt",
+                    "edits": [{
+                        "start_line": 2,
+                        "start_hash": line_hash("two"),
+                        "replacement": "TWO"
+                    }]
+                }),
+                &ctx(),
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(rec.file("/ws/a.txt").as_deref(), Some("one\nTWO\nthree\n"));
+        assert_eq!(ops(&rec), vec!["read", "write"]);
+        let want = blake3::hash(b"one\ntwo\nthree\n").to_hex().to_string();
+        assert!(matches!(
+            &rec.requests()[1],
+            EffectRequest::FsWrite { expect: WriteExpectation::Hash(h), create_dirs: false, .. }
+                if h == &want
+        ));
+    }
+
+    /// `git apply --check` / `git apply` are emulated at the Exec level: the recording
+    /// effector's exec handler applies a single-hunk patch to its in-memory file map.
+    #[tokio::test]
+    async fn apply_patch_goes_through_effector_exec() {
+        let rec = Arc::new(RecordingEffector::new(&[("/ws/alpha.txt", "one\ntwo\nthree\n")]));
+        rec.set_exec_handler(|req, files| {
+            let EffectRequest::Exec { argv, stdin, .. } = req else {
+                panic!("expected exec");
+            };
+            if argv.last().map(String::as_str) == Some("--check") {
+                return exec_ok("");
+            }
+            let patch = match stdin {
+                Some(FileContent::Utf8(p)) => p.clone(),
+                other => panic!("patch must be sent on stdin, got {other:?}"),
+            };
+            let removed: Vec<&str> = patch
+                .lines()
+                .filter(|l| l.starts_with('-') && !l.starts_with("---"))
+                .map(|l| &l[1..])
+                .collect();
+            let added: Vec<&str> = patch
+                .lines()
+                .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+                .map(|l| &l[1..])
+                .collect();
+            let (bytes, _) = files.get_mut("/ws/alpha.txt").unwrap();
+            let text = String::from_utf8(bytes.clone()).unwrap();
+            *bytes = text
+                .replace(&removed.join("\n"), &added.join("\n"))
+                .into_bytes();
+            exec_ok("")
+        });
+        let (suite, _backend) = suite_on(&rec);
+
+        let patch = "--- a/alpha.txt\n+++ b/alpha.txt\n@@ -1,3 +1,4 @@\n one\n-two\n+two_updated\n+two_extra\n three\n";
+        let out = suite
+            .execute(TOOL_APPLY_PATCH, json!({ "patch": patch }), &ctx())
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.starts_with("applied patch cleanly to 1 file(s): alpha.txt"));
+        assert_eq!(
+            rec.file("/ws/alpha.txt").as_deref(),
+            Some("one\ntwo_updated\ntwo_extra\nthree\n")
+        );
+        assert_eq!(ops(&rec), vec!["read", "exec", "exec", "read"]);
+        let reqs = rec.requests();
+        assert_eq!(argv_of(&reqs[1]), ["git", "apply", "--check"]);
+        assert_eq!(argv_of(&reqs[2]), ["git", "apply"]);
+        for req in &reqs[1..3] {
+            assert!(matches!(
+                req,
+                EffectRequest::Exec { cwd, sandbox: SandboxProfile::HostFull, .. } if cwd == "/ws"
+            ));
+        }
+        assert_eq!(
+            suite.diff_tracker().lock().unwrap().max_edit_count(),
+            Some(("alpha.txt".to_string(), 1))
+        );
+    }
+
+    #[tokio::test]
+    async fn search_code_goes_through_effector() {
+        let rec = Arc::new(RecordingEffector::new(&[
+            ("/ws/src/a.rs", "fn main() {\n    needle_alpha();\n}\n"),
+            ("/ws/src/b.rs", "fn other() {}\n"),
+        ]));
+        let (suite, _backend) = suite_on(&rec);
+
+        let out = suite
+            .execute(TOOL_SEARCH_CODE, json!({ "pattern": "needle_alpha" }), &ctx())
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(out.content, "src/a.rs:2:     needle_alpha();");
+        assert_eq!(ops(&rec), vec!["stat", "search"]);
+        assert!(matches!(
+            &rec.requests()[1],
+            EffectRequest::Search { dir, pattern, max_matches: 100 }
+                if dir == "/ws" && pattern == "needle_alpha"
+        ));
+
+        // A single-file target is stat'ed and read, not searched.
+        rec.clear_requests();
+        let out = suite
+            .execute(
+                TOOL_SEARCH_CODE,
+                json!({ "pattern": "needle", "path": "src/a.rs" }),
+                &ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.content, "src/a.rs:2:     needle_alpha();");
+        assert_eq!(ops(&rec), vec!["stat", "read"]);
+    }
+
+    #[tokio::test]
+    async fn bash_goes_through_effector_and_keeps_receipts() {
+        let rec = Arc::new(RecordingEffector::new(&[("/ws/sub/keep", "")]));
+        rec.set_exec_handler(|_, _| exec_ok("hello\n"));
+        let (suite, backend) = suite_on(&rec);
+        let tool_ctx = ToolExecutionContext {
+            sandbox: Some(SandboxProfile::HostFull),
+            ..ctx()
+        };
+
+        let out = suite
+            .execute(
+                TOOL_BASH,
+                json!({ "command": "echo hello", "cwd": "sub", "timeout_ms": 5000 }),
+                &tool_ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(out.exit_code, Some(0));
+        assert!(out.content.contains("stdout:\nhello"), "{}", out.content);
+        assert_eq!(ops(&rec), vec!["stat", "exec"]);
+        match &rec.requests()[1] {
+            EffectRequest::Exec {
+                argv,
+                cwd,
+                timeout_ms,
+                sandbox,
+                sandbox_opts,
+                ..
+            } => {
+                assert_eq!(argv, &["/bin/sh", "-c", "echo hello"]);
+                assert_eq!(cwd, "/ws/sub");
+                assert_eq!(*timeout_ms, 5000);
+                assert_eq!(*sandbox, SandboxProfile::HostFull);
+                assert_eq!(sandbox_opts.worktree_dir.as_deref(), Some("/ws"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let fact = backend
+            .get(&ShardId::Continuum, &keys::receipt(1), &Prop::Json)
+            .unwrap()
+            .expect("receipt persisted");
+        let receipt: ActionReceipt = serde_json::from_slice(&fact.value).unwrap();
+        assert_eq!(receipt.tool, "bash");
+        assert_eq!(receipt.status, ReceiptStatus::Observed { exit_code: Some(0) });
+
+        // A cwd that does not exist is refused before any command is run.
+        rec.clear_requests();
+        let out = suite
+            .execute(
+                TOOL_BASH,
+                json!({ "command": "true", "cwd": "missing" }),
+                &tool_ctx,
+            )
+            .await
+            .unwrap();
+        assert!(out.is_error);
+        assert!(out.content.starts_with("bash cwd '/ws/missing' does not exist"));
+        assert_eq!(ops(&rec), vec!["stat"]);
+    }
+
+    #[tokio::test]
+    async fn prehydrate_paths_goes_through_effector() {
+        let rec = Arc::new(RecordingEffector::new(&[
+            ("/ws/src/a.rs", "pub fn a() -> i32 { 1 }\n"),
+            ("/ws/.env", "SECRET=1\n"),
+        ]));
+        let (suite, _backend) = suite_on(&rec);
+        let policy = PolicyConfig::default_personal();
+        let principal = Principal::Subagent("explore".to_string());
+        let candidates = vec![
+            "src/a.rs".to_string(),
+            ".env".to_string(),
+            "missing.rs".to_string(),
+        ];
+
+        let out = suite
+            .prehydrate_paths(&candidates, &policy, &principal, TaintLevel::TrustedUser, 8_192)
+            .await
+            .expect("hydrates the readable file");
+        assert!(out.contains("path=\"src/a.rs\""));
+        assert!(!out.contains("SECRET"));
+        // .env is refused before any request; the missing file is only stat'ed.
+        assert_eq!(ops(&rec), vec!["stat", "read", "stat"]);
+        assert!(
+            rec.requests()
+                .iter()
+                .all(|r| !matches!(r, EffectRequest::FsRead { path, .. } if path.contains(".env")))
+        );
+    }
+
+    #[tokio::test]
+    async fn project_id_runs_git_through_effector() {
+        let rec = Arc::new(RecordingEffector::new(&[]));
+        rec.set_exec_handler(|_, _| exec_ok(".git\n"));
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = BuiltInToolSuite::new("/ws", backend).with_effector(rec.clone());
+
+        let id = suite.project_id().await;
+        assert_eq!(id, blake3::hash(b"/ws/.git").to_hex().to_string());
+        assert_eq!(ops(&rec), vec!["exec"]);
+        let reqs = rec.requests();
+        assert_eq!(argv_of(&reqs[0]), ["git", "rev-parse", "--git-common-dir"]);
+        assert!(matches!(&reqs[0], EffectRequest::Exec { cwd, .. } if cwd == "/ws"));
+        // Cached afterwards.
+        assert_eq!(suite.project_id().await, id);
+        assert_eq!(ops(&rec), vec!["exec"]);
+
+        // Not a repository: falls back to hashing the host's workspace root.
+        let rec2 = Arc::new(RecordingEffector::new(&[]));
+        rec2.set_exec_handler(|_, _| EffectResponse::Exec {
+            exit_code: Some(128),
+            stdout: FileContent::Utf8(String::new()),
+            stderr: FileContent::Utf8("fatal: not a git repository".into()),
+            truncated: false,
+            timed_out: false,
+            cancelled: false,
+            pgid: None,
+        });
+        let suite2 = BuiltInToolSuite::new("/ws", SharedBackend::new(InMemoryBackend::new()))
+            .with_effector(rec2);
+        assert_eq!(
+            suite2.project_id().await,
+            blake3::hash(b"/ws").to_hex().to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn tools_without_a_host_return_the_no_client_error() {
+        let rec = Arc::new(RecordingEffector::new(&[("/ws/a.txt", "x\n")]).without_host());
+        let (suite, _backend) = suite_on(&rec);
+        let calls = [
+            (TOOL_FS_READ, json!({ "path": "a.txt" })),
+            (TOOL_FS_WRITE, json!({ "path": "a.txt", "content": "y" })),
+            (
+                TOOL_FS_EDIT_HASHLINE,
+                json!({ "path": "a.txt", "edits": [{ "start_line": 1, "start_hash": "x", "replacement": "y" }] }),
+            ),
+            (
+                TOOL_APPLY_PATCH,
+                json!({ "patch": "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-x\n+y\n" }),
+            ),
+            (TOOL_SEARCH_CODE, json!({ "pattern": "x" })),
+            (TOOL_BASH, json!({ "command": "true" })),
+        ];
+        for (tool, args) in calls {
+            let out = suite.execute(tool, args, &ctx()).await.unwrap();
+            assert!(out.is_error, "{tool} should fail without a host");
+            assert_eq!(
+                out.content, "no client is attached to run tools on your machine",
+                "{tool}"
+            );
+        }
+        let policy = PolicyConfig::default_personal();
+        let hydrated = suite
+            .prehydrate_paths(
+                &["a.txt".to_string()],
+                &policy,
+                &Principal::Continuum,
+                TaintLevel::TrustedUser,
+                8_192,
+            )
+            .await;
+        assert!(hydrated.is_none());
+        assert!(rec.requests().is_empty(), "no effect may be attempted");
+        assert_eq!(rec.file("/ws/a.txt").as_deref(), Some("x\n"));
+    }
+
+    #[tokio::test]
+    async fn switching_host_clears_residual_cache_and_diff_baselines() {
+        let rec = Arc::new(RecordingEffector::new(&[("/ws/a.txt", "one\ntwo\n")]));
+        let (suite, _backend) = suite_on(&rec);
+        let tool_ctx = ctx();
+        let read = || suite.execute(TOOL_FS_READ, json!({ "path": "a.txt" }), &tool_ctx);
+
+        assert!(read().await.unwrap().content.starts_with("1:"));
+        // Same host: the residual cache applies.
+        assert!(
+            read()
+                .await
+                .unwrap()
+                .content
+                .starts_with("[unchanged_residual]")
+        );
+        assert!(!suite.diff_tracker().lock().unwrap().tracked_paths().is_empty());
+
+        let mut other = rec.default_host();
+        other.host_id = "another-machine".to_string();
+        rec.set_host(Some(other));
+        // New host: cache and baselines were reset, so the file is rendered in full again.
+        let again = read().await.unwrap();
+        assert!(again.content.starts_with("1:"), "{}", again.content);
     }
 }

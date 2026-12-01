@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
-use agd_core::policy::is_credential_path;
+use agd_core::policy::{SandboxProfile, is_credential_path};
 use agd_core::schema::AttentionLane;
 pub use agd_effector::{
     SearchMatch, SearchOutput, fallback_walkdir_search, find_executable_in_path, live_search,
@@ -14,6 +14,8 @@ use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Mutex;
+
+use crate::effector::{Effector, EffectorExt, ExecSpec};
 
 /// Unified error type for `agd-runtime::worktree`.
 #[derive(Debug, Error)]
@@ -73,6 +75,72 @@ pub async fn git_common_dir_id(dir: &Path) -> Result<String> {
     let hash = blake3::hash(canonical.as_os_str().as_encoded_bytes());
     Ok(hash.to_hex().to_string())
 }
+/// Lexically removes `.` and resolves `..` without touching the file system.
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !out.has_root() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Like [`git_common_dir_id`], but runs `git` and resolves the directory through `effector`
+/// (the project shard id of the built-in tools). When the effector cannot canonicalize paths the
+/// lexically normalized directory is hashed instead.
+pub async fn git_common_dir_id_via(effector: &dyn Effector, dir: &Path) -> Result<String> {
+    const CMD: &str = "git rev-parse --git-common-dir";
+    let argv = ["git", "rev-parse", "--git-common-dir"]
+        .iter()
+        .map(|a| (*a).to_string())
+        .collect();
+    let spec = ExecSpec::new(
+        argv,
+        dir.to_string_lossy().into_owned(),
+        SandboxProfile::HostFull,
+    );
+    let out = effector.exec(spec).await.map_err(|err| WorktreeError::Git {
+        cmd: CMD.to_string(),
+        stderr: err.to_string(),
+    })?;
+    if out.exit_code != Some(0) {
+        return Err(WorktreeError::Git {
+            cmd: CMD.to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).into_owned();
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return Err(WorktreeError::Git {
+            cmd: CMD.to_string(),
+            stderr: "empty git-common-dir".to_string(),
+        });
+    }
+    let candidate = Path::new(trimmed);
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        dir.join(candidate)
+    };
+    let canonical = match effector
+        .canonicalize_nearest(&resolved.to_string_lossy())
+        .await
+    {
+        Some(canon) => PathBuf::from(canon),
+        None => normalize_path(&resolved),
+    };
+    let hash = blake3::hash(canonical.as_os_str().as_encoded_bytes());
+    Ok(hash.to_hex().to_string())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirtyWorktree {
     pub worker_id: String,

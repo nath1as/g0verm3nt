@@ -87,6 +87,11 @@ Rules:
 - `Exec` reports the process-group id only in its final response. The typed `Host::run` underneath also reports it right after spawn, which the local receipt code uses.
 - Writing to a symlink writes through it and keeps the link; an existing file's mode is preserved.
 
+### As built in E1b, and one addition for E2
+- The trait has two provided methods beyond `host` and `call`: `exec_observed` (reports the process-group id at spawn when the effector is local; a remote effector reports it when the command finishes) and `canonicalize_nearest`.
+- **E2 adds a real operation for the second:** `FsRealpath { path }` → `Realpath { path: Option<String> }`, resolving symlinks on the nearest existing ancestor. The server-side checks that refuse a symlink leading to a credential path must work over a remote effector as well; golem's guard is a second line, not a replacement. `RemoteEffector` implements `canonicalize_nearest` with it. Guard rule: same as `FsStat`.
+- `fs_write` and `fs_edit_hashline` pass `WriteExpectation` (`Absent` or the hash they read), so a file changed underneath them is reported instead of overwritten.
+
 ## 3. Crate `agd-effector` (in `golem/crates/`)
 
 - Depends on `agd-proto`, `tokio`, `libc`, `blake3`, `walkdir`, and whatever `sandbox.rs` already needs. No server crates. The golem dependency gate allows it.

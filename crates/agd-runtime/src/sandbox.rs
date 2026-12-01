@@ -3,6 +3,7 @@
 //! capture) lives in `agd-effector`; this module re-exports it and wraps runs in
 //! `Planned`/`Observed`/`Indeterminate` receipts.
 
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agd_core::schema::{ActionReceipt, ReceiptStatus, TaintLevel};
@@ -16,6 +17,8 @@ pub use agd_effector::{
 };
 pub use agd_proto::effect::SandboxCapabilities;
 use agd_effector::{Host, RunSpec, RunStatus};
+
+use crate::effector::{Effector, LocalEffector};
 
 /// Maximum bytes captured per stream when callers use [`SandboxedRunner::DEFAULT_MAX_OUTPUT_BYTES`].
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
@@ -61,20 +64,37 @@ impl RunRequest {
 }
 
 /// Executes commands under validated sandbox profiles with PGID tracking and durable receipts.
+///
+/// Holds one shared [`Host`] (built once, never per command).
 #[derive(Debug, Clone)]
 pub struct SandboxedRunner {
     pub capabilities: SandboxCapabilities,
+    host: Arc<Host>,
 }
 
 impl SandboxedRunner {
     pub const DEFAULT_MAX_OUTPUT_BYTES: usize = DEFAULT_MAX_OUTPUT_BYTES;
 
     pub fn new(capabilities: SandboxCapabilities) -> Self {
-        Self { capabilities }
+        let host = Arc::new(Host::with_capabilities(".", capabilities.clone()));
+        Self { capabilities, host }
     }
 
     pub fn probe() -> Self {
-        Self::new(probe_sandbox_capabilities())
+        Self::from_host(Arc::new(Host::probe(".")))
+    }
+
+    /// Reuses an existing shared [`Host`] (and its probed capabilities).
+    pub fn from_host(host: Arc<Host>) -> Self {
+        Self {
+            capabilities: host.info().sandbox.clone(),
+            host,
+        }
+    }
+
+    /// The shared host commands run on.
+    pub fn host(&self) -> &Arc<Host> {
+        &self.host
     }
 
     /// Spawns the command in its own PGID, emits a `Planned { pgid }` [`ActionReceipt`]
@@ -98,58 +118,78 @@ impl SandboxedRunner {
         &self,
         req: RunRequest,
         cancel: Option<watch::Receiver<bool>>,
-        mut on_planned: F,
+        on_planned: F,
     ) -> Result<(CommandOutput, ActionReceipt)>
     where
         F: FnMut(ActionReceipt) + Send,
     {
-        let host = Host::with_capabilities(&req.command.cwd, self.capabilities.clone());
-        let timeout = req.timeout;
-        let run = RunSpec {
-            command: req.command,
-            timeout,
-            max_output_bytes: req.max_output_bytes,
-            stdin: req.stdin,
-        };
-
-        // Persist/emit Planned receipt immediately upon spawn, before awaiting any output.
-        let (seq, tool_call_id, principal, tool, target, taint) = (
-            req.receipt_seq,
-            req.tool_call_id,
-            req.principal,
-            req.tool,
-            req.target,
-            req.taint,
-        );
-        let receipt = move |status: ReceiptStatus| ActionReceipt {
-            seq,
-            tool_call_id: tool_call_id.clone(),
-            principal: principal.clone(),
-            tool: tool.clone(),
-            target: target.clone(),
-            taint,
-            status,
-            timestamp_ms: now_millis(),
-        };
-
-        let (output, status) = host
-            .run(run, cancel, |pgid| on_planned(receipt(ReceiptStatus::Planned { pgid })))
-            .await?;
-
-        let final_status = match status {
-            RunStatus::Exited { exit_code } => ReceiptStatus::Observed { exit_code },
-            RunStatus::WaitError(err) => ReceiptStatus::Indeterminate {
-                reason: format!("wait error: {err}"),
-            },
-            RunStatus::TimedOut => ReceiptStatus::Indeterminate {
-                reason: format!("timed out after {} ms", timeout.as_millis()),
-            },
-            RunStatus::Cancelled => ReceiptStatus::Indeterminate {
-                reason: "cancelled".to_string(),
-            },
-        };
-        Ok((output, receipt(final_status)))
+        let effector = LocalEffector::new(Arc::clone(&self.host));
+        run_with_receipt_on(&effector, req, cancel, on_planned).await
     }
+}
+
+/// Runs `req` through `effector` and wraps it in `Planned` / `Observed` / `Indeterminate`
+/// receipts. `on_planned` fires with the `Planned { pgid }` receipt right after spawn when the
+/// effector reports the pgid at spawn ([`LocalEffector`]); other effectors report it when the
+/// command finishes.
+pub async fn run_with_receipt_on<F>(
+    effector: &dyn Effector,
+    req: RunRequest,
+    cancel: Option<watch::Receiver<bool>>,
+    mut on_planned: F,
+) -> Result<(CommandOutput, ActionReceipt)>
+where
+    F: FnMut(ActionReceipt) + Send,
+{
+    let timeout = req.timeout;
+    let run = RunSpec {
+        command: req.command,
+        timeout,
+        max_output_bytes: req.max_output_bytes,
+        stdin: req.stdin,
+    };
+
+    // Persist/emit Planned receipt immediately upon spawn, before awaiting any output.
+    let (seq, tool_call_id, principal, tool, target, taint) = (
+        req.receipt_seq,
+        req.tool_call_id,
+        req.principal,
+        req.tool,
+        req.target,
+        req.taint,
+    );
+    let receipt = move |status: ReceiptStatus| ActionReceipt {
+        seq,
+        tool_call_id: tool_call_id.clone(),
+        principal: principal.clone(),
+        tool: tool.clone(),
+        target: target.clone(),
+        taint,
+        status,
+        timestamp_ms: now_millis(),
+    };
+
+    let (output, status) = effector
+        .exec_observed(
+            run,
+            cancel,
+            Box::new(|pgid| on_planned(receipt(ReceiptStatus::Planned { pgid }))),
+        )
+        .await?;
+
+    let final_status = match status {
+        RunStatus::Exited { exit_code } => ReceiptStatus::Observed { exit_code },
+        RunStatus::WaitError(err) => ReceiptStatus::Indeterminate {
+            reason: format!("wait error: {err}"),
+        },
+        RunStatus::TimedOut => ReceiptStatus::Indeterminate {
+            reason: format!("timed out after {} ms", timeout.as_millis()),
+        },
+        RunStatus::Cancelled => ReceiptStatus::Indeterminate {
+            reason: "cancelled".to_string(),
+        },
+    };
+    Ok((output, receipt(final_status)))
 }
 
 fn now_millis() -> u64 {

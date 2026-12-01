@@ -55,6 +55,7 @@ use crate::ipc::{
 use crate::m5::{ConsolidationConfig, M5ToolSuite, consolidate_on_sleep};
 use crate::mcp::{McpClient, McpConfig, discover_and_verify_any};
 use crate::orchestration_tools::OrchestrationToolSuite;
+use crate::effector::{Effector, EffectorExt, LocalEffector, mtime_to_u64};
 use crate::sandbox::SandboxedRunner;
 use crate::scheduler::{
     ApprovalBroker, ApprovalNotice, IdleAction, IdleRestTracker, IntentionScheduler,
@@ -1823,7 +1824,8 @@ async fn execute_queued_turn(
             .await
     };
 
-    let drift_notices = scan_external_drift_notices(&res.workspace_root, &res.diff_tracker);
+    let drift_notices =
+        scan_external_drift_notices(res.builtin_suite.effector().as_ref(), &res.diff_tracker).await;
     let mut pre_turn_parts = Vec::new();
     if let Some(drift) = drift_notices {
         pre_turn_parts.push(drift);
@@ -2170,7 +2172,11 @@ impl DaemonHost {
             Some(c) => c,
             None => AgdConfig::load_from_path_or_default(cfg.config_path.as_deref())?,
         };
-        let sandbox_runner = Arc::new(SandboxedRunner::probe());
+        // One shared Host (probed once) behind the runner used by m5/orchestration and the
+        // effector used by the built-in tools.
+        let host = Arc::new(agd_effector::Host::probe(&cfg.workspace_root));
+        let sandbox_runner = Arc::new(SandboxedRunner::from_host(Arc::clone(&host)));
+        let effector: Arc<dyn Effector> = Arc::new(LocalEffector::new(host));
         let bwrap_available = sandbox_runner.capabilities.bwrap_available;
         let policy_config =
             load_policy_or_default(cfg.policy_config, cfg.policy_path.as_deref(), bwrap_available)?;
@@ -2233,7 +2239,7 @@ impl DaemonHost {
 
         let builtin_suite = BuiltInToolSuite::new(&cfg.workspace_root, backend.clone())
             .with_diff_tracker(Arc::clone(&shared_diff_tracker))
-            .with_sandbox_runner(Arc::clone(&sandbox_runner));
+            .with_effector(effector);
         builtin_suite.register_into(&mut registry);
 
         let m5_suite = M5ToolSuite::new(&cfg.workspace_root, backend.clone())
@@ -2484,25 +2490,27 @@ fn reconcile_planned_receipts_on_boot<B: ContinuumBackend>(backend: &mut B) -> R
     Ok(reconciled)
 }
 
-fn compute_live_file_fingerprint(path: &Path) -> Option<FileFingerprint> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() {
+async fn compute_live_file_fingerprint(
+    effector: &dyn Effector,
+    path: &Path,
+) -> Option<FileFingerprint> {
+    let path = path.to_string_lossy();
+    let stat = effector.fs_stat(&path).await.ok()?;
+    if !stat.is_file() {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-        .unwrap_or(0);
-    Some(FileFingerprint::from_bytes(&bytes, mtime_ns))
+    let file = effector.fs_read(&path).await.ok()?;
+    Some(FileFingerprint::from_bytes(
+        &file.bytes,
+        mtime_to_u64(file.mtime_ns),
+    ))
 }
 
-fn scan_external_drift_notices(
-    workspace_root: &Path,
+async fn scan_external_drift_notices(
+    effector: &dyn Effector,
     diff_tracker: &Arc<Mutex<TurnDiffTracker>>,
 ) -> Option<String> {
+    let workspace_root = PathBuf::from(effector.host()?.workspace_root);
     let paths = {
         let guard = diff_tracker.lock().unwrap_or_else(|e| e.into_inner());
         guard.tracked_paths()
@@ -2518,7 +2526,7 @@ fn scan_external_drift_notices(
         } else {
             workspace_root.join(candidate)
         };
-        let live_fp = compute_live_file_fingerprint(&resolved);
+        let live_fp = compute_live_file_fingerprint(effector, &resolved).await;
         let drift = {
             let mut guard = diff_tracker.lock().unwrap_or_else(|e| e.into_inner());
             guard.check_external_drift(&rel, live_fp)
@@ -2664,6 +2672,52 @@ mod tests {
         };
         cfg.providers.anthropic.api_key = Some("sk-ant-test-daemon-secret-123456".to_string());
         cfg
+    }
+
+    /// The drift scan reads the tracked files through the effector (async, no direct host
+    /// access) and reports modified / deleted files.
+    #[tokio::test]
+    async fn drift_scan_goes_through_effector() {
+        use crate::effector::testing::RecordingEffector;
+        use agd_proto::effect::EffectRequest;
+
+        let rec = RecordingEffector::new(&[("/ws/a.txt", "one\n"), ("/ws/b.txt", "two\n")]);
+        let tracker = Arc::new(Mutex::new(TurnDiffTracker::new()));
+        {
+            let mut t = tracker.lock().unwrap();
+            for (rel, text) in [("a.txt", "one\n"), ("b.txt", "two\n")] {
+                t.record_baseline(
+                    rel.to_string(),
+                    FileFingerprint::from_bytes(text.as_bytes(), 1),
+                    Some(text.to_string()),
+                );
+            }
+        }
+
+        // Unchanged content: no notice (mtime alone is not drift).
+        assert_eq!(scan_external_drift_notices(&rec, &tracker).await, None);
+        let reqs = rec.requests();
+        assert_eq!(reqs.len(), 4);
+        assert!(matches!(&reqs[0], EffectRequest::FsStat { path } if path == "/ws/a.txt"));
+        assert!(matches!(&reqs[1], EffectRequest::FsRead { path, .. } if path == "/ws/a.txt"));
+        assert!(matches!(&reqs[2], EffectRequest::FsStat { path } if path == "/ws/b.txt"));
+        assert!(matches!(&reqs[3], EffectRequest::FsRead { path, .. } if path == "/ws/b.txt"));
+
+        rec.put("/ws/a.txt", "changed behind our back\n");
+        rec.remove("/ws/b.txt");
+        rec.clear_requests();
+        let notice = scan_external_drift_notices(&rec, &tracker)
+            .await
+            .expect("drift reported");
+        assert!(notice.contains("[external_drift] 'a.txt' was modified externally"));
+        assert!(notice.contains("[external_drift] 'b.txt' was deleted externally"));
+        // b.txt is only stat'ed (it no longer exists).
+        assert_eq!(rec.requests().len(), 3);
+
+        // No host attached: nothing to scan and no effect attempted.
+        let detached = RecordingEffector::new(&[("/ws/a.txt", "x")]).without_host();
+        assert_eq!(scan_external_drift_notices(&detached, &tracker).await, None);
+        assert!(detached.requests().is_empty());
     }
 
     #[test]

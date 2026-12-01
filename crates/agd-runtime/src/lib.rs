@@ -15,6 +15,7 @@ pub mod bench;
 pub mod config;
 pub mod daemon;
 pub mod desktop;
+pub mod effector;
 pub mod engine;
 pub mod hooks;
 pub mod ipc;
