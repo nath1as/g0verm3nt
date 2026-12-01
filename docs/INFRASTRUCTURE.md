@@ -2,6 +2,25 @@
 
 *2026-12-01. Companion to `GOLEM-HOSTED-PLAN.md`. Prices and product limits are from web searches on this date, mostly third-party guides, and from memory where marked; confirm on the vendors' pricing pages before committing money.*
 
+## 0. Decision update (2026-12-01, later the same day)
+
+The owner decided **not to launch on a rented server**. Distributed aeXistence comes first, and the mind will be hosted on scale-to-zero infrastructure once a History can live in object storage. Rework of the daemon is not a constraint.
+
+What this changes in this document:
+
+- Sections 2.3, 2.4 and the node rows of sections 4 and 6 describe the shared-server option. They are kept as the costed alternative, not the plan.
+- The target for the mind is a scale-to-zero container per tenant (Cloudflare Containers fits the daemon as a long-lived process; it bills memory only while awake and CPU by actual use). It needs the aeXistence object-storage backend so the store survives a sleep.
+- Preparatory work proceeds now and is the same under either hosting: protocol v1, golem, the website and accounts, the effector, runtime credentials.
+- Build order in section 7: chunks 5 and 8 (gateway with systemd units, node deployment) are on hold until the hosting target is ready. Chunk 5 keeps only the part that is hosting-independent: token verification and the WebSocket endpoint in front of a daemon.
+
+Estimated cost per tenant per month, for a tenant active 40 hours (estimates; server capacity is unmeasured, prices from third-party guides):
+
+| Hosting | Compute | Notes |
+|---|---|---|
+| Shared server, well filled | About €0.05–0.10 | Cheapest, but you pay for the whole box when it is nearly empty, and you maintain it |
+| Scale-to-zero container | About $0.10–0.15 | $5/month platform base; nothing to maintain; needs the object-storage backend |
+| Functions (Lambda-style) | About $1.20 | Bills wall-clock time spent waiting on the LLM; needs a stateless turn loop as well |
+
 ## 1. Summary
 
 - **Everything except the mind is serverless on Cloudflare**, on the free tier at first: the website, accounts, login for golem, and the proxy in front of the mind.
