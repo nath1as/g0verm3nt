@@ -97,3 +97,25 @@ The folders are on the user's machine in both cases. With a hosted mind, golem s
 
 1. **Default online sources: the popular ones.** The default `skills.toml` ships with a short list of well-known public skill collections. The list is chosen at build time from what is actually popular and maintained then (checked on the web, not from memory), shown to the owner before it ships, and editable by the user. Every install still records source and hash and follows the permission rule of section 3.
 2. **The mind saves skills on its own.** When it has done the same kind of task twice, or finishes something clearly reusable, it writes the skill without being asked, marks it `made by the mind`, and says so in one line (`saved skill release-notes · /skills to review · u to undo`). It never overwrites a skill the user wrote; it saves under a new name or proposes a change as a diff. Mind-made skills unused for 90 days are listed for clean-up, as mind-made agent types are.
+
+## 10. The router: a tiny model that decides who works
+
+*Added 2026-12-01 from the owner's idea of a small "decider" model that routes each request to the right agent type.*
+
+The daemon already has the skeleton: a three-tier turn decider (`crates/agd-core/src/decider.rs`). Tier 1 is rules, free and instant. Tier 2 is an optional small classifier model (`decider.router_model`), called only when the rules are unsure. Today it chooses a model tier (fast, standard, deep), a strategy and a subset of tools; `fast_model` and `deep_model` are unset in the owner's configuration, so in practice every turn goes to one model.
+
+**What the router decides, in one small call:** the agent type (section 4), the model tier, the shortlist of skills (section 3), and whether the request continues an existing thread or opens a new one (`THREADS.md`). It decides *who* works; the worker decides *how*.
+
+**Rules that keep it safe to use:**
+- **Rules first.** The tiny model is asked only when the rules are not confident. Most turns never reach it.
+- **It never blocks.** A deadline of a few hundred milliseconds; on timeout or a malformed answer the rules' choice stands.
+- **Doubt goes up, not down.** Low confidence means the standard type and model, never the cheap one. Sending a hard task to a weak worker costs more than it saves.
+- **Wrong routes correct themselves.** If the chosen worker shows failure signals (tool errors, blocked stops, a failed verify, the user stepping in), the turn is re-run one level up, and the miss is recorded.
+- **It sees little.** The request, the indexes of agent types and skills, and thread names. Not the conversation and not file content.
+
+**Which tiny model.** In order of when each becomes sensible:
+1. A cheap hosted model on the user's own key (the flash tier). Available today through `router_model`; costs a few hundred tokens on the turns that reach it.
+2. A small model on the user's machine, served through golem, for users who run one: free and private.
+3. Our own small classifier, trained on recorded routing decisions and their outcomes. This is the long-term form, and a real differentiator: it gets better with use. It needs the measurements of `AGATHO-METRICS.md` first, and it may be trained only on data whose owner agreed (the owner's own use to begin with).
+
+**Measured, like everything else.** `/agatho` gains per route: how often each agent type and model tier was chosen, by rules or by the model; cost and outcome per route; escalations (misses). Routing is switched on for real work only together with the experiment of `AGATHO-METRICS.md` section 6, with routing on and off as two arms, because this is the lever most able to lower quality while lowering cost.
