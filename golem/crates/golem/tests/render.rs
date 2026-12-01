@@ -594,3 +594,193 @@ fn a_2000_item_transcript_renders_responsively_at_120x40() {
     let _ = r.screen(100, 30);
     assert!(t2.elapsed().as_secs_f64() < 10.0);
 }
+
+// ------------------------------------------------------------------------------ Ctrl-L
+
+/// Rows of the rendered screen above the input box's top border: the transcript area.
+fn transcript_rows(screen: &str) -> Vec<String> {
+    let rows: Vec<&str> = screen.lines().collect();
+    let top = rows
+        .iter()
+        .position(|l| l.trim_start().starts_with('┌') || l.trim_start().starts_with('╭'))
+        .expect("input box border");
+    rows[..top]
+        .iter()
+        .map(|l| l.trim_end().to_string())
+        .collect()
+}
+
+fn blank_area(screen: &str) -> bool {
+    // The activity line (spinner) sits below the transcript and is not part of it.
+    transcript_rows(screen)
+        .iter()
+        .all(|l| l.is_empty() || l.contains('…'))
+}
+
+fn cleared_rig() -> Rig {
+    let mut r = Rig::new();
+    r.app.apply_status(&status(true), r.now);
+    for i in 0..4 {
+        r.event(i * 4 + 1, user_message(&format!("old question {i}")));
+        r.event(i * 4 + 2, text(&format!("old answer {i}")));
+        r.event(i * 4 + 3, finished());
+    }
+    r.screen(100, 30);
+    r
+}
+
+#[test]
+fn ctrl_l_clears_the_view_new_output_starts_at_the_top_and_history_is_still_there() {
+    let mut r = cleared_rig();
+    let before = r.screen(100, 30);
+    assert!(before.contains("old answer 3"));
+    r.keys("draft");
+    let items_before = r.app.transcript.entries.len();
+    let acts = r.press(ctrl('l'));
+    assert!(acts.is_empty(), "no request for the daemon");
+    assert_eq!(r.app.transcript.entries.len(), items_before);
+    let s = r.screen(100, 30);
+    assert!(blank_area(&s), "area is blank:\n{s}");
+    assert!(s.contains("draft"), "input box intact:\n{s}");
+    assert!(s.contains("INSERT"), "status line intact:\n{s}");
+    assert!(!s.contains("new line"), "no unseen indicator:\n{s}");
+    assert!(!s.contains("Welcome") && !s.contains("welcome"));
+
+    // New output starts at the top and grows downward.
+    r.event(100, user_message("fresh question"));
+    r.event(101, text("fresh answer"));
+    let s = r.screen(100, 30);
+    let rows = transcript_rows(&s);
+    assert!(rows[0].contains("> fresh question"), "{s}");
+    assert!(rows.iter().any(|l| l.contains("fresh answer")), "{s}");
+    assert!(!s.contains("old answer"), "{s}");
+    assert!(!s.contains("new line"), "{s}");
+
+    // k reveals what was there before; G returns to the cleared view.
+    r.esc();
+    r.press(ctrl('u'));
+    let s = r.screen(100, 30);
+    assert!(s.contains("old answer 3"), "{s}");
+    assert!(
+        !s.contains("new line"),
+        "nothing new arrived while scrolled up:\n{s}"
+    );
+    r.keys("G");
+    let s = r.screen(100, 30);
+    assert!(!s.contains("old answer"), "{s}");
+    assert!(transcript_rows(&s)[0].contains("> fresh question"), "{s}");
+    assert!(!s.contains("new line"));
+    // gg and then scrolling back down past the clear point also return to it.
+    r.keys("gg");
+    assert!(r.screen(100, 30).contains("old question 0"));
+    r.press(ctrl('d'));
+    r.keys("G");
+
+    // Output past the area resumes bottom-following.
+    r.event(102, finished());
+    for i in 0..40 {
+        r.event(200 + i, user_message(&format!("filler {i}")));
+        r.event(300 + i, finished());
+    }
+    let s = r.screen(100, 30);
+    assert!(s.contains("filler 39"), "{s}");
+    assert!(!s.contains("old answer"), "{s}");
+    assert!(r.app.follow);
+}
+
+#[test]
+fn ctrl_l_again_clears_at_the_new_end_and_works_in_normal_mode() {
+    let mut r = cleared_rig();
+    r.press(ctrl('l'));
+    r.event(100, user_message("second batch"));
+    r.event(101, finished());
+    let s = r.screen(100, 30);
+    assert!(s.contains("second batch"), "{s}");
+    r.esc();
+    r.press(ctrl('l'));
+    let s = r.screen(100, 30);
+    assert!(blank_area(&s), "{s}");
+    assert!(s.contains("NORMAL"));
+    r.press(ctrl('u'));
+    let s = r.screen(100, 30);
+    assert!(s.contains("second batch"), "{s}");
+}
+
+#[test]
+fn a_resize_keeps_the_clear_point_on_the_same_boundary() {
+    let mut r = Rig::new();
+    r.app.apply_status(&status(true), r.now);
+    for i in 0..6 {
+        r.event(
+            i * 4 + 1,
+            user_message(&format!("question {i} {}", "long words here ".repeat(8))),
+        );
+        r.event(
+            i * 4 + 2,
+            text(&format!("old answer {i} {}", "more words ".repeat(20))),
+        );
+        r.event(i * 4 + 3, finished());
+    }
+    r.screen(100, 30);
+    r.press(ctrl('l'));
+    assert!(blank_area(&r.screen(100, 30)));
+    let s = r.screen(60, 30);
+    assert!(blank_area(&s), "a resize reveals nothing old:\n{s}");
+    r.event(100, user_message("after the resize"));
+    let s = r.screen(60, 30);
+    assert!(transcript_rows(&s)[0].contains("> after the resize"), "{s}");
+    let s = r.screen(100, 30);
+    assert!(transcript_rows(&s)[0].contains("> after the resize"), "{s}");
+    assert!(!s.contains("old answer"));
+}
+
+#[test]
+fn a_clear_with_a_reply_streaming_survives_a_resize() {
+    let mut r = cleared_rig();
+    r.event(100, user_message("q"));
+    r.event(101, text(&format!("streaming {}", "words ".repeat(40))));
+    r.screen(100, 30);
+    r.press(ctrl('l'));
+    assert!(blank_area(&r.screen(100, 30)));
+    let s = r.screen(60, 30);
+    assert!(blank_area(&s), "{s}");
+    r.event(102, text(" tail"));
+    r.event(103, finished());
+    let s = r.screen(60, 30);
+    assert!(!s.contains("old answer"), "{s}");
+    assert!(!s.contains("streaming"), "{s}");
+}
+
+#[test]
+fn a_snapshot_reload_keeps_the_clear_point_while_its_item_exists() {
+    let mut r = cleared_rig();
+    let items = r.app.transcript.daemon_items();
+    let snap = |items: Vec<T>| agd_proto::StreamSnapshotData {
+        committed_lines: vec![],
+        provisional_buffer: String::new(),
+        status: status(true),
+        latest_event_id: Some(1),
+        transcript: items,
+        partial_text: None,
+        partial_reasoning: None,
+    };
+    r.press(ctrl('l'));
+    r.app.load_snapshot(&snap(items.clone()), r.now);
+    let s = r.screen(100, 30);
+    assert!(blank_area(&s), "reload keeps the clear point:\n{s}");
+    r.esc();
+    r.press(ctrl('u'));
+    assert!(r.screen(100, 30).contains("old answer 3"));
+    // With more items after the point, they show from the top.
+    let mut more = items.clone();
+    more.push(T::Assistant {
+        text: "later reply".into(),
+    });
+    r.app.load_snapshot(&snap(more), r.now);
+    let s = r.screen(100, 30);
+    assert!(transcript_rows(&s)[0].contains("later reply"), "{s}");
+    // The point's item is gone: the ordinary bottom-following view.
+    r.app.load_snapshot(&snap(items[..2].to_vec()), r.now);
+    let s = r.screen(100, 30);
+    assert!(s.contains("old answer 0"), "{s}");
+}

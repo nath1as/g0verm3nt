@@ -206,6 +206,9 @@ pub struct ViewGeom {
     pub height: usize,
     pub total: usize,
     pub view_h: usize,
+    /// Top of the transcript area's bottom view when it is anchored below the ordinary bottom:
+    /// the clear point, while less than a screenful follows it (0 when the view is not cleared).
+    pub floor: usize,
 }
 
 #[derive(Debug)]
@@ -315,6 +318,7 @@ impl App {
                 height: 24,
                 total: 0,
                 view_h: 16,
+                floor: 0,
             },
             top_entry: 0,
             now,
@@ -749,8 +753,13 @@ impl App {
 
     // ------------------------------------------------------------------ scrolling
 
+    /// The top line of the bottom view: the last screenful, or the clear point while less than
+    /// a screenful of output follows it.
     fn max_top(&self) -> usize {
-        self.geom.total.saturating_sub(self.geom.view_h)
+        self.geom
+            .total
+            .saturating_sub(self.geom.view_h)
+            .max(self.geom.floor.min(self.geom.total))
     }
 
     fn current_top(&self) -> usize {
@@ -835,6 +844,16 @@ impl App {
             Mode::Command | Mode::Search => self.line_key(key, ev),
             Mode::Secret => Vec::new(),
         }
+    }
+
+    /// Ctrl-L: scroll everything so far off the top of the view. Nothing is deleted or sent.
+    fn clear_view(&mut self) {
+        if self.menu_open() {
+            self.menu_dismissed = true;
+        }
+        self.transcript.clear_view();
+        self.follow = true;
+        self.seen_bottom = self.geom.total;
     }
 
     fn ctrl_c_quit(&mut self, armed: bool) -> Vec<Action> {
@@ -992,6 +1011,7 @@ impl App {
                 self.input.delete_forward();
                 self.input_changed();
             }
+            Act::ClearView => self.clear_view(),
             Act::Help => {
                 if self.input.is_empty() {
                     self.open_help();
@@ -1291,6 +1311,7 @@ impl App {
                 self.follow = true;
                 self.top = self.max_top();
             }
+            Act::ClearView => self.clear_view(),
             Act::PrevItem => {
                 self.transcript.select_prev();
                 self.reveal = Some(Reveal::Selected);

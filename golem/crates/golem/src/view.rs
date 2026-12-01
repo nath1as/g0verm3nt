@@ -522,13 +522,21 @@ fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         let lines = welcome_lines(app, theme);
         app.geom.total = lines.len();
         app.geom.view_h = view_h;
+        app.geom.floor = 0;
         f.render_widget(Paragraph::new(lines), area);
         return;
     }
     let layout = app.transcript.layout(width, theme);
     let extra = pending_start_lines(app, width, theme, layout.total > 0);
     let total = layout.total + extra.len();
-    let max_top = total.saturating_sub(view_h);
+    // The bottom view: the last screenful, or the clear point while less than a screenful
+    // follows it (a cleared terminal fills from the top).
+    let floor = app
+        .transcript
+        .clear_pos(&layout, width)
+        .unwrap_or(0)
+        .min(total);
+    let max_top = total.saturating_sub(view_h).max(floor);
 
     // Bring a selected item or a search hit into view.
     if let Some(reveal) = app.reveal.take() {
@@ -585,6 +593,7 @@ fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     }
     app.geom.total = total;
     app.geom.view_h = view_h;
+    app.geom.floor = floor;
     app.top_entry = layout
         .starts
         .partition_point(|&s| s <= top)

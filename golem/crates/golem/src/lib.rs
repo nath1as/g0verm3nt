@@ -1646,6 +1646,42 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn ctrl_l_clears_the_view_and_sends_no_frame() {
+        let (client, sent) = subscribed_client(vec![subscribed(1, None)]).await;
+        let (key_tx, mut key_rx) = mpsc::unbounded_channel::<Event>();
+        key_tx
+            .send(Event::Key(KeyEvent::new(
+                KeyCode::Char('l'),
+                KeyModifiers::CONTROL,
+            )))
+            .unwrap();
+        let mut app = app_with_caps();
+        app.transcript
+            .push_local(vec!["old output one".into(), "old output two".into()]);
+        let mut last_seen = None;
+        let mut io = CaptureIo::default();
+        let ran = tokio::time::timeout(
+            Duration::from_secs(2),
+            session_loop(
+                client,
+                || async { Err::<Client<ScriptTransport>, _>(ClientError::ConnectionClosed) },
+                &mut app,
+                &mut last_seen,
+                &mut key_rx,
+                &mut io,
+                &mut None,
+            ),
+        )
+        .await;
+        assert!(ran.is_err());
+        assert_eq!(sent.lock().unwrap().len(), 1, "only the subscribe");
+        assert_eq!(app.transcript.entries.len(), 1, "nothing deleted");
+        assert!(app.transcript.clear.is_some());
+        let last = io.frames.last().expect("a frame was drawn");
+        assert!(!last.contains("old output"), "the view is cleared:\n{last}");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_typed_prompt_is_sent_and_shown_once_reconciled_with_the_user_message_event() {
         // The scripted daemon echoes the prompt as a UserMessage event after the submit ack.
         let (client, sent) = subscribed_client(vec![

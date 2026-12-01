@@ -1344,3 +1344,79 @@ fn overlay_keys_scroll_and_close_and_do_not_leak_to_the_input() {
     );
     r.keys("q");
 }
+
+// ------------------------------------------------------------------------------ Ctrl-L
+
+#[test]
+fn ctrl_l_clears_the_view_in_insert_and_normal_and_is_ignored_elsewhere() {
+    // (name, setup, whether the view is cleared, input text afterwards)
+    type Setup = fn(&mut Rig);
+    let cases: Vec<(&str, Setup, bool)> = vec![
+        ("insert", |r| drop(r.keys("i")), true),
+        ("normal", |_| {}, true),
+        (
+            "insert with the command menu open",
+            |r| {
+                r.keys("i");
+                r.keys("/");
+                assert!(r.app.menu_open());
+            },
+            true,
+        ),
+        (
+            "help overlay",
+            |r| r.app.overlay = Some(Overlay::Help),
+            false,
+        ),
+        ("command line", |r| drop(r.keys(":")), false),
+        ("search line", |r| drop(r.keys("/")), false),
+        (
+            "masked secret entry",
+            |r| {
+                r.app
+                    .apply_effect(golem::commands::UiEffect::BeginSecretEntry("p".into()))
+            },
+            false,
+        ),
+    ];
+    for (name, setup, cleared) in cases {
+        let mut r = long_rig();
+        setup(&mut r);
+        let mode = r.app.current_mode();
+        let input = r.app.input.text().to_string();
+        let cmd = r.app.cmdline.text().to_string();
+        let items = r.app.transcript.entries.len();
+        let acts = r.press(ctrl('l'));
+        assert!(acts.is_empty(), "{name}: no daemon request");
+        assert_eq!(r.app.transcript.clear.is_some(), cleared, "{name}");
+        assert_eq!(r.app.current_mode(), mode, "{name}");
+        assert_eq!(r.app.input.text(), input, "{name}: input untouched");
+        assert_eq!(r.app.cmdline.text(), cmd, "{name}: line untouched");
+        assert_eq!(r.app.transcript.entries.len(), items, "{name}");
+        if name.contains("menu") {
+            assert!(!r.app.menu_open(), "{name}: the menu is closed first");
+        }
+        if cleared {
+            let anchor = r.app.transcript.clear.unwrap();
+            assert_eq!(anchor.item, items, "{name}: at the end");
+        }
+    }
+}
+
+#[test]
+fn ctrl_l_leaves_selection_search_and_history_alone() {
+    let mut r = long_rig();
+    r.keys("{");
+    r.keys("/answer number 3");
+    r.code(KeyCode::Enter);
+    let selected = r.app.transcript.selected;
+    let search = r.app.search.as_ref().map(|s| (s.query.clone(), s.cur));
+    assert!(selected.is_some() && search.is_some());
+    r.press(ctrl('l'));
+    assert_eq!(r.app.transcript.selected, selected);
+    assert_eq!(
+        r.app.search.as_ref().map(|s| (s.query.clone(), s.cur)),
+        search
+    );
+    assert!(r.app.history().is_empty());
+}

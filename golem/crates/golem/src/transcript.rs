@@ -172,9 +172,22 @@ pub struct Layout {
     pub live_start: usize,
 }
 
+/// Where Ctrl-L cleared the view: the boundary `line` lines below the start of entry `item`
+/// (`item == entries.len()` means "at the end", where the next item will land). Lines above the
+/// boundary are scrolled off; nothing is deleted. `width` is the wrap width `line` was measured
+/// at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClearAnchor {
+    pub item: usize,
+    pub line: usize,
+    pub width: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Transcript {
     pub entries: Vec<Entry>,
+    /// The clear point, if the view was cleared.
+    pub clear: Option<ClearAnchor>,
     next_version: u64,
     pub live: Live,
     live_cache: Option<LiveCache>,
@@ -202,6 +215,12 @@ impl Transcript {
             let excess = self.entries.len() - MAX_TRANSCRIPT_ITEMS;
             self.entries.drain(..excess);
             self.selected = self.selected.and_then(|s| s.checked_sub(excess));
+            // The item the clear point hangs on was dropped: back to the ordinary view.
+            self.clear = self.clear.and_then(|a| {
+                a.item
+                    .checked_sub(excess)
+                    .map(|item| ClearAnchor { item, ..a })
+            });
         }
     }
 
@@ -223,6 +242,7 @@ impl Transcript {
         partial_text: Option<&str>,
         partial_reasoning: Option<&str>,
     ) {
+        let clear = self.clear;
         self.reset();
         let from = items.len().saturating_sub(MAX_TRANSCRIPT_ITEMS);
         for item in &items[from..] {
@@ -230,6 +250,8 @@ impl Transcript {
         }
         self.live.text = partial_text.unwrap_or_default().to_string();
         self.live.reasoning = partial_reasoning.unwrap_or_default().to_string();
+        // Keep the clear point while the item it hangs on (or the end) is still there.
+        self.clear = clear.filter(|a| a.item <= self.entries.len());
     }
 
     /// Fallback for a daemon without `transcript.v1`: the pre-rendered lines as plain notices.
@@ -241,11 +263,60 @@ impl Transcript {
         self.live.text = provisional.to_string();
     }
 
+    /// Clear the view (Ctrl-L): the boundary goes to the current end of the transcript, so the
+    /// next output starts at the top of the area.
+    pub fn clear_view(&mut self) {
+        if self.is_empty() {
+            return;
+        }
+        let (width, line) = match &self.live_cache {
+            Some(c) if !self.live.text.is_empty() || !self.live.reasoning.is_empty() => {
+                (c.width, c.lines.len())
+            }
+            _ => (0, 0),
+        };
+        self.clear = Some(ClearAnchor {
+            item: self.entries.len(),
+            line,
+            width,
+        });
+    }
+
+    /// The clear point as a line in `layout`, re-attached to the same item boundary when the
+    /// wrap width changed. `None` when the view was not cleared.
+    pub fn clear_pos(&mut self, layout: &Layout, width: usize) -> Option<usize> {
+        let mut a = self.clear?;
+        let n = self.entries.len();
+        let base = layout
+            .starts
+            .get(a.item)
+            .copied()
+            .unwrap_or(layout.live_start);
+        if a.width != width && a.line > 0 {
+            // Re-wrapping changed what an offset means: the boundary stays at the end of what
+            // existed at the item, not at a raw line number.
+            let end = if a.item < n {
+                layout
+                    .starts
+                    .get(a.item + 1)
+                    .copied()
+                    .unwrap_or(layout.live_start)
+            } else {
+                layout.total
+            };
+            a.line = end.saturating_sub(base);
+        }
+        a.width = width;
+        self.clear = Some(a);
+        Some((base + a.line).min(layout.total))
+    }
+
     fn reset(&mut self) {
         self.entries.clear();
         self.live = Live::default();
         self.live_cache = None;
         self.selected = None;
+        self.clear = None;
     }
 
     /// The daemon's items as this view holds them (for comparing with a snapshot).

@@ -18,13 +18,13 @@
   │   Esc                      close the menu, otherwise NORMAL mode                             │
   │   Ctrl-C                   clear the input; on an empty input press twice to quit            │
   │   Ctrl-D                   quit (on an empty input)                                          │
+  │   Ctrl-L                   clear the view (history stays; scroll up to see it)               │
   │   ?                        help (on an empty input)                                          │
   │   /                        command menu (as the first character)                             │
   │   Paste                    inserted as text, newlines included; never sent by the paste      │
   │                                                                                              │
-  │ NORMAL (the keyboard drives the transcript)                                                  │
-╭─│   j / Down                 scroll a line down                                                │─╮
-│ │   k / Up                   scroll a line up                                                  │ │
-╰─│   Ctrl-D                   half a page down                                                  │─╯
+╭─│ NORMAL (the keyboard drives the transcript)                                                  │─╮
+│ │   j / Down                 scroll a line down                                                │ │
+╰─│   k / Up                   scroll a line up                                                  │─╯
  I╰ q close · j/k scroll ────────────────────────────────────────────────────────────────────────╯l
  ? shortcuts · / commands · esc normal mode
