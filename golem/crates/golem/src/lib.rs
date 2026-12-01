@@ -369,7 +369,12 @@ impl LoopIo for TermIo {
         term::suspend()?;
         // The shell drew over the screen: forget what we think is on it and the cursor shape.
         self.cursor_mode = None;
-        self.terminal.clear()?;
+        // Not `Terminal::clear()`: it asks the terminal for the cursor position and waits for the
+        // reply on stdin, which the key reader consumes, so it times out. `resize` clears the
+        // viewport and the back buffer without asking, and also picks up a window that changed
+        // size while golem was stopped.
+        let (width, height) = crossterm::terminal::size()?;
+        self.terminal.resize(Rect::new(0, 0, width, height))?;
         Ok(())
     }
 }
