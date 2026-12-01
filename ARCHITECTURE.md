@@ -48,7 +48,7 @@ agathodaemon/
 └── crates/
     ├── agd-aex/                    # Sole synchronous `aexistence` (`cnt` -> `aex`) adapter:
     │                               #   Store<StdDir>, LRU ShardPool (tracking 6–8 + 3S FDs),
-    │                               #   re-applying set_similar/set_compressed/enable_mapping
+    │                               #   pre-first-write set_similar/set_compressed/enable_mapping
     │                               #   on open/post-first-write, ContinuumHistories
     ├── agd-core/                   # Pure, zero-IO domain crate:
     │                               #   Shard schemas, Focus locks, TaintLevel provenance,
@@ -83,7 +83,7 @@ agathodaemon/
 
 ## 4. Continuum Data Model over `aexistence`
 
-All Histories live in one `Store<StdDir>` (default `~/.local/share/agathodaemon/store/`). Because an open `FileTrace` holds **`6–8 + 3S` OS file descriptors** (`S` = sealed-segment count), `agd-aex` owns an explicit **LRU `ShardPool`** that drops idle handles when refcounts reach zero and re-applies `set_similar` / `set_compressed` / `enable_mapping` on every open/re-open (since `cnt-trace` currently keeps those flags in memory, not in `MANIFEST`).
+All Histories live in one `Store<StdDir>` (default `~/.local/share/agathodaemon/store/`). Because an open `FileTrace` holds **`6–8 + 3S` OS file descriptors** (`S` = sealed-segment count), `agd-aex` owns an explicit **LRU `ShardPool`** that drops idle handles when refcounts reach zero and sets `set_similar` / `set_compressed` / `enable_mapping` once on the empty `Stored` before a History's first write (persisted in `MANIFEST` v7; reopen only back-fills Histories made under the older per-open scheme).
 
 ### 4.1 Shard Topology
 
@@ -232,7 +232,7 @@ Highly customizable rule chain evaluated in `agd-core` top-to-bottom per `(princ
 
 | Milestone | Scope | Gate / Proof |
 |---|---|---|
-| **M0 — Workspace & `agd-aex`** | 5-crate Cargo workspace scaffold, `agd-aex` `Store<StdDir>` + LRU `ShardPool` (re-applying `set_similar`/`set_compressed`/`enable_mapping`), `continuum` + lightweight `project:<repo_id>` + `agent:<id>`. | Unit + crash/restart + FD-bound tests pass against local `aeXistence`. |
+| **M0 — Workspace & `agd-aex`** | 5-crate Cargo workspace scaffold, `agd-aex` `Store<StdDir>` + LRU `ShardPool` (setting `set_similar`/`set_compressed`/`enable_mapping` before the first write), `continuum` + lightweight `project:<repo_id>` + `agent:<id>`. | Unit + crash/restart + FD-bound tests pass against local `aeXistence`. |
 | **M1 — Materializer, Core Providers & Hook Runner** | `agd-core` Wire State Machine + Tier 0/1/2 Materializer (epoch-immutable Tier 2, rolling BP 3, 3-trigger rebase, deterministic elision, reasoning-block handling, `TurnDiff` drift checks); `AnthropicDialect` + `ChatCompletionsDialect` (Local + Synthetic); 4 core tools (`bash`, `hashline`/`apply_patch`, `rg`, continuum tools); generic hook runner (`Wake`, `PreTurn`, `Stop` vs `PostYield`, `Sleep`, synchronized JSONL mirror) + lock-free `agd infer --no-hooks`. | End-to-end headless turn + hook chain passing with verified `cache_read` hits, zero BP 3 busting across turns, and zero HTTP 400s on `steer`/crash/blocked `Stop`. |
 | **M2 — Empirical A/B/C Benchmark (Early!)** | Headless evaluation harness comparing **(A)** linear transcript vs. **(B)** naive `Present` vs. **(C)** Cache-Aware `Present` on multi-file coding + long-horizon continuity tasks. | Measured whole-run billed USD, KV cache hit %, latency, and solve rate validate `Resolve` before building heavier surfaces. |
 | **M3 — Daemon, Protected Kernel, Remaining Providers & TUI** | `agathodaemond` (`daemon.lock`, `SO_PEERCRED`, `PR_SET_CHILD_SUBREAPER`, receipts), `policy.toml` + scoped `TaintLevel` + `/clean` + 3-tier secret redactor + fail-closed `bwrap`/Landlock, `OpenAiResponsesDialect` + `GeminiDialect`, and `ratatui` TUI (`Now`/`Next`/`Ambient`, `steer`/`followUp`). | Daily-driver TUI + daemon surviving `SIGKILL` recovery with clean policy enforcement and zero hash-corrupting redaction false positives. |

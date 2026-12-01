@@ -11,8 +11,9 @@
 //! - Maps [`ShardId`] deterministically to 32-byte [`aex::HistoryId`] inside one `Store<StdDir>`.
 //! - Bounds open file descriptors (`6–8 + 3S` FDs per open `FileTrace`) via an LRU [`ShardPool`]
 //!   that keeps `ShardId::Continuum` resident and evicts idle child shards cleanly.
-//! - Applies `set_similar` (`text`, `summary`), `set_compressed` (`json`, `raw`), and
-//!   `enable_mapping()` on every open/reopen and immediately after entry 1 creates `FileTrace`.
+//! - Sets `set_similar` (`text`, `summary`), `set_compressed` (`json`, `raw`), and
+//!   `enable_mapping()` on the empty `Stored` before the first write; `aex` persists them in
+//!   `MANIFEST` v7, so reopen only back-fills Histories created under the older per-open scheme.
 //! - Stores shard mounts both as native `aexistence` `LINK` facts (`Present::link_at`) under
 //!   `mounts/<name>/` and structured [`MountRecord`] metadata so composed views and Focus locks
 //!   stay synchronized across restarts.
@@ -36,10 +37,10 @@ use aex_core::{
     Cut, Error as AexError, Expr, FactIn, HistoryId, Order, PropSet, Region, Trace, TraceRead,
     ValueState,
 };
-use aex_trace::file::{Durability, FileTrace};
+use aex_trace::file::Durability;
 use aex_trace::io::Dir;
 use aex_trace::io::std::StdDir;
-use aex_trace::store::{Shelf, Store, Stored};
+use aex_trace::store::{Store, Stored};
 use agd_core::backend::{
     ContinuumBackend, FactStanding, MountRecord, RecallHit, StoredFact, compute_minhash_sketch,
     score_recall_candidate_with_mismatch,
@@ -244,19 +245,40 @@ impl From<PersistedMountMeta> for MountRecord {
     }
 }
 
-/// Apply `agathodaemon` storage policies (`set_similar`, `set_compressed`, `enable_mapping`)
-/// whenever a `FileTrace` is initialized or reopened by [`ShardPool`].
-fn configure_file_trace(ft: &mut FileTrace<<StdDir as Shelf>::Sub>, sync_on_write: bool) {
-    ft.set_similar(b"text", true);
-    ft.set_similar(b"summary", true);
-    ft.set_compressed(b"json", true);
-    ft.set_compressed(b"raw", true);
-    ft.set_durability(if sync_on_write {
+/// Apply `agathodaemon` storage policies to a freshly opened writer.
+///
+/// Options set on an empty `Stored` are queued and applied when its files are created, i.e. before
+/// the first write, and persist in `MANIFEST` (v7) across reopen. For a History that already has
+/// files (possibly created under the old per-open scheme) each option is applied only when it is
+/// not already in effect, so a modern reopen writes nothing. Durability follows the runtime
+/// config and is set on every open.
+fn configure_stored(stored: &mut Stored<StdDir>, sync_on_write: bool) {
+    let (similar, compressed, mapped) = match stored.trace() {
+        Some(ft) => (
+            ft.similar().clone(),
+            ft.compressed().clone(),
+            ft.mapping_enabled(),
+        ),
+        None => Default::default(),
+    };
+    for prop in [&b"text"[..], b"summary"] {
+        if !similar.contains(prop) {
+            stored.set_similar(prop, true);
+        }
+    }
+    for prop in [&b"json"[..], b"raw"] {
+        if !compressed.contains(prop) {
+            stored.set_compressed(prop, true);
+        }
+    }
+    stored.set_durability(if sync_on_write {
         Durability::EveryChange
     } else {
         Durability::Os
     });
-    let _ = ft.enable_mapping();
+    if !mapped {
+        let _ = stored.enable_mapping();
+    }
 }
 
 struct PooledShard {
@@ -355,9 +377,7 @@ impl ShardPool {
         self.evict_one_if_needed();
         let mut stored = retry_transient_lock(|| self.store.writer(hid, Some(WRITER_HOLDER_NAME)))
             .map_err(|e| map_aex_err(&format!("Store::writer({})", shard.slug()), e))?;
-        if let Some(ft) = stored.trace_mut() {
-            configure_file_trace(ft, self.config.sync_on_write);
-        }
+        configure_stored(&mut stored, self.config.sync_on_write);
         let present = Present::open(stored)
             .map_err(|e| map_aex_err(&format!("Present::open({})", shard.slug()), e))?;
         self.tick = self.tick.saturating_add(1);
@@ -513,7 +533,6 @@ impl AexBackend {
         let key = shard_index_key(shard);
         let slug = shard.slug();
         let present = pool.get_or_open_mut(&ShardId::Continuum)?;
-        let was_empty = present.trace().trace().is_none();
         retry_transient_lock(|| {
             present.arise_in_place(&[FactIn {
                 key: key.as_bytes(),
@@ -522,7 +541,7 @@ impl AexBackend {
             }])
         })
         .map_err(|e| map_aex_err("Present::arise_in_place(shard_index)", e))?;
-        Self::finish_write(present, was_empty, sync_on_write)?;
+        Self::finish_write(present, sync_on_write)?;
         pool.known_shards.insert(ShardId::Continuum);
         pool.known_shards.insert(shard.clone());
         Ok(())
@@ -642,7 +661,6 @@ impl AexBackend {
         let sync_on_write = self.config.sync_on_write;
         let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         let present = guard.get_or_open_mut(shard)?;
-        let was_empty = present.trace().trace().is_none();
         let computed = retry_transient_lock(|| {
             present.compute_with(
                 CATALOG_OP,
@@ -680,7 +698,7 @@ impl AexBackend {
             )
         })
         .map_err(|e| map_aex_err("Present::compute_with(catalog)", e))?;
-        Self::finish_write(present, was_empty, sync_on_write)?;
+        Self::finish_write(present, sync_on_write)?;
         let catalog = Self::read_shard_catalog(present)?.ok_or_else(|| {
             CoreError::Backend(format!(
                 "derived shard catalog missing after compute on '{}'",
@@ -729,12 +747,8 @@ impl AexBackend {
 
     fn finish_write(
         present: &mut Present<Stored<StdDir>>,
-        was_empty: bool,
         sync_on_write: bool,
     ) -> Result<()> {
-        if was_empty && let Some(ft) = present.trace_mut().trace_mut() {
-            configure_file_trace(ft, sync_on_write);
-        }
         if sync_on_write {
             present
                 .trace_mut()
@@ -764,7 +778,6 @@ impl ContinuumBackend for AexBackend {
         let sync_on_write = self.config.sync_on_write;
         let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         let present = guard.get_or_open_mut(shard)?;
-        let was_empty = present.trace().trace().is_none();
         let prop_str = prop.as_str();
         let time = retry_transient_lock(|| {
             present.arise_in_place(&[FactIn {
@@ -774,7 +787,7 @@ impl ContinuumBackend for AexBackend {
             }])
         })
         .map_err(|e| map_aex_err("Present::arise_in_place", e))?;
-        Self::finish_write(present, was_empty, sync_on_write)?;
+        Self::finish_write(present, sync_on_write)?;
         Self::register_shard_locked(&mut guard, shard, sync_on_write)?;
         Ok(time)
     }
@@ -783,7 +796,6 @@ impl ContinuumBackend for AexBackend {
         let sync_on_write = self.config.sync_on_write;
         let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         let present = guard.get_or_open_mut(shard)?;
-        let was_empty = present.trace().trace().is_none();
         let prop_str = prop.as_str();
         let time = retry_transient_lock(|| {
             present.arise(&[FactIn {
@@ -793,7 +805,7 @@ impl ContinuumBackend for AexBackend {
             }])
         })
         .map_err(|e| map_aex_err("Present::arise", e))?;
-        Self::finish_write(present, was_empty, sync_on_write)?;
+        Self::finish_write(present, sync_on_write)?;
         Self::register_shard_locked(&mut guard, shard, sync_on_write)?;
         Ok(time)
     }
@@ -819,7 +831,7 @@ impl ContinuumBackend for AexBackend {
         let time = present
             .eject(&form, &Alone)
             .map_err(|e| map_aex_err("Present::eject", e))?;
-        Self::finish_write(present, false, sync_on_write)?;
+        Self::finish_write(present, sync_on_write)?;
         Ok(time)
     }
 
@@ -1034,14 +1046,10 @@ impl ContinuumBackend for AexBackend {
         let sync_on_write = self.config.sync_on_write;
         let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         let present = guard.get_or_open_mut(parent)?;
-        let was_empty = present.trace().trace().is_none();
 
         // 1. Native `aexistence` LINK fact (`Present::link_at`) so `Present::view` & `Present::links` work.
         retry_transient_lock(|| present.link_at(link_key.as_bytes(), target_hid, pinned_time))
             .map_err(|e| map_aex_err("Present::link_at", e))?;
-        if was_empty && let Some(ft) = present.trace_mut().trace_mut() {
-            configure_file_trace(ft, sync_on_write);
-        }
 
         // 2. Structured MountRecord metadata (`MOUNT_META_PROP`) for O(mounts) reconstruction & Focus locks.
         let time = present
@@ -1051,7 +1059,7 @@ impl ContinuumBackend for AexBackend {
                 value: &meta_bytes,
             }])
             .map_err(|e| map_aex_err("Present::arise_in_place(mount_meta)", e))?;
-        Self::finish_write(present, false, sync_on_write)?;
+        Self::finish_write(present, sync_on_write)?;
         Self::register_shard_locked(&mut guard, parent, sync_on_write)?;
         Self::register_shard_locked(&mut guard, target, sync_on_write)?;
         Ok(time)
@@ -1085,7 +1093,7 @@ impl ContinuumBackend for AexBackend {
         let time = present
             .eject(&form, &Alone)
             .map_err(|e| map_aex_err("Present::eject(unmount)", e))?;
-        Self::finish_write(present, false, sync_on_write)?;
+        Self::finish_write(present, sync_on_write)?;
         Ok(time)
     }
 
@@ -1205,6 +1213,53 @@ mod tests {
     use super::*;
     use agd_core::schema::keys;
     use tempfile::TempDir;
+
+    /// Reads the options persisted on disk for a shard, through a fresh read-only `Store`.
+    fn persisted_options(aex_dir: &Path, shard: &ShardId) -> (bool, bool, bool, bool, bool) {
+        let store = Store::open(StdDir::new(aex_dir)).unwrap();
+        let reader = store.reader(shard_history_id(shard)).unwrap();
+        let ft = reader.trace().expect("shard has files");
+        let has = |set: &BTreeSet<Vec<u8>>, p: &[u8]| set.contains(p);
+        (
+            has(ft.similar(), b"text"),
+            has(ft.similar(), b"summary"),
+            has(ft.compressed(), b"json"),
+            has(ft.compressed(), b"raw"),
+            ft.mapping_enabled(),
+        )
+    }
+
+    #[test]
+    fn options_set_before_first_write_persist_across_reopen() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("store");
+        let shard = ShardId::Topic("opts".into());
+        {
+            let mut backend = AexBackend::open(&store_dir).unwrap();
+            backend
+                .put_in_place(&shard, "k", Prop::Text, b"v1")
+                .unwrap();
+            backend.flush().unwrap();
+        } // pool dropped: every handle closed
+        let aex_dir = store_dir.join(AEX_STORE_SUBDIR);
+        assert_eq!(
+            persisted_options(&aex_dir, &shard),
+            (true, true, true, true, true),
+            "options must be in MANIFEST after the first write"
+        );
+        // Reopen, write again, and the options still hold.
+        {
+            let mut backend = AexBackend::open(&store_dir).unwrap();
+            backend
+                .put_in_place(&shard, "k", Prop::Text, b"v2")
+                .unwrap();
+            backend.flush().unwrap();
+        }
+        assert_eq!(
+            persisted_options(&aex_dir, &shard),
+            (true, true, true, true, true)
+        );
+    }
 
     #[test]
     fn round_trip_present_history_mounts_and_reopen_over_store_stddir() {
