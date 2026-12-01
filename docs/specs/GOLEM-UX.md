@@ -119,6 +119,30 @@ Help (`?`), inspector, a long approval in full. `q` or Esc closes one.
 
 Typing `/` at the start of the input (or anything in COMMAND mode) opens a menu above the input: matching commands with their one-line summaries, the best match selected. Tab or Down / Ctrl-N moves down, Shift-Tab or Up / Ctrl-P moves up, Enter accepts and, if the command takes no argument, runs it. Arguments complete the same way where a completer exists. Everything comes from the existing command registry; commands the daemon lacks a capability for are not listed.
 
+### 4.1 Pickers: a command without its argument lists every choice
+
+A command that needs an argument and is run without one opens a **picker**: the same menu, taller (up to half the screen), listing every valid value with a short description, filtered as the user types. Enter runs the command with the selected value; Esc cancels. The same list appears as completion after typing the command and a space.
+
+| Command | The picker lists | Source |
+|---|---|---|
+| `/model` | Every model the daemon can route to, grouped by provider; the active one marked; models whose provider has no key shown dim with `no key` and not selectable | `ListModels` (4.2) |
+| `/provider add`, `/provider remove`, `/login`, `/logout` | Providers with their state (`key from vault`, `key from env`, `no key`) | `ProviderList` |
+| `/unmount`, `/refresh` | Mounted shards | status already held |
+| `/approve`, `/deny` | Pending approvals with operation and target | status already held |
+| `/intention-cancel` | Scheduled intentions with their next run | `IntentionList` |
+| `/inspect` | Inspectable items | state already held |
+
+A command whose argument is free text and has no list (`/mount <shard>` until the daemon can list mountable shards) shows its usage on the message line instead. New commands added later follow the same rule, so the registry's argument description carries a "choices" source, and the picker is generic over it. While a list is being fetched the picker shows `loading…`; a failed fetch shows the error on the message line.
+
+### 4.2 Models on the server (plan chunk C6)
+
+Today `/model` only sets an override inside golem. It moves to the daemon:
+
+- `Request::ListModels` → `Response::ModelList { active: String, models: Vec<ModelInfo> }` with `ModelInfo { spec, provider, aliases: Vec<String>, available: bool, is_default: bool, note: Option<String> }`. `spec` is the full form (`synthetic:hf:zai-org/GLM-5.3`).
+- The list is the daemon's built-in aliases plus, where it can be fetched, the provider's own live catalogue (the provider's model-listing endpoint, cached for ten minutes, with a short timeout). If the catalogue cannot be fetched the built-in list is returned and `note` on the provider's first entry says so. Fetching uses the stored key and never exposes it.
+- `Request::SetModel { model }` → `Ack` or `Error{code:"unknown_model" | "provider_not_configured"}`. It takes effect at the next turn boundary (a turn in flight keeps its model, because provider-signed reasoning is pinned to it) and then emits `ModelChanged`. The choice persists across daemon restarts.
+- Capability `models`. Golem's local override is removed; `/model <name>` sends `SetModel`, and the status line shows the model from `StatusChanged` / `ModelChanged`.
+
 ## 5. Structured transcript (protocol and daemon)
 
 The daemon sends the transcript today as pre-rendered lines. The interface above needs items.
