@@ -66,9 +66,17 @@ pub enum UserAction {
     CancelIntention {
         id: String,
     },
+    /// `/model <name>` against a daemon without the `models` capability: golem keeps the name
+    /// and sends it with each prompt.
     SwitchModel {
         model: String,
     },
+    /// `/model <name>`: ask the daemon to switch (it takes effect at the next turn boundary).
+    SetModel {
+        model: String,
+    },
+    /// A picker opened and needs a list only the daemon has.
+    LoadChoices(crate::picker::RemoteList),
     /// `/provider` with no argument: list the providers.
     ProviderList,
     /// `/provider remove <name>` / `/logout <name>`.

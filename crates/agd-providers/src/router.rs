@@ -752,6 +752,7 @@ mod tests {
             headers: vec![("Authorization".into(), format!("Bearer {key}"))],
             body: Vec::new(),
             timeout_ms: 1,
+            method: Default::default(),
         };
         let debug = format!("{req:?}");
         assert!(!debug.contains(key) && debug.contains("Authorization"), "{debug}");

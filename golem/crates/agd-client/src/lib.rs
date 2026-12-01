@@ -9,9 +9,9 @@ use std::collections::VecDeque;
 use agd_proto::effect::HostInfo;
 use agd_proto::{
     CleanReport, ClientInfo, DEFAULT_MAX_IPC_FRAME_BYTES, DaemonStatusSnapshot, Frame,
-    InferRequest, InferResponse, Intention, IpcShardSummary, PROTOCOL_VERSION, ProviderStatus,
-    Request, Response, Secret, SequencedTurnEvent, ShardId, StreamSnapshotData, SubmitQueueMode,
-    TurnEventKind,
+    InferRequest, InferResponse, Intention, IpcShardSummary, ModelInfo, PROTOCOL_VERSION,
+    ProviderStatus, Request, Response, Secret, SequencedTurnEvent, ShardId, StreamSnapshotData,
+    SubmitQueueMode, TurnEventKind,
 };
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -694,6 +694,30 @@ impl<T: Transport> Client<T> {
                 "unexpected response to ProviderList: {other:?}"
             ))),
         }
+    }
+
+    /// List the models the daemon can route to, and the active one (needs the `models`
+    /// capability). Returns `(active, models)`.
+    pub async fn list_models(&mut self) -> Result<(String, Vec<ModelInfo>)> {
+        match self.request(Request::ListModels).await? {
+            Response::ModelList { active, models } => Ok((active, models)),
+            Response::Error { code, message } => Err(ClientError::Remote { code, message }),
+            other => Err(ClientError::InvalidConfig(format!(
+                "unexpected response to ListModels: {other:?}"
+            ))),
+        }
+    }
+
+    /// Switch the daemon's active model (needs the `models` capability). Returns the daemon's
+    /// one-line result.
+    pub async fn set_model(&mut self, model: impl Into<String>) -> Result<String> {
+        self.request_ack(
+            Request::SetModel {
+                model: model.into(),
+            },
+            "SetModel",
+        )
+        .await
     }
 
     /// Hand `provider`'s API key to the daemon, which validates and stores it. Returns the

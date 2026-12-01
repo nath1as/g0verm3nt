@@ -92,6 +92,26 @@ pub struct ProviderStatus {
     pub default_model: Option<String>,
 }
 
+/// Capability string in `Welcome` for `ListModels` / `SetModel`.
+pub const CAPABILITY_MODELS: &str = "models";
+
+/// One model in [`crate::Response::ModelList`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    /// Full form, e.g. `synthetic:hf:zai-org/GLM-5.3`.
+    pub spec: String,
+    pub provider: String,
+    /// Built-in short names for this spec.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    /// False when the provider has no key.
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -15,7 +15,7 @@ use agd_core::schema::{ModelId, ProviderId};
 use agd_proto::{PROVIDER_IDS, Secret};
 use agd_providers::{
     AnthropicConfig, AnthropicDialect, ChatCompletionsConfig, ChatCompletionsDialect,
-    CurlTransport, EndpointProfile, GeminiConfig, GeminiDialect, HttpTransport, LocalSlotPolicy,
+    CatalogueKind, CurlTransport, EndpointProfile, GeminiConfig, GeminiDialect, HttpTransport, LocalSlotPolicy,
     ModelRouter, OpenAiResponsesConfig, OpenAiResponsesDialect,
 };
 use serde::{Deserialize, Serialize};
@@ -597,6 +597,30 @@ impl AgdConfig {
         Some((profile, aliases))
     }
 
+    /// The built-in `(alias, model)` pairs of cloud `provider`, available with or without a key.
+    pub fn builtin_aliases(&self, provider: &str) -> Vec<(String, ModelId)> {
+        self.provider_endpoint(provider, String::new())
+            .map(|(_, aliases)| aliases)
+            .unwrap_or_default()
+    }
+
+    /// Where `provider`'s model catalogue is listed: the listing shape and the configured base
+    /// URL its dialect posts to.
+    pub fn provider_catalogue(&self, provider: &str) -> Option<(CatalogueKind, String)> {
+        Some(match provider {
+            ENDPOINT_ANTHROPIC => (CatalogueKind::Anthropic, self.providers.anthropic.base_url.clone()),
+            ENDPOINT_OPENAI => (
+                CatalogueKind::OpenAi,
+                normalize_openai_responses_url(&self.providers.openai.base_url),
+            ),
+            ENDPOINT_GEMINI => (CatalogueKind::Gemini, self.providers.gemini.base_url.clone()),
+            ENDPOINT_SYNTHETIC => {
+                (CatalogueKind::Synthetic, self.providers.synthetic.openai_base_url.clone())
+            }
+            _ => return None,
+        })
+    }
+
     /// Warnings about `default_model`: unparseable spec, or its provider has no API key.
     /// Never contains key values.
     pub fn default_model_warnings(&self) -> Vec<String> {
@@ -798,6 +822,18 @@ fn synthetic_aliases() -> Vec<(String, ModelId)> {
         register(format!("synthetic:{full}"), full);
     }
     out
+}
+
+/// The full `provider:model` form of a model (`synthetic:hf:zai-org/GLM-5.3`).
+pub fn canonical_spec(model: &ModelId) -> String {
+    let provider = match model.provider {
+        ProviderId::Anthropic => ENDPOINT_ANTHROPIC,
+        ProviderId::OpenAi => ENDPOINT_OPENAI,
+        ProviderId::Gemini => ENDPOINT_GEMINI,
+        ProviderId::Synthetic => ENDPOINT_SYNTHETIC,
+        ProviderId::Local | ProviderId::Agy => ENDPOINT_LOCAL,
+    };
+    format!("{provider}:{}", model.model)
 }
 
 /// The router endpoint id (= provider id) of a cloud provider; `None` for `local`.

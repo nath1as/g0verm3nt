@@ -80,6 +80,8 @@ pub enum Scope {
     Line,
     /// The command menu above the input box.
     Menu,
+    /// The picker: a command run without its argument lists the choices.
+    Picker,
     /// The approval box (NORMAL mode only).
     Approval,
     Overlay,
@@ -93,6 +95,7 @@ impl Scope {
             Scope::Normal => "NORMAL (the keyboard drives the transcript)",
             Scope::Line => "COMMAND (:) and search (/) lines",
             Scope::Menu => "Command menu (opens on / at the start of the input)",
+            Scope::Picker => "Picker (a command run without its argument; type to filter)",
             Scope::Approval => "Approvals (NORMAL mode only)",
             Scope::Overlay => "Overlays",
             Scope::Secret => "Secret entry (SECRET)",
@@ -159,6 +162,13 @@ pub enum Act {
     MenuPrev,
     MenuAccept,
     MenuClose,
+    // picker
+    PickerNext,
+    PickerPrev,
+    PickerPageDown,
+    PickerPageUp,
+    PickerAccept,
+    PickerCancel,
     // approvals
     Yes,
     No,
@@ -225,7 +235,7 @@ const fn sq(
 
 use Act::*;
 use KeyCode as C;
-use Scope::{Approval, Insert, Line, Menu, Normal, Overlay, Secret};
+use Scope::{Approval, Insert, Line, Menu, Normal, Overlay, Picker, Secret};
 
 pub static KEYMAP: &[Binding] = &[
     // ---- INSERT ----
@@ -511,6 +521,63 @@ pub static KEYMAP: &[Binding] = &[
         MenuAccept,
     ),
     b(Menu, &[code(C::Esc)], "Esc", "close the menu", MenuClose),
+    // ---- picker ----
+    b(
+        Picker,
+        &[code(C::Tab), code(C::Down), ctrl('n')],
+        "Tab / Down / Ctrl-N",
+        "next choice",
+        PickerNext,
+    ),
+    b(
+        Picker,
+        &[code(C::BackTab), code(C::Up), ctrl('p')],
+        "Shift-Tab / Up / Ctrl-P",
+        "previous choice",
+        PickerPrev,
+    ),
+    b(
+        Picker,
+        &[code(C::PageDown)],
+        "PageDown",
+        "a page down",
+        PickerPageDown,
+    ),
+    b(
+        Picker,
+        &[code(C::PageUp)],
+        "PageUp",
+        "a page up",
+        PickerPageUp,
+    ),
+    b(
+        Picker,
+        &[code(C::Enter)],
+        "Enter",
+        "run the command with the selected value",
+        PickerAccept,
+    ),
+    b(
+        Picker,
+        &[code(C::Esc), ctrl('c')],
+        "Esc",
+        "cancel",
+        PickerCancel,
+    ),
+    b(
+        Picker,
+        &[code(C::Backspace)],
+        "Backspace",
+        "delete a filter character",
+        Backspace,
+    ),
+    b(
+        Picker,
+        &[ctrl('u')],
+        "Ctrl-U",
+        "clear the filter",
+        DeleteToStart,
+    ),
     // ---- approvals ----
     b(Approval, &[k('y')], "y", "yes", Yes),
     b(Approval, &[k('n')], "n", "no", No),
@@ -628,6 +695,7 @@ pub const HELP_SCOPES: &[Scope] = &[
     Scope::Normal,
     Scope::Line,
     Scope::Menu,
+    Scope::Picker,
     Scope::Approval,
     Scope::Overlay,
     Scope::Secret,

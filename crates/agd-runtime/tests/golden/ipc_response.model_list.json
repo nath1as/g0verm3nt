@@ -1,0 +1,21 @@
+{
+  "kind": "model_list",
+  "active": "synthetic:syn:small:text",
+  "models": [
+    {
+      "spec": "synthetic:syn:small:text",
+      "provider": "synthetic",
+      "aliases": [
+        "small"
+      ],
+      "available": true,
+      "is_default": true,
+      "note": "live catalogue unavailable; showing built-in models"
+    },
+    {
+      "spec": "openai:gpt-x",
+      "provider": "openai",
+      "available": false
+    }
+  ]
+}

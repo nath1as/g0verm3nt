@@ -3,7 +3,7 @@
 use std::fmt::Debug;
 use std::path::PathBuf;
 
-use agd_proto::{ProviderStatus, Request, Response, Secret};
+use agd_proto::{ModelInfo, ProviderStatus, Request, Response, Secret};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -60,6 +60,41 @@ fn provider_response() {
                     configured: false,
                     source: None,
                     default_model: None,
+                },
+            ],
+        },
+    );
+}
+
+#[test]
+fn model_shapes() {
+    check("model_request.list", &Request::ListModels);
+    check(
+        "model_request.set",
+        &Request::SetModel {
+            model: "synthetic:hf:zai-org/GLM-5.3".into(),
+        },
+    );
+    check(
+        "model_response.list",
+        &Response::ModelList {
+            active: "synthetic:syn:small:text".into(),
+            models: vec![
+                ModelInfo {
+                    spec: "synthetic:syn:small:text".into(),
+                    provider: "synthetic".into(),
+                    aliases: vec!["small".into()],
+                    available: true,
+                    is_default: true,
+                    note: Some("live catalogue unavailable; showing built-in models".into()),
+                },
+                ModelInfo {
+                    spec: "openai:gpt-x".into(),
+                    provider: "openai".into(),
+                    aliases: vec![],
+                    available: false,
+                    is_default: false,
+                    note: None,
                 },
             ],
         },

@@ -17,6 +17,7 @@ pub mod input;
 pub mod items;
 pub mod keymap;
 pub mod markdown;
+pub mod picker;
 pub mod provider_cli;
 pub mod term;
 pub mod theme;
@@ -425,6 +426,9 @@ async fn dispatch_action<T: Transport>(
         _ => {}
     }
     let Some(client) = client else {
+        if let UserAction::LoadChoices(list) = &action {
+            app.picker_failed(*list, "[ipc_error] not connected; reconnecting");
+        }
         app.flash_error("[ipc_error] not connected; reconnecting");
         if let UserAction::StartTurn(t) | UserAction::Steer(t) | UserAction::FollowUp(t) = &action {
             app.drop_pending(t);
@@ -617,9 +621,44 @@ async fn dispatch_action<T: Transport>(
             let text = text.replace(secret.expose(), "<redacted>");
             report(app, format!("{provider}: {text}"), is_error);
         }
+        UserAction::SetModel { model } => match client.set_model(model).await {
+            Ok(detail) => app.flash(format!("[model] {detail}")),
+            Err(err) => app.flash_error(format!("[model] {}", remote_text(&err))),
+        },
+        UserAction::LoadChoices(list) => load_choices(client, app, list).await,
         UserAction::Quit | UserAction::SwitchModel { .. } => unreachable!("handled above"),
     }
     false
+}
+
+/// Fetch the list a picker is waiting for and hand it to the app (or its failure).
+async fn load_choices<T: Transport>(
+    client: &mut Client<T>,
+    app: &mut App,
+    list: picker::RemoteList,
+) {
+    use picker::RemoteList;
+    match list {
+        RemoteList::Models => match client.list_models().await {
+            Ok((active, models)) => {
+                app.picker_loaded(list, picker::model_choices(&active, &models))
+            }
+            Err(err) => app.picker_failed(list, format!("[model_err] {}", remote_text(&err))),
+        },
+        RemoteList::Providers => match client.provider_list().await {
+            Ok(providers) => app.picker_loaded(list, picker::provider_choices(&providers)),
+            Err(err) => app.picker_failed(list, format!("[provider_err] {}", remote_text(&err))),
+        },
+        RemoteList::Intentions => match client.intention_list().await {
+            Ok(intentions) => {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
+                app.picker_loaded(list, picker::intention_choices(&intentions, now_ms));
+            }
+            Err(err) => app.picker_failed(list, format!("[intention_err] {}", remote_text(&err))),
+        },
+    }
 }
 
 /// The daemon's message of a refused request, else the error's own text.
@@ -657,6 +696,11 @@ async fn run_actions<T: Transport>(
     for action in actions {
         match action {
             Action::User(a) => {
+                if matches!(a, UserAction::LoadChoices(_)) {
+                    // The daemon may take a few seconds (a live model catalogue): show the
+                    // picker's `loading…` row before waiting for it.
+                    io.draw(app)?;
+                }
                 if dispatch_action(conn.as_mut(), app, a, preferred_model_override, effects).await {
                     return Ok(true);
                 }
@@ -2518,5 +2562,200 @@ mod tests {
             !screen.contains("minds for hire"),
             "a notice replaces the welcome block"
         );
+    }
+
+    // ---- pickers and models on the server ----
+
+    fn model_list() -> IpcResponse {
+        let info =
+            |spec: &str, provider: &str, aliases: &[&str], available: bool| agd_proto::ModelInfo {
+                spec: spec.into(),
+                provider: provider.into(),
+                aliases: aliases.iter().map(|a| (*a).to_string()).collect(),
+                available,
+                is_default: false,
+                note: None,
+            };
+        IpcResponse::ModelList {
+            active: "synthetic:syn:small:text".into(),
+            models: vec![
+                info("synthetic:syn:small:text", "synthetic", &["flash"], true),
+                info("synthetic:hf:zai-org/GLM-5.3", "synthetic", &["glm"], true),
+                info("openai:gpt-4o", "openai", &[], false),
+            ],
+        }
+    }
+
+    fn models_app() -> App {
+        let mut app = App::new(clock());
+        app.set_capabilities(vec![
+            "subscribe".into(),
+            "transcript.v1".into(),
+            "models".into(),
+        ]);
+        app
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn model_picker_round_trip_list_choose_set_and_the_status_line_follows_model_changed() {
+        let (client, sent) = subscribed_client(vec![
+            subscribed(1, None),
+            Step::Gate(2),
+            res(2, model_list()),
+            Step::Gate(3),
+            res(
+                3,
+                IpcResponse::Ack {
+                    accepted: true,
+                    detail: Some("model set to synthetic:hf:zai-org/GLM-5.3".into()),
+                },
+            ),
+            evt(
+                4,
+                TurnEventKind::ModelChanged {
+                    model: "synthetic:hf:zai-org/GLM-5.3".into(),
+                },
+            ),
+        ])
+        .await;
+        let (key_tx, mut key_rx) = mpsc::unbounded_channel::<Event>();
+        // `/model` + Enter now; the choice only after the list had time to arrive.
+        for c in "/model".chars() {
+            key_tx.send(key_event(KeyCode::Char(c))).unwrap();
+        }
+        key_tx.send(key_event(KeyCode::Enter)).unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            key_tx.send(key_event(KeyCode::Down)).unwrap();
+            key_tx.send(key_event(KeyCode::Enter)).unwrap();
+            // Keep the sender alive: the loop must not see the terminal close.
+            std::future::pending::<()>().await;
+        });
+        let mut app = models_app();
+        app.ambient.model = Some("synthetic:syn:small:text".into());
+        let mut last_seen = None;
+        let mut io = CaptureIo::default();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            session_loop(
+                client,
+                || async { Err::<Client<ScriptTransport>, _>(ClientError::ConnectionClosed) },
+                &mut app,
+                &mut last_seen,
+                &mut key_rx,
+                &mut io,
+                &mut None,
+            ),
+        )
+        .await;
+        let requests: Vec<agd_proto::Request> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|f| match f {
+                Frame::Req { body, .. } => Some(body.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(requests[0], agd_proto::Request::Subscribe { .. }));
+        assert_eq!(requests[1], agd_proto::Request::ListModels);
+        assert_eq!(
+            requests[2],
+            agd_proto::Request::SetModel {
+                model: "synthetic:hf:zai-org/GLM-5.3".into()
+            }
+        );
+        assert_eq!(requests.len(), 3, "no prompt, no other request");
+        let frames = io.frames.concat();
+        assert!(
+            frames.contains("loading"),
+            "the picker showed a loading row"
+        );
+        assert!(
+            frames.contains("no key"),
+            "the unconfigured provider is dim with its reason"
+        );
+        assert!(app.picker.is_none());
+        assert_eq!(
+            app.ambient.model.as_deref(),
+            Some("synthetic:hf:zai-org/GLM-5.3")
+        );
+        let last = io.frames.last().unwrap();
+        assert!(
+            last.contains("synthetic:hf:zai-org/GLM-5.3"),
+            "status line:\n{last}"
+        );
+        assert!(frames.contains("[model] model set to synthetic:hf:zai-org/GLM-5.3"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_list_closes_the_picker_with_the_error_on_the_message_line() {
+        let mut app = models_app();
+        let mut mock = MockTransport::new();
+        mock.push_response(IpcResponse::Error {
+            code: "boom".into(),
+            message: "no luck".into(),
+        });
+        let mut client = Client::new(mock);
+        let action = app
+            .open_picker(commands::PickerSpec {
+                command: "/model".into(),
+                choices: commands::Choices::Models,
+            })
+            .unwrap();
+        assert!(app.picker.as_ref().unwrap().items.is_none());
+        dispatch_action(Some(&mut client), &mut app, action, &mut None, &mut None).await;
+        assert!(app.picker.is_none());
+        assert_eq!(app.message_text(), Some("[model_err] no luck"));
+        assert!(app.msg.as_ref().unwrap().error);
+
+        // Not connected: the same.
+        let action = app
+            .open_picker(commands::PickerSpec {
+                command: "/model".into(),
+                choices: commands::Choices::Models,
+            })
+            .unwrap();
+        dispatch_action::<agd_client::MockTransport>(None, &mut app, action, &mut None, &mut None)
+            .await;
+        assert!(app.picker.is_none());
+        assert!(app.msg.as_ref().unwrap().error);
+    }
+
+    #[tokio::test]
+    async fn set_model_shows_the_daemons_ack_or_error_on_the_message_line() {
+        let (app, sent) = run_provider_action(
+            UserAction::SetModel {
+                model: "glm".into(),
+            },
+            vec![IpcResponse::Ack {
+                accepted: true,
+                detail: Some(
+                    "model set to synthetic:hf:zai-org/GLM-5.3 after the current turn".into(),
+                ),
+            }],
+        )
+        .await;
+        assert_eq!(
+            sent,
+            vec![agd_proto::Request::SetModel {
+                model: "glm".into()
+            }]
+        );
+        assert_eq!(
+            app.message_text(),
+            Some("[model] model set to synthetic:hf:zai-org/GLM-5.3 after the current turn")
+        );
+        assert!(!app.msg.as_ref().unwrap().error);
+        let (app, _) = run_provider_action(
+            UserAction::SetModel { model: "x".into() },
+            vec![IpcResponse::Error {
+                code: "unknown_model".into(),
+                message: "no such model `x`".into(),
+            }],
+        )
+        .await;
+        assert_eq!(app.message_text(), Some("[model] no such model `x`"));
+        assert!(app.msg.as_ref().unwrap().error);
     }
 }

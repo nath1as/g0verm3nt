@@ -17,7 +17,9 @@ pub use effect::{SandboxCapabilities, SandboxProfile};
 pub use error::ProtoError;
 pub use ipc::*;
 pub use policy::ActionCategory;
-pub use provider::{CAPABILITY_PROVIDERS, PROVIDER_IDS, ProviderStatus, Secret};
+pub use provider::{
+    CAPABILITY_MODELS, CAPABILITY_PROVIDERS, ModelInfo, PROVIDER_IDS, ProviderStatus, Secret,
+};
 pub use scheduler::{Intention, IntentionSchedule, PendingApproval};
 pub use schema::{AttentionLane, ShardId, TaintLevel, TurnOutcome};
 pub use usage::UsageReport;

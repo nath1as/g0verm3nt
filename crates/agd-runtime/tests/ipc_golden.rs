@@ -197,6 +197,8 @@ fn golden_ipc_request() {
             },
         ),
         ("provider_clear", IpcRequest::ProviderClear { provider: "synthetic".into() }),
+        ("list_models", IpcRequest::ListModels),
+        ("set_model", IpcRequest::SetModel { model: "synthetic:hf:zai-org/GLM-5.3".into() }),
     ];
     for (name, value) in &cases {
         check(&format!("ipc_request.{name}"), value);
@@ -315,6 +317,30 @@ fn golden_ipc_response() {
                         configured: false,
                         source: None,
                         default_model: None,
+                    },
+                ],
+            },
+        ),
+        (
+            "model_list",
+            IpcResponse::ModelList {
+                active: "synthetic:syn:small:text".into(),
+                models: vec![
+                    agd_proto::ModelInfo {
+                        spec: "synthetic:syn:small:text".into(),
+                        provider: "synthetic".into(),
+                        aliases: vec!["small".into()],
+                        available: true,
+                        is_default: true,
+                        note: Some("live catalogue unavailable; showing built-in models".into()),
+                    },
+                    agd_proto::ModelInfo {
+                        spec: "openai:gpt-x".into(),
+                        provider: "openai".into(),
+                        aliases: vec![],
+                        available: false,
+                        is_default: false,
+                        note: None,
                     },
                 ],
             },

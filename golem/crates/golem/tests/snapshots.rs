@@ -115,6 +115,60 @@ fn command_menu() {
 }
 
 #[test]
+fn model_picker() {
+    use agd_proto::ModelInfo;
+    let info = |spec: &str, provider: &str, aliases: &[&str], available: bool| ModelInfo {
+        spec: spec.into(),
+        provider: provider.into(),
+        aliases: aliases.iter().map(|a| (*a).to_string()).collect(),
+        available,
+        is_default: false,
+        note: None,
+    };
+    let mut r = Rig::new();
+    let mut caps = r.app.capabilities.clone().unwrap();
+    caps.push("models".into());
+    r.app.set_capabilities(caps);
+    r.app.apply_status(&status(true), r.now);
+    let mut small = info(
+        "synthetic:syn:small:text",
+        "synthetic",
+        &["flash", "syn-small"],
+        true,
+    );
+    small.is_default = true;
+    small.note = Some("live catalogue unavailable; showing built-in models".into());
+    let sonnet = info(
+        "anthropic:claude-sonnet-4-5",
+        "anthropic",
+        &["sonnet"],
+        false,
+    );
+    let models = vec![
+        sonnet,
+        info("anthropic:claude-haiku-4-5", "anthropic", &["haiku"], false),
+        info("openai:gpt-4o", "openai", &[], false),
+        small,
+        info("synthetic:hf:zai-org/GLM-5.3", "synthetic", &["glm"], true),
+        info(
+            "synthetic:hf:moonshotai/Kimi-K3.1-Pro",
+            "synthetic",
+            &["kimi"],
+            true,
+        ),
+        info("local:default", "local", &["local"], true),
+    ];
+    r.keys("/model");
+    r.code(KeyCode::Enter);
+    r.app.picker_loaded(
+        golem::picker::RemoteList::Models,
+        golem::picker::model_choices("synthetic:syn:small:text", &models),
+    );
+    r.keys("e");
+    check("model_picker", &r.screen(100, 30));
+}
+
+#[test]
 fn approval() {
     let mut r = Rig::new();
     r.event(1, user_message("publish the crate"));

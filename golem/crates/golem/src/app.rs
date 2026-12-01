@@ -17,6 +17,7 @@ use crate::commands;
 use crate::guard::{self, Question};
 use crate::input::InputBuf;
 use crate::keymap::{self, Act, Key, Lookup, Scope};
+use crate::picker::{Choice, Picker, RemoteList};
 use crate::transcript::Transcript;
 use crate::tui::{MountedShardBadge, SecretEntry, UserAction};
 
@@ -241,6 +242,10 @@ pub struct App {
     pub input: InputBuf,
     pub cmdline: InputBuf,
     pub secret: Option<SecretEntry>,
+    /// An open picker: a command run without its argument, listing the choices.
+    pub picker: Option<Picker>,
+    /// The last list fetched from the daemon for each remote source (completion uses it).
+    pub choice_cache: HashMap<RemoteList, Vec<Choice>>,
     history: Vec<String>,
     hist_idx: Option<usize>,
     hist_draft: String,
@@ -296,6 +301,8 @@ impl App {
             input: InputBuf::new(),
             cmdline: InputBuf::new(),
             secret: None,
+            picker: None,
+            choice_cache: HashMap::new(),
             history: Vec::new(),
             hist_idx: None,
             hist_draft: String::new(),
@@ -338,6 +345,13 @@ impl App {
 
     pub fn set_capabilities(&mut self, capabilities: Vec<String>) {
         self.capabilities = Some(capabilities);
+    }
+
+    /// Whether the daemon announced `capability` in its `Welcome` (false before it is known).
+    pub fn has_capability(&self, capability: &str) -> bool {
+        self.capabilities
+            .as_ref()
+            .is_some_and(|c| c.iter().any(|c| c == capability))
     }
 
     pub fn history(&self) -> &[String] {
@@ -503,6 +517,7 @@ impl App {
         if self.approvals.is_empty() && matches!(self.overlay, Some(Overlay::Approval(_))) {
             self.overlay = None;
         }
+        self.refresh_picker();
     }
 
     pub fn push_approval(&mut self, a: Approval) {
@@ -832,6 +847,9 @@ impl App {
         }
         self.msg = None;
 
+        if self.picker.is_some() {
+            return self.picker_key(key, ev);
+        }
         if self.overlay.is_some() {
             return self.overlay_key(key);
         }
@@ -1193,6 +1211,137 @@ impl App {
         }
     }
 
+    // ---- pickers
+
+    /// Open a picker for a command that needs its argument. Returns the request for the
+    /// daemon's list when the choices are not held locally.
+    pub fn open_picker(&mut self, spec: commands::PickerSpec) -> Option<UserAction> {
+        let mut picker = Picker::new(spec.command, spec.choices, self.mode);
+        let action = match spec.choices.remote() {
+            Some(list) => Some(UserAction::LoadChoices(list)),
+            None => {
+                picker.set_items(spec.choices.items(self));
+                None
+            }
+        };
+        if spec.choices == commands::Choices::PendingApprovals {
+            picker.locked_until = Some(self.now + APPROVAL_GUARD);
+        }
+        self.menu_dismissed = true;
+        self.picker = Some(picker);
+        action
+    }
+
+    /// A daemon list arrived. Remembered for completion; shown if a picker is waiting for it.
+    pub fn picker_loaded(&mut self, list: RemoteList, items: Vec<Choice>) {
+        self.choice_cache.insert(list, items.clone());
+        if let Some(p) = self.picker.as_mut()
+            && p.items.is_none()
+            && p.choices.remote() == Some(list)
+        {
+            p.set_items(items);
+        }
+    }
+
+    /// Fetching a daemon list failed: the picker waiting for it closes and the error goes to
+    /// the message line.
+    pub fn picker_failed(&mut self, list: RemoteList, message: impl Into<String>) {
+        if self
+            .picker
+            .as_ref()
+            .is_some_and(|p| p.items.is_none() && p.choices.remote() == Some(list))
+        {
+            self.close_picker();
+            self.flash_error(message);
+        }
+    }
+
+    fn close_picker(&mut self) {
+        if let Some(p) = self.picker.take() {
+            self.mode = p.return_mode;
+        }
+        self.menu_dismissed = false;
+        self.menu_selected = 0;
+    }
+
+    /// The data a held-locally picker lists changed (an approval came or went, a shard was
+    /// mounted): list it again. When the approvals change under an open picker the selection
+    /// restarts and Enter is locked for a moment, so an Enter meant for one row cannot answer
+    /// another.
+    fn refresh_picker(&mut self) {
+        let Some(p) = self.picker.as_ref() else {
+            return;
+        };
+        let choices = p.choices;
+        if choices.remote().is_some() || matches!(choices, commands::Choices::Static(_)) {
+            return;
+        }
+        let Some(old) = p.items.as_ref() else {
+            return;
+        };
+        let items = choices.items(self);
+        if old
+            .iter()
+            .map(|c| &c.value)
+            .eq(items.iter().map(|c| &c.value))
+        {
+            return;
+        }
+        if items.is_empty() {
+            let text = choices.empty_text();
+            self.close_picker();
+            self.flash(format!("[picker] {text}"));
+            return;
+        }
+        let now = self.now;
+        if let Some(p) = self.picker.as_mut() {
+            p.set_items(items);
+            if choices == commands::Choices::PendingApprovals {
+                p.locked_until = Some(now + APPROVAL_GUARD);
+            }
+        }
+    }
+
+    fn picker_key(&mut self, key: Key, ev: KeyEvent) -> Vec<Action> {
+        let page = self.geom.height.saturating_div(2).saturating_sub(2).max(1) as isize;
+        let Some(p) = self.picker.as_mut() else {
+            return Vec::new();
+        };
+        match keymap::lookup(Scope::Picker, &[key]) {
+            Lookup::Act(Act::PickerNext) => p.step(1),
+            Lookup::Act(Act::PickerPrev) => p.step(-1),
+            Lookup::Act(Act::PickerPageDown) => p.page(page),
+            Lookup::Act(Act::PickerPageUp) => p.page(-page),
+            Lookup::Act(Act::PickerCancel) => self.close_picker(),
+            Lookup::Act(Act::Backspace) => p.pop_filter(),
+            Lookup::Act(Act::DeleteToStart) => p.clear_filter(),
+            Lookup::Act(Act::PickerAccept) => {
+                if p.locked_until.is_some_and(|t| self.now < t) {
+                    return Vec::new();
+                }
+                let Some(choice) = p.selected_choice() else {
+                    return Vec::new();
+                };
+                let line = format!("{} {}", p.command, choice.value);
+                self.close_picker();
+                // Exactly what typing the command with this value would do (for an approval
+                // too: choosing the row is the explicit, typed-style answer).
+                return commands::dispatch(self, &line)
+                    .map(|a| vec![Action::User(a)])
+                    .unwrap_or_default();
+            }
+            _ => {
+                if let KeyCode::Char(c) = ev.code
+                    && !ev.modifiers.contains(KeyModifiers::CONTROL)
+                    && !ev.modifiers.contains(KeyModifiers::ALT)
+                {
+                    p.push_filter(c);
+                }
+            }
+        }
+        Vec::new()
+    }
+
     // ---- command menu
 
     /// The menu's entries for the active line (INSERT input starting with `/`, or the `:`
@@ -1214,6 +1363,7 @@ impl App {
 
     pub fn menu_open(&self) -> bool {
         self.secret.is_none()
+            && self.picker.is_none()
             && !self.menu_dismissed
             && matches!(self.mode, Mode::Insert | Mode::Command)
             && self.overlay.is_none()

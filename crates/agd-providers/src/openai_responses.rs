@@ -166,6 +166,7 @@ impl ProviderDialect for OpenAiResponsesDialect {
             headers,
             body: body_bytes,
             timeout_ms: opts.timeout_ms,
+            method: Default::default(),
         })
     }
 

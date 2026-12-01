@@ -285,6 +285,7 @@ impl ProviderDialect for GeminiDialect {
             headers,
             body,
             timeout_ms: opts.timeout_ms,
+            method: Default::default(),
         })
     }
 

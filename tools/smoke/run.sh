@@ -88,6 +88,8 @@ default_model = "$MODEL"
 [providers.synthetic]
 api_key = "test-key-not-real"
 anthropic_base_url = "http://127.0.0.1:$PORT"
+# The model listing (GET {openai_base_url}/models) goes to the mock too.
+openai_base_url = "http://127.0.0.1:$PORT/openai/v1"
 TOML
   python3 -I "$HERE/mock_anthropic.py" "$PORT" "$MOCK_LOG" &
   MOCK_PID=$!
@@ -148,12 +150,21 @@ sys.exit(0 if (u and "Say hello." in u[0]["text"]
     && pass "pty driver expectations" || { fail "pty driver expectations"; }
   sed 's/^/    /' "$TMP/pty.out"
   sleep 0.5
-  check "pty session caused exactly one more request (/nope, /status stayed local)" \
-    test "$(( $(requests) - BEFORE ))" -eq 1
+  check "pty session caused exactly two more requests (two prompts; /nope, /status, /model stayed local)" \
+    test "$(( $(requests) - BEFORE ))" -eq 2
+  check "the turn after the picker went to the mock with the chosen model name" python3 -I -c '
+import json,sys
+lines=[json.loads(l) for l in open(sys.argv[1])]
+sys.exit(0 if lines and lines[-1]["model"]=="mock-live-beta" and lines[-1]["path"]=="/v1/messages" else 1)' "$MOCK_LOG"
+  check "the daemon fetched the live catalogue with the Bearer key (one GET, cached for the session)" python3 -I -c '
+import json,sys
+gets=[json.loads(l) for l in open(sys.argv[1])]
+sys.exit(0 if len(gets)==1 and gets[0]["path"].startswith("/openai/v1/models") and gets[0]["bearer"]=="Bearer " else 1)' "$MOCK_LOG.get"
+  check "agd status shows the chosen model" bash -c "'$AGD' status --socket '$SOCK' | grep -q 'model=synthetic:mock-live-beta'"
 
   echo "== agd tui --once"
   check "agd tui --once finds golem and renders" bash -c \
-    "'$AGD' tui --socket '$SOCK' --once | grep -q 'synthetic:test-model'"
+    "'$AGD' tui --socket '$SOCK' --once | grep -q 'synthetic:mock-live-beta'"
 
   # ---- client effector: the daemon's tools run on golem's machine --------------------------
   echo "== client effector (daemon effector = \"client\", golem attached with --workspace)"

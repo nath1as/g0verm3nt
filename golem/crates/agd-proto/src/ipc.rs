@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::effect::{EffectRequest, EffectResponse, HostInfo};
 use crate::error::ProtoError;
-use crate::provider::{ProviderStatus, Secret};
+use crate::provider::{ModelInfo, ProviderStatus, Secret};
 use crate::scheduler::{Intention, PendingApproval};
 use crate::schema::{AttentionLane, ShardId, TaintLevel, TurnOutcome};
 use crate::usage::UsageReport;
@@ -372,6 +372,13 @@ pub enum Request {
     ProviderClear {
         provider: String,
     },
+    /// List the models the daemon can route to. Needs the `models` capability.
+    ListModels,
+    /// Switch the active model (spec or alias). Answered with `Ack` or `Error`
+    /// (`unknown_model`, `provider_not_configured`). Takes effect at the next turn boundary.
+    SetModel {
+        model: String,
+    },
 }
 
 /// IPC responses returned over the local Unix domain socket.
@@ -426,6 +433,11 @@ pub enum Response {
     /// Answer to [`Request::ProviderList`].
     ProviderList {
         providers: Vec<ProviderStatus>,
+    },
+    /// Answer to [`Request::ListModels`].
+    ModelList {
+        active: String,
+        models: Vec<ModelInfo>,
     },
     Error {
         code: String,

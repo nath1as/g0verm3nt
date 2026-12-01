@@ -19,6 +19,7 @@ use crate::app::{App, Approval, BOX_SUBJECT_LINES, Mode, Overlay, PendingKind, R
 use crate::items::{self, compact_tokens, user_lines};
 use crate::keymap::{self, HelpLine};
 use crate::markdown::{hard_wrap, text_width, wrap_plain};
+use crate::picker::PickerLine;
 use crate::theme::Theme;
 use crate::transcript::Item;
 
@@ -314,6 +315,15 @@ fn hint_text(app: &App) -> String {
     let sep = " · ";
     if app.secret.is_some() {
         return ["enter store the key", "esc cancel"].join(sep);
+    }
+    if app.picker.is_some() {
+        return [
+            "type to filter",
+            "up/down choose",
+            "enter select",
+            "esc cancel",
+        ]
+        .join(sep);
     }
     match app.mode {
         Mode::Insert => {
@@ -827,6 +837,136 @@ fn draw_menu(f: &mut Frame, app: &App, area_above: Rect, theme: &Theme) {
     f.render_widget(Paragraph::new(lines), rect);
 }
 
+/// The picker: the menu, taller (up to half the screen), with the command as its title, group
+/// headers, a marker on the current value, unselectable rows dim with their reason, and the
+/// filter on the bottom edge. Returns where the cursor goes (after the filter text).
+fn draw_picker(f: &mut Frame, app: &App, area_above: Rect, theme: &Theme) -> Option<(u16, u16)> {
+    let picker = app.picker.as_ref()?;
+    // Borders take two rows; at least one row of content.
+    let max_total = ((app.geom.height / 2).max(3)).min(area_above.height as usize);
+    if max_total < 3 {
+        return None;
+    }
+    let (lines, sel_line) = picker.layout();
+    let items = picker.items.as_deref().unwrap_or(&[]);
+    let content = lines.len().max(1).min(max_total - 2);
+    let total_h = content + 2;
+    let rect = Rect::new(
+        area_above.x,
+        area_above.y + area_above.height - total_h as u16,
+        area_above.width,
+        total_h as u16,
+    );
+    f.render_widget(Clear, rect);
+    let width = rect.width as usize;
+    let rule = theme.glyphs.rule;
+    let ascii = theme.glyphs.bar == "|";
+    let edge = |label: &str| {
+        let used = text_width(label) + 3;
+        Line::from(vec![
+            Span::styled(format!(" {rule}{rule} "), theme.dim()),
+            Span::styled(label.to_string(), theme.accent().patch(theme.bold())),
+            Span::styled(
+                format!(" {}", rule.repeat(width.saturating_sub(used + 1))),
+                theme.dim(),
+            ),
+        ])
+    };
+    let top = edge(&picker.command);
+    let (bottom_label, cursor_col) = if picker.filter.is_empty() {
+        ("type to filter".to_string(), None)
+    } else {
+        let label = format!("filter: {}", picker.filter);
+        let col = 4 + text_width(&label);
+        (label, Some(col))
+    };
+    let bottom_style = if picker.filter.is_empty() {
+        theme.dim()
+    } else {
+        Style::new()
+    };
+    let bottom = Line::from(vec![
+        Span::styled(format!(" {rule}{rule} "), theme.dim()),
+        Span::styled(bottom_label.clone(), bottom_style),
+        Span::styled(
+            format!(
+                " {}",
+                rule.repeat(width.saturating_sub(text_width(&bottom_label) + 5))
+            ),
+            theme.dim(),
+        ),
+    ]);
+
+    let mut body: Vec<Line<'static>> = Vec::new();
+    if picker.items.is_none() {
+        body.push(Line::from(Span::styled(
+            format!("   loading{}", theme.glyphs.ellipsis),
+            theme.dim(),
+        )));
+    } else if lines.is_empty() {
+        body.push(Line::from(Span::styled("   (no match)", theme.dim())));
+    } else {
+        let value_w = picker
+            .visible()
+            .iter()
+            .map(|i| text_width(&items[*i].value))
+            .max()
+            .unwrap_or(0)
+            .min(width / 2)
+            + 2;
+        let start = match sel_line {
+            Some(sl) if sl >= content => sl + 1 - content,
+            _ => 0,
+        };
+        for line in lines.iter().skip(start).take(content) {
+            match line {
+                PickerLine::Header(g) => body.push(Line::from(Span::styled(
+                    format!("  {}", items::scrub(g)),
+                    theme.dim().patch(theme.bold()),
+                ))),
+                PickerLine::Row(i) => {
+                    let c = &items[*i];
+                    let selected = picker.selected == Some(*i);
+                    let marker = match (selected, ascii) {
+                        (true, false) => " ▸ ",
+                        (true, true) => " > ",
+                        (false, _) => "   ",
+                    };
+                    let current = if c.current { theme.glyphs.bullet } else { " " };
+                    let value = items::scrub(&c.value);
+                    let value = format!("{value:<value_w$}");
+                    let (value_style, text) = match &c.disabled {
+                        Some(reason) => (theme.dim(), items::scrub(reason)),
+                        None if selected => (
+                            theme.accent().patch(theme.bold()),
+                            items::scrub(&c.description),
+                        ),
+                        None => (Style::new(), items::scrub(&c.description)),
+                    };
+                    body.push(Line::from(vec![
+                        Span::styled(marker, theme.accent()),
+                        Span::styled(format!("{current} "), theme.accent()),
+                        Span::styled(value, value_style),
+                        Span::styled(text, theme.dim()),
+                    ]));
+                }
+            }
+        }
+    }
+    let mut all = vec![top];
+    all.extend(body);
+    while all.len() < total_h - 1 {
+        all.push(Line::from(""));
+    }
+    all.push(bottom);
+    f.render_widget(Paragraph::new(all), rect);
+    let col = cursor_col.unwrap_or(4);
+    Some((
+        rect.x + (col as u16).min(rect.width.saturating_sub(1)),
+        rect.y + rect.height - 1,
+    ))
+}
+
 // ---------------------------------------------------------------------------- the frame
 
 /// Draw the whole interface.
@@ -1037,10 +1177,17 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme) {
         let above = Rect::new(area.x, area.y, area.width, in_area.y.saturating_sub(area.y));
         draw_menu(f, app, above, theme);
     }
+    let mut picker_cursor = None;
+    if app.picker.is_some() && !secret {
+        let above = Rect::new(area.x, area.y, area.width, in_area.y.saturating_sub(area.y));
+        picker_cursor = draw_picker(f, app, above, theme);
+    }
     draw_overlay(f, app, area, theme);
 
-    // The cursor: in the prompt, or on the `:` / `/` line.
-    if app.overlay.is_none() {
+    // The cursor: in the prompt, or on the `:` / `/` line, or on the picker's filter.
+    if let Some(pos) = picker_cursor {
+        f.set_cursor_position(pos);
+    } else if app.overlay.is_none() {
         match msg_cursor {
             Some((row, col)) => {
                 f.set_cursor_position((

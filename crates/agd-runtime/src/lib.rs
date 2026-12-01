@@ -21,6 +21,7 @@ pub mod hooks;
 pub mod ipc;
 pub mod m5;
 pub mod mcp;
+pub mod model_state;
 pub mod orchestration_tools;
 pub mod providers;
 pub mod sandbox;

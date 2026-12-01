@@ -7,25 +7,34 @@
 //! Nothing here prints, logs or returns a key. Failures carry a code and a message that names
 //! the provider only.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agd_core::redact::SecretRedactor;
 use agd_core::resolve::{PromptPlan, RebaseTrigger, SystemBlock};
 use agd_core::schema::{ContentBlock, MessageRole, ModelId, ProviderId, TaintLevel};
 use agd_core::wire::WireMessage;
+use agd_providers::catalogue::{catalogue_request, fetch_catalogue};
 use agd_providers::{GenerateOptions, ModelRouter, ProviderError};
-use agd_proto::{PROVIDER_IDS, ProviderStatus, Secret};
+use agd_proto::{ModelInfo, PROVIDER_IDS, ProviderStatus, Secret};
 
-use crate::config::{AgdConfig, VaultKeys};
+use crate::config::{AgdConfig, VaultKeys, canonical_spec, parse_model_spec};
 use crate::vault::Vault;
 
 /// Shortest key accepted.
 pub const MIN_KEY_LEN: usize = 8;
 /// Longest key accepted (a sanity bound, well above any real key).
 pub const MAX_KEY_LEN: usize = 4096;
+
+/// How long a fetched model catalogue is reused.
+pub const CATALOGUE_TTL: Duration = Duration::from_secs(600);
+/// Longest wait for a provider's model listing.
+pub const CATALOGUE_TIMEOUT: Duration = Duration::from_secs(5);
+/// `ModelInfo.note` on a provider's first model when its live catalogue could not be fetched.
+pub const CATALOGUE_UNAVAILABLE_NOTE: &str = "live catalogue unavailable; showing built-in models";
 
 /// A refused provider request: `code` is the wire `Error.code`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +157,12 @@ pub struct ProviderManager {
     op: tokio::sync::Mutex<()>,
     plaintext_warned: AtomicBool,
     validation_timeout: Duration,
+    /// Live model catalogues by provider id, with the time they were fetched.
+    catalogues: Mutex<HashMap<String, (Instant, Vec<String>)>>,
+    /// Bumped whenever a key changes, so a fetch that started before the change is not cached.
+    catalogue_epoch: AtomicU64,
+    catalogue_ttl: Duration,
+    catalogue_timeout: Duration,
 }
 
 impl std::fmt::Debug for ProviderManager {
@@ -179,7 +194,170 @@ impl ProviderManager {
             op: tokio::sync::Mutex::new(()),
             plaintext_warned: AtomicBool::new(false),
             validation_timeout: Duration::from_secs(30),
+            catalogues: Mutex::new(HashMap::new()),
+            catalogue_epoch: AtomicU64::new(0),
+            catalogue_ttl: CATALOGUE_TTL,
+            catalogue_timeout: CATALOGUE_TIMEOUT,
         }
+    }
+
+    /// Test hook: how long a catalogue is cached and how long a fetch may take.
+    pub fn with_catalogue_limits(mut self, ttl: Duration, timeout: Duration) -> Self {
+        self.catalogue_ttl = ttl;
+        self.catalogue_timeout = timeout;
+        self
+    }
+
+    fn invalidate_catalogue(&self, provider: &str) {
+        self.catalogue_epoch.fetch_add(1, Ordering::AcqRel);
+        self.catalogues.lock().unwrap_or_else(|e| e.into_inner()).remove(provider);
+    }
+
+    /// The provider's live model ids: cached, else fetched. `None` on any failure (nothing about
+    /// the failure beyond a status code is kept or logged; never a key or a body).
+    async fn live_catalogue(&self, provider: &str, key: &str) -> Option<Vec<String>> {
+        if let Some((at, ids)) = self.catalogues.lock().unwrap_or_else(|e| e.into_inner()).get(provider)
+            && at.elapsed() < self.catalogue_ttl
+        {
+            return Some(ids.clone());
+        }
+        let (kind, base) = self.config.provider_catalogue(provider)?;
+        let req = catalogue_request(kind, &base, key, self.catalogue_timeout)?;
+        let epoch = self.catalogue_epoch.load(Ordering::Acquire);
+        match fetch_catalogue(self.router.transport().as_ref(), kind, req, self.catalogue_timeout).await {
+            Ok(ids) => {
+                if self.catalogue_epoch.load(Ordering::Acquire) == epoch {
+                    self.catalogues
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(provider.to_string(), (Instant::now(), ids.clone()));
+                }
+                Some(ids)
+            }
+            Err(err) => {
+                tracing::debug!(provider, error = ?err, "model catalogue not fetched");
+                None
+            }
+        }
+    }
+
+    /// The model a client asked for, as its full `provider:model` spec, resolved the way the
+    /// router does (aliases and `provider:model`), then by the spec parser for a cloud model
+    /// whose provider is registered. Errors: `unknown_model`, `provider_not_configured`.
+    pub fn resolve_model(&self, requested: &str) -> Result<String, ProviderFailure> {
+        let requested = requested.trim();
+        if requested.is_empty() || requested.len() > 200 || requested.chars().any(char::is_control) {
+            return Err(ProviderFailure::new("unknown_model", "no such model"));
+        }
+        if let Ok((_, id)) = self.router.resolve_alias(requested) {
+            return Ok(canonical_spec(&id));
+        }
+        if let Some(parsed) = parse_model_spec(requested)
+            && parsed.provider != ProviderId::Local
+            && parsed.provider != ProviderId::Agy
+        {
+            let spec = canonical_spec(&parsed);
+            let provider = spec.split(':').next().unwrap_or_default().to_string();
+            if self.router.resolve_alias(&spec).is_ok() {
+                return Ok(spec);
+            }
+            if self.router.endpoint(&provider).is_none() {
+                return Err(ProviderFailure::new(
+                    "provider_not_configured",
+                    format!("{provider} has no API key; add one with /provider add {provider}"),
+                ));
+            }
+        }
+        Err(ProviderFailure::new(
+            "unknown_model",
+            format!("no such model `{}`", printable(requested)),
+        ))
+    }
+
+    /// `active` as a full spec when it resolves, else unchanged.
+    pub fn canonical_active(&self, active: &str) -> String {
+        self.router
+            .resolve_alias(active)
+            .map(|(_, id)| canonical_spec(&id))
+            .unwrap_or_else(|_| active.to_string())
+    }
+
+    /// Every model the daemon can route to, grouped by provider in provider order: the built-in
+    /// aliases (also for providers without a key, `available: false`) plus each keyed provider's
+    /// live catalogue. Providers are fetched concurrently.
+    pub async fn list_models(&self) -> Vec<ModelInfo> {
+        let keys = self.keys_snapshot();
+        let default_spec = parse_model_spec(&self.config.default_model).map(|m| canonical_spec(&m));
+        let fetches = PROVIDER_IDS.iter().map(|id| {
+            let key = self.config.provider_key(id, &keys).map(|(k, _)| k);
+            async move {
+                match key {
+                    Some(key) => Some(self.live_catalogue(id, &key).await),
+                    None => None,
+                }
+            }
+        });
+        let live: Vec<Option<Option<Vec<String>>>> = futures::future::join_all(fetches).await;
+
+        let mut out = Vec::new();
+        for (id, live) in PROVIDER_IDS.iter().zip(live) {
+            let available = live.is_some();
+            // (spec, aliases) in built-in order.
+            let mut entries: Vec<(String, Vec<String>)> = Vec::new();
+            for (alias, model) in self.config.builtin_aliases(id) {
+                let spec = canonical_spec(&model);
+                let at = match entries.iter().position(|(s, _)| *s == spec) {
+                    Some(i) => i,
+                    None => {
+                        entries.push((spec.clone(), Vec::new()));
+                        entries.len() - 1
+                    }
+                };
+                if alias != spec && alias != model.model && alias != "default" && !entries[at].1.contains(&alias) {
+                    entries[at].1.push(alias);
+                }
+            }
+            if let Some(spec) = &default_spec
+                && spec.split(':').next() == Some(id)
+                && !entries.iter().any(|(s, _)| s == spec)
+            {
+                entries.push((spec.clone(), Vec::new()));
+            }
+            let mut note_first = false;
+            match live {
+                Some(Some(ids)) => {
+                    let mut extra: Vec<String> = ids
+                        .into_iter()
+                        .map(|m| format!("{id}:{m}"))
+                        .filter(|spec| !entries.iter().any(|(s, _)| s == spec))
+                        .collect();
+                    extra.sort();
+                    entries.extend(extra.into_iter().map(|s| (s, Vec::new())));
+                }
+                Some(None) => note_first = true,
+                None => {}
+            }
+            for (i, (spec, aliases)) in entries.into_iter().enumerate() {
+                out.push(ModelInfo {
+                    is_default: default_spec.as_deref() == Some(spec.as_str()),
+                    spec,
+                    provider: (*id).to_string(),
+                    aliases,
+                    available,
+                    note: (note_first && i == 0).then(|| CATALOGUE_UNAVAILABLE_NOTE.to_string()),
+                });
+            }
+        }
+        // The local endpoint is always registered.
+        out.push(ModelInfo {
+            is_default: default_spec.as_deref() == Some("local:default"),
+            spec: "local:default".into(),
+            provider: "local".into(),
+            aliases: vec!["local".into()],
+            available: true,
+            note: None,
+        });
+        out
     }
 
     /// Test hook: bound the validation request.
@@ -269,6 +447,7 @@ impl ProviderManager {
 
         // 5. Swap the endpoint and its aliases (atomic; calls in flight finish on the old one).
         self.router.replace_provider(profile, aliases);
+        self.invalidate_catalogue(provider);
         Ok(ProviderChange {
             provider: provider.to_string(),
         })
@@ -293,6 +472,7 @@ impl ProviderManager {
             Some((profile, aliases)) => self.router.replace_provider(profile, aliases),
             None => self.router.remove_provider(provider),
         }
+        self.invalidate_catalogue(provider);
         Ok(ProviderChange {
             provider: provider.to_string(),
         })
@@ -353,4 +533,227 @@ impl ProviderManager {
 /// A provider id as echoed in an error: short and without control characters.
 fn printable(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(32).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agd_providers::types::ProviderFuture;
+    use agd_providers::{BoxByteStream, HttpMethod, HttpRequest, HttpTransport, MockTransport};
+    use crate::vault::FileVault;
+
+    const KEY_A: &str = "ant-live-key-AAAA-1111";
+    const KEY_B: &str = "ant-live-key-BBBB-2222";
+
+    fn config() -> AgdConfig {
+        let mut cfg = AgdConfig {
+            default_model: "synthetic:syn:small:text".into(),
+            ..AgdConfig::default()
+        };
+        cfg.providers.anthropic.api_key_env = "AGD_TEST_UNSET_ANTHROPIC".into();
+        cfg.providers.openai.api_key_env = "AGD_TEST_UNSET_OPENAI".into();
+        cfg.providers.gemini.api_key_env = "AGD_TEST_UNSET_GEMINI".into();
+        cfg.providers.synthetic.api_key_env = "AGD_TEST_UNSET_SYNTHETIC".into();
+        cfg
+    }
+
+    fn manager(
+        cfg: AgdConfig,
+        transport: Arc<dyn HttpTransport>,
+        keys: &[(&str, &str)],
+        vault: Option<Arc<dyn Vault>>,
+    ) -> ProviderManager {
+        let mut loaded = VaultKeys::new();
+        for (p, k) in keys {
+            loaded.insert((*p).to_string(), Secret::new(*k));
+        }
+        let router = Arc::new(cfg.build_model_router_with_vault(transport, &loaded));
+        ProviderManager::new(cfg, router, SecretRedactor::new(&[]), vault, None, loaded)
+    }
+
+    fn by_provider<'a>(models: &'a [ModelInfo], provider: &str) -> Vec<&'a ModelInfo> {
+        models.iter().filter(|m| m.provider == provider).collect()
+    }
+
+    #[tokio::test]
+    async fn without_keys_every_provider_lists_its_builtin_models_unavailable() {
+        let transport = Arc::new(MockTransport::new());
+        let m = manager(config(), transport.clone(), &[], None);
+        let models = m.list_models().await;
+        assert!(transport.take_recorded().is_empty(), "no key, no request");
+        for p in PROVIDER_IDS {
+            let group = by_provider(&models, p);
+            assert!(!group.is_empty(), "{p}");
+            assert!(group.iter().all(|e| !e.available && e.note.is_none()), "{p}");
+            assert!(group.iter().all(|e| e.spec.starts_with(&format!("{p}:"))));
+        }
+        let sonnet = models.iter().find(|e| e.spec == "anthropic:claude-sonnet-4-5").unwrap();
+        assert_eq!(sonnet.aliases, vec!["sonnet".to_string()]);
+        let glm = models.iter().find(|e| e.spec == "synthetic:hf:zai-org/GLM-5.3").unwrap();
+        assert_eq!(glm.aliases, vec!["glm".to_string()]);
+        let small = models.iter().find(|e| e.spec == "synthetic:syn:small:text").unwrap();
+        assert!(small.is_default && small.aliases.contains(&"flash".to_string()));
+        assert_eq!(models.iter().filter(|e| e.is_default).count(), 1);
+        let local = models.last().unwrap();
+        assert_eq!((local.spec.as_str(), local.available), ("local:default", true));
+        // Specs are unique.
+        let mut specs: Vec<_> = models.iter().map(|e| e.spec.clone()).collect();
+        specs.sort();
+        specs.dedup();
+        assert_eq!(specs.len(), models.len());
+    }
+
+    #[tokio::test]
+    async fn live_catalogue_is_merged_cached_and_dropped_when_the_key_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault: Arc<dyn Vault> = Arc::new(FileVault::open(dir.path().join("vault.json"), None).unwrap());
+        let transport = Arc::new(MockTransport::new());
+        let m = manager(config(), transport.clone(), &[("anthropic", KEY_A)], Some(vault));
+        let body = br#"{"data":[{"id":"claude-sonnet-4-5"},{"id":"claude-live-9"}]}"#;
+        transport.push_get_body("api.anthropic.com/v1/models", body.to_vec());
+
+        let models = m.list_models().await;
+        let ant = by_provider(&models, "anthropic");
+        assert!(ant.iter().all(|e| e.available && e.note.is_none()));
+        assert_eq!(ant.iter().filter(|e| e.spec == "anthropic:claude-sonnet-4-5").count(), 1);
+        let live = ant.iter().find(|e| e.spec == "anthropic:claude-live-9").unwrap();
+        assert!(live.aliases.is_empty());
+        assert!(models.iter().filter(|e| e.provider == "openai").all(|e| !e.available));
+
+        let recorded = transport.take_recorded();
+        assert_eq!(recorded.len(), 1, "only the keyed provider is fetched");
+        let req = &recorded[0];
+        assert_eq!(req.method, HttpMethod::Get);
+        assert_eq!(req.url, "https://api.anthropic.com/v1/models?limit=1000");
+        assert!(req.headers.iter().any(|(k, v)| k == "x-api-key" && v == KEY_A));
+        assert_eq!(req.timeout_ms, 5000);
+
+        // Second call: served from the cache, no request.
+        let again = m.list_models().await;
+        assert_eq!(again, models);
+        assert!(transport.take_recorded().is_empty());
+
+        // A key change drops that provider's cache.
+        transport.push_sse_chunks(vec![b"{}".to_vec()]); // validation POST answer (any stream)
+        m.set("anthropic", &Secret::new(KEY_B)).await.unwrap();
+        transport.take_recorded();
+        transport.push_get_body("api.anthropic.com/v1/models", br#"{"data":[{"id":"claude-new-1"}]}"#.to_vec());
+        let after = m.list_models().await;
+        let recorded = transport.take_recorded();
+        assert_eq!(recorded.len(), 1, "refetched after the key changed");
+        // Whether or not the validation call accepted the stub answer, the cache was dropped.
+        assert!(after.iter().any(|e| e.provider == "anthropic"));
+    }
+
+    #[tokio::test]
+    async fn clearing_a_key_drops_the_cache_too() {
+        let transport = Arc::new(MockTransport::new());
+        let m = manager(config(), transport.clone(), &[("anthropic", KEY_A)], None);
+        transport.push_get_body("v1/models", br#"{"data":[{"id":"claude-a"}]}"#.to_vec());
+        m.list_models().await;
+        transport.take_recorded();
+        m.clear("anthropic").await.unwrap();
+        let models = m.list_models().await;
+        assert!(transport.take_recorded().is_empty(), "no key, no fetch");
+        assert!(by_provider(&models, "anthropic").iter().all(|e| !e.available && e.spec != "anthropic:claude-a"));
+    }
+
+    #[tokio::test]
+    async fn failures_fall_back_to_the_builtin_list_with_a_note_and_leak_nothing() {
+        // Error whose body carries the key, a garbage 200 body, an empty listing.
+        let cases: Vec<Box<dyn Fn(&MockTransport)>> = vec![
+            Box::new(|t| {
+                t.push_get_error(
+                    "v1/models",
+                    ProviderError::HttpStatus { status: 401, body: format!("bad key {KEY_A}") },
+                )
+            }),
+            Box::new(|t| t.push_get_body("v1/models", b"<html>oops".to_vec())),
+            Box::new(|t| t.push_get_body("v1/models", br#"{"data":[]}"#.to_vec())),
+            Box::new(|_| {}), // nothing scripted: transport error
+        ];
+        for script in cases {
+            let transport = Arc::new(MockTransport::new());
+            script(&transport);
+            let m = manager(config(), transport.clone(), &[("anthropic", KEY_A)], None);
+            let models = m.list_models().await;
+            let ant = by_provider(&models, "anthropic");
+            assert_eq!(ant[0].note.as_deref(), Some(CATALOGUE_UNAVAILABLE_NOTE));
+            assert!(ant[1..].iter().all(|e| e.note.is_none()));
+            assert!(ant.iter().all(|e| e.available));
+            assert!(ant.iter().any(|e| e.spec == "anthropic:claude-sonnet-4-5"));
+            assert!(!serde_json::to_string(&models).unwrap().contains(KEY_A));
+            // Failures are not cached: the next call tries again.
+            transport.take_recorded();
+            m.list_models().await;
+            assert_eq!(transport.take_recorded().len(), 1);
+        }
+    }
+
+    /// Never answers a GET.
+    struct Hang;
+    impl HttpTransport for Hang {
+        fn post_stream<'a>(
+            &'a self,
+            _req: HttpRequest,
+        ) -> ProviderFuture<'a, Result<BoxByteStream, ProviderError>> {
+            Box::pin(futures::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hanging_provider_times_out_and_falls_back() {
+        let m = manager(config(), Arc::new(Hang), &[("anthropic", KEY_A)], None)
+            .with_catalogue_limits(CATALOGUE_TTL, Duration::from_millis(100));
+        let started = Instant::now();
+        let models = m.list_models().await;
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(by_provider(&models, "anthropic")[0].note.as_deref(), Some(CATALOGUE_UNAVAILABLE_NOTE));
+    }
+
+    #[tokio::test]
+    async fn providers_are_fetched_concurrently_and_expiry_refetches() {
+        let transport = Arc::new(MockTransport::new());
+        let keys = [("anthropic", KEY_A), ("openai", "oai-key-1234567"), ("gemini", "gem-key-1234567"), ("synthetic", "syn-key-1234567")];
+        let m = manager(config(), transport.clone(), &keys, None)
+            .with_catalogue_limits(Duration::ZERO, CATALOGUE_TIMEOUT);
+        transport.push_get_body("api.anthropic.com", br#"{"data":[{"id":"a1"}]}"#.to_vec());
+        transport.push_get_body("api.openai.com/v1/models", br#"{"data":[{"id":"gpt-live"}]}"#.to_vec());
+        transport.push_get_body("v1beta/models", br#"{"models":[{"name":"models/gemini-live"}]}"#.to_vec());
+        transport.push_get_body("synthetic.new/openai/v1/models", br#"{"data":[{"id":"hf:x/Live"}]}"#.to_vec());
+        let models = m.list_models().await;
+        for spec in ["anthropic:a1", "openai:gpt-live", "gemini:gemini-live", "synthetic:hf:x/Live"] {
+            assert!(models.iter().any(|e| e.spec == spec), "{spec}");
+        }
+        let recorded = transport.take_recorded();
+        assert_eq!(recorded.len(), 4);
+        let auth = |needle: &str| recorded.iter().find(|r| r.url.contains(needle)).unwrap();
+        assert!(auth("api.openai.com").headers.iter().any(|(k, v)| k == "authorization" && v == "Bearer oai-key-1234567"));
+        assert!(auth("v1beta").headers.iter().any(|(k, v)| k == "x-goog-api-key" && v == "gem-key-1234567"));
+        assert!(auth("synthetic.new").headers.iter().any(|(k, v)| k == "authorization" && v == "Bearer syn-key-1234567"));
+        // TTL zero: the next call fetches again.
+        m.list_models().await;
+        assert_eq!(transport.take_recorded().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn resolve_model_reports_unknown_and_unconfigured() {
+        let m = manager(config(), Arc::new(MockTransport::new()), &[("synthetic", "syn-key-1234567")], None);
+        assert_eq!(m.resolve_model("flash").unwrap(), "synthetic:syn:small:text");
+        assert_eq!(m.resolve_model("glm").unwrap(), "synthetic:hf:zai-org/GLM-5.3");
+        assert_eq!(m.resolve_model("synthetic:hf:some/Other").unwrap(), "synthetic:hf:some/Other");
+        assert_eq!(m.resolve_model("local").unwrap(), "local:default");
+        for (input, code) in [
+            ("nonsense", "unknown_model"),
+            ("", "unknown_model"),
+            ("local-ish", "unknown_model"),
+            ("sonnet", "provider_not_configured"),
+            ("anthropic:claude-whatever", "provider_not_configured"),
+            ("gpt-4o", "provider_not_configured"),
+            ("gemini-flash", "provider_not_configured"),
+        ] {
+            assert_eq!(m.resolve_model(input).unwrap_err().code, code, "{input:?}");
+        }
+        assert_eq!(m.canonical_active("flash"), "synthetic:syn:small:text");
+    }
 }

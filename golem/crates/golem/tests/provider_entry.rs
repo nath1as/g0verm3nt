@@ -221,8 +221,6 @@ fn a_key_as_command_argument_is_refused_without_echo_and_leaves_no_trace() {
         format!("/provider add {KEY}"),
         format!("/provider {KEY}"),
         format!("/provider list {KEY}"),
-        "/provider add".to_string(),
-        "/login".to_string(),
     ] {
         let mut app = with_caps(&["providers"]);
         type_text(&mut app, &line);
@@ -251,6 +249,30 @@ fn a_key_as_command_argument_is_refused_without_echo_and_leaves_no_trace() {
         msg.contains("cannot be given as a command argument") && msg.contains("masked prompt"),
         "{msg}"
     );
+}
+
+/// Without a name these open the provider picker (the choices come from the daemon); choosing
+/// a row for `add` / `login` then continues into the same masked entry as typing the name.
+#[test]
+fn without_a_name_add_and_login_open_the_provider_picker_not_an_entry() {
+    for line in ["/provider add", "/login"] {
+        let mut app = with_caps(&["providers"]);
+        type_text(&mut app, line);
+        let actions = enter(&mut app);
+        assert_eq!(
+            actions,
+            vec![Action::User(UserAction::LoadChoices(
+                golem::picker::RemoteList::Providers
+            ))],
+            "{line}"
+        );
+        assert!(app.picker.is_some() && app.secret.is_none(), "{line}");
+        assert!(app.input.text().is_empty());
+        assert!(
+            app.history().is_empty(),
+            "{line}: provider commands are never remembered"
+        );
+    }
 }
 
 #[test]

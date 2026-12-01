@@ -945,6 +945,7 @@ impl McpHttpClient {
             headers,
             body,
             timeout_ms,
+            method: Default::default(),
         }
     }
 

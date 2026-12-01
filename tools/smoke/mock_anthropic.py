@@ -15,6 +15,11 @@ With the environment variable MOCK_ACCEPT_KEY set, a request whose `Authorizatio
 `x-api-key` is not exactly that key is answered with 401 (and logged with "key_ok": false); the
 log never contains the key. Without it every request is accepted ("key_ok": null).
 
+A GET whose path ends in `/models` (a provider's model listing) is answered with two model ids,
+`mock-live-alpha` and `mock-live-beta`, in the OpenAI/Synthetic shape (`data[].id`). It is logged
+to LOGFILE + ".get" (path and auth kind only, never the key), not to LOGFILE, so request counts
+of the inference calls are unchanged. Any other GET is a 404.
+
 The log line of a scripted run also records `tool_results`: the tool_result blocks of the last
 message (tool_use_id, is_error and the first 200 characters of the content), so a test can see
 what the daemon sent back. Dependency-free.
@@ -136,12 +141,41 @@ def key_state(headers):
     return bearer == "Bearer " + required or headers.get("x-api-key") == required
 
 
-def make_handler(log, script):
+def make_handler(log, script, get_log=None):
     counter = {"n": 0}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
+
+        def do_GET(self):
+            path = self.path.split("?", 1)[0]
+            if not path.endswith("/models"):
+                self.send_response(404)
+                self.send_header("content-length", "0")
+                self.end_headers()
+                return
+            if get_log is not None:
+                get_log.write(
+                    json.dumps(
+                        {
+                            "path": self.path,
+                            "bearer": (self.headers.get("authorization") or "")[:7],
+                            "xkey": bool(self.headers.get("x-api-key")),
+                            "key_ok": key_state(self.headers),
+                        }
+                    )
+                    + "\n"
+                )
+                get_log.flush()
+            payload = json.dumps(
+                {"data": [{"id": "mock-live-alpha"}, {"id": "mock-live-beta"}]}
+            ).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
 
         def do_POST(self):
             length = int(self.headers.get("content-length", 0))
@@ -197,8 +231,10 @@ def main():
     if len(sys.argv) > 3:
         with open(sys.argv[3]) as f:
             script = json.load(f)
-    with open(logfile, "a") as log:
-        ThreadingHTTPServer(("127.0.0.1", port), make_handler(log, script)).serve_forever()
+    with open(logfile, "a") as log, open(logfile + ".get", "a") as get_log:
+        ThreadingHTTPServer(
+            ("127.0.0.1", port), make_handler(log, script, get_log)
+        ).serve_forever()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,30 @@
+
+ golem
+ minds for hire
+
+ v0.1.0 · connected to local socket ~/.run/agathodaemon/daemon.sock
+ model syn:small:text · workspace ~/Code/proj
+
+ Tips
+   ? for shortcuts, / for commands
+   esc for NORMAL mode: j / k scroll, / searches, : runs a command
+   alt-enter queues a follow-up while a turn is running
+
+ ── /model ─────────────────────────────────────────────────────────────────────────────────────────
+  anthropic
+     anthropic:claude-sonnet-4-5            no key
+     anthropic:claude-haiku-4-5             no key
+  openai
+     openai:gpt-4o                          no key
+  synthetic
+ ▸ ● synthetic:syn:small:text               flash, syn-small · default · live catalogue unavailable;
+     synthetic:hf:zai-org/GLM-5.3           glm
+     synthetic:hf:moonshotai/Kimi-K3.1-Pro  kimi
+  local
+     local:default                          local
+ ── filter: e ──────────────────────────────────────────────────────────────────────────────────────
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ > type a message, / for commands                                                                 │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ INSERT   syn:small:text  ~/Code/proj                                  63% cached  $0.0011  ● local
+ type to filter · up/down choose · enter select · esc cancel

@@ -935,6 +935,10 @@ struct DaemonControlHandler {
     active_model: Arc<RwLock<String>>,
     /// The model "auto" resolves to and the one the daemon fell back to at start.
     fallback_alias: Arc<RwLock<String>>,
+    /// A `SetModel` received while a turn was in flight; applied at the next turn boundary.
+    pending_model: Arc<Mutex<Option<String>>>,
+    /// Where the chosen model is saved (`model.json` beside the vault).
+    model_state_path: PathBuf,
     /// `default_model` from the configuration.
     default_model: String,
 }
@@ -1383,6 +1387,40 @@ impl DaemonControlHandler {
         }
     }
 
+    /// `SetModel`: resolve, save the choice, and switch now when idle or at the next turn
+    /// boundary when a turn is in flight (the turn keeps its model).
+    fn handle_set_model(&self, requested: &str) -> std::result::Result<IpcResponse, (String, String)> {
+        let spec = self.providers.resolve_model(requested).map_err(Self::provider_error)?;
+        if let Err(err) = crate::model_state::save_model(&self.model_state_path, &spec) {
+            tracing::warn!(error = %err, "could not save the chosen model");
+        }
+        let (now, changed) = {
+            let mb = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = self.pending_model.lock().unwrap_or_else(|e| e.into_inner());
+            if mb.turn_active {
+                *pending = Some(spec.clone());
+                (false, false)
+            } else {
+                *pending = None;
+                (true, commit_model(&self.active_model, &self.fallback_alias, &spec))
+            }
+        };
+        if changed {
+            self.live_stream.record_event(
+                &self.ipc_state.events,
+                TurnEventKind::ModelChanged { model: spec.clone() },
+            );
+        }
+        Ok(IpcResponse::Ack {
+            accepted: true,
+            detail: Some(if now {
+                format!("model set to {spec}")
+            } else {
+                format!("model set to {spec} after the current turn")
+            }),
+        })
+    }
+
     /// After a key was set: if the active model was only a fallback because the configured
     /// default could not be resolved, move to the configured default now that it can.
     fn after_provider_set(&self, default_was_unresolvable: bool) {
@@ -1410,6 +1448,15 @@ impl DaemonControlHandler {
             IpcRequest::ProviderList => Ok(IpcResponse::ProviderList {
                 providers: self.providers.list(),
             }),
+            IpcRequest::ListModels => {
+                let models = self.providers.list_models().await;
+                let active = self.active_model.read().unwrap_or_else(|e| e.into_inner()).clone();
+                Ok(IpcResponse::ModelList {
+                    active: self.providers.canonical_active(&active),
+                    models,
+                })
+            }
+            IpcRequest::SetModel { model } => self.handle_set_model(&model),
             IpcRequest::ProviderSetCredential { provider, secret } => {
                 let default_unresolvable = self.router.resolve_alias(&self.default_model).is_err();
                 self.providers
@@ -1459,9 +1506,12 @@ impl ControlHandler for DaemonControlHandler {
                     | IpcRequest::ShardList
                     | IpcRequest::IntentionList
                     | IpcRequest::ProviderList
+                    | IpcRequest::ListModels
             );
             let result = match req {
                 req @ (IpcRequest::ProviderList
+                | IpcRequest::ListModels
+                | IpcRequest::SetModel { .. }
                 | IpcRequest::ProviderSetCredential { .. }
                 | IpcRequest::ProviderClear { .. }) => self.handle_provider(req).await,
                 req => self.handle_sync(req),
@@ -1747,6 +1797,18 @@ fn open_vault(
     Ok((Some(Arc::new(vault) as Arc<dyn Vault>), None, keys))
 }
 
+/// Make `spec` the active model and the "auto" fallback. True when the active model changed.
+fn commit_model(active: &RwLock<String>, fallback: &RwLock<String>, spec: &str) -> bool {
+    let changed = {
+        let mut active = active.write().unwrap_or_else(|e| e.into_inner());
+        let changed = *active != spec;
+        *active = spec.to_string();
+        changed
+    };
+    *fallback.write().unwrap_or_else(|e| e.into_inner()) = spec.to_string();
+    changed
+}
+
 fn resolve_initial_model_alias(router: &ModelRouter, configured: &str) -> String {
     if router.resolve_alias(configured).is_ok() {
         return configured.to_string();
@@ -1840,6 +1902,7 @@ struct TurnLoopResources {
     pending_clean_rebase: Arc<AtomicBool>,
     decider: DeciderConfig,
     fallback_model_alias: Arc<RwLock<String>>,
+    pending_model: Arc<Mutex<Option<String>>>,
     daily_budget_usd: Option<f64>,
     idle_grace_ms: u64,
     hook_runner: HookRunner,
@@ -1878,9 +1941,16 @@ async fn run_continuum_loop(mut res: TurnLoopResources) {
             }
         }
 
-        // 2. Pop next prompt or follow-up under mailbox lock.
+        // 2. Pop next prompt or follow-up under mailbox lock. A model chosen with `SetModel`
+        //    during the last turn takes effect here, before the next turn reads the model.
+        let mut boundary_switch = None;
         let next_turn = {
             let mut mb = res.mailbox.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(spec) = res.pending_model.lock().unwrap_or_else(|e| e.into_inner()).take()
+                && commit_model(&res.active_model, &res.fallback_model_alias, &spec)
+            {
+                boundary_switch = Some(spec);
+            }
             if let Some(prompt) = mb.prompts.pop_front() {
                 mb.turn_active = true;
                 res.ipc_state.set_continuum_idle(false);
@@ -1909,6 +1979,11 @@ async fn run_continuum_loop(mut res: TurnLoopResources) {
                 None
             }
         };
+
+        if let Some(model) = boundary_switch {
+            res.live_stream
+                .record_event(&res.ipc_state.events, TurnEventKind::ModelChanged { model });
+        }
 
         // Idle flag, queue counts and due intentions may have changed.
         res.status.publish();
@@ -2727,7 +2802,7 @@ impl DaemonHost {
             vault_keys.clone(),
         ));
 
-        let initial_model_alias = resolve_initial_model_alias(&router, &agd_config.default_model);
+        let mut initial_model_alias = resolve_initial_model_alias(&router, &agd_config.default_model);
         for line in startup_warnings(
             &agd_config,
             &vault_keys,
@@ -2736,6 +2811,19 @@ impl DaemonHost {
             raw_config_toml.as_deref(),
         ) {
             eprintln!("agd: warning: {line}");
+        }
+        // The model the user last chose, when it still resolves (a key may have gone away).
+        let model_state_path = crate::model_state::model_state_path(
+            &cfg.vault_path.clone().unwrap_or_else(|| cfg.store_dir.join(VAULT_FILE)),
+        );
+        if let Some(saved) = crate::model_state::load_model(&model_state_path) {
+            match providers.resolve_model(&saved) {
+                Ok(spec) => initial_model_alias = spec,
+                Err(_) => eprintln!(
+                    "agd: warning: the saved model \"{}\" is no longer available; using \"{initial_model_alias}\"",
+                    saved.chars().filter(|c| !c.is_control()).take(100).collect::<String>()
+                ),
+            }
         }
 
         // 4. JsonlExchangeMirror, IntentionScheduler, IPC state & wakeup channels.
@@ -2755,6 +2843,7 @@ impl DaemonHost {
         }
         let mut capabilities = feature_capabilities(client_mode);
         capabilities.push(agd_proto::CAPABILITY_PROVIDERS.to_string());
+        capabilities.push(agd_proto::CAPABILITY_MODELS.to_string());
         capabilities.push(agd_proto::CAPABILITY_TRANSCRIPT_V1.to_string());
         ipc_state.set_feature_capabilities(capabilities);
         // No dedicated Continuum id exists yet: use the hex of the Continuum History id.
@@ -2907,6 +2996,7 @@ impl DaemonHost {
         let mailbox = Arc::new(Mutex::new(TurnMailbox::default()));
         let active_model = Arc::new(RwLock::new(initial_model_alias.clone()));
         let fallback_model_alias = Arc::new(RwLock::new(initial_model_alias.clone()));
+        let pending_model: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let active_workers = Arc::new(AtomicUsize::new(0));
         let pending_clean_rebase = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -2969,6 +3059,7 @@ impl DaemonHost {
             pending_clean_rebase: Arc::clone(&pending_clean_rebase),
             decider: agd_config.decider.clone(),
             fallback_model_alias: Arc::clone(&fallback_model_alias),
+            pending_model: Arc::clone(&pending_model),
             daily_budget_usd: agd_config.daily_budget_usd,
             idle_grace_ms: agd_config.idle_sleep_grace_ms,
             hook_runner: hook_runner.clone(),
@@ -3000,6 +3091,8 @@ impl DaemonHost {
             providers,
             active_model: Arc::clone(&active_model),
             fallback_alias: fallback_model_alias,
+            pending_model,
+            model_state_path,
             default_model: agd_config.default_model.clone(),
         });
 

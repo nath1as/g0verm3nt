@@ -1,0 +1,4 @@
+{
+  "kind": "set_model",
+  "model": "synthetic:hf:zai-org/GLM-5.3"
+}

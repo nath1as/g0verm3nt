@@ -4,26 +4,137 @@
 //! never submitted as a prompt (`//text` sends a literal leading slash).
 
 use crate::app::{App, MenuEntry};
+use crate::picker::{Choice, RemoteList};
 use crate::tui::UserAction;
-use agd_proto::{CAPABILITY_PROVIDERS, PROVIDER_IDS};
+use agd_proto::{CAPABILITY_MODELS, CAPABILITY_PROVIDERS, PROVIDER_IDS};
 
-/// Where the completions for an argument come from (data golem already holds).
+/// Where the valid values of an argument come from. One source drives both the completion
+/// after `/<command> ` and the picker that opens when a command that needs the argument is run
+/// without it, so a command only declares its source; the picker is generic over it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Completer {
-    /// Names of the currently mounted shards.
+pub enum Choices {
+    /// A fixed list of `(value, description)`.
+    Static(&'static [(&'static str, &'static str)]),
+    /// Every model the daemon can route to (`ListModels`).
+    Models,
+    /// The providers and the state of their keys (`ProviderList`).
+    Providers,
+    /// The currently mounted shards (already held).
     MountedShards,
-    /// Ids of pending approvals.
+    /// Pending approvals, with operation and target (already held).
     PendingApprovals,
-    /// The provider ids (`anthropic`, `openai`, ...).
-    ProviderNames,
+    /// Scheduled intentions (`IntentionList`).
+    Intentions,
+    /// Things `/inspect` can show: approvals and shards (already held).
+    Inspectables,
+}
+
+impl Choices {
+    /// The daemon list this source needs, `None` when golem already holds the data.
+    pub fn remote(self) -> Option<RemoteList> {
+        match self {
+            Choices::Models => Some(RemoteList::Models),
+            Choices::Providers => Some(RemoteList::Providers),
+            Choices::Intentions => Some(RemoteList::Intentions),
+            _ => None,
+        }
+    }
+
+    /// Whether the daemon can supply this source (`/model` needs the `models` capability).
+    pub fn available(self, caps: Option<&[String]>) -> bool {
+        match (self, caps) {
+            (Choices::Models, caps) => {
+                caps.is_some_and(|c| c.iter().any(|c| c == CAPABILITY_MODELS))
+            }
+            _ => true,
+        }
+    }
+
+    /// What the message line says when a source held locally has nothing to offer.
+    pub fn empty_text(self) -> &'static str {
+        match self {
+            Choices::MountedShards => "no mounted shards",
+            Choices::PendingApprovals => "no pending approvals",
+            Choices::Inspectables => "nothing to inspect",
+            _ => "nothing to choose from",
+        }
+    }
+
+    /// The rows of this source: the held data for a local source, the last list fetched (or,
+    /// for providers, the bare ids) for a daemon source.
+    pub fn items(self, state: &App) -> Vec<Choice> {
+        match self {
+            Choices::Static(list) => list.iter().map(|(v, d)| Choice::new(*v, *d)).collect(),
+            Choices::MountedShards => state
+                .ambient
+                .mounted_shards
+                .iter()
+                .map(|b| {
+                    let mut flags = vec![format!("{:?}", b.taint).to_lowercase()];
+                    if b.pinned {
+                        flags.push("pinned".into());
+                    }
+                    if b.stale {
+                        flags.push("stale".into());
+                    }
+                    Choice::new(b.name.clone(), flags.join(" · "))
+                })
+                .collect(),
+            Choices::PendingApprovals => state
+                .approvals
+                .iter()
+                .map(|a| {
+                    let subject: String =
+                        a.subject.split_whitespace().collect::<Vec<_>>().join(" ");
+                    Choice::new(a.id.clone(), format!("{}: {subject}", a.operation))
+                })
+                .collect(),
+            Choices::Inspectables => {
+                let mut out: Vec<Choice> = state
+                    .approvals
+                    .iter()
+                    .map(|a| Choice::new(a.id.clone(), format!("approval · {}", a.operation)))
+                    .collect();
+                out.extend(
+                    state
+                        .ambient
+                        .mounted_shards
+                        .iter()
+                        .map(|b| Choice::new(b.name.clone(), "shard")),
+                );
+                out
+            }
+            Choices::Models | Choices::Providers | Choices::Intentions => {
+                let remote = self.remote();
+                if let Some(cached) = remote.and_then(|r| state.choice_cache.get(&r)) {
+                    return cached.clone();
+                }
+                match self {
+                    Choices::Providers => {
+                        PROVIDER_IDS.iter().map(|id| Choice::new(*id, "")).collect()
+                    }
+                    _ => Vec::new(),
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct ArgSpec {
     pub name: &'static str,
     pub required: bool,
-    pub completer: Option<Completer>,
+    pub choices: Option<Choices>,
+    /// Choices of the argument that follows a first argument with a given value
+    /// (`/provider add <name>`).
+    pub then: &'static [(&'static str, Choices)],
 }
+
+const PROVIDER_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("add", "enter an API key for a provider (masked)"),
+    ("remove", "remove a provider's stored key"),
+    ("list", "list the providers"),
+];
 
 /// Purely local effect of a command, applied to the [`App`] after `run` returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +149,14 @@ pub enum UiEffect {
     BeginSecretEntry(String),
 }
 
+/// A picker to open: the command the chosen value is appended to, and where the values come
+/// from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerSpec {
+    pub command: String,
+    pub choices: Choices,
+}
+
 /// What running a command produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -45,6 +164,8 @@ pub enum Outcome {
     Local(UiEffect),
     /// An action for the session loop, which turns it into daemon requests (or quits).
     Request(UserAction),
+    /// Open a picker (the command needs an argument and was run without one).
+    Picker(PickerSpec),
     /// Rejected locally; the message is shown to the user and nothing is sent.
     Error(String),
 }
@@ -87,11 +208,12 @@ impl CommandSpec {
     }
 }
 
-const fn arg(name: &'static str, required: bool, completer: Option<Completer>) -> ArgSpec {
+const fn arg(name: &'static str, required: bool, choices: Option<Choices>) -> ArgSpec {
     ArgSpec {
         name,
         required,
-        completer,
+        choices,
+        then: &[],
     }
 }
 
@@ -101,7 +223,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         summary: "Approve a pending approval (auto-picks a sole one)",
         usage: "/approve [id]",
-        args: &[arg("id", false, Some(Completer::PendingApprovals))],
+        args: &[arg("id", false, Some(Choices::PendingApprovals))],
         requires: Some("approvals"),
         run: run_approve,
     },
@@ -111,7 +233,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         summary: "Deny a pending approval, with a reason",
         usage: "/deny <id> [reason]",
         args: &[
-            arg("id", true, Some(Completer::PendingApprovals)),
+            arg("id", true, Some(Choices::PendingApprovals)),
             arg("reason", false, None),
         ],
         requires: Some("approvals"),
@@ -131,7 +253,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         summary: "Unmount shard by name or slug",
         usage: "/unmount <target>",
-        args: &[arg("target", true, Some(Completer::MountedShards))],
+        args: &[arg("target", true, Some(Choices::MountedShards))],
         requires: Some("shards"),
         run: run_unmount,
     },
@@ -140,7 +262,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         summary: "Refresh stale shard(s)",
         usage: "/refresh [target]",
-        args: &[arg("target", false, Some(Completer::MountedShards))],
+        args: &[arg("target", false, Some(Choices::MountedShards))],
         requires: Some("shards"),
         run: run_refresh,
     },
@@ -157,8 +279,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         name: "/model",
         aliases: &[],
         summary: "Set active model for turns",
-        usage: "/model <alias>",
-        args: &[arg("alias", true, None)],
+        usage: "/model <name>",
+        args: &[arg("model", true, Some(Choices::Models))],
         requires: None,
         run: run_model,
     },
@@ -194,7 +316,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         summary: "Cancel a scheduled intention",
         usage: "/intention-cancel <id>",
-        args: &[arg("id", true, None)],
+        args: &[arg("id", true, Some(Choices::Intentions))],
         requires: Some("intentions"),
         run: run_intention_cancel,
     },
@@ -203,7 +325,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         summary: "Toggle or filter the inspector overlay",
         usage: "/inspect [id|off]",
-        args: &[arg("id|off", false, None)],
+        args: &[arg("id|off", false, Some(Choices::Inspectables))],
         requires: None,
         run: run_inspect,
     },
@@ -212,7 +334,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         summary: "List model providers; add or remove a key",
         usage: "/provider [add <name> | remove <name>]",
-        args: &[arg("subcommand", false, None)],
+        args: &[ArgSpec {
+            name: "subcommand",
+            required: false,
+            choices: Some(Choices::Static(PROVIDER_SUBCOMMANDS)),
+            then: &[("add", Choices::Providers), ("remove", Choices::Providers)],
+        }],
         requires: Some(CAPABILITY_PROVIDERS),
         run: run_provider,
     },
@@ -221,7 +348,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         summary: "Enter an API key for a provider (masked)",
         usage: "/login <name>",
-        args: &[arg("name", true, Some(Completer::ProviderNames))],
+        args: &[arg("name", true, Some(Choices::Providers))],
         requires: Some(CAPABILITY_PROVIDERS),
         run: run_login,
     },
@@ -230,7 +357,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         summary: "Remove a provider's stored key",
         usage: "/logout <name>",
-        args: &[arg("name", true, Some(Completer::ProviderNames))],
+        args: &[arg("name", true, Some(Choices::Providers))],
         requires: Some(CAPABILITY_PROVIDERS),
         run: run_logout,
     },
@@ -266,6 +393,13 @@ fn run_approve(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
         rest = head.trim();
     }
     let id = if rest.is_empty() {
+        if state.approvals.len() > 1 && !always {
+            // Several are waiting: list them. Choosing a row is the same as typing its id.
+            return Outcome::Picker(PickerSpec {
+                command: "/approve".into(),
+                choices: Choices::PendingApprovals,
+            });
+        }
         if state.approvals.len() != 1 {
             return Outcome::Error(format!(
                 "[approve] specify an id ({} pending)",
@@ -351,11 +485,16 @@ fn run_shards(_ctx: &mut Ctx<'_>, _args: ParsedArgs<'_>) -> Outcome {
 
 fn run_model(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
     if args.rest.is_empty() {
-        return Outcome::Error("[model] usage: /model <alias>".into());
+        return Outcome::Error("[model] usage: /model <name>".into());
     }
-    let alias = args.rest.to_string();
-    ctx.state.ambient.model = Some(alias.clone());
-    Outcome::Request(UserAction::SwitchModel { model: alias })
+    let model = args.rest.to_string();
+    if ctx.state.has_capability(CAPABILITY_MODELS) {
+        // The daemon owns the model: the status line follows its StatusChanged / ModelChanged.
+        return Outcome::Request(UserAction::SetModel { model });
+    }
+    // An older daemon: golem keeps the name and sends it with each prompt.
+    ctx.state.ambient.model = Some(model.clone());
+    Outcome::Request(UserAction::SwitchModel { model })
 }
 
 fn run_clean(_ctx: &mut Ctx<'_>, _args: ParsedArgs<'_>) -> Outcome {
@@ -532,14 +671,48 @@ pub fn run_in(table: &[CommandSpec], state: &mut App, text: &str) -> Outcome {
             spec.usage
         ));
     }
+    if let Some(picker) = picker_for(spec, rest, state) {
+        if picker.choices.remote().is_none() && picker.choices.items(state).is_empty() {
+            return Outcome::Error(format!(
+                "[{}] {}",
+                spec.name.trim_start_matches('/'),
+                picker.choices.empty_text()
+            ));
+        }
+        return Outcome::Picker(picker);
+    }
     (spec.run)(&mut Ctx { state, table }, ParsedArgs { rest })
 }
 
+/// The picker a command opens when it is run without its argument: its first argument is
+/// required and has a choices source, or `rest` is a lone subcommand whose argument has one
+/// (`/provider add`). Free-text arguments without a source get their usage message instead.
+fn picker_for(spec: &CommandSpec, rest: &str, state: &App) -> Option<PickerSpec> {
+    let first = spec.args.first()?;
+    let caps = state.capabilities.as_deref();
+    let (command, choices) = if rest.is_empty() {
+        if !first.required {
+            return None;
+        }
+        (spec.name.to_string(), first.choices?)
+    } else if !rest.contains(char::is_whitespace) {
+        let (word, choices) = first.then.iter().find(|(w, _)| *w == rest)?;
+        (format!("{} {word}", spec.name), *choices)
+    } else {
+        return None;
+    };
+    choices
+        .available(caps)
+        .then_some(PickerSpec { command, choices })
+}
+
 /// Run a slash-command line and apply local effects and errors to `state`. Returns the
-/// action for the session loop, if any. Never returns an action for an unknown command.
+/// action for the session loop, if any (opening a picker may ask for a daemon list). Never
+/// returns an action for an unknown command.
 pub fn dispatch_in(table: &[CommandSpec], state: &mut App, text: &str) -> Option<UserAction> {
     match run_in(table, state, text) {
         Outcome::Request(action) => Some(action),
+        Outcome::Picker(spec) => state.open_picker(spec),
         Outcome::Error(msg) => {
             state.flash_error(msg);
             None
@@ -555,16 +728,23 @@ pub fn dispatch(state: &mut App, text: &str) -> Option<UserAction> {
     dispatch_in(COMMANDS, state, text)
 }
 
-fn arg_pool(completer: Completer, state: &App) -> Vec<String> {
-    match completer {
-        Completer::MountedShards => state
-            .ambient
-            .mounted_shards
-            .iter()
-            .map(|b| b.name.clone())
-            .collect(),
-        Completer::PendingApprovals => state.approvals.iter().map(|i| i.id.clone()).collect(),
-        Completer::ProviderNames => PROVIDER_IDS.iter().map(|s| (*s).to_string()).collect(),
+/// Where the argument being typed after `cmd ` is completed from: the choices source, the
+/// text typed so far, and what the line is before the value.
+fn arg_context<'a>(
+    spec: &CommandSpec,
+    cmd: &str,
+    tail: &'a str,
+) -> Option<(Choices, &'a str, String)> {
+    let first = spec.args.first()?;
+    let tail = tail.trim_start();
+    match tail.split_once(char::is_whitespace) {
+        None => Some((first.choices?, tail, cmd.to_string())),
+        Some((word, rest)) => {
+            let (_, choices) = first.then.iter().find(|(w, _)| *w == word)?;
+            let partial = rest.trim_start();
+            (!partial.contains(char::is_whitespace))
+                .then(|| (*choices, partial, format!("{cmd} {word}")))
+        }
     }
 }
 
@@ -612,24 +792,23 @@ pub fn menu(table: &[CommandSpec], state: &App, line: &str) -> Vec<MenuEntry> {
             let Some(spec) = table.iter().find(|s| s.matches(cmd) && s.is_visible(caps)) else {
                 return Vec::new();
             };
-            let partial = tail.trim_start();
-            if partial.contains(char::is_whitespace) {
-                return Vec::new();
-            }
-            let Some(arg) = spec.args.first() else {
+            let Some((choices, partial, before)) = arg_context(spec, cmd, tail) else {
                 return Vec::new();
             };
-            let Some(completer) = arg.completer else {
-                return Vec::new();
-            };
-            arg_pool(completer, state)
+            let arg = spec.args.first().map_or("", |a| a.name);
+            choices
+                .items(state)
                 .into_iter()
-                .filter(|p| p.starts_with(partial))
-                .map(|p| MenuEntry {
-                    fill: format!("{cmd} {p}"),
-                    label: p.clone(),
-                    summary: arg.name.to_string(),
-                    name: p,
+                .filter(|c| c.selectable() && c.value.starts_with(partial))
+                .map(|c| MenuEntry {
+                    fill: format!("{before} {}", c.value),
+                    summary: if c.description.is_empty() {
+                        arg.to_string()
+                    } else {
+                        c.description.clone()
+                    },
+                    label: c.value.clone(),
+                    name: c.value,
                     runs: false,
                 })
                 .collect()
@@ -651,7 +830,7 @@ fn common_prefix(items: &[String]) -> String {
 }
 
 /// Tab completion of the command name, or of the first argument when its [`ArgSpec`] has a
-/// completer. Returns the new buffer if completion changes it.
+/// choices source. Returns the new buffer if completion changes it.
 pub fn complete_in(table: &[CommandSpec], state: &App, buf: &str) -> Option<String> {
     if !buf.starts_with('/') {
         return None;
@@ -674,20 +853,17 @@ pub fn complete_in(table: &[CommandSpec], state: &App, buf: &str) -> Option<Stri
             let spec = table
                 .iter()
                 .find(|s| s.matches(cmd) && s.is_visible(caps))?;
-            let partial = tail.trim_start();
-            if partial.contains(char::is_whitespace) {
-                return None;
-            }
-            let completer = spec.args.first()?.completer?;
-            let pool = arg_pool(completer, state);
-            let matches: Vec<String> = pool
+            let (choices, partial, before) = arg_context(spec, cmd, tail)?;
+            let matches: Vec<String> = choices
+                .items(state)
                 .into_iter()
-                .filter(|p| p.starts_with(partial))
+                .filter(|c| c.selectable() && c.value.starts_with(partial))
+                .map(|c| c.value)
                 .collect();
             if matches.is_empty() {
                 return None;
             }
-            format!("{cmd} {}", common_prefix(&matches))
+            format!("{before} {}", common_prefix(&matches))
         }
     };
     (new != buf).then_some(new)
@@ -735,6 +911,13 @@ mod tests {
         Outcome::Error(s.into())
     }
 
+    fn picker(command: &str, choices: Choices) -> Outcome {
+        Outcome::Picker(PickerSpec {
+            command: command.into(),
+            choices,
+        })
+    }
+
     fn run(state: &mut App, line: &str) -> Outcome {
         run_in(COMMANDS, state, line)
     }
@@ -765,9 +948,10 @@ mod tests {
 
         // deny
         s.push_approval(approval("d1"));
+        // Without an id the pending approvals are listed in a picker.
         assert_eq!(
             run(&mut s, "/deny"),
-            err("[deny] usage: /deny <id> [reason]")
+            picker("/deny", Choices::PendingApprovals)
         );
         assert_eq!(
             run(&mut s, "/deny nope"),
@@ -834,10 +1018,7 @@ mod tests {
                 target: "core".into()
             })
         );
-        assert_eq!(
-            run(&mut s, "/unmount"),
-            err("[unmount] usage: /unmount <target>")
-        );
+        assert_eq!(run(&mut s, "/unmount"), err("[unmount] no mounted shards"));
         assert_eq!(
             run(&mut s, "/refresh"),
             req(UserAction::RefreshShard { target: None })
@@ -851,8 +1032,8 @@ mod tests {
         assert_eq!(run(&mut s, "/shards"), req(UserAction::ListShards));
         assert_eq!(run(&mut s, "/shards x"), err("[shards] usage: /shards"));
 
-        // model (also records the alias locally)
-        assert_eq!(run(&mut s, "/model"), err("[model] usage: /model <alias>"));
+        // model against a daemon that does not announce `models`: the local override
+        assert_eq!(run(&mut s, "/model"), err("[model] usage: /model <name>"));
         assert_eq!(
             run(&mut s, "/model opus"),
             req(UserAction::SwitchModel {
@@ -860,6 +1041,18 @@ mod tests {
             })
         );
         assert_eq!(s.ambient.model.as_deref(), Some("opus"));
+        // ... and against one that does: the daemon owns the model, nothing is kept locally.
+        s.ambient.model = Some("from-status".into());
+        s.capabilities = Some(vec!["models".into()]);
+        assert_eq!(
+            run(&mut s, "/model opus"),
+            req(UserAction::SetModel {
+                model: "opus".into()
+            })
+        );
+        assert_eq!(s.ambient.model.as_deref(), Some("from-status"));
+        assert_eq!(run(&mut s, "/model"), picker("/model", Choices::Models));
+        s.capabilities = None;
 
         // clean / status / intentions / quit
         assert_eq!(run(&mut s, "/clean"), req(UserAction::Clean));
@@ -872,6 +1065,10 @@ mod tests {
         );
         assert_eq!(
             run(&mut s, "/intention-cancel"),
+            picker("/intention-cancel", Choices::Intentions)
+        );
+        assert_eq!(
+            run(&mut s, "/intention-cancel a b"),
             err("[intention-cancel] usage: /intention-cancel <id>")
         );
         assert_eq!(run(&mut s, "/quit"), req(UserAction::Quit));

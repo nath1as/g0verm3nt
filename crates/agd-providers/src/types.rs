@@ -121,6 +121,24 @@ pub struct DialectResponse {
     pub usage: UsageReport,
 }
 
+/// HTTP method of an [`HttpRequest`]. Streaming inference is always `Post`; `Get` is used for
+/// model-catalogue listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HttpMethod {
+    #[default]
+    Post,
+    Get,
+}
+
+impl HttpMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Post => "POST",
+            Self::Get => "GET",
+        }
+    }
+}
+
 /// Outbound HTTP request built by a wire dialect.
 #[derive(Clone)]
 pub struct HttpRequest {
@@ -129,12 +147,15 @@ pub struct HttpRequest {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub timeout_ms: u64,
+    /// Defaults to `Post`.
+    pub method: HttpMethod,
 }
 
 impl std::fmt::Debug for HttpRequest {
     /// Header values (`Authorization`, `x-api-key`) are never printed, only the header names.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpRequest")
+            .field("method", &self.method)
             .field("url", &self.url)
             .field("header_names", &self.headers.iter().map(|(k, _)| k).collect::<Vec<_>>())
             .field("body_len", &self.body.len())
@@ -192,7 +213,7 @@ impl HttpTransport for CurlTransport {
 
             let mut config = String::new();
             config.push_str(&format!("url = {}\n", Self::escape_curl_config_value(&req.url)));
-            config.push_str("request = \"POST\"\n");
+            config.push_str(&format!("request = \"{}\"\n", req.method.as_str()));
             config.push_str("silent\nshow-error\nno-buffer\n");
             config.push_str(&format!("max-time = {max_time_secs:.3}\n"));
             config.push_str(&format!(
@@ -206,15 +227,21 @@ impl HttpTransport for CurlTransport {
                 ));
             }
 
-            let body_file = tempfile_in_mem_or_tmp(&req.body).await?;
-            let body_path_str = body_file
-                .to_str()
-                .ok_or_else(|| ProviderError::Transport("non-utf8 temp body path".into()))?
-                .to_string();
-            config.push_str(&format!(
-                "data-binary = {}\n",
-                Self::escape_curl_config_value(&format!("@{body_path_str}"))
-            ));
+            // A GET has no body; a POST body goes through a 0600 temp file.
+            let body_file = if req.method == HttpMethod::Post {
+                let body_file = tempfile_in_mem_or_tmp(&req.body).await?;
+                let body_path_str = body_file
+                    .to_str()
+                    .ok_or_else(|| ProviderError::Transport("non-utf8 temp body path".into()))?
+                    .to_string();
+                config.push_str(&format!(
+                    "data-binary = {}\n",
+                    Self::escape_curl_config_value(&format!("@{body_path_str}"))
+                ));
+                body_file
+            } else {
+                std::path::PathBuf::from("/nonexistent/agd-no-body")
+            };
 
             let mut cmd = Command::new(bin);
             cmd.env_clear();
@@ -393,11 +420,17 @@ fn extract_first_token_number(lower: &str) -> Option<usize> {
     None
 }
 
+/// A scripted GET answer: the URL substring it answers, and the chunks or error.
+type ScriptedGet = (String, Result<Vec<Bytes>>);
+
 /// Deterministic mock transport recording outbound requests and replaying scripted chunks/errors.
 #[derive(Clone, Default)]
 pub struct MockTransport {
     recorded: Arc<Mutex<Vec<HttpRequest>>>,
     responses: Arc<Mutex<VecDeque<Result<Vec<Bytes>>>>>,
+    /// Scripted answers for GET requests: `(substring of the URL, answer)`; the first match is
+    /// consumed. A GET with no match fails like an unscripted POST.
+    get_responses: Arc<Mutex<Vec<ScriptedGet>>>,
 }
 
 impl MockTransport {
@@ -414,6 +447,16 @@ impl MockTransport {
         self.responses.lock().unwrap().push_back(Err(err));
     }
 
+    /// Script the answer to the next GET whose URL contains `url_contains`.
+    pub fn push_get_body(&self, url_contains: &str, body: impl Into<Bytes>) {
+        self.get_responses.lock().unwrap().push((url_contains.to_string(), Ok(vec![body.into()])));
+    }
+
+    /// Script a failure for the next GET whose URL contains `url_contains`.
+    pub fn push_get_error(&self, url_contains: &str, err: ProviderError) {
+        self.get_responses.lock().unwrap().push((url_contains.to_string(), Err(err)));
+    }
+
     pub fn take_recorded(&self) -> Vec<HttpRequest> {
         std::mem::take(&mut *self.recorded.lock().unwrap())
     }
@@ -421,13 +464,18 @@ impl MockTransport {
 
 impl HttpTransport for MockTransport {
     fn post_stream<'a>(&'a self, req: HttpRequest) -> ProviderFuture<'a, Result<BoxByteStream>> {
+        let method = req.method;
+        let url = req.url.clone();
         self.recorded.lock().unwrap().push(req);
-        let next = self
-            .responses
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| Err(ProviderError::Transport("no scripted mock response".into())));
+        let next = if method == HttpMethod::Get {
+            let mut gets = self.get_responses.lock().unwrap();
+            match gets.iter().position(|(needle, _)| url.contains(needle.as_str())) {
+                Some(i) => gets.remove(i).1,
+                None => Err(ProviderError::Transport("no scripted mock GET response".into())),
+            }
+        } else {
+            self.responses.lock().unwrap().pop_front().unwrap_or_else(|| Err(ProviderError::Transport("no scripted mock response".into())))
+        };
         Box::pin(async move {
             let chunks = next?;
             let stream = futures::stream::iter(chunks.into_iter().map(Ok));
@@ -552,6 +600,45 @@ pub fn elapsed_ms(started: Instant) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn curl_transport_sends_a_get_without_a_body_and_with_headers() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).unwrap();
+            let seen = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = r#"{"data":[{"id":"m1"}]}"#;
+            write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            seen
+        });
+        let req = HttpRequest {
+            url: format!("http://127.0.0.1:{port}/v1/models"),
+            headers: vec![("x-api-key".into(), "k-123".into())],
+            body: Vec::new(),
+            timeout_ms: 5000,
+            method: HttpMethod::Get,
+        };
+        let mut stream = CurlTransport::new().post_stream(req).await.unwrap();
+        let mut got = Vec::new();
+        while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
+            got.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(String::from_utf8(got).unwrap().trim(), r#"{"data":[{"id":"m1"}]}"#);
+        let seen = server.join().unwrap().to_ascii_lowercase();
+        assert!(seen.starts_with("get /v1/models "), "{seen}");
+        assert!(seen.contains("x-api-key: k-123"));
+        assert!(!seen.contains("content-length: ") || seen.contains("content-length: 0"));
+    }
+
 
     #[test]
     fn sse_parser_handles_split_chunks_and_crlf() {

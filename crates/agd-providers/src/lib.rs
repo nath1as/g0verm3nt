@@ -10,6 +10,7 @@
 //! Coordinated by [`router::ModelRouter`] and [`router::LocalSlotGuard`].
 
 pub mod anthropic;
+pub mod catalogue;
 pub mod chat_completions;
 pub mod gemini;
 pub mod openai_responses;
@@ -17,12 +18,14 @@ pub mod router;
 pub mod types;
 
 pub use anthropic::{AnthropicConfig, AnthropicDialect};
+pub use catalogue::CatalogueKind;
 pub use chat_completions::{ChatCompletionsConfig, ChatCompletionsDialect};
 pub use gemini::{GeminiConfig, GeminiDialect};
 pub use openai_responses::{OpenAiResponsesConfig, OpenAiResponsesDialect};
 pub use router::{EndpointProfile, LocalSlotGuard, LocalSlotPolicy, ModelRouter};
 pub use types::{
-    BoxByteStream, CurlTransport, DialectResponse, GenerateOptions, HttpRequest, HttpTransport,
+    BoxByteStream, CurlTransport, DialectResponse, GenerateOptions, HttpMethod, HttpRequest,
+    HttpTransport,
     MockTransport, ProviderDialect, ProviderError, Result, SseFrame, SseParser, StopReason,
     StreamEvent,
 };
