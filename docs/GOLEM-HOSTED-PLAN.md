@@ -2,6 +2,25 @@
 
 *2026-12-01. Supersedes nothing in `ARCHITECTURE.md` yet; that document is updated chunk by chunk as the work lands.*
 
+## 0. Status (2026-12-01, end of day)
+
+| Done | Commit(s) |
+|---|---|
+| H1 retire `agy`, H2 doc fixes | `e0a7d40` |
+| C1 `agd-proto`, C2 `agd-client`, C3 `golem`, moved into `golem/` workspace | `1edb02d`, `8d89420`, `e2634af`, `2c3534a` |
+| C4 protocol v1 (handshake, envelope, subscribe and push, richer events) | `e9717b3`, `682c49e` |
+| C5 command registry | `b64d9c3` |
+| Website `web/` (SvelteKit on Cloudflare, Supabase auth), not deployed | `9f5f9be` |
+| Hosted client: WebSocket transport, device login, `golem login`/`--hosted` | `26f4eaa`, `1f23577` |
+| Synthetic model names, flash default, startup warnings, `tools/smoke/run.sh` | `76a85bc` |
+| E1a `agd-effector`, E1b `Effector` trait and routing, E2 remote effector and guard, E2b home hiding, E3 hosted profile | `7490071`, `b7b06b6`, `d5fcf98`, `9349d99`, and this commit's parent |
+
+**Changed since this plan was written:** hosting waits for distributed aeXistence and will be scale-to-zero, not a rented server; sign-in and the account database use Supabase; see `docs/INFRASTRUCTURE.md` section 0 and `docs/specs/`.
+
+**Not yet verified by a person:** golem in a real terminal; a real turn against Synthetic (`tools/smoke/run.sh --real` needs `SYNTHETIC_API_KEY`); anything against a deployed website.
+
+**Next, in order:** brief for aeXistence (phase 7, now including the object-storage backend); P1 and P4 (provider keys entered in golem with `/login`, vault); slash commands C6–C13; the token-verifying WebSocket endpoint in front of a daemon; H3 (port the A/B eval); E4–E6; first deployment of `web/` (owner's step).
+
 ## 1. Decisions (settled with the owner)
 
 | # | Decision |
