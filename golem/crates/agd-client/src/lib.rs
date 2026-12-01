@@ -20,6 +20,9 @@ mod mock;
 #[cfg(any(test, feature = "test-util"))]
 pub use mock::MockTransport;
 
+#[cfg(feature = "hosted")]
+pub mod hosted;
+
 /// Errors surfaced by IPC clients and frame helpers.
 #[derive(Debug, Error)]
 pub enum ClientError {

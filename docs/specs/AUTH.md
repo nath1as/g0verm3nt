@@ -78,6 +78,7 @@ The access token is a JWT signed by **our** key with **Ed25519** (`alg: EdDSA`, 
 | `iat`, `exp` | `exp = iat + 300` |
 | `jti` | random |
 
+- `endpoint` is a WebSocket URL (`wss://…`). Clients refuse anything but `wss://`, except `ws://` to a loopback host for tests.
 - The private key is a Worker secret. Public keys are served at `/.well-known/jwks.json`.
 - Golem presents the token in the WebSocket upgrade request: `Authorization: Bearer <access_token>`.
 - **The verifier in front of the daemon** checks signature against pinned public keys, `iss`, `aud`, `exp` (30 s leeway), and routes by `sub`. It makes no call back to the website or to Supabase. It closes connections after 24 hours so a revoked device cannot stay connected indefinitely; golem reconnects with a fresh token. The daemon itself never sees a token.
