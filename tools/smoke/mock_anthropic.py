@@ -20,6 +20,12 @@ A GET whose path ends in `/models` (a provider's model listing) is answered with
 to LOGFILE + ".get" (path and auth kind only, never the key), not to LOGFILE, so request counts
 of the inference calls are unchanged. Any other GET is a 404.
 
+With the environment variable MOCK_MARKER_SCRIPT (a JSON file `{"marker": "...", "script": [...]}`)
+the mock answers as before until a user message contains the marker: that request and the ones
+carrying its tool results are then answered with the entries of `script` in order (the same entry
+shapes as SCRIPTFILE); afterwards it goes back to the fixed reply. This lets one mock serve both
+the plain checks and one scripted tool turn.
+
 The log line of a scripted run also records `tool_results`: the tool_result blocks of the last
 message (tool_use_id, is_error and the first 200 characters of the content), so a test can see
 what the daemon sent back. Dependency-free.
@@ -141,8 +147,25 @@ def key_state(headers):
     return bearer == "Bearer " + required or headers.get("x-api-key") == required
 
 
-def make_handler(log, script, get_log=None):
+def message_text(message):
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(b.get("text", "") for b in content if isinstance(b, dict))
+    return ""
+
+
+def has_tool_result(message):
+    content = message.get("content")
+    return isinstance(content, list) and any(
+        isinstance(b, dict) and b.get("type") == "tool_result" for b in content
+    )
+
+
+def make_handler(log, script, get_log=None, marker=None):
     counter = {"n": 0}
+    turn = {"on": False, "idx": 0}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -195,7 +218,7 @@ def make_handler(log, script, get_log=None):
                 "max_tokens": body.get("max_tokens"),
                 "key_ok": key_state(self.headers),
             }
-            if script:
+            if script or marker:
                 record["tool_results"] = tool_results(body)
             log.write(json.dumps(record) + "\n")
             log.flush()
@@ -212,9 +235,20 @@ def make_handler(log, script, get_log=None):
             self.send_response(200)
             self.send_header("content-type", "text/event-stream")
             self.end_headers()
+            messages = body.get("messages") or []
+            last = messages[-1] if messages else {}
+            if marker and not has_tool_result(last) and marker["marker"] in message_text(last):
+                turn["on"], turn["idx"] = True, 0
             if script:
                 entry = script[min(counter["n"], len(script) - 1)]
                 counter["n"] += 1
+                events = scripted_events(body.get("model"), entry)
+            elif marker and turn["on"]:
+                entries = marker["script"]
+                entry = entries[min(turn["idx"], len(entries) - 1)]
+                turn["idx"] += 1
+                if turn["idx"] >= len(entries):
+                    turn["on"] = False
                 events = scripted_events(body.get("model"), entry)
             else:
                 events = sse_events(body.get("model"))
@@ -231,9 +265,13 @@ def main():
     if len(sys.argv) > 3:
         with open(sys.argv[3]) as f:
             script = json.load(f)
+    marker = None
+    if os.environ.get("MOCK_MARKER_SCRIPT"):
+        with open(os.environ["MOCK_MARKER_SCRIPT"]) as f:
+            marker = json.load(f)
     with open(logfile, "a") as log, open(logfile + ".get", "a") as get_log:
         ThreadingHTTPServer(
-            ("127.0.0.1", port), make_handler(log, script, get_log)
+            ("127.0.0.1", port), make_handler(log, script, get_log, marker)
         ).serve_forever()
 
 

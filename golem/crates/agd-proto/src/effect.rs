@@ -276,6 +276,10 @@ pub enum EffectRequest {
         sandbox: SandboxProfile,
         sandbox_opts: SandboxOpts,
         approval: Option<String>,
+        /// Names of secrets the command wants as environment variables. The executing side's
+        /// permission engine decides and injects them; values never travel. Absent when empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        secrets: Vec<String>,
     },
     Cancel {
         op_id: u64,

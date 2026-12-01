@@ -504,8 +504,15 @@ fn run_deny(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
         return Outcome::Error("[deny] usage: /deny <id> [never | reason]".into());
     };
     let note = parts.next().unwrap_or("denied by user").trim();
-    // `/deny <id> never` on this machine's own question refuses and remembers a deny rule.
-    if note == "never" && ctx.state.approvals.iter().any(|a| a.id == id && a.guard) {
+    // `/deny <id> never` on a question that offers it (this machine's own, or a local daemon's
+    // engine question) refuses and remembers a deny rule.
+    if note == "never"
+        && ctx
+            .state
+            .approvals
+            .iter()
+            .any(|a| a.id == id && a.has_offered_answers())
+    {
         return match ctx.state.answer_approval(id, GuardAnswer::Never) {
             Some(action) => Outcome::Request(action),
             None => Outcome::Error("[deny] 'never' is not offered for this approval".into()),

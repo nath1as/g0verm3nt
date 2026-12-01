@@ -629,6 +629,7 @@ mod tests {
             ..CachePolicy::default()
         });
         let input = MaterializeInput {
+            tier1_preface: None,
             now_ms: 50_000,
             last_turn_ms: None,
             target_model: gemini_pro(),

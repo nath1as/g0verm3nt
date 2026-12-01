@@ -210,6 +210,7 @@ fn exec_req(cwd: &str, command: &str, profile: SandboxProfile, opts: SandboxOpts
         sandbox: profile,
         sandbox_opts: opts,
         approval: None,
+        secrets: Vec::new(),
     }
 }
 
@@ -538,7 +539,7 @@ async fn dangerzone_runs_everything_unconfined_without_asking() {
 }
 
 // ============================================================================
-// Secrets through the executor (the path the daemon will use later)
+// Secrets through the executor (the names come with the request)
 // ============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -553,13 +554,12 @@ async fn a_command_with_a_secret_asks_injects_and_scrubs() {
         .unwrap();
     let p = FixedPrompter::new(PromptAnswer::Once);
     let exec = Executor::new(Arc::new(host), info, engine.clone(), p.clone());
-    let resp = exec
-        .handle_with_secrets(
-            1,
-            bash_req(&fx, "echo \"token=$GH_TOKEN\"; echo set:${GH_TOKEN:+yes}"),
-            vec!["GH_TOKEN".into()],
-        )
-        .await;
+    // The real path: the secret names travel in the request itself.
+    let mut req = bash_req(&fx, "echo \"token=$GH_TOKEN\"; echo set:${GH_TOKEN:+yes}");
+    if let EffectRequest::Exec { secrets, .. } = &mut req {
+        secrets.push("GH_TOKEN".into());
+    }
+    let resp = exec.handle(1, req).await;
     let EffectResponse::Exec {
         exit_code, stdout, ..
     } = &resp

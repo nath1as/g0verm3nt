@@ -43,6 +43,10 @@ pub struct RunSpec {
     pub timeout: Duration,
     pub max_output_bytes: usize,
     pub stdin: Option<Vec<u8>>,
+    /// Names of secrets the caller's permission layer injects as environment variables. The
+    /// host itself never reads this (it has no secrets); it only travels with the command so an
+    /// effector built on the permission engine can see it.
+    pub secrets: Vec<String>,
 }
 
 /// Guard ensuring a spawned child process group is killed if the awaiting future is dropped.

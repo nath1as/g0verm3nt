@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
-use agd_core::policy::{SandboxProfile, is_credential_path};
+use agd_core::policy::is_credential_path;
 use agd_core::schema::AttentionLane;
 pub use agd_effector::{
     SearchMatch, SearchOutput, fallback_walkdir_search, find_executable_in_path, live_search,
@@ -101,24 +101,11 @@ pub async fn git_common_dir_id_via(effector: &dyn Effector, dir: &Path) -> Resul
         .iter()
         .map(|a| (*a).to_string())
         .collect();
-    // A read-only command: on a remote host that can sandbox it, ask for the confined profile
-    // so the client's guard allows it without bothering its user.
-    let sandboxed = effector.is_remote()
-        && effector
-            .host()
-            .is_some_and(|h| h.sandbox.bwrap_available);
-    let mut spec = ExecSpec::new(
-        argv,
-        dir.to_string_lossy().into_owned(),
-        if sandboxed {
-            SandboxProfile::WorktreeRwNetDisabled
-        } else {
-            SandboxProfile::HostFull
-        },
-    );
-    if sandboxed {
-        spec.sandbox_opts.worktree_dir = Some(dir.to_string_lossy().into_owned());
-    }
+    // A read-only command: behind a guard that can sandbox it, ask for the confined profile so
+    // the guard allows it without bothering its user.
+    let (profile, opts) = crate::effector::internal_command_profile(effector, dir);
+    let mut spec = ExecSpec::new(argv, dir.to_string_lossy().into_owned(), profile);
+    spec.sandbox_opts = opts;
     let out = effector.exec(spec).await.map_err(|err| WorktreeError::Git {
         cmd: CMD.to_string(),
         stderr: err.to_string(),

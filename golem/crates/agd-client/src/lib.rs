@@ -647,12 +647,14 @@ impl<T: Transport> Client<T> {
         id: impl Into<String>,
         approve: bool,
         note: Option<String>,
+        answer: Option<agd_proto::ApprovalAnswer>,
     ) -> Result<String> {
         self.request_ack(
             Request::ResolveApproval {
                 id: id.into(),
                 approve,
                 note,
+                answer,
             },
             "ResolveApproval",
         )
@@ -690,6 +692,15 @@ impl<T: Transport> Client<T> {
                 "unexpected response to StreamSnapshot: {other:?}"
             ))),
         }
+    }
+
+    /// Tells the daemon which secrets (names and descriptions only) a command may use. Only
+    /// meaningful with a client effector; an older daemon answers with an error that callers
+    /// ignore.
+    pub async fn secret_index(&mut self, secrets: Vec<agd_proto::SecretEntry>) -> Result<()> {
+        self.request_ack(Request::SecretIndex { secrets }, "SecretIndex")
+            .await
+            .map(|_| ())
     }
 
     /// Become the Continuum's effector client (the daemon must offer `effector.v1`). Set

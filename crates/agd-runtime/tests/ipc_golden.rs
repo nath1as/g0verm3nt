@@ -51,6 +51,30 @@ fn approval() -> PendingApproval {
         reason: "needs human".into(),
         taint: TaintLevel::UntrustedExternal,
         requested_ms: 1_700_000_000_000,
+        operation: None,
+        why: None,
+        offered: Vec::new(),
+    }
+}
+
+/// An approval carrying an engine question: the additive `operation`, `why` and `offered`.
+fn engine_approval() -> PendingApproval {
+    use agd_proto::{ApprovalAnswer, OfferedAnswer};
+    let offer = |answer, rule: Option<&str>| OfferedAnswer {
+        answer,
+        rule: rule.map(str::to_string),
+    };
+    PendingApproval {
+        operation: Some("run command".into()),
+        why: Some("destructive action: recursive or forced removal".into()),
+        offered: vec![
+            offer(ApprovalAnswer::Once, None),
+            offer(ApprovalAnswer::Here, Some("allow exec \"rm -rf build\" sandbox=confined \u{b7} in ~/proj")),
+            offer(ApprovalAnswer::Everywhere, Some("allow exec \"rm -rf build\" sandbox=confined \u{b7} everywhere")),
+            offer(ApprovalAnswer::No, None),
+            offer(ApprovalAnswer::Never, Some("deny exec \"rm -rf build\" \u{b7} everywhere")),
+        ],
+        ..approval()
     }
 }
 
@@ -156,6 +180,25 @@ fn golden_ipc_request() {
                 id: "appr-1".into(),
                 approve: true,
                 note: Some("ok".into()),
+                answer: None,
+            },
+        ),
+        (
+            "resolve_approval_answer",
+            IpcRequest::ResolveApproval {
+                id: "appr-1".into(),
+                approve: true,
+                note: None,
+                answer: Some(agd_proto::ApprovalAnswer::Here),
+            },
+        ),
+        (
+            "secret_index",
+            IpcRequest::SecretIndex {
+                secrets: vec![agd_proto::SecretEntry {
+                    name: "GITHUB_TOKEN".into(),
+                    description: "GitHub token for the gh CLI".into(),
+                }],
             },
         ),
         (
@@ -629,6 +672,10 @@ fn golden_turn_event_kind() {
         ("usage", TurnEventKind::Usage { model: "anthropic:claude-sonnet".into(), usage: usage() }),
         ("status_changed", TurnEventKind::StatusChanged { status: status() }),
         ("approval_requested", TurnEventKind::ApprovalRequested { approval: approval() }),
+        (
+            "approval_requested_engine",
+            TurnEventKind::ApprovalRequested { approval: engine_approval() },
+        ),
         ("approval_resolved", TurnEventKind::ApprovalResolved { id: "appr-1".into(), approved: false }),
         ("model_changed", TurnEventKind::ModelChanged { model: "smart".into() }),
         ("rebase_performed", TurnEventKind::RebasePerformed { trigger: "free_ttl_expired".into() }),
@@ -783,6 +830,25 @@ fn golden_effect_bodies_and_frames() {
                     ..SandboxOpts::default()
                 },
                 approval: Some("apr-000002".into()),
+                secrets: vec![],
+            },
+        ),
+        (
+            "exec_secrets",
+            EffectRequest::Exec {
+                argv: vec!["/bin/sh".into(), "-c".into(), "gh pr list".into()],
+                cwd: "/home/u/proj".into(),
+                stdin: None,
+                env: vec![],
+                timeout_ms: 30_000,
+                max_output_bytes: 1_048_576,
+                sandbox: SandboxProfile::WorktreeRwNetDisabled,
+                sandbox_opts: SandboxOpts {
+                    worktree_dir: Some("/home/u/proj".into()),
+                    ..SandboxOpts::default()
+                },
+                approval: None,
+                secrets: vec!["GITHUB_TOKEN".into()],
             },
         ),
         ("cancel", EffectRequest::Cancel { op_id: 4 }),

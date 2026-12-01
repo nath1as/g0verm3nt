@@ -48,6 +48,7 @@ fn req(ws: &Path, script: &str) -> EffectRequest {
             ..SandboxOpts::default()
         },
         approval: None,
+        secrets: Vec::new(),
     }
 }
 

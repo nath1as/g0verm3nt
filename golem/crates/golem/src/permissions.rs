@@ -255,40 +255,15 @@ pub fn parse_mode(s: &str) -> Option<Mode> {
     })
 }
 
-fn tilde_path(path: &str, home: Option<&Path>) -> String {
-    match home {
-        Some(h) => match Path::new(path).strip_prefix(h) {
-            Ok(rel) if rel.as_os_str().is_empty() => "~".to_string(),
-            Ok(rel) => format!("~/{}", rel.display()),
-            Err(_) => path.to_string(),
-        },
-        None => path.to_string(),
-    }
-}
-
 /// A rule in one line without its scope: `allow exec "cargo test*" sandbox=confined`.
 pub fn rule_words(rule: &Rule, home: Option<&Path>) -> String {
     let _ = home;
-    let mut s = format!("{} {}", rule.decision.as_str(), rule.action.as_str());
-    if let Some(p) = &rule.pattern {
-        s.push_str(&format!(" {p:?}"));
-    }
-    if let Some(c) = &rule.command {
-        s.push_str(&format!(" for {c:?}"));
-    }
-    if let Some(k) = rule.sandbox {
-        s.push_str(&format!(" sandbox={}", k.as_str()));
-    }
-    s
+    rule.words()
 }
 
 /// The exact rule an answer will create, with where it applies (the approval box's extra line).
 pub fn rule_line(rule: &Rule, home: Option<&Path>) -> String {
-    let scope = match &rule.folder {
-        Some(f) => format!("in {}", tilde_path(f, home)),
-        None => "everywhere".to_string(),
-    };
-    format!("{} · {scope}", rule_words(rule, home))
+    rule.line(home)
 }
 
 // ---------------------------------------------------------------------------- the overlay

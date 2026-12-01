@@ -156,6 +156,9 @@ pub struct ProviderManager {
     unavailable: Option<VaultUnavailable>,
     /// The vault's contents, mirrored in memory.
     keys: Mutex<VaultKeys>,
+    /// Provider keys from the secrets file (local daemon only), below the vault and above
+    /// `config.toml` and the environment.
+    file_keys: Mutex<VaultKeys>,
     /// Serialises `set` and `clear` (a validation request is awaited while holding it).
     op: tokio::sync::Mutex<()>,
     plaintext_warned: AtomicBool,
@@ -199,6 +202,7 @@ impl ProviderManager {
             vault,
             unavailable,
             keys: Mutex::new(loaded),
+            file_keys: Mutex::new(VaultKeys::new()),
             op: tokio::sync::Mutex::new(()),
             plaintext_warned: AtomicBool::new(false),
             validation_timeout: Duration::from_secs(30),
@@ -308,9 +312,8 @@ impl ProviderManager {
     /// One pass of the background refresh: every keyed provider's catalogue, through the
     /// ten-minute cache.
     pub async fn refresh_prices(&self) {
-        let keys = self.keys_snapshot();
         for id in PROVIDER_IDS {
-            if let Some((key, _)) = self.config.provider_key(id, &keys) {
+            if let Some((key, _)) = self.effective_key(id) {
                 let _ = self.live_catalogue(id, &key).await;
             }
         }
@@ -402,10 +405,9 @@ impl ProviderManager {
     /// aliases (also for providers without a key, `available: false`) plus each keyed provider's
     /// live catalogue. Providers are fetched concurrently.
     pub async fn list_models(&self) -> Vec<ModelInfo> {
-        let keys = self.keys_snapshot();
         let default_spec = parse_model_spec(&self.config.default_model).map(|m| canonical_spec(&m));
         let fetches = PROVIDER_IDS.iter().map(|id| {
-            let key = self.config.provider_key(id, &keys).map(|(k, _)| k);
+            let key = self.effective_key(id).map(|(k, _)| k);
             async move {
                 match key {
                     Some(key) => Some(self.live_catalogue(id, &key).await),
@@ -527,13 +529,63 @@ impl ProviderManager {
         self.keys.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    fn file_keys_snapshot(&self) -> VaultKeys {
+        self.file_keys.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The key to use for `provider` and its source: vault, secrets file, `config.toml`, env.
+    fn effective_key(&self, provider: &str) -> Option<(String, &'static str)> {
+        self.config
+            .provider_key_with(provider, &self.keys_snapshot(), &self.file_keys_snapshot())
+    }
+
+    /// Takes the provider keys of the secrets file as they are now (the daemon calls it at start
+    /// and whenever the file changed). A provider whose effective key changes is switched over
+    /// without a restart, as `set` does; a key in the vault still wins. Never called in
+    /// client-effector mode: that file is on another machine.
+    pub fn sync_secrets_file(&self, keys: VaultKeys) {
+        let old = std::mem::replace(
+            &mut *self.file_keys.lock().unwrap_or_else(|e| e.into_inner()),
+            keys.clone(),
+        );
+        let vault = self.keys_snapshot();
+        for id in PROVIDER_IDS {
+            if vault.contains_key(id) {
+                continue;
+            }
+            let before = old.get(id).map(|s| s.expose().to_string());
+            let after = keys.get(id).map(|s| s.expose().to_string());
+            if before == after {
+                continue;
+            }
+            if let Some(k) = &after {
+                self.redactor.add_secret(k.trim());
+            }
+            match self
+                .config
+                .provider_key_with(id, &vault, &keys)
+                .and_then(|(key, _)| self.config.provider_endpoint(id, key))
+            {
+                Some((profile, aliases)) => self.router.replace_provider(profile, aliases),
+                None => self.router.remove_provider(id),
+            }
+            self.invalidate_catalogue(id);
+            self.price_wake.notify_one();
+        }
+    }
+
+    /// The keys of the secrets file the manager currently uses (start-up wiring).
+    pub fn with_secrets_file_keys(self, keys: VaultKeys) -> Self {
+        *self.file_keys.lock().unwrap_or_else(|e| e.into_inner()) = keys;
+        self
+    }
+
     /// Every provider with its state.
     pub fn list(&self) -> Vec<ProviderStatus> {
-        let keys = self.keys_snapshot();
         PROVIDER_IDS
             .iter()
             .map(|id| {
-                let key = self.config.provider_key(id, &keys);
+                let key = self.effective_key(id);
                 ProviderStatus {
                     id: (*id).to_string(),
                     configured: key.is_some(),
@@ -624,8 +676,7 @@ impl ProviderManager {
         }
         self.keys.lock().unwrap_or_else(|e| e.into_inner()).remove(provider);
         match self
-            .config
-            .config_or_env_key(provider)
+            .effective_key(provider)
             .and_then(|(key, _)| self.config.provider_endpoint(provider, key))
         {
             Some((profile, aliases)) => self.router.replace_provider(profile, aliases),

@@ -22,6 +22,6 @@ pub use policy::ActionCategory;
 pub use provider::{
     CAPABILITY_MODELS, CAPABILITY_PROVIDERS, ModelInfo, PROVIDER_IDS, ProviderStatus, Secret,
 };
-pub use scheduler::{Intention, IntentionSchedule, PendingApproval};
+pub use scheduler::{ApprovalAnswer, Intention, IntentionSchedule, OfferedAnswer, PendingApproval};
 pub use schema::{AttentionLane, ShardId, TaintLevel, TurnOutcome};
 pub use usage::UsageReport;

@@ -72,7 +72,8 @@ pub enum Operation {
 }
 
 impl Operation {
-    /// Converts a request. `Exec` requests carry no secrets (see [`Operation::with_secrets`]).
+    /// Converts a request; an `Exec` carries the secret names it asks for (see also
+    /// [`Operation::with_secrets`]).
     pub fn from_request(req: &EffectRequest) -> Self {
         match req {
             EffectRequest::FsStat { path } => Operation::Stat { path: path.clone() },
@@ -90,6 +91,7 @@ impl Operation {
                 sandbox,
                 sandbox_opts,
                 approval,
+                secrets,
                 ..
             } => Operation::Exec(ExecOp {
                 argv: argv.clone(),
@@ -97,7 +99,7 @@ impl Operation {
                 profile: *sandbox,
                 opts: sandbox_opts.clone(),
                 env: env.clone(),
-                secrets: Vec::new(),
+                secrets: secrets.clone(),
                 approval: approval.clone(),
             }),
             EffectRequest::Cancel { .. } => Operation::Cancel,

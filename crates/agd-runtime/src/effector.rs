@@ -44,6 +44,32 @@ pub const NO_HOST_MESSAGE: &str = "no client is attached to run tools on your ma
 pub const DISCONNECTED_MESSAGE: &str =
     "the client disconnected before the operation finished; it may or may not have been carried out";
 
+/// The sandbox the daemon's own internal commands (`git rev-parse`, `git apply`) ask for in
+/// `dir`: confined to the workspace with the network off when a guard sits in front of the hands
+/// and the host can sandbox, so the guard allows them without bothering its user; otherwise
+/// unconfined, as before.
+pub fn internal_command_profile(effector: &dyn Effector, dir: &Path) -> (SandboxProfile, SandboxOpts) {
+    let sandboxed = effector.is_remote()
+        && effector
+            .host()
+            .is_some_and(|h| h.sandbox.bwrap_available);
+    if sandboxed {
+        (
+            SandboxProfile::WorktreeRwNetDisabled,
+            SandboxOpts {
+                worktree_dir: Some(dir.to_string_lossy().into_owned()),
+                ..SandboxOpts::default()
+            },
+        )
+    } else {
+        (SandboxProfile::HostFull, SandboxOpts::default())
+    }
+}
+
+/// Prefix of the message of the [`SandboxError`] a denied command becomes (the permission layer
+/// refused it, or the user declined), so a tool can say it was not run rather than failed.
+pub const DENIED_PREFIX: &str = "denied: ";
+
 /// The mind's hands: executes [`EffectRequest`]s on some host.
 pub trait Effector: Send + Sync {
     /// Static description of the attached host; `None` when no host is attached.
@@ -52,8 +78,9 @@ pub trait Effector: Send + Sync {
     /// Runs one operation. Dropping the returned future of a running `Exec` cancels it.
     fn call<'a>(&'a self, req: EffectRequest) -> EffectFuture<'a>;
 
-    /// Whether operations run on another machine, behind a guard that asks its user about
-    /// anything unsandboxed. Internal read-only commands then ask for a sandbox.
+    /// Whether the operations run behind a guard (golem's, or the local permission engine) that
+    /// asks its user about anything unsandboxed. The daemon's own internal commands then ask for
+    /// a sandbox instead of for the whole machine (see [`internal_command_profile`]).
     fn is_remote(&self) -> bool {
         false
     }
@@ -149,6 +176,9 @@ pub(crate) fn exec_response_into_run(
                 SandboxError::InvalidConfig(message)
             }
             EffectErrorCode::Io if message == DISCONNECTED_MESSAGE => SandboxError::Os(message),
+            EffectErrorCode::DeniedByGuard | EffectErrorCode::DeniedByUser => {
+                SandboxError::Os(format!("{DENIED_PREFIX}{message}"))
+            }
             _ => SandboxError::Io(std::io::Error::other(message)),
         }),
         other => Err(SandboxError::Os(format!(
@@ -225,6 +255,7 @@ fn exec_request(spec: &RunSpec, approval: Option<String>) -> EffectRequest {
                 .collect(),
         },
         approval,
+        secrets: spec.secrets.clone(),
     }
 }
 
@@ -355,6 +386,8 @@ pub struct ExecSpec {
     pub sandbox_opts: SandboxOpts,
     /// Id of the user approval obtained for this command, if one was.
     pub approval: Option<String>,
+    /// Names of secrets the command wants as environment variables.
+    pub secrets: Vec<String>,
 }
 
 impl ExecSpec {
@@ -369,6 +402,7 @@ impl ExecSpec {
             sandbox,
             sandbox_opts: SandboxOpts::default(),
             approval: None,
+            secrets: Vec::new(),
         }
     }
 }
@@ -549,6 +583,7 @@ pub trait EffectorExt: Effector {
                 sandbox: spec.sandbox,
                 sandbox_opts: spec.sandbox_opts,
                 approval: spec.approval,
+                secrets: spec.secrets,
             };
             match self.call(req).await {
                 EffectResponse::Exec {
@@ -685,6 +720,9 @@ impl Effector for LocalEffector {
 mod remote;
 pub use remote::RemoteEffector;
 
+mod guarded;
+pub use guarded::{GuardedEffector, with_taint};
+
 /// The effector of features that are not routed through a client yet (worktree subagents,
 /// `preview_edit`, ...) in client-effector mode: no host, and every operation is refused, so
 /// nothing reaches the daemon's own machine or the client by accident.
@@ -712,6 +750,9 @@ pub(crate) mod testing;
 
 #[cfg(test)]
 mod e2e_tests;
+
+#[cfg(test)]
+mod guarded_tests;
 
 #[cfg(test)]
 mod tests {
@@ -802,6 +843,7 @@ mod tests {
             timeout: Duration::from_secs(1),
             max_output_bytes: 10,
             stdin: None,
+            secrets: Vec::new(),
         };
         let mut seen = Vec::new();
         let (out, status) = rec

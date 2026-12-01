@@ -108,13 +108,31 @@ anthropic_base_url = "http://127.0.0.1:$PORT"
 # The model listing (GET {openai_base_url}/models) goes to the mock too.
 openai_base_url = "http://127.0.0.1:$PORT/openai/v1"
 TOML
-  python3 -I "$HERE/mock_anthropic.py" "$PORT" "$MOCK_LOG" &
+  # One scripted tool turn for the local-mode permissions scenario (answered only for a prompt
+  # holding the marker; every other request gets the fixed reply).
+  SMOKE_TOKEN_VALUE="smoke-tok-$(python3 -I -c 'import secrets; print(secrets.token_hex(12))')"
+  python3 -I - "$TMP/local_script.json" <<'PY'
+import json, sys
+secret_cmd = 'echo "token=$SMOKE_TOKEN"; printf %s "$SMOKE_TOKEN" | base64 -w0; echo'
+json.dump({"marker": "SMOKE-TOOLS", "script": [
+    {"tool": "bash", "id": "toolu_local_grep", "input": {"command": "grep -c hello smoke_input.txt"}},
+    {"tool": "bash", "id": "toolu_local_rm", "input": {"command": "rm -rf build"}},
+    {"tool": "bash", "id": "toolu_local_secret", "input": {"command": secret_cmd, "secrets": ["SMOKE_TOKEN"]}},
+    {"text": "local scenario done"},
+]}, open(sys.argv[1], "w"))
+PY
+  MOCK_MARKER_SCRIPT="$TMP/local_script.json" python3 -I "$HERE/mock_anthropic.py" "$PORT" "$MOCK_LOG" &
   MOCK_PID=$!
   wait_for 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT" 2>/dev/null || { fail "mock server did not start"; exit 1; }
 fi
 
 echo "== daemon ($MODEL)"
-"$AGD" daemon --socket "$SOCK" --store "$TMP/store" --config "$TMP/config.toml" \
+# golem's files for the local-mode scenario (permissions.toml, secrets.toml, audit log, journal):
+# the daemon and golem share them, and they stay under the temp directory.
+XDG1="$TMP/xdg1"
+GOLEM_XDG1=(XDG_CONFIG_HOME="$XDG1/config" XDG_STATE_HOME="$XDG1/state" XDG_DATA_HOME="$XDG1/data")
+mkdir -p "$XDG1/config" "$XDG1/state" "$XDG1/data"
+env "${GOLEM_XDG1[@]}" "$AGD" daemon --socket "$SOCK" --store "$TMP/store" --config "$TMP/config.toml" \
   --workspace "$TMP/workspace" >"$TMP/daemon.log" 2>&1 &
 check "daemon socket appears" wait_for 15 test -S "$SOCK"
 if [[ $FAILS -ne 0 ]]; then cat "$TMP/daemon.log" >&2; exit 1; fi
@@ -188,6 +206,50 @@ sys.exit(0 if len(gets)==1 and gets[0]["path"].startswith("/openai/v1/models") a
   echo "== agd tui --once"
   check "agd tui --once finds golem and renders" bash -c \
     "'$AGD' tui --socket '$SOCK' --once | grep -q 'synthetic:mock-live-beta'"
+
+  # ---- local mode: the daemon decides through golem's engine and files ------------------------
+  echo "== local mode permissions (plain command: no question; destructive and secret: asked)"
+  printf '%s\n' "$SMOKE_TOKEN_VALUE" \
+    | env "${GOLEM_XDG1[@]}" "$GOLEM" secret set SMOKE_TOKEN --description "smoke test token" >/dev/null 2>&1 \
+    && pass "golem secret set stored SMOKE_TOKEN in the shared secrets file" \
+    || fail "golem secret set stored SMOKE_TOKEN in the shared secrets file"
+  printf 'hello\nhello\nbye\n' > "$TMP/workspace/smoke_input.txt"
+  mkdir -p "$TMP/workspace/build"; : > "$TMP/workspace/build/artifact"
+  env "${GOLEM_XDG1[@]}" python3 -I "$HERE/drive_golem_local.py" "$GOLEM" "$SOCK" "$TMP/workspace" "$TMP/pty_local.txt" \
+      > "$TMP/pty_local.out" 2>&1 \
+    && pass "local-mode pty driver expectations" || fail "local-mode pty driver expectations"
+  sed 's/^/    /' "$TMP/pty_local.out"
+  local_result() { # local_result <tool_use_id> <python expression over t>
+    python3 -I -c '
+import json,sys
+res={t["tool_use_id"]: t for l in map(json.loads, open(sys.argv[1])) for t in l.get("tool_results", [])}
+t=res.get(sys.argv[2])
+sys.exit(0 if t is not None and eval(sys.argv[3]) else 1)' "$MOCK_LOG" "$1" "$2"
+  }
+  check "plain command: the tool result is the real output (grep counted 2) and not an error" \
+    local_result toolu_local_grep 'not t["is_error"] and "exit_code: 0" in t["content"] and "stdout:\n2" in t["content"]'
+  check "destructive command: asked, answered y in the approval window, then it ran (build is gone)" \
+    bash -c "[[ ! -e '$TMP/workspace/build' ]]"
+  check "secret command: the model got [REDACTED] and no value" \
+    local_result toolu_local_secret '"[REDACTED]" in t["content"] and not t["is_error"] and "smoke-tok-" not in t["content"]'
+  LOCAL_AUDIT="$XDG1/config/golem/audit.log"
+  check "audit log (one log for golem and the daemon): the plain command was allowed by the mode, with no question" bash -c "
+    grep -qP 'exec\tallow\tmode: auto.*grep -c hello' '$LOCAL_AUDIT' &&
+    ! grep -qP 'exec\task.*grep -c hello' '$LOCAL_AUDIT'"
+  check "audit log: the destructive command and the secret were asked and answered" bash -c "
+    grep -qP 'exec\task\t.*rm -rf build' '$LOCAL_AUDIT' &&
+    grep -qP 'exec\tanswered' '$LOCAL_AUDIT'"
+  check "no approval left pending on the local daemon" bash -c "'$AGD' status --json --socket '$SOCK' | python3 -I -c 'import json,sys; sys.exit(0 if not json.load(sys.stdin)[\"pending_approvals\"] else 1)'"
+  B64_TOKEN="$(printf %s "$SMOKE_TOKEN_VALUE" | base64 -w0)"
+  "$AGD" status --json --socket "$SOCK" > "$TMP/status_local.json" 2>&1 || true
+  "$AGD" snapshot --json --socket "$SOCK" > "$TMP/snapshot_local.json" 2>&1 || true
+  LEAKS=""
+  for K in "$SMOKE_TOKEN_VALUE" "$B64_TOKEN"; do
+    LEAKS="$LEAKS$(grep -rlF -- "$K" "$MOCK_LOG" "$TMP/daemon.log" "$TMP/store" "$TMP/pty_local.txt" "$TMP/pty_local.out" "$TMP/status_local.json" "$TMP/snapshot_local.json" "$XDG1/config/golem/audit.log" 2>/dev/null || true)"
+  done
+  if [[ -z "$LEAKS" ]]; then pass "the secret (and its base64) appears nowhere in the store, logs, events, status, screen or what was sent to the model"
+  else fail "the secret leaked into: $LEAKS"; fi
+  check "golem's secrets file is where the value lives (mode 600)" bash -c "[[ \$(stat -c %a '$XDG1/config/golem/secrets.toml') == 600 ]] && grep -qF -- '$SMOKE_TOKEN_VALUE' '$XDG1/config/golem/secrets.toml'"
 
   # ---- client effector: the daemon's tools run on golem's machine --------------------------
   echo "== client effector (daemon effector = \"client\", golem attached with --workspace)"

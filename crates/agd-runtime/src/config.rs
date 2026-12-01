@@ -493,8 +493,23 @@ impl AgdConfig {
     /// The key to use for cloud `provider` and where it comes from: the vault first, then
     /// `api_key` in `config.toml` (`"config"`), then the environment variable (`"env"`).
     pub fn provider_key(&self, provider: &str, vault: &VaultKeys) -> Option<(String, &'static str)> {
+        self.provider_key_with(provider, vault, &VaultKeys::new())
+    }
+
+    /// [`Self::provider_key`] with the keys of the secrets file (`golem`'s `secrets.toml`, a
+    /// secret marked `provider = "<id>"`; local daemon only) between the vault and
+    /// `config.toml`: vault, then `"secrets file"`, then `"config"`, then `"env"`.
+    pub fn provider_key_with(
+        &self,
+        provider: &str,
+        vault: &VaultKeys,
+        secrets_file: &VaultKeys,
+    ) -> Option<(String, &'static str)> {
         if let Some(secret) = vault.get(provider) {
             return Some((secret.expose().to_string(), "vault"));
+        }
+        if let Some(secret) = secrets_file.get(provider) {
+            return Some((secret.expose().to_string(), "secrets file"));
         }
         self.config_or_env_key(provider)
     }

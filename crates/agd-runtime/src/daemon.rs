@@ -60,7 +60,9 @@ use crate::mcp::{McpClient, McpConfig, discover_and_verify_any};
 use crate::orchestration_tools::OrchestrationToolSuite;
 use crate::telemetry::store::TelemetryStore;
 use crate::telemetry::{Clock, SystemClock, Telemetry, TelemetryConfig};
-use crate::effector::{Effector, EffectorExt, LocalEffector, RemoteEffector, mtime_to_u64};
+use crate::effector::{
+    Effector, EffectorExt, GuardedEffector, RemoteEffector, mtime_to_u64,
+};
 use crate::sandbox::SandboxedRunner;
 use crate::scheduler::{
     ApprovalBroker, ApprovalNotice, IdleAction, IdleRestTracker, IntentionScheduler,
@@ -70,6 +72,8 @@ use crate::tools::BuiltInToolSuite;
 const DEFAULT_EVENT_RING_CAPACITY: usize = 512;
 const DEFAULT_MAX_COMMITTED_LINES: usize = 1000;
 const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 300;
+/// How often a local daemon looks at the secrets file for changed provider keys.
+const SECRETS_FILE_POLL: Duration = Duration::from_secs(2);
 const MCP_PINS_FILE: &str = "mcp_pins.json";
 
 /// Errors returned while booting, running, or shutting down [`DaemonHost`].
@@ -91,6 +95,8 @@ pub enum DaemonError {
     Io(#[from] std::io::Error),
     #[error("vault error: {0}")]
     Vault(#[from] crate::vault::VaultError),
+    #[error("permissions: {0}")]
+    Permissions(String),
 }
 
 pub type Result<T> = std::result::Result<T, DaemonError>;
@@ -132,6 +138,11 @@ pub struct DaemonHostConfig {
     pub vault_path: Option<PathBuf>,
     pub transport_override: Option<Arc<dyn HttpTransport>>,
     pub approval_timeout: Duration,
+    /// Where the permission engine of a local daemon keeps its files (`permissions.toml`,
+    /// `secrets.toml`, the audit log, the undo journal). `agd daemon` points it at golem's own
+    /// directories (see [`Self::with_golem_permission_dirs`]) so one set of files serves both;
+    /// the default lies under the store directory, so tests never touch the user's files.
+    pub permission_dirs: agd_permissions::Dirs,
     pub event_ring_capacity: usize,
     /// Test hook: builds the local [`agd_effector::Host`] (default: probe). Never called in
     /// client-effector mode, so a factory that panics proves no host is constructed there.
@@ -173,12 +184,19 @@ impl DaemonHostConfig {
     /// Does not automatically read host XDG files unless `*_path` fields are set.
     pub fn new(socket_path: impl Into<PathBuf>, store_dir: impl Into<PathBuf>) -> Self {
         let socket_path = socket_path.into();
+        let store_dir: PathBuf = store_dir.into();
+        let permission_dirs = agd_permissions::Dirs::new(
+            store_dir.join("permissions/config"),
+            store_dir.join("permissions/state"),
+            store_dir.join("permissions/data"),
+        );
         let lock_path = sibling_lock_path(&socket_path);
         let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self {
             socket_path,
             lock_path,
-            store_dir: store_dir.into(),
+            store_dir,
+            permission_dirs,
             workspace_root,
             config_path: None,
             policy_path: None,
@@ -199,6 +217,22 @@ impl DaemonHostConfig {
             telemetry_clock: None,
             price_refresh: None,
         }
+    }
+
+    /// Keep the permission engine's files in `dirs`.
+    pub fn with_permission_dirs(mut self, dirs: agd_permissions::Dirs) -> Self {
+        self.permission_dirs = dirs;
+        self
+    }
+
+    /// Use golem's own directories (`$XDG_CONFIG_HOME/golem/`, `$XDG_STATE_HOME/golem/`) for the
+    /// permission engine, so `/permissions` in golem governs this daemon too. Without a home
+    /// directory the default (under the store) stays.
+    pub fn with_golem_permission_dirs(mut self) -> Self {
+        if let Some(dirs) = agd_permissions::Dirs::from_env() {
+            self.permission_dirs = dirs;
+        }
+        self
     }
 
     /// Test hook: force the background price refresh on or off (see [`Self::price_refresh`]).
@@ -304,8 +338,9 @@ impl DaemonHostConfig {
 ///
 /// Denies credential paths and `core_protected` writes, asks (`Now`) on `desktop_input` /
 /// `network_egress` / `intention_set` / `mcp_discovery`, allows `read`, sandboxes
-/// `worktree_edit`/`worktree_test` when `bwrap` is available (otherwise `Allow`), and uses
-/// `Sandbox(HostFull)` for `host_shell` while preserving `UntrustedExternal` attenuation in
+/// `worktree_edit`/`worktree_test` when `bwrap` is available (otherwise `Allow`), and allows
+/// `host_shell` (the effector's permission engine decides about commands; see
+/// [`PolicyConfig::delegate_host_shell`]) while preserving `UntrustedExternal` attenuation in
 /// [`PolicyConfig::evaluate`].
 pub fn default_daemon_policy(bwrap_available: bool) -> PolicyConfig {
     let mut rules = Vec::new();
@@ -424,13 +459,16 @@ pub fn default_daemon_policy(bwrap_available: bool) -> PolicyConfig {
         },
     });
 
+    // Shell commands: the policy layer allows (the shell tool asks for a confined run unless the
+    // model asked for more) and the effector's permission engine decides and asks. Under
+    // `UntrustedExternal` taint the category still escalates to Ask.
     rules.push(PolicyRule {
         principal: "*".to_string(),
         tool: "*".to_string(),
         target: "*".to_string(),
         min_taint: None,
         categories: Some(vec![ActionCategory::HostShell]),
-        verdict: RuleVerdict::Sandbox(SandboxProfile::HostFull),
+        verdict: RuleVerdict::Allow,
     });
 
     rules.push(PolicyRule {
@@ -966,6 +1004,8 @@ struct DaemonControlHandler {
     default_model: String,
     /// Client-effector mode: shard management belongs to the mind, not to a client.
     hosted: bool,
+    /// Client-effector mode: the secret index golem sent (see `Request::SecretIndex`).
+    secret_index: Option<crate::secret_index::SentIndex>,
     telemetry: Arc<Telemetry>,
 }
 
@@ -1069,6 +1109,17 @@ impl StatusPublisher {
     fn redact_approval(&self, approval: &mut agd_proto::PendingApproval) {
         approval.target = self.redactor.redact(&approval.target).text;
         approval.reason = self.redactor.redact(&approval.reason).text;
+        if let Some(why) = &mut approval.why {
+            *why = self.redactor.redact(why).text;
+        }
+        if let Some(op) = &mut approval.operation {
+            *op = self.redactor.redact(op).text;
+        }
+        for offered in &mut approval.offered {
+            if let Some(rule) = &mut offered.rule {
+                *rule = self.redactor.redact(rule).text;
+            }
+        }
     }
 }
 
@@ -1344,7 +1395,12 @@ impl DaemonControlHandler {
                     .map_err(|e| ("status_error".into(), e.to_string()))?;
                 Ok(IpcResponse::Status(status))
             }
-            IpcRequest::ResolveApproval { id, approve, note } => {
+            IpcRequest::ResolveApproval {
+                id,
+                approve,
+                note,
+                answer,
+            } => {
                 let decision = if approve {
                     match note.filter(|n| !n.trim().is_empty()) {
                         Some(n) => ApprovalDecision::ApproveWithNote(n),
@@ -1353,7 +1409,10 @@ impl DaemonControlHandler {
                 } else {
                     ApprovalDecision::Reject { note }
                 };
-                if self.approval_broker.resolve(&id, decision) {
+                if self
+                    .approval_broker
+                    .resolve_with_answer(&id, decision, answer)
+                {
                     Ok(IpcResponse::Ack {
                         accepted: true,
                         detail: Some(format!(
@@ -1368,6 +1427,19 @@ impl DaemonControlHandler {
                     ))
                 }
             }
+            IpcRequest::SecretIndex { secrets } => match &self.secret_index {
+                Some(index) => {
+                    index.set(secrets);
+                    Ok(IpcResponse::Ack {
+                        accepted: true,
+                        detail: Some("secret index updated".into()),
+                    })
+                }
+                None => Ok(IpcResponse::Ack {
+                    accepted: false,
+                    detail: Some("this daemon reads the secrets file itself".into()),
+                }),
+            },
             IpcRequest::IntentionAdd { intention } => {
                 if intention.id.trim().is_empty() {
                     return Err(("invalid_request".into(), "intention id cannot be empty".into()));
@@ -2813,31 +2885,55 @@ impl DaemonHost {
         // through the remote effector, and features that are not routed yet get a runner that
         // refuses everything.
         let client_mode = agd_config.effector == EffectorMode::Client;
-        let (effector, sandbox_runner, remote_effector): (
+        // The approval broker exists before the effector: a local effector asks through it.
+        let approval_broker = Arc::new(ApprovalBroker::new(cfg.approval_timeout));
+        let (effector, sandbox_runner, remote_effector, guarded): (
             Arc<dyn Effector>,
             Arc<SandboxedRunner>,
             Option<Arc<RemoteEffector>>,
+            Option<Arc<GuardedEffector>>,
         ) = if client_mode {
             let remote = Arc::new(RemoteEffector::new());
             (
                 Arc::clone(&remote) as Arc<dyn Effector>,
                 Arc::new(SandboxedRunner::unrouted()),
                 Some(remote),
+                None,
             )
         } else {
             let host = Arc::new(match &cfg.host_factory {
                 Some(factory) => factory(&cfg.workspace_root),
                 None => agd_effector::Host::probe(&cfg.workspace_root),
             });
+            // The same engine and files as golem: a broken permissions.toml or secrets.toml
+            // stops the start (there is no looser fallback).
+            let guarded = Arc::new(
+                GuardedEffector::open(
+                    Arc::clone(&host),
+                    cfg.permission_dirs.clone(),
+                    Arc::clone(&approval_broker),
+                )
+                .map_err(|e| DaemonError::Permissions(e.to_string()))?,
+            );
             (
-                Arc::new(LocalEffector::new(Arc::clone(&host))),
+                Arc::clone(&guarded) as Arc<dyn Effector>,
+                // Worktree subagents and `preview_edit` run on this runner, which is not
+                // routed through the engine yet (see docs/specs/EFFECTOR.md, section 8).
                 Arc::new(SandboxedRunner::from_host(host)),
                 None,
+                Some(guarded),
             )
         };
         let bwrap_available = sandbox_runner.capabilities.bwrap_available;
-        let policy_config =
+        let explicit_policy = cfg.policy_config.is_some();
+        let mut policy_config =
             load_policy_or_default(cfg.policy_config, cfg.policy_path.as_deref(), bwrap_available)?;
+        if !explicit_policy {
+            // Shell commands are the permission engine's to decide (golem's `permissions.toml`,
+            // wherever the hands are): a policy file with only a catch-all "ask" would otherwise
+            // ask about every command a second time. A rule that names `host_shell` wins.
+            policy_config.delegate_host_shell();
+        }
         let mut hooks_config = match cfg.hooks_config {
             Some(h) => h,
             None => match &cfg.hooks_path {
@@ -2856,8 +2952,30 @@ impl DaemonHost {
         // The provider-key vault: `vault.json` beside the store (`aex/`, `mirror/`,
         // `mcp_pins.json`), opened (and so checked) before anything is served.
         let (vault, vault_unavailable, vault_keys) = open_vault(&cfg.store_dir, cfg.vault_path.as_deref(), cfg.vault_key.as_ref(), client_mode)?;
+        // Provider keys marked in golem's secrets file (local daemon only: that file is on this
+        // machine). Below the vault, above config.toml and the environment.
+        let file_keys: VaultKeys = guarded
+            .as_ref()
+            .map(|g| {
+                g.provider_keys(&agd_proto::PROVIDER_IDS)
+                    .into_iter()
+                    .map(|(id, key)| (id, agd_proto::Secret::new(key)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut router_keys = vault_keys.clone();
+        for (id, key) in &file_keys {
+            router_keys.entry(id.clone()).or_insert_with(|| key.clone());
+        }
         let redactor = agd_config.build_secret_redactor();
-        for secret in vault_keys.values() {
+        if let Some(g) = &guarded {
+            // Every stored secret value, so that no path that was not scrubbed by the engine
+            // can carry one into the history, events or logs either.
+            for value in g.secret_values() {
+                redactor.add_secret(&value);
+            }
+        }
+        for secret in router_keys.values() {
             redactor.add_secret(secret.expose());
         }
         if let Some(key) = &cfg.vault_key {
@@ -2865,7 +2983,7 @@ impl DaemonHost {
             redactor.add_secret(key.expose().trim());
         }
         let router = if let Some(r) = cfg.router_override.clone() {
-            for (provider, secret) in &vault_keys {
+            for (provider, secret) in &router_keys {
                 if let Some((profile, aliases)) =
                     agd_config.provider_endpoint(provider, secret.expose().to_string())
                 {
@@ -2874,9 +2992,9 @@ impl DaemonHost {
             }
             r
         } else if let Some(transport) = cfg.transport_override.clone() {
-            Arc::new(agd_config.build_model_router_with_vault(transport, &vault_keys))
+            Arc::new(agd_config.build_model_router_with_vault(transport, &router_keys))
         } else {
-            Arc::new(agd_config.build_live_model_router_with_vault(&vault_keys))
+            Arc::new(agd_config.build_live_model_router_with_vault(&router_keys))
         };
         // Costs use the provider's list prices: the built-in Synthetic table until the last
         // known or live ones (`pricing.json`, the catalogue) replace it.
@@ -2915,6 +3033,7 @@ impl DaemonHost {
                 vault_unavailable,
                 vault_keys.clone(),
             )
+            .with_secrets_file_keys(file_keys.clone())
             .with_prices_path(crate::prices::prices_path(
                 &cfg.vault_path.clone().unwrap_or_else(|| cfg.store_dir.join(VAULT_FILE)),
             )),
@@ -2931,7 +3050,7 @@ impl DaemonHost {
         let mut initial_model_alias = resolve_initial_model_alias(&router, &agd_config.default_model);
         for line in startup_warnings(
             &agd_config,
-            &vault_keys,
+            &router_keys,
             &router,
             &initial_model_alias,
             raw_config_toml.as_deref(),
@@ -2973,6 +3092,9 @@ impl DaemonHost {
         capabilities.push(agd_proto::CAPABILITY_TRANSCRIPT_V1.to_string());
         capabilities.push(agd_proto::CAPABILITY_CONTEXT.to_string());
         capabilities.push(agd_proto::CAPABILITY_AGATHO_V1.to_string());
+        if client_mode {
+            capabilities.push(agd_proto::CAPABILITY_SECRET_INDEX.to_string());
+        }
         ipc_state.set_feature_capabilities(capabilities);
         // No dedicated Continuum id exists yet: use the hex of the Continuum History id.
         ipc_state.set_continuum_id(
@@ -2992,7 +3114,6 @@ impl DaemonHost {
         let shared_diff_tracker = Arc::new(Mutex::new(TurnDiffTracker::new()));
 
         // 5. Approval broker, built-in tools, orchestration tools, desktop & MCP servers.
-        let approval_broker = Arc::new(ApprovalBroker::new(cfg.approval_timeout));
         let mut pin_registry = load_pin_registry(&cfg.store_dir);
         let mut registry = ToolRegistry::new();
 
@@ -3096,6 +3217,13 @@ impl DaemonHost {
         }
 
         let stream_redactor = redactor.clone();
+        // The mind learns which secrets exist (names and descriptions) from the permission
+        // engine's file (local) or from what golem sent (client effector).
+        let sent_index = crate::secret_index::SentIndex::default();
+        let index_source = match &guarded {
+            Some(g) => crate::secret_index::SecretIndexSource::Local(Arc::clone(g)),
+            None => crate::secret_index::SecretIndexSource::Sent(sent_index.clone()),
+        };
         let engine = TurnEngine::new(
             Arc::clone(&router),
             registry,
@@ -3105,6 +3233,7 @@ impl DaemonHost {
         )
         .with_approval_handler(Arc::clone(&approval_broker) as Arc<dyn ApprovalHandler>)
         .with_observer(Arc::clone(&telemetry) as Arc<dyn crate::telemetry::events::TurnObserver>)
+        .with_secret_index(index_source)
         .with_config(TurnEngineConfig {
             budget_tokens: agd_config.budget_tokens,
             ..TurnEngineConfig::default()
@@ -3218,6 +3347,41 @@ impl DaemonHost {
         };
         let loop_handle = tokio::spawn(run_continuum_loop(loop_res));
 
+        // Provider keys marked in the secrets file follow the file: picked up when golem changes
+        // it (local daemon only). Errors from a file that became invalid go to the log once.
+        if let Some(g) = guarded.clone() {
+            let weak_providers = Arc::downgrade(&providers);
+            let mut stop = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let mut last: Vec<(String, String)> = Vec::new();
+                loop {
+                    tokio::select! {
+                        () = tokio::time::sleep(SECRETS_FILE_POLL) => {}
+                        _ = stop.changed() => break,
+                    }
+                    let Some(providers) = weak_providers.upgrade() else { break };
+                    let g = Arc::clone(&g);
+                    let polled = tokio::task::spawn_blocking(move || {
+                        let keys = g.provider_keys(&agd_proto::PROVIDER_IDS);
+                        (keys, g.take_notices())
+                    })
+                    .await;
+                    let Ok((keys, notices)) = polled else { continue };
+                    for note in notices {
+                        eprintln!("agd: warning: {note}");
+                    }
+                    if keys != last {
+                        providers.sync_secrets_file(
+                            keys.iter()
+                                .map(|(id, key)| (id.clone(), agd_proto::Secret::new(key.clone())))
+                                .collect(),
+                        );
+                        last = keys;
+                    }
+                }
+            });
+        }
+
         // 9. Bind UnixIpcServer with lock-free InferHandler + DaemonControlHandler.
         let infer_handler = Arc::new(RouterInferHandler {
             router: Arc::clone(&router),
@@ -3242,6 +3406,7 @@ impl DaemonHost {
             model_state_path,
             default_model: agd_config.default_model.clone(),
             hosted: client_mode,
+            secret_index: client_mode.then(|| sent_index.clone()),
             telemetry: Arc::clone(&telemetry),
         });
 
@@ -3680,10 +3845,8 @@ mod tests {
             category: ActionCategory::HostShell,
             target: "cargo test".into(),
         };
-        assert_eq!(
-            policy.evaluate(&trusted_bash),
-            PolicyVerdict::Sandbox(SandboxProfile::HostFull)
-        );
+        // The policy layer allows commands: the effector's permission engine decides.
+        assert_eq!(policy.evaluate(&trusted_bash), PolicyVerdict::Allow);
 
         let untrusted_bash = PolicyRequest {
             taint: TaintLevel::UntrustedExternal,
@@ -3895,7 +4058,7 @@ mod tests {
         // (c) Queue Step 2 model completion and approve the blocked bash tool call!
         transport.push_sse_chunks(sse_text_chunks("command output confirmed: approved-ok"));
         client
-            .resolve_approval(&pending_id, true, None)
+            .resolve_approval(&pending_id, true, None, None)
             .await
             .unwrap();
 
@@ -4041,7 +4204,7 @@ mod tests {
         })
         .await
         .unwrap();
-        client.resolve_approval(&pending_id, true, None).await.unwrap();
+        client.resolve_approval(&pending_id, true, None, None).await.unwrap();
 
         let events = collector.await.unwrap();
         let json = serde_json::to_string(&events).unwrap();

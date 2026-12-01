@@ -91,7 +91,36 @@ impl Intention {
     }
 }
 
+/// The five answers to a question of the permission engine. On the wire: `once`, `here`,
+/// `everywhere`, `no`, `never`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalAnswer {
+    /// Yes, this once.
+    Once,
+    /// Yes, and always here (a rule for the workspace folder).
+    Here,
+    /// Yes, and always everywhere (a system rule).
+    Everywhere,
+    No,
+    /// No, and never (a deny rule).
+    Never,
+}
+
+/// One answer a [`PendingApproval`] offers, with the rule it would create in
+/// `permissions.toml` (in words; `None` for "once" and "no").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfferedAnswer {
+    pub answer: ApprovalAnswer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+}
+
 /// Snapshot of a pending `AttentionLane::Now` approval escalation waiting on human input.
+///
+/// `why`, `offered` and `operation` are set when the question comes from the permission engine
+/// (a local daemon's effector) and are omitted otherwise; an old client ignores them and answers
+/// `approve` or deny.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingApproval {
     pub id: String,
@@ -100,4 +129,37 @@ pub struct PendingApproval {
     pub reason: String,
     pub taint: TaintLevel,
     pub requested_ms: u64,
+    /// What is being done, for example `run command` (the engine's wording).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    /// Why the engine is asking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// The answers the engine offers, in display order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offered: Vec<OfferedAnswer>,
+}
+
+impl PendingApproval {
+    /// An approval from the daemon's own policy: no engine question attached.
+    pub fn new(
+        id: impl Into<String>,
+        category: ActionCategory,
+        target: impl Into<String>,
+        reason: impl Into<String>,
+        taint: TaintLevel,
+        requested_ms: u64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            category,
+            target: target.into(),
+            reason: reason.into(),
+            taint,
+            requested_ms,
+            operation: None,
+            why: None,
+            offered: Vec::new(),
+        }
+    }
 }

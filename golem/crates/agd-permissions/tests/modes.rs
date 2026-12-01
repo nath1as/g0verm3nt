@@ -345,6 +345,7 @@ fn mode_table_no_decision_for_an_empty_command() {
         sandbox: SandboxProfile::HostFull,
         sandbox_opts: SandboxOpts::default(),
         approval: None,
+        secrets: Vec::new(),
     };
     for mode in [Mode::Readonly, Mode::Auto, Mode::Dangerzone] {
         assert!(fx.decide_cfg(&req, &mode_cfg(mode)).is_deny());

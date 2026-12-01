@@ -1,7 +1,7 @@
 //! The executor: answers the server's `effect` requests, always through the permission engine.
 //!
 //! Module structure is the enforcement: the only handle to the hands is the private `backend`
-//! of [`Executor`], and the only call to it is in `Executor::handle_with_secrets`, reached after
+//! of [`Executor`], and the only call to it is in `Executor::handle`, reached after
 //! a [`Decision`] of the [`Engine`] (`decide` -> `prepare` -> `run`). There is no other public
 //! way to execute. A `Deny` is returned to the server and nothing runs; an `Ask` goes to the
 //! user and the engine turns the answer into the next decision.
@@ -156,21 +156,10 @@ impl Executor {
         }
     }
 
-    /// Answers one operation: engine, then (maybe) the hands.
+    /// Answers one operation: engine, then (maybe) the hands. A command that wants secrets names
+    /// them in the request (`EffectRequest::Exec::secrets`): the engine asks about each one, the
+    /// plan injects the allowed ones as environment variables and the output is scrubbed.
     pub async fn handle(&self, op_id: u64, req: EffectRequest) -> EffectResponse {
-        self.handle_with_secrets(op_id, req, Vec::new()).await
-    }
-
-    /// [`Executor::handle`] for a command that wants secrets (by name) as environment
-    /// variables. The effect request does not carry secret names yet (the daemon side comes
-    /// later); this is the path they will take: the engine asks about each secret, the plan
-    /// injects the allowed ones and the output is scrubbed.
-    pub async fn handle_with_secrets(
-        &self,
-        op_id: u64,
-        req: EffectRequest,
-        secrets: Vec<String>,
-    ) -> EffectResponse {
         if let EffectRequest::Cancel { op_id: target } = &req {
             if let Some(tx) = lock(&self.inflight).get(target) {
                 let _ = tx.send(true);
@@ -182,7 +171,7 @@ impl Executor {
         lock(&self.inflight).insert(op_id, cancel_tx);
         let _registered = Inflight { exec: self, op_id };
 
-        let op = Operation::from_request(&req).with_secrets(secrets);
+        let op = Operation::from_request(&req);
         let cancelled = cancelled_response(&req);
         let mut decision = lock(&self.engine).decide_op_for(op_id, &op);
         loop {
@@ -234,7 +223,7 @@ impl Executor {
     }
 
     /// The only call to the backend. Private: reachable solely from
-    /// [`Self::handle_with_secrets`] after an engine decision.
+    /// [`Self::handle`] after an engine decision.
     async fn run_allowed(&self, op_id: u64, prepared: agd_permissions::Prepared) -> EffectResponse {
         prepared.run_on(&*self.backend, op_id).await
     }

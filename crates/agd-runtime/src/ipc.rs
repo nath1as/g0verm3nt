@@ -2095,21 +2095,23 @@ mod tests {
                         total_usage: UsageReport::default(),
                         llm_calls: 0,
                         active_workers: 2,
-                        pending_approvals: vec![PendingApproval {
-                            id: "apr-000001".to_string(),
-                            category: agd_core::policy::ActionCategory::DesktopInput,
-                            target: "button".to_string(),
-                            reason: "confirm".to_string(),
-                            taint: TaintLevel::TrustedUser,
-                            requested_ms: 42,
-                        }],
+                        pending_approvals: vec![PendingApproval::new(
+                            "apr-000001",
+                            agd_core::policy::ActionCategory::DesktopInput,
+                            "button",
+                            "confirm",
+                            TaintLevel::TrustedUser,
+                            42,
+                        )],
                         queued_steers: self.state.steering.steer_len(),
                         queued_follow_ups: self.state.steering.follow_up_len(),
                         shards: Vec::new(),
                         intentions_count: 1,
                         sleep_triggers: self.state.sleep_triggers(),
                     })),
-                    IpcRequest::ResolveApproval { id, approve, note } => Ok(IpcResponse::Ack {
+                    IpcRequest::ResolveApproval {
+                        id, approve, note, ..
+                    } => Ok(IpcResponse::Ack {
                         accepted: true,
                         detail: Some(format!("resolved:{id}:{approve}:{note:?}")),
                     }),
@@ -2224,7 +2226,7 @@ mod tests {
         assert_eq!(status.pending_approvals.len(), 1);
         assert!(
             client
-                .resolve_approval("apr-000001", true, Some("ok".into()))
+                .resolve_approval("apr-000001", true, Some("ok".into()), None)
                 .await
                 .unwrap()
                 .contains("resolved:apr-000001:true")

@@ -730,6 +730,7 @@ mod tests {
             ..CachePolicy::default()
         });
         let input = MaterializeInput {
+            tier1_preface: None,
             now_ms: 100_000,
             last_turn_ms: Some(95_000),
             target_model: sonnet(),
@@ -932,6 +933,7 @@ mod tests {
         let dialect = AnthropicDialect::new(AnthropicConfig::anthropic("sk-ant-test"));
         let resolve = Resolve::default();
         let initial_input = MaterializeInput {
+            tier1_preface: None,
             now_ms: 10_000,
             last_turn_ms: None,
             target_model: sonnet(),

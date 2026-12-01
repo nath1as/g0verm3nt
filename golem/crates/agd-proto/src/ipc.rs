@@ -7,7 +7,7 @@ use crate::agatho::{AgathoReport, AgathoWindow, ContextPart, ContextRebase};
 use crate::effect::{EffectRequest, EffectResponse, HostInfo};
 use crate::error::ProtoError;
 use crate::provider::{ModelInfo, ProviderStatus, Secret};
-use crate::scheduler::{Intention, PendingApproval};
+use crate::scheduler::{ApprovalAnswer, Intention, PendingApproval};
 use crate::schema::{AttentionLane, ShardId, TaintLevel, TurnOutcome};
 use crate::usage::UsageReport;
 
@@ -247,6 +247,10 @@ impl Frame {
 /// Capability string for host effects executed by the client (see `docs/specs/EFFECTOR.md`).
 pub const CAPABILITY_EFFECTOR_V1: &str = "effector.v1";
 
+/// Capability string in `Welcome` (client-effector mode): the daemon accepts
+/// [`Request::SecretIndex`].
+pub const CAPABILITY_SECRET_INDEX: &str = "secrets.index";
+
 /// Typed body of an `sreq` (server-to-client request).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -277,6 +281,14 @@ impl CresBody {
 /// Body of a `cres` answering an `sreq` the client does not understand.
 pub fn unsupported_cres_body(message: &str) -> serde_json::Value {
     serde_json::json!({ "error": { "code": "unsupported", "message": message } })
+}
+
+/// A secret the mind may use by name: the name and its description, never the value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretEntry {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
 }
 
 /// IPC requests framed over the local Unix domain socket.
@@ -326,6 +338,10 @@ pub enum Request {
         approve: bool,
         #[serde(default)]
         note: Option<String>,
+        /// The answer chosen among the ones the approval offered (`offered`); absent from an
+        /// old client, which means `once` when `approve` and `no` otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer: Option<ApprovalAnswer>,
     },
     IntentionAdd {
         intention: Intention,
@@ -356,6 +372,13 @@ pub enum Request {
     /// capability in the server's `Welcome`.
     EffectorAttach {
         host: HostInfo,
+    },
+    /// Client-effector mode: the names and descriptions (never values) of the secrets in the
+    /// client's secrets file, so the mind knows which ones a command may use. Sent after
+    /// `EffectorAttach` and whenever the list changes; the newest list replaces the previous
+    /// one. Answered with `Ack`.
+    SecretIndex {
+        secrets: Vec<SecretEntry>,
     },
     /// List the model providers and where each one's key comes from. Needs the `providers`
     /// capability in the server's `Welcome`.

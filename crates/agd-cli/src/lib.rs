@@ -669,7 +669,9 @@ pub async fn run_daemon(args: DaemonArgs) -> Result<()> {
         .with_config_path(config)
         .with_policy_path(policy)
         .with_hooks_path(hooks)
-        .with_mcp_path(default_mcp_config_path());
+        .with_mcp_path(default_mcp_config_path())
+        // One permissions.toml, secrets.toml, audit log and undo journal with golem.
+        .with_golem_permission_dirs();
     // The vault encryption key for provider keys entered at runtime (see docs/specs/PROVIDERS.md).
     if let Some(key) = std::env::var(agd_runtime::vault::VAULT_KEY_ENV)
         .ok()
@@ -936,7 +938,7 @@ async fn run_approval(args: ApprovalActionArgs, approve: bool) -> Result<()> {
     let socket = args.socket.unwrap_or_else(default_socket_path);
     let mut client = connect_client(&socket).await?;
     let msg = client
-        .resolve_approval(args.id, approve, args.note)
+        .resolve_approval(args.id, approve, args.note, None)
         .await
         .map_err(map_ipc_error)?;
     println!("{msg}");

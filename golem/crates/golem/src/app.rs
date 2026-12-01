@@ -144,6 +144,29 @@ impl GuardAnswer {
         }
     }
 
+    /// The wire form of the answer (`ResolveApproval.answer`).
+    pub fn to_wire(self) -> agd_proto::ApprovalAnswer {
+        use agd_proto::ApprovalAnswer as W;
+        match self {
+            GuardAnswer::Once => W::Once,
+            GuardAnswer::Here => W::Here,
+            GuardAnswer::Everywhere => W::Everywhere,
+            GuardAnswer::No => W::No,
+            GuardAnswer::Never => W::Never,
+        }
+    }
+
+    pub fn from_wire(a: agd_proto::ApprovalAnswer) -> Self {
+        use agd_proto::ApprovalAnswer as W;
+        match a {
+            W::Once => GuardAnswer::Once,
+            W::Here => GuardAnswer::Here,
+            W::Everywhere => GuardAnswer::Everywhere,
+            W::No => GuardAnswer::No,
+            W::Never => GuardAnswer::Never,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             GuardAnswer::Once => "yes once",
@@ -221,9 +244,18 @@ impl Approval {
         self.answers.iter().find(|c| c.answer == answer)
     }
 
+    /// Whether the approval brings its own answers (this machine's guard, or a local daemon's
+    /// permission engine) rather than the plain yes and no of the daemon's policy layer.
+    pub fn has_offered_answers(&self) -> bool {
+        self.guard || !self.answers.is_empty()
+    }
+
     /// Whether `answer` can be given to this approval.
     pub fn offers(&self, answer: GuardAnswer) -> bool {
-        if self.guard {
+        // An approval that carries its own offered answers (this machine's guard, or a local
+        // daemon's permission engine) offers exactly those; any other daemon approval has
+        // `y` and `n`.
+        if self.has_offered_answers() {
             self.choice(answer).is_some()
         } else {
             matches!(answer, GuardAnswer::Once | GuardAnswer::No)
@@ -249,13 +281,28 @@ fn category_text(c: ActionCategory) -> &'static str {
 
 impl Approval {
     pub fn from_daemon(p: &PendingApproval) -> Self {
+        // A question of a local daemon's permission engine brings its own words and the five
+        // answers with the rule each creates; show it exactly like this machine's own guard
+        // questions (same keys, same box).
+        let answers: Vec<GuardChoice> = p
+            .offered
+            .iter()
+            .map(|o| GuardChoice {
+                answer: GuardAnswer::from_wire(o.answer),
+                rule: o.rule.as_deref().map(sanitize),
+            })
+            .collect();
         Self {
             id: p.id.clone(),
-            operation: category_text(p.category).to_string(),
+            operation: p
+                .operation
+                .as_deref()
+                .map(sanitize)
+                .unwrap_or_else(|| category_text(p.category).to_string()),
             subject: sanitize(&p.target),
-            why: sanitize(&p.reason),
+            why: sanitize(p.why.as_deref().unwrap_or(&p.reason)),
             taint: p.taint,
-            answers: Vec::new(),
+            answers,
             guard: false,
         }
     }

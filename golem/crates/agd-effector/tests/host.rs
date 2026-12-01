@@ -58,6 +58,7 @@ fn exec_req(argv: &[&str], timeout_ms: u64, max_output_bytes: u64) -> EffectRequ
         sandbox: SandboxProfile::HostFull,
         sandbox_opts: SandboxOpts::default(),
         approval: None,
+        secrets: Vec::new(),
     }
 }
 

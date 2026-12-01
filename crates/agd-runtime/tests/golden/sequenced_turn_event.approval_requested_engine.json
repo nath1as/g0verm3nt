@@ -1,0 +1,37 @@
+{
+  "event_id": 11,
+  "timestamp_ms": 1700000000123,
+  "kind": {
+    "type": "approval_requested",
+    "approval": {
+      "id": "appr-1",
+      "category": "host_shell",
+      "target": "rm -rf /tmp/x",
+      "reason": "needs human",
+      "taint": "untrusted_external",
+      "requested_ms": 1700000000000,
+      "operation": "run command",
+      "why": "destructive action: recursive or forced removal",
+      "offered": [
+        {
+          "answer": "once"
+        },
+        {
+          "answer": "here",
+          "rule": "allow exec \"rm -rf build\" sandbox=confined · in ~/proj"
+        },
+        {
+          "answer": "everywhere",
+          "rule": "allow exec \"rm -rf build\" sandbox=confined · everywhere"
+        },
+        {
+          "answer": "no"
+        },
+        {
+          "answer": "never",
+          "rule": "deny exec \"rm -rf build\" · everywhere"
+        }
+      ]
+    }
+  }
+}

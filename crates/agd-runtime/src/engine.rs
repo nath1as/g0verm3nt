@@ -2649,6 +2649,9 @@ pub struct TurnEngine {
     /// Receives what happens in the mind's turns (numbers and names only). Never changes what
     /// is sent to the model or what a tool does.
     pub observer: Option<Arc<dyn TurnObserver>>,
+    /// Where the index of usable secrets (names and descriptions) comes from. It is rendered
+    /// into the head of the Tier 1 message and changes only when the index changes.
+    pub secret_index: Option<crate::secret_index::SecretIndexSource>,
 }
 
 impl TurnEngine {
@@ -2667,7 +2670,14 @@ impl TurnEngine {
             config: TurnEngineConfig::default(),
             diff_tracker: TurnDiffTracker::new(),
             observer: None,
+            secret_index: None,
         }
+    }
+
+    /// Tell the mind which secrets it may use by name (see [`crate::secret_index`]).
+    pub fn with_secret_index(mut self, source: crate::secret_index::SecretIndexSource) -> Self {
+        self.secret_index = Some(source);
+        self
     }
 
     /// Report the mind's turns to `observer` (telemetry).
@@ -2771,6 +2781,7 @@ impl TurnEngine {
             event_tx: req.event_tx,
             allowed_bank0_tools: req.allowed_bank0_tools,
             observer: self.observer.clone(),
+            secret_index: self.secret_index.clone(),
         };
 
         execute_turn_loop(
@@ -2857,6 +2868,7 @@ struct TurnLoopParams {
     event_tx: Option<mpsc::UnboundedSender<StreamEvent>>,
     allowed_bank0_tools: Option<Vec<String>>,
     observer: Option<Arc<dyn TurnObserver>>,
+    secret_index: Option<crate::secret_index::SecretIndexSource>,
 }
 
 fn apply_bank0_filter(base: Vec<ToolDef>, allow: Option<&[String]>) -> Vec<ToolDef> {
@@ -3054,6 +3066,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             &current_exchange,
             open_tool_loop_model.is_some(),
         )?;
+        mat_input.tier1_preface = params.secret_index.as_ref().and_then(|s| s.render());
 
         let mut plan = resolve.materialize(&mat_input)?;
 
@@ -3108,6 +3121,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                 &current_exchange,
                 false,
             )?;
+            mat_input.tier1_preface = params.secret_index.as_ref().and_then(|s| s.render());
             plan = resolve.materialize(&mat_input)?;
         }
 
@@ -3577,6 +3591,7 @@ fn build_materialize_input<B: ContinuumBackend>(
     };
 
     Ok(MaterializeInput {
+        tier1_preface: None,
         now_ms,
         last_turn_ms: if mid_open_tool_loop {
             Some(now_ms)
@@ -4297,6 +4312,7 @@ pub async fn spawn_subagent<B: ContinuumBackend>(
         allowed_bank0_tools: None,
         // Calls and tool calls of the subagent are recorded with role `subagent`.
         observer: config.subagent_observer.0.as_ref().and_then(|o| o.for_subagent()),
+        secret_index: None,
     };
 
     let mut no_steer = || None;

@@ -35,7 +35,8 @@ cargo run -p agd-cli -- status
 ## Running with Synthetic
 
 ```bash
-export SYNTHETIC_API_KEY=...          # or [providers.synthetic] api_key in config.toml
+export SYNTHETIC_API_KEY=...          # or [providers.synthetic] api_key in config.toml,
+                                      # or in golem's secrets file (below)
 cargo build --offline && (cd golem && cargo build --offline)
 target/debug/agd daemon               # default_model = synthetic:syn:small:text
 target/debug/agd tui                  # or: golem/target/debug/golem
@@ -47,6 +48,29 @@ Model specs: `synthetic:<model>` sends `<model>` verbatim (`synthetic:hf:zai-org
 `GET https://api.synthetic.new/openai/v1/models`. The daemon prints `agd: warning: ...` to stderr at
 startup if `default_model` is unknown or lacks an API key, or if config.toml has an unknown
 `[providers.<name>]` section.
+
+The key can also live in golem's secrets file, so one place holds the model key and the secrets
+your commands use:
+
+```bash
+echo "$SYNTHETIC_API_KEY" | golem secret set SYNTHETIC_API_KEY --provider synthetic
+```
+
+A local daemon reads a secret marked `provider = "<id>"` as that provider's key (shown as
+`secrets file` by `golem provider list`): below a key entered with `/provider add` (the vault),
+above `config.toml` and the environment. It picks the key up at start and when the file changes.
+A daemon with `effector = "client"` never reads it (the file is on another machine).
+
+## Permissions
+
+What the agent may do on your machine is decided by golem's permission engine, with the same files
+whether the daemon runs locally (`effector = "local"`, the default) or the tools run on your
+machine through golem (`effector = "client"`): `~/.config/golem/permissions.toml`, `secrets.toml`,
+the audit log and the undo journal. In the default `auto` mode a plain command runs confined to the
+workspace (no network, home hidden, `.git/` read-only) without a question; destructive commands,
+writes outside the folder, network, no sandbox and secrets ask, and `/permissions` in golem changes
+all of it. `policy.toml` stays the daemon's own layer: it tightens things when the context holds
+untrusted content. See [golem/README.md](golem/README.md) (Permissions, Secrets).
 
 ## Smoke test
 

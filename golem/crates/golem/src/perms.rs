@@ -287,6 +287,23 @@ impl Perms {
         self.e().remove_secret(name).map_err(|e| e.to_string())
     }
 
+    /// Names and descriptions (never values) as sent to a daemon with a client effector, sorted
+    /// by name. Reloads the file first when it changed.
+    pub fn secret_index(&self) -> Vec<agd_proto::SecretEntry> {
+        let mut e = self.e();
+        e.refresh();
+        let mut v: Vec<agd_proto::SecretEntry> = e
+            .list_secrets()
+            .into_iter()
+            .map(|s| agd_proto::SecretEntry {
+                name: s.name,
+                description: s.description,
+            })
+            .collect();
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v
+    }
+
     /// Names and descriptions (never values).
     pub fn secret_list(&self) -> Vec<(String, String, Option<String>)> {
         self.e()

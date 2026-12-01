@@ -146,6 +146,9 @@ pub fn pending_approval(id: &str, target: &str) -> PendingApproval {
         reason: "the command runs without a sandbox".into(),
         taint: TaintLevel::TrustedUser,
         requested_ms: 0,
+        operation: None,
+        why: None,
+        offered: Vec::new(),
     }
 }
 

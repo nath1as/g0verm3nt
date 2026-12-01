@@ -51,7 +51,7 @@ use ratatui::{TerminalOptions, Viewport};
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-use crate::app::{Action, App, Approval, ConnInfo, Mode};
+use crate::app::{Action, App, Approval, ConnInfo, GuardAnswer, Mode};
 use crate::executor::{EffectEvent, EffectLink, PromptAnswer};
 use crate::perms::{Perms, local_action};
 
@@ -368,6 +368,9 @@ const SPINNER_TICK: Duration = Duration::from_millis(100);
 pub(crate) struct Local {
     pub link: Option<EffectLink>,
     pub perms: Option<Perms>,
+    /// The secret index (names and descriptions) the daemon was last told about; `None` until
+    /// it was sent on this connection.
+    pub sent_index: Option<Vec<agd_proto::SecretEntry>>,
 }
 
 impl Local {
@@ -417,6 +420,49 @@ fn clean_result(dropped: usize, rebuilt: bool) -> String {
     format!("dropped {dropped} untrusted {what}{tail}")
 }
 
+/// Client-effector mode: tells the daemon the names and descriptions (never values) of the
+/// secrets in this machine's secrets file, whenever they differ from what it was last told. An
+/// older daemon answers with an error; that is not retried.
+async fn sync_secret_index<T: Transport>(client: Option<&mut Client<T>>, local: &mut Local) {
+    let (Some(client), Some(_), Some(perms)) = (client, local.link.as_ref(), local.perms.as_ref())
+    else {
+        return;
+    };
+    let index = perms.secret_index();
+    if local.sent_index.as_ref() == Some(&index) {
+        return;
+    }
+    let _ = client.secret_index(index.clone()).await;
+    local.sent_index = Some(index);
+}
+
+/// Approves a daemon approval. `answer` is sent along only for a question of the daemon's
+/// permission engine (it offered answers); a plain approval is yes or no.
+async fn approve_daemon<T: Transport>(
+    client: &mut Client<T>,
+    app: &mut App,
+    local: &Local,
+    id: String,
+    answer: GuardAnswer,
+) {
+    // What the user saw for this approval; the guard remembers it so the effect that follows is
+    // not asked about a second time.
+    let shown = app.approval_meta.remove(&id);
+    let wire = shown
+        .as_ref()
+        .filter(|p| !p.offered.is_empty())
+        .map(|_| answer.to_wire());
+    match client.resolve_approval(id.clone(), true, None, wire).await {
+        Ok(_) => {
+            if let (Some(link), Some(p)) = (local.link.as_ref(), shown) {
+                link.executor()
+                    .remember_approval(&id, p.category, &p.target);
+            }
+        }
+        Err(err) => app.flash_error(format!("[approve_err] {err}")),
+    }
+}
+
 /// Carry out one user action against the daemon. Returns `true` to quit.
 async fn dispatch_action<T: Transport>(
     client: Option<&mut Client<T>>,
@@ -443,7 +489,15 @@ async fn dispatch_action<T: Transport>(
     }
     // Everything about this machine's own permissions, undo journal and secrets is answered
     // here, with or without a daemon.
+    let secrets_touched = matches!(
+        action,
+        UserAction::SecretStore { .. } | UserAction::SecretRemove { .. }
+    );
+    let mut client = client;
     let Some(action) = local_action(app, local.perms.as_ref(), action) else {
+        if secrets_touched {
+            sync_secret_index(client.as_deref_mut(), local).await;
+        }
         return false;
     };
     match action {
@@ -468,6 +522,13 @@ async fn dispatch_action<T: Transport>(
         }
         return false;
     };
+    // The mind learns the secret names before it is next asked anything.
+    if matches!(
+        action,
+        UserAction::StartTurn(_) | UserAction::Steer(_) | UserAction::FollowUp(_)
+    ) {
+        sync_secret_index(Some(&mut *client), local).await;
+    }
     match action {
         UserAction::StartTurn(msg) => {
             app.set_running(true, clock());
@@ -528,32 +589,35 @@ async fn dispatch_action<T: Transport>(
             Ok(report) => app.agatho_loaded(report),
             Err(err) => app.agatho_failed(window, remote_text(&err)),
         },
-        UserAction::ApproveNow { id }
-        | UserAction::ApproveAlways { id }
-        | UserAction::ApproveEverywhere { id } => {
-            // What the user saw for this approval; the guard remembers it so the effect that
-            // follows is not asked about a second time.
-            let shown = app.approval_meta.remove(&id);
-            match client.resolve_approval(id.clone(), true, None).await {
-                Ok(_) => {
-                    if let (Some(link), Some(p)) = (local.link.as_ref(), shown) {
-                        link.executor()
-                            .remember_approval(&id, p.category, &p.target);
-                    }
-                }
-                Err(err) => app.flash_error(format!("[approve_err] {err}")),
-            }
+        UserAction::ApproveNow { id } => {
+            approve_daemon(client, app, local, id, GuardAnswer::Once).await
+        }
+        UserAction::ApproveAlways { id } => {
+            approve_daemon(client, app, local, id, GuardAnswer::Here).await
+        }
+        UserAction::ApproveEverywhere { id } => {
+            approve_daemon(client, app, local, id, GuardAnswer::Everywhere).await
         }
         UserAction::DenyNever { id } => {
+            let shown = app.approval_meta.remove(&id);
+            let wire = shown
+                .as_ref()
+                .filter(|p| !p.offered.is_empty())
+                .map(|_| GuardAnswer::Never.to_wire());
             if let Err(err) = client
-                .resolve_approval(id, false, Some("denied by user".into()))
+                .resolve_approval(id, false, Some("denied by user".into()), wire)
                 .await
             {
                 app.flash_error(format!("[deny_err] {err}"));
             }
         }
         UserAction::DenyNow { id, note } => {
-            if let Err(err) = client.resolve_approval(id, false, Some(note)).await {
+            let shown = app.approval_meta.remove(&id);
+            let wire = shown
+                .as_ref()
+                .filter(|p| !p.offered.is_empty())
+                .map(|_| GuardAnswer::No.to_wire());
+            if let Err(err) = client.resolve_approval(id, false, Some(note), wire).await {
                 app.flash_error(format!("[deny_err] {err}"));
             }
         }
@@ -886,6 +950,9 @@ where
                                 app.note(NoticeKind::Error, format!("[effector] attach failed: {err}"));
                             }
                         }
+                        // The new daemon connection knows no index yet.
+                        local.sent_index = None;
+                        sync_secret_index(Some(&mut fresh), local).await;
                         match fresh.subscribe(*last_seen).await {
                             Ok(sub) => {
                                 apply_subscription(app, last_seen, sub);
@@ -1235,7 +1302,12 @@ where
     // After the subscription: its snapshot replaces the transcript, and the attach notice must stay.
     let perms = open_perms(args, &welcome, &mut app);
     let link = attach_effector(&mut client, &welcome, perms.as_ref(), &mut app).await;
-    let mut local = Local { link, perms };
+    let mut local = Local {
+        link,
+        perms,
+        sent_index: None,
+    };
+    sync_secret_index(Some(&mut client), &mut local).await;
 
     term::install_panic_hook();
     let (width, height) = frame_size(args);
@@ -1338,6 +1410,9 @@ mod tests {
                     reason: "confirm".into(),
                     taint: TaintLevel::TrustedUser,
                     requested_ms: 100,
+                    operation: None,
+                    why: None,
+                    offered: Vec::new(),
                 }],
                 queued_steers: 0,
                 queued_follow_ups: 1,
@@ -2375,6 +2450,7 @@ mod tests {
             panic!("{actions:?}")
         };
         let mut effects = Local {
+            sent_index: None,
             link: Some(link),
             perms: Some(perms),
         };
@@ -2417,6 +2493,7 @@ mod tests {
         let (id, _) = link.show_prompt(prompt);
         let mut app = App::new(clock());
         let mut effects = Local {
+            sent_index: None,
             link: Some(link),
             perms: Some(perms),
         };
@@ -2485,6 +2562,9 @@ mod tests {
                 reason: "confirm".into(),
                 taint: agd_proto::TaintLevel::TrustedUser,
                 requested_ms: 0,
+                operation: None,
+                why: None,
+                offered: Vec::new(),
             }],
             queued_steers: 0,
             queued_follow_ups: 0,
@@ -2507,6 +2587,7 @@ mod tests {
         // A scripted daemon that accepts the resolution.
         let mut client = scripted_client_acking_resolve().await;
         let mut effects = Local {
+            sent_index: None,
             link: Some(link),
             perms: Some(perms),
         };
@@ -2582,6 +2663,240 @@ mod tests {
         .await;
         let sent = client.transport().requests().into_iter().cloned().collect();
         (app, sent)
+    }
+
+    fn engine_approval() -> agd_proto::PendingApproval {
+        use agd_proto::{ApprovalAnswer as W, OfferedAnswer};
+        let o = |answer, rule: Option<&str>| OfferedAnswer {
+            answer,
+            rule: rule.map(str::to_string),
+        };
+        agd_proto::PendingApproval {
+            operation: Some("run command".into()),
+            why: Some("destructive action: recursive or forced removal".into()),
+            offered: vec![
+                o(W::Once, None),
+                o(
+                    W::Here,
+                    Some("allow exec \"rm -rf build\" sandbox=confined \u{b7} in ~/proj"),
+                ),
+                o(
+                    W::Everywhere,
+                    Some("allow exec \"rm -rf build\" sandbox=confined \u{b7} everywhere"),
+                ),
+                o(W::No, None),
+                o(
+                    W::Never,
+                    Some("deny exec \"rm -rf build\" \u{b7} everywhere"),
+                ),
+            ],
+            ..agd_proto::PendingApproval::new(
+                "apr-000077",
+                agd_proto::ActionCategory::HostShell,
+                "rm -rf build",
+                "destructive action: recursive or forced removal",
+                agd_proto::TaintLevel::TrustedUser,
+                1,
+            )
+        }
+    }
+
+    #[test]
+    fn a_daemon_question_with_offered_answers_uses_the_guard_box_and_keys() {
+        let p = engine_approval();
+        let a = Approval::from_daemon(&p);
+        assert!(!a.guard, "it is still answered through the daemon");
+        assert_eq!(a.operation, "run command");
+        assert_eq!(a.why, "destructive action: recursive or forced removal");
+        let keys: Vec<char> = a.answers.iter().map(|c| c.answer.key()).collect();
+        assert_eq!(keys, ['y', 'a', 'A', 'n', 'N']);
+        assert_eq!(
+            a.choice(crate::app::GuardAnswer::Here)
+                .and_then(|c| c.rule.clone())
+                .as_deref(),
+            Some("allow exec \"rm -rf build\" sandbox=confined \u{b7} in ~/proj")
+        );
+        for k in [
+            crate::app::GuardAnswer::Once,
+            crate::app::GuardAnswer::Here,
+            crate::app::GuardAnswer::Everywhere,
+            crate::app::GuardAnswer::No,
+            crate::app::GuardAnswer::Never,
+        ] {
+            assert!(a.offers(k));
+        }
+        // A plain daemon approval still has y and n only.
+        let plain = agd_proto::PendingApproval::new(
+            "apr-1",
+            agd_proto::ActionCategory::HostShell,
+            "ls",
+            "x",
+            agd_proto::TaintLevel::TrustedUser,
+            0,
+        );
+        let a = Approval::from_daemon(&plain);
+        assert!(a.offers(crate::app::GuardAnswer::Once) && a.offers(crate::app::GuardAnswer::No));
+        assert!(
+            !a.offers(crate::app::GuardAnswer::Here) && !a.offers(crate::app::GuardAnswer::Never)
+        );
+    }
+
+    async fn answer_with(
+        p: &agd_proto::PendingApproval,
+        action: fn(String) -> UserAction,
+    ) -> Vec<agd_proto::Request> {
+        let mut mock = MockTransport::new();
+        mock.push_response(IpcResponse::Ack {
+            accepted: true,
+            detail: None,
+        });
+        let mut client = Client::new(mock);
+        let mut app = App::new(clock());
+        app.approval_meta.insert(p.id.clone(), p.clone());
+        app.push_approval(Approval::from_daemon(p));
+        let mut model = None;
+        let mut effects = Local::none();
+        dispatch_action(
+            Some(&mut client),
+            &mut app,
+            action(p.id.clone()),
+            &mut model,
+            &mut effects,
+        )
+        .await;
+        client.transport().requests().into_iter().cloned().collect()
+    }
+
+    #[tokio::test]
+    async fn the_chosen_answer_goes_to_the_daemon_for_an_engine_question_only() {
+        use agd_proto::{ApprovalAnswer as W, Request};
+        let p = engine_approval();
+        let sent = answer_with(&p, |id| UserAction::ApproveAlways { id }).await;
+        assert_eq!(
+            sent,
+            [Request::ResolveApproval {
+                id: p.id.clone(),
+                approve: true,
+                note: None,
+                answer: Some(W::Here)
+            }]
+        );
+        let sent = answer_with(&p, |id| UserAction::ApproveEverywhere { id }).await;
+        assert!(matches!(
+            &sent[0],
+            Request::ResolveApproval {
+                answer: Some(W::Everywhere),
+                approve: true,
+                ..
+            }
+        ));
+        let sent = answer_with(&p, |id| UserAction::ApproveNow { id }).await;
+        assert!(matches!(
+            &sent[0],
+            Request::ResolveApproval {
+                answer: Some(W::Once),
+                approve: true,
+                ..
+            }
+        ));
+        let sent = answer_with(&p, |id| UserAction::DenyNever { id }).await;
+        assert!(matches!(
+            &sent[0],
+            Request::ResolveApproval {
+                answer: Some(W::Never),
+                approve: false,
+                ..
+            }
+        ));
+        let sent = answer_with(&p, |id| UserAction::DenyNow {
+            id,
+            note: "no".into(),
+        })
+        .await;
+        assert!(matches!(
+            &sent[0],
+            Request::ResolveApproval {
+                answer: Some(W::No),
+                approve: false,
+                ..
+            }
+        ));
+
+        // The policy layer's own approvals (nothing offered) are answered the old way.
+        let plain = agd_proto::PendingApproval::new(
+            "apr-2",
+            agd_proto::ActionCategory::HostShell,
+            "ls",
+            "x",
+            agd_proto::TaintLevel::TrustedUser,
+            0,
+        );
+        let sent = answer_with(&plain, |id| UserAction::ApproveNow { id }).await;
+        assert!(matches!(
+            &sent[0],
+            Request::ResolveApproval {
+                answer: None,
+                approve: true,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_secret_index_goes_to_a_client_effector_daemon_when_it_changes_and_never_a_value() {
+        use agd_proto::Request;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut local, _ws) = local_with_perms(tmp.path());
+        local.link = Some(EffectLink::start(local.perms.as_ref().unwrap()));
+        let value = "ghp_Ab3dEf9hIjKlMnOpQrStUvWxYz0123456789";
+        local
+            .perms
+            .as_ref()
+            .unwrap()
+            .secret_add("GITHUB_TOKEN", value, "GitHub token for gh", None)
+            .unwrap();
+        let mut mock = MockTransport::new();
+        for _ in 0..3 {
+            mock.push_response(IpcResponse::Ack {
+                accepted: true,
+                detail: None,
+            });
+        }
+        let mut client = Client::new(mock);
+        // After attaching: the index is sent once; unchanged it is not sent again.
+        sync_secret_index(Some(&mut client), &mut local).await;
+        sync_secret_index(Some(&mut client), &mut local).await;
+        // A change (golem's /secret add) sends the new list.
+        local
+            .perms
+            .as_ref()
+            .unwrap()
+            .secret_add("NPM_TOKEN", "npm_0123456789abcdefghijklmnop", "npm", None)
+            .unwrap();
+        sync_secret_index(Some(&mut client), &mut local).await;
+        let sent: Vec<Request> = client.transport().requests().into_iter().cloned().collect();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        let Request::SecretIndex { secrets } = &sent[0] else {
+            panic!("{sent:?}")
+        };
+        assert_eq!(secrets.len(), 1);
+        assert_eq!(secrets[0].name, "GITHUB_TOKEN");
+        assert_eq!(secrets[0].description, "GitHub token for gh");
+        let Request::SecretIndex { secrets } = &sent[1] else {
+            panic!("{sent:?}")
+        };
+        assert_eq!(secrets.len(), 2);
+        // Never a value, in any form.
+        let wire = format!("{sent:?}");
+        assert!(
+            !wire.contains(value) && !wire.contains("npm_0123"),
+            "{wire}"
+        );
+        // Without a client effector nothing is sent.
+        let (mut plain, _) = local_with_perms(tmp.path());
+        let mut client = Client::new(MockTransport::new());
+        sync_secret_index(Some(&mut client), &mut plain).await;
+        assert!(client.transport().requests().is_empty());
     }
 
     #[tokio::test]
@@ -3220,6 +3535,7 @@ mod tests {
             Local {
                 link: None,
                 perms: Some(perms),
+                sent_index: None,
             },
             ws,
         )

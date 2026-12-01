@@ -1683,6 +1683,7 @@ fn run_cache_aware_present(scenario: &WorkloadScenario) -> ScenarioMetrics {
     let cpt = sanitize_cpt(scenario.chars_per_token);
 
     let mut input = MaterializeInput {
+        tier1_preface: None,
         now_ms: 0,
         last_turn_ms: None,
         target_model: scenario.model.clone(),
@@ -1970,6 +1971,7 @@ fn run_cache_aware_subagent(
     });
 
     let mut sub_input = MaterializeInput {
+        tier1_preface: None,
         now_ms: 0,
         last_turn_ms: None,
         target_model: scenario.model.clone(),

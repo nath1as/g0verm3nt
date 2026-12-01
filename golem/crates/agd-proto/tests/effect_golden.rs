@@ -114,6 +114,23 @@ fn requests() {
                 exempt_credential_paths: vec!["/home/u/.kube".into()],
             },
             approval: None,
+            secrets: Vec::new(),
+        },
+    );
+    // Additive field: absent when empty (the golden above is unchanged), present when used.
+    check(
+        "effect_request.exec_secrets",
+        &EffectRequest::Exec {
+            argv: vec!["/bin/sh".into(), "-c".into(), "gh pr list".into()],
+            cwd: "/w".into(),
+            stdin: None,
+            env: Vec::new(),
+            timeout_ms: 30_000,
+            max_output_bytes: 1_048_576,
+            sandbox: SandboxProfile::ReadOnly,
+            sandbox_opts: SandboxOpts::default(),
+            approval: None,
+            secrets: vec!["GITHUB_TOKEN".into()],
         },
     );
     check(

@@ -169,6 +169,38 @@ impl Rule {
         self
     }
 
+    /// A rule in one line without its scope: `allow exec "cargo test*" sandbox=confined`.
+    pub fn words(&self) -> String {
+        let mut s = format!("{} {}", self.decision.as_str(), self.action.as_str());
+        if let Some(p) = &self.pattern {
+            s.push_str(&format!(" {p:?}"));
+        }
+        if let Some(c) = &self.command {
+            s.push_str(&format!(" for {c:?}"));
+        }
+        if let Some(k) = self.sandbox {
+            s.push_str(&format!(" sandbox={}", k.as_str()));
+        }
+        s
+    }
+
+    /// The exact rule an answer creates, with where it applies, as shown in an approval box:
+    /// `allow exec "make" sandbox=confined · in ~/proj` (`home` shortens a folder path).
+    pub fn line(&self, home: Option<&Path>) -> String {
+        let scope = match &self.folder {
+            Some(f) => {
+                let shown = match home.map(|h| Path::new(f).strip_prefix(h)) {
+                    Some(Ok(rel)) if rel.as_os_str().is_empty() => "~".to_string(),
+                    Some(Ok(rel)) => format!("~/{}", rel.display()),
+                    _ => f.clone(),
+                };
+                format!("in {shown}")
+            }
+            None => "everywhere".to_string(),
+        };
+        format!("{} · {scope}", self.words())
+    }
+
     /// One line for `/permissions` and the audit log.
     pub fn describe(&self) -> String {
         let mut s = format!("{} {}", self.decision.as_str(), self.action.as_str());

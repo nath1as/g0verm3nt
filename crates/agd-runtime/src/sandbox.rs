@@ -38,6 +38,9 @@ pub struct RunRequest {
     pub stdin: Option<Vec<u8>>,
     /// Id of the user approval obtained for this command, passed on to the host.
     pub approval: Option<String>,
+    /// Names of secrets the command wants as environment variables (the host's permission
+    /// engine decides and injects them).
+    pub secrets: Vec<String>,
 }
 
 impl RunRequest {
@@ -62,6 +65,7 @@ impl RunRequest {
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             stdin: None,
             approval: None,
+            secrets: Vec::new(),
         }
     }
 }
@@ -172,6 +176,7 @@ where
         timeout,
         max_output_bytes: req.max_output_bytes,
         stdin: req.stdin,
+        secrets: req.secrets,
     };
 
     // Persist/emit Planned receipt immediately upon spawn, before awaiting any output.

@@ -43,6 +43,13 @@ pub struct Env<'a> {
     /// (confined unless an `exec` or `network` allow rule says more). Off, `host_full` is asked
     /// about as an unconfined command.
     pub hostfull_means_default: bool,
+    /// The mind's context holds untrusted content (the local daemon marks the request). The
+    /// decision then asks where it would have allowed on the strength of a mode or an allow
+    /// rule: `dangerzone` counts as `auto`; a grant of the network or of no sandbox is ignored;
+    /// a write or delete outside the workspace (or in `.git`) asks even with an allow rule; a
+    /// secret is asked about even when a rule binds it. `deny` rules and the hard refusals
+    /// apply as always. Never makes anything looser.
+    pub untrusted: bool,
 }
 
 /// Who decided, for the audit log and `/permissions`.
@@ -274,7 +281,7 @@ fn operation_label(op: &Operation) -> &'static str {
 fn decide_file(op: &Operation, raw: &str, action: Action, ctx: &Ctx<'_>) -> Decision {
     let env = ctx.env;
     let write = action != Action::Read;
-    let dz = ctx.mode.mode == Mode::Dangerzone;
+    let dz = ctx.mode.mode == Mode::Dangerzone && !env.untrusted;
     let place = match place(raw, env.host, env.dirs, env.resolver) {
         Ok(p) => p,
         Err(reason) => return deny(reason.clone(), Decider::HardRefusal(reason)),
@@ -342,6 +349,17 @@ fn decide_file(op: &Operation, raw: &str, action: Action, ctx: &Ctx<'_>) -> Deci
         }
     };
     match best(&found) {
+        Some(rule)
+            if rule.decision == RuleDecision::Allow
+                && env.untrusted
+                && write
+                && !matches!(place, Place::Inside { git: false }) =>
+        {
+            return ask(
+                "untrusted content is in context: a rule alone does not allow this write",
+                Decider::Rule(rule.clone()),
+            );
+        }
         Some(rule) if rule.decision == RuleDecision::Allow => {
             return allowed(Decider::Rule(rule.clone()));
         }
@@ -412,7 +430,11 @@ fn sandbox_kind(c: Confinement) -> SandboxKind {
 
 fn decide_exec(op: &Operation, e: &ExecOp, ctx: &Ctx<'_>) -> Decision {
     let env = ctx.env;
-    let mode = ctx.mode.mode;
+    let mode = if env.untrusted && ctx.mode.mode == Mode::Dangerzone {
+        Mode::Auto
+    } else {
+        ctx.mode.mode
+    };
     let dz = mode == Mode::Dangerzone;
     if e.argv.is_empty() {
         return deny("empty command", Decider::Policy("empty command".into()));
@@ -521,7 +543,12 @@ fn decide_exec(op: &Operation, e: &ExecOp, ctx: &Ctx<'_>) -> Decision {
     } else {
         Confinement::ConfinedNet
     };
-    let ceiling = exec_ceiling.max(net_ceiling);
+    // Untrusted content in context: no grant widens the sandbox.
+    let ceiling = if env.untrusted {
+        Confinement::Confined
+    } else {
+        exec_ceiling.max(net_ceiling)
+    };
     let approved = e.approval.is_some() && env.approvals.unlocks(op, env.resolver);
     let want = if env.hostfull_means_default
         && e.profile == SandboxProfile::HostFull
@@ -733,7 +760,7 @@ fn decide_exec(op: &Operation, e: &ExecOp, ctx: &Ctx<'_>) -> Decision {
 
     // Secrets: ask by default, unless a rule binds the secret to this command.
     for (name, res) in &secret_res {
-        if !res.allow.is_empty() {
+        if !res.allow.is_empty() && !env.untrusted {
             continue;
         }
         let why = match res.ask {

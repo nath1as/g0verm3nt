@@ -366,7 +366,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             epoch_read_cache: Arc::new(Mutex::new(BTreeMap::new())),
             effector,
             host_key: Arc::new(Mutex::new(None)),
-            default_sandbox: SandboxProfile::HostFull,
+            default_sandbox: SandboxProfile::WorktreeRwNetDisabled,
             receipt_seq: Arc::new(AtomicU64::new(1)),
             default_timeout: Duration::from_millis(DEFAULT_BASH_TIMEOUT_MS),
             project_id_cache: Arc::new(Mutex::new(None)),
@@ -1495,7 +1495,18 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             }
         }
 
-        let profile = ctx.sandbox.unwrap_or(self.default_sandbox);
+        let requested = match parsed.needs.as_deref().map(str::trim) {
+            None | Some("") => self.default_sandbox,
+            Some("network") => SandboxProfile::ReadOnly,
+            Some("unconfined") => SandboxProfile::HostFull,
+            Some(other) => {
+                return Ok(RawToolOutput::err(format!(
+                    "invalid bash needs '{other}': use \"network\" or \"unconfined\", or leave it out"
+                )));
+            }
+        };
+        // The policy layer's verdict can only tighten what the tool asks for.
+        let profile = tighter(requested, ctx.sandbox);
         let timeout = parsed
             .timeout_ms
             .map(Duration::from_millis)
@@ -1508,6 +1519,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 &host.root,
                 profile,
                 timeout,
+                &parsed.secrets,
                 ctx,
             )
             .await?;
@@ -1518,11 +1530,13 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 output,
             } => (receipt_key, output),
             ShellOutcome::SpawnFailed(err_msg) => {
-                return Ok(
-                    RawToolOutput::err(format!("bash failed to spawn: {err_msg}"))
-                        .with_exit_code(None)
-                        .with_taint(ctx.taint),
-                );
+                let text = match err_msg.strip_prefix(crate::effector::DENIED_PREFIX) {
+                    Some(reason) => format!("bash was not run: {reason}"),
+                    None => format!("bash failed to spawn: {err_msg}"),
+                };
+                return Ok(RawToolOutput::err(text)
+                    .with_exit_code(None)
+                    .with_taint(ctx.taint));
             }
         };
 
@@ -1562,6 +1576,12 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         }
 
         let is_error = output.timed_out || output.cancelled || output.exit_code != Some(0);
+        if is_error
+            && profile != SandboxProfile::HostFull
+            && let Some(hint) = retry_hint(&stdout, &stderr, profile)
+        {
+            sections.push(hint.to_string());
+        }
         let mut raw_out = RawToolOutput {
             content: sections.join("\n"),
             is_error,
@@ -1592,10 +1612,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             Err(out) => return Ok(Some((1, out.content))),
         };
         let effective_cwd = host.root.clone();
-        let effective_sandbox = match ctx.sandbox {
-            Some(SandboxProfile::HostFull) | None => self.default_sandbox,
-            Some(other) => other,
-        };
+        let effective_sandbox = tighter(self.default_sandbox, ctx.sandbox);
         let outcome = self
             .run_sandboxed_shell(
                 "verify_cmd",
@@ -1604,6 +1621,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 &host.root,
                 effective_sandbox,
                 self.default_timeout,
+                &[],
                 ctx,
             )
             .await?;
@@ -1649,6 +1667,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         workspace_root: &Path,
         profile: SandboxProfile,
         timeout: Duration,
+        secrets: &[String],
         ctx: &ToolExecutionContext,
     ) -> EngineResult<ShellOutcome> {
         let mut spec = SandboxCommandSpec::new("/bin/sh", cwd, profile);
@@ -1682,6 +1701,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         );
         req.timeout = timeout;
         req.approval = ctx.approval.clone();
+        req.secrets = secrets.to_vec();
 
         let backend_for_planned = self.backend.clone();
         let receipt_key_for_planned = receipt_key.clone();
@@ -1730,7 +1750,13 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                     timestamp_ms: now_millis(),
                 };
                 self.persist_continuum_receipt(&receipt_key, &ind_receipt)?;
-                return Ok(ShellOutcome::SpawnFailed(err.to_string()));
+                let text = match &err {
+                    agd_effector::SandboxError::Os(m) if m.starts_with(crate::effector::DENIED_PREFIX) => {
+                        m.clone()
+                    }
+                    other => other.to_string(),
+                };
+                return Ok(ShellOutcome::SpawnFailed(text));
             }
         };
 
@@ -2065,7 +2091,9 @@ impl<B: ContinuumBackend + Send + 'static> ToolExecutor for BuiltInToolSuite<B> 
         args: Value,
         ctx: &'a ToolExecutionContext,
     ) -> EngineFuture<'a, EngineResult<RawToolOutput>> {
-        Box::pin(async move {
+        // The context's taint is known to the effector for the whole call: under untrusted
+        // content the permission engine asks where it would have allowed.
+        Box::pin(crate::effector::with_taint(ctx.taint, async move {
             match tool_name {
                 TOOL_FS_READ => self.exec_fs_read(args).await,
                 TOOL_FS_WRITE => self.exec_fs_write(args, ctx).await,
@@ -2078,8 +2106,64 @@ impl<B: ContinuumBackend + Send + 'static> ToolExecutor for BuiltInToolSuite<B> 
                     message: format!("unknown built-in tool '{other}'"),
                 }),
             }
-        })
+        }))
     }
+}
+
+/// The profile to run with: what the tool asked for, unless the policy layer's verdict
+/// (`verdict`) is a tighter one. A verdict never loosens the request.
+fn tighter(requested: SandboxProfile, verdict: Option<SandboxProfile>) -> SandboxProfile {
+    fn looseness(p: SandboxProfile) -> u8 {
+        match p {
+            SandboxProfile::WorktreeRwNetDisabled => 0,
+            SandboxProfile::NetDisabled => 1,
+            SandboxProfile::ReadOnly => 2,
+            SandboxProfile::HostFull => 3,
+        }
+    }
+    match verdict {
+        Some(v) if looseness(v) < looseness(requested) => v,
+        _ => requested,
+    }
+}
+
+/// What a failed confined command's output says about why: when the engine's note says the
+/// command ran confined and the output looks like a missing network or home directory, tell
+/// the model it may retry with `needs`.
+fn retry_hint(stdout: &str, stderr: &str, profile: SandboxProfile) -> Option<&'static str> {
+    if !stderr.contains("this command ran confined") {
+        return None;
+    }
+    let text = format!("{stdout}\n{stderr}").to_lowercase();
+    let net = [
+        "could not resolve host",
+        "temporary failure in name resolution",
+        "name or service not known",
+        "network is unreachable",
+        "no route to host",
+        "failed to connect",
+        "could not connect to server",
+        "connection refused",
+        "dns error",
+        "unable to access 'http",
+    ]
+    .iter()
+    .any(|p| text.contains(p));
+    if net && profile != SandboxProfile::ReadOnly {
+        return Some(
+            "[agd] The command ran confined with the network off. If it needs the network, retry with needs=\"network\" (the user is asked unless a rule allows it).",
+        );
+    }
+    let home = ["$home", "~/", "/.ssh", "/.config", "/.cargo", "/.npm", "/.gitconfig", "/.local"]
+        .iter()
+        .any(|p| text.contains(p))
+        || (text.contains("/home/") && text.contains("no such file"));
+    if home {
+        return Some(
+            "[agd] The command ran confined with the home directory hidden. If it needs files outside the workspace, retry with needs=\"unconfined\" (the user is asked unless a rule allows it).",
+        );
+    }
+    None
 }
 
 enum ShellOutcome {
@@ -2197,13 +2281,23 @@ fn search_code_def() -> ToolDef {
 fn bash_def() -> ToolDef {
     ToolDef {
         name: TOOL_BASH.into(),
-        description: "Run a shell command in the sandbox.".into(),
+        description: "Run a shell command confined to the workspace: writes only inside it, no network, home hidden. Ask for more with `needs`; the user is asked unless a rule allows it.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "command": { "type": "string" },
                 "cwd": { "type": "string" },
-                "timeout_ms": { "type": "integer", "minimum": 1, "default": 30000 }
+                "timeout_ms": { "type": "integer", "minimum": 1, "default": 30000 },
+                "needs": {
+                    "type": "string",
+                    "enum": ["network", "unconfined"],
+                    "description": "network: still confined, network on. unconfined: no sandbox (home and the rest of the machine)."
+                },
+                "secrets": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Names of secrets from the secret index; set as environment variables for this command, never shown."
+                }
             },
             "required": ["command"]
         }),
@@ -2490,6 +2584,12 @@ struct BashArgs {
     cwd: Option<String>,
     #[serde(default)]
     timeout_ms: Option<u64>,
+    /// `"network"` or `"unconfined"`: more than the confined default.
+    #[serde(default)]
+    needs: Option<String>,
+    /// Names of stored secrets to expose to this command as environment variables.
+    #[serde(default)]
+    secrets: Vec<String>,
 }
 
 // ============================================================================
@@ -3099,11 +3199,11 @@ async fn run_git_apply(
 ) -> std::result::Result<(), RawToolOutput> {
     let mut argv = vec!["git".to_string()];
     argv.extend(args.iter().map(|a| (*a).to_string()));
-    let mut spec = ExecSpec::new(
-        argv,
-        cwd.to_string_lossy().into_owned(),
-        SandboxProfile::HostFull,
-    );
+    // `git apply` writes inside the workspace only: behind a guard it asks for the confined
+    // profile (the guard allows that without a question); otherwise it runs as before.
+    let (profile, opts) = crate::effector::internal_command_profile(effector, cwd);
+    let mut spec = ExecSpec::new(argv, cwd.to_string_lossy().into_owned(), profile);
+    spec.sandbox_opts = opts;
     spec.stdin = Some(patch_bytes.to_vec());
     spec.timeout = Duration::from_secs(600);
 
@@ -4185,7 +4285,10 @@ mod tests {
 
         let backend = SharedBackend::new(InMemoryBackend::new());
         let suite = Arc::new(
-            BuiltInToolSuite::new(ws, backend).with_sandbox_capabilities(host_full_caps()),
+            BuiltInToolSuite::new(ws, backend)
+                .with_sandbox_capabilities(host_full_caps())
+                // These capabilities cannot confine: this test runs the command unconfined.
+                .with_default_sandbox(SandboxProfile::HostFull),
         );
         let ctx = continuum_ctx();
 
@@ -4510,7 +4613,7 @@ mod effector_tests {
             } => {
                 assert_eq!(argv, &["/bin/sh", "-c", "cargo check"]);
                 assert_eq!(cwd, "/ws");
-                assert_eq!(*sandbox, SandboxProfile::HostFull);
+                assert_eq!(*sandbox, SandboxProfile::WorktreeRwNetDisabled);
                 assert_eq!(sandbox_opts.worktree_dir.as_deref(), Some("/ws"));
             }
             other => panic!("{other:?}"),
@@ -4665,6 +4768,146 @@ mod effector_tests {
         assert_eq!(ops(&rec), vec!["stat", "read"]);
     }
 
+    /// The profile and secrets of the `Exec` a `bash` call sent.
+    async fn bash_request(
+        args: serde_json::Value,
+        verdict: Option<SandboxProfile>,
+        stderr: &str,
+    ) -> (EffectRequest, RawToolOutput) {
+        let rec = Arc::new(RecordingEffector::new(&[("/ws/keep", "")]));
+        let stderr = stderr.to_string();
+        rec.set_exec_handler(move |_, _| {
+            if stderr.is_empty() {
+                exec_ok("fine\n")
+            } else {
+                EffectResponse::Exec {
+                    exit_code: Some(6),
+                    stdout: FileContent::Utf8(String::new()),
+                    stderr: FileContent::Utf8(stderr.clone()),
+                    truncated: false,
+                    timed_out: false,
+                    cancelled: false,
+                    pgid: Some(1),
+                }
+            }
+        });
+        let (suite, _backend) = suite_on(&rec);
+        let tool_ctx = ToolExecutionContext {
+            sandbox: verdict,
+            ..ctx()
+        };
+        let out = suite.execute(TOOL_BASH, args, &tool_ctx).await.unwrap();
+        let reqs = rec.requests();
+        let exec = reqs
+            .into_iter()
+            .find(|r| matches!(r, EffectRequest::Exec { .. }))
+            .unwrap_or_else(|| panic!("no exec was sent: {}", out.content));
+        (exec, out)
+    }
+
+    fn profile_of(req: &EffectRequest) -> SandboxProfile {
+        match req {
+            EffectRequest::Exec { sandbox, .. } => *sandbox,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn bash_asks_for_a_confined_run_unless_the_model_needs_more() {
+        // Default: confined, whatever the policy layer's verdict says about looseness.
+        for verdict in [None, Some(SandboxProfile::HostFull)] {
+            let (req, _) = bash_request(json!({"command": "ls"}), verdict, "").await;
+            assert_eq!(profile_of(&req), SandboxProfile::WorktreeRwNetDisabled, "{verdict:?}");
+            let EffectRequest::Exec { sandbox_opts, secrets, .. } = &req else { panic!() };
+            assert_eq!(sandbox_opts.worktree_dir.as_deref(), Some("/ws"));
+            assert!(secrets.is_empty());
+        }
+        let (req, _) = bash_request(json!({"command": "ls", "needs": "network"}), None, "").await;
+        assert_eq!(profile_of(&req), SandboxProfile::ReadOnly);
+        let (req, _) = bash_request(json!({"command": "ls", "needs": "unconfined"}), None, "").await;
+        assert_eq!(profile_of(&req), SandboxProfile::HostFull);
+        // A tighter verdict wins over what the model asked for; a looser one never does.
+        let (req, _) = bash_request(
+            json!({"command": "ls", "needs": "unconfined"}),
+            Some(SandboxProfile::WorktreeRwNetDisabled),
+            "",
+        )
+        .await;
+        assert_eq!(profile_of(&req), SandboxProfile::WorktreeRwNetDisabled);
+        let (req, _) = bash_request(
+            json!({"command": "ls", "needs": "network"}),
+            Some(SandboxProfile::HostFull),
+            "",
+        )
+        .await;
+        assert_eq!(profile_of(&req), SandboxProfile::ReadOnly);
+    }
+
+    #[tokio::test]
+    async fn bash_rejects_an_unknown_needs_and_passes_secret_names_on() {
+        let rec = Arc::new(RecordingEffector::new(&[("/ws/keep", "")]));
+        let (suite, _b) = suite_on(&rec);
+        let out = suite
+            .execute(TOOL_BASH, json!({"command": "ls", "needs": "root"}), &ctx())
+            .await
+            .unwrap();
+        assert!(out.is_error && out.content.contains("invalid bash needs"), "{}", out.content);
+        assert!(ops(&rec).iter().all(|o| *o != "exec"));
+        let (req, _) = bash_request(
+            json!({"command": "gh pr list", "secrets": ["GITHUB_TOKEN", "NPM_TOKEN"]}),
+            None,
+            "",
+        )
+        .await;
+        let EffectRequest::Exec { secrets, .. } = &req else { panic!() };
+        assert_eq!(secrets, &["GITHUB_TOKEN", "NPM_TOKEN"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_confined_command_tells_the_model_it_may_retry_with_needs() {
+        const NOTE: &str = "[golem] this command ran confined (home directory hidden, network off); if it needs more, allow it in /permissions";
+        // The network was unavailable.
+        let (_, out) = bash_request(
+            json!({"command": "curl x"}),
+            None,
+            &format!("curl: (6) Could not resolve host: example.org\n{NOTE}\n"),
+        )
+        .await;
+        assert!(out.is_error);
+        assert!(out.content.contains("retry with needs=\"network\""), "{}", out.content);
+        // The home directory was unavailable.
+        let (_, out) = bash_request(
+            json!({"command": "cat ~/.gitconfig"}),
+            None,
+            &format!("cat: /home/u/.gitconfig: No such file or directory\n{NOTE}\n"),
+        )
+        .await;
+        assert!(out.content.contains("retry with needs=\"unconfined\""), "{}", out.content);
+        // An ordinary failure (grep found nothing) gets no hint, and neither does a command that
+        // already ran with what it needs.
+        let (_, out) = bash_request(json!({"command": "grep x f"}), None, &format!("{NOTE}\n")).await;
+        assert!(!out.content.contains("retry with needs"), "{}", out.content);
+        let (_, out) = bash_request(
+            json!({"command": "curl x", "needs": "unconfined"}),
+            None,
+            &format!("curl: (6) Could not resolve host: example.org\n{NOTE}\n"),
+        )
+        .await;
+        assert!(!out.content.contains("retry with needs"), "{}", out.content);
+    }
+
+    #[test]
+    fn the_bash_tool_definition_is_small_and_stable() {
+        let def = bash_def();
+        let text = serde_json::to_string(&def).unwrap();
+        // It sits in the cached prefix: changing it is a deliberate act (update both numbers).
+        assert_eq!(
+            text,
+            r#"{"name":"bash","description":"Run a shell command confined to the workspace: writes only inside it, no network, home hidden. Ask for more with `needs`; the user is asked unless a rule allows it.","input_schema":{"properties":{"command":{"type":"string"},"cwd":{"type":"string"},"needs":{"description":"network: still confined, network on. unconfined: no sandbox (home and the rest of the machine).","enum":["network","unconfined"],"type":"string"},"secrets":{"description":"Names of secrets from the secret index; set as environment variables for this command, never shown.","items":{"type":"string"},"type":"array"},"timeout_ms":{"default":30000,"minimum":1,"type":"integer"}},"required":["command"],"type":"object"}}"#
+        );
+        assert!(text.len() < 800, "{} bytes", text.len());
+    }
+
     #[tokio::test]
     async fn bash_goes_through_effector_and_keeps_receipts() {
         let rec = Arc::new(RecordingEffector::new(&[("/ws/sub/keep", "")]));
@@ -4699,7 +4942,8 @@ mod effector_tests {
                 assert_eq!(argv, &["/bin/sh", "-c", "echo hello"]);
                 assert_eq!(cwd, "/ws/sub");
                 assert_eq!(*timeout_ms, 5000);
-                assert_eq!(*sandbox, SandboxProfile::HostFull);
+                // The tool asks for a confined run unless the model asked for more.
+                assert_eq!(*sandbox, SandboxProfile::WorktreeRwNetDisabled);
                 assert_eq!(sandbox_opts.worktree_dir.as_deref(), Some("/ws"));
             }
             other => panic!("{other:?}"),

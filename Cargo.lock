@@ -119,6 +119,7 @@ dependencies = [
  "agd-client",
  "agd-core",
  "agd-effector",
+ "agd-permissions",
  "agd-proto",
  "agd-providers",
  "base64",

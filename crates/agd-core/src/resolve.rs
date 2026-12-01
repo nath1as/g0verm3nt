@@ -106,6 +106,12 @@ pub struct MaterializeInput {
     pub chars_per_token: f64,
     pub frozen_tools: Vec<ToolDef>,
     pub tier0_core: Vec<(String, String)>,
+    /// Stable text placed at the head of the Tier 1 message, before the mounts (the index of
+    /// secrets the mind may use by name). It changes only when its content changes, so a turn
+    /// without a change keeps every earlier cache breakpoint identical; a change invalidates
+    /// Tier 1 and what follows, not Tier 0. `None` adds nothing.
+    #[serde(default)]
+    pub tier1_preface: Option<String>,
     pub tier1_mounts: Vec<MountedShardView>,
     pub tier1_stale_tokens: usize,
     pub max_single_file_diffs: Option<(String, usize)>,
@@ -350,8 +356,13 @@ impl Resolve {
         };
 
         let mut messages = Vec::new();
-        let has_tier1 = !input.tier1_mounts.is_empty();
-        let tier1_text = render_tier1(&input.tier1_mounts);
+        let preface = input.tier1_preface.as_deref().filter(|p| !p.is_empty());
+        let has_tier1 = !input.tier1_mounts.is_empty() || preface.is_some();
+        let tier1_text = match preface {
+            Some(p) if input.tier1_mounts.is_empty() => p.to_string(),
+            Some(p) => format!("{p}\n\n{}", render_tier1(&input.tier1_mounts)),
+            None => render_tier1(&input.tier1_mounts),
+        };
         let tier1_tokens = if has_tier1 {
             estimate_tokens_str(&tier1_text, cpt)
         } else {
@@ -914,6 +925,7 @@ mod tests {
 
     fn base_input() -> MaterializeInput {
         MaterializeInput {
+            tier1_preface: None,
             now_ms: 100_000,
             last_turn_ms: Some(90_000),
             target_model: sonnet(),
@@ -1136,6 +1148,77 @@ mod tests {
                 serde_json::to_vec(&m3.blocks).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn the_secret_index_lives_at_the_head_of_tier1_and_a_change_invalidates_only_tier1_onwards() {
+        let resolve = Resolve::default();
+        let index = |text: &str| Some(format!("[secrets]\n- {text}"));
+
+        let mut base = base_input();
+        base.tier2_exchanges =
+            vec![text_exchange(1, "hello", Some("hi"), TaintLevel::TrustedUser)];
+        let without = resolve.materialize(&base).unwrap();
+
+        // With an index: it is the head of the first (system-role) message, Tier 1; Tier 0 and
+        // the tools are untouched.
+        let mut a = base.clone();
+        a.tier1_preface = index("GITHUB_TOKEN: gh");
+        let pa = resolve.materialize(&a).unwrap();
+        let ContentBlock::Text { text } = &pa.messages[0].blocks[0] else {
+            panic!("tier 1 is a text message");
+        };
+        assert_eq!(pa.messages[0].role, MessageRole::System);
+        assert!(text.starts_with("[secrets]\n- GITHUB_TOKEN: gh\n\n[mount:repo"), "{text}");
+        assert_eq!(
+            serde_json::to_vec(&pa.system_blocks).unwrap(),
+            serde_json::to_vec(&without.system_blocks).unwrap(),
+            "Tier 0 must not change"
+        );
+        assert_eq!(
+            serde_json::to_vec(&pa.tools).unwrap(),
+            serde_json::to_vec(&without.tools).unwrap()
+        );
+
+        // A turn without a change of the index keeps every earlier breakpoint byte-identical.
+        let mut a2 = a.clone();
+        a2.tier2_exchanges
+            .push(text_exchange(2, "next", None, TaintLevel::TrustedUser));
+        let pa2 = resolve.materialize(&a2).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&pa.system_blocks).unwrap(),
+            serde_json::to_vec(&pa2.system_blocks).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_vec(&pa.messages[0]).unwrap(),
+            serde_json::to_vec(&pa2.messages[0]).unwrap(),
+            "Tier 1 (with its breakpoint) must not change"
+        );
+
+        // A change of the index changes Tier 1 only (and so what follows it), not Tier 0.
+        let mut b = a.clone();
+        b.tier1_preface = index("GITHUB_TOKEN: gh\n- NPM_TOKEN: npm");
+        let pb = resolve.materialize(&b).unwrap();
+        assert_ne!(
+            serde_json::to_vec(&pa.messages[0]).unwrap(),
+            serde_json::to_vec(&pb.messages[0]).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_vec(&pa.system_blocks).unwrap(),
+            serde_json::to_vec(&pb.system_blocks).unwrap()
+        );
+
+        // No index, no text: the prompt is what it was before.
+        assert_eq!(
+            serde_json::to_vec(&without.messages).unwrap(),
+            serde_json::to_vec(&resolve.materialize(&base).unwrap().messages).unwrap()
+        );
+        // An index alone (no mounts) still makes a Tier 1 message.
+        let mut only = base.clone();
+        only.tier1_mounts.clear();
+        only.tier1_preface = index("X: y");
+        let po = resolve.materialize(&only).unwrap();
+        assert_eq!(po.messages[0].role, MessageRole::System);
     }
 
     #[test]

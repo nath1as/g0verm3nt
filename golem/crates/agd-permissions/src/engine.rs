@@ -50,6 +50,9 @@ struct Pending {
     question: Question,
     owner: Option<u64>,
     asked: Instant,
+    /// The request was marked untrusted (see [`Env::untrusted`]); the follow-up decision after
+    /// an answer keeps the mark.
+    untrusted: bool,
 }
 
 /// See the crate documentation for the integration guide.
@@ -396,19 +399,26 @@ impl Engine {
     /// once"), and writes the audit line. Acting on the decision is the caller's job: see the
     /// crate documentation.
     pub fn decide_op(&mut self, op: &Operation) -> Decision {
-        self.decide_owned(None, op)
+        self.decide_owned(None, op, false)
     }
 
     /// Like [`Engine::decide`], recording `owner` (the operation's id) with a question so that
     /// [`Engine::cancel_owner`] can drop it when the operation is cancelled.
     pub fn decide_for(&mut self, owner: u64, req: &EffectRequest) -> Decision {
-        self.decide_owned(Some(owner), &Operation::from_request(req))
+        self.decide_owned(Some(owner), &Operation::from_request(req), false)
     }
 
     /// Like [`Engine::decide_op`], recording `owner` with a question (see
     /// [`Engine::decide_for`]).
     pub fn decide_op_for(&mut self, owner: u64, op: &Operation) -> Decision {
-        self.decide_owned(Some(owner), op)
+        self.decide_owned(Some(owner), op, false)
+    }
+
+    /// Like [`Engine::decide_op_for`] for a request made while untrusted content is in the
+    /// mind's context: the decision asks where it would have allowed (see [`Env::untrusted`]).
+    /// The mark is remembered with a question, so the decision that follows an answer keeps it.
+    pub fn decide_op_marked(&mut self, owner: u64, op: &Operation, untrusted: bool) -> Decision {
+        self.decide_owned(Some(owner), op, untrusted)
     }
 
     /// Drops the questions still pending for operation `owner` (it was cancelled); returns how
@@ -437,7 +447,7 @@ impl Engine {
         self.pending.len()
     }
 
-    fn decide_owned(&mut self, owner: Option<u64>, op: &Operation) -> Decision {
+    fn decide_owned(&mut self, owner: Option<u64>, op: &Operation, untrusted: bool) -> Decision {
         self.refresh();
         self.expire_questions();
         let mut decision = {
@@ -450,6 +460,7 @@ impl Engine {
                 once: &self.once,
                 resolver: self.resolver.as_ref(),
                 hostfull_means_default: self.hostfull_default,
+                untrusted,
             };
             decide(op, &env)
         };
@@ -470,6 +481,7 @@ impl Engine {
                     question: q.clone(),
                     owner,
                     asked: Instant::now(),
+                    untrusted,
                 },
             );
         }
@@ -532,7 +544,10 @@ impl Engine {
             )));
         }
         let Pending {
-            question, owner, ..
+            question,
+            owner,
+            untrusted,
+            ..
         } = self.pending.remove(&question_id).expect("checked above");
         let question = &question;
         let op = question.op.clone();
@@ -581,7 +596,7 @@ impl Engine {
                 ));
             }
         }
-        let decision = self.decide_owned(owner, &op);
+        let decision = self.decide_owned(owner, &op, untrusted);
         Ok((change, decision))
     }
 
@@ -668,6 +683,22 @@ pub trait Hands: Send + Sync {
         confinement: LocalConfinement,
         options: ConfineOptions,
     ) -> Pin<Box<dyn Future<Output = EffectResponse> + Send + 'a>>;
+
+    /// Like [`Hands::execute`] / [`Hands::execute_planned`] (the confinement is `None` for an
+    /// unconfined command), reporting an `Exec`'s process-group id right after spawn. The
+    /// default ignores the observer.
+    fn execute_observed<'a>(
+        &'a self,
+        op_id: u64,
+        req: EffectRequest,
+        confinement: Option<(LocalConfinement, ConfineOptions)>,
+        _on_spawned: &'a (dyn Fn(Option<u32>) + Send + Sync),
+    ) -> Pin<Box<dyn Future<Output = EffectResponse> + Send + 'a>> {
+        match confinement {
+            Some((conf, options)) => self.execute_planned(op_id, req, conf, options),
+            None => self.execute(op_id, req),
+        }
+    }
 }
 
 impl Hands for Host {
@@ -692,6 +723,22 @@ impl Hands for Host {
             req,
             confinement,
             options,
+        ))
+    }
+
+    fn execute_observed<'a>(
+        &'a self,
+        op_id: u64,
+        req: EffectRequest,
+        confinement: Option<(LocalConfinement, ConfineOptions)>,
+        on_spawned: &'a (dyn Fn(Option<u32>) + Send + Sync),
+    ) -> Pin<Box<dyn Future<Output = EffectResponse> + Send + 'a>> {
+        Box::pin(Host::execute_observed(
+            self,
+            op_id,
+            req,
+            confinement,
+            on_spawned,
         ))
     }
 }
@@ -739,6 +786,17 @@ impl Prepared {
 
     /// [`Prepared::run`] over any [`Hands`].
     pub async fn run_on(self, host: &dyn Hands, op_id: u64) -> EffectResponse {
+        self.run_observed(host, op_id, None).await
+    }
+
+    /// [`Prepared::run_on`], reporting the process-group id of a command right after spawn
+    /// through `on_spawned`.
+    pub async fn run_observed(
+        self,
+        host: &dyn Hands,
+        op_id: u64,
+        on_spawned: Option<&(dyn Fn(Option<u32>) + Send + Sync)>,
+    ) -> EffectResponse {
         let Prepared {
             mut request,
             plan,
@@ -776,12 +834,16 @@ impl Prepared {
                         message: "refused: no execution plan".to_string(),
                     };
                 };
-                let mut resp = match plan.local_confinement() {
-                    Some(conf) => {
+                let mut resp = match (on_spawned, plan.local_confinement()) {
+                    (Some(observer), conf) => {
+                        let conf = conf.map(|c| (c, plan.confine_options()));
+                        host.execute_observed(op_id, request, conf, observer).await
+                    }
+                    (None, Some(conf)) => {
                         host.execute_planned(op_id, request, conf, plan.confine_options())
                             .await
                     }
-                    None => host.execute(op_id, request).await,
+                    (None, None) => host.execute(op_id, request).await,
                 };
                 scrub_response(&mut resp, &scrubber);
                 add_notes(&mut resp, &plan);

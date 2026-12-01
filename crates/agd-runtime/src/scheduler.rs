@@ -27,7 +27,7 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub use agd_proto::{Intention, IntentionSchedule, PendingApproval};
+pub use agd_proto::{ApprovalAnswer, Intention, IntentionSchedule, OfferedAnswer, PendingApproval};
 
 /// Durable intentions scheduler backed by `ShardId::Continuum` (`intentions/<id>`).
 #[derive(Debug, Default, Clone)]
@@ -254,16 +254,87 @@ impl Default for IdleRestTracker {
     }
 }
 
+/// How a waiting approval is woken: a blocked thread (the policy layer's synchronous
+/// [`ApprovalHandler`]) or a task awaiting an engine question.
+#[derive(Debug)]
+enum Waiter {
+    Thread(SyncSender<ApprovalDecision>),
+    Task(tokio::sync::oneshot::Sender<EngineAnswer>),
+}
+
+impl Waiter {
+    fn wake(self, decision: ApprovalDecision, answer: Option<ApprovalAnswer>) {
+        match self {
+            Waiter::Thread(tx) => {
+                let _ = tx.send(decision);
+            }
+            Waiter::Task(tx) => {
+                let _ = tx.send(EngineAnswer { decision, answer });
+            }
+        }
+    }
+}
+
+/// What a client answered to an engine question (see [`ApprovalBroker::ask_engine`]).
+#[derive(Debug)]
+pub struct EngineAnswer {
+    pub decision: ApprovalDecision,
+    /// The chosen answer among the offered ones; `None` from an old client (then `approve`
+    /// means once and a rejection means no).
+    pub answer: Option<ApprovalAnswer>,
+}
+
+impl EngineAnswer {
+    /// The answer to apply: the explicit one when it is a real answer among `offered`, else the
+    /// old-client mapping. An explicit answer that contradicts `approve` (a yes answer with a
+    /// rejection or the reverse) is read as the safer one, no.
+    pub fn resolved(&self) -> ApprovalAnswer {
+        let approved = !matches!(self.decision, ApprovalDecision::Reject { .. });
+        match self.answer {
+            Some(a @ (ApprovalAnswer::No | ApprovalAnswer::Never)) => a,
+            Some(a) if approved => a,
+            Some(_) => ApprovalAnswer::No,
+            None if approved => ApprovalAnswer::Once,
+            None => ApprovalAnswer::No,
+        }
+    }
+}
+
+/// An engine question to put to the user through the broker.
+#[derive(Debug, Clone)]
+pub struct EngineQuestion {
+    pub category: agd_core::policy::ActionCategory,
+    pub target: String,
+    pub taint: agd_core::schema::TaintLevel,
+    pub operation: String,
+    pub why: String,
+    pub offered: Vec<OfferedAnswer>,
+}
+
+/// Why an engine question was not answered.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AskOutcome {
+    /// Nobody answered within the broker's timeout (or the daemon shut down first).
+    Unanswered,
+}
+
 #[derive(Debug)]
 struct ApprovalEntry {
     pending: PendingApproval,
-    tx: SyncSender<ApprovalDecision>,
+    waiter: Waiter,
 }
+
+/// How many granted policy approvals the broker remembers for the effector's permission engine.
+const GRANTED_MEMORY: usize = 64;
 
 #[derive(Debug, Default)]
 struct BrokerInner {
     next_seq: u64,
     entries: VecDeque<ApprovalEntry>,
+    /// Approvals of the policy layer a client said yes to, with the category and target the
+    /// client saw: `(id, category, target)`. The local effector hands them to its engine so a
+    /// command the user just approved is not asked about a second time.
+    granted: VecDeque<(String, agd_core::policy::ActionCategory, String)>,
 }
 
 /// Change notification delivered to an [`ApprovalBroker`] observer.
@@ -331,6 +402,21 @@ impl ApprovalBroker {
         guard.entries.iter().map(|e| e.pending.clone()).collect()
     }
 
+    /// Takes the category and target of a policy approval a client approved, by id (what the
+    /// user saw). Single use: the second call for an id finds nothing. Ids that were never
+    /// approved here, or are older than the last [`GRANTED_MEMORY`], are unknown.
+    pub fn take_granted(&self, id: &str) -> Option<(agd_core::policy::ActionCategory, String)> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = guard.granted.iter().position(|(gid, _, _)| gid == id)?;
+        guard.granted.remove(pos).map(|(_, c, t)| (c, t))
+    }
+
+    /// Whether `id` is a policy approval a client approved and nobody has taken yet.
+    pub fn is_granted(&self, id: &str) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.granted.iter().any(|(gid, _, _)| gid == id)
+    }
+
     /// Returns the number of currently waiting `Now`-lane escalations.
     pub fn pending_count(&self) -> usize {
         self.inner
@@ -342,6 +428,17 @@ impl ApprovalBroker {
 
     /// Resolves a waiting escalation by `id`, waking the blocked tool check immediately.
     pub fn resolve(&self, id: &str, decision: ApprovalDecision) -> bool {
+        self.resolve_with_answer(id, decision, None)
+    }
+
+    /// [`Self::resolve`] with the answer a client chose among the ones the approval offered
+    /// (only an engine question looks at it).
+    pub fn resolve_with_answer(
+        &self,
+        id: &str,
+        decision: ApprovalDecision,
+        answer: Option<ApprovalAnswer>,
+    ) -> bool {
         let entry = {
             let mut guard = self.inner.lock().expect("approval broker mutex poisoned");
             let pos = guard.entries.iter().position(|e| e.pending.id == id);
@@ -349,12 +446,23 @@ impl ApprovalBroker {
         };
         if let Some(entry) = entry {
             let approved = !matches!(decision, ApprovalDecision::Reject { .. });
+            if approved && matches!(entry.waiter, Waiter::Thread(_)) {
+                let mut guard = self.inner.lock().expect("approval broker mutex poisoned");
+                guard.granted.push_back((
+                    entry.pending.id.clone(),
+                    entry.pending.category,
+                    entry.pending.target.clone(),
+                ));
+                while guard.granted.len() > GRANTED_MEMORY {
+                    guard.granted.pop_front();
+                }
+            }
             // Notify first so `Resolved` precedes anything the woken turn goes on to emit.
             self.notify(ApprovalNotice::Resolved {
                 id: entry.pending.id.clone(),
                 approved,
             });
-            let _ = entry.tx.send(decision);
+            entry.waiter.wake(decision, answer);
             true
         } else {
             false
@@ -368,13 +476,85 @@ impl ApprovalBroker {
             guard.entries.drain(..).collect()
         };
         for entry in drained {
-            let _ = entry.tx.send(ApprovalDecision::Reject {
-                note: Some("daemon shutting down".to_string()),
-            });
+            let id = entry.pending.id.clone();
+            entry.waiter.wake(
+                ApprovalDecision::Reject {
+                    note: Some("daemon shutting down".to_string()),
+                },
+                None,
+            );
             self.notify(ApprovalNotice::Resolved {
-                id: entry.pending.id.clone(),
+                id,
                 approved: false,
             });
+        }
+    }
+}
+
+/// Removes an engine question from the broker when its future ends or is dropped (the tool was
+/// cancelled), telling observers it is gone.
+struct QuestionGuard<'a> {
+    broker: &'a ApprovalBroker,
+    id: String,
+}
+
+impl Drop for QuestionGuard<'_> {
+    fn drop(&mut self) {
+        let removed = {
+            let mut guard = self.broker.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .entries
+                .iter()
+                .position(|e| e.pending.id == self.id)
+                .map(|pos| guard.entries.remove(pos))
+                .is_some()
+        };
+        if removed {
+            self.broker.notify(ApprovalNotice::Resolved {
+                id: self.id.clone(),
+                approved: false,
+            });
+        }
+    }
+}
+
+impl ApprovalBroker {
+    /// Puts an engine question to the clients and waits for an answer. The approval carries the
+    /// engine's operation, reason and offered answers (each with the rule it would create); a
+    /// client answers with `ResolveApproval`, optionally naming one of them. Unanswered within
+    /// [`Self::timeout`] (nobody attached, say) it ends with [`AskOutcome::Unanswered`] and the
+    /// approval is withdrawn. Dropping the future withdraws it too.
+    pub async fn ask_engine(&self, q: EngineQuestion) -> Result<EngineAnswer, AskOutcome> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (id, announced) = {
+            let mut guard = self.inner.lock().expect("approval broker mutex poisoned");
+            guard.next_seq = guard.next_seq.saturating_add(1);
+            let id = format!("apr-{:06}", guard.next_seq);
+            let mut pending = PendingApproval::new(
+                id.clone(),
+                q.category,
+                q.target,
+                q.why.clone(),
+                q.taint,
+                now_epoch_ms(),
+            );
+            pending.operation = Some(q.operation);
+            pending.why = Some(q.why);
+            pending.offered = q.offered;
+            guard.entries.push_back(ApprovalEntry {
+                pending: pending.clone(),
+                waiter: Waiter::Task(tx),
+            });
+            (id, pending)
+        };
+        let _guard = QuestionGuard {
+            broker: self,
+            id: id.clone(),
+        };
+        self.notify(ApprovalNotice::Requested(announced));
+        match tokio::time::timeout(self.timeout, rx).await {
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(_)) | Err(_) => Err(AskOutcome::Unanswered),
         }
     }
 }
@@ -406,17 +586,17 @@ impl ApprovalHandler for ApprovalBroker {
             let mut guard = self.inner.lock().expect("approval broker mutex poisoned");
             guard.next_seq = guard.next_seq.saturating_add(1);
             let id = format!("apr-{:06}", guard.next_seq);
-            let pending = PendingApproval {
-                id: id.clone(),
-                category: req.category,
-                target: req.target.clone(),
+            let pending = PendingApproval::new(
+                id.clone(),
+                req.category,
+                req.target.clone(),
                 reason,
-                taint: req.taint,
-                requested_ms: now_epoch_ms(),
-            };
+                req.taint,
+                now_epoch_ms(),
+            );
             guard.entries.push_back(ApprovalEntry {
                 pending: pending.clone(),
-                tx,
+                waiter: Waiter::Thread(tx),
             });
             (id, pending)
         };
@@ -694,5 +874,108 @@ mod tests {
             decision,
             ApprovalDecision::ApproveWithNote("approved in tui".into())
         );
+    }
+
+    fn engine_question() -> EngineQuestion {
+        EngineQuestion {
+            category: ActionCategory::HostShell,
+            target: "rm -rf build".into(),
+            taint: TaintLevel::TrustedUser,
+            operation: "run command".into(),
+            why: "destructive action".into(),
+            offered: vec![OfferedAnswer { answer: ApprovalAnswer::Once, rule: None }],
+        }
+    }
+
+    #[tokio::test]
+    async fn an_engine_question_is_answered_with_the_chosen_answer_and_withdrawn_when_unanswered() {
+        let broker = Arc::new(ApprovalBroker::new(Duration::from_millis(400)));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        broker.set_observer(Arc::new(move |n| sink.lock().unwrap().push(n)));
+
+        let b = Arc::clone(&broker);
+        let ask = tokio::spawn(async move { b.ask_engine(engine_question()).await });
+        let pending = loop {
+            if let Some(p) = broker.pending().first() {
+                break p.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert_eq!(pending.operation.as_deref(), Some("run command"));
+        assert_eq!(pending.why.as_deref(), Some("destructive action"));
+        assert_eq!(pending.offered.len(), 1);
+        assert!(broker.resolve_with_answer(
+            &pending.id,
+            ApprovalDecision::Approve,
+            Some(ApprovalAnswer::Here)
+        ));
+        let answer = ask.await.unwrap().unwrap();
+        assert_eq!(answer.resolved(), ApprovalAnswer::Here);
+
+        // Unanswered: withdrawn after the timeout, observers told.
+        let out = broker.ask_engine(engine_question()).await;
+        assert_eq!(out.unwrap_err(), AskOutcome::Unanswered);
+        assert_eq!(broker.pending_count(), 0);
+        let notices = seen.lock().unwrap();
+        assert_eq!(
+            notices.iter().filter(|n| matches!(n, ApprovalNotice::Requested(_))).count(),
+            2
+        );
+        assert!(matches!(notices.last(), Some(ApprovalNotice::Resolved { approved: false, .. })));
+    }
+
+    #[test]
+    fn answers_of_old_and_contradicting_clients_are_read_safely() {
+        let mk = |decision, answer| EngineAnswer { decision, answer };
+        let reject = || ApprovalDecision::Reject { note: None };
+        // Old client: approve is once, a rejection is no.
+        assert_eq!(mk(ApprovalDecision::Approve, None).resolved(), ApprovalAnswer::Once);
+        assert_eq!(mk(reject(), None).resolved(), ApprovalAnswer::No);
+        // An explicit refusal wins; a yes answer with a rejection reads as no.
+        assert_eq!(mk(ApprovalDecision::Approve, Some(ApprovalAnswer::Never)).resolved(), ApprovalAnswer::Never);
+        assert_eq!(mk(reject(), Some(ApprovalAnswer::Everywhere)).resolved(), ApprovalAnswer::No);
+        assert_eq!(
+            mk(ApprovalDecision::Approve, Some(ApprovalAnswer::Everywhere)).resolved(),
+            ApprovalAnswer::Everywhere
+        );
+    }
+
+    #[test]
+    fn a_policy_approval_a_client_approved_is_remembered_for_the_engine() {
+        let broker = Arc::new(ApprovalBroker::new(Duration::from_secs(5)));
+        let b = Arc::clone(&broker);
+        let h = thread::spawn(move || {
+            let req = PolicyRequest {
+                principal: Principal::Continuum,
+                taint: TaintLevel::UntrustedExternal,
+                tool: "bash".into(),
+                category: ActionCategory::HostShell,
+                target: "make install".into(),
+            };
+            b.decide_with_id(
+                &req,
+                &PolicyVerdict::Ask { lane: AttentionLane::Now, reason: "taint".into() },
+            )
+        });
+        let id = loop {
+            if let Some(p) = broker.pending().first() {
+                break p.id.clone();
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(!broker.is_granted(&id));
+        assert!(broker.resolve(&id, ApprovalDecision::Approve));
+        let (decision, got) = h.join().unwrap();
+        assert!(matches!(decision, ApprovalDecision::Approve));
+        assert_eq!(got.as_deref(), Some(id.as_str()));
+        assert!(broker.is_granted(&id));
+        assert_eq!(
+            broker.take_granted(&id),
+            Some((ActionCategory::HostShell, "make install".to_string()))
+        );
+        // Single use.
+        assert!(broker.take_granted(&id).is_none());
+        assert!(broker.take_granted("apr-never-sent").is_none());
     }
 }

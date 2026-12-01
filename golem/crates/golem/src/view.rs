@@ -152,7 +152,7 @@ fn approval_box_lines(app: &App, a: &Approval, inner: usize, theme: &Theme) -> V
         keys.push(Span::styled(hint, theme.warn()));
     } else {
         let live = !app.approval_keys_locked(app.now);
-        if a.guard {
+        if a.has_offered_answers() {
             for c in &a.answers {
                 keys.extend(key(&c.answer.key().to_string(), c.answer.label(), live));
             }
@@ -433,7 +433,7 @@ fn hint_text(app: &App) -> String {
             if app.focus == Focus::Approval {
                 let mut hint: Vec<String> = Vec::new();
                 match app.current_approval() {
-                    Some(a) if a.guard => {
+                    Some(a) if a.has_offered_answers() => {
                         for c in &a.answers {
                             hint.push(format!("{} {}", c.answer.key(), c.answer.label()));
                         }

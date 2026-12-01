@@ -99,6 +99,10 @@ impl Ctx {
 
 impl Fx {
     pub fn decide_op(&self, op: &Operation, ctx: &Ctx) -> Decision {
+        self.decide_op_marked(op, ctx, false)
+    }
+
+    pub fn decide_op_marked(&self, op: &Operation, ctx: &Ctx, untrusted: bool) -> Decision {
         let env = Env {
             host: &self.host,
             config: &ctx.config,
@@ -108,6 +112,7 @@ impl Fx {
             once: &ctx.once,
             resolver: &FsResolver,
             hostfull_means_default: false,
+            untrusted,
         };
         decide(op, &env)
     }
@@ -187,6 +192,7 @@ pub fn exec_with(
         sandbox: profile,
         sandbox_opts: opts,
         approval: approval.map(str::to_string),
+        secrets: Vec::new(),
     }
 }
 
@@ -244,6 +250,7 @@ pub fn with_env_and_cwd(
             sandbox,
             sandbox_opts,
             approval,
+            secrets: Vec::new(),
         },
         other => other,
     }

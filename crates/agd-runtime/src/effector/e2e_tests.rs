@@ -148,6 +148,11 @@ impl World {
             .collect()
     }
 
+    /// Stops the daemon (flushing the store) but keeps the temp directory for inspection.
+    async fn stop(&mut self) {
+        self.daemon.take().unwrap().shutdown().await.unwrap();
+    }
+
     async fn shutdown_and_receipts(mut self) -> Vec<ActionReceipt> {
         self.daemon.take().unwrap().shutdown().await.unwrap();
         let backend = AexBackend::open(&self.store).unwrap();
@@ -558,7 +563,7 @@ async fn approve_next(client: &mut UnixIpcClient) -> agd_proto::PendingApproval 
     })
     .await
     .expect("no approval requested");
-    client.resolve_approval(&pending.id, true, None).await.unwrap();
+    client.resolve_approval(&pending.id, true, None, None).await.unwrap();
     pending
 }
 
@@ -819,4 +824,472 @@ async fn hosted_profile_does_not_spawn_stdio_mcp_or_run_hooks() {
         assert_eq!(mcp_marker.lock().unwrap().exists(), expect, "{mode:?} stdio mcp");
         let _ = world.shutdown_and_receipts().await;
     }
+}
+
+// ============================================================================
+// Local mode: the daemon decides through the same engine and files as golem
+// ============================================================================
+
+use agd_permissions::{Action, Rule, RuleDecision};
+use agd_proto::ApprovalAnswer;
+
+/// An owner's `policy.toml` written before the engine took over commands: no `host_shell` rule,
+/// so the catch-all asked about every command.
+const OWNER_POLICY_TOML: &str = r#"
+[[rules]]
+principal = "*"
+tool = "*"
+target = "*"
+categories = ["worktree_edit", "worktree_test"]
+verdict = { verdict = "sandbox", profile = "worktree_rw_net_disabled" }
+
+[[rules]]
+principal = "*"
+tool = "*"
+target = "*"
+categories = ["read"]
+verdict = "allow"
+
+[[rules]]
+principal = "*"
+tool = "*"
+target = "*"
+verdict = { verdict = "ask", lane = "now", reason = "unclassified action requires human approval" }
+"#;
+
+fn perm_dirs(base: &Path) -> Dirs {
+    Dirs::new(
+        base.join("pcfg/golem"),
+        base.join("pstate/golem"),
+        base.join("pdata/golem"),
+    )
+}
+
+/// A local-mode world whose permission engine lives under `base/p*`, with the owner's policy
+/// file and a short approval timeout. `setup` may prepare the engine's files before start.
+async fn start_local(
+    approval_timeout: Duration,
+    setup: impl FnOnce(&Dirs, &agd_proto::effect::HostInfo),
+) -> World {
+    start_with(EffectorMode::Local, None, move |base, cfg| {
+        let dirs = perm_dirs(base);
+        let policy = base.join("policy.toml");
+        std::fs::write(&policy, OWNER_POLICY_TOML).unwrap();
+        std::fs::create_dir_all(&dirs.config).unwrap();
+        let ws = base.join("daemon_ws");
+        let info = Host::probe(&ws).info().clone();
+        setup(&dirs, &info);
+        cfg.with_permission_dirs(dirs)
+            .with_policy_path(policy)
+            .with_approval_timeout(approval_timeout)
+    })
+    .await
+}
+
+fn world_dirs(world: &World) -> Dirs {
+    perm_dirs(world.daemon_ws.parent().unwrap())
+}
+
+fn last_request_text(world: &World) -> String {
+    let reqs = world.requests();
+    serde_json::to_string(reqs.last().expect("a request")).unwrap()
+}
+
+async fn next_pending(client: &mut UnixIpcClient) -> agd_proto::PendingApproval {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(first) = client.status().await.unwrap().pending_approvals.first() {
+                break first.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("no approval requested")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_mode_a_plain_command_runs_confined_without_any_question() {
+    let world = start_local(Duration::from_secs(20), |_, _| {}).await;
+    if !Host::probe(&world.daemon_ws).info().sandbox.bwrap_available {
+        return;
+    }
+    std::fs::write(world.daemon_ws.join("file"), "hello\nhello\nbye\n").unwrap();
+    world.transport.push_sse_chunks(sse_tool("g1", "bash", json!({"command": "grep -c hello file"})));
+    world.transport.push_sse_chunks(sse_text("counted"));
+    let mut client = world.ipc().await;
+    world.run_turn(&mut client, "count", "counted").await;
+    // The result is the real output; nobody was asked (the audit log has an allow, no ask).
+    let text = last_request_text(&world);
+    assert!(text.contains("exit_code: 0") && text.contains("stdout:\\n2"), "{text}");
+    let audit = std::fs::read_to_string(world_dirs(&world).audit_path()).unwrap();
+    assert!(audit.contains("exec\tallow\tmode: auto"), "{audit}");
+    assert!(!audit.contains("exec\task"), "a question was raised:\n{audit}");
+    assert!(client.status().await.unwrap().pending_approvals.is_empty());
+    drop(client);
+    let _ = world.shutdown_and_receipts().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_mode_a_destructive_command_asks_with_the_engines_question_and_an_answer_makes_the_rule() {
+    let world = start_local(Duration::from_secs(3), |_, _| {}).await;
+    if !Host::probe(&world.daemon_ws).info().sandbox.bwrap_available {
+        return;
+    }
+    std::fs::create_dir_all(world.daemon_ws.join("build")).unwrap();
+    world.transport.push_sse_chunks(sse_tool("d1", "bash", json!({"command": "rm -rf build"})));
+    world.transport.push_sse_chunks(sse_text("removed"));
+    let mut client = world.ipc().await;
+    client
+        .submit_prompt("cli", SubmitQueueMode::StartOrSteer, "clean", None)
+        .await
+        .unwrap();
+    let pending = next_pending(&mut client).await;
+    assert_eq!(pending.operation.as_deref(), Some("run command"));
+    assert!(pending.why.as_deref().unwrap().contains("destructive"), "{pending:?}");
+    assert_eq!(pending.target, "rm -rf build");
+    let answers: Vec<ApprovalAnswer> = pending.offered.iter().map(|o| o.answer).collect();
+    assert_eq!(
+        answers,
+        [
+            ApprovalAnswer::Once,
+            ApprovalAnswer::Here,
+            ApprovalAnswer::Everywhere,
+            ApprovalAnswer::No,
+            ApprovalAnswer::Never
+        ]
+    );
+    let here = pending.offered.iter().find(|o| o.answer == ApprovalAnswer::Here).unwrap();
+    assert!(here.rule.as_deref().unwrap().starts_with("allow exec \"rm -rf build\""), "{here:?}");
+    client
+        .resolve_approval(&pending.id, true, None, Some(ApprovalAnswer::Here))
+        .await
+        .unwrap();
+    wait_idle_with(&mut client, "removed").await;
+    assert!(!world.daemon_ws.join("build").exists());
+    // The rule is in the file golem uses.
+    let toml = std::fs::read_to_string(world_dirs(&world).permissions_path()).unwrap();
+    assert!(toml.contains("action = \"exec\"") && toml.contains("rm -rf build") && toml.contains("folder = "), "{toml}");
+
+    // The same command again: the rule allows it, nobody is asked (a question would time out
+    // after 3 s and the result would say so).
+    std::fs::create_dir_all(world.daemon_ws.join("build")).unwrap();
+    world.transport.push_sse_chunks(sse_tool("d2", "bash", json!({"command": "rm -rf build"})));
+    world.transport.push_sse_chunks(sse_text("removed again"));
+    world.run_turn(&mut client, "again", "removed again").await;
+    assert!(!world.daemon_ws.join("build").exists());
+    assert!(!last_request_text(&world).contains("nobody answered"));
+    drop(client);
+    let _ = world.shutdown_and_receipts().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_mode_with_no_client_answering_the_tool_result_says_nobody_answered() {
+    let world = start_local(Duration::from_millis(700), |_, _| {}).await;
+    if !Host::probe(&world.daemon_ws).info().sandbox.bwrap_available {
+        return;
+    }
+    std::fs::create_dir_all(world.daemon_ws.join("build")).unwrap();
+    world.transport.push_sse_chunks(sse_tool("n1", "bash", json!({"command": "rm -rf build"})));
+    world.transport.push_sse_chunks(sse_text("gave up"));
+    let mut client = world.ipc().await;
+    world.run_turn(&mut client, "clean", "gave up").await;
+    assert!(world.daemon_ws.join("build").exists(), "nothing may run unanswered");
+    let text = last_request_text(&world);
+    assert!(text.contains("nobody answered"), "{text}");
+    drop(client);
+    let _ = world.shutdown_and_receipts().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_mode_needs_network_asks_and_a_failed_confined_command_hints_at_needs() {
+    let world = start_local(Duration::from_millis(700), |_, _| {}).await;
+    if !Host::probe(&world.daemon_ws).info().sandbox.bwrap_available {
+        return;
+    }
+    world.transport.push_sse_chunks(sse_tool(
+        "w1",
+        "bash",
+        json!({"command": "echo online", "needs": "network"}),
+    ));
+    world.transport.push_sse_chunks(sse_tool(
+        "w2",
+        "bash",
+        json!({"command": "echo 'curl: (6) Could not resolve host: example.org' >&2; exit 6"}),
+    ));
+    world.transport.push_sse_chunks(sse_text("noted"));
+    let mut client = world.ipc().await;
+    world.run_turn(&mut client, "go", "noted").await;
+    let reqs = world.requests();
+    let texts: Vec<String> = reqs.iter().map(|r| serde_json::to_string(r).unwrap()).collect();
+    // needs=network asked (nobody answered); the failing confined command got the hint.
+    assert!(texts.iter().any(|t| t.contains("nobody answered")), "{texts:?}");
+    let last = texts.last().unwrap();
+    assert!(last.contains("retry with needs=\\\"network\\\"") || last.contains("retry with needs"), "{last}");
+    drop(client);
+    let _ = world.shutdown_and_receipts().await;
+}
+
+const E2E_SECRET: &str = "ghp_Zq8LmN2pRsTuVwXy4A6bC8dE0fGhIjKl";
+
+fn all_files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                all_files_under(&p, out);
+            } else {
+                out.push(p);
+            }
+        }
+    }
+}
+
+fn leaks(world: &World, extra: &[String], needles: &[String]) -> Vec<String> {
+    let mut hits = Vec::new();
+    let mut files = Vec::new();
+    all_files_under(&world.store, &mut files);
+    for f in files {
+        let bytes = std::fs::read(&f).unwrap_or_default();
+        for n in needles {
+            if bytes.windows(n.len()).any(|w| w == n.as_bytes()) {
+                hits.push(format!("{}: {n}", f.display()));
+            }
+        }
+    }
+    for (i, text) in extra.iter().enumerate() {
+        for n in needles {
+            if text.contains(n) {
+                hits.push(format!("extra[{i}]: {n}"));
+            }
+        }
+    }
+    hits
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_mode_secrets_end_to_end_with_the_leak_test_and_the_index_in_tier_1() {
+    let mut world = start_local(Duration::from_secs(20), |dirs, info| {
+        let mut e = Engine::open(dirs.clone(), info.clone()).unwrap();
+        e.add_secret("TEST_TOKEN", E2E_SECRET, "token for the test CLI", None).unwrap();
+        e.add_rule(Rule::new(Action::Secret, "TEST_TOKEN".to_string(), RuleDecision::Allow))
+            .unwrap();
+    })
+    .await;
+    if !Host::probe(&world.daemon_ws).info().sandbox.bwrap_available {
+        return;
+    }
+    let b64 = agd_proto::effect::base64_encode(E2E_SECRET.as_bytes());
+    let hex: String = E2E_SECRET.bytes().map(|b| format!("{b:02x}")).collect();
+    world.transport.push_sse_chunks(sse_tool(
+        "s1",
+        "bash",
+        json!({
+            "command": "echo \"raw=$TEST_TOKEN\"; printf %s \"$TEST_TOKEN\" | base64 -w0; echo; printf %s \"$TEST_TOKEN\" | od -An -tx1 | tr -d ' \\n'; echo",
+            "secrets": ["TEST_TOKEN"]
+        }),
+    ));
+    world.transport.push_sse_chunks(sse_text("used it"));
+    let mut client = world.ipc().await;
+    world.run_turn(&mut client, "use the token", "used it").await;
+
+    let reqs = world.requests();
+    let texts: Vec<String> = reqs.iter().map(|r| serde_json::to_string(r).unwrap()).collect();
+    // The index (names and descriptions) was in the prompt before the tool call, in both calls
+    // of the turn, and the value never.
+    assert!(texts.len() >= 2);
+    for t in &texts {
+        assert!(t.contains("[secrets]") && t.contains("TEST_TOKEN") && t.contains("token for the test CLI"), "{t}");
+    }
+    // The command saw the value and the model got [REDACTED].
+    let last = texts.last().unwrap();
+    assert!(last.contains("[REDACTED]"), "{last}");
+    assert!(!last.contains("raw=ghp_"), "{last}");
+
+    // The leak test: the value, its base64 and its hex appear nowhere that the daemon keeps or
+    // sends: the store (history, journal, receipts, telemetry), what was sent to the model, the
+    // snapshot, the status, the report.
+    let snapshot = serde_json::to_string(&client.stream_snapshot().await.unwrap()).unwrap();
+    let status = serde_json::to_string(&client.status().await.unwrap()).unwrap();
+    let report = serde_json::to_string(&client.agatho_report(Default::default()).await.unwrap()).unwrap();
+    let mut extra = texts.clone();
+    extra.extend([snapshot, status, report]);
+    drop(client);
+    world.stop().await;
+    let world_ref = &world;
+    let needles = vec![E2E_SECRET.to_string(), b64.clone(), hex.clone()];
+    let hits = leaks(world_ref, &extra, &needles);
+    assert!(hits.is_empty(), "the secret leaked: {hits:?}");
+    // The audit log has no value either (it does have the names).
+    let audit = std::fs::read_to_string(world_dirs(world_ref).audit_path()).unwrap();
+    assert!(!audit.contains(E2E_SECRET) && !audit.contains(&b64) && !audit.contains(&hex));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_mode_a_changed_secret_index_changes_tier_1_only() {
+    let world = start_local(Duration::from_secs(20), |dirs, info| {
+        let mut e = Engine::open(dirs.clone(), info.clone()).unwrap();
+        e.add_secret("FIRST_KEY", "first-value-1234567890", "the first", None).unwrap();
+    })
+    .await;
+    world.transport.push_sse_chunks(sse_text("one"));
+    world.transport.push_sse_chunks(sse_text("two"));
+    world.transport.push_sse_chunks(sse_text("three"));
+    let mut client = world.ipc().await;
+    world.run_turn(&mut client, "a", "one").await;
+    world.run_turn(&mut client, "b", "two").await;
+    // golem adds a secret while the daemon runs: the next call picks it up.
+    {
+        let dirs = world_dirs(&world);
+        let info = Host::probe(&world.daemon_ws).info().clone();
+        let mut e = Engine::open(dirs, info).unwrap();
+        e.add_secret("SECOND_KEY", "second-value-0987654321", "the second", None).unwrap();
+    }
+    world.run_turn(&mut client, "c", "three").await;
+    let reqs = world.requests();
+    assert_eq!(reqs.len(), 3);
+    let t: Vec<String> = reqs.iter().map(|r| serde_json::to_string(r).unwrap()).collect();
+    assert!(t[0].contains("FIRST_KEY") && !t[0].contains("SECOND_KEY"));
+    assert!(t[1].contains("FIRST_KEY") && !t[1].contains("SECOND_KEY"));
+    assert!(t[2].contains("FIRST_KEY") && t[2].contains("SECOND_KEY"));
+    // Tier 0 (the system blocks) and the tools are identical across all three; only Tier 1
+    // (and so what follows it) differs between the second and third.
+    for r in &reqs[1..] {
+        assert_eq!(r["system"], reqs[0]["system"]);
+        assert_eq!(r["tools"], reqs[0]["tools"]);
+    }
+    drop(client);
+    let _ = world.shutdown_and_receipts().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_mode_provider_key_from_the_secrets_file_and_it_follows_the_file() {
+    // No key anywhere but the secrets file.
+    let world = start_local(Duration::from_secs(5), |dirs, info| {
+        let mut e = Engine::open(dirs.clone(), info.clone()).unwrap();
+        e.add_secret("SYN", "syn-file-key-0123456789", "synthetic key", Some("synthetic")).unwrap();
+    })
+    .await;
+    let mut client = world.ipc().await;
+    let source_of = |list: Vec<agd_proto::ProviderStatus>, id: &str| {
+        list.into_iter().find(|p| p.id == id).and_then(|p| p.source)
+    };
+    let list = client.provider_list().await.unwrap();
+    assert_eq!(source_of(list.clone(), "synthetic").as_deref(), Some("secrets file"), "{list:?}");
+    // The anthropic key comes from config here: the file has none for it.
+    assert_eq!(source_of(list.clone(), "anthropic").as_deref(), Some("config"));
+    // The key is not in the list, nor anywhere in the store.
+    assert!(!format!("{list:?}").contains("syn-file-key"));
+
+    // golem adds an anthropic-marked secret to the file; the daemon follows it (it wins over
+    // config.toml).
+    {
+        let mut e = Engine::open(world_dirs(&world), Host::probe(&world.daemon_ws).info().clone()).unwrap();
+        e.add_secret("ANT", "sk-ant-file-key-9876543210", "anthropic key", Some("anthropic")).unwrap();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let list = client.provider_list().await.unwrap();
+        if source_of(list, "anthropic").as_deref() == Some("secrets file") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the daemon did not pick up the changed file");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    drop(client);
+    let _ = world.shutdown_and_receipts().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_mode_never_reads_provider_keys_from_a_secrets_file() {
+    // A secrets file marked for synthetic sits where a local daemon would look.
+    let world = start_with(EffectorMode::Client, None, |base, cfg| {
+        let dirs = perm_dirs(base);
+        std::fs::create_dir_all(&dirs.config).unwrap();
+        let host = Host::probe(base);
+        let mut e = Engine::open(dirs.clone(), host.info().clone()).unwrap();
+        e.add_secret("SYN", "syn-file-key-0123456789", "synthetic key", Some("synthetic")).unwrap();
+        cfg.with_permission_dirs(dirs)
+    })
+    .await;
+    let mut client = world.ipc().await;
+    let list = client.provider_list().await.unwrap();
+    let syn = list.iter().find(|p| p.id == "synthetic").unwrap();
+    assert!(syn.source.as_deref() != Some("secrets file"), "{syn:?}");
+    drop(client);
+    let _ = world.shutdown_and_receipts().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_mode_secrets_end_to_end_values_never_reach_the_daemon() {
+    let mut world = start(EffectorMode::Client, None).await;
+    // golem side: an engine with the secret and a rule binding it (so nobody is asked).
+    let mut config = GuardConfig::default();
+    config.rules.push(Rule::new(Action::Secret, "TEST_TOKEN".to_string(), RuleDecision::Allow));
+    let host = Arc::new(Host::probe(&world.client_ws).with_host_id("e2e-host"));
+    let info = host.info().clone();
+    if !info.sandbox.bwrap_available {
+        return;
+    }
+    let backend = Arc::new(SpyBackend { host, seen: Mutex::new(Vec::new()) });
+    let prompter = Arc::new(TestPrompter { answer: PromptAnswer::No, questions: Mutex::new(Vec::new()) });
+    let base = world.client_ws.parent().unwrap();
+    let dirs = Dirs::new(base.join("golem-config"), base.join("golem-state"), base.join("golem-data"));
+    let mut engine = Engine::in_memory(dirs, info.clone(), config).with_hostfull_as_default(true);
+    engine.add_secret("TEST_TOKEN", E2E_SECRET, "token for the test CLI", None).unwrap();
+    let executor = Arc::new(Executor::new(backend.clone(), info.clone(), Arc::new(Mutex::new(engine)), prompter));
+    let (ptx, prx) = mpsc::unbounded_channel();
+    let mut link = EffectLink::with_executor(Arc::clone(&executor), prx);
+    let (mut gclient, welcome) = UnixIpcClient::connect_unix_with_capabilities(
+        &world.sock,
+        ClientInfo::new("golem-test", "0"),
+        vec![agd_proto::CAPABILITY_EFFECTOR_V1.to_string()],
+    )
+    .await
+    .unwrap();
+    assert!(welcome.capabilities.iter().any(|c| c == agd_proto::CAPABILITY_SECRET_INDEX));
+    gclient.set_handle_server_requests(true);
+    gclient.effector_attach(info).await.unwrap();
+    // The index: names and descriptions only.
+    gclient
+        .secret_index(vec![agd_proto::SecretEntry {
+            name: "TEST_TOKEN".into(),
+            description: "token for the test CLI".into(),
+        }])
+        .await
+        .unwrap();
+    let task = tokio::spawn(async move {
+        let _keep = ptx;
+        let _ = serve_effects(&mut gclient, &mut link).await;
+    });
+
+    world.transport.push_sse_chunks(sse_tool(
+        "c1",
+        "bash",
+        json!({"command": "echo \"raw=$TEST_TOKEN\"; printf %s \"$TEST_TOKEN\" | base64 -w0; echo", "secrets": ["TEST_TOKEN"]}),
+    ));
+    world.transport.push_sse_chunks(sse_text("used remotely"));
+    let mut client = world.ipc().await;
+    world.run_turn(&mut client, "use it", "used remotely").await;
+    let reqs = world.requests();
+    let texts: Vec<String> = reqs.iter().map(|r| serde_json::to_string(r).unwrap()).collect();
+    for t in &texts {
+        assert!(t.contains("[secrets]") && t.contains("TEST_TOKEN"), "index missing: {t}");
+    }
+    let last = texts.last().unwrap();
+    assert!(last.contains("[REDACTED]"), "{last}");
+    // The command ran on the client with the value (the executor saw the secret request).
+    assert!(backend.seen.lock().unwrap().iter().any(|r| matches!(
+        r, EffectRequest::Exec { secrets, .. } if secrets == &["TEST_TOKEN".to_string()]
+    )));
+    let b64 = agd_proto::effect::base64_encode(E2E_SECRET.as_bytes());
+    let snapshot = serde_json::to_string(&client.stream_snapshot().await.unwrap()).unwrap();
+    let status = serde_json::to_string(&client.status().await.unwrap()).unwrap();
+    let mut extra = texts.clone();
+    extra.extend([snapshot, status]);
+    drop(client);
+    world.stop().await;
+    let hits = leaks(&world, &extra, &[E2E_SECRET.to_string(), b64]);
+    assert!(hits.is_empty(), "the secret reached the daemon: {hits:?}");
+    task.abort();
 }

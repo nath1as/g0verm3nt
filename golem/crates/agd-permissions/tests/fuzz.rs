@@ -232,6 +232,7 @@ fn random_op(rng: &mut Rng, fx: &Fx, paths: &[String]) -> EffectRequest {
                 sandbox: profile,
                 sandbox_opts: opts,
                 approval: Some(format!("apr-{}", rng.below(4))),
+                secrets: Vec::new(),
             }
         }
     }

@@ -135,12 +135,56 @@ impl Host {
             .await
     }
 
+    /// Executes `req` like [`Self::execute_planned`] (or [`Self::execute`] when `confinement` is
+    /// `None`), reporting the process-group id of an `Exec` through `on_spawned` right after
+    /// spawn. The local daemon's receipts need it to record `Planned { pgid }` before the
+    /// command finishes.
+    pub async fn execute_observed(
+        &self,
+        op_id: u64,
+        req: EffectRequest,
+        confinement: Option<(LocalConfinement, ConfineOptions)>,
+        on_spawned: &(dyn Fn(Option<u32>) + Send + Sync),
+    ) -> EffectResponse {
+        match confinement {
+            Some((mut conf, options)) => {
+                if conf.home.is_none() && !self.info.home.is_empty() {
+                    conf.home = Some(PathBuf::from(&self.info.home));
+                }
+                self.execute_inner_observed(op_id, req, Some(conf), options, Some(on_spawned))
+                    .await
+            }
+            None => {
+                self.execute_inner_observed(
+                    op_id,
+                    req,
+                    None,
+                    ConfineOptions::default(),
+                    Some(on_spawned),
+                )
+                .await
+            }
+        }
+    }
+
     async fn execute_inner(
         &self,
         op_id: u64,
         req: EffectRequest,
         confinement: Option<LocalConfinement>,
         confine_options: ConfineOptions,
+    ) -> EffectResponse {
+        self.execute_inner_observed(op_id, req, confinement, confine_options, None)
+            .await
+    }
+
+    async fn execute_inner_observed(
+        &self,
+        op_id: u64,
+        req: EffectRequest,
+        confinement: Option<LocalConfinement>,
+        confine_options: ConfineOptions,
+        on_spawned: Option<&(dyn Fn(Option<u32>) + Send + Sync)>,
     ) -> EffectResponse {
         match req {
             EffectRequest::FsStat { path } => blocking(move || fs::stat(Path::new(&path))).await,
@@ -201,6 +245,7 @@ impl Host {
                 sandbox,
                 sandbox_opts,
                 approval: _,
+                secrets: _,
             } => {
                 let Some((program, args)) = argv.split_first() else {
                     return EffectResponse::Error {
@@ -234,6 +279,7 @@ impl Host {
                     timeout: Duration::from_millis(timeout_ms),
                     max_output_bytes: usize::try_from(max_output_bytes).unwrap_or(usize::MAX),
                     stdin,
+                    secrets: Vec::new(),
                 };
 
                 let (tx, rx) = watch::channel(false);
@@ -243,7 +289,14 @@ impl Host {
                     .insert(op_id, tx);
                 let _guard = OpGuard { host: self, op_id };
 
-                match self.run(spec, Some(rx), |_| {}).await {
+                match self
+                    .run(spec, Some(rx), |pgid| {
+                        if let Some(observer) = on_spawned {
+                            observer(pgid);
+                        }
+                    })
+                    .await
+                {
                     Ok((out, _status)) => EffectResponse::Exec {
                         exit_code: out.exit_code,
                         stdout: FileContent::from_bytes(out.stdout),
