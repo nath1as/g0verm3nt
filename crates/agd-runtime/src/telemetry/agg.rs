@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 /// Caller-role label of the mind's own calls.
 pub const ROLE_MIND: &str = "mind";
+/// Caller-role label of subagent loops.
+pub const ROLE_SUBAGENT: &str = "subagent";
 
 /// A log-scale histogram of millisecond values: quarter-octave buckets, so a percentile is an
 /// upper bound within about 19 percent and never above the observed maximum.
@@ -101,9 +103,9 @@ pub struct CallRecord {
     #[serde(default)]
     pub turn_id: Option<u64>,
     pub model: String,
-    /// `mind`, `subagent`, `decider`, `infer`, `side_call`.
+    /// `mind`, `subagent`, `decider`, `infer`, `side_call`, `validation`.
     pub role: String,
-    /// `ok`, `context_overflow` or `error:<class>`.
+    /// `ok`, `context_overflow`, `timeout` or `error:<class>`.
     pub outcome: String,
     pub input: u64,
     pub cached_read: u64,
@@ -112,6 +114,10 @@ pub struct CallRecord {
     pub reasoning: u64,
     pub billed_usd: f64,
     pub pricing_known: bool,
+    /// Where the price behind `billed_usd` came from (`live catalogue <date>`, `built-in <date>`
+    /// or `default rate`); empty in records written before this field existed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub price_source: String,
     pub ttft_ms: Option<u64>,
     pub total_ms: u64,
     pub est_prompt_tokens: u64,
@@ -160,6 +166,9 @@ pub struct ToolRecord {
     pub verify_passed: Option<bool>,
     /// The same call was made earlier in this turn and its output had been elided.
     pub reread_after_elision: bool,
+    /// `subagent` for a tool call made by a subagent; empty for the mind's own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role: String,
 }
 
 /// One turn of the mind (a queued prompt, including its stop-hook retries and steers).
@@ -203,6 +212,9 @@ pub struct ModelAgg {
     pub output: u64,
     /// At least one call of this model was priced with a default rate.
     pub price_unknown: bool,
+    /// Price source of the latest call of this model that had one.
+    #[serde(default)]
+    pub price_source: String,
 }
 
 /// Everything a report is made of, as additive counters: raw records fold into it, roll-ups store
@@ -308,6 +320,9 @@ impl Agg {
         m.cache_write += c.cache_write;
         m.output += c.output;
         m.price_unknown |= !c.pricing_known;
+        if !c.price_source.is_empty() {
+            m.price_source = c.price_source.clone();
+        }
         if let Some(t) = c.ttft_ms {
             self.ttft.add(t);
         }
@@ -423,6 +438,9 @@ impl Agg {
             e.cache_write += v.cache_write;
             e.output += v.output;
             e.price_unknown |= v.price_unknown;
+            if !v.price_source.is_empty() {
+                e.price_source = v.price_source.clone();
+            }
         }
         for (k, v) in &o.rebases {
             *self.rebases.entry(k.clone()).or_default() += v;

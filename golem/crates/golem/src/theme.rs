@@ -189,8 +189,10 @@ impl Theme {
         let c = match mode {
             Mode::Insert => Color::Green,
             Mode::Normal => Color::Blue,
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => Color::Magenta,
+            Mode::Replace => Color::Red,
             Mode::Command => Color::Yellow,
-            Mode::Search => Color::Magenta,
+            Mode::Search => Color::Cyan,
             Mode::Secret => Color::Red,
         };
         let base = Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED);

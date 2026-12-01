@@ -613,7 +613,7 @@ fn hostile_server_text_never_reaches_the_terminal_as_control_characters() {
 // ---------------------------------------------------------------------- local prompts
 
 fn rig_with_pending_start() -> Rig {
-    let mut r = Rig::new();
+    let mut r = Rig::insert();
     r.app.apply_status(&status(true), r.now);
     r.keys("fix it");
     r.code(crossterm::event::KeyCode::Enter);
@@ -652,7 +652,7 @@ fn a_typed_prompt_shows_once_before_and_after_the_user_message_event() {
 
 #[test]
 fn pending_steers_and_follow_ups_show_dim_above_the_input_until_taken() {
-    let mut r = Rig::new();
+    let mut r = Rig::insert();
     r.app.apply_status(&status(false), r.now);
     r.keys("change course");
     r.code(crossterm::event::KeyCode::Enter);

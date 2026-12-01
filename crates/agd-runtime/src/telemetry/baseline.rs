@@ -17,7 +17,12 @@
 //!    afterwards, which understates the baseline when memory grows.
 //! 3. **Raw tool outputs, capped.** Every user message, assistant message and tool output stays
 //!    in an append-only transcript. A tool output counts at most [`TOOL_OUTPUT_CAP_CHARS`]
-//!    characters. Repeated reads are kept (nothing is deduplicated).
+//!    characters. Repeated reads are kept (nothing is deduplicated) and **counted in full**:
+//!    when the real system answers a file read with an "unchanged since last read" stub or a
+//!    folded view, the baseline's tool result is the whole requested file (still capped), as an
+//!    ordinary harness would have received it again ([`ASSUMPTION_REPEATED_READS`]). The engine
+//!    passes that size as `baseline_full`; the "tool output trimmed" figures keep describing
+//!    what really happened.
 //! 4. **Compaction** at [`LINEAR_COMPACTION_RATIO_PCT`] percent of the budget, with the
 //!    benchmark's constants (summary size, kept turns, summarisation output tokens). The budget
 //!    is the engine's configured budget, the real mind's own window.
@@ -27,6 +32,10 @@
 //!    exactly as it expires the real one. After a compaction the benchmark convention (200 ms
 //!    of simulated summarisation time) shifts the simulator's own clock by 200 ms; the shift
 //!    is negligible against the TTL.
+//!    **Prices and cache physics.** The baseline is priced with the same [`ModelPricing`] as the
+//!    real calls (the provider's live list prices when known), and its [`ProviderCacheSpec`]
+//!    takes its read and write multipliers from those prices, so a provider that writes its
+//!    cache for free (Synthetic) gives the baseline free cache writes too.
 //! 6. **Tokens from characters.** The baseline counts tokens as characters divided by the
 //!    calibrated characters-per-token ratio of the call's model ([`super::Calibration`]).
 //! 7. **Two baselines.** `linear_cached` (provider caching, the headline) and `linear_uncached`
@@ -72,6 +81,7 @@ pub const BASELINE_MAX_CHECKPOINTS: usize = 64;
 /// Shown with every estimated figure.
 pub const ASSUMPTION_SAME_STEPS: &str = "same steps and outputs";
 pub const ASSUMPTION_CAP: &str = "raw tool output capped at 30k chars";
+pub const ASSUMPTION_REPEATED_READS: &str = "repeated reads counted in full for the baseline";
 pub const ASSUMPTION_COMPACTION: &str = "compaction at 80%";
 pub const ASSUMPTION_CACHE: &str = "provider prompt cache with the real clock and TTL";
 pub const ASSUMPTION_TOKENS: &str = "baseline tokens from characters and the calibrated ratio";
@@ -84,6 +94,7 @@ pub fn assumptions() -> Vec<String> {
     [
         ASSUMPTION_SAME_STEPS,
         ASSUMPTION_CAP,
+        ASSUMPTION_REPEATED_READS,
         ASSUMPTION_COMPACTION,
         ASSUMPTION_CACHE,
         ASSUMPTION_TOKENS,
@@ -126,6 +137,8 @@ fn args_placeholder(chars: usize, seed: u64) -> Value {
 pub struct BaselineInput<'a> {
     pub model: &'a ModelId,
     pub pricing: ModelPricing,
+    /// Cache rules of the model, multipliers already taken from `pricing`.
+    pub spec: ProviderCacheSpec,
     pub tools: &'a [ToolDef],
     pub system: Sized,
     pub chars_per_token: f64,
@@ -231,8 +244,17 @@ impl LinearBaseline {
         }
     }
 
-    /// Append the raw output of a tool call (capped) to the step that made the call.
-    pub fn tool_result(&mut self, tool_call_id: &str, raw: Sized, is_error: bool) {
+    /// Append the output of a tool call (capped) to the step that made the call. `raw` is what
+    /// the real system produced; `baseline_full`, when given, is what an ordinary harness would
+    /// have received instead (the whole file for a residual or folded read) and replaces it.
+    pub fn tool_result(
+        &mut self,
+        tool_call_id: &str,
+        raw: Sized,
+        baseline_full: Option<Sized>,
+        is_error: bool,
+    ) {
+        let raw = baseline_full.unwrap_or(raw);
         let cap = self.tool_cap;
         let Some(last) = self.exchanges_mut().last_mut() else {
             return;
@@ -281,9 +303,8 @@ impl LinearBaseline {
         }
     }
 
-    fn fresh_sim(model: &ModelId, pricing: ModelPricing) -> PrefixCacheSimulator {
-        let mut sim =
-            PrefixCacheSimulator::with_spec(model.clone(), ProviderCacheSpec::for_model(model), pricing);
+    fn fresh_sim(model: &ModelId, spec: ProviderCacheSpec, pricing: ModelPricing) -> PrefixCacheSimulator {
+        let mut sim = PrefixCacheSimulator::with_spec(model.clone(), spec, pricing);
         sim.set_max_checkpoints(Some(BASELINE_MAX_CHECKPOINTS));
         sim
     }
@@ -303,7 +324,7 @@ impl LinearBaseline {
                 return None;
             }
             let mut h = LinearHarness::new(
-                Self::fresh_sim(input.model, input.pricing),
+                Self::fresh_sim(input.model, input.spec.clone(), input.pricing),
                 input.chars_per_token,
                 input.tools.to_vec(),
                 filler(input.system.chars, input.system.hash),
@@ -315,7 +336,7 @@ impl LinearBaseline {
         let h = self.harness.as_mut()?;
         if h.model != *input.model {
             // A different model has its own provider cache; the transcript carries over.
-            h.sim = Self::fresh_sim(input.model, input.pricing);
+            h.sim = Self::fresh_sim(input.model, input.spec.clone(), input.pricing);
             h.model = input.model.clone();
         }
         self.last_model = Some(input.model.clone());

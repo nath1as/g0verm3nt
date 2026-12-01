@@ -140,6 +140,9 @@ pub struct DaemonHostConfig {
     pub telemetry_store: Option<Arc<dyn TelemetryStore>>,
     /// Test hook: the clock telemetry uses (default: the system clock).
     pub telemetry_clock: Option<Arc<dyn Clock>>,
+    /// Fetch provider list prices in the background (`None`: yes, unless a router or transport
+    /// override is set, whose scripted answers a catalogue request would disturb).
+    pub price_refresh: Option<bool>,
 }
 
 impl fmt::Debug for DaemonHostConfig {
@@ -194,7 +197,14 @@ impl DaemonHostConfig {
             host_factory: None,
             telemetry_store: None,
             telemetry_clock: None,
+            price_refresh: None,
         }
+    }
+
+    /// Test hook: force the background price refresh on or off (see [`Self::price_refresh`]).
+    pub fn with_price_refresh(mut self, on: bool) -> Self {
+        self.price_refresh = Some(on);
+        self
     }
 
     /// Test hook: keep telemetry in `store` instead of the store's telemetry History.
@@ -1110,6 +1120,7 @@ impl DaemonControlHandler {
                     last_cache_hit_pct: snap.last_cache_hit_pct,
                     untrusted_sources: u32::try_from(untrusted_sources).unwrap_or(u32::MAX),
                     estimated: snap.estimated,
+                    split_estimated: snap.split_estimated,
                 })
             }
             IpcRequest::AgathoReport { window } => Ok(IpcResponse::AgathoReport {
@@ -2867,6 +2878,13 @@ impl DaemonHost {
         } else {
             Arc::new(agd_config.build_live_model_router_with_vault(&vault_keys))
         };
+        // Costs use the provider's list prices: the built-in Synthetic table until the last
+        // known or live ones (`pricing.json`, the catalogue) replace it.
+        router
+            .ledger()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .use_builtin_list_prices(true);
         // Telemetry: numbers only, in the daemon-owned History of the tenant's own store.
         let telemetry_store: Arc<dyn TelemetryStore> = match &cfg.telemetry_store {
             Some(s) => Arc::clone(s),
@@ -2888,14 +2906,27 @@ impl DaemonHost {
         router.set_observer(Arc::new(crate::telemetry::WeakCallObserver(Arc::downgrade(
             &telemetry,
         ))));
-        let providers = Arc::new(ProviderManager::new(
-            agd_config.clone(),
-            Arc::clone(&router),
-            redactor.clone(),
-            vault,
-            vault_unavailable,
-            vault_keys.clone(),
-        ));
+        let providers = Arc::new(
+            ProviderManager::new(
+                agd_config.clone(),
+                Arc::clone(&router),
+                redactor.clone(),
+                vault,
+                vault_unavailable,
+                vault_keys.clone(),
+            )
+            .with_prices_path(crate::prices::prices_path(
+                &cfg.vault_path.clone().unwrap_or_else(|| cfg.store_dir.join(VAULT_FILE)),
+            )),
+        );
+        // List prices of every provider with a key, in the background: never blocks start or a
+        // turn, refreshed with the catalogue cache and when a key is set.
+        if cfg
+            .price_refresh
+            .unwrap_or(cfg.router_override.is_none() && cfg.transport_override.is_none())
+        {
+            providers.spawn_price_refresh();
+        }
 
         let mut initial_model_alias = resolve_initial_model_alias(&router, &agd_config.default_model);
         for line in startup_warnings(
@@ -3010,7 +3041,14 @@ impl DaemonHost {
         .with_policy(policy_config.clone())
         .with_redactor(redactor.clone())
         .with_approval_handler(Arc::clone(&approval_broker) as Arc<dyn ApprovalHandler>)
-        .with_escalation_sink(escalation_sink);
+        .with_escalation_sink(escalation_sink)
+        .with_engine_config(TurnEngineConfig {
+            // Subagent loops report their calls and tool calls to telemetry (role `subagent`).
+            subagent_observer: crate::engine::ObserverSlot(Some(
+                Arc::clone(&telemetry) as Arc<dyn crate::telemetry::events::TurnObserver>
+            )),
+            ..TurnEngineConfig::default()
+        });
         if let Some(transport) = &cfg.transport_override {
             orch_suite = orch_suite.with_transport(Arc::clone(transport));
         }

@@ -64,8 +64,10 @@ pub fn render_context(
     last_cache_hit_pct: Option<f64>,
     untrusted_sources: u32,
     estimated: bool,
+    split_estimated: bool,
 ) -> String {
     let tilde = if estimated { "~" } else { "" };
+    let part_tilde = if split_estimated { "~" } else { "" };
     let pct = if budget_tokens > 0 {
         (used_tokens as f64 * 100.0 / budget_tokens as f64).round() as u64
     } else {
@@ -88,7 +90,7 @@ pub fn render_context(
         "░".repeat(width - filled)
     ));
     for p in parts {
-        out.push_str(&format!("   {:<24} {tilde}{}\n", p.label, fmt_tokens(p.tokens)));
+        out.push_str(&format!("   {:<24} {part_tilde}{}\n", p.label, fmt_tokens(p.tokens)));
     }
     let rebuilt = match last_rebase {
         Some(r) => format!(
@@ -109,6 +111,19 @@ pub fn render_context(
         out.push_str(&format!(" untrusted content: {untrusted_sources} source(s)\n"));
     }
     out
+}
+
+/// A saving in percent (positive = cheaper than the baseline, as on the wire) in words:
+/// `64% less`, `28% more`, `the same` when exactly equal, `<1% less` or `<1% more` when a
+/// difference rounds to nothing.
+pub fn saving_words(percent_saved: f64) -> String {
+    if percent_saved == 0.0 || percent_saved.is_nan() {
+        return "the same".to_string();
+    }
+    let rounded = percent_saved.abs().round() as u64;
+    let amount = if rounded == 0 { "<1%".to_string() } else { format!("{rounded}%") };
+    let direction = if percent_saved > 0.0 { "less" } else { "more" };
+    format!("{amount} {direction}")
 }
 
 fn ratio(n: u64, of: u64) -> String {
@@ -148,13 +163,16 @@ pub fn render_agatho(r: &AgathoReport) -> String {
     );
 
     let c = &r.cost;
-    let cost_col = vec![
+    let mut cost_col = vec![
         "COST".to_string(),
         format!("  billed            {}", fmt_usd(c.billed_usd)),
         format!("  input             {} tokens", fmt_tokens(c.input_tokens)),
         format!("  cached read       {} tokens", fmt_tokens(c.cached_read_tokens)),
         format!("  output            {} tokens", fmt_tokens(c.output_tokens)),
     ];
+    if let Some(source) = &c.price_source {
+        cost_col.push(format!("  prices            {source}"));
+    }
     let k = &r.cache;
     let triggers = if k.rebases_by_trigger.is_empty() {
         String::new()
@@ -189,14 +207,21 @@ pub fn render_agatho(r: &AgathoReport) -> String {
             FigureKind::Verified => "verified ",
         };
         let detail = if f.unit == "usd" {
-            format!("   ({} vs {})", fmt_usd(f.actual), fmt_usd(f.baseline))
+            format!("  ({} vs {})", fmt_usd(f.actual), fmt_usd(f.baseline))
         } else {
             String::new()
         };
+        let words = saving_words(f.percent);
+        let than = if words == "the same" {
+            ""
+        } else if f.name.ends_with("vs_uncached") {
+            " than an uncached append-only harness"
+        } else {
+            " than an append-only harness"
+        };
         out.push_str(&format!(
-            "  {:<17} {kind}{:+.0}%{detail}\n",
+            "  {:<17} {kind}{words}{than}{detail}\n",
             f.name.replace('_', " "),
-            -f.percent
         ));
     }
     out.push_str(&format!("  based on {} call(s)", s.calls));
@@ -247,9 +272,13 @@ pub fn render_agatho(r: &AgathoReport) -> String {
             "VERIFIED".to_string(),
             format!("  {} · {} · {} tasks", v.date, v.model, v.tasks),
             format!(
-                "  cost {:+.0}% [{:+.0}, {:+.0}] · solve {:+.1} pts [{:+.1}, {:+.1}]",
-                -v.cost_saving_pct, -v.cost_saving_ci[1], -v.cost_saving_ci[0], v.solve_diff_pts,
-                v.solve_diff_ci[0], v.solve_diff_ci[1]
+                "  cost {} [{}, {}] · solve {:+.1} pts [{:+.1}, {:+.1}]",
+                saving_words(v.cost_saving_pct),
+                saving_words(v.cost_saving_ci[0]),
+                saving_words(v.cost_saving_ci[1]),
+                v.solve_diff_pts,
+                v.solve_diff_ci[0],
+                v.solve_diff_ci[1]
             ),
             format!(
                 "  claim {}",
@@ -309,14 +338,97 @@ mod tests {
             Some(71.0),
             0,
             false,
+            true,
         );
         assert!(text.starts_with(" context · 41% of 128k tokens\n"), "{text}");
-        assert!(text.contains("   instructions             6.2k\n"), "{text}");
-        assert!(text.contains("   files and tool results   12.4k\n"), "{text}");
+        // The total is provider-reported (no `~`), the split is estimated (`~` on each part).
+        assert!(text.contains("   instructions             ~6.2k\n"), "{text}");
+        assert!(text.contains("   files and tool results   ~12.4k\n"), "{text}");
         assert!(text.contains("last rebuilt 14m 00s ago (cache expired) · cache hit 71% on the last call"));
         assert!(text.ends_with(" untrusted content: none\n"));
-        let est = render_context(128_000, 52_800, &parts, None, None, 2, true);
+        let est = render_context(128_000, 52_800, &parts, None, None, 2, true, true);
         assert!(est.contains("~41%"));
+        let exact = render_context(128_000, 52_800, &parts, None, None, 0, false, false);
+        assert!(exact.contains("   instructions             6.2k\n") && !exact.contains('~'), "{exact}");
         assert!(est.contains("untrusted content: 2 source(s)"));
+    }
+
+    #[test]
+    fn savings_are_worded_not_signed() {
+        for (percent, words) in [
+            (64.0, "64% less"),
+            (-28.0, "28% more"),
+            (0.0, "the same"),
+            (0.3, "<1% less"),
+            (-0.4, "<1% more"),
+            (99.6, "100% less"),
+            (-27.6, "28% more"),
+        ] {
+            assert_eq!(saving_words(percent), words, "{percent}");
+        }
+    }
+
+    fn report_with(figs: &[(&str, f64, f64, f64, &str)]) -> AgathoReport {
+        let mut r: AgathoReport = serde_json::from_value(serde_json::json!({
+            "window": "day", "generated_ms": 0, "calls": 3, "turns": 1,
+            "cost": {"billed_usd": 0.0, "input_tokens": 0, "cached_read_tokens": 0, "cache_write_tokens": 0,
+                     "output_tokens": 0, "reasoning_tokens": 0, "pricing_known": true, "by_role": []},
+            "cache": {"rebases": 0, "rebases_by_trigger": []},
+            "context": {"tool_output_raw_chars": 0, "tool_output_kept_chars": 0, "elided_outputs": 0,
+                        "rereads_after_elision": 0, "overflow_recoveries": 0, "avg_prompt_tokens": 0},
+            "savings": {"figures": [], "actual_mind_usd": 0.0, "excluded_calls": 0, "excluded_usd": 0.0,
+                        "calls": 3, "turns": 1, "small_sample": true, "assumptions": []},
+            "quality": {"turns": 1, "turns_completed": 1, "turns_blocked": 0, "turns_failed": 0, "turns_overflowed": 0,
+                        "tool_calls": 0, "tool_errors": 0, "tools": [], "edits_attempted": 0, "edits_applied": 0,
+                        "edit_drift": 0, "edit_hashline_mismatch": 0, "verify_runs": 0, "verify_passed": 0,
+                        "stop_blocked_retries": 0, "steers": 0, "approvals_asked": 0, "approvals_denied": 0,
+                        "interventions": 0, "overflow_recoveries": 0},
+            "latency": {}, "per_model": [], "notes": []
+        }))
+        .unwrap();
+        r.savings.figures = figs
+            .iter()
+            .map(|(name, percent, actual, baseline, unit)| agd_proto::SavingFigure {
+                name: (*name).into(),
+                kind: FigureKind::Estimated,
+                percent: *percent,
+                actual: *actual,
+                baseline: *baseline,
+                unit: (*unit).into(),
+            })
+            .collect();
+        r
+    }
+
+    #[test]
+    fn the_cost_block_names_the_price_source_when_the_report_has_one() {
+        let mut r = report_with(&[]);
+        assert!(!render_agatho(&r).contains("prices  "));
+        r.cost.price_source = Some("live catalogue 2026-12-01".into());
+        assert!(render_agatho(&r).contains("  prices            live catalogue 2026-12-01"));
+    }
+
+    #[test]
+    fn the_savings_lines_use_words_in_text_output() {
+        let more = render_agatho(&report_with(&[
+            ("cost", -30.30, 0.0043, 0.0033, "usd"),
+            ("input_tokens", -12.0, 1120.0, 1000.0, "tokens"),
+        ]));
+        assert!(
+            more.contains("  cost              est. 30% more than an append-only harness  ($0.0043 vs $0.0033)\n"),
+            "{more}"
+        );
+        assert!(more.contains("  input tokens      est. 12% more than an append-only harness\n"), "{more}");
+        let less = render_agatho(&report_with(&[
+            ("cost", 64.0, 0.0012, 0.0033, "usd"),
+            ("cost_vs_uncached", 80.0, 0.0012, 0.006, "usd"),
+            ("input_tokens", 0.0, 1000.0, 1000.0, "tokens"),
+        ]));
+        assert!(less.contains("  cost              est. 64% less than an append-only harness  ($0.0012 vs $0.0033)\n"), "{less}");
+        assert!(less.contains("  cost vs uncached  est. 80% less than an uncached append-only harness"), "{less}");
+        assert!(less.contains("  input tokens      est. the same\n"), "{less}");
+        for text in [&more, &less] {
+            assert!(!text.contains("+") && !text.contains("−") && !text.contains("-6"), "{text}");
+        }
     }
 }

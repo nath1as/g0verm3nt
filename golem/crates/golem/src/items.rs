@@ -10,7 +10,8 @@ use agd_proto::{
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use crate::markdown::{render_markdown, text_width, wrap_plain, wrap_spans};
+use crate::markdown::{render_markdown, text_width, wrap_plain, wrap_spans_marked};
+use crate::rowmark::{self, Mark};
 use crate::theme::Theme;
 
 /// Longest local-output block shown without unfolding.
@@ -75,29 +76,32 @@ pub fn compact_args(preview: &str) -> String {
 }
 
 fn margin() -> Span<'static> {
-    Span::raw(" ")
+    rowmark::gutter(Span::raw(" "))
+}
+
+type Row = (Vec<Span<'static>>, Mark);
+
+/// Wrap one paragraph of spans; the first row stands for itself, the rest continue it.
+fn wrapped(spans: &[Span<'static>], width: usize) -> Vec<Row> {
+    wrap_spans_marked(spans, width)
 }
 
 /// `first` before the first line of `body` and `rest_indent` columns of space before the rest.
-fn prefixed(
-    first: Vec<Span<'static>>,
-    body: Vec<Vec<Span<'static>>>,
-    indent: usize,
-) -> Vec<Line<'static>> {
+fn prefixed(first: Vec<Span<'static>>, body: Vec<Row>, indent: usize) -> Vec<Line<'static>> {
     let mut out = Vec::new();
-    for (i, spans) in body.into_iter().enumerate() {
+    for (i, (spans, mark)) in body.into_iter().enumerate() {
         let mut line = vec![margin()];
         if i == 0 {
-            line.extend(first.iter().cloned());
+            line.extend(first.iter().cloned().map(rowmark::gutter));
         } else {
-            line.push(Span::raw(" ".repeat(indent)));
+            line.push(rowmark::gutter(Span::raw(" ".repeat(indent))));
         }
         line.extend(spans);
-        out.push(Line::from(line));
+        out.push(rowmark::marked(Line::from(line), mark));
     }
     if out.is_empty() {
         let mut line = vec![margin()];
-        line.extend(first);
+        line.extend(first.into_iter().map(rowmark::gutter));
         out.push(Line::from(line));
     }
     out
@@ -134,7 +138,7 @@ pub fn user_lines(
     };
     let indent = text_width(&glyph);
     let avail = width.saturating_sub(indent + 2).max(4);
-    let mut body: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut body: Vec<Row> = Vec::new();
     for (i, para) in rest.split('\n').enumerate() {
         let mut spans = Vec::new();
         if i == 0
@@ -143,7 +147,7 @@ pub fn user_lines(
             spans.push(Span::styled(tag.clone(), theme.dim()));
         }
         spans.push(Span::styled(para.to_string(), theme.bold()));
-        body.extend(wrap_spans(&spans, avail));
+        body.extend(wrapped(&spans, avail));
     }
     let first = vec![Span::styled(glyph, theme.bold())];
     prefixed(first, body, indent)
@@ -189,9 +193,9 @@ pub fn notice_lines(
         theme.dim()
     };
     let avail = width.saturating_sub(4).max(4);
-    let body: Vec<Vec<Span<'static>>> = text
+    let body: Vec<Row> = text
         .split('\n')
-        .flat_map(|p| wrap_spans(&[Span::styled(p.to_string(), style)], avail))
+        .flat_map(|p| wrapped(&[Span::styled(p.to_string(), style)], avail))
         .collect();
     prefixed(vec![Span::styled(format!("{glyph} "), gstyle)], body, 2)
 }
@@ -216,7 +220,7 @@ pub fn tool_lines(
     let mut lines;
     if expanded {
         let full = format!("{name}({args})");
-        let head = wrap_spans(&[Span::styled(full, theme.bold())], avail);
+        let head = wrapped(&[Span::styled(full, theme.bold())], avail);
         lines = prefixed(vec![bullet], head, 2);
     } else {
         let room = avail.saturating_sub(text_width(&name) + 2);
@@ -225,15 +229,15 @@ pub fn tool_lines(
             Span::styled(name, theme.bold()),
             Span::styled(format!("({shown})"), theme.dim()),
         ];
-        lines = prefixed(vec![bullet], vec![spans], 2);
+        lines = prefixed(vec![bullet], vec![(spans, Mark::Plain)], 2);
     }
     if let Some(summary) = summary.map(scrub).filter(|s| !s.trim().is_empty()) {
         let gl = format!("{} ", theme.glyphs.result);
         let room = width.saturating_sub(7).max(4);
-        let body: Vec<Vec<Span<'static>>> = if expanded {
+        let body: Vec<Row> = if expanded {
             summary
                 .split('\n')
-                .flat_map(|p| wrap_spans(&[Span::styled(p.to_string(), theme.dim())], room))
+                .flat_map(|p| wrapped(&[Span::styled(p.to_string(), theme.dim())], room))
                 .collect()
         } else {
             let one = summary.lines().next().unwrap_or("");
@@ -243,17 +247,17 @@ pub fn tool_lines(
             } else {
                 one.to_string()
             };
-            vec![vec![Span::styled(shown, theme.dim())]]
+            vec![(vec![Span::styled(shown, theme.dim())], Mark::Plain)]
         };
-        for (i, spans) in body.into_iter().enumerate() {
-            let mut line = vec![margin(), Span::raw("  ")];
+        for (i, (spans, mark)) in body.into_iter().enumerate() {
+            let mut line = vec![margin(), rowmark::gutter(Span::raw("  "))];
             if i == 0 {
-                line.push(Span::styled(gl.clone(), theme.dim()));
+                line.push(rowmark::gutter(Span::styled(gl.clone(), theme.dim())));
             } else {
-                line.push(Span::raw("  "));
+                line.push(rowmark::gutter(Span::raw("  ")));
             }
             line.extend(spans);
-            lines.push(Line::from(line));
+            lines.push(rowmark::marked(Line::from(line), mark));
         }
     }
     lines
@@ -280,16 +284,16 @@ pub fn reasoning_lines(
             format!("{} ", theme.glyphs.reason),
             theme.dim(),
         )],
-        vec![head],
+        vec![(head, Mark::Plain)],
         2,
     );
     if expanded {
         let avail = width.saturating_sub(4).max(4);
         for para in scrub(text).split('\n') {
-            for spans in wrap_spans(&[Span::styled(para.to_string(), style)], avail) {
-                let mut line = vec![margin(), Span::raw("   ")];
+            for (spans, mark) in wrapped(&[Span::styled(para.to_string(), style)], avail) {
+                let mut line = vec![margin(), rowmark::gutter(Span::raw("   "))];
                 line.extend(spans);
-                lines.push(Line::from(line));
+                lines.push(rowmark::marked(Line::from(line), mark));
             }
         }
     }
@@ -299,7 +303,13 @@ pub fn reasoning_lines(
 pub fn assistant_lines(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     let avail = width.saturating_sub(4).max(8);
     let md = render_markdown(&scrub(text), avail, theme);
-    let body: Vec<Vec<Span<'static>>> = md.into_iter().map(|l| l.spans).collect();
+    let body: Vec<Row> = md
+        .into_iter()
+        .map(|l| {
+            let mark = rowmark::mark_of(&l);
+            (l.spans, mark)
+        })
+        .collect();
     prefixed(
         vec![Span::raw(format!("{} ", theme.glyphs.bullet))],
         body,
@@ -314,7 +324,9 @@ pub fn local_lines(
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let avail = width.saturating_sub(4).max(4);
-    let bar = |theme: &Theme| Span::styled(format!("{} ", theme.glyphs.bar), theme.dim());
+    let bar = |theme: &Theme| {
+        rowmark::gutter(Span::styled(format!("{} ", theme.glyphs.bar), theme.dim()))
+    };
     let mut out = Vec::new();
     let shown = if expanded {
         lines.len()
@@ -325,15 +337,14 @@ pub fn local_lines(
         let l = scrub(l);
         let pad = l.chars().take_while(|c| *c == ' ').count();
         let body = l.trim_start();
-        let wrapped = wrap_spans(
+        let rows = wrapped(
             &[Span::raw(body.to_string())],
             avail.saturating_sub(pad).max(4),
         );
-        for (i, spans) in wrapped.into_iter().enumerate() {
-            let _ = i;
+        for (spans, mark) in rows {
             let mut line = vec![margin(), bar(theme), Span::raw(" ".repeat(pad))];
             line.extend(spans);
-            out.push(Line::from(line));
+            out.push(rowmark::marked(Line::from(line), mark));
         }
     }
     if shown < lines.len() {
@@ -477,7 +488,7 @@ pub fn live_reasoning_lines(text: &str, width: usize, theme: &Theme) -> Vec<Line
             format!("{} ", theme.glyphs.reason),
             theme.running(),
         )],
-        vec![head],
+        vec![(head, Mark::Plain)],
         2,
     );
     let avail = width.saturating_sub(5).max(4);
@@ -489,7 +500,7 @@ pub fn live_reasoning_lines(text: &str, width: usize, theme: &Theme) -> Vec<Line
         .collect();
     let skip = wrapped.len().saturating_sub(3);
     for spans in wrapped.into_iter().skip(skip) {
-        let mut line = vec![margin(), Span::raw("   ")];
+        let mut line = vec![margin(), rowmark::gutter(Span::raw("   "))];
         line.extend(spans);
         lines.push(Line::from(line));
     }

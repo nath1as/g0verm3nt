@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use futures::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::types::{HttpMethod, HttpRequest, HttpTransport, ProviderError};
@@ -128,10 +129,83 @@ fn usable_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 200 && !id.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+/// List prices of one catalogue entry, in USD per million tokens. `cache_read` and
+/// `cache_write` are `None` when the entry does not list them.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CataloguePrice {
+    pub input: f64,
+    pub output: f64,
+    #[serde(default)]
+    pub cache_read: Option<f64>,
+    #[serde(default)]
+    pub cache_write: Option<f64>,
+}
+
+/// One model of a catalogue: its id and what the listing says about price and window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatalogueModel {
+    pub id: String,
+    #[serde(default)]
+    pub price: Option<CataloguePrice>,
+    #[serde(default)]
+    pub context_length: Option<u64>,
+}
+
+/// A USD-per-token amount as a provider prints it: `"$0.0000001"`, `"0.0000005"`, `"0"` or a
+/// bare number. `None` for anything else, a negative amount (OpenRouter's `-1` means "varies")
+/// or a non-finite one.
+fn per_token_usd(v: &Value) -> Option<f64> {
+    let x = match v {
+        Value::Number(n) => n.as_f64()?,
+        Value::String(s) => s.trim().trim_start_matches('$').trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    (x.is_finite() && x >= 0.0).then_some(x)
+}
+
+/// USD per token to USD per million tokens, without float noise (`0.0000001` is `0.1`).
+fn per_mtok(per_token: f64) -> f64 {
+    (per_token * 1e6 * 1e9).round() / 1e9
+}
+
+/// The `pricing` object of an OpenRouter-style catalogue entry. Needs `prompt` and `completion`;
+/// the cache fields are optional (`input_cache_reads`/`input_cache_read`, and the same for
+/// writes).
+fn parse_price(item: &Value) -> Option<CataloguePrice> {
+    let p = item.get("pricing")?.as_object()?;
+    let input = per_token_usd(p.get("prompt")?)?;
+    let output = per_token_usd(p.get("completion")?)?;
+    let field = |names: [&str; 2]| names.iter().find_map(|n| p.get(*n)).and_then(per_token_usd);
+    Some(CataloguePrice {
+        input: per_mtok(input),
+        output: per_mtok(output),
+        cache_read: field(["input_cache_reads", "input_cache_read"]).map(per_mtok),
+        cache_write: field(["input_cache_writes", "input_cache_write"]).map(per_mtok),
+    })
+}
+
+fn parse_context_length(item: &Value) -> Option<u64> {
+    let v = item.get("context_length").or_else(|| item.get("context_window"))?;
+    let n = match v {
+        Value::Number(n) => n.as_u64().or_else(|| n.as_f64().filter(|f| *f >= 1.0).map(|f| f as u64))?,
+        Value::String(s) => s.trim().parse::<u64>().ok()?,
+        _ => return None,
+    };
+    (n > 0).then_some(n)
+}
+
 /// Model ids from a catalogue answer, or `None` when the body is not a usable listing.
 pub fn parse_catalogue(kind: CatalogueKind, body: &[u8]) -> Option<Vec<String>> {
+    parse_catalogue_models(kind, body).map(|m| m.into_iter().map(|e| e.id).collect())
+}
+
+/// Models of a catalogue answer with their list prices and context lengths when the listing
+/// carries them (the OpenRouter-style `pricing` and `context_length` of a `data[]` entry, which
+/// Synthetic uses). `None` when the body is not a usable listing. Only numbers are kept from an
+/// entry; nothing else of the body survives.
+pub fn parse_catalogue_models(kind: CatalogueKind, body: &[u8]) -> Option<Vec<CatalogueModel>> {
     let value: Value = serde_json::from_slice(body).ok()?;
-    let mut ids: Vec<String> = Vec::new();
+    let mut ids: Vec<CatalogueModel> = Vec::new();
     match kind {
         CatalogueKind::Anthropic | CatalogueKind::OpenAi | CatalogueKind::Synthetic => {
             for item in value.get("data")?.as_array()? {
@@ -146,7 +220,11 @@ pub fn parse_catalogue(kind: CatalogueKind, body: &[u8]) -> Option<Vec<String>> 
                     }
                 }
                 if usable_id(id) {
-                    ids.push(id.to_string());
+                    ids.push(CatalogueModel {
+                        id: id.to_string(),
+                        price: parse_price(item),
+                        context_length: parse_context_length(item),
+                    });
                 }
             }
         }
@@ -163,24 +241,31 @@ pub fn parse_catalogue(kind: CatalogueKind, body: &[u8]) -> Option<Vec<String>> 
                 let name = name.trim();
                 let name = name.strip_prefix("models/").unwrap_or(name);
                 if usable_id(name) {
-                    ids.push(name.to_string());
+                    ids.push(CatalogueModel {
+                        id: name.to_string(),
+                        price: None,
+                        context_length: item
+                            .get("inputTokenLimit")
+                            .and_then(Value::as_u64)
+                            .filter(|n| *n > 0),
+                    });
                 }
             }
         }
     }
     let mut seen = std::collections::HashSet::new();
-    ids.retain(|id| seen.insert(id.clone()));
+    ids.retain(|m| seen.insert(m.id.clone()));
     ids.truncate(MAX_IDS);
     if ids.is_empty() { None } else { Some(ids) }
 }
 
-/// Run `req` and parse the answer. Bounded by `timeout`; every failure is a [`CatalogueError`].
+/// Run `req` and parse the answer (ids, and prices where the listing has them). Bounded by `timeout`; every failure is a [`CatalogueError`].
 pub async fn fetch_catalogue(
     transport: &dyn HttpTransport,
     kind: CatalogueKind,
     req: HttpRequest,
     timeout: Duration,
-) -> Result<Vec<String>, CatalogueError> {
+) -> Result<Vec<CatalogueModel>, CatalogueError> {
     let work = async {
         let mut stream = transport.post_stream(req).await.map_err(|e| match e {
             ProviderError::HttpStatus { status, .. } => CatalogueError::Status(status),
@@ -197,7 +282,7 @@ pub async fn fetch_catalogue(
             }
             body.extend_from_slice(&chunk);
         }
-        parse_catalogue(kind, &body).ok_or(CatalogueError::Unparseable)
+        parse_catalogue_models(kind, &body).ok_or(CatalogueError::Unparseable)
     };
     tokio::time::timeout(timeout, work).await.map_err(|_| CatalogueError::Timeout)?
 }
@@ -252,5 +337,40 @@ mod tests {
         assert!(parse_catalogue(Synthetic, b"<html>").is_none());
         assert!(parse_catalogue(Synthetic, br#"{"data":[]}"#).is_none());
         assert!(parse_catalogue(Gemini, br#"{"data":[{"id":"x"}]}"#).is_none());
+    }
+
+    #[test]
+    fn synthetic_pricing_and_context_length_are_parsed_leniently() {
+        let body = br#"{"data":[
+          {"id":"syn:small:text","context_length":196608,"pricing":{"prompt":"$0.0000001","completion":"$0.0000005","input_cache_reads":"$0.00000002","input_cache_writes":"0","image":"0","request":"0"}},
+          {"id":"hf:zai-org/GLM-5.3","context_length":"131072","pricing":{"prompt":"0.0000014","completion":"0.0000044","input_cache_reads":"0.00000026","input_cache_writes":0}},
+          {"id":"no-cache-fields","pricing":{"prompt":"$0.000001","completion":"$0.000002"}},
+          {"id":"varies","pricing":{"prompt":"-1","completion":"-1"}},
+          {"id":"half","pricing":{"prompt":"$0.000001"}},
+          {"id":"junk","pricing":{"prompt":"free","completion":"$x"},"context_length":"lots"},
+          {"id":"bare"}
+        ]}"#;
+        let m = parse_catalogue_models(CatalogueKind::Synthetic, body).unwrap();
+        let by = |id: &str| m.iter().find(|e| e.id == id).unwrap();
+        let small = by("syn:small:text");
+        assert_eq!(small.context_length, Some(196_608));
+        assert_eq!(
+            small.price,
+            Some(CataloguePrice { input: 0.1, output: 0.5, cache_read: Some(0.02), cache_write: Some(0.0) })
+        );
+        let glm = by("hf:zai-org/GLM-5.3");
+        assert_eq!(glm.context_length, Some(131_072));
+        assert_eq!(glm.price.unwrap().input, 1.4);
+        assert_eq!(glm.price.unwrap().output, 4.4);
+        assert_eq!(glm.price.unwrap().cache_read, Some(0.26));
+        assert_eq!(glm.price.unwrap().cache_write, Some(0.0));
+        let nc = by("no-cache-fields").price.unwrap();
+        assert_eq!((nc.input, nc.output, nc.cache_read, nc.cache_write), (1.0, 2.0, None, None));
+        for id in ["varies", "half", "junk", "bare"] {
+            assert_eq!(by(id).price, None, "{id}");
+        }
+        assert_eq!(by("junk").context_length, None);
+        // Ids alone still parse the same way.
+        assert_eq!(parse_catalogue(CatalogueKind::Synthetic, body).unwrap().len(), 7);
     }
 }

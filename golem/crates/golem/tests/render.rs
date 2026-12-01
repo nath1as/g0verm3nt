@@ -155,7 +155,7 @@ fn welcome_block_on_an_empty_transcript_at_both_sizes() {
             "local socket",
             "syn:small:text",
             "~/Code/proj",
-            "? for shortcuts",
+            "g? for shortcuts",
         ] {
             assert!(s.contains(needle), "{w}x{h}: {needle}\n{s}");
         }
@@ -249,7 +249,7 @@ fn activity_line_says_what_is_happening() {
 #[test]
 fn command_menu_lists_commands_with_summaries_and_marks_the_selection() {
     for (w, h) in SIZES {
-        let mut r = Rig::new();
+        let mut r = Rig::insert();
         r.keys("/");
         let s = r.screen(w, h);
         for needle in ["/approve", "/deny", "/model", "Set active model for turns"] {
@@ -265,7 +265,7 @@ fn command_menu_lists_commands_with_summaries_and_marks_the_selection() {
 
 #[test]
 fn the_menu_hides_commands_the_daemon_lacks() {
-    let mut r = Rig::new();
+    let mut r = Rig::insert();
     r.app.set_capabilities(vec!["subscribe".into()]);
     r.keys("/");
     let s = r.screen(100, 30);
@@ -289,7 +289,7 @@ fn approval_box_at_both_sizes() {
             can_always: true,
             guard: true,
         });
-        r.esc();
+        r.keys("ga");
         r.advance(500);
         let s = r.screen(w, h);
         for needle in [
@@ -311,7 +311,7 @@ fn approval_box_at_both_sizes() {
 #[test]
 fn secret_entry_shows_only_bullets_and_the_secret_mode_block() {
     for (w, h) in SIZES {
-        let mut r = Rig::new();
+        let mut r = Rig::insert();
         r.keys("/login synthetic");
         r.code(KeyCode::Enter);
         r.keys("hunter2-very-secret");
@@ -331,7 +331,7 @@ fn status_line_in_each_mode_and_its_segments() {
     let last = |s: &str| s.lines().rev().nth(1).unwrap().to_string();
     let line = last(&r.screen(100, 30));
     for needle in [
-        "INSERT",
+        "NORMAL",
         "syn:small:text",
         "~/Code/proj",
         "63% cached",
@@ -358,7 +358,7 @@ fn status_line_in_each_mode_and_its_segments() {
     r.app.notice = None;
     let narrow = last(&r.screen(40, 24));
     assert!(
-        narrow.contains("INSERT") && narrow.contains("● local"),
+        narrow.contains("NORMAL") && narrow.contains("● local"),
         "{narrow}"
     );
     assert!(unicode_width::UnicodeWidthStr::width(narrow.as_str()) <= 40);
@@ -370,14 +370,31 @@ fn message_line_hints_follow_the_mode_and_errors_are_red_and_expire() {
     let last = |s: &str| s.lines().last().unwrap().to_string();
     assert_eq!(
         last(&r.screen(100, 30)).trim(),
+        "j/k move · w/b words · v visual · y yank · / search · : command · i insert · g? help",
+        "golem starts in NORMAL mode"
+    );
+    r.keys("i");
+    assert_eq!(
+        last(&r.screen(100, 30)).trim(),
         "? shortcuts · / commands · esc normal mode"
     );
     r.esc();
-    assert!(last(&r.screen(100, 30)).contains("j/k scroll"));
+    assert!(last(&r.screen(100, 30)).contains("j/k move"));
+    r.keys("v");
+    assert!(
+        last(&r.screen(100, 30)).contains("y yank"),
+        "VISUAL has its own hint"
+    );
+    r.esc();
+    r.keys("R");
     r.keys(":nope");
     r.code(KeyCode::Enter);
     let s = r.screen(100, 30);
-    assert!(last(&s).contains("unknown command: /nope"));
+    assert!(
+        last(&s).contains("E492: not an editor command: nope"),
+        "{}",
+        last(&s)
+    );
     // The error is drawn in red.
     r.app.now = r.now;
     let theme = Theme::new(true, true);
@@ -387,18 +404,18 @@ fn message_line_hints_follow_the_mode_and_errors_are_red_and_expire() {
     assert_eq!(cell.fg, Color::Red);
     // Cleared by the next key.
     r.keys("j");
-    assert!(!last(&r.screen(100, 30)).contains("unknown command"));
+    assert!(!last(&r.screen(100, 30)).contains("E492"));
     // Or after five seconds.
     r.keys(":nope");
     r.code(KeyCode::Enter);
     r.advance(5_001);
     r.app.tick(r.now);
-    assert!(!last(&r.screen(100, 30)).contains("unknown command"));
+    assert!(!last(&r.screen(100, 30)).contains("E492"));
 }
 
 #[test]
 fn input_box_grows_to_eight_lines_then_scrolls_and_pastes_keep_newlines() {
-    let mut r = Rig::new();
+    let mut r = Rig::insert();
     r.app.on_paste("l1\nl2\nl3", r.now);
     let s = r.screen(80, 24);
     let boxed: Vec<&str> = s.lines().filter(|l| l.starts_with('│')).collect();
@@ -412,7 +429,7 @@ fn input_box_grows_to_eight_lines_then_scrolls_and_pastes_keep_newlines() {
         "scrolled to the cursor:\n{s}"
     );
     // A long line wraps instead of growing sideways.
-    let mut r = Rig::new();
+    let mut r = Rig::insert();
     r.keys(&"word ".repeat(40));
     let s = r.screen(60, 24);
     assert!(s.lines().filter(|l| l.starts_with('│')).count() >= 3, "{s}");
@@ -420,7 +437,7 @@ fn input_box_grows_to_eight_lines_then_scrolls_and_pastes_keep_newlines() {
 
 #[test]
 fn the_cursor_sits_in_the_prompt_and_on_the_command_line() {
-    let mut r = Rig::new();
+    let mut r = Rig::insert();
     r.keys("abc");
     let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
     r.app.now = r.now;
@@ -448,7 +465,7 @@ fn narrow_and_tiny_terminals_never_panic() {
             let _ = r.screen(w, h);
             full_conversation(&mut r);
             let _ = r.screen(w, h);
-            r.keys("/mo");
+            r.keys("i/mo");
             let _ = r.screen(w, h);
             r.esc();
             r.app.push_approval(Approval {
@@ -460,10 +477,10 @@ fn narrow_and_tiny_terminals_never_panic() {
                 can_always: true,
                 guard: true,
             });
-            r.keys("?");
+            r.keys("g?");
             let _ = r.screen(w, h);
             r.keys("q");
-            r.keys("/login synthetic");
+            r.keys("i/login synthetic");
             r.code(KeyCode::Enter);
             r.keys("zzzzzzzzzzzzzzzzzzzzzzzzzzzz");
             let _ = r.screen(w, h);
@@ -634,7 +651,7 @@ fn ctrl_l_clears_the_view_new_output_starts_at_the_top_and_history_is_still_ther
     let mut r = cleared_rig();
     let before = r.screen(100, 30);
     assert!(before.contains("old answer 3"));
-    r.keys("draft");
+    r.keys("idraft");
     let items_before = r.app.transcript.entries.len();
     let acts = r.press(ctrl('l'));
     assert!(acts.is_empty(), "no request for the daemon");
@@ -656,8 +673,11 @@ fn ctrl_l_clears_the_view_new_output_starts_at_the_top_and_history_is_still_ther
     assert!(!s.contains("old answer"), "{s}");
     assert!(!s.contains("new line"), "{s}");
 
-    // k reveals what was there before; G returns to the cleared view.
+    // k reveals what was there before; G returns to the cleared view. (Esc with text in the
+    // prompt stays in the prompt window: Ctrl-w k goes to the transcript.)
     r.esc();
+    r.press(ctrl('w'));
+    r.keys("k");
     r.press(ctrl('u'));
     let s = r.screen(100, 30);
     assert!(s.contains("old answer 3"), "{s}");

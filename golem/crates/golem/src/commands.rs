@@ -899,6 +899,10 @@ mod tests {
     }
 
     fn type_text(app: &mut App, text: &str) {
+        // The interface starts in NORMAL mode: `i` goes to the prompt.
+        if app.mode == crate::app::Mode::Normal {
+            press(app, KeyCode::Char('i'));
+        }
         for c in text.chars() {
             press(app, KeyCode::Char(c));
         }

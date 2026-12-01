@@ -17,11 +17,14 @@ use agd_core::redact::SecretRedactor;
 use agd_core::resolve::{PromptPlan, RebaseTrigger, SystemBlock};
 use agd_core::schema::{ContentBlock, MessageRole, ModelId, ProviderId, TaintLevel};
 use agd_core::wire::WireMessage;
-use agd_providers::catalogue::{catalogue_request, fetch_catalogue};
+use agd_core::pricing::{ModelPricing, ProviderCacheSpec, price_source_live};
+use agd_providers::catalogue::{CatalogueModel, catalogue_request, fetch_catalogue};
+use agd_providers::router::{CallOutcome, CallerRole};
 use agd_providers::{GenerateOptions, ModelRouter, ProviderError};
 use agd_proto::{ModelInfo, PROVIDER_IDS, ProviderStatus, Secret};
 
 use crate::config::{AgdConfig, VaultKeys, canonical_spec, parse_model_spec};
+use crate::prices::{PriceFile, load_prices, save_prices};
 use crate::vault::Vault;
 
 /// Shortest key accepted.
@@ -158,11 +161,16 @@ pub struct ProviderManager {
     plaintext_warned: AtomicBool,
     validation_timeout: Duration,
     /// Live model catalogues by provider id, with the time they were fetched.
-    catalogues: Mutex<HashMap<String, (Instant, Vec<String>)>>,
+    catalogues: Mutex<HashMap<String, (Instant, Vec<CatalogueModel>)>>,
     /// Bumped whenever a key changes, so a fetch that started before the change is not cached.
     catalogue_epoch: AtomicU64,
     catalogue_ttl: Duration,
     catalogue_timeout: Duration,
+    /// Where the last known list prices are kept (`pricing.json`), and their in-memory mirror.
+    prices_path: Option<std::path::PathBuf>,
+    price_file: Mutex<PriceFile>,
+    /// Wakes the background price refresh early (a key was set).
+    price_wake: Arc<tokio::sync::Notify>,
 }
 
 impl std::fmt::Debug for ProviderManager {
@@ -198,6 +206,113 @@ impl ProviderManager {
             catalogue_epoch: AtomicU64::new(0),
             catalogue_ttl: CATALOGUE_TTL,
             catalogue_timeout: CATALOGUE_TIMEOUT,
+            prices_path: None,
+            price_file: Mutex::new(PriceFile::default()),
+            price_wake: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    /// Keep the last known list prices in `path` (`pricing.json`) and apply what the file holds
+    /// to the cost ledger right now, so prices are known at start and offline.
+    pub fn with_prices_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        let path = path.into();
+        let file = load_prices(&path);
+        for (provider, prices) in &file.providers {
+            self.apply_prices(provider, &prices.models, prices.fetched_ms);
+        }
+        *self.price_file.lock().unwrap_or_else(|e| e.into_inner()) = file;
+        self.prices_path = Some(path);
+        self
+    }
+
+    /// Put the list prices of `models` (one provider's catalogue, fetched at `fetched_ms`) into
+    /// the cost ledger, under the id each model has in the router. An alias resolves to the same
+    /// id, so it is priced too; the `syn:*` ids the Synthetic catalogue lists are entries of
+    /// their own.
+    fn apply_prices(&self, provider: &str, models: &[CatalogueModel], fetched_ms: u64) {
+        let Some(pid) = provider_id(provider) else {
+            return;
+        };
+        let source = price_source_live(fetched_ms);
+        let mut ledger = self.router.ledger().lock().unwrap_or_else(|e| e.into_inner());
+        for m in models {
+            let Some(price) = m.price else {
+                continue;
+            };
+            let id = ModelId::new(pid, m.id.clone());
+            let spec = ProviderCacheSpec::for_model(&id);
+            // A cache rate the listing omits keeps the provider's usual ratio to the input rate.
+            let pricing = ModelPricing {
+                input_per_mtok_usd: price.input,
+                cached_input_per_mtok_usd: price
+                    .cache_read
+                    .unwrap_or(price.input * spec.cache_read_multiplier),
+                cache_write_per_mtok_usd: price
+                    .cache_write
+                    .unwrap_or(price.input * spec.cache_write_multiplier),
+                output_per_mtok_usd: price.output,
+            };
+            ledger.set_listed_pricing(id, pricing, source.clone());
+        }
+    }
+
+    /// Remember and persist a fresh catalogue's prices. A failed write is dropped silently (the
+    /// prices are in the ledger regardless).
+    fn remember_prices(&self, provider: &str, models: &[CatalogueModel]) {
+        let fetched_ms = now_ms();
+        self.apply_prices(provider, models, fetched_ms);
+        let snapshot = {
+            let mut file = self.price_file.lock().unwrap_or_else(|e| e.into_inner());
+            file.set_provider(provider, fetched_ms, models);
+            file.clone()
+        };
+        let Some(path) = self.prices_path.clone() else {
+            return;
+        };
+        let write = move || {
+            let _ = save_prices(&path, &snapshot);
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) => {
+                h.spawn_blocking(write);
+            }
+            Err(_) => write(),
+        }
+    }
+
+    /// Fetch the catalogue of every provider with a key in the background, now and then again
+    /// every catalogue TTL (and as soon as a key is set), so list prices stay current. Never
+    /// blocks start or a turn; a failure keeps the last known prices.
+    pub fn spawn_price_refresh(self: &Arc<Self>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        let wake = Arc::clone(&self.price_wake);
+        let ttl = self.catalogue_ttl;
+        handle.spawn(async move {
+            loop {
+                let Some(manager) = weak.upgrade() else {
+                    break;
+                };
+                manager.refresh_prices().await;
+                drop(manager);
+                tokio::select! {
+                    () = tokio::time::sleep(ttl) => {}
+                    () = wake.notified() => {}
+                }
+            }
+        });
+    }
+
+    /// One pass of the background refresh: every keyed provider's catalogue, through the
+    /// ten-minute cache.
+    pub async fn refresh_prices(&self) {
+        let keys = self.keys_snapshot();
+        for id in PROVIDER_IDS {
+            if let Some((key, _)) = self.config.provider_key(id, &keys) {
+                let _ = self.live_catalogue(id, &key).await;
+            }
         }
     }
 
@@ -215,7 +330,7 @@ impl ProviderManager {
 
     /// The provider's live model ids: cached, else fetched. `None` on any failure (nothing about
     /// the failure beyond a status code is kept or logged; never a key or a body).
-    async fn live_catalogue(&self, provider: &str, key: &str) -> Option<Vec<String>> {
+    async fn live_catalogue(&self, provider: &str, key: &str) -> Option<Vec<CatalogueModel>> {
         if let Some((at, ids)) = self.catalogues.lock().unwrap_or_else(|e| e.into_inner()).get(provider)
             && at.elapsed() < self.catalogue_ttl
         {
@@ -225,14 +340,15 @@ impl ProviderManager {
         let req = catalogue_request(kind, &base, key, self.catalogue_timeout)?;
         let epoch = self.catalogue_epoch.load(Ordering::Acquire);
         match fetch_catalogue(self.router.transport().as_ref(), kind, req, self.catalogue_timeout).await {
-            Ok(ids) => {
+            Ok(models) => {
                 if self.catalogue_epoch.load(Ordering::Acquire) == epoch {
                     self.catalogues
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(provider.to_string(), (Instant::now(), ids.clone()));
+                        .insert(provider.to_string(), (Instant::now(), models.clone()));
+                    self.remember_prices(provider, &models);
                 }
-                Some(ids)
+                Some(models)
             }
             Err(err) => {
                 tracing::debug!(provider, error = ?err, "model catalogue not fetched");
@@ -297,7 +413,7 @@ impl ProviderManager {
                 }
             }
         });
-        let live: Vec<Option<Option<Vec<String>>>> = futures::future::join_all(fetches).await;
+        let live: Vec<Option<Option<Vec<CatalogueModel>>>> = futures::future::join_all(fetches).await;
 
         let mut out = Vec::new();
         for (id, live) in PROVIDER_IDS.iter().zip(live) {
@@ -324,22 +440,29 @@ impl ProviderManager {
                 entries.push((spec.clone(), Vec::new()));
             }
             let mut note_first = false;
+            let mut listed: HashMap<String, CatalogueModel> = HashMap::new();
             match live {
-                Some(Some(ids)) => {
-                    let mut extra: Vec<String> = ids
-                        .into_iter()
-                        .map(|m| format!("{id}:{m}"))
+                Some(Some(models)) => {
+                    let mut extra: Vec<String> = models
+                        .iter()
+                        .map(|m| format!("{id}:{}", m.id))
                         .filter(|spec| !entries.iter().any(|(s, _)| s == spec))
                         .collect();
                     extra.sort();
                     entries.extend(extra.into_iter().map(|s| (s, Vec::new())));
+                    listed = models.into_iter().map(|m| (m.id.clone(), m)).collect();
                 }
                 Some(None) => note_first = true,
                 None => {}
             }
             for (i, (spec, aliases)) in entries.into_iter().enumerate() {
+                let (context_length, input_per_mtok_usd, output_per_mtok_usd) =
+                    self.listing_facts(id, &spec, &listed);
                 out.push(ModelInfo {
                     is_default: default_spec.as_deref() == Some(spec.as_str()),
+                    context_length,
+                    input_per_mtok_usd,
+                    output_per_mtok_usd,
                     spec,
                     provider: (*id).to_string(),
                     aliases,
@@ -356,8 +479,42 @@ impl ProviderManager {
             aliases: vec!["local".into()],
             available: true,
             note: None,
+            context_length: None,
+            input_per_mtok_usd: None,
+            output_per_mtok_usd: None,
         });
         out
+    }
+
+    /// Context length and list prices of `spec` for the model list: from this answer's live
+    /// catalogue, else from the last known prices (the file and the ledger), else nothing.
+    fn listing_facts(
+        &self,
+        provider: &str,
+        spec: &str,
+        listed: &HashMap<String, CatalogueModel>,
+    ) -> (Option<u64>, Option<f64>, Option<f64>) {
+        let Some(model_name) = spec.strip_prefix(provider).and_then(|r| r.strip_prefix(':')) else {
+            return (None, None, None);
+        };
+        let saved = self.price_file.lock().unwrap_or_else(|e| e.into_inner()).model(provider, model_name).cloned();
+        let entry = listed.get(model_name).cloned().or(saved);
+        let context_length = entry.as_ref().and_then(|e| e.context_length);
+        if let Some(price) = entry.as_ref().and_then(|e| e.price) {
+            return (context_length, Some(price.input), Some(price.output));
+        }
+        let listed_price = provider_id(provider).and_then(|pid| {
+            self.router
+                .ledger()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .listed_pricing(&ModelId::new(pid, model_name))
+        });
+        (
+            context_length,
+            listed_price.map(|p| p.input_per_mtok_usd),
+            listed_price.map(|p| p.output_per_mtok_usd),
+        )
     }
 
     /// Test hook: bound the validation request.
@@ -448,6 +605,8 @@ impl ProviderManager {
         // 5. Swap the endpoint and its aliases (atomic; calls in flight finish on the old one).
         self.router.replace_provider(profile, aliases);
         self.invalidate_catalogue(provider);
+        // Fetch the new key's catalogue (and so its prices) in the background.
+        self.price_wake.notify_one();
         Ok(ProviderChange {
             provider: provider.to_string(),
         })
@@ -512,6 +671,8 @@ impl ProviderManager {
             ..GenerateOptions::default()
         };
         let mut on_event = |_| {};
+        let started = Instant::now();
+        let elapsed_ms = |s: &Instant| u64::try_from(s.elapsed().as_millis()).unwrap_or(u64::MAX);
         let call = profile.dialect.generate(
             self.router.transport().as_ref(),
             &model.model,
@@ -519,15 +680,64 @@ impl ProviderManager {
             &opts,
             &mut on_event,
         );
+        // The request is observed like any routed call (role `validation`) and its cost counted.
+        let observe = |outcome: CallOutcome, usage: Option<agd_core::pricing::UsageReport>| {
+            self.router.record_external_call(
+                &model,
+                CallerRole::SideCallOrSubagent,
+                "validation",
+                outcome,
+                usage,
+                elapsed_ms(&started),
+                None,
+                plan.estimated_tokens,
+            );
+        };
         match tokio::time::timeout(self.validation_timeout, call).await {
-            Err(_) => Err(ProviderFailure::new(
-                "provider_unreachable",
-                format!("{provider} did not answer in time; the key was not stored"),
-            )),
-            Ok(Err(err)) => Err(classify_validation_error(provider, &err)),
-            Ok(Ok(_)) => Ok(()),
+            Err(_) => {
+                observe(CallOutcome::Timeout, None);
+                Err(ProviderFailure::new(
+                    "provider_unreachable",
+                    format!("{provider} did not answer in time; the key was not stored"),
+                ))
+            }
+            Ok(Err(err)) => {
+                observe(
+                    match &err {
+                        ProviderError::ContextOverflow { .. } => CallOutcome::ContextOverflow,
+                        ProviderError::HttpStatus { .. } => CallOutcome::Error("http_status"),
+                        ProviderError::Transport(_) => CallOutcome::Error("transport"),
+                        ProviderError::Decode(_) => CallOutcome::Error("decode"),
+                        _ => CallOutcome::Error("other"),
+                    },
+                    None,
+                );
+                Err(classify_validation_error(provider, &err))
+            }
+            Ok(Ok(response)) => {
+                observe(CallOutcome::Ok, Some(response.usage));
+                Ok(())
+            }
         }
     }
+}
+
+/// The [`ProviderId`] of a provider's wire id (`synthetic`, ...).
+fn provider_id(provider: &str) -> Option<ProviderId> {
+    Some(match provider {
+        "anthropic" => ProviderId::Anthropic,
+        "openai" => ProviderId::OpenAi,
+        "gemini" => ProviderId::Gemini,
+        "synthetic" => ProviderId::Synthetic,
+        _ => return None,
+    })
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 /// A provider id as echoed in an error: short and without control characters.
@@ -734,6 +944,184 @@ mod tests {
         // TTL zero: the next call fetches again.
         m.list_models().await;
         assert_eq!(transport.take_recorded().len(), 4);
+    }
+
+    const SYN_KEY: &str = "syn-key-1234567";
+
+    /// A Synthetic listing as the live endpoint answers (prices per token, `$` or plain).
+    const SYN_LISTING: &[u8] = br#"{"data":[
+      {"id":"syn:small:text","context_length":196608,"pricing":{"prompt":"$0.0000001","completion":"$0.0000005","input_cache_reads":"$0.00000002","input_cache_writes":"0","image":"0","request":"0"}},
+      {"id":"hf:zai-org/GLM-5.3","context_length":131072,"pricing":{"prompt":"$0.0000014","completion":"$0.0000044","input_cache_reads":"$0.00000026","input_cache_writes":"0"}},
+      {"id":"hf:x/Priceless"}]}"#;
+
+    fn syn_model(id: &str) -> ModelId {
+        ModelId::new(ProviderId::Synthetic, id)
+    }
+
+    #[tokio::test]
+    async fn live_catalogue_prices_reach_the_ledger_every_alias_and_the_model_list() {
+        let transport = Arc::new(MockTransport::new());
+        let m = manager(config(), transport.clone(), &[("synthetic", SYN_KEY)], None);
+        // Before the fetch the built-in table is not enabled on a plain ledger: a guess.
+        assert!(!m.router.ledger().lock().unwrap().pricing_known(&syn_model("syn:small:text")));
+        transport.push_get_body("synthetic.new/openai/v1/models", SYN_LISTING.to_vec());
+        let models = m.list_models().await;
+
+        let ledger = m.router.ledger().lock().unwrap();
+        let small = syn_model("syn:small:text");
+        let p = ledger.pricing_for(&small);
+        assert_eq!(
+            (p.input_per_mtok_usd, p.cached_input_per_mtok_usd, p.cache_write_per_mtok_usd, p.output_per_mtok_usd),
+            (0.1, 0.02, 0.0, 0.5)
+        );
+        assert!(ledger.pricing_known(&small));
+        assert!(ledger.price_source(&small).starts_with("live catalogue 20"), "{}", ledger.price_source(&small));
+        // Cache physics follow the prices: a free write, a read at a fifth of the input rate.
+        let spec = ledger.cache_spec_for(&small);
+        assert_eq!(spec.cache_write_multiplier, 0.0);
+        assert!((spec.cache_read_multiplier - 0.2).abs() < 1e-12);
+        // Every alias resolves to the model id that was priced.
+        for alias in ["flash", "syn-small", "synthetic:syn:small:text"] {
+            let (_, id) = m.router.resolve_alias(alias).unwrap();
+            assert_eq!(ledger.pricing_for(&id), p, "{alias}");
+        }
+        let (_, glm) = m.router.resolve_alias("glm").unwrap();
+        assert_eq!(ledger.pricing_for(&glm).input_per_mtok_usd, 1.4);
+        assert_eq!(ledger.pricing_for(&glm).cached_input_per_mtok_usd, 0.26);
+        // An entry without prices stays a guess.
+        assert!(!ledger.pricing_known(&syn_model("hf:x/Priceless")));
+        drop(ledger);
+
+        let info = |spec: &str| models.iter().find(|e| e.spec == spec).unwrap();
+        let small_info = info("synthetic:syn:small:text");
+        assert_eq!(small_info.context_length, Some(196_608));
+        assert_eq!(small_info.input_per_mtok_usd, Some(0.1));
+        assert_eq!(small_info.output_per_mtok_usd, Some(0.5));
+        let priceless = info("synthetic:hf:x/Priceless");
+        assert_eq!((priceless.context_length, priceless.input_per_mtok_usd), (None, None));
+    }
+
+    #[tokio::test]
+    async fn prices_survive_a_restart_in_pricing_json_and_are_known_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::prices::prices_path(&dir.path().join("vault.json"));
+        let transport = Arc::new(MockTransport::new());
+        let m = manager(config(), transport.clone(), &[("synthetic", SYN_KEY)], None).with_prices_path(&path);
+        transport.push_get_body("synthetic.new/openai/v1/models", SYN_LISTING.to_vec());
+        m.list_models().await;
+        // The write runs on a blocking thread; wait for it.
+        for _ in 0..100 {
+            if path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("fetched_ms") && !text.contains(SYN_KEY));
+
+        // A new process, offline (the transport has no answer): prices are known at once.
+        let offline = manager(config(), Arc::new(MockTransport::new()), &[("synthetic", SYN_KEY)], None)
+            .with_prices_path(&path);
+        {
+            let ledger = offline.router.ledger().lock().unwrap();
+            let small = syn_model("syn:small:text");
+            assert_eq!(ledger.pricing_for(&small).output_per_mtok_usd, 0.5);
+            assert_eq!(ledger.cache_spec_for(&small).cache_write_multiplier, 0.0);
+            assert!(ledger.price_source(&small).starts_with("live catalogue 20"));
+        }
+        // The picker still gets context and prices, with a note that the catalogue is down.
+        let models = offline.list_models().await;
+        let small = models.iter().find(|e| e.spec == "synthetic:syn:small:text").unwrap();
+        assert_eq!(small.context_length, Some(196_608));
+        assert_eq!(small.input_per_mtok_usd, Some(0.1));
+        assert_eq!(by_provider(&models, "synthetic")[0].note.as_deref(), Some(CATALOGUE_UNAVAILABLE_NOTE));
+
+        // A file that does not parse is no prices, not an error.
+        std::fs::write(&path, b"{ not json").unwrap();
+        let bad = manager(config(), Arc::new(MockTransport::new()), &[], None).with_prices_path(&path);
+        assert!(!bad.router.ledger().lock().unwrap().pricing_known(&syn_model("syn:small:text")));
+    }
+
+    #[tokio::test]
+    async fn the_background_refresh_fetches_prices_without_a_list_request_and_never_blocks() {
+        let transport = Arc::new(MockTransport::new());
+        transport.push_get_body("synthetic.new/openai/v1/models", SYN_LISTING.to_vec());
+        let m = Arc::new(manager(config(), transport.clone(), &[("synthetic", SYN_KEY)], None));
+        let started = Instant::now();
+        m.spawn_price_refresh();
+        assert!(started.elapsed() < Duration::from_millis(500), "spawning returns at once");
+        let small = syn_model("syn:small:text");
+        let mut known = false;
+        for _ in 0..100 {
+            if m.router.ledger().lock().unwrap().pricing_known(&small) {
+                known = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(known, "the refresh priced the catalogue in the background");
+        // A hung provider only delays the background task, never a caller.
+        let hung = Arc::new(manager(config(), Arc::new(Hang), &[("synthetic", SYN_KEY)], None)
+            .with_catalogue_limits(CATALOGUE_TTL, Duration::from_millis(100)));
+        let started = Instant::now();
+        hung.spawn_price_refresh();
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    /// Collects what the router's observer is told.
+    struct Collect(Mutex<Vec<agd_providers::router::CallObservation>>);
+    impl agd_providers::router::CallObserver for Collect {
+        fn call_finished(&self, o: &agd_providers::router::CallObservation) {
+            self.0.lock().unwrap().push(o.clone());
+        }
+    }
+
+    #[tokio::test]
+    async fn key_validation_is_an_observed_counted_call_with_role_validation() {
+        let transport = Arc::new(MockTransport::new());
+        let dir = tempfile::tempdir().unwrap();
+        let vault: Arc<dyn Vault> = Arc::new(FileVault::open(dir.path().join("vault.json"), None).unwrap());
+        let m = manager(config(), transport.clone(), &[], Some(vault)).with_validation_timeout(Duration::from_millis(300));
+        let seen = Arc::new(Collect(Mutex::new(Vec::new())));
+        m.router.set_observer(seen.clone());
+
+        // Accepted: an Anthropic stream with usage.
+        transport.push_sse_chunks(vec![
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"m\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":40,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":0}}}\n\n".to_string(),
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n".to_string(),
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(),
+        ]);
+        m.set("anthropic", &Secret::new(KEY_A)).await.unwrap();
+        // Rejected.
+        transport.push_error(ProviderError::HttpStatus { status: 401, body: format!("bad {KEY_B}") });
+        assert!(m.set("anthropic", &Secret::new(KEY_B)).await.is_err());
+
+        let obs = seen.0.lock().unwrap().clone();
+        assert_eq!(obs.len(), 2);
+        assert!(obs.iter().all(|o| o.label == "validation" && o.model.model == "claude-haiku-4-5"));
+        assert_eq!(obs[0].outcome, CallOutcome::Ok);
+        assert_eq!(obs[0].usage.unwrap().input_tokens, 40);
+        assert_eq!(obs[1].outcome, CallOutcome::Error("http_status"));
+        assert!(obs[1].usage.is_none());
+        // The accepted call's cost is in the ledger; the rejected one added no cost.
+        let ledger = m.router.ledger().lock().unwrap();
+        assert_eq!(ledger.call_count(), 1);
+        assert!(ledger.total_cost_usd() > 0.0);
+        drop(ledger);
+
+        // A validation that times out is observed as a timeout.
+        let hung = manager(config(), Arc::new(Hang), &[], None).with_validation_timeout(Duration::from_millis(100));
+        let dir2 = tempfile::tempdir().unwrap();
+        let vault2: Arc<dyn Vault> = Arc::new(FileVault::open(dir2.path().join("vault.json"), None).unwrap());
+        let hung = ProviderManager { vault: Some(vault2), ..hung };
+        let seen2 = Arc::new(Collect(Mutex::new(Vec::new())));
+        hung.router.set_observer(seen2.clone());
+        assert!(hung.set("anthropic", &Secret::new(KEY_A)).await.is_err());
+        let obs = seen2.0.lock().unwrap().clone();
+        assert_eq!(obs.len(), 1);
+        assert_eq!((obs[0].label, obs[0].outcome), ("validation", CallOutcome::Timeout));
     }
 
     #[tokio::test]

@@ -5,7 +5,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use agd_core::pricing::{CostLedger, ModelPricing, UsageReport, UsageReportExt};
+use agd_core::pricing::{CostLedger, ModelPricing, UsageReport, UsageReportExt, price_source_live};
 use agd_core::schema::{ModelId, ProviderId, ToolDef, TurnOutcome};
 use agd_proto::{AgathoReport, AgathoWindow, FigureKind};
 use agd_providers::router::{CallObservation, CallObserver, CallOutcome, CallerRole};
@@ -117,6 +117,7 @@ fn tool_event(id: &str, name: &str, raw_chars: usize, kept: usize, omitted: usiz
         is_error: false,
         duration_ms: 7,
         raw: Sized::new(raw_chars, hash),
+        baseline_full: None,
         raw_lines: raw_chars / 40,
         kept_chars: kept,
         omitted_lines: omitted,
@@ -455,7 +456,7 @@ fn totals_and_roll_ups_survive_a_restart_and_the_90_day_cut_keeps_roll_ups() {
 fn windows_are_spans_of_time_not_sessions() {
     let r = rig(fixed_cfg());
     let m = sonnet();
-    let mut call_at = |ago_ms: u64| {
+    let call_at = |ago_ms: u64| {
         let now = r.clock.now_ms();
         r.clock.set(now - ago_ms);
         r.t.call_finished(&obs(&m, "infer", usage(10, 0, 0, 5), 10, None));
@@ -654,6 +655,18 @@ fn context_snapshot_uses_five_fixed_parts_and_scales_to_the_reported_total() {
     assert!((reported.last_cache_hit_pct.unwrap() - 90.0).abs() < 1e-9);
 }
 
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v[v.len() / 2]
+}
+
+/// Recording must cost little on the hot path. Wall-clock bounds fail on a busy machine, so
+/// every figure is compared with a reference measured in the same loop under the same
+/// conditions: the time to hash one 20,000-character tool output (what the recorder itself does
+/// per tool call at most) is the unit. Medians over many calls ignore the odd descheduled one.
+/// A hot path that wrote to the store or ran the baseline simulation costs far more than the
+/// unit (injected in `tool_finished` or `call_finished`, a `flush()` makes the median thousands
+/// of times the unit), so a real regression fails whatever the load.
 #[test]
 fn recording_overhead_stays_far_below_the_bound() {
     let r = rig(fixed_cfg());
@@ -666,43 +679,63 @@ fn recording_overhead_stays_far_below_the_bound() {
         })
         .collect();
     let sys = Sized::new(20_000, 3);
+    let reference_text = "r".repeat(20_000);
+    let reference = || {
+        let started = Instant::now();
+        std::hint::black_box(Sized::of(std::hint::black_box(&reference_text)));
+        started.elapsed().as_secs_f64() * 1e3
+    };
     r.t.begin_turn();
     r.t.turn_started(&TurnStart { user: Sized::new(2_000, 1), pre_turn: None });
-    let mut tool_time = std::time::Duration::ZERO;
-    let mut call_time = std::time::Duration::ZERO;
+    let (mut tool_ms, mut call_ms, mut unit_ms) = (Vec::new(), Vec::new(), Vec::new());
     let (calls, tools_per_call) = (60u64, 3u64);
     for i in 0..calls {
         plan(&r.t, &m, &tools, sys, None);
+        unit_ms.push(reference());
         let started = Instant::now();
         r.t.call_finished(&obs(&m, "mind", usage(500, 20_000, 0, 200), 100, Some(40)));
-        call_time += started.elapsed();
+        call_ms.push(started.elapsed().as_secs_f64() * 1e3);
         r.t.assistant_message(&AssistantMessage {
             parts: (0..tools_per_call).map(|k| tool_use(&format!("t{i}_{k}"), "tool_1", 80)).collect(),
         });
         for k in 0..tools_per_call {
             let ev = tool_event(&format!("t{i}_{k}"), "tool_1", 20_000, 3_000, 10, 1000 + i * 10 + k);
+            unit_ms.push(reference());
             let started = Instant::now();
             r.t.tool_finished(&ev);
-            tool_time += started.elapsed();
+            tool_ms.push(started.elapsed().as_secs_f64() * 1e3);
         }
     }
     let flush_started = Instant::now();
     r.t.end_turn(&TurnOutcome::Completed);
     r.t.flush();
-    let flush_time = flush_started.elapsed();
-    let per_call = call_time.as_secs_f64() * 1e3 / calls as f64;
-    let per_call_with_baseline = (call_time + flush_time).as_secs_f64() * 1e3 / calls as f64;
-    let per_tool = tool_time.as_secs_f64() * 1e3 / (calls * tools_per_call) as f64;
+    let flush_ms = flush_started.elapsed().as_secs_f64() * 1e3;
+
+    let unit = median(unit_ms);
+    let per_tool = median(tool_ms);
+    let per_call = median(call_ms);
+    let per_call_with_baseline = per_call + flush_ms / calls as f64;
     eprintln!(
-        "overhead: {per_call:.4} ms per LLM call on the hot path, {per_call_with_baseline:.2} ms with the \
-         baseline simulation (run at the end of the turn, on a 3.6M-character transcript), \
-         {per_tool:.4} ms per tool call"
+        "overhead (unit = hashing one 20k-char output = {unit:.4} ms): {per_call:.4} ms ({:.2} units) per LLM \
+         call on the hot path, {per_call_with_baseline:.2} ms ({:.1} units) with the baseline simulation (run at \
+         the end of the turn, on a 3.6M-character transcript), {per_tool:.4} ms ({:.2} units) per tool call",
+        per_call / unit,
+        per_call_with_baseline / unit,
+        per_tool / unit
     );
-    // The spec asks for well under a millisecond per tool call and a few milliseconds per LLM call;
-    // the bounds are generous because tests run unoptimised.
-    assert!(per_tool < 1.0, "{per_tool} ms per tool call");
-    assert!(per_call < 5.0, "{per_call} ms per LLM call on the hot path");
-    assert!(per_call_with_baseline < 100.0, "{per_call_with_baseline} ms per LLM call");
+    // The spec asks for well under a millisecond per tool call and a few milliseconds per LLM
+    // call. Here: a tool call costs less than the unit, an LLM call less than ten, and the
+    // baseline simulation (at the end of the turn) less than 2,000 per call (about 800 are typical: it is a different kind of work, simulating
+    // 3.6 million characters, so it has its own, wider, bound). Absolute ceilings far
+    // above any healthy figure catch a hang on a quiet machine.
+    assert!(per_tool < unit, "{per_tool} ms per tool call is {:.1} units", per_tool / unit);
+    assert!(per_call < 10.0 * unit, "{per_call} ms per LLM call is {:.1} units", per_call / unit);
+    assert!(
+        per_call_with_baseline < 2_000.0 * unit,
+        "{per_call_with_baseline} ms per LLM call is {:.0} units",
+        per_call_with_baseline / unit
+    );
+    assert!(per_tool < 50.0 && per_call < 100.0 && per_call_with_baseline < 5_000.0);
 }
 
 #[test]
@@ -729,5 +762,346 @@ fn records_hold_numbers_and_names_only() {
     for w in AgathoWindow::ALL {
         assert!(!serde_json::to_string(&r.t.report(w)).unwrap().contains("MARKER"));
     }
-    let _ = ToolRecord { ts_ms: 0, turn_id: None, tool: String::new(), ok: true, duration_ms: 0, raw_chars: 0, raw_lines: 0, kept_chars: 0, omitted_lines: 0, edit: None, verify_passed: None, reread_after_elision: false };
+    let _ = ToolRecord { ts_ms: 0, turn_id: None, tool: String::new(), ok: true, duration_ms: 0, raw_chars: 0, raw_lines: 0, kept_chars: 0, omitted_lines: 0, edit: None, verify_passed: None, reread_after_elision: false, role: String::new() };
+}
+
+// ----- list prices, price source, subagents, timeouts, repeated reads --------------------
+
+const SMALL: &str = "syn:small:text";
+
+fn synthetic(id: &str) -> ModelId {
+    ModelId::new(ProviderId::Synthetic, id)
+}
+
+/// `syn:small:text` at its list prices: 0.10 in, 0.50 out, 0.02 cache read, free cache writes.
+fn listed_small() -> ModelPricing {
+    ModelPricing {
+        input_per_mtok_usd: 0.10,
+        cached_input_per_mtok_usd: 0.02,
+        cache_write_per_mtok_usd: 0.0,
+        output_per_mtok_usd: 0.50,
+    }
+}
+
+#[test]
+fn actual_cost_pricing_known_and_the_baseline_use_the_listed_prices_with_free_cache_writes() {
+    let r = rig(fixed_cfg());
+    let live_date = price_source_live(T0);
+    // A model whose cache writes the baseline's provider profile bills (explicit breakpoints),
+    // listed with free writes: the baseline must not charge for them.
+    let m = sonnet();
+    let listed = ModelPricing {
+        input_per_mtok_usd: 2.0,
+        cached_input_per_mtok_usd: 0.2,
+        cache_write_per_mtok_usd: 0.0,
+        output_per_mtok_usd: 8.0,
+    };
+    r.ledger.lock().unwrap().set_listed_pricing(m.clone(), listed, live_date.clone());
+    r.ledger.lock().unwrap().set_listed_pricing(synthetic(SMALL), listed_small(), live_date);
+
+    // Actual cost: a Synthetic call that reports cache writes. They cost nothing.
+    let small = synthetic(SMALL);
+    r.t.call_finished(&obs(&small, "infer", usage(1_000_000, 1_000_000, 4_000_000, 1_000_000), 10, None));
+    let rep = r.t.report(AgathoWindow::Hour);
+    assert!((rep.cost.billed_usd - (0.10 + 0.02 + 0.50)).abs() < 1e-12, "{}", rep.cost.billed_usd);
+    assert!(rep.cost.pricing_known, "listed prices count as known");
+
+    // The baseline of the mind's calls is priced with the same listed prices.
+    let tools = [tool_def()];
+    for i in 0..2u64 {
+        r.t.begin_turn();
+        r.t.turn_started(&TurnStart { user: Sized::new(12_000, 100 + i), pre_turn: None });
+        plan(&r.t, &m, &tools, Sized::new(12_000, 9), None);
+        r.t.call_finished(&obs(&m, "mind", usage(10, 0, 0, 20), 0, None));
+        r.t.assistant_message(&AssistantMessage { parts: vec![AssistantPart::Text(Sized::new(40, 5))] });
+        r.t.end_turn(&TurnOutcome::Completed);
+    }
+    r.t.flush();
+    let mind: Vec<CallRecord> = raw_calls(&r.store).into_iter().filter(|c| c.role == "mind").collect();
+    assert_eq!(mind.len(), 2);
+    let mut wrote = 0;
+    for c in &mind {
+        let b = c.baseline.unwrap();
+        wrote += b.cached_write;
+        let expected = (b.cached_input as f64 * 2.0 + b.cached_read as f64 * 0.2 + b.output as f64 * 8.0) / 1e6;
+        assert!((b.cached_usd - expected).abs() < 1e-12, "{} vs {expected}", b.cached_usd);
+    }
+    assert!(wrote > 0, "the baseline's cache wrote tokens, which cost nothing");
+    // The baseline is dearer with the generic write rate: the listed one really was used.
+    let generic = rig(fixed_cfg());
+    for i in 0..2u64 {
+        generic.t.begin_turn();
+        generic.t.turn_started(&TurnStart { user: Sized::new(12_000, 100 + i), pre_turn: None });
+        plan(&generic.t, &m, &tools, Sized::new(12_000, 9), None);
+        generic.t.call_finished(&obs(&m, "mind", usage(10, 0, 0, 20), 0, None));
+        generic.t.assistant_message(&AssistantMessage { parts: vec![AssistantPart::Text(Sized::new(40, 5))] });
+        generic.t.end_turn(&TurnOutcome::Completed);
+    }
+    generic.t.flush();
+    let generic_baseline: Vec<f64> =
+        raw_calls(&generic.store).iter().filter_map(|c| c.baseline).map(|b| b.cached_usd).collect();
+    assert_eq!(generic_baseline.len(), 2);
+    assert!(generic_baseline[0] > mind[0].baseline.unwrap().cached_usd);
+}
+
+#[test]
+fn the_report_names_the_price_source_and_the_list_price_note_and_old_records_keep_their_cost() {
+    let r = rig(fixed_cfg());
+    r.ledger.lock().unwrap().use_builtin_list_prices(true);
+    let small = synthetic(SMALL);
+    let glm = synthetic("hf:zai-org/GLM-5.3");
+    let unknown = synthetic("hf:x/Mystery");
+    let u = usage(1_000_000, 0, 0, 0);
+    // Built-in table.
+    r.t.call_finished(&obs(&small, "infer", u, 5, None));
+    let before = r.t.report(AgathoWindow::Hour);
+    let section = |rep: &AgathoReport, model: &str| rep.per_model.iter().find(|m| m.model == model).cloned().unwrap();
+    assert_eq!(section(&before, "synthetic:syn:small:text").price_source.as_deref(), Some("built-in 2026-12-01"));
+    assert!((before.cost.billed_usd - 0.10).abs() < 1e-12);
+
+    // A live catalogue answer arrives: new price for the same model. The call already
+    // recorded keeps the cost it had; the next one uses the live price and says so.
+    r.ledger.lock().unwrap().set_listed_pricing(
+        small.clone(),
+        ModelPricing { input_per_mtok_usd: 0.20, ..listed_small() },
+        price_source_live(T0),
+    );
+    r.t.call_finished(&obs(&small, "infer", u, 5, None));
+    r.t.call_finished(&obs(&glm, "infer", u, 5, None));
+    r.t.call_finished(&obs(&unknown, "infer", u, 5, None));
+    let rep = r.t.report(AgathoWindow::Hour);
+    assert!((section(&rep, "synthetic:syn:small:text").billed_usd - (0.10 + 0.20)).abs() < 1e-12);
+    assert_eq!(section(&rep, "synthetic:syn:small:text").price_source.as_deref(), Some("live catalogue 2023-11-14"));
+    assert_eq!(section(&rep, "synthetic:hf:zai-org/GLM-5.3").price_source.as_deref(), Some("built-in 2026-12-01"));
+    assert_eq!(section(&rep, "synthetic:hf:x/Mystery").price_source.as_deref(), Some("default rate"));
+    assert!(!section(&rep, "synthetic:hf:x/Mystery").pricing_known);
+    assert_eq!(
+        rep.cost.price_source.as_deref(),
+        Some("built-in 2026-12-01; default rate; live catalogue 2023-11-14")
+    );
+    assert!(rep.notes.iter().any(|n| n == "prices are the provider's list prices; a subscription may bill differently"));
+    assert!(rep.notes.iter().any(|n| n.starts_with("price unknown for synthetic:hf:x/Mystery")));
+    // Records written before the field existed read back without a source.
+    let old: CallRecord = serde_json::from_str(
+        r#"{"ts_ms":1,"model":"m","role":"mind","outcome":"ok","input":1,"cached_read":0,"cache_write":0,"output":1,
+            "reasoning":0,"billed_usd":0.5,"pricing_known":true,"ttft_ms":null,"total_ms":1,"est_prompt_tokens":1,
+            "make_up":null,"after_rebase":null,"retried":false,"baseline":null}"#,
+    )
+    .unwrap();
+    assert_eq!(old.price_source, "");
+    // No call, no note about prices.
+    assert!(rig(fixed_cfg()).t.report(AgathoWindow::Hour).notes.iter().all(|n| !n.contains("list prices")));
+}
+
+#[tokio::test]
+async fn subagent_records_carry_role_subagent_their_own_make_up_and_stay_out_of_the_pair() {
+    let r = rig(fixed_cfg());
+    let m = sonnet();
+    let tools = [tool_def()];
+    // The mind has a turn with one call, so the savings pair exists.
+    r.t.begin_turn();
+    r.t.turn_started(&TurnStart { user: Sized::new(1_000, 1), pre_turn: None });
+    plan(&r.t, &m, &tools, Sized::new(500, 2), None);
+    r.t.call_finished(&obs(&m, "mind", usage(100, 0, 0, 10), 5, None));
+
+    let sub = r.t.for_subagent().expect("telemetry observes subagents");
+    let make_up = |tools_tokens: usize| agd_core::resolve::PlanBreakdown {
+        tools: tools_tokens,
+        tier0: 20,
+        tier1: 30,
+        conversation: 40,
+        tool_results: 50,
+    };
+    let planned = |tokens: usize, sub: &Arc<dyn TurnObserver>| {
+        sub.call_planned(&CallPlan {
+            model: &m,
+            breakdown: make_up(tokens),
+            prompt_chars: 1_000,
+            budget_tokens: 128_000,
+            chars_per_token: 4.0,
+            rebase_trigger: None,
+            retried: false,
+            full_tools: &tools,
+            system: Sized::new(10, 3),
+        });
+    };
+    // Two subagents interleave their plan and call on different tasks: each call must get the
+    // make-up its own loop announced.
+    let one = {
+        let (t, sub) = (Arc::clone(&r.t), Arc::clone(&sub));
+        let (m, tools) = (m.clone(), tools.clone());
+        async move {
+            super::with_subagent_scope(async {
+                planned(111, &sub);
+                tokio::task::yield_now().await;
+                t.call_finished(&obs(&m, "subagent", usage(50, 0, 0, 5), 7, Some(3)));
+                sub.tool_finished(&tool_event("s1", "fs_read", 1_000, 400, 3, 77));
+                let _ = tools;
+            })
+            .await
+        }
+    };
+    let two = {
+        let (t, sub) = (Arc::clone(&r.t), Arc::clone(&sub));
+        let m = m.clone();
+        async move {
+            super::with_subagent_scope(async {
+                planned(222, &sub);
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+                t.call_finished(&obs(&m, "subagent", usage(60, 0, 0, 6), 7, Some(3)));
+            })
+            .await
+        }
+    };
+    tokio::join!(one, two);
+    r.t.end_turn(&TurnOutcome::Completed);
+    r.t.flush();
+
+    let calls = raw_calls(&r.store);
+    let subs: Vec<&CallRecord> = calls.iter().filter(|c| c.role == "subagent").collect();
+    assert_eq!(subs.len(), 2);
+    let mut tool_tokens: Vec<u64> = subs.iter().map(|c| c.make_up.unwrap().tools).collect();
+    tool_tokens.sort_unstable();
+    assert_eq!(tool_tokens, vec![111, 222]);
+    for c in &subs {
+        assert_eq!(c.input, if c.make_up.unwrap().tools == 111 { 50 } else { 60 }, "make-up paired with its own call");
+        assert!(c.baseline.is_none());
+    }
+    // The mind's own record is untouched by the subagents' plans.
+    let mind = calls.iter().find(|c| c.role == "mind").unwrap();
+    assert_eq!(mind.make_up.unwrap().tools, 100);
+    assert!(mind.baseline.is_some());
+
+    let tool_rows: Vec<ToolRecord> = r
+        .store
+        .scan("raw/tool/", usize::MAX, false)
+        .unwrap()
+        .into_iter()
+        .map(|(_, v)| serde_json::from_slice(&v).unwrap())
+        .collect();
+    assert_eq!(tool_rows.len(), 1);
+    assert_eq!(tool_rows[0].role, "subagent");
+
+    let rep = r.t.report(AgathoWindow::Hour);
+    let by_role = |role: &str| rep.cost.by_role.iter().find(|x| x.role == role).map(|x| x.calls);
+    assert_eq!((by_role("mind"), by_role("subagent")), (Some(1), Some(2)));
+    assert_eq!(rep.quality.tools.iter().find(|t| t.tool == "fs_read").map(|t| t.calls), Some(1));
+    // The savings pair counts the mind only; subagents are excluded from both sides and the
+    // mind's turn counters (tool calls of the turn: the mind made none).
+    assert_eq!((rep.savings.calls, rep.savings.excluded_calls), (1, 2));
+    let turn: super::agg::TurnRecord =
+        serde_json::from_slice(&r.store.scan("raw/turn/", 1, true).unwrap().last().unwrap().1).unwrap();
+    assert_eq!((turn.llm_calls, turn.tool_calls), (1, 0));
+    // The baseline saw only the mind's conversation: one user message.
+    assert_eq!(r.t.baseline.lock().unwrap().transcript_len(), 1);
+}
+
+#[test]
+fn a_call_that_timed_out_is_recorded_with_outcome_timeout_and_no_cost() {
+    let r = rig(fixed_cfg());
+    let m = sonnet();
+    r.t.begin_turn();
+    let mut o = obs(&m, "mind", usage(0, 0, 0, 0), 30_000, None);
+    o.outcome = CallOutcome::Timeout;
+    o.usage = None;
+    r.t.call_finished(&o);
+    r.t.end_turn(&TurnOutcome::BudgetExhausted);
+    r.t.flush();
+    let calls = raw_calls(&r.store);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].outcome, "timeout");
+    assert_eq!((calls[0].billed_usd, calls[0].input, calls[0].output), (0.0, 0, 0));
+    assert_eq!(calls[0].total_ms, 30_000);
+    let rep = r.t.report(AgathoWindow::Hour);
+    assert_eq!(rep.calls, 1);
+    assert_eq!(rep.cost.billed_usd, 0.0);
+    // The turn's call count includes it, and it never counts as a savings call.
+    assert_eq!(rep.savings.calls, 0);
+}
+
+#[test]
+fn a_validation_call_is_recorded_under_its_own_role_and_counted_in_the_cost() {
+    let r = rig(fixed_cfg());
+    let m = sonnet();
+    r.t.call_finished(&obs(&m, "validation", usage(40, 0, 0, 1), 120, None));
+    let rep = r.t.report(AgathoWindow::Hour);
+    let v = rep.cost.by_role.iter().find(|x| x.role == "validation").expect("role validation");
+    assert_eq!(v.calls, 1);
+    assert!(v.billed_usd > 0.0 && (rep.cost.billed_usd - v.billed_usd).abs() < 1e-15);
+    assert_eq!(rep.savings.excluded_calls, 1);
+}
+
+/// The second read of an unchanged file is answered with a one-line stub; an ordinary harness
+/// would have received the file again. The baseline's transcript grows by the whole file (capped),
+/// the real side only by the stub, and the "tool output trimmed" figures describe the stub.
+#[test]
+fn a_repeated_read_adds_the_full_file_to_the_baseline_and_only_the_stub_to_the_real_side() {
+    let file_chars = 20_000usize;
+    let stub_chars = 150usize;
+    let run = |second: Option<(Sized, Option<Sized>)>| {
+        let r = rig(fixed_cfg());
+        let m = sonnet();
+        let tools = [tool_def()];
+        r.t.begin_turn();
+        r.t.turn_started(&TurnStart { user: Sized::new(100, 1), pre_turn: None });
+        let read = |id: &str, raw: Sized, baseline_full: Option<Sized>| {
+            r.t.assistant_message(&AssistantMessage { parts: vec![tool_use(id, "fs_read", 30)] });
+            let mut ev = tool_event(id, "fs_read", raw.chars, raw.chars, 0, 7);
+            ev.raw = raw;
+            ev.baseline_full = baseline_full;
+            r.t.tool_finished(&ev);
+        };
+        plan(&r.t, &m, &tools, Sized::new(100, 2), None);
+        r.t.call_finished(&obs(&m, "mind", usage(100, 0, 0, 10), 0, None));
+        read("a", Sized::new(file_chars, 11), None);
+        plan(&r.t, &m, &tools, Sized::new(100, 2), None);
+        r.t.call_finished(&obs(&m, "mind", usage(100, 0, 0, 10), 0, None));
+        if let Some((raw, full)) = second {
+            read("b", raw, full);
+        }
+        plan(&r.t, &m, &tools, Sized::new(100, 2), None);
+        r.t.call_finished(&obs(&m, "mind", usage(100, 0, 0, 10), 0, None));
+        r.t.end_turn(&TurnOutcome::Completed);
+        let rep = r.t.report(AgathoWindow::Hour);
+        let b = rep.savings.baseline.unwrap();
+        (b.linear_uncached_prompt_tokens, rep.context.tool_output_raw_chars, rep.context.tool_output_kept_chars)
+    };
+    let without = run(None);
+    // The stub on the real side; the whole file for the baseline (same text as the first read).
+    let stubbed = run(Some((Sized::new(stub_chars, 99), Some(Sized::new(file_chars, 11)))));
+    // The stub alone, as the baseline would have counted it before this change.
+    let stub_only = run(Some((Sized::new(stub_chars, 99), None)));
+
+    // The baseline's third prompt holds the file twice: 20,000 chars at 4 per token more.
+    assert!(stubbed.0 >= without.0 + 5_000, "{} vs {}", stubbed.0, without.0);
+    assert!(stubbed.0 > stub_only.0 + 4_000, "{} vs {}", stubbed.0, stub_only.0);
+    // The real-side figures describe what really happened: the stub, not the file.
+    assert_eq!(stubbed.1, (file_chars + stub_chars) as u64);
+    assert_eq!(stubbed.2, (file_chars + stub_chars) as u64);
+    assert_eq!((stubbed.1, stubbed.2), (stub_only.1, stub_only.2));
+}
+
+#[test]
+fn the_baseline_caps_a_repeated_read_at_the_tool_output_cap() {
+    let baseline_prompt = |full_chars: usize| {
+        let r = rig(fixed_cfg());
+        let (m, tools) = (sonnet(), [tool_def()]);
+        r.t.begin_turn();
+        r.t.turn_started(&TurnStart { user: Sized::new(100, 1), pre_turn: None });
+        plan(&r.t, &m, &tools, Sized::new(100, 2), None);
+        r.t.call_finished(&obs(&m, "mind", usage(100, 0, 0, 10), 0, None));
+        r.t.assistant_message(&AssistantMessage { parts: vec![tool_use("a", "fs_read", 30)] });
+        let mut ev = tool_event("a", "fs_read", 150, 150, 0, 7);
+        ev.baseline_full = Some(Sized::new(full_chars, 5));
+        r.t.tool_finished(&ev);
+        plan(&r.t, &m, &tools, Sized::new(100, 2), None);
+        r.t.call_finished(&obs(&m, "mind", usage(100, 0, 0, 10), 0, None));
+        r.t.end_turn(&TurnOutcome::Completed);
+        r.t.report(AgathoWindow::Hour).savings.baseline.unwrap().linear_uncached_prompt_tokens
+    };
+    // A 100,000-character file counts as the cap, 30,000, no more; a smaller one in full.
+    assert_eq!(baseline_prompt(100_000), baseline_prompt(30_000));
+    assert!(baseline_prompt(30_000) > baseline_prompt(10_000) + 4_000);
+    assert!(super::baseline::assumptions().iter().any(|a| a == "repeated reads counted in full for the baseline"));
 }

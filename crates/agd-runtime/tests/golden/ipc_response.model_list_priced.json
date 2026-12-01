@@ -1,0 +1,18 @@
+{
+  "kind": "model_list",
+  "active": "synthetic:syn:small:text",
+  "models": [
+    {
+      "spec": "synthetic:syn:small:text",
+      "provider": "synthetic",
+      "aliases": [
+        "flash"
+      ],
+      "available": true,
+      "is_default": true,
+      "context_length": 196608,
+      "input_per_mtok_usd": 0.1,
+      "output_per_mtok_usd": 0.5
+    }
+  ]
+}

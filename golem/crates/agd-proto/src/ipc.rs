@@ -460,8 +460,13 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_cache_hit_pct: Option<f64>,
         untrusted_sources: u32,
-        /// True when the figures are the daemon's estimates rather than provider-reported.
+        /// True when the total is the daemon's estimate rather than provider-reported.
         estimated: bool,
+        /// True when the split into the five parts is the daemon's estimate. Always true today:
+        /// even with a provider-reported total, the parts are estimates scaled to it. Absent on
+        /// the wire when true (an old daemon's answer reads as true).
+        #[serde(default = "split_estimated_default", skip_serializing_if = "is_true")]
+        split_estimated: bool,
     },
     /// Answer to [`Request::AgathoReport`].
     AgathoReport {
@@ -597,4 +602,12 @@ pub fn decode_frame_len(header: [u8; 4], max_frame_bytes: usize) -> Result<usize
 /// Deserialize a frame payload (the bytes after the length header).
 pub fn decode_frame_payload<T: DeserializeOwned>(payload: &[u8]) -> Result<T, ProtoError> {
     Ok(serde_json::from_slice(payload)?)
+}
+
+fn split_estimated_default() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }

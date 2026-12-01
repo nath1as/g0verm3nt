@@ -996,6 +996,7 @@ async fn run_context(args: ContextArgs) -> Result<()> {
             last_cache_hit_pct,
             untrusted_sources,
             estimated,
+            split_estimated,
         } => {
             if args.json {
                 let value = serde_json::json!({
@@ -1006,6 +1007,7 @@ async fn run_context(args: ContextArgs) -> Result<()> {
                     "last_cache_hit_pct": last_cache_hit_pct,
                     "untrusted_sources": untrusted_sources,
                     "estimated": estimated,
+                    "split_estimated": split_estimated,
                 });
                 println!("{}", serde_json::to_string_pretty(&value)?);
             } else {
@@ -1019,6 +1021,7 @@ async fn run_context(args: ContextArgs) -> Result<()> {
                         last_cache_hit_pct,
                         untrusted_sources,
                         estimated,
+                        split_estimated,
                     )
                 );
             }

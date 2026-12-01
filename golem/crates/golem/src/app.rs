@@ -18,8 +18,13 @@ use crate::guard::{self, Question};
 use crate::input::InputBuf;
 use crate::keymap::{self, Act, Key, Lookup, Scope};
 use crate::picker::{Choice, Picker, RemoteList};
-use crate::transcript::Transcript;
+use crate::theme::Theme;
+use crate::transcript::{Anchor, Transcript};
 use crate::tui::{MountedShardBadge, SecretEntry, UserAction};
+use crate::vim::{self, Pos, VKey, VKind, VMode, Vim, Window};
+
+mod vimwin;
+pub use vimwin::TWin;
 
 /// Approval keys are ignored for this long after a box appears or changes.
 pub const APPROVAL_GUARD: Duration = Duration::from_millis(400);
@@ -27,6 +32,8 @@ pub const APPROVAL_GUARD: Duration = Duration::from_millis(400);
 pub const MESSAGE_TTL: Duration = Duration::from_secs(5);
 /// Window for the second Ctrl-C.
 pub const CTRL_C_WINDOW: Duration = Duration::from_secs(1);
+/// How long a lone `q` waits for the second one.
+pub const Q_WINDOW: Duration = Duration::from_secs(1);
 const HISTORY_MAX: usize = 200;
 /// The approval box shows this many wrapped lines of the command before it says "truncated".
 pub const BOX_SUBJECT_LINES: usize = 3;
@@ -35,6 +42,10 @@ pub const BOX_SUBJECT_LINES: usize = 3;
 pub enum Mode {
     Insert,
     Normal,
+    Visual,
+    VisualLine,
+    VisualBlock,
+    Replace,
     Command,
     Search,
     Secret,
@@ -45,11 +56,48 @@ impl Mode {
         match self {
             Mode::Insert => "INSERT",
             Mode::Normal => "NORMAL",
+            Mode::Visual => "VISUAL",
+            Mode::VisualLine => "V-LINE",
+            Mode::VisualBlock => "V-BLOCK",
+            Mode::Replace => "REPLACE",
             Mode::Command => "COMMAND",
             Mode::Search => "SEARCH",
             Mode::Secret => "SECRET",
         }
     }
+
+    /// NORMAL or one of the VISUAL modes: a Vim cursor in a window, keys are commands.
+    pub fn is_command_mode(self) -> bool {
+        matches!(
+            self,
+            Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        )
+    }
+
+    /// The modes in which typed text goes into the prompt.
+    pub fn is_typing(self) -> bool {
+        matches!(self, Mode::Insert | Mode::Replace)
+    }
+
+    fn of(w: VMode) -> Mode {
+        match w {
+            VMode::Normal => Mode::Normal,
+            VMode::Visual(VKind::Char) => Mode::Visual,
+            VMode::Visual(VKind::Line) => Mode::VisualLine,
+            VMode::Visual(VKind::Block) => Mode::VisualBlock,
+            VMode::Insert => Mode::Insert,
+            VMode::Replace => Mode::Replace,
+        }
+    }
+}
+
+/// Which window has the keyboard in NORMAL mode: the transcript, the prompt (input box) or the
+/// approval box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Transcript,
+    Prompt,
+    Approval,
 }
 
 /// What the session loop must do after an update.
@@ -59,6 +107,8 @@ pub enum Action {
     User(UserAction),
     /// Put this text on the clipboard (OSC 52).
     Copy(String),
+    /// Suspend the process like any terminal program (Ctrl-z).
+    Suspend,
 }
 
 /// A question waiting for the user: a daemon approval or this machine's own guard.
@@ -126,6 +176,8 @@ pub enum Overlay {
     Inspector(Option<String>),
     /// One approval's command in full.
     Approval(String),
+    /// `:registers`.
+    Registers,
 }
 
 #[derive(Debug, Clone)]
@@ -193,13 +245,6 @@ pub struct SearchState {
     pub cur: Option<usize>,
 }
 
-/// Something the next draw must bring into view.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Reveal {
-    Selected,
-    Match { entry: usize, nth: usize },
-}
-
 /// Geometry the last draw produced, read by scrolling keys.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ViewGeom {
@@ -239,6 +284,20 @@ pub struct App {
     approval_guard_until: Option<Instant>,
 
     pub mode: Mode,
+    /// The window NORMAL and VISUAL keys act in.
+    pub focus: Focus,
+    /// Vim state shared by the windows: registers, last search, dot-repeat.
+    pub vim: Vim,
+    /// The prompt window's cursor, mode, marks and undo.
+    pub pwin: Window,
+    /// The transcript window (a cursor anchored to an item).
+    pub twin: TWin,
+    /// Only the glyph set matters here: row text must be the same as what is drawn.
+    pub theme: Theme,
+    search_fwd: bool,
+    q_until: Option<Instant>,
+    /// `Ctrl-r` was pressed in INSERT: the next key names a register.
+    reg_pending: bool,
     pub input: InputBuf,
     pub cmdline: InputBuf,
     pub secret: Option<SecretEntry>,
@@ -260,15 +319,12 @@ pub struct App {
 
     pub pending: Vec<Pending>,
     pub search: Option<SearchState>,
-    search_origin: Option<(usize, bool)>,
+    search_origin: Option<vimwin::SearchOrigin>,
 
     pub top: usize,
     pub follow: bool,
     pub seen_bottom: usize,
-    pub reveal: Option<Reveal>,
     pub geom: ViewGeom,
-    /// Entry at the top of the view (where a search starts looking).
-    pub top_entry: usize,
     pub now: Instant,
 }
 
@@ -297,7 +353,15 @@ impl App {
             approval_cursor: 0,
             approval_focus: None,
             approval_guard_until: None,
-            mode: Mode::Insert,
+            mode: Mode::Normal,
+            focus: Focus::Transcript,
+            vim: Vim::new(),
+            pwin: Window::new(),
+            twin: TWin::new(),
+            theme: Theme::new(false, true),
+            search_fwd: true,
+            q_until: None,
+            reg_pending: false,
             input: InputBuf::new(),
             cmdline: InputBuf::new(),
             secret: None,
@@ -319,7 +383,6 @@ impl App {
             top: 0,
             follow: true,
             seen_bottom: 0,
-            reveal: None,
             geom: ViewGeom {
                 width: 80,
                 height: 24,
@@ -327,7 +390,6 @@ impl App {
                 view_h: 16,
                 floor: 0,
             },
-            top_entry: 0,
             now,
         }
     }
@@ -390,6 +452,7 @@ impl App {
             self.msg.as_ref().map(|m| m.expires),
             self.approval_guard_until.filter(|t| *t > self.now),
             self.ctrl_c_until,
+            self.q_until,
         ]
         .into_iter()
         .flatten()
@@ -407,11 +470,29 @@ impl App {
         if self.ctrl_c_until.is_some_and(|t| now >= t) {
             self.ctrl_c_until = None;
         }
+        if self.q_until.is_some_and(|t| now >= t) {
+            // The second `q` did not come: forget the first.
+            self.q_until = None;
+            if self.vim.quit_pending() {
+                self.vim.cancel_pending();
+            }
+            changed = true;
+        }
         if self.approval_guard_until.is_some_and(|t| now >= t) {
             self.approval_guard_until = None;
             changed = true;
         }
         changed || self.spinner_active()
+    }
+
+    /// Whether the last `/` or `?` search ran forward.
+    pub fn search_forward(&self) -> bool {
+        self.search_fwd
+    }
+
+    /// The keys of the command being typed, as Vim's `showcmd` shows them (`2d`, `"ay`, `q-`).
+    pub fn pending_keys(&self) -> String {
+        self.vim.pending_text()
     }
 
     pub fn message_text(&self) -> Option<&str> {
@@ -517,14 +598,32 @@ impl App {
         if self.approvals.is_empty() && matches!(self.overlay, Some(Overlay::Approval(_))) {
             self.overlay = None;
         }
+        if self.approvals.is_empty() && self.focus == Focus::Approval {
+            self.focus = if self.input.is_empty() {
+                Focus::Transcript
+            } else {
+                Focus::Prompt
+            };
+        }
         self.refresh_picker();
     }
 
     pub fn push_approval(&mut self, a: Approval) {
-        if !self.approvals.iter().any(|x| x.id == a.id) {
+        let new = !self.approvals.iter().any(|x| x.id == a.id);
+        if new {
             self.approvals.push(a);
         }
         self.refocus();
+        // An approval never takes the keyboard by itself: in NORMAL mode it says how to reach it.
+        if new && self.mode.is_command_mode() && self.focus != Focus::Approval {
+            self.flash("approval needed · ga");
+        }
+    }
+
+    /// The approval box gains the keyboard: its keys stay quiet for a moment.
+    pub fn focus_approval(&mut self) {
+        self.focus = Focus::Approval;
+        self.approval_guard_until = Some(self.now + APPROVAL_GUARD);
     }
 
     pub fn remove_approval(&mut self, id: &str) {
@@ -626,9 +725,18 @@ impl App {
             );
         }
         self.search = None;
-        self.reveal = None;
         self.follow = true;
+        self.twin.reset();
         self.apply_status(&snap.status, now);
+        // A rebuilt view starts at its end in the transcript window; the approval box takes the
+        // keyboard when NORMAL mode is entered with one pending. Typing is not disturbed.
+        if self.mode == Mode::Normal && !self.vim.has_pending() {
+            if self.approvals.is_empty() {
+                self.focus = Focus::Transcript;
+            } else {
+                self.focus_approval();
+            }
+        }
     }
 
     pub fn apply_status(&mut self, status: &DaemonStatusSnapshot, now: Instant) {
@@ -812,9 +920,9 @@ impl App {
             return Vec::new();
         }
         match self.mode {
-            Mode::Insert => {
-                self.input.insert_str(text);
-                self.input_changed();
+            Mode::Insert | Mode::Replace => {
+                let clean = vimwin::clean_paste(text);
+                self.type_text(&clean);
             }
             Mode::Command => {
                 self.cmdline.insert_str(&text.replace('\n', " "));
@@ -847,18 +955,28 @@ impl App {
         }
         self.msg = None;
 
+        if self.secret.is_some() {
+            // Masked entry is outside Vim: no commands, no registers, nothing but its own keys.
+            return self.secret_key(key, ev);
+        }
+        if key.code == KeyCode::Char('z') && key.mods == KeyModifiers::CONTROL {
+            return vec![Action::Suspend];
+        }
         if self.picker.is_some() {
             return self.picker_key(key, ev);
         }
         if self.overlay.is_some() {
             return self.overlay_key(key);
         }
-        if self.secret.is_some() {
-            return self.secret_key(key, ev);
+        if self.reg_pending {
+            self.reg_pending = false;
+            return self.insert_register(key);
         }
         match self.mode {
-            Mode::Insert => self.insert_key(key, ev, armed),
-            Mode::Normal => self.normal_key(key, armed),
+            Mode::Insert | Mode::Replace => self.insert_key(key, ev, armed),
+            Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
+                self.normal_key(key, armed)
+            }
             Mode::Command | Mode::Search => self.line_key(key, ev),
             Mode::Secret => Vec::new(),
         }
@@ -977,8 +1095,7 @@ impl App {
                     && !ev.modifiers.contains(KeyModifiers::CONTROL)
                     && !ev.modifiers.contains(KeyModifiers::ALT)
                 {
-                    self.input.insert_char(c);
-                    self.input_changed();
+                    self.type_ch(c);
                 }
                 Vec::new()
             }
@@ -989,10 +1106,7 @@ impl App {
         match act {
             Act::Submit => return self.submit(false),
             Act::Queue => return self.submit(true),
-            Act::Newline => {
-                self.input.insert_char('\n');
-                self.input_changed();
-            }
+            Act::Newline => self.type_ch('\n'),
             Act::Up => {
                 if !self.input.is_multiline() {
                     self.history_prev();
@@ -1011,9 +1125,16 @@ impl App {
                 if self.menu_open() {
                     self.menu_dismissed = true;
                 } else {
-                    self.mode = Mode::Normal;
-                    self.prefix.clear();
+                    return self.leave_insert();
                 }
+            }
+            Act::InsertRegister => self.reg_pending = true,
+            Act::InsertOnce => {
+                self.sync_prompt_in();
+                self.vim.ctrl_o(&mut self.pwin, &mut self.input);
+                self.sync_prompt_out();
+                self.focus = Focus::Prompt;
+                self.mode = Mode::of(self.pwin.mode);
             }
             Act::CtrlC => {
                 if self.input.is_empty() {
@@ -1034,21 +1155,24 @@ impl App {
                 if self.input.is_empty() {
                     self.open_help();
                 } else if let KeyCode::Char(c) = ev.code {
-                    self.input.insert_char(c);
-                    self.input_changed();
+                    self.type_ch(c);
                 }
             }
-            Act::SlashMenu => {
-                self.input.insert_char('/');
+            Act::SlashMenu => self.type_ch('/'),
+            Act::Paste => {}
+            Act::Backspace => {
+                self.sync_prompt_in();
+                self.vim.type_backspace(&mut self.pwin, &mut self.input);
+                self.sync_prompt_out();
                 self.input_changed();
             }
-            Act::Paste => {}
             edit => {
+                self.sync_prompt_in();
                 self.edit(edit, false);
+                self.vim.break_insert(&mut self.pwin);
                 if matches!(
                     edit,
-                    Act::Backspace
-                        | Act::DeleteForward
+                    Act::DeleteForward
                         | Act::DeleteWordBack
                         | Act::DeleteToStart
                         | Act::DeleteToEnd
@@ -1107,6 +1231,7 @@ impl App {
         self.hist_idx = Some(idx);
         let text = self.history[idx].clone();
         self.input.set(&text);
+        self.pwin.reset_text_state();
         self.menu_selected = 0;
         self.menu_dismissed = true;
     }
@@ -1124,6 +1249,7 @@ impl App {
             let draft = std::mem::take(&mut self.hist_draft);
             self.input.set(&draft);
         }
+        self.pwin.reset_text_state();
         self.menu_selected = 0;
         self.menu_dismissed = true;
     }
@@ -1150,6 +1276,7 @@ impl App {
     fn submit(&mut self, queue: bool) -> Vec<Action> {
         use zeroize::Zeroize as _;
         let mut raw = self.input.take();
+        self.pwin.reset_text_state();
         self.input_changed();
         let mut text = raw.trim().to_string();
         raw.zeroize();
@@ -1414,117 +1541,7 @@ impl App {
         Vec::new()
     }
 
-    // ---- NORMAL
-
-    fn normal_key(&mut self, key: Key, armed: bool) -> Vec<Action> {
-        if self.prefix.is_empty()
-            && !self.approvals.is_empty()
-            && let Lookup::Act(act) = keymap::lookup(Scope::Approval, &[key])
-            && let Some(actions) = self.approval_act(act, self.now)
-        {
-            return actions;
-        }
-        let mut seq = self.prefix.clone();
-        seq.push(key);
-        match keymap::lookup(Scope::Normal, &seq) {
-            Lookup::Act(act) => {
-                self.prefix.clear();
-                self.normal_act(act, armed)
-            }
-            Lookup::Pending => {
-                self.prefix = seq;
-                Vec::new()
-            }
-            Lookup::None => {
-                self.prefix.clear();
-                Vec::new()
-            }
-        }
-    }
-
-    fn normal_act(&mut self, act: Act, armed: bool) -> Vec<Action> {
-        let half = (self.geom.view_h / 2).max(1) as isize;
-        let page = self.geom.view_h.saturating_sub(1).max(1) as isize;
-        match act {
-            Act::ScrollDown => self.scroll_by(1),
-            Act::ScrollUp => self.scroll_by(-1),
-            Act::HalfDown => self.scroll_by(half),
-            Act::HalfUp => self.scroll_by(-half),
-            Act::PageDown => self.scroll_by(page),
-            Act::PageUp => self.scroll_by(-page),
-            Act::Top => {
-                self.top = 0;
-                self.follow = false;
-                self.seen_bottom = self.seen_bottom.max(self.geom.view_h);
-            }
-            Act::Bottom => {
-                self.follow = true;
-                self.top = self.max_top();
-            }
-            Act::ClearView => self.clear_view(),
-            Act::PrevItem => {
-                self.transcript.select_prev();
-                self.reveal = Some(Reveal::Selected);
-            }
-            Act::NextItem => {
-                self.transcript.select_next();
-                self.reveal = Some(Reveal::Selected);
-            }
-            Act::ToggleFold => match self.transcript.selected {
-                Some(i) => {
-                    if !self.transcript.toggle_fold(i) {
-                        self.flash("nothing to fold here");
-                    }
-                }
-                None => self.flash("no item selected ({ and } select one)"),
-            },
-            Act::UnfoldAll => self.transcript.set_all_expanded(true),
-            Act::FoldAll => self.transcript.set_all_expanded(false),
-            Act::Yank => match self
-                .transcript
-                .selected
-                .and_then(|i| self.transcript.entries.get(i))
-            {
-                Some(entry) => {
-                    let text = entry.text();
-                    self.flash(format!("copied {} characters", text.chars().count()));
-                    return vec![Action::Copy(text)];
-                }
-                None => self.flash("no item selected ({ and } select one)"),
-            },
-            Act::SearchStart => {
-                self.search_origin = Some((self.top, self.follow));
-                self.mode = Mode::Search;
-                self.cmdline.clear();
-                self.search = Some(SearchState::default());
-            }
-            Act::SearchNext => self.search_step(true),
-            Act::SearchPrev => self.search_step(false),
-            Act::CommandStart => {
-                self.mode = Mode::Command;
-                self.cmdline.clear();
-                self.menu_selected = 0;
-                self.menu_dismissed = false;
-            }
-            Act::InsertHere | Act::InsertAfter | Act::InsertEnd => {
-                self.mode = Mode::Insert;
-                self.input.end();
-            }
-            Act::InsertStart => {
-                self.mode = Mode::Insert;
-                self.input.start();
-            }
-            Act::Help => self.open_help(),
-            Act::QuitKeys => return vec![Action::User(UserAction::Quit)],
-            Act::Escape => {
-                self.prefix.clear();
-                self.search = None;
-            }
-            Act::CtrlC => return self.ctrl_c_quit(armed),
-            _ => {}
-        }
-        Vec::new()
-    }
+    // ---- NORMAL and VISUAL: see `vimwin`
 
     // ---- COMMAND and SEARCH lines
 
@@ -1546,8 +1563,7 @@ impl App {
                 if self.mode == Mode::Command {
                     self.command_submit()
                 } else {
-                    self.search_submit();
-                    Vec::new()
+                    self.search_submit()
                 }
             }
             Lookup::Act(Act::CancelLine) => self.cancel_line(),
@@ -1596,45 +1612,68 @@ impl App {
     fn cancel_line(&mut self) -> Vec<Action> {
         if self.mode == Mode::Search {
             self.search = None;
-            if let Some((top, follow)) = self.search_origin.take() {
-                self.top = top;
-                self.follow = follow;
-            }
+            self.vim.search_cancel();
+            self.restore_search_origin();
         }
         self.cmdline.clear();
-        self.mode = Mode::Normal;
+        self.restore_mode();
         Vec::new()
     }
 
     fn command_submit(&mut self) -> Vec<Action> {
         use zeroize::Zeroize as _;
         let mut text = self.cmdline.take();
-        self.mode = Mode::Normal;
-        let trimmed = text.trim();
-        let out = if trimmed.is_empty() {
-            Vec::new()
-        } else {
-            let line = format!("/{trimmed}");
-            let out = self.run_command_line(&line);
-            let mut line = line;
-            line.zeroize();
-            out
-        };
+        self.restore_mode();
+        let out = self.run_ex(text.trim());
         text.zeroize();
         out
+    }
+
+    /// One `:` line: editor commands first, then golem's own command table.
+    fn run_ex(&mut self, line: &str) -> Vec<Action> {
+        use vim::ex::{self, Ex};
+        match ex::classify(line) {
+            Ex::Empty => Vec::new(),
+            Ex::Quit => vec![Action::User(UserAction::Quit)],
+            Ex::Help => {
+                self.open_help();
+                Vec::new()
+            }
+            Ex::Registers => {
+                self.overlay = Some(Overlay::Registers);
+                self.overlay_scroll = 0;
+                Vec::new()
+            }
+            Ex::Goto(n) => self.goto_line(n),
+            Ex::Substitute(l) => self.ex_substitute(&l),
+            Ex::NotOffered(m) => {
+                self.flash_error(m);
+                Vec::new()
+            }
+            Ex::Other(l) => {
+                let name = l.split_whitespace().next().unwrap_or("");
+                let known = commands::COMMANDS
+                    .iter()
+                    .any(|c| c.matches(&format!("/{name}")));
+                if !known {
+                    self.flash_error(format!("E492: not an editor command: {name}"));
+                    return Vec::new();
+                }
+                let mut slash = format!("/{l}");
+                let out = self.run_command_line(&slash);
+                use zeroize::Zeroize as _;
+                slash.zeroize();
+                out
+            }
+        }
     }
 
     // ---- search
 
     fn search_changed(&mut self) {
         let query = self.cmdline.text().to_string();
-        let matches = self.transcript.search(&query);
-        let cur = if matches.is_empty() {
-            None
-        } else {
-            let from = self.top_entry;
-            Some(matches.iter().position(|(e, _)| *e >= from).unwrap_or(0))
-        };
+        let matches = self.search_matches(&query);
+        let cur = self.first_match_from_cursor(&matches);
         self.search = Some(SearchState {
             query,
             matches,
@@ -1643,28 +1682,38 @@ impl App {
         self.goto_match();
     }
 
-    fn goto_match(&mut self) {
-        let Some(s) = &self.search else {
-            return;
-        };
-        let Some(cur) = s.cur else {
-            return;
-        };
-        let (entry, nth) = s.matches[cur];
-        // A match inside a folded item opens the fold (as Neovim does).
-        if let Some(e) = self.transcript.entries.get_mut(entry)
-            && e.foldable()
-            && !e.expanded
-        {
-            e.expanded = true;
-        }
-        self.transcript.selected = Some(entry);
-        self.reveal = Some(Reveal::Match { entry, nth });
-    }
-
-    fn search_submit(&mut self) {
-        self.mode = Mode::Normal;
+    fn search_submit(&mut self) -> Vec<Action> {
         self.search_origin = None;
+        let fwd = self.search_fwd;
+        let typed = self.cmdline.text().to_string();
+        self.cmdline.clear();
+        let awaiting = self.vim.awaiting_search();
+        self.restore_mode();
+        if awaiting {
+            // `d/pat<CR>`: the pending operator takes the match as its motion.
+            let ctx = self.prompt_ctx();
+            self.sync_prompt_in();
+            let ev = self
+                .vim
+                .search_submit(&mut self.pwin, &mut self.input, &typed, fwd, &ctx);
+            self.sync_prompt_out();
+            return self.finish_vim(ev, false);
+        }
+        if self.focus != Focus::Transcript {
+            let ctx = self.prompt_ctx();
+            self.sync_prompt_in();
+            let ev = self
+                .vim
+                .search_submit(&mut self.pwin, &mut self.input, &typed, fwd, &ctx);
+            self.sync_prompt_out();
+            let q = self.vim.search.as_ref().map(|s| s.0.clone());
+            self.search = q.map(|q| SearchState {
+                matches: self.search_matches(&q),
+                query: q,
+                cur: None,
+            });
+            return self.finish_vim(ev, false);
+        }
         match &self.search {
             Some(s) if s.matches.is_empty() && !s.query.is_empty() => {
                 let q = s.query.clone();
@@ -1675,11 +1724,13 @@ impl App {
             Some(s) => {
                 let n = s.matches.len();
                 let c = s.cur.map_or(0, |c| c + 1);
-                self.flash(format!("[{c}/{n}] {}", s.query));
+                let msg = format!("[{c}/{n}] {}", s.query);
+                self.vim.search = Some((s.query.clone(), fwd));
+                self.flash(msg);
             }
             None => {}
         }
-        self.cmdline.clear();
+        Vec::new()
     }
 
     fn search_step(&mut self, forward: bool) {

@@ -15,16 +15,16 @@
   │   Ctrl-W                   delete the word before the cursor                                 │
   │   Ctrl-U                   delete to the start of the line                                   │
   │   Ctrl-K                   delete to the end of the line                                     │
-  │   Esc                      close the menu, otherwise NORMAL mode                             │
+  │   Esc                      close the menu, otherwise NORMAL: the prompt window if it has     │
+  │                            text, the transcript if empty, the approval box if one waits      │
   │   Ctrl-C                   clear the input; on an empty input press twice to quit            │
   │   Ctrl-D                   quit (on an empty input)                                          │
   │   Ctrl-L                   clear the view (history stays; scroll up to see it)               │
-  │   ?                        help (on an empty input)                                          │
-  │   /                        command menu (as the first character)                             │
-  │   Paste                    inserted as text, newlines included; never sent by the paste      │
-  │                                                                                              │
-╭─│ NORMAL (the keyboard drives the transcript)                                                  │─╮
-│ │   j / Down                 scroll a line down                                                │ │
-╰─│   k / Up                   scroll a line up                                                  │─╯
- I╰ q close · j/k scroll ────────────────────────────────────────────────────────────────────────╯l
- ? shortcuts · / commands · esc normal mode
+  │   Ctrl-R {reg}             paste a register ("a, "0, "" ...)                                 │
+  │   Ctrl-O {cmd}             one NORMAL command, then INSERT again                             │
+  │   Ctrl-Z                   suspend golem (fg brings it back)                                 │
+╭─│   ?                        help (on an empty input)                                          │─╮
+│ │   /                        command menu (as the first character)                             │ │
+╰─│   Paste                    inserted as text, newlines included; never sent by the paste      │─╯
+ N╰ q close · j/k scroll ────────────────────────────────────────────────────────────────────────╯l
+ j/k move · w/b words · v visual · y yank · / search · : command · i insert · g? help

@@ -19,12 +19,14 @@ pub mod keymap;
 pub mod markdown;
 pub mod picker;
 pub mod provider_cli;
+pub mod rowmark;
 pub mod term;
 pub mod theme;
 pub mod transcript;
 pub mod tty;
 pub mod tui;
 pub mod view;
+pub mod vim;
 
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -312,6 +314,8 @@ trait LoopIo {
     fn draw(&mut self, app: &mut App) -> Result<()>;
     fn resize(&mut self, width: u16, height: u16);
     fn copy(&mut self, text: &str) -> Result<()>;
+    /// Ctrl-z: give the terminal back, stop until continued, take it again.
+    fn suspend(&mut self) -> Result<()>;
 }
 
 /// The real terminal: ratatui over crossterm, in a fixed full-screen viewport.
@@ -358,6 +362,14 @@ impl LoopIo for TermIo {
         let backend = self.terminal.backend_mut();
         backend.write_all(app::osc52(text).as_bytes())?;
         backend.flush()?;
+        Ok(())
+    }
+
+    fn suspend(&mut self) -> Result<()> {
+        term::suspend()?;
+        // The shell drew over the screen: forget what we think is on it and the cursor shape.
+        self.cursor_mode = None;
+        self.terminal.clear()?;
         Ok(())
     }
 }
@@ -706,6 +718,10 @@ async fn run_actions<T: Transport>(
                 }
             }
             Action::Copy(text) => io.copy(&text)?,
+            Action::Suspend => {
+                io.suspend()?;
+                io.draw(app)?;
+            }
         }
     }
     Ok(false)
@@ -1473,6 +1489,7 @@ mod tests {
         theme: Theme,
         frames: Vec<String>,
         copied: Vec<String>,
+        suspended: usize,
     }
 
     impl Default for CaptureIo {
@@ -1482,6 +1499,7 @@ mod tests {
                 theme: Theme::new(false, true),
                 frames: Vec::new(),
                 copied: Vec::new(),
+                suspended: 0,
             }
         }
     }
@@ -1502,6 +1520,12 @@ mod tests {
 
         fn copy(&mut self, text: &str) -> Result<()> {
             self.copied.push(text.to_string());
+            Ok(())
+        }
+
+        fn suspend(&mut self) -> Result<()> {
+            // The real one raises SIGTSTP; a test process must not stop.
+            self.suspended += 1;
             Ok(())
         }
     }
@@ -1561,6 +1585,8 @@ mod tests {
 
     /// Send `text` as key presses, then Enter.
     fn type_line(tx: &mpsc::UnboundedSender<Event>, text: &str) {
+        // The interface starts in NORMAL mode: `i` goes to the prompt.
+        tx.send(key_event(KeyCode::Char('i'))).unwrap();
         for c in text.chars() {
             tx.send(key_event(KeyCode::Char(c))).unwrap();
         }
@@ -1723,6 +1749,54 @@ mod tests {
         assert!(app.transcript.clear.is_some());
         let last = io.frames.last().expect("a frame was drawn");
         assert!(!last.contains("old output"), "the view is cleared:\n{last}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ctrl_z_suspends_through_the_loop_and_redraws_on_resume_and_quiet_q_timer() {
+        let (client, sent) = subscribed_client(vec![subscribed(1, None)]).await;
+        let (key_tx, mut key_rx) = mpsc::unbounded_channel::<Event>();
+        let ctrl_z = Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        key_tx.send(ctrl_z).unwrap();
+        // A lone `q` arms the only new timer; after its second it is gone again.
+        let q = || Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        let tx2 = key_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tx2.send(q()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        let mut app = app_with_caps();
+        let mut last_seen = None;
+        let mut io = CaptureIo::default();
+        let ran = tokio::time::timeout(
+            Duration::from_secs(5),
+            session_loop(
+                client,
+                || async { Err::<Client<ScriptTransport>, _>(ClientError::ConnectionClosed) },
+                &mut app,
+                &mut last_seen,
+                &mut key_rx,
+                &mut io,
+                &mut None,
+            ),
+        )
+        .await;
+        assert!(ran.is_err());
+        assert_eq!(
+            io.suspended, 1,
+            "Ctrl-z asked the terminal layer to suspend once"
+        );
+        assert!(
+            !io.frames.is_empty(),
+            "the screen was redrawn after the resume"
+        );
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            1,
+            "nothing was sent to the daemon"
+        );
+        assert_eq!(app.pending_keys(), "", "the first q timed out");
+        assert!(app.next_deadline().is_none(), "idle again: no timer");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2214,6 +2288,10 @@ mod tests {
         // `/approve guard-7` as the user types it.
         let mut app = App::new(clock());
         app.push_approval(Approval::from_guard(id.clone(), &q));
+        app.on_key(
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+            clock(),
+        );
         app.input.set("/approve guard-7");
         let actions = app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), clock());
         let [Action::User(action)] = &actions[..] else {
@@ -2331,6 +2409,10 @@ mod tests {
         };
         app.apply_status(&status, clock());
         assert!(app.approval_meta.contains_key("apr-000009"));
+        app.on_key(
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+            clock(),
+        );
         app.input.set("/approve apr-000009");
         let actions = app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), clock());
         let [Action::User(action)] = &actions[..] else {
@@ -2575,6 +2657,9 @@ mod tests {
                 available,
                 is_default: false,
                 note: None,
+                context_length: None,
+                input_per_mtok_usd: None,
+                output_per_mtok_usd: None,
             };
         IpcResponse::ModelList {
             active: "synthetic:syn:small:text".into(),
@@ -2620,7 +2705,7 @@ mod tests {
         .await;
         let (key_tx, mut key_rx) = mpsc::unbounded_channel::<Event>();
         // `/model` + Enter now; the choice only after the list had time to arrive.
-        for c in "/model".chars() {
+        for c in "i/model".chars() {
             key_tx.send(key_event(KeyCode::Char(c))).unwrap();
         }
         key_tx.send(key_event(KeyCode::Enter)).unwrap();

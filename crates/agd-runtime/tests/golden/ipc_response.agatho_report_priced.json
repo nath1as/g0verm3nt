@@ -1,0 +1,165 @@
+{
+  "kind": "agatho_report",
+  "report": {
+    "window": "day",
+    "generated_ms": 1700000000000,
+    "first_ms": 1699990000000,
+    "last_ms": 1699999900000,
+    "calls": 41,
+    "turns": 9,
+    "cost": {
+      "billed_usd": 0.0412,
+      "input_tokens": 182000,
+      "cached_read_tokens": 448000,
+      "cache_write_tokens": 21000,
+      "output_tokens": 9100,
+      "reasoning_tokens": 1200,
+      "pricing_known": true,
+      "price_source": "live catalogue 2026-12-01",
+      "by_role": [
+        {
+          "role": "mind",
+          "calls": 39,
+          "billed_usd": 0.04
+        },
+        {
+          "role": "subagent",
+          "calls": 2,
+          "billed_usd": 0.0012
+        }
+      ]
+    },
+    "cache": {
+      "hit_rate_pct": 71.0,
+      "after_rebase_hit_pct": 38.0,
+      "rebases": 2,
+      "rebases_by_trigger": [
+        {
+          "trigger": "free_ttl_expired",
+          "count": 1
+        },
+        {
+          "trigger": "hysteresis",
+          "count": 1
+        }
+      ]
+    },
+    "context": {
+      "tool_output_raw_chars": 312000,
+      "tool_output_kept_chars": 41000,
+      "elided_outputs": 23,
+      "rereads_after_elision": 1,
+      "overflow_recoveries": 0,
+      "avg_prompt_tokens": 31000
+    },
+    "savings": {
+      "figures": [
+        {
+          "name": "cost",
+          "kind": "estimated",
+          "percent": 64.0,
+          "actual": 0.0412,
+          "baseline": 0.114,
+          "unit": "usd"
+        },
+        {
+          "name": "input_tokens",
+          "kind": "estimated",
+          "percent": 58.0,
+          "actual": 630000.0,
+          "baseline": 1500000.0,
+          "unit": "tokens"
+        }
+      ],
+      "baseline": {
+        "linear_cached_usd": 0.114,
+        "linear_uncached_usd": 0.31,
+        "linear_cached_prompt_tokens": 1500000,
+        "linear_uncached_prompt_tokens": 1500000,
+        "compactions": 1,
+        "overflows": 0
+      },
+      "actual_mind_usd": 0.04,
+      "excluded_calls": 2,
+      "excluded_usd": 0.0012,
+      "calls": 39,
+      "turns": 9,
+      "small_sample": true,
+      "assumptions": [
+        "same steps and outputs",
+        "raw tool output capped at 30k chars"
+      ]
+    },
+    "quality": {
+      "turns": 9,
+      "turns_completed": 9,
+      "turns_blocked": 0,
+      "turns_failed": 0,
+      "turns_overflowed": 0,
+      "tool_calls": 57,
+      "tool_errors": 3,
+      "tools": [
+        {
+          "tool": "fs_read",
+          "calls": 30,
+          "errors": 1
+        }
+      ],
+      "edits_attempted": 6,
+      "edits_applied": 6,
+      "edit_drift": 0,
+      "edit_hashline_mismatch": 0,
+      "verify_runs": 5,
+      "verify_passed": 4,
+      "stop_blocked_retries": 0,
+      "steers": 1,
+      "approvals_asked": 0,
+      "approvals_denied": 0,
+      "interventions": 1,
+      "overflow_recoveries": 0
+    },
+    "latency": {
+      "first_token_median_ms": 900,
+      "first_token_p95_ms": 2400,
+      "turn_median_ms": 14000,
+      "turn_p95_ms": 51000
+    },
+    "per_model": [
+      {
+        "model": "synthetic:syn:small:text",
+        "calls": 41,
+        "billed_usd": 0.0412,
+        "pricing_known": true,
+        "price_source": "live catalogue 2026-12-01",
+        "input_tokens": 182000,
+        "cached_read_tokens": 448000,
+        "cache_write_tokens": 21000,
+        "output_tokens": 9100,
+        "chars_per_token": 3.8
+      }
+    ],
+    "verified": {
+      "date": "2026-12-01",
+      "model": "synthetic:syn:small:text",
+      "tasks": 24,
+      "repeats": 3,
+      "solve_rate_a": 0.83,
+      "solve_rate_b": 0.85,
+      "cost_saving_pct": 61.5,
+      "cost_saving_ci": [
+        52.0,
+        70.1
+      ],
+      "solve_diff_pts": -2.0,
+      "solve_diff_ci": [
+        -6.5,
+        2.1
+      ],
+      "margin_pts": 3.0,
+      "claim_supported": false
+    },
+    "notes": [
+      "prices are the provider's list prices; a subscription may bill differently"
+    ]
+  }
+}

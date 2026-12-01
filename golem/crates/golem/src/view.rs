@@ -15,13 +15,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, Approval, BOX_SUBJECT_LINES, Mode, Overlay, PendingKind, Reveal};
+use crate::app::{App, Approval, BOX_SUBJECT_LINES, Focus, Mode, Overlay, PendingKind};
 use crate::items::{self, compact_tokens, user_lines};
 use crate::keymap::{self, HelpLine};
 use crate::markdown::{hard_wrap, text_width, wrap_plain};
 use crate::picker::PickerLine;
 use crate::theme::Theme;
 use crate::transcript::Item;
+use crate::vim::edit::cols_on_row;
 
 const MAX_INPUT_ROWS: usize = 8;
 const MENU_ROWS: usize = 8;
@@ -55,7 +56,7 @@ fn spinner_frame(app: &App, theme: &Theme) -> &'static str {
 
 // ---------------------------------------------------------------------------- welcome
 
-fn welcome_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
+pub(crate) fn welcome_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
     let dim = theme.dim();
     let row = |spans: Vec<Span<'static>>| {
         let mut v = vec![Span::raw(" ")];
@@ -95,8 +96,8 @@ fn welcome_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
     out.push(Line::default());
     out.push(row(vec![Span::styled("Tips", theme.bold())]));
     for tip in [
-        "? for shortcuts, / for commands",
-        "esc for NORMAL mode: j / k scroll, / searches, : runs a command",
+        "i to type a message, / for commands, g? for shortcuts",
+        "esc for NORMAL: Vim motions, / searches, : runs a command",
         "alt-enter queues a follow-up while a turn is running",
     ] {
         out.push(row(vec![Span::styled(format!("  {tip}"), dim)]));
@@ -142,8 +143,13 @@ fn approval_box_lines(app: &App, a: &Approval, inner: usize, theme: &Theme) -> V
         ]
     };
     let mut keys: Vec<Span<'static>> = Vec::new();
-    if app.current_mode() != Mode::Normal {
-        keys.push(Span::styled("press esc, then y / n", theme.warn()));
+    if app.focus != Focus::Approval || !app.current_mode().is_command_mode() {
+        let hint = if app.current_mode().is_typing() {
+            "press esc, then y / n"
+        } else {
+            "ga to answer"
+        };
+        keys.push(Span::styled(hint, theme.warn()));
     } else {
         let live = !app.approval_keys_locked(app.now);
         keys.extend(key("y", "yes", live));
@@ -256,6 +262,14 @@ fn status_line(app: &App, width: usize, theme: &Theme) -> Line<'static> {
         spans: vec![conn],
         drop_rank: 0,
     });
+    // Vim's showcmd: the keys of a command still being typed, at the right edge.
+    let showcmd = app.pending_keys();
+    if !showcmd.is_empty() {
+        right.push(Seg {
+            spans: vec![Span::styled(format!("{showcmd:>3}"), theme.bold())],
+            drop_rank: 0,
+        });
+    }
 
     let build = |left: &[Seg], right: &[Seg]| -> (usize, usize) {
         let lw = text_width(&format!(" {} ", mode.label()))
@@ -335,23 +349,53 @@ fn hint_text(app: &App) -> String {
                 ["? shortcuts", "/ commands", "esc normal mode"].join(sep)
             }
         }
+        Mode::Replace => ["type to replace", "backspace restores", "esc normal mode"].join(sep),
+        Mode::Visual | Mode::VisualLine | Mode::VisualBlock => [
+            "move to extend",
+            "y yank",
+            "d delete",
+            "o other end",
+            "iw ip objects",
+            "esc leave",
+        ]
+        .join(sep),
         Mode::Normal => {
+            if app.focus == Focus::Approval {
+                let mut hint = vec!["y yes"];
+                if app.current_approval().is_some_and(|a| a.can_always) {
+                    hint.push("A always");
+                }
+                hint.push("n no");
+                if app.approval_truncated() {
+                    hint.push("o open");
+                }
+                if app.approvals.len() > 1 {
+                    hint.push("] [ others");
+                }
+                hint.push("esc leave");
+                return hint.join(sep);
+            }
+            if !app.approvals.is_empty() {
+                return "approval needed · ga".to_string();
+            }
             if let Some(s) = &app.search {
                 let c = s.cur.map_or(0, |c| c + 1);
+                let p = if app.search_forward() { '/' } else { '?' };
                 return format!(
-                    "/{} [{c}/{}] · n next · N previous · esc clear",
+                    "{p}{} [{c}/{}] · n next · N previous · esc clear",
                     s.query,
                     s.matches.len()
                 );
             }
             [
-                "j/k scroll",
-                "{ } select",
-                "za fold",
+                "j/k move",
+                "w/b words",
+                "v visual",
+                "y yank",
                 "/ search",
                 ": command",
                 "i insert",
-                "? help",
+                "g? help",
             ]
             .join(sep)
         }
@@ -376,7 +420,8 @@ fn message_lines(
         }
         Mode::Search => {
             let q = app.cmdline.text();
-            let mut spans = vec![Span::raw(format!("/{q}"))];
+            let p = if app.search_forward() { '/' } else { '?' };
+            let mut spans = vec![Span::raw(format!("{p}{q}"))];
             if let Some(s) = &app.search
                 && !q.is_empty()
             {
@@ -384,10 +429,13 @@ fn message_lines(
                 let tag = format!("  [{c}/{}]", s.matches.len());
                 spans.push(Span::styled(tag, theme.dim()));
             }
-            let col = text_width(&format!("/{}", &q[..app.cmdline.cursor()]));
+            let col = text_width(&format!("{p}{}", &q[..app.cmdline.cursor()]));
             return (vec![Line::from(spans)], Some((0, col)));
         }
         _ => {}
+    }
+    if app.vim.quit_pending() && app.msg.is_none() {
+        return (vec![Line::from(Span::raw(" q-"))], None);
     }
     if let Some(m) = &app.msg {
         let style = if m.error { theme.error() } else { Style::new() };
@@ -440,14 +488,42 @@ fn input_view(app: &App, inner_w: usize, theme: &Theme) -> InputView {
         0
     };
     let mut lines = Vec::new();
+    let region = if app.focus == Focus::Prompt {
+        app.vim.selection(&app.pwin, &app.input)
+    } else {
+        None
+    };
+    let text = app.input.text();
     for (i, (s, e)) in rows.iter().enumerate().skip(start).take(MAX_INPUT_ROWS) {
         let prefix = if i == 0 {
             Span::styled(" > ", theme.accent().patch(theme.bold()))
         } else {
             Span::raw("   ")
         };
-        let body = items::scrub(&app.input.text()[*s..*e]);
-        lines.push(Line::from(vec![prefix, Span::raw(body)]));
+        let body = items::scrub(&text[*s..*e]);
+        let mut spans = vec![prefix];
+        // A selection in VISUAL mode: reverse the selected characters of this row.
+        let sel = region.as_ref().and_then(|r| {
+            let logical = text[..*s].matches('\n').count();
+            let line_start = text[..*s].rfind('\n').map_or(0, |i| i + 1);
+            let col0 = text[line_start..*s].chars().count();
+            let (f, t) = cols_on_row(&app.input, r, logical)?;
+            let n = text[*s..*e].chars().count();
+            let (f, t) = (f.max(col0), t.min(col0 + n));
+            (f < t).then_some((f - col0, t - col0))
+        });
+        match sel {
+            Some((f, t)) => {
+                let chars: Vec<char> = body.chars().collect();
+                let part =
+                    |a: usize, b: usize| chars[a..b.min(chars.len())].iter().collect::<String>();
+                spans.push(Span::raw(part(0, f)));
+                spans.push(Span::styled(part(f, t), theme.highlight()));
+                spans.push(Span::raw(part(t, chars.len())));
+            }
+            None => spans.push(Span::raw(body)),
+        }
+        lines.push(Line::from(spans));
     }
     if app.input.is_empty() {
         lines[0]
@@ -505,7 +581,12 @@ fn highlight_line(line: Line<'static>, query: &str, style: Style) -> Line<'stati
 
 /// Lines below the transcript that belong to it but are not items yet: prompts sent from here
 /// that the daemon has not echoed back.
-fn pending_start_lines(app: &App, width: usize, theme: &Theme, gap: bool) -> Vec<Line<'static>> {
+pub(crate) fn pending_start_lines(
+    app: &App,
+    width: usize,
+    theme: &Theme,
+    gap: bool,
+) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     for p in app.pending.iter().filter(|p| p.kind == PendingKind::Start) {
         if gap || !out.is_empty() {
@@ -522,19 +603,25 @@ fn pending_start_lines(app: &App, width: usize, theme: &Theme, gap: bool) -> Vec
     out
 }
 
-fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
+fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> Option<(u16, u16)> {
     let width = area.width as usize;
     let view_h = area.height as usize;
     if width == 0 || view_h == 0 {
-        return;
+        return None;
     }
     if app.transcript.is_empty() && app.pending.iter().all(|p| p.kind != PendingKind::Start) {
         let lines = welcome_lines(app, theme);
         app.geom.total = lines.len();
         app.geom.view_h = view_h;
         app.geom.floor = 0;
+        let n = lines.len();
+        let cursor = (app.focus == Focus::Transcript && app.mode.is_command_mode()).then(|| {
+            // The cursor rests on the last line of the welcome block.
+            let row = n.saturating_sub(1);
+            (area.x, area.y + (row.min(view_h - 1)) as u16)
+        });
         f.render_widget(Paragraph::new(lines), area);
-        return;
+        return cursor;
     }
     let layout = app.transcript.layout(width, theme);
     let extra = pending_start_lines(app, width, theme, layout.total > 0);
@@ -548,43 +635,13 @@ fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         .min(total);
     let max_top = total.saturating_sub(view_h).max(floor);
 
-    // Bring a selected item or a search hit into view.
-    if let Some(reveal) = app.reveal.take() {
-        let want = match reveal {
-            Reveal::Selected => app.transcript.selected.and_then(|i| {
-                let start = *layout.starts.get(i)?;
-                let end = layout
-                    .starts
-                    .get(i + 1)
-                    .copied()
-                    .unwrap_or(layout.live_start);
-                Some((start, end.max(start + 1)))
-            }),
-            Reveal::Match { entry, nth } => {
-                let q = app
-                    .search
-                    .as_ref()
-                    .map(|s| s.query.clone())
-                    .unwrap_or_default();
-                let off = app.transcript.match_line(entry, nth, &q, width, theme);
-                layout.starts.get(entry).map(|s| (s + off, s + off + 1))
-            }
-        };
-        if let Some((start, end)) = want {
-            let cur = if app.follow {
-                max_top
-            } else {
-                app.top.min(max_top)
-            };
-            let new = if start < cur {
-                start
-            } else if end > cur + view_h {
-                (end.saturating_sub(view_h)).min(start)
-            } else {
-                cur
-            };
-            app.top = new.min(max_top);
-            app.follow = app.top >= max_top;
+    // The cursor stays in view while the view is not following (a fold, a resize or output
+    // above it may have moved it).
+    let crow = app.cursor_row(&layout, total);
+    if !app.follow {
+        let cur = app.top.min(max_top);
+        if crow < cur || crow >= cur + view_h {
+            app.top = (crow + 1).saturating_sub(view_h / 2).min(max_top);
         }
     }
     let top = if app.follow {
@@ -604,10 +661,6 @@ fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     app.geom.total = total;
     app.geom.view_h = view_h;
     app.geom.floor = floor;
-    app.top_entry = layout
-        .starts
-        .partition_point(|&s| s <= top)
-        .saturating_sub(1);
 
     let visible = app.transcript.visible(&layout, top, view_h, width, theme);
     let query = app
@@ -615,7 +668,11 @@ fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         .as_ref()
         .map(|s| s.query.clone())
         .filter(|q| !q.is_empty());
-    let selected = app.transcript.selected;
+    let selected = if app.focus == Focus::Transcript {
+        app.transcript.selected
+    } else {
+        None
+    };
     let frame = spinner_frame(app, theme);
     let mut rows: Vec<Line<'static>> = Vec::with_capacity(view_h);
     let mut first_of: Option<usize> = None;
@@ -657,7 +714,54 @@ fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         }
     }
     let _ = at;
+    // VISUAL selection in the transcript: reverse the selected characters.
+    if app.focus == Focus::Transcript && app.twin.win.in_visual() {
+        let (grid, layout) = app.transcript_grid();
+        if let Some(region) = app.twin_selection(&grid, &layout) {
+            for (i, line) in rows.iter_mut().enumerate() {
+                if let Some((from, to)) = cols_on_row(&grid, &region, top + i) {
+                    *line = highlight_cols(std::mem::take(line), from, to, theme.highlight());
+                }
+            }
+        }
+    }
+    // The cursor: a block on its character.
+    let cursor = if app.focus == Focus::Transcript
+        && app.mode.is_command_mode()
+        && crow >= top
+        && crow < top + view_h
+        && let Some(line) = rows.get(crow - top)
+    {
+        let col = app.twin.cur.col;
+        let before: String = items::plain_text(line).chars().take(col).collect();
+        let x = text_width(&before).min(width.saturating_sub(1));
+        Some((area.x + x as u16, area.y + (crow - top) as u16))
+    } else {
+        None
+    };
     f.render_widget(Paragraph::new(rows), area);
+    cursor
+}
+
+/// `line` with the characters `from..to` shown in `style`.
+fn highlight_cols(line: Line<'static>, from: usize, to: usize, style: Style) -> Line<'static> {
+    let mut cells: Vec<(char, Style)> = Vec::new();
+    for s in &line.spans {
+        for c in s.content.chars() {
+            cells.push((c, s.style));
+        }
+    }
+    for cell in cells.iter_mut().take(to).skip(from) {
+        cell.1 = cell.1.patch(style);
+    }
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (c, st) in cells {
+        match spans.last_mut() {
+            Some(last) if last.style == st => last.content.to_mut().push(c),
+            _ => spans.push(Span::styled(c.to_string(), st)),
+        }
+    }
+    Line::from(spans)
 }
 
 // ---------------------------------------------------------------------------- overlays
@@ -742,6 +846,31 @@ fn overlay_content(app: &App, inner_w: usize, theme: &Theme) -> (String, Vec<Lin
                 }
             }
             (" Approval: the full command ".to_string(), lines)
+        }
+        Some(Overlay::Registers) => {
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            lines.push(Line::from(Span::styled(
+                "Type  Name  Content",
+                theme.bold(),
+            )));
+            let regs = app.vim.regs.list();
+            if regs.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "(no register holds text yet)",
+                    dim,
+                )));
+            }
+            for (name, kind, text) in regs {
+                let shown: String = items::scrub(&text.replace('\n', "^J"))
+                    .chars()
+                    .take(inner_w.saturating_sub(14).max(8))
+                    .collect();
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {kind}   {name:<4}  "), theme.accent()),
+                    Span::raw(shown),
+                ]));
+            }
+            (" Registers ".to_string(), lines)
         }
         None => (String::new(), Vec::new()),
     }
@@ -972,6 +1101,7 @@ fn draw_picker(f: &mut Frame, app: &App, area_above: Rect, theme: &Theme) -> Opt
 /// Draw the whole interface.
 pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = f.area();
+    app.theme = *theme;
     app.on_resize(area.width as usize, area.height as usize);
     if area.width == 0 || area.height == 0 {
         return;
@@ -1039,7 +1169,7 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme) {
         chunks[0], chunks[1], chunks[2], chunks[3], chunks[4], chunks[5], chunks[6],
     );
 
-    draw_transcript(f, app, t_area, theme);
+    let transcript_cursor = draw_transcript(f, app, t_area, theme);
 
     if let (Some(lines), true) = (abox_lines, abox_h > 0) {
         let block = Block::bordered()
@@ -1188,6 +1318,15 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme) {
     if let Some(pos) = picker_cursor {
         f.set_cursor_position(pos);
     } else if app.overlay.is_none() {
+        if msg_cursor.is_none()
+            && let Some(pos) = transcript_cursor
+        {
+            f.set_cursor_position(pos);
+            return;
+        }
+        if msg_cursor.is_none() && app.focus == Focus::Approval && app.mode.is_command_mode() {
+            return;
+        }
         match msg_cursor {
             Some((row, col)) => {
                 f.set_cursor_position((

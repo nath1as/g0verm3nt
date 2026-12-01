@@ -255,9 +255,21 @@ pub struct RawToolOutput {
     pub exit_code: Option<i32>,
     pub taint: TaintLevel,
     pub notices: Vec<String>,
+    /// Size and identity of what an ordinary harness would have received for this call, when
+    /// that differs from `content` (a residual "unchanged" answer or a folded view of a file:
+    /// the plain harness would have received the file again, in full). `(chars, FNV-1a 64)`.
+    /// Telemetry only: it never reaches the model.
+    pub baseline_full: Option<(usize, u64)>,
 }
 
 impl RawToolOutput {
+    /// Say that an ordinary harness would have received `full` instead of `content` (for the
+    /// shadow baseline of `/agatho` only).
+    pub fn with_baseline_full(mut self, full: &str) -> Self {
+        self.baseline_full = Some((full.chars().count(), fnv1a64(full.as_bytes())));
+        self
+    }
+
     pub fn ok(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
@@ -265,6 +277,7 @@ impl RawToolOutput {
             exit_code: Some(0),
             taint: TaintLevel::TrustedUser,
             notices: Vec::new(),
+            baseline_full: None,
         }
     }
 
@@ -275,6 +288,7 @@ impl RawToolOutput {
             exit_code: Some(1),
             taint: TaintLevel::TrustedUser,
             notices: Vec::new(),
+            baseline_full: None,
         }
     }
 
@@ -1529,7 +1543,7 @@ impl ToolDispatcher {
             for notice in &raw.notices {
                 notices.push(self.redactor.redact(notice).text);
             }
-            let raw_stats = Some(RawOutputStats::of(&redacted.text, &elided));
+            let raw_stats = Some(RawOutputStats::of(&redacted.text, &elided, raw.baseline_full));
             outcomes.push(DispatchedToolOutcome {
                 result: ToolResult {
                     tool_call_id,
@@ -1914,7 +1928,7 @@ impl ToolDispatcher {
             notices.push(self.redactor.redact(notice).text);
         }
 
-        let raw_stats = Some(RawOutputStats::of(&redacted.text, &elided));
+        let raw_stats = Some(RawOutputStats::of(&redacted.text, &elided, raw.baseline_full));
         Ok(DispatchedToolOutcome {
             result: ToolResult {
                 tool_call_id: tool_call_id.to_string(),
@@ -2208,15 +2222,19 @@ pub struct RawOutputStats {
     pub omitted_lines: usize,
     /// FNV-1a 64 of the text; never persisted.
     pub hash: u64,
+    /// What an ordinary harness would have received instead (see
+    /// [`RawToolOutput::baseline_full`]).
+    pub baseline_full: Option<(usize, u64)>,
 }
 
 impl RawOutputStats {
-    fn of(raw: &str, elided: &agd_core::elision::ElidedOutput) -> Self {
+    fn of(raw: &str, elided: &agd_core::elision::ElidedOutput, baseline_full: Option<(usize, u64)>) -> Self {
         Self {
             chars: raw.chars().count(),
             lines: elided.original_lines,
             omitted_lines: elided.omitted_lines,
             hash: fnv1a64(raw.as_bytes()),
+            baseline_full,
         }
     }
 }
@@ -2508,6 +2526,27 @@ pub struct TurnEngineConfig {
     pub rebase_retain_recent_exchanges: usize,
     pub rebase_compact_tool_bytes: usize,
     pub generate_options: GenerateOptions,
+    /// The observer subagent loops started with this config report to (their calls and tool
+    /// calls, with role `subagent`). Not part of the serialised config.
+    #[serde(skip)]
+    pub subagent_observer: ObserverSlot,
+}
+
+/// An optional [`TurnObserver`] inside a config: cloneable, printable, never serialised, and
+/// equal to every other slot (it is not configuration).
+#[derive(Clone, Default)]
+pub struct ObserverSlot(pub Option<Arc<dyn TurnObserver>>);
+
+impl std::fmt::Debug for ObserverSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "ObserverSlot(set)" } else { "ObserverSlot(none)" })
+    }
+}
+
+impl PartialEq for ObserverSlot {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl Default for TurnEngineConfig {
@@ -2520,6 +2559,7 @@ impl Default for TurnEngineConfig {
             rebase_retain_recent_exchanges: 8,
             rebase_compact_tool_bytes: 512,
             generate_options: GenerateOptions::default(),
+            subagent_observer: ObserverSlot::default(),
         }
     }
 }
@@ -3141,12 +3181,20 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                 }
             };
 
+            let call_started = Instant::now();
             let gen_result = if params.budget.max_wall_ms < u64::MAX {
                 match tokio::time::timeout(Duration::from_millis(remaining_wall_ms.max(1)), call_fut)
                     .await
                 {
                     Ok(res) => res,
                     Err(_) => {
+                        // The cancelled call is observed (outcome `timeout`, no usage).
+                        router.record_timeout(
+                            &params.model_alias,
+                            params.caller_role,
+                            call_started.elapsed(),
+                            plan.estimated_tokens,
+                        );
                         current_exchange.outcome = TurnOutcome::BudgetExhausted;
                         break None;
                     }
@@ -3460,6 +3508,10 @@ fn tool_event(call: &ToolCall, outcome: &DispatchedToolOutcome) -> ToolEvent {
         Some(r) => (Sized::new(r.chars, r.hash), r.lines, r.omitted_lines),
         None => (Sized::of(content), content.lines().count(), 0),
     };
+    let baseline_full = outcome
+        .raw_stats
+        .and_then(|r| r.baseline_full)
+        .map(|(chars, hash)| Sized::new(chars, hash));
     let is_edit = matches!(call.name.as_str(), "fs_edit_hashline" | "fs_write" | "apply_patch");
     let edit = is_edit.then(|| {
         if content.contains("external_drift_detected") {
@@ -3483,6 +3535,7 @@ fn tool_event(call: &ToolCall, outcome: &DispatchedToolOutcome) -> ToolEvent {
         is_error: outcome.result.is_error,
         duration_ms: outcome.duration_ms,
         raw,
+        baseline_full,
         raw_lines,
         kept_chars: content.chars().count(),
         omitted_lines,
@@ -4242,13 +4295,14 @@ pub async fn spawn_subagent<B: ContinuumBackend>(
         generate_options,
         event_tx: None,
         allowed_bank0_tools: None,
-        observer: None,
+        // Calls and tool calls of the subagent are recorded with role `subagent`.
+        observer: config.subagent_observer.0.as_ref().and_then(|o| o.for_subagent()),
     };
 
     let mut no_steer = || None;
     let turn_report = agd_providers::router::with_call_label(
         "subagent",
-        execute_turn_loop(
+        crate::telemetry::with_subagent_scope(execute_turn_loop(
             backend,
             router,
             explicit_transport,
@@ -4258,7 +4312,7 @@ pub async fn spawn_subagent<B: ContinuumBackend>(
             None,
             params,
             &mut no_steer,
-        ),
+        )),
     )
     .await?;
 
@@ -4624,6 +4678,8 @@ mod tests {
     use agd_providers::chat_completions::{ChatCompletionsConfig, ChatCompletionsDialect};
     use agd_providers::router::{EndpointProfile, LocalSlotPolicy};
     use agd_providers::types::MockTransport;
+    use agd_providers::{BoxByteStream, HttpRequest};
+    use crate::telemetry::store::TelemetryStore as _;
 
     fn sonnet_model() -> ModelId {
         ModelId::new(ProviderId::Anthropic, "claude-sonnet-4-6")
@@ -6396,5 +6452,208 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r2.frozen_tools_count, 1);
+    }
+
+    // ----- telemetry of subagent loops and timeouts -----
+
+    /// A telemetry recorder over an in-memory store, wired as the router's call observer and
+    /// as the engine's subagent observer, the way the daemon does it.
+    fn telemetry_for(
+        router: &Arc<ModelRouter>,
+        engine: &mut TurnEngine,
+    ) -> (Arc<crate::telemetry::Telemetry>, Arc<crate::telemetry::store::MemoryStore>) {
+        let store = crate::telemetry::store::MemoryStore::new();
+        let telemetry = crate::telemetry::Telemetry::open(
+            store.clone(),
+            Arc::new(crate::telemetry::SystemClock),
+            Arc::clone(router.ledger()),
+            crate::telemetry::TelemetryConfig::default(),
+        );
+        router.set_observer(Arc::new(crate::telemetry::WeakCallObserver(Arc::downgrade(&telemetry))));
+        engine.config.subagent_observer = ObserverSlot(Some(
+            Arc::clone(&telemetry) as Arc<dyn crate::telemetry::events::TurnObserver>
+        ));
+        (telemetry, store)
+    }
+
+    fn rg_registry() -> ToolRegistry {
+        ToolRegistry::new().with_core_tool(CoreToolSpec::new(
+            ToolDef {
+                name: "rg".into(),
+                description: "Search files".into(),
+                input_schema: json!({ "type": "object" }),
+            },
+            ActionCategory::Read,
+            Arc::new(FnToolExecutor(|_name, _args, _ctx| async {
+                Ok(RawToolOutput::ok("src/resolve.rs:1: pub struct Resolve;"))
+            })),
+        ))
+    }
+
+    #[tokio::test]
+    async fn subagent_calls_and_tool_calls_are_recorded_with_role_subagent_and_stay_out_of_the_savings_pair() {
+        use agd_proto::AgathoWindow;
+        let transport = Arc::new(MockTransport::new());
+        transport.push_sse_chunks(sse_tool_calls_response(&[("s_rg", "rg", json!({ "query": "resolve" }))]));
+        transport.push_sse_chunks(sse_text_response("Found Resolve."));
+        let router = anthropic_router(Arc::clone(&transport));
+        let mut engine = TurnEngine::new(
+            Arc::clone(&router),
+            rg_registry(),
+            PolicyConfig::default_personal(),
+            SecretRedactor::new(&[]),
+            ElisionConfig::default(),
+        );
+        let (telemetry, store) = telemetry_for(&router, &mut engine);
+
+        let mut backend = InMemoryBackend::new();
+        let spec = SubagentSpec::new("exp-t", AgentRole::Explore, "sonnet", "locate Resolve")
+            .with_budget(SubagentBudget { max_tokens: 100_000, max_wall_ms: 5_000, max_steps: 2 });
+        let report = engine.spawn_subagent(&mut backend, spec).await.unwrap();
+        assert_eq!(report.steps_executed, 2);
+
+        let rep = telemetry.report(AgathoWindow::Hour);
+        assert_eq!(rep.calls, 2);
+        let sub = rep.cost.by_role.iter().find(|r| r.role == "subagent").expect("role subagent");
+        assert_eq!(sub.calls, 2);
+        assert!(sub.billed_usd > 0.0);
+        assert!(rep.cost.by_role.iter().all(|r| r.role == "subagent"));
+        // The tool call shows in the tool figures.
+        let rg = rep.quality.tools.iter().find(|t| t.tool == "rg").expect("rg recorded");
+        assert_eq!((rg.calls, rg.errors), (1, 0));
+        // Outside the savings pair: excluded, no baseline, no mind calls.
+        assert_eq!((rep.savings.calls, rep.savings.excluded_calls), (0, 2));
+        assert!(rep.savings.baseline.is_none());
+
+        let calls: Vec<crate::telemetry::agg::CallRecord> = store
+            .scan("raw/call/", usize::MAX, false)
+            .unwrap()
+            .into_iter()
+            .map(|(_, v)| serde_json::from_slice(&v).unwrap())
+            .collect();
+        assert_eq!(calls.len(), 2);
+        for c in &calls {
+            assert_eq!(c.role, "subagent");
+            let m = c.make_up.expect("prompt make-up of each subagent call");
+            assert!(m.tools > 0 && m.tier0 > 0, "{m:?}");
+            assert!(c.baseline.is_none());
+        }
+        let tools: Vec<crate::telemetry::agg::ToolRecord> = store
+            .scan("raw/tool/", usize::MAX, false)
+            .unwrap()
+            .into_iter()
+            .map(|(_, v)| serde_json::from_slice(&v).unwrap())
+            .collect();
+        assert_eq!(tools.len(), 1);
+        assert_eq!((tools[0].tool.as_str(), tools[0].role.as_str()), ("rg", "subagent"));
+        // No content: the task text, the reply and the tool output are nowhere in the store.
+        for (k, v) in store.snapshot() {
+            let text = String::from_utf8_lossy(&v);
+            assert!(!text.contains("Resolve") && !k.contains("Resolve"), "{k}");
+        }
+    }
+
+    /// Never answers.
+    struct HangTransport;
+    impl HttpTransport for HangTransport {
+        fn post_stream<'a>(
+            &'a self,
+            _req: HttpRequest,
+        ) -> agd_providers::types::ProviderFuture<'a, std::result::Result<BoxByteStream, ProviderError>> {
+            Box::pin(futures::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_cancelled_by_the_wall_clock_budget_is_observed_with_outcome_timeout() {
+        use agd_proto::AgathoWindow;
+        let dialect = Arc::new(AnthropicDialect::new(AnthropicConfig::anthropic("sk-ant-test-key")));
+        let router = Arc::new(
+            ModelRouter::new(Arc::new(HangTransport))
+                .with_endpoint(EndpointProfile::new(
+                    "anthropic-main",
+                    ProviderId::Anthropic,
+                    dialect,
+                    LocalSlotPolicy::UnboundedPool,
+                ))
+                .with_alias("sonnet", "anthropic-main", sonnet_model()),
+        );
+        let mut engine = TurnEngine::new(
+            Arc::clone(&router),
+            rg_registry(),
+            PolicyConfig::default_personal(),
+            SecretRedactor::new(&[]),
+            ElisionConfig::default(),
+        );
+        let (telemetry, store) = telemetry_for(&router, &mut engine);
+        let mut backend = InMemoryBackend::new();
+        let spec = SubagentSpec::new("exp-to", AgentRole::Explore, "sonnet", "never answered")
+            .with_budget(SubagentBudget { max_tokens: 100_000, max_wall_ms: 150, max_steps: 2 });
+        let report = engine.spawn_subagent(&mut backend, spec).await.unwrap();
+        assert!(report.budget_exhausted);
+
+        telemetry.flush();
+        let calls: Vec<crate::telemetry::agg::CallRecord> = store
+            .scan("raw/call/", usize::MAX, false)
+            .unwrap()
+            .into_iter()
+            .map(|(_, v)| serde_json::from_slice(&v).unwrap())
+            .collect();
+        assert_eq!(calls.len(), 1, "the cancelled call is recorded once");
+        assert_eq!(calls[0].outcome, "timeout");
+        assert_eq!((calls[0].role.as_str(), calls[0].input, calls[0].output), ("subagent", 0, 0));
+        assert!(calls[0].total_ms >= 100, "{}", calls[0].total_ms);
+        assert_eq!(calls[0].billed_usd, 0.0);
+        let rep = telemetry.report(AgathoWindow::Hour);
+        assert_eq!(rep.calls, 1);
+    }
+
+    #[derive(Default)]
+    struct ToolEvents(std::sync::Mutex<Vec<ToolEvent>>);
+    impl TurnObserver for ToolEvents {
+        fn tool_finished(&self, e: &ToolEvent) {
+            self.0.lock().unwrap().push(e.clone());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_output_that_names_its_baseline_size_reaches_the_tool_event() {
+        let transport = Arc::new(MockTransport::new());
+        transport.push_sse_chunks(sse_tool_calls_response(&[("c1", "rg", json!({ "query": "x" }))]));
+        transport.push_sse_chunks(sse_text_response("done"));
+        let registry = ToolRegistry::new().with_core_tool(CoreToolSpec::new(
+            ToolDef {
+                name: "rg".into(),
+                description: "Search files".into(),
+                input_schema: json!({ "type": "object" }),
+            },
+            ActionCategory::Read,
+            Arc::new(FnToolExecutor(|_name, _args, _ctx| async {
+                // A stub for the model; an ordinary harness would have received 5,000 characters.
+                Ok(RawToolOutput::ok("[unchanged_residual] a.rs").with_baseline_full(&"x".repeat(5_000)))
+            })),
+        ));
+        let events = Arc::new(ToolEvents::default());
+        let mut engine = TurnEngine::new(
+            anthropic_router(Arc::clone(&transport)),
+            registry,
+            PolicyConfig::default_personal(),
+            SecretRedactor::new(&[]),
+            ElisionConfig::default(),
+        )
+        .with_observer(Arc::clone(&events) as Arc<dyn TurnObserver>);
+        let mut backend = InMemoryBackend::new();
+        let report = engine
+            .run_turn(&mut backend, TurnRequest::new("sonnet", "go").with_now_ms(10_000), || None)
+            .await
+            .unwrap();
+        assert_eq!(report.exchange.steps[0].tool_results[0].content, "[unchanged_residual] a.rs");
+        let seen = events.0.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let e = &seen[0];
+        // What really happened: the stub. What the baseline is told: the file.
+        assert_eq!(e.raw.chars, "[unchanged_residual] a.rs".len());
+        assert_eq!(e.kept_chars, e.raw.chars);
+        assert_eq!(e.baseline_full.map(|s| s.chars), Some(5_000));
     }
 }

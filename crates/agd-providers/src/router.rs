@@ -36,6 +36,9 @@ pub async fn with_call_label<F: std::future::Future>(label: &'static str, fut: F
 pub enum CallOutcome {
     Ok,
     ContextOverflow,
+    /// The caller gave up after a wall-clock timeout; the call was cancelled (see
+    /// [`ModelRouter::record_external_call`]).
+    Timeout,
     /// Any other provider error, by class: `http_status`, `transport`, `decode`, `config`,
     /// `slot_busy`, `json`.
     Error(&'static str),
@@ -571,6 +574,71 @@ impl ModelRouter {
     pub async fn acquire_slot(&self, alias: &str, role: CallerRole) -> Result<LocalSlotGuard> {
         let (registered, _) = self.resolve_registered(alias)?;
         registered.slot_pool.acquire(role).await
+    }
+
+    /// Report a call that did not go through [`Self::generate`] to the ledger and the
+    /// [`CallObserver`]: a key-validation request, or a call its caller cancelled after a
+    /// wall-clock timeout (`CallOutcome::Timeout`, no usage). `usage` of a successful call is
+    /// priced into the ledger exactly as a routed call's is. The label is the one set by
+    /// [`with_call_label`] around the caller, else `label`. Never fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_external_call(
+        &self,
+        model: &ModelId,
+        role: CallerRole,
+        label: &'static str,
+        outcome: CallOutcome,
+        usage: Option<UsageReport>,
+        total_ms: u64,
+        first_token_ms: Option<u64>,
+        est_prompt_tokens: usize,
+    ) {
+        if let (CallOutcome::Ok, Some(usage)) = (outcome, usage) {
+            self.ledger.lock().unwrap_or_else(|e| e.into_inner()).record(model, usage);
+        }
+        let observer = self.observer.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(observer) = observer else {
+            return;
+        };
+        let obs = CallObservation {
+            model: model.clone(),
+            role,
+            label: CALL_LABEL.try_with(|l| *l).unwrap_or(label),
+            outcome,
+            usage,
+            total_ms,
+            first_token_ms,
+            est_prompt_tokens,
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer.call_finished(&obs)));
+    }
+
+    /// The call to `alias` was cancelled by the caller's wall-clock timeout after `elapsed`:
+    /// observe it with outcome `timeout`. An unknown alias is ignored.
+    pub fn record_timeout(
+        &self,
+        alias: &str,
+        role: CallerRole,
+        elapsed: std::time::Duration,
+        est_prompt_tokens: usize,
+    ) {
+        let Ok((_, model)) = self.resolve_alias(alias) else {
+            return;
+        };
+        let default_label = match role {
+            CallerRole::Continuum => "mind",
+            CallerRole::SideCallOrSubagent => "side_call",
+        };
+        self.record_external_call(
+            &model,
+            role,
+            default_label,
+            CallOutcome::Timeout,
+            None,
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            None,
+            est_prompt_tokens,
+        );
     }
 
     /// Dispatch a streaming inference call for `alias` using the router's configured transport.

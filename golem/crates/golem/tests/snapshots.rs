@@ -29,6 +29,57 @@ fn check(name: &str, screen: &str) {
     assert_eq!(screen.lines().count(), 30, "a snapshot is one 100x30 frame");
 }
 
+/// Like [`check`] for a frame whose cursor and selection matter: the plain text cannot show
+/// them, so the file carries them after the 30 rows of the frame.
+fn check_with_cursor(name: &str, r: &mut Rig) {
+    use ratatui::backend::{Backend, TestBackend};
+    use ratatui::style::Modifier;
+    r.app.now = r.now;
+    let mut term = ratatui::Terminal::new(TestBackend::new(100, 30)).unwrap();
+    for _ in 0..2 {
+        term.draw(|f| golem::view::draw(f, &mut r.app, &theme()))
+            .unwrap();
+    }
+    let screen = golem::view::buffer_lines(term.backend().buffer()).join("\n") + "\n";
+    let cursor = term.backend_mut().get_cursor_position().unwrap();
+    let buf = term.backend().buffer();
+    let mut meta = format!("--- cursor: column {}, row {}\n", cursor.x, cursor.y);
+    for y in 0..30u16 {
+        let mut runs: Vec<(u16, u16)> = Vec::new();
+        for x in 0..100u16 {
+            if buf[(x, y)].modifier.contains(Modifier::REVERSED) {
+                match runs.last_mut() {
+                    Some(last) if last.1 + 1 == x => last.1 = x,
+                    _ => runs.push((x, x)),
+                }
+            }
+        }
+        // The mode block is reversed too: leave the status line out.
+        if y == 28 {
+            continue;
+        }
+        for (a, b) in runs {
+            meta.push_str(&format!("--- selected: row {y}, columns {a}..={b}\n"));
+        }
+    }
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/snapshots")
+        .join(format!("{name}.txt"));
+    let whole = format!("{screen}{meta}");
+    if std::env::var_os("GOLEM_UPDATE_SNAPSHOTS").is_some() {
+        std::fs::write(&path, whole).unwrap();
+        return;
+    }
+    let expected = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+        panic!("missing snapshot {name}.txt; run with GOLEM_UPDATE_SNAPSHOTS=1")
+    });
+    assert!(
+        expected == whole,
+        "snapshot {name}.txt changed.\n--- expected\n{expected}\n--- actual\n{whole}"
+    );
+    assert_eq!(screen.lines().count(), 30);
+}
+
 /// The conversation of the spec's example: a prompt, folded reasoning, two tool calls (one fails),
 /// a Markdown answer with a code block and a list, and the turn-end rule.
 fn conversation() -> Rig {
@@ -100,7 +151,7 @@ fn streaming() {
     );
     r.app.apply_status(&status(false), r.now);
     r.advance(12_000);
-    r.keys("then update the changelog");
+    r.keys("ithen update the changelog");
     r.press(alt(KeyCode::Enter));
     r.keys("and ");
     check("streaming", &r.screen(100, 30));
@@ -110,7 +161,7 @@ fn streaming() {
 fn command_menu() {
     let mut r = Rig::new();
     r.app.apply_status(&status(true), r.now);
-    r.keys("/mo");
+    r.keys("i/mo");
     check("command_menu", &r.screen(100, 30));
 }
 
@@ -124,6 +175,9 @@ fn model_picker() {
         available,
         is_default: false,
         note: None,
+        context_length: None,
+        input_per_mtok_usd: None,
+        output_per_mtok_usd: None,
     };
     let mut r = Rig::new();
     let mut caps = r.app.capabilities.clone().unwrap();
@@ -158,7 +212,7 @@ fn model_picker() {
         ),
         info("local:default", "local", &["local"], true),
     ];
-    r.keys("/model");
+    r.keys("i/model");
     r.code(KeyCode::Enter);
     r.app.picker_loaded(
         golem::picker::RemoteList::Models,
@@ -188,7 +242,7 @@ fn approval() {
         can_always: true,
         guard: true,
     });
-    r.esc();
+    r.keys("ga");
     r.advance(500);
     r.advance(3_000);
     check("approval", &r.screen(100, 30));
@@ -198,7 +252,7 @@ fn approval() {
 fn secret_entry() {
     let mut r = Rig::new();
     r.app.apply_status(&status(true), r.now);
-    r.keys("/provider add synthetic");
+    r.keys("i/provider add synthetic");
     r.code(KeyCode::Enter);
     r.keys("typedsecretvalue");
     check("secret_entry", &r.screen(100, 30));
@@ -208,7 +262,7 @@ fn secret_entry() {
 fn help() {
     let mut r = Rig::new();
     r.app.apply_status(&status(true), r.now);
-    r.keys("?");
+    r.keys("g?");
     check("help", &r.screen(100, 30));
 }
 
@@ -220,4 +274,27 @@ fn normal_search() {
     r.code(KeyCode::Enter);
     r.keys("n");
     check("normal_search", &r.screen(100, 30));
+}
+
+#[test]
+fn vim_transcript_visual() {
+    let mut r = conversation();
+    r.screen(100, 30);
+    // Search for the answer, then select two words from the hit in VISUAL mode.
+    r.keys("/parse_span");
+    r.code(KeyCode::Enter);
+    r.esc();
+    r.keys("0wwv2e");
+    check_with_cursor("vim_transcript_visual", &mut r);
+}
+
+#[test]
+fn vim_prompt_normal() {
+    let mut r = conversation();
+    r.keys("ialpha beta gamma");
+    r.press(ctrl('j'));
+    r.keys("delta epsilon zeta");
+    r.esc();
+    r.keys("k0w\"a2y");
+    check_with_cursor("vim_prompt_normal", &mut r);
 }

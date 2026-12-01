@@ -74,6 +74,8 @@ def main():
         return screen.everything()
 
     pump(2.0, lambda: "tools run on this machine" in shown())
+    os.write(fd, b"i")  # golem starts in NORMAL mode: `i` goes to the prompt
+    pump(0.3)
     os.write(fd, b"please write the file\r")
     pump(20, lambda: os.path.exists(expect_file) and FINAL_REPLY in shown())
     os.write(fd, b"\x1b")  # INSERT -> NORMAL

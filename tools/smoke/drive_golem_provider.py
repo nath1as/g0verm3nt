@@ -96,6 +96,9 @@ def main():
 
     scr = s.screen
 
+    # golem starts in NORMAL mode: `i` goes to the prompt.
+    s.send("i", 0.3)
+
     # 1. A key as a command argument is refused and not echoed back.
     s.send(f"/provider add synthetic {ARG_TOKEN}", 0.5)
     mark = len(s.raw())

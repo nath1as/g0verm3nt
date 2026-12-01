@@ -53,6 +53,34 @@ pub fn restore_to<W: Write>(out: &mut W, active: &AtomicBool) -> io::Result<()> 
     written.and(raw)
 }
 
+/// Ctrl-z: restore the terminal, stop the process (the shell takes over; `fg` continues it),
+/// then take the terminal again.
+pub fn suspend() -> io::Result<()> {
+    suspend_with(&mut io::stdout(), &ACTIVE, raise_sigtstp, enter)
+}
+
+/// [`suspend`] against any writer, flag, stop and re-enter (the seam its test uses).
+pub fn suspend_with<W: Write>(
+    out: &mut W,
+    active: &AtomicBool,
+    stop: impl FnOnce(),
+    reenter: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    restore_to(out, active)?;
+    out.flush()?;
+    stop();
+    reenter()
+}
+
+#[allow(unsafe_code)]
+fn raise_sigtstp() {
+    // SAFETY: `raise` only sends a signal to this process; the default action of SIGTSTP stops
+    // it until SIGCONT, and nothing is borrowed across the call.
+    unsafe {
+        libc::raise(libc::SIGTSTP);
+    }
+}
+
 /// Restores the terminal when dropped.
 pub struct TerminalGuard(());
 
@@ -85,7 +113,10 @@ pub fn install_panic_hook() {
 pub fn cursor_style(mode: Mode) -> SetCursorStyle {
     match mode {
         Mode::Insert | Mode::Command | Mode::Search | Mode::Secret => SetCursorStyle::SteadyBar,
-        Mode::Normal => SetCursorStyle::SteadyBlock,
+        Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
+            SetCursorStyle::SteadyBlock
+        }
+        Mode::Replace => SetCursorStyle::SteadyUnderScore,
     }
 }
 
@@ -128,8 +159,45 @@ mod tests {
     }
 
     #[test]
+    fn suspend_restores_the_terminal_stops_and_takes_it_again() {
+        let flag = AtomicBool::new(true);
+        let mut out = Vec::new();
+        let order = std::cell::RefCell::new(Vec::new());
+        let seen_before_stop = std::cell::RefCell::new(String::new());
+        suspend_with(
+            &mut out,
+            &flag,
+            || {
+                order.borrow_mut().push("stop");
+                *seen_before_stop.borrow_mut() = "stopped".into();
+            },
+            || {
+                order.borrow_mut().push("reenter");
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(*order.borrow(), vec!["stop", "reenter"]);
+        let text = String::from_utf8_lossy(&out).to_string();
+        assert!(
+            text.contains("\x1b[?1049l"),
+            "the alternate screen is left before stopping"
+        );
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "the terminal is ours again afterwards"
+        );
+    }
+
+    #[test]
     fn cursor_follows_the_mode() {
         assert_eq!(cursor_style(Mode::Insert), SetCursorStyle::SteadyBar);
         assert_eq!(cursor_style(Mode::Normal), SetCursorStyle::SteadyBlock);
+        assert_eq!(cursor_style(Mode::VisualLine), SetCursorStyle::SteadyBlock);
+        assert_eq!(
+            cursor_style(Mode::Replace),
+            SetCursorStyle::SteadyUnderScore
+        );
     }
 }

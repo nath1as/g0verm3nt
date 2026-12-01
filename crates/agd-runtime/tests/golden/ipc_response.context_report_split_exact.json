@@ -1,0 +1,15 @@
+{
+  "kind": "context_report",
+  "budget_tokens": 128000,
+  "used_tokens": 52800,
+  "parts": [
+    {
+      "label": "instructions",
+      "tokens": 52800
+    }
+  ],
+  "last_cache_hit_pct": 71.0,
+  "untrusted_sources": 0,
+  "estimated": false,
+  "split_estimated": false
+}

@@ -1,7 +1,11 @@
 //! A small multi-line text buffer with a cursor, used for the prompt, the `:` command line and
 //! the `/` search line.
 
+use std::borrow::Cow;
+
 use unicode_width::UnicodeWidthChar;
+
+use crate::vim::{Pos, TextBuf, TextGrid};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InputBuf {
@@ -231,6 +235,73 @@ impl InputBuf {
             .map(|c| c.width().unwrap_or(0))
             .sum();
         (row, col)
+    }
+}
+
+impl InputBuf {
+    /// The cursor as a line and a character column.
+    pub fn pos(&self) -> Pos {
+        let (row, col) = self.row_col();
+        Pos::new(row, col)
+    }
+
+    /// Put the cursor at a line and character column (clamped to the text).
+    pub fn set_pos(&mut self, p: Pos) {
+        let rows = self.text.split('\n').count();
+        let row = p.row.min(rows.saturating_sub(1));
+        let line_len = self
+            .text
+            .split('\n')
+            .nth(row)
+            .map_or(0, |l| l.chars().count());
+        self.cursor = self.byte_at(row, p.col.min(line_len));
+    }
+
+    fn byte_of(&self, p: Pos) -> usize {
+        let mut offset = 0;
+        for (i, line) in self.text.split('\n').enumerate() {
+            if i == p.row {
+                let within: usize = line.chars().take(p.col).map(char::len_utf8).sum();
+                return offset + within;
+            }
+            offset += line.len() + 1;
+        }
+        self.text.len()
+    }
+}
+
+impl TextGrid for InputBuf {
+    fn line_count(&self) -> usize {
+        self.text.split('\n').count().max(1)
+    }
+    fn line(&self, row: usize) -> Cow<'_, str> {
+        Cow::Borrowed(self.text.split('\n').nth(row).unwrap_or(""))
+    }
+}
+
+impl TextBuf for InputBuf {
+    fn editable(&self) -> bool {
+        true
+    }
+    fn replace(&mut self, start: Pos, end: Pos, text: &str) {
+        let a = self.byte_of(start);
+        let b = self.byte_of(end).max(a);
+        self.text.replace_range(a..b, text);
+        let mut c = self.cursor.min(self.text.len());
+        while !self.text.is_char_boundary(c) {
+            c -= 1;
+        }
+        self.cursor = c;
+    }
+    fn set_text(&mut self, text: &str) {
+        let c = self.cursor;
+        self.text.clear();
+        self.text.push_str(text);
+        let mut c = c.min(self.text.len());
+        while !self.text.is_char_boundary(c) {
+            c -= 1;
+        }
+        self.cursor = c;
     }
 }
 

@@ -75,7 +75,16 @@ const fn ctrl_code(code: KeyCode) -> Key {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
     Insert,
+    /// NORMAL mode: windows and the keys golem adds to Vim.
     Normal,
+    /// Motions, in both windows.
+    Motion,
+    /// VISUAL mode, text objects, registers and yanking.
+    Visual,
+    /// Editing, in the prompt window.
+    Edit,
+    /// Leaving, and what is not offered.
+    Leave,
     /// The `:` command line and the `/` search line.
     Line,
     /// The command menu above the input box.
@@ -92,7 +101,11 @@ impl Scope {
     pub fn title(self) -> &'static str {
         match self {
             Scope::Insert => "INSERT (typing goes to the input box)",
-            Scope::Normal => "NORMAL (the keyboard drives the transcript)",
+            Scope::Normal => "NORMAL: windows (Esc from INSERT goes here)",
+            Scope::Motion => "Motions (both windows; counts work as in Vim)",
+            Scope::Visual => "VISUAL mode, text objects, registers, yanking (both windows)",
+            Scope::Edit => "Editing (prompt window; E21 in the read-only transcript)",
+            Scope::Leave => "Leaving, and what is not offered",
             Scope::Line => "COMMAND (:) and search (/) lines",
             Scope::Menu => "Command menu (opens on / at the start of the input)",
             Scope::Picker => "Picker (a command run without its argument; type to filter)",
@@ -105,6 +118,14 @@ impl Scope {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Act {
+    /// Handled by the Vim engine (`crate::vim`); the table row documents it.
+    Vim,
+    /// `Ctrl-r {register}` in INSERT.
+    InsertRegister,
+    /// `Ctrl-o {command}` in INSERT.
+    InsertOnce,
+    /// `Ctrl-z`.
+    Suspend,
     // text editing (INSERT, COMMAND, SEARCH)
     Left,
     Right,
@@ -128,32 +149,10 @@ pub enum Act {
     CtrlD,
     SlashMenu,
     Paste,
-    // NORMAL
-    ScrollDown,
-    ScrollUp,
-    HalfDown,
-    HalfUp,
-    PageDown,
-    PageUp,
-    Top,
-    Bottom,
+    // NORMAL (the rest is `Vim`)
     ClearView,
-    PrevItem,
-    NextItem,
     ToggleFold,
-    UnfoldAll,
-    FoldAll,
-    Yank,
-    SearchStart,
-    SearchNext,
-    SearchPrev,
-    CommandStart,
-    InsertHere,
-    InsertAfter,
-    InsertEnd,
-    InsertStart,
     Help,
-    QuitKeys,
     Escape,
     // command line
     CancelLine,
@@ -235,7 +234,9 @@ const fn sq(
 
 use Act::*;
 use KeyCode as C;
-use Scope::{Approval, Insert, Line, Menu, Normal, Overlay, Picker, Secret};
+use Scope::{
+    Approval, Edit, Insert, Leave, Line, Menu, Motion, Normal, Overlay, Picker, Secret, Visual,
+};
 
 pub static KEYMAP: &[Binding] = &[
     // ---- INSERT ----
@@ -332,7 +333,7 @@ pub static KEYMAP: &[Binding] = &[
         Insert,
         &[code(C::Esc)],
         "Esc",
-        "close the menu, otherwise NORMAL mode",
+        "close the menu, otherwise NORMAL: the prompt window if it has text, the transcript if empty, the approval box if one waits",
         ToNormal,
     ),
     b(
@@ -356,6 +357,27 @@ pub static KEYMAP: &[Binding] = &[
         "clear the view (history stays; scroll up to see it)",
         ClearView,
     ),
+    b(
+        Insert,
+        &[ctrl('r')],
+        "Ctrl-R {reg}",
+        "paste a register (\"a, \"0, \"\" ...)",
+        InsertRegister,
+    ),
+    b(
+        Insert,
+        &[ctrl('o')],
+        "Ctrl-O {cmd}",
+        "one NORMAL command, then INSERT again",
+        InsertOnce,
+    ),
+    b(
+        Insert,
+        &[ctrl('z')],
+        "Ctrl-Z",
+        "suspend golem (fg brings it back)",
+        Suspend,
+    ),
     b(Insert, &[k('?')], "?", "help (on an empty input)", Help),
     b(
         Insert,
@@ -371,51 +393,53 @@ pub static KEYMAP: &[Binding] = &[
         "inserted as text, newlines included; never sent by the paste",
         Paste,
     ),
-    // ---- NORMAL ----
-    b(
+    // ---- NORMAL: windows ----
+    sq(
         Normal,
-        &[k('j'), code(C::Down)],
-        "j / Down",
-        "scroll a line down",
-        ScrollDown,
+        &[ctrl('w'), k('j')],
+        "Ctrl-W j / k / w",
+        "move to the window below / above / the next: transcript, approval box (when one waits), prompt",
+        Vim,
     ),
     b(
         Normal,
-        &[k('k'), code(C::Up)],
-        "k / Up",
-        "scroll a line up",
-        ScrollUp,
-    ),
-    b(Normal, &[ctrl('d')], "Ctrl-D", "half a page down", HalfDown),
-    b(Normal, &[ctrl('u')], "Ctrl-U", "half a page up", HalfUp),
-    b(
-        Normal,
-        &[ctrl('f'), code(C::PageDown)],
-        "Ctrl-F / PageDown",
-        "a page down",
-        PageDown,
-    ),
-    b(
-        Normal,
-        &[ctrl('b'), code(C::PageUp)],
-        "Ctrl-B / PageUp",
-        "a page up",
-        PageUp,
+        &[k('i'), k('a'), k('I'), k('A'), k('o'), k('O')],
+        "i a I A o O",
+        "INSERT mode in the prompt (from the transcript too)",
+        Vim,
     ),
     sq(
         Normal,
-        &[k('g'), k('g')],
-        "gg",
-        "top of the transcript",
-        Top,
+        &[k('g'), k('a')],
+        "ga",
+        "go to the approval box (when one is pending)",
+        Vim,
     ),
-    b(
+    sq(
         Normal,
-        &[k('G')],
-        "G",
-        "bottom (resumes following new output)",
-        Bottom,
+        &[k('g'), k('?')],
+        "g? / F1 / :help",
+        "this help",
+        Vim,
     ),
+    b(Normal, &[code(C::F(1))], "F1", "", Help),
+    sq(
+        Normal,
+        &[k('z'), k('a')],
+        "za / Tab",
+        "fold or unfold the item under the cursor (Tab goes forward in the jump list when it can)",
+        Vim,
+    ),
+    b(Normal, &[code(C::Tab)], "Tab", "", ToggleFold),
+    sq(
+        Normal,
+        &[k('z'), k('o')],
+        "zo / zc",
+        "open / close the fold of the item",
+        Vim,
+    ),
+    sq(Normal, &[k('z'), k('R')], "zR", "unfold all", Vim),
+    sq(Normal, &[k('z'), k('M')], "zM", "fold all", Vim),
     b(
         Normal,
         &[ctrl('l')],
@@ -423,49 +447,365 @@ pub static KEYMAP: &[Binding] = &[
         "clear the view (history stays; scroll up to see it)",
         ClearView,
     ),
-    b(Normal, &[k('{')], "{", "select the previous item", PrevItem),
-    b(Normal, &[k('}')], "}", "select the next item", NextItem),
-    sq(
-        Normal,
-        &[k('z'), k('a')],
-        "za / Tab",
-        "fold or unfold the selected item",
-        ToggleFold,
-    ),
-    b(Normal, &[code(C::Tab)], "Tab", "", ToggleFold),
-    sq(Normal, &[k('z'), k('R')], "zR", "unfold all", UnfoldAll),
-    sq(Normal, &[k('z'), k('M')], "zM", "fold all", FoldAll),
-    sq(
-        Normal,
-        &[k('y'), k('y')],
-        "yy",
-        "copy the selected item (OSC 52)",
-        Yank,
-    ),
-    b(Normal, &[k('/')], "/", "search the transcript", SearchStart),
-    b(Normal, &[k('n')], "n", "next match", SearchNext),
-    b(Normal, &[k('N')], "N", "previous match", SearchPrev),
-    b(Normal, &[k(':')], ":", "COMMAND mode", CommandStart),
-    b(Normal, &[k('i')], "i", "INSERT mode", InsertHere),
-    b(Normal, &[k('a')], "a", "", InsertAfter),
-    b(Normal, &[k('A')], "A", "", InsertEnd),
+    b(Normal, &[ctrl('c')], "Ctrl-C", "press twice to quit", CtrlC),
     b(
         Normal,
-        &[k('I')],
-        "I",
-        "INSERT mode, cursor at the start",
-        InsertStart,
+        &[ctrl('z')],
+        "Ctrl-Z",
+        "suspend golem (fg brings it back)",
+        Suspend,
     ),
-    b(Normal, &[k('?')], "?", "this help", Help),
-    sq(Normal, &[k('Z'), k('Z')], "ZZ", "quit", QuitKeys),
+    b(
+        Normal,
+        &[k(':')],
+        ":",
+        "COMMAND mode (Vim's `:` and golem's commands)",
+        Vim,
+    ),
     b(
         Normal,
         &[code(C::Esc)],
         "Esc",
-        "clear the search highlight and a pending key",
+        "clear the search highlight, a pending key, or leave VISUAL mode",
         Escape,
     ),
-    b(Normal, &[ctrl('c')], "Ctrl-C", "press twice to quit", CtrlC),
+    // ---- Motions ----
+    b(
+        Motion,
+        &[
+            k('h'),
+            k('j'),
+            k('k'),
+            k('l'),
+            code(C::Left),
+            code(C::Down),
+            code(C::Up),
+            code(C::Right),
+        ],
+        "h j k l, arrows",
+        "left, down, up, right; the transcript moves by displayed row (5j)",
+        Vim,
+    ),
+    b(
+        Motion,
+        &[k('0'), k('^'), k('$')],
+        "0 ^ $",
+        "start of line, first non-blank, end of line (2$: end of the next line)",
+        Vim,
+    ),
+    sq(
+        Motion,
+        &[k('g'), k('_')],
+        "g_",
+        "last non-blank of the line",
+        Vim,
+    ),
+    sq(
+        Motion,
+        &[k('g'), k('g')],
+        "gg {n}gg",
+        "first line, or line n",
+        Vim,
+    ),
+    b(
+        Motion,
+        &[k('G')],
+        "G {n}G",
+        "last line, or line n (G resumes following new output)",
+        Vim,
+    ),
+    b(
+        Motion,
+        &[k('%')],
+        "% {n}%",
+        "the matching ( [ { } ] ); with a count, that percent of the buffer",
+        Vim,
+    ),
+    b(
+        Motion,
+        &[k('+'), k('-')],
+        "+ -",
+        "first non-blank of the next / previous line",
+        Vim,
+    ),
+    b(
+        Motion,
+        &[k('w'), k('W'), k('b'), k('B'), k('e'), k('E')],
+        "w W b B e E",
+        "word motions (capitals: words split only at blanks)",
+        Vim,
+    ),
+    sq(
+        Motion,
+        &[k('g'), k('e')],
+        "ge gE",
+        "back to the end of the previous word",
+        Vim,
+    ),
+    b(
+        Motion,
+        &[],
+        "f{c} t{c} F{c} T{c}",
+        "find a character on the line (to / till)",
+        Vim,
+    ),
+    b(
+        Motion,
+        &[k(';'), k(',')],
+        "; ,",
+        "repeat / reverse the last f t F T",
+        Vim,
+    ),
+    b(
+        Motion,
+        &[k('/'), k('?')],
+        "/ ?",
+        "search forward / backward (literal, ignores case; Enter keeps, Esc cancels)",
+        Vim,
+    ),
+    b(
+        Motion,
+        &[k('n'), k('N')],
+        "n N",
+        "next / previous match",
+        Vim,
+    ),
+    b(
+        Motion,
+        &[k('*'), k('#')],
+        "* #",
+        "search for the word under the cursor, forward / backward",
+        Vim,
+    ),
+    b(
+        Motion,
+        &[k('{'), k('}')],
+        "{ }",
+        "previous / next paragraph (in the transcript: a message)",
+        Vim,
+    ),
+    b(
+        Motion,
+        &[k('H'), k('M'), k('L')],
+        "H M L",
+        "top, middle, bottom line of the view",
+        Vim,
+    ),
+    b(
+        Motion,
+        &[ctrl('d'), ctrl('u')],
+        "Ctrl-D Ctrl-U",
+        "half a screen down / up",
+        Vim,
+    ),
+    b(
+        Motion,
+        &[ctrl('f'), ctrl('b'), code(C::PageDown), code(C::PageUp)],
+        "Ctrl-F Ctrl-B",
+        "a screen down / up (PageDown, PageUp too)",
+        Vim,
+    ),
+    b(
+        Motion,
+        &[ctrl('e'), ctrl('y')],
+        "Ctrl-E Ctrl-Y",
+        "scroll the view a line down / up",
+        Vim,
+    ),
+    sq(
+        Motion,
+        &[k('z'), k('z')],
+        "zz zt zb",
+        "put the cursor line in the middle / at the top / at the bottom",
+        Vim,
+    ),
+    b(
+        Motion,
+        &[],
+        "m{a-z} `{a-z} '{a-z}",
+        "set a mark, jump to it (exact / line); `` and '' jump back",
+        Vim,
+    ),
+    b(
+        Motion,
+        &[ctrl('o')],
+        "Ctrl-O",
+        "older position in the jump list (Tab is Ctrl-I: newer)",
+        Vim,
+    ),
+    b(
+        Motion,
+        &[ctrl('g')],
+        "Ctrl-G",
+        "show the position: line 120 of 480 (25%)",
+        Vim,
+    ),
+    // ---- VISUAL, objects, registers, yanking ----
+    b(
+        Visual,
+        &[k('v'), k('V'), ctrl('v')],
+        "v V Ctrl-V",
+        "VISUAL: characters, lines, block; motions and objects extend, Esc leaves",
+        Vim,
+    ),
+    b(
+        Visual,
+        &[k('o')],
+        "o (O in a block)",
+        "swap the ends of the selection",
+        Vim,
+    ),
+    sq(
+        Visual,
+        &[k('g'), k('v')],
+        "gv",
+        "select the previous selection again",
+        Vim,
+    ),
+    sq(
+        Visual,
+        &[k('y'), k('y')],
+        "y yy Y y{motion}",
+        "yank the selection / line / motion; to the system clipboard unless a register is named",
+        Vim,
+    ),
+    b(
+        Visual,
+        &[],
+        "iw aw iW aW ip ap is as",
+        "text objects: word, WORD, paragraph, sentence (after d c y or in VISUAL)",
+        Vim,
+    ),
+    b(
+        Visual,
+        &[],
+        "i\" a\" i' a' i` a`",
+        "text objects: quoted text, without / with the quotes",
+        Vim,
+    ),
+    b(
+        Visual,
+        &[],
+        "i( a( ib ab i[ a[ i{ a{ iB aB i< a<",
+        "text objects: bracketed blocks (a count goes outward)",
+        Vim,
+    ),
+    b(
+        Visual,
+        &[],
+        "\"{reg}",
+        "registers: unnamed, \"0, \"a-\"z (capital appends), \"+ \"* (clipboard, write only), \"_",
+        Vim,
+    ),
+    b(
+        Visual,
+        &[],
+        ":registers",
+        "list the registers in an overlay",
+        Vim,
+    ),
+    b(
+        Visual,
+        &[k('p'), k('P')],
+        "p P (transcript)",
+        "in the transcript window: paste into the prompt at its cursor",
+        Vim,
+    ),
+    // ---- Editing (prompt window) ----
+    b(
+        Edit,
+        &[],
+        "i I a A o O",
+        "INSERT; a count repeats the text (20i-<Esc>)",
+        Vim,
+    ),
+    b(
+        Edit,
+        &[k('s'), k('S'), k('C')],
+        "s S C",
+        "change a character / the line / to the end of line",
+        Vim,
+    ),
+    b(
+        Edit,
+        &[],
+        "c{motion} cc ciw ci\"",
+        "change with a motion or object, then INSERT",
+        Vim,
+    ),
+    b(
+        Edit,
+        &[k('x'), k('X'), k('D')],
+        "x X D",
+        "delete a character / before the cursor / to the end of line",
+        Vim,
+    ),
+    b(
+        Edit,
+        &[],
+        "d{motion} dd daw di(",
+        "delete with a motion or object (2d3w: counts multiply)",
+        Vim,
+    ),
+    b(
+        Edit,
+        &[k('p'), k('P')],
+        "p P",
+        "put the register after / before (counts; linewise or characterwise)",
+        Vim,
+    ),
+    b(
+        Edit,
+        &[],
+        "r{c} R ~ J gJ",
+        "replace characters, REPLACE mode, toggle case, join lines",
+        Vim,
+    ),
+    b(
+        Edit,
+        &[ctrl('a'), ctrl('x')],
+        "Ctrl-A Ctrl-X",
+        "add / subtract 1 (or the count) at the number at or after the cursor",
+        Vim,
+    ),
+    b(
+        Edit,
+        &[k('u'), k('U'), ctrl('r'), k('.')],
+        "u U Ctrl-R .",
+        "undo, undo the line, redo, repeat the last change",
+        Vim,
+    ),
+    b(
+        Edit,
+        &[],
+        "VISUAL d c y x s ~ J",
+        "operators on a selection (> and < are not offered)",
+        Vim,
+    ),
+    b(
+        Edit,
+        &[],
+        ":s/old/new/[g][i]",
+        "substitute on the prompt (also :%s and :a,bs); literal text, no regular expressions",
+        Vim,
+    ),
+    // ---- Leaving ----
+    sq(
+        Leave,
+        &[k('q'), k('q')],
+        "qq",
+        "quit (a lone q waits one second, `q-`; it closes an overlay at once)",
+        Vim,
+    ),
+    sq(Leave, &[k('Z'), k('Z')], "ZZ ZQ", "quit", Vim),
+    b(Leave, &[], ":q :q! :wq :x", "quit", Vim),
+    b(
+        Leave,
+        &[],
+        "not offered",
+        "macros (q{a-z}, @), :sp :vs :tabnew :e, :! :r!, :map, tags, zf, g+ g- :earlier :later, > <, surround: a message says so; other unknown commands: E492",
+        Vim,
+    ),
     // ---- COMMAND and search lines ----
     b(
         Line,
@@ -693,6 +1033,10 @@ pub fn help_rows(scope: Scope) -> impl Iterator<Item = &'static Binding> {
 pub const HELP_SCOPES: &[Scope] = &[
     Scope::Insert,
     Scope::Normal,
+    Scope::Motion,
+    Scope::Visual,
+    Scope::Edit,
+    Scope::Leave,
     Scope::Line,
     Scope::Menu,
     Scope::Picker,
@@ -733,12 +1077,12 @@ mod tests {
     fn sequences_and_alternatives_resolve() {
         assert_eq!(lookup(Scope::Normal, &[k('g')]), Lookup::Pending);
         assert_eq!(
-            lookup(Scope::Normal, &[k('g'), k('g')]),
-            Lookup::Act(Act::Top)
+            lookup(Scope::Motion, &[k('g'), k('g')]),
+            Lookup::Act(Act::Vim)
         );
         assert_eq!(
             lookup(Scope::Normal, &[k('z'), k('a')]),
-            Lookup::Act(Act::ToggleFold)
+            Lookup::Act(Act::Vim)
         );
         assert_eq!(
             lookup(Scope::Normal, &[code(KeyCode::Tab)]),
@@ -754,8 +1098,8 @@ mod tests {
             Lookup::Act(Act::LineHome)
         );
         assert_eq!(
-            lookup(Scope::Normal, &[k('Z'), k('Z')]),
-            Lookup::Act(Act::QuitKeys)
+            lookup(Scope::Leave, &[k('Z'), k('Z')]),
+            Lookup::Act(Act::Vim)
         );
     }
 

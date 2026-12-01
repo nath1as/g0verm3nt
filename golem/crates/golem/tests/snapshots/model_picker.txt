@@ -6,8 +6,8 @@
  model syn:small:text · workspace ~/Code/proj
 
  Tips
-   ? for shortcuts, / for commands
-   esc for NORMAL mode: j / k scroll, / searches, : runs a command
+   i to type a message, / for commands, g? for shortcuts
+   esc for NORMAL: Vim motions, / searches, : runs a command
    alt-enter queues a follow-up while a turn is running
 
  ── /model ─────────────────────────────────────────────────────────────────────────────────────────

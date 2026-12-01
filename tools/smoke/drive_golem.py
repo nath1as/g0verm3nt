@@ -38,7 +38,6 @@ MUST_CONTAIN = [
     ("unknown command is rejected locally", "unknown command: /nope"),
     ("generated help lists commands", "/intentions"),
     ("the status line shows the mode", "INSERT"),
-    ("normal mode is entered with esc", "NORMAL"),
 ]
 MUST_NOT_CONTAIN = [("no reconnect banner", "reconnecting")]
 
@@ -74,6 +73,7 @@ def main():
 
     checks = []
     pump(1.5)
+    send("i", 0.3)  # golem starts in NORMAL mode: `i` goes to the prompt
     send("ping from pty\r", 4)
     send("/status\r", 1.5)
     send("/nope\r", 1.0)
@@ -101,6 +101,8 @@ def main():
     send("ping after model\r", 4)
 
     send("\x1b", 0.6)  # INSERT -> NORMAL (a pause, so it is not read as Alt-<next key>)
+    status_rows = [l for l in screen.text().splitlines() if l.startswith(" NORMAL")]
+    checks.append(("normal mode is entered with esc", bool(status_rows)))
     send(":q\r", 1.5)
 
     exited = False

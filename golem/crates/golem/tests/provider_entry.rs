@@ -26,6 +26,10 @@ fn press(app: &mut App, e: KeyEvent) -> Vec<Action> {
 }
 
 fn type_text(app: &mut App, text: &str) {
+    // golem starts in NORMAL mode: `i` goes to the prompt.
+    if app.mode == golem::app::Mode::Normal {
+        press(app, ch('i'));
+    }
     for c in text.chars() {
         press(app, ch(c));
     }

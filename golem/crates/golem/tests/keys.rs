@@ -21,13 +21,12 @@ fn quit() -> Vec<Action> {
 }
 
 fn insert_rig() -> Rig {
-    Rig::new()
+    Rig::insert()
 }
 
 fn normal_rig() -> Rig {
-    let mut r = Rig::new();
-    r.esc();
-    assert_eq!(r.app.mode, Mode::Normal);
+    let r = Rig::new();
+    assert_eq!(r.app.mode, Mode::Normal, "golem starts in NORMAL mode");
     r
 }
 
@@ -39,7 +38,6 @@ fn long_rig() -> Rig {
         r.event(i * 4 + 2, text(&format!("answer number {i}")));
         r.event(i * 4 + 3, finished());
     }
-    r.esc();
     r.screen(80, 24);
     r
 }
@@ -380,7 +378,7 @@ fn key_releases_are_ignored() {
 #[test]
 fn esc_enters_normal_and_the_entry_keys_return_to_insert() {
     // (key, expected cursor byte after returning to INSERT with "abc" in the input)
-    for (k, cursor) in [('i', 3usize), ('a', 3), ('A', 3), ('I', 0)] {
+    for (k, cursor) in [('i', 2usize), ('a', 3), ('A', 3), ('I', 0)] {
         let mut r = insert_rig();
         r.keys("abc");
         r.esc();
@@ -406,47 +404,66 @@ fn normal_scrolling_keys() {
     assert!(total > view * 3, "need something to scroll: {total} {view}");
     let max_top = total - view;
     assert!(r.app.follow && r.app.top == max_top);
+    assert_eq!(r.app.twin.win.mode, golem::vim::VMode::Normal);
 
-    // (name, key, expected top relative to the previous state)
+    // The cursor starts on the last line. Moving it up stops following but the view only
+    // scrolls when the cursor would leave it (scrolloff 3).
     r.keys("k");
-    assert!(!r.app.follow);
-    assert_eq!(r.app.top, max_top - 1, "k scrolls a line up");
+    assert!(!r.app.follow, "moving the cursor up stops following");
+    assert_eq!(r.app.top, max_top, "the cursor is still in view: no scroll");
     r.keys("j");
-    assert!(
-        r.app.follow,
-        "scrolling back to the bottom resumes following"
-    );
-    r.code(KeyCode::Up);
-    assert_eq!(r.app.top, max_top - 1);
-    r.code(KeyCode::Down);
+    assert!(r.app.follow, "back on the last line: following again");
+    r.keys("5k");
+    assert_eq!(r.app.top, max_top, "inside the view");
+    r.keys("20k");
+    assert!(r.app.top < max_top, "the view follows the cursor up");
+    r.keys("G");
+    assert!(r.app.follow, "G resumes following");
     assert_eq!(r.app.top, max_top);
+    r.code(KeyCode::Up);
+    assert!(!r.app.follow);
+    r.code(KeyCode::Down);
+    assert!(r.app.follow);
 
     r.press(ctrl('u'));
-    assert_eq!(r.app.top, max_top - view / 2, "ctrl-u: half a page");
+    assert_eq!(r.app.top, max_top - view / 2, "ctrl-u: half a screen");
+    assert!(!r.app.follow);
     r.press(ctrl('d'));
-    assert_eq!(r.app.top, max_top, "ctrl-d: half a page down");
+    assert_eq!(r.app.top, max_top, "ctrl-d: half a screen down");
+    r.keys("G");
+    assert!(r.app.follow);
     r.press(ctrl('b'));
-    assert_eq!(r.app.top, max_top - (view - 1), "ctrl-b: a page up");
+    assert_eq!(r.app.top, max_top - (view - 2), "ctrl-b: a screen up");
     r.press(ctrl('f'));
-    assert_eq!(r.app.top, max_top);
+    assert_eq!(r.app.top, max_top, "ctrl-f: a screen down");
     r.code(KeyCode::PageUp);
-    assert_eq!(r.app.top, max_top - (view - 1), "pageup");
+    assert_eq!(r.app.top, max_top - (view - 2), "pageup");
     r.code(KeyCode::PageDown);
     assert_eq!(r.app.top, max_top, "pagedown");
+    r.press(ctrl('y'));
+    assert_eq!(r.app.top, max_top - 1, "ctrl-y scrolls the view a line");
+    r.press(ctrl('e'));
+    assert_eq!(r.app.top, max_top, "ctrl-e scrolls it back");
 
     r.keys("gg");
     assert_eq!(r.app.top, 0);
     assert!(!r.app.follow);
     r.keys("G");
-    assert!(r.app.follow, "G resumes following");
+    assert!(r.app.follow);
     // A lone `g` waits for its partner; Esc drops it.
     r.keys("g");
     r.esc();
     r.keys("g");
     r.keys("g");
     assert_eq!(r.app.top, 0);
+    // zt, zz, zb put the cursor line at the top, in the middle, at the bottom.
+    r.keys("10Gzt");
+    assert_eq!(r.app.top, 9 - 3, "zt keeps the scrolloff above");
+    r.keys("zz");
+    assert_eq!(r.app.top, 9usize.saturating_sub(view / 2));
+    r.keys("zb");
+    assert_eq!(r.app.top, (9usize + 3 + 1).saturating_sub(view));
 }
-
 #[test]
 fn new_output_does_not_move_a_scrolled_up_view_and_counts_new_lines() {
     let mut r = long_rig();
@@ -476,7 +493,6 @@ fn normal_item_selection_and_folds() {
     r.event(4, tool_start("t", "bash", r#"{"command":"ls"}"#));
     r.event(5, tool_done("t", false, "line one\nline two is here"));
     r.event(6, finished());
-    r.esc();
     let s = r.screen(80, 24);
     assert!(
         !s.contains("deep thoughts"),
@@ -487,28 +503,40 @@ fn normal_item_selection_and_folds() {
         "a tool shows one summary line:\n{s}"
     );
 
-    r.keys("{");
+    // The item under the cursor is the selected one; the cursor starts on the last row.
     let n = r.app.transcript.entries.len();
+    r.keys("k");
     assert_eq!(
         r.app.transcript.selected,
-        Some(n - 1),
-        "{{ from nothing selects the last item"
+        Some(n - 2),
+        "the blank row above the turn-end rule belongs to the tool call before it"
     );
-    r.keys("{");
-    assert_eq!(r.app.transcript.selected, Some(n - 2));
+    r.keys("gg");
+    assert_eq!(r.app.transcript.selected, Some(0), "the prompt");
+    // `}` and `{` move by paragraph: a transcript item (items are separated by blank rows).
     r.keys("}");
-    assert_eq!(r.app.transcript.selected, Some(n - 1));
-    r.keys("}}");
-    assert_eq!(r.app.transcript.selected, Some(n - 1), "clamped at the end");
+    assert_eq!(
+        r.app.transcript.selected,
+        Some(0),
+        "the blank row after item 0"
+    );
+    r.keys("j");
+    assert_eq!(r.app.transcript.selected, Some(1), "the reasoning");
+    r.keys("}j");
+    assert_eq!(r.app.transcript.selected, Some(2), "the answer");
+    r.keys("{{");
+    assert_eq!(
+        r.app.transcript.selected,
+        Some(0),
+        "back to the prompt's blank row"
+    );
     assert!(
         r.screen(80, 24).contains("▌"),
         "the selected item has a bar in the gutter"
     );
 
-    // Select the reasoning item and unfold with za.
-    for _ in 0..3 {
-        r.keys("{");
-    }
+    // Move onto the reasoning item and unfold with za.
+    r.keys("j");
     let sel = r.app.transcript.selected.unwrap();
     assert!(
         matches!(
@@ -519,11 +547,20 @@ fn normal_item_selection_and_folds() {
     );
     r.keys("za");
     assert!(r.screen(80, 24).contains("deep thoughts"));
+    assert_eq!(
+        r.app.transcript.selected,
+        Some(1),
+        "the cursor stays on the same item when it unfolds"
+    );
     r.code(KeyCode::Tab);
     assert!(
         !r.screen(80, 24).contains("deep thoughts"),
         "Tab folds it again"
     );
+    r.keys("zo");
+    assert!(r.screen(80, 24).contains("deep thoughts"), "zo opens");
+    r.keys("zc");
+    assert!(!r.screen(80, 24).contains("deep thoughts"), "zc closes");
 
     r.keys("zR");
     let s = r.screen(80, 24);
@@ -538,20 +575,21 @@ fn normal_item_selection_and_folds() {
         "{s}"
     );
 }
-
 #[test]
-fn yy_copies_the_selected_item_as_osc_52() {
+fn yy_copies_the_line_under_the_cursor_as_osc_52() {
     let mut r = Rig::new();
     r.event(1, user_message("hello"));
     r.event(2, text("the answer is 42"));
     r.event(3, finished());
-    r.esc();
-    // Nothing selected yet.
-    assert!(r.keys("yy").is_empty());
-    assert!(r.app.message_text().unwrap().contains("no item selected"));
-    r.keys("{{");
+    r.screen(80, 24);
+    // Rows: the prompt, a blank, the answer, a blank, the turn-end rule. `kk` from the last.
+    r.keys("kk");
     let acts = r.keys("yy");
-    assert_eq!(acts, vec![Action::Copy("the answer is 42".into())]);
+    assert_eq!(
+        acts,
+        vec![Action::Copy("the answer is 42".into())],
+        "the gutter glyph is left out"
+    );
     assert!(
         r.app
             .message_text()
@@ -568,12 +606,10 @@ fn yy_copies_the_selected_item_as_osc_52() {
     let mut r2 = Rig::new();
     r2.event(1, text("x"));
     r2.event(2, finished());
-    r2.esc();
-    r2.keys("{");
+    r2.screen(80, 24);
     assert!(r2.keys("y").is_empty());
     assert!(r2.keys("n").is_empty(), "y n is no binding");
 }
-
 #[test]
 fn normal_colon_slash_question_and_zz() {
     let mut r = normal_rig();
@@ -586,9 +622,21 @@ fn normal_colon_slash_question_and_zz() {
     r.esc();
     assert_eq!(r.app.current_mode(), Mode::Normal);
     r.keys("?");
-    assert_eq!(r.app.overlay, Some(Overlay::Help));
+    assert_eq!(
+        r.app.current_mode(),
+        Mode::Search,
+        "? is a backward search in NORMAL mode"
+    );
+    assert!(!r.app.search_forward());
     r.esc();
     assert_eq!(r.app.overlay, None);
+    r.keys("g?");
+    assert_eq!(r.app.overlay, Some(Overlay::Help), "help is g?");
+    r.esc();
+    assert_eq!(r.app.overlay, None);
+    r.code(KeyCode::F(1));
+    assert_eq!(r.app.overlay, Some(Overlay::Help), "and F1");
+    r.esc();
     assert!(r.keys("Z").is_empty());
     assert_eq!(r.keys("Z"), quit());
     // Z then something else is no quit.
@@ -596,8 +644,11 @@ fn normal_colon_slash_question_and_zz() {
     r.keys("Z");
     assert!(r.keys("x").is_empty());
     assert!(r.keys("Z").is_empty());
+    // ZQ quits too.
+    let mut r = normal_rig();
+    r.keys("Z");
+    assert_eq!(r.keys("Q"), quit());
 }
-
 #[test]
 fn ctrl_c_in_normal_mode_needs_two_presses_too() {
     let mut r = normal_rig();
@@ -632,19 +683,13 @@ fn command_mode_runs_the_same_commands_without_the_slash() {
         assert_eq!(r.app.mode, Mode::Normal, ":{line} returns to NORMAL");
         assert!(r.app.cmdline.is_empty());
     }
-    // :help and :h open the help block, :nope is a local error.
+    // :help and :h open the help overlay, :nope is E492.
     for line in ["help", "h"] {
         let mut r = normal_rig();
         r.keys(":");
         r.keys(line);
         assert!(r.code(KeyCode::Enter).is_empty());
-        assert!(
-            r.app
-                .local_lines()
-                .iter()
-                .any(|l| l.contains("/intentions")),
-            ":{line}"
-        );
+        assert_eq!(r.app.overlay, Some(Overlay::Help), ":{line}");
     }
     let mut r = normal_rig();
     r.keys(":nope");
@@ -653,7 +698,9 @@ fn command_mode_runs_the_same_commands_without_the_slash() {
         r.app
             .message_text()
             .unwrap()
-            .contains("unknown command: /nope")
+            .starts_with("E492: not an editor command"),
+        "{:?}",
+        r.app.message_text()
     );
     assert!(r.app.msg.as_ref().unwrap().error);
 }
@@ -786,7 +833,16 @@ fn menu_is_gated_by_capabilities_and_closed_after_a_space_with_no_completer() {
 
 // ------------------------------------------------------------------------------ approvals
 
+/// NORMAL mode with one approval pending, the keyboard in the approval window (`ga`).
 fn approval_rig(command: &str) -> Rig {
+    let mut r = approval_rig_unfocused(command);
+    r.keys("ga");
+    assert_eq!(r.app.focus, golem::app::Focus::Approval);
+    r
+}
+
+/// NORMAL mode, the approval arrived while the user was in the transcript window.
+fn approval_rig_unfocused(command: &str) -> Rig {
     let mut r = Rig::new();
     r.app.apply_status(&status(false), r.now);
     r.event(
@@ -799,10 +855,17 @@ fn approval_rig(command: &str) -> Rig {
     r
 }
 
+/// INSERT mode with one approval pending.
+fn approval_rig_typing(command: &str) -> Rig {
+    let mut r = approval_rig_unfocused(command);
+    r.keys("i");
+    assert_eq!(r.app.mode, Mode::Insert);
+    r
+}
+
 #[test]
 fn approval_keys_are_ignored_for_400_ms_after_the_box_appears() {
     let mut r = approval_rig("cargo publish");
-    r.esc();
     r.advance(399);
     assert!(r.keys("y").is_empty(), "inside the window");
     assert!(r.keys("n").is_empty());
@@ -815,7 +878,6 @@ fn approval_keys_are_ignored_for_400_ms_after_the_box_appears() {
     assert!(r.app.approvals.is_empty());
     // The window is exactly 400 ms: not before, yes at it.
     let mut r = approval_rig("x");
-    r.esc();
     r.advance(400);
     assert_eq!(
         r.keys("n"),
@@ -828,7 +890,7 @@ fn approval_keys_are_ignored_for_400_ms_after_the_box_appears() {
 
 #[test]
 fn nothing_typed_in_insert_mode_can_answer_an_approval() {
-    let mut r = approval_rig("cargo publish");
+    let mut r = approval_rig_typing("cargo publish");
     r.advance(10_000);
     for c in "yYnNAoy ]".chars() {
         let acts = r.press(ch(c));
@@ -842,25 +904,33 @@ fn nothing_typed_in_insert_mode_can_answer_an_approval() {
     assert!(s.contains("Approval needed"));
     assert!(s.contains("press esc, then y / n"));
     // The message line says so too.
-    let mut r = approval_rig("x");
+    let mut r = approval_rig_typing("x");
     assert!(
         r.screen(100, 30)
             .contains("approval needed · esc then y / n")
     );
     // Even in COMMAND and SEARCH mode the keys are text.
-    let mut r = approval_rig("x");
+    let mut r = approval_rig_typing("x");
     r.advance(1_000);
     r.esc();
+    assert_eq!(
+        r.app.focus,
+        golem::app::Focus::Approval,
+        "Esc goes to the approval box"
+    );
     r.keys(":yn");
     assert_eq!(r.app.cmdline.text(), "yn");
     r.esc();
+    r.press(ctrl('w'));
+    r.keys("k");
+    assert_eq!(r.app.focus, golem::app::Focus::Transcript);
     r.keys("/yn");
     assert_eq!(r.app.cmdline.text(), "yn");
     assert_eq!(r.app.approvals.len(), 1);
 }
 
 #[test]
-fn approval_answers_y_n_capital_a_only_in_normal_mode() {
+fn approval_answers_y_n_capital_a_only_in_the_approval_window() {
     // A guard question about a command offers "always".
     let mut r = Rig::new();
     r.app.push_approval(golem::app::Approval {
@@ -872,7 +942,7 @@ fn approval_answers_y_n_capital_a_only_in_normal_mode() {
         can_always: true,
         guard: true,
     });
-    r.esc();
+    r.keys("ga");
     r.advance(500);
     assert_eq!(
         r.keys("A"),
@@ -882,13 +952,12 @@ fn approval_answers_y_n_capital_a_only_in_normal_mode() {
     );
     assert!(r.app.approvals.is_empty());
 
-    // A daemon approval does not: `A` is then just the INSERT-at-end key.
+    // A daemon approval does not: `A` does nothing in the approval window.
     let mut r = approval_rig("x");
-    r.esc();
     r.advance(500);
     assert!(r.keys("A").is_empty());
     assert_eq!(r.app.approvals.len(), 1);
-    assert_eq!(r.app.mode, Mode::Insert);
+    assert_eq!(r.app.mode, Mode::Normal);
     let s = approval_rig("x").screen(100, 30);
     assert!(
         !s.contains("always"),
@@ -911,7 +980,6 @@ fn several_approvals_show_a_counter_and_bracket_keys_move_between_them() {
             approval: pending_approval("apr-3", "third"),
         },
     );
-    r.esc();
     r.advance(500);
     assert!(r.screen(100, 30).contains("1 of 3"));
     r.keys("]");
@@ -947,7 +1015,6 @@ fn a_new_box_after_one_is_resolved_gets_its_own_guard_window() {
             approval: pending_approval("apr-2", "second"),
         },
     );
-    r.esc();
     r.advance(1_000);
     // The daemon resolves the one on screen; the user's `y` meant for it must not answer the next.
     r.event(
@@ -993,7 +1060,7 @@ fn typed_approve_and_deny_commands_still_work() {
             },
         ),
     ] {
-        let mut r = approval_rig("x");
+        let mut r = approval_rig_typing("x");
         r.keys(line);
         assert_eq!(r.code(KeyCode::Enter), user(expected), "{line}");
         assert!(r.app.approvals.is_empty());
@@ -1001,7 +1068,6 @@ fn typed_approve_and_deny_commands_still_work() {
     }
     // From NORMAL mode through the colon line as well.
     let mut r = approval_rig("x");
-    r.esc();
     r.keys(":approve apr-1");
     assert_eq!(
         r.code(KeyCode::Enter),
@@ -1013,7 +1079,6 @@ fn typed_approve_and_deny_commands_still_work() {
 fn a_truncated_command_says_so_and_o_opens_it_in_full() {
     let long = format!("echo {}END-OF-COMMAND", "x".repeat(300));
     let mut r = approval_rig(&long);
-    r.esc();
     r.advance(500);
     let s = r.screen(100, 30);
     assert!(s.contains("truncated, o opens it in full"), "{s}");
@@ -1033,7 +1098,6 @@ fn a_truncated_command_says_so_and_o_opens_it_in_full() {
     assert_eq!(r.app.overlay, None);
     // A short command offers no `o`.
     let mut r = approval_rig("ls");
-    r.esc();
     r.advance(500);
     assert!(!r.app.approval_truncated());
     r.keys("o");
@@ -1045,7 +1109,6 @@ fn a_truncated_command_says_so_and_o_opens_it_in_full() {
 fn server_text_in_an_approval_is_sanitised() {
     let hostile = "rm -rf /\x1b[2J\x1b]52;c;ZXZpbA==\x07 \u{202e}reversed\nsecond line";
     let mut r = approval_rig(hostile);
-    r.esc();
     r.advance(500);
     let s = r.screen(100, 30);
     assert!(
@@ -1068,7 +1131,6 @@ fn server_text_in_an_approval_is_sanitised() {
 #[test]
 fn guard_and_daemon_approvals_use_the_same_box() {
     let mut daemon = approval_rig("cargo publish");
-    daemon.esc();
     daemon.advance(500);
     let d = daemon.screen(100, 30);
     let mut guard = Rig::new();
@@ -1081,7 +1143,7 @@ fn guard_and_daemon_approvals_use_the_same_box() {
         can_always: false,
         guard: true,
     });
-    guard.esc();
+    guard.keys("ga");
     guard.advance(500);
     let g = guard.screen(100, 30);
     for needle in [
@@ -1112,7 +1174,7 @@ fn search_rig() -> Rig {
         r.event(i as u64 * 3 + 1, user_message(t));
         r.event(i as u64 * 3 + 2, finished());
     }
-    r.esc();
+    r.screen(80, 24);
     r
 }
 
@@ -1184,9 +1246,14 @@ fn search_finds_highlights_and_cycles() {
     r.esc();
     assert!(r.app.search.is_none());
     assert_eq!(r.app.mode, Mode::Normal);
-    // n without a search says so.
+    // n without any search says so.
+    let mut r = search_rig();
     r.keys("n");
-    assert!(r.app.message_text().unwrap().contains("no search"));
+    assert!(
+        r.app.message_text().unwrap().contains("E35"),
+        "{:?}",
+        r.app.message_text()
+    );
 }
 
 #[test]
@@ -1199,7 +1266,6 @@ fn search_scrolls_to_the_match_and_opens_a_fold() {
         r.event(10 + i, text(&format!("\n\nfiller paragraph {i}")));
     }
     r.event(80, finished());
-    r.esc();
     r.screen(80, 24);
     assert!(!r.screen(80, 24).contains("needle"));
     r.keys("/needle");
@@ -1219,22 +1285,38 @@ fn the_status_line_shows_the_mode_in_each_mode() {
     r.app.apply_status(&status(true), r.now);
     let row =
         |r: &mut Rig| -> String { r.screen(100, 30).lines().rev().nth(1).unwrap().to_string() };
-    assert!(
-        row(&mut r).trim_start().starts_with("INSERT"),
-        "{}",
-        row(&mut r)
-    );
+    let shows = |r: &mut Rig, mode: &str| {
+        let line = row(r);
+        assert!(line.trim_start().starts_with(mode), "{mode}: {line}");
+    };
+    shows(&mut r, "NORMAL");
+    r.keys("i");
+    shows(&mut r, "INSERT");
+    r.keys("abc");
     r.esc();
-    assert!(row(&mut r).trim_start().starts_with("NORMAL"));
+    shows(&mut r, "NORMAL");
+    r.keys("v");
+    shows(&mut r, "VISUAL");
+    r.esc();
+    r.keys("V");
+    shows(&mut r, "V-LINE");
+    r.esc();
+    r.press(ctrl('v'));
+    shows(&mut r, "V-BLOCK");
+    r.esc();
+    r.keys("R");
+    shows(&mut r, "REPLACE");
+    r.esc();
+    r.app.input.clear();
     r.keys(":");
-    assert!(row(&mut r).trim_start().starts_with("COMMAND"));
+    shows(&mut r, "COMMAND");
     r.esc();
     r.keys("/");
-    assert!(row(&mut r).trim_start().starts_with("SEARCH"));
+    shows(&mut r, "SEARCH");
     r.esc();
     r.keys("i/login synthetic");
     r.code(KeyCode::Enter);
-    assert!(row(&mut r).trim_start().starts_with("SECRET"));
+    shows(&mut r, "SECRET");
 }
 
 // ------------------------------------------------------------------------------ the table itself
@@ -1274,7 +1356,7 @@ fn every_row_of_the_key_table_resolves_to_its_own_action() {
 #[test]
 fn the_help_overlay_is_generated_from_the_key_table() {
     let mut r = Rig::new();
-    r.keys("?");
+    r.keys("g?");
     let mut seen = String::new();
     // Page through the overlay with PageDown.
     for _ in 0..12 {
@@ -1306,7 +1388,7 @@ fn the_help_overlay_is_generated_from_the_key_table() {
     // A capability the daemon lacks hides its commands from the overlay too.
     let mut r = Rig::new();
     r.app.set_capabilities(vec!["subscribe".into()]);
-    r.keys("?");
+    r.keys("g?");
     let mut seen = String::new();
     for _ in 0..12 {
         seen.push_str(&r.screen(120, 40));
@@ -1321,7 +1403,7 @@ fn the_help_overlay_is_generated_from_the_key_table() {
 #[test]
 fn overlay_keys_scroll_and_close_and_do_not_leak_to_the_input() {
     let mut r = Rig::new();
-    r.keys("?");
+    r.keys("g?");
     assert!(r.keys("hello").is_empty());
     assert!(r.app.input.is_empty(), "keys go to the overlay");
     r.keys("j");
@@ -1331,7 +1413,7 @@ fn overlay_keys_scroll_and_close_and_do_not_leak_to_the_input() {
     r.esc();
     assert_eq!(r.app.overlay, None);
     // The inspector opens with /inspect and closes with /inspect off.
-    r.keys("/inspect");
+    r.keys("i/inspect");
     r.code(KeyCode::Enter);
     assert_eq!(r.app.overlay, Some(Overlay::Inspector(None)));
     assert!(r.screen(100, 30).contains("Inspector"));

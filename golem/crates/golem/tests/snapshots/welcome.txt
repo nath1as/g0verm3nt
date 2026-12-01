@@ -6,8 +6,8 @@
  model syn:small:text · workspace ~/Code/proj
 
  Tips
-   ? for shortcuts, / for commands
-   esc for NORMAL mode: j / k scroll, / searches, : runs a command
+   i to type a message, / for commands, g? for shortcuts
+   esc for NORMAL: Vim motions, / searches, : runs a command
    alt-enter queues a follow-up while a turn is running
 
 
@@ -26,5 +26,5 @@
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ > type a message, / for commands                                                                 │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
- INSERT   syn:small:text  ~/Code/proj                                  63% cached  $0.0011  ● local
- ? shortcuts · / commands · esc normal mode
+ NORMAL   syn:small:text  ~/Code/proj                                  63% cached  $0.0011  ● local
+ j/k move · w/b words · v visual · y yank · / search · : command · i insert · g? help

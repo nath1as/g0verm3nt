@@ -21,6 +21,10 @@ use super::baseline;
 use super::store::{MS_PER_DAY, MS_PER_HOUR, hour_day_prefix, hour_start_of_key};
 use super::Telemetry;
 
+/// Always shown with a cost: what the prices are.
+pub const PRICES_NOTE: &str =
+    "prices are the provider's list prices; a subscription may bill differently";
+
 /// Raw records read for the `turn` and `hour` windows, per kind.
 const RAW_TAIL_LIMIT: usize = 200_000;
 
@@ -157,6 +161,7 @@ impl Telemetry {
                 calls: m.calls,
                 billed_usd: m.billed_usd,
                 pricing_known: !m.price_unknown,
+                price_source: (!m.price_source.is_empty()).then(|| m.price_source.clone()),
                 input_tokens: m.input,
                 cached_read_tokens: m.cached_read,
                 cache_write_tokens: m.cache_write,
@@ -176,6 +181,18 @@ impl Telemetry {
             output_tokens: a.output,
             reasoning_tokens: a.reasoning,
             pricing_known: !a.by_model.values().any(|m| m.price_unknown),
+            price_source: {
+                // One source when every model shares it, else the distinct ones.
+                let mut sources: Vec<&str> = a
+                    .by_model
+                    .values()
+                    .map(|m| m.price_source.as_str())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                sources.sort_unstable();
+                sources.dedup();
+                (!sources.is_empty()).then(|| sources.join("; "))
+            },
             by_role: a
                 .by_role
                 .iter()
@@ -323,6 +340,10 @@ impl Telemetry {
             turn_median_ms: a.turn_ms.quantile(0.5),
             turn_p95_ms: a.turn_ms.quantile(0.95),
         };
+
+        if a.calls > 0 {
+            notes.push(PRICES_NOTE.to_string());
+        }
 
         let errors = self.error_counts();
         if !errors.is_empty() {

@@ -23,6 +23,7 @@ pub mod m5;
 pub mod mcp;
 pub mod model_state;
 pub mod orchestration_tools;
+pub mod prices;
 pub mod providers;
 pub mod sandbox;
 pub mod scheduler;

@@ -670,6 +670,7 @@ fn parse_call_tool_result(result: &Value) -> Result<RawToolOutput> {
         exit_code: Some(if is_error { 1 } else { 0 }),
         taint: TaintLevel::UntrustedExternal,
         notices: Vec::new(),
+        baseline_full: None,
     })
 }
 

@@ -96,7 +96,7 @@ pub struct ProviderStatus {
 pub const CAPABILITY_MODELS: &str = "models";
 
 /// One model in [`crate::Response::ModelList`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelInfo {
     /// Full form, e.g. `synthetic:hf:zai-org/GLM-5.3`.
     pub spec: String,
@@ -110,6 +110,15 @@ pub struct ModelInfo {
     pub is_default: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Context window in tokens, when the provider's catalogue lists it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u64>,
+    /// The provider's list price per million input tokens in USD, when its catalogue lists it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_per_mtok_usd: Option<f64>,
+    /// The provider's list price per million output tokens in USD, when listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_per_mtok_usd: Option<f64>,
 }
 
 #[cfg(test)]

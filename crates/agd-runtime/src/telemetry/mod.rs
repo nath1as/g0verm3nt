@@ -25,12 +25,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use agd_core::pricing::{CostLedger, ModelPricing, UsageReport, UsageReportExt};
+use agd_core::pricing::{CostLedger, ModelPricing, ProviderCacheSpec, UsageReport, UsageReportExt};
 use agd_core::schema::{ModelId, TurnOutcome};
 use agd_providers::router::{CallObservation, CallObserver, CallOutcome};
 use serde::{Deserialize, Serialize};
 
-use agg::{Agg, BaselineRecord, CallRecord, MakeUpRecord, ROLE_MIND, ToolRecord, TurnRecord};
+use agg::{
+    Agg, BaselineRecord, CallRecord, MakeUpRecord, ROLE_MIND, ROLE_SUBAGENT, ToolRecord, TurnRecord,
+};
 use baseline::{BaselineInput, LinearBaseline, TOOL_OUTPUT_CAP_CHARS};
 use events::{
     AssistantMessage, CallPlan, EditResult, Sized, ToolEvent, TurnObserver, TurnStart,
@@ -173,7 +175,7 @@ struct TurnAcc {
 enum BaselineOp {
     User(Sized, Option<Sized>),
     Assistant(AssistantMessage),
-    Tool { id: String, raw: Sized, is_error: bool },
+    Tool { id: String, raw: Sized, baseline_full: Option<Sized>, is_error: bool },
     Call(Box<BaselineCall>),
 }
 
@@ -181,6 +183,7 @@ struct BaselineCall {
     uid: u64,
     model: ModelId,
     pricing: ModelPricing,
+    spec: ProviderCacheSpec,
     tools: Arc<Vec<agd_core::schema::ToolDef>>,
     system: Sized,
     chars_per_token: f64,
@@ -242,6 +245,20 @@ pub struct Telemetry {
     ledger: Arc<Mutex<CostLedger>>,
     errors: Mutex<BTreeMap<&'static str, u64>>,
     dropped: AtomicU64,
+    /// This recorder as an `Arc`, for the observer handed to subagent loops.
+    me: std::sync::Weak<Telemetry>,
+}
+
+tokio::task_local! {
+    /// The prompt make-up of the subagent call about to be made on this task, set by the
+    /// subagent loop's observer and taken by the router's observation of that call.
+    static SUBAGENT_PLAN: std::cell::Cell<Option<MakeUpRecord>>;
+}
+
+/// Run `fut` (one subagent loop) so that its prompt make-up reaches the record of each of its
+/// calls. Concurrent subagents each have their own scope.
+pub async fn with_subagent_scope<F: std::future::Future>(fut: F) -> F::Output {
+    SUBAGENT_PLAN.scope(std::cell::Cell::new(None), fut).await
 }
 
 /// Totals read back from the roll-ups at start.
@@ -262,7 +279,8 @@ impl Telemetry {
         cfg: TelemetryConfig,
     ) -> Arc<Self> {
         let now = clock.now_ms();
-        let t = Arc::new(Self {
+        let t = Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             inner: Mutex::new(Inner {
                 pending: Vec::new(),
                 turn: None,
@@ -514,20 +532,27 @@ impl Telemetry {
         }
     }
 
-    fn pricing_of(&self, model: &ModelId) -> (ModelPricing, bool) {
+    /// Price, whether it is known, where it comes from, and the cache rules priced with it.
+    fn pricing_of(&self, model: &ModelId) -> (ModelPricing, bool, String, ProviderCacheSpec) {
         let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-        (ledger.pricing_for(model), ledger.pricing_known(model))
+        (
+            ledger.pricing_for(model),
+            ledger.pricing_known(model),
+            ledger.price_source(model),
+            ledger.cache_spec_for(model),
+        )
     }
 
     fn record_call(&self, obs: &CallObservation) {
         let now = self.clock.now_ms();
         let model_name = model_spec(&obs.model);
-        let (pricing, known) = self.pricing_of(&obs.model);
+        let (pricing, known, price_source, cache_spec) = self.pricing_of(&obs.model);
         let usage = obs.usage.unwrap_or_default();
         let billed = if obs.usage.is_some() { usage.cost_usd(&pricing) } else { 0.0 };
         let outcome = match obs.outcome {
             CallOutcome::Ok => "ok".to_string(),
             CallOutcome::ContextOverflow => "context_overflow".to_string(),
+            CallOutcome::Timeout => "timeout".to_string(),
             CallOutcome::Error(class) => format!("error:{class}"),
         };
         let is_mind = obs.label == ROLE_MIND;
@@ -549,6 +574,7 @@ impl Telemetry {
             reasoning: usage.reasoning_tokens,
             billed_usd: billed,
             pricing_known: known,
+            price_source,
             ttft_ms: obs.first_token_ms,
             total_ms: obs.total_ms,
             est_prompt_tokens: obs.est_prompt_tokens as u64,
@@ -592,6 +618,7 @@ impl Telemetry {
                         uid,
                         model: p.model.clone(),
                         pricing,
+                        spec: cache_spec,
                         tools: Arc::clone(&p.tools),
                         system: p.system,
                         chars_per_token: cpt,
@@ -600,6 +627,11 @@ impl Telemetry {
                     })));
                 }
             }
+        }
+        if obs.label == ROLE_SUBAGENT {
+            // The make-up the subagent loop announced for this call (same task, so the scope
+            // is the right one even with several subagents running).
+            record.make_up = SUBAGENT_PLAN.try_with(std::cell::Cell::take).ok().flatten();
         }
         self.push_locked(&mut g, Record::Call(record));
         let flush_now = g.pending.len() >= FLUSH_EVERY_RECORDS;
@@ -629,11 +661,14 @@ impl Telemetry {
             match op {
                 BaselineOp::User(user, pre) => baseline.user_message(user, pre),
                 BaselineOp::Assistant(m) => baseline.assistant_message(&m),
-                BaselineOp::Tool { id, raw, is_error } => baseline.tool_result(&id, raw, is_error),
+                BaselineOp::Tool { id, raw, baseline_full, is_error } => {
+                    baseline.tool_result(&id, raw, baseline_full, is_error);
+                }
                 BaselineOp::Call(c) => {
                     let input = BaselineInput {
                         model: &c.model,
                         pricing: c.pricing,
+                        spec: c.spec.clone(),
                         tools: &c.tools,
                         system: c.system,
                         chars_per_token: c.chars_per_token,
@@ -832,6 +867,7 @@ impl Telemetry {
                 last_rebase,
                 last_cache_hit_pct: g.last_cache_hit_pct,
                 estimated: true,
+                split_estimated: true,
             };
         };
         let m = plan.make_up;
@@ -861,6 +897,7 @@ impl Telemetry {
             last_rebase,
             last_cache_hit_pct: g.last_cache_hit_pct,
             estimated,
+            split_estimated: true,
         }
     }
 }
@@ -874,7 +911,11 @@ pub struct ContextSnapshot {
     pub parts: [u64; 5],
     pub last_rebase: Option<(u64, String)>,
     pub last_cache_hit_pct: Option<f64>,
+    /// The total is the daemon's estimate (no provider-reported figure yet).
     pub estimated: bool,
+    /// The split into the five parts is an estimate. Always true: with a provider-reported
+    /// total the parts are the estimate scaled to it.
+    pub split_estimated: bool,
 }
 
 /// Scale `parts` so they sum to `total` (largest remainder, deterministic).
@@ -988,23 +1029,71 @@ impl TurnObserver for Telemetry {
     }
 
     fn tool_finished(&self, e: &ToolEvent) {
+        self.record_tool(e, false);
+    }
+
+    fn overflow_recovered(&self) {
+        self.with_turn(|t| t.overflow_recoveries += 1);
+    }
+
+    fn for_subagent(&self) -> Option<Arc<dyn TurnObserver>> {
+        self.me
+            .upgrade()
+            .map(|telemetry| Arc::new(SubagentObserver { telemetry }) as Arc<dyn TurnObserver>)
+    }
+}
+
+/// What a subagent loop reports: the prompt make-up of each call and each tool call, recorded
+/// with role `subagent`. A subagent's messages never enter the shadow baseline and its tool
+/// calls do not count into the mind's turn counters.
+struct SubagentObserver {
+    telemetry: Arc<Telemetry>,
+}
+
+impl TurnObserver for SubagentObserver {
+    fn call_planned(&self, e: &CallPlan<'_>) {
+        let make_up = MakeUpRecord {
+            tools: e.breakdown.tools as u64,
+            tier0: e.breakdown.tier0 as u64,
+            tier1: e.breakdown.tier1 as u64,
+            tier2_conversation: e.breakdown.conversation as u64,
+            tier2_tool_results: e.breakdown.tool_results as u64,
+        };
+        self.telemetry.guarded(|| {
+            let _ = SUBAGENT_PLAN.try_with(|cell| cell.set(Some(make_up)));
+        });
+    }
+
+    fn tool_finished(&self, e: &ToolEvent) {
+        self.telemetry.record_tool(e, true);
+    }
+}
+
+impl Telemetry {
+    /// Record one finished tool call. A subagent's call (`subagent`) is a tool record with role
+    /// `subagent` only: it is not part of the mind's turn counters, re-read detection or
+    /// shadow baseline.
+    fn record_tool(&self, e: &ToolEvent, subagent: bool) {
         self.guarded(|| {
             let now = self.clock.now_ms();
             let mut g = self.lock();
             let mut reread = false;
             let turn_id = g.turn.as_ref().map(|t| t.id);
-            if let Some(t) = g.turn.as_mut() {
-                t.tool_calls += 1;
-                reread = t.elided_calls.contains(&e.call_hash);
-                if e.omitted_lines > 0 {
-                    t.elided_calls.insert(e.call_hash);
+            if !subagent {
+                if let Some(t) = g.turn.as_mut() {
+                    t.tool_calls += 1;
+                    reread = t.elided_calls.contains(&e.call_hash);
+                    if e.omitted_lines > 0 {
+                        t.elided_calls.insert(e.call_hash);
+                    }
                 }
+                g.baseline_ops.push(BaselineOp::Tool {
+                    id: e.tool_call_id.clone(),
+                    raw: e.raw,
+                    baseline_full: e.baseline_full,
+                    is_error: e.is_error,
+                });
             }
-            g.baseline_ops.push(BaselineOp::Tool {
-                id: e.tool_call_id.clone(),
-                raw: e.raw,
-                is_error: e.is_error,
-            });
             let edit = e.edit.map(|r| {
                 match r {
                     EditResult::Applied => "applied",
@@ -1029,6 +1118,7 @@ impl TurnObserver for Telemetry {
                     edit,
                     verify_passed: e.verify_passed,
                     reread_after_elision: reread,
+                    role: if subagent { ROLE_SUBAGENT.to_string() } else { String::new() },
                 }),
             );
             let flush_now = g.pending.len() >= FLUSH_EVERY_RECORDS;
@@ -1037,10 +1127,6 @@ impl TurnObserver for Telemetry {
                 self.flush();
             }
         });
-    }
-
-    fn overflow_recovered(&self) {
-        self.with_turn(|t| t.overflow_recoveries += 1);
     }
 }
 

@@ -640,6 +640,7 @@ impl DesktopController {
             exit_code: output.exit_code,
             taint: TaintLevel::UntrustedExternal,
             notices: Vec::new(),
+            baseline_full: None,
         })
     }
 

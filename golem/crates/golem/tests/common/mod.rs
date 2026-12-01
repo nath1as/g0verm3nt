@@ -72,6 +72,13 @@ impl Rig {
         Self { app, t0, now: t0 }
     }
 
+    /// A session in INSERT mode (golem starts in NORMAL: `i` goes to the prompt).
+    pub fn insert() -> Self {
+        let mut r = Self::new();
+        r.keys("i");
+        r
+    }
+
     pub fn advance(&mut self, ms: u64) {
         self.now += Duration::from_millis(ms);
     }
@@ -189,3 +196,5 @@ pub fn tool_done(id: &str, is_error: bool, summary: &str) -> TurnEventKind {
         summary: Some(summary.into()),
     }
 }
+
+pub mod vimtest;

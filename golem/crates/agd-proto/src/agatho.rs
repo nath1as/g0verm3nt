@@ -93,6 +93,12 @@ pub struct CostSection {
     pub reasoning_tokens: u64,
     /// False when any model in the window was priced with a default rate.
     pub pricing_known: bool,
+    /// Where the prices behind `billed_usd` came from: `live catalogue <date>`,
+    /// `built-in <date>` or `default rate`; several sources are joined with `; `. Absent for
+    /// records written before this field existed. Prices are the provider's list prices; a
+    /// subscription may bill differently.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_source: Option<String>,
     pub by_role: Vec<RoleCost>,
 }
 
@@ -145,7 +151,9 @@ pub struct SavingFigure {
     /// `cost`, `input_tokens`, `cost_vs_uncached`, ...
     pub name: String,
     pub kind: FigureKind,
-    /// Saved share in percent: positive means cheaper than the baseline.
+    /// Saved share in percent, `(1 - actual / baseline) * 100`: **positive means a saving**
+    /// (cheaper than the baseline), negative means more than the baseline. Renderers turn the
+    /// sign into words ("28% more", "64% less"); the wire keeps the sign.
     pub percent: f64,
     pub actual: f64,
     pub baseline: f64,
@@ -239,6 +247,10 @@ pub struct ModelSection {
     pub calls: u64,
     pub billed_usd: f64,
     pub pricing_known: bool,
+    /// `live catalogue <date>`, `built-in <date>` or `default rate`; absent for records
+    /// written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_source: Option<String>,
     pub input_tokens: u64,
     pub cached_read_tokens: u64,
     pub cache_write_tokens: u64,

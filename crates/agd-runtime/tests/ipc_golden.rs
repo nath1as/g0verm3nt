@@ -336,6 +336,9 @@ fn golden_ipc_response() {
                         available: true,
                         is_default: true,
                         note: Some("live catalogue unavailable; showing built-in models".into()),
+                        context_length: None,
+                        input_per_mtok_usd: None,
+                        output_per_mtok_usd: None,
                     },
                     agd_proto::ModelInfo {
                         spec: "openai:gpt-x".into(),
@@ -344,8 +347,28 @@ fn golden_ipc_response() {
                         available: false,
                         is_default: false,
                         note: None,
+                        context_length: None,
+                        input_per_mtok_usd: None,
+                        output_per_mtok_usd: None,
                     },
                 ],
+            },
+        ),
+        (
+            "model_list_priced",
+            IpcResponse::ModelList {
+                active: "synthetic:syn:small:text".into(),
+                models: vec![agd_proto::ModelInfo {
+                    spec: "synthetic:syn:small:text".into(),
+                    provider: "synthetic".into(),
+                    aliases: vec!["flash".into()],
+                    available: true,
+                    is_default: true,
+                    note: None,
+                    context_length: Some(196_608),
+                    input_per_mtok_usd: Some(0.1),
+                    output_per_mtok_usd: Some(0.5),
+                }],
             },
         ),
         (
@@ -365,6 +388,7 @@ fn golden_ipc_response() {
                 last_cache_hit_pct: Some(71.0),
                 untrusted_sources: 0,
                 estimated: false,
+                split_estimated: true,
             },
         ),
         (
@@ -380,6 +404,35 @@ fn golden_ipc_response() {
                 last_cache_hit_pct: None,
                 untrusted_sources: 2,
                 estimated: true,
+                split_estimated: true,
+            },
+        ),
+        (
+            "context_report_split_exact",
+            IpcResponse::ContextReport {
+                budget_tokens: 128_000,
+                used_tokens: 52_800,
+                parts: vec![agd_proto::ContextPart { label: "instructions".into(), tokens: 52_800 }],
+                last_rebase: None,
+                last_cache_hit_pct: Some(71.0),
+                untrusted_sources: 0,
+                estimated: false,
+                split_estimated: false,
+            },
+        ),
+        (
+            "agatho_report_priced",
+            IpcResponse::AgathoReport {
+                report: Box::new({
+                    let mut r = agatho_report();
+                    r.cost.pricing_known = true;
+                    r.cost.price_source = Some("live catalogue 2026-12-01".into());
+                    r.per_model[0].pricing_known = true;
+                    r.per_model[0].price_source = Some("live catalogue 2026-12-01".into());
+                    r.notes =
+                        vec!["prices are the provider's list prices; a subscription may bill differently".into()];
+                    r
+                }),
             },
         ),
         ("agatho_report", IpcResponse::AgathoReport { report: Box::new(agatho_report()) }),
@@ -435,6 +488,7 @@ fn agatho_report() -> agd_proto::AgathoReport {
             output_tokens: 9_100,
             reasoning_tokens: 1_200,
             pricing_known: false,
+            price_source: None,
             by_role: vec![
                 RoleCost { role: "mind".into(), calls: 39, billed_usd: 0.04 },
                 RoleCost { role: "subagent".into(), calls: 2, billed_usd: 0.0012 },
@@ -517,6 +571,7 @@ fn agatho_report() -> agd_proto::AgathoReport {
             calls: 41,
             billed_usd: 0.0412,
             pricing_known: false,
+            price_source: None,
             input_tokens: 182_000,
             cached_read_tokens: 448_000,
             cache_write_tokens: 21_000,

@@ -27,4 +27,4 @@
 │ > type a message, / for commands                                                                 │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
  NORMAL   syn:small:text  1 approval  ~/Code/proj                      63% cached  $0.0011  ● local
- j/k scroll · { } select · za fold · / search · : command · i insert · ? help
+ y yes · A always · n no · esc leave

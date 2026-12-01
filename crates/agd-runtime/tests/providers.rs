@@ -677,13 +677,15 @@ async fn a_turn_in_flight_during_a_set_completes_and_the_cost_ledger_is_continuo
     // Meanwhile a new key replaces that very provider's endpoint.
     client.provider_set_credential("anthropic", Secret::new(KEY)).await.unwrap();
     let during = client.status().await.unwrap();
-    assert_eq!(during.llm_calls, before.llm_calls, "the swap must not touch the ledger");
-    assert_eq!(during.total_billed_usd, before.total_billed_usd);
+    // The key-validation request is a counted call (role `validation`); nothing else moved and
+    // the swap kept the ledger's history.
+    assert_eq!(during.llm_calls, before.llm_calls + 1, "the swap adds only its validation call");
+    assert!(during.total_billed_usd >= before.total_billed_usd);
 
     transport.release.notify_one();
     wait_turn_done(&mut client, "second reply, in flight during the set").await;
     let after_two = client.status().await.unwrap();
-    assert_eq!(after_two.llm_calls, before.llm_calls + 1);
+    assert_eq!(after_two.llm_calls, before.llm_calls + 2);
     assert!(after_two.total_billed_usd > before.total_billed_usd);
 
     // The next LLM call uses the new key.
@@ -693,7 +695,7 @@ async fn a_turn_in_flight_during_a_set_completes_and_the_cost_ledger_is_continuo
         .unwrap();
     wait_turn_done(&mut client, "third reply").await;
     let after_three = client.status().await.unwrap();
-    assert_eq!(after_three.llm_calls, before.llm_calls + 2);
+    assert_eq!(after_three.llm_calls, before.llm_calls + 3);
     assert!(after_three.total_billed_usd > after_two.total_billed_usd);
 
     let recorded = transport.recorded.lock().unwrap();

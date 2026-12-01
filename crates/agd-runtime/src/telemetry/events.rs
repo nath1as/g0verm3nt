@@ -119,6 +119,11 @@ pub struct ToolEvent {
     pub duration_ms: u64,
     /// The output before elision (after secret redaction).
     pub raw: Sized,
+    /// What an ordinary harness would have received for this call when that is not `raw`: the
+    /// whole file for a residual "unchanged" answer or a folded view of a file read. The shadow
+    /// baseline counts this instead of `raw`; every figure about what really happened (`raw`,
+    /// `kept_chars`, elision) is unaffected.
+    pub baseline_full: Option<Sized>,
     pub raw_lines: usize,
     /// Characters of the output that went into the context.
     pub kept_chars: usize,
@@ -139,4 +144,9 @@ pub trait TurnObserver: Send + Sync {
     fn assistant_message(&self, _e: &AssistantMessage) {}
     fn tool_finished(&self, _e: &ToolEvent) {}
     fn overflow_recovered(&self) {}
+    /// The observer for a subagent loop run under this one (its calls and tool calls are
+    /// recorded with role `subagent`), or `None` to leave subagents unobserved.
+    fn for_subagent(&self) -> Option<std::sync::Arc<dyn TurnObserver>> {
+        None
+    }
 }

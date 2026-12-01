@@ -18,6 +18,9 @@ fn model(spec: &str, provider: &str, aliases: &[&str], available: bool) -> Model
         available,
         is_default: false,
         note: None,
+        context_length: None,
+        input_per_mtok_usd: None,
+        output_per_mtok_usd: None,
     }
 }
 
@@ -66,7 +69,7 @@ fn providers() -> Vec<ProviderStatus> {
 }
 
 fn rig_with_models_cap() -> Rig {
-    let mut r = Rig::new();
+    let mut r = Rig::insert();
     let mut caps = r.app.capabilities.clone().unwrap();
     caps.push("models".into());
     r.app.set_capabilities(caps);
@@ -79,6 +82,9 @@ fn user(a: UserAction) -> Vec<Action> {
 
 /// Run `line` from INSERT mode: type it, press Enter.
 fn from_insert(r: &mut Rig, line: &str) -> Vec<Action> {
+    if r.app.mode == Mode::Normal {
+        r.keys("i");
+    }
     r.keys(line);
     r.code(KeyCode::Enter)
 }

@@ -322,3 +322,44 @@ async fn a_failing_telemetry_store_does_not_fail_the_turn_and_notes_say_so() {
 
 #[allow(dead_code)]
 fn _assert_send(_: &RunningDaemon) {}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_list_prices_price_the_first_turn_and_the_report_names_their_source() {
+    let env = Env::new();
+    // The last known prices, as an earlier run saved them beside the vault.
+    std::fs::create_dir_all(&env.store).unwrap();
+    std::fs::write(
+        env.store.join("pricing.json"),
+        r#"{"version":1,"providers":{"anthropic":{"fetched_ms":1790000000000,"models":[
+            {"id":"claude-sonnet-4-5","price":{"input":1.0,"output":2.0,"cache_read":0.5,"cache_write":0.0},"context_length":200000}]}}}"#,
+    )
+    .unwrap();
+    let transport = Arc::new(MockTransport::new());
+    transport.push_sse_chunks(sse_text("priced reply"));
+    let daemon = DaemonHost::start(env.config(EffectorMode::Local, transport)).await.unwrap();
+    let (mut client, _) = env.client().await;
+    run_turn(&mut client, "hello", "priced reply").await;
+
+    let rep = report(&mut client, AgathoWindow::Hour).await;
+    let expected = (rep.cost.input_tokens as f64 * 1.0
+        + rep.cost.cached_read_tokens as f64 * 0.5
+        + rep.cost.output_tokens as f64 * 2.0)
+        / 1e6;
+    assert!(expected > 0.0 && (rep.cost.billed_usd - expected).abs() < 1e-12, "{} vs {expected}", rep.cost.billed_usd);
+    assert!(rep.cost.pricing_known);
+    assert_eq!(rep.cost.price_source.as_deref(), Some("live catalogue 2026-09-21"));
+    let model = rep.per_model.iter().find(|m| m.model == "anthropic:claude-sonnet-4-5").unwrap();
+    assert_eq!(model.price_source.as_deref(), Some("live catalogue 2026-09-21"));
+    assert!(rep.notes.iter().any(|n| n.contains("list prices; a subscription may bill differently")), "{:?}", rep.notes);
+    // The baseline of the same call is priced with those prices too (the estimate exists and is finite).
+    let cost = rep.savings.figures.iter().find(|f| f.name == "cost").unwrap();
+    assert!(cost.baseline > 0.0 && cost.percent.is_finite());
+
+    // /context: the total is provider-reported, the split is always an estimate.
+    let Response::ContextReport { estimated, split_estimated, .. } = context(&mut client).await else {
+        panic!("context report expected");
+    };
+    assert!(!estimated && split_estimated);
+    drop(client);
+    daemon.shutdown().await.unwrap();
+}

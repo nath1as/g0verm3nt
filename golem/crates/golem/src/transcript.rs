@@ -172,6 +172,68 @@ pub struct Layout {
     pub live_start: usize,
 }
 
+/// A position in the transcript that survives new output, folds and resizes: the item it is
+/// in, how many rows below the item's first row, and the character column. `epoch` is the
+/// number of items dropped from the front when it was taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Anchor {
+    /// Index of the item, or the item count for the live tail and pending prompts.
+    pub slot: usize,
+    pub off: usize,
+    pub col: usize,
+    pub epoch: usize,
+}
+
+impl Layout {
+    /// The rows `[start, end)` that belong to `slot` (the gap after an item counts as its).
+    fn slot_range(&self, slot: usize, items: usize, total: usize) -> (usize, usize) {
+        if slot < items {
+            let start = self.starts.get(slot).copied().unwrap_or(self.live_start);
+            let end = self
+                .starts
+                .get(slot + 1)
+                .copied()
+                .unwrap_or(self.live_start);
+            (start, end.max(start))
+        } else {
+            (self.live_start, total.max(self.live_start))
+        }
+    }
+
+    /// The anchor of row `row` (`items` entries, `dropped` items ever dropped from the front).
+    pub fn anchor_of(&self, row: usize, col: usize, items: usize, dropped: usize) -> Anchor {
+        if row < self.live_start && !self.starts.is_empty() {
+            let slot = self.starts.partition_point(|&s| s <= row).saturating_sub(1);
+            Anchor {
+                slot,
+                off: row - self.starts[slot],
+                col,
+                epoch: dropped,
+            }
+        } else {
+            Anchor {
+                slot: items,
+                off: row.saturating_sub(self.live_start),
+                col,
+                epoch: dropped,
+            }
+        }
+    }
+
+    /// The row of an anchor in this layout (clamped into its item).
+    pub fn row_of(&self, a: Anchor, items: usize, dropped: usize, total: usize) -> usize {
+        let last = total.saturating_sub(1);
+        let Some(slot) = a.slot.checked_sub(dropped.saturating_sub(a.epoch)) else {
+            return 0;
+        };
+        let slot = slot.min(items);
+        let (start, end) = self.slot_range(slot, items, total);
+        (start + a.off)
+            .min(end.saturating_sub(1).max(start))
+            .min(last)
+    }
+}
+
 /// Where Ctrl-L cleared the view: the boundary `line` lines below the start of entry `item`
 /// (`item == entries.len()` means "at the end", where the next item will land). Lines above the
 /// boundary are scrolled off; nothing is deleted. `width` is the wrap width `line` was measured
@@ -189,6 +251,8 @@ pub struct Transcript {
     /// The clear point, if the view was cleared.
     pub clear: Option<ClearAnchor>,
     next_version: u64,
+    /// Items ever dropped from the front (the item cap): anchors use it to stay on their item.
+    pub dropped: usize,
     pub live: Live,
     live_cache: Option<LiveCache>,
     pub selected: Option<usize>,
@@ -214,6 +278,7 @@ impl Transcript {
         if self.entries.len() > MAX_TRANSCRIPT_ITEMS {
             let excess = self.entries.len() - MAX_TRANSCRIPT_ITEMS;
             self.entries.drain(..excess);
+            self.dropped += excess;
             self.selected = self.selected.and_then(|s| s.checked_sub(excess));
             // The item the clear point hangs on was dropped: back to the ordinary view.
             self.clear = self.clear.and_then(|a| {
@@ -684,6 +749,29 @@ impl Transcript {
             }
         }
         out
+    }
+
+    /// Row offset and character column of the `nth` occurrence of `query` in the entry.
+    pub fn match_pos(
+        &mut self,
+        idx: usize,
+        nth: usize,
+        query: &str,
+        width: usize,
+        theme: &Theme,
+    ) -> (usize, usize) {
+        let Some(entry) = self.entries.get_mut(idx) else {
+            return (0, 0);
+        };
+        let mut seen = 0;
+        for (li, line) in entry.lines(width, theme).iter().enumerate() {
+            let cols = crate::vim::motion::find_in_line(&items::plain_text(line), query);
+            if seen + cols.len() > nth {
+                return (li, cols[nth - seen]);
+            }
+            seen += cols.len();
+        }
+        (0, 0)
     }
 
     /// Line offset (within the entry's rendered lines) of its `nth` occurrence of `query`.

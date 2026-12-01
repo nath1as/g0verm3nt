@@ -5,6 +5,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
 
+use crate::rowmark::{self, Mark};
 use crate::theme::Theme;
 
 /// Display width of a string.
@@ -61,8 +62,18 @@ fn split_words(spans: &[Span<'static>]) -> Vec<Word> {
 /// Greedy word wrap of styled spans to `width` columns. A word longer than a line is broken
 /// by characters. Always returns at least one (possibly empty) line.
 pub fn wrap_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'static>>> {
+    wrap_spans_marked(spans, width)
+        .into_iter()
+        .map(|(l, _)| l)
+        .collect()
+}
+
+/// [`wrap_spans`] that also says, for every line after the first, whether it starts in the
+/// middle of a word that had to be broken.
+pub fn wrap_spans_marked(spans: &[Span<'static>], width: usize) -> Vec<(Vec<Span<'static>>, Mark)> {
     let width = width.max(1);
     let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut marks: Vec<Mark> = vec![Mark::Plain];
     let mut line: Vec<Span<'static>> = Vec::new();
     let mut lw = 0usize;
     for word in split_words(spans) {
@@ -71,6 +82,7 @@ pub fn wrap_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'static
             lw += 1;
         } else if lw > 0 {
             lines.push(std::mem::take(&mut line));
+            marks.push(Mark::Space);
             lw = 0;
         }
         if word.width <= width {
@@ -88,6 +100,7 @@ pub fn wrap_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'static
                             line.push(Span::styled(std::mem::take(&mut chunk), st));
                         }
                         lines.push(std::mem::take(&mut line));
+                        marks.push(Mark::Hard);
                         lw = 0;
                     }
                     chunk.push(ch);
@@ -100,7 +113,7 @@ pub fn wrap_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'static
         }
     }
     lines.push(line);
-    lines
+    lines.into_iter().zip(marks).collect()
 }
 
 /// Hard wrap (no word boundaries) used for code and preformatted text.
@@ -135,6 +148,8 @@ struct Logical {
     rest: Vec<Span<'static>>,
     body: Vec<Span<'static>>,
     code: bool,
+    /// A row of decoration only (a code block's language label).
+    skip: bool,
 }
 
 struct Renderer<'t> {
@@ -203,7 +218,12 @@ impl<'t> Renderer<'t> {
 
     fn quote_prefix(&self) -> Vec<Span<'static>> {
         (0..self.quote)
-            .map(|_| Span::styled(format!("{} ", self.theme.glyphs.quote), self.theme.dim()))
+            .map(|_| {
+                rowmark::gutter(Span::styled(
+                    format!("{} ", self.theme.glyphs.quote),
+                    self.theme.dim(),
+                ))
+            })
             .collect()
     }
 
@@ -220,6 +240,7 @@ impl<'t> Renderer<'t> {
                 rest: first,
                 body: Vec::new(),
                 code: false,
+                skip: false,
             });
         }
     }
@@ -252,6 +273,7 @@ impl<'t> Renderer<'t> {
             rest,
             body,
             code: false,
+            skip: false,
         });
         self.first_in_item = false;
     }
@@ -261,28 +283,34 @@ impl<'t> Renderer<'t> {
             return;
         };
         let mut prefix = self.quote_prefix();
-        prefix.push(Span::raw(" ".repeat(self.items.iter().sum())));
-        prefix.push(Span::styled(
+        prefix.push(rowmark::gutter(Span::raw(
+            " ".repeat(self.items.iter().sum()),
+        )));
+        prefix.push(rowmark::gutter(Span::styled(
             format!("{} ", self.theme.glyphs.bar),
             self.theme.dim(),
-        ));
-        let mut push = |body: Vec<Span<'static>>| {
+        )));
+        let mut push = |body: Vec<Span<'static>>, skip: bool| {
             self.lines.push(Logical {
                 first: prefix.clone(),
                 rest: prefix.clone(),
                 body,
                 code: true,
+                skip,
             });
         };
         if !lang.is_empty() {
-            push(vec![Span::styled(
-                lang,
-                self.theme.dim().add_modifier(Modifier::ITALIC),
-            )]);
+            push(
+                vec![Span::styled(
+                    lang,
+                    self.theme.dim().add_modifier(Modifier::ITALIC),
+                )],
+                true,
+            );
         }
         let text = text.strip_suffix('\n').unwrap_or(&text);
         for l in text.split('\n') {
-            push(vec![Span::raw(l.replace('\t', "    "))]);
+            push(vec![Span::raw(l.replace('\t', "    "))], false);
         }
     }
 
@@ -425,6 +453,7 @@ impl<'t> Renderer<'t> {
                         self.theme.dim(),
                     )],
                     code: true,
+                    skip: false,
                 });
             }
             Event::TaskListMarker(done) => self.push_text(if done { "[x] " } else { "[ ] " }),
@@ -458,12 +487,19 @@ pub fn render_markdown(text: &str, width: usize, theme: &Theme) -> Vec<Line<'sta
                     l.rest.clone()
                 };
                 spans.push(Span::styled(part, style));
-                out.push(Line::from(spans));
+                let mark = if l.skip {
+                    Mark::Skip
+                } else if i > 0 {
+                    Mark::Hard
+                } else {
+                    Mark::Plain
+                };
+                out.push(rowmark::marked(Line::from(spans), mark));
             }
         } else if l.body.is_empty() {
             out.push(Line::from(l.first));
         } else {
-            for (i, wl) in wrap_spans(&l.body, avail).into_iter().enumerate() {
+            for (i, (wl, mark)) in wrap_spans_marked(&l.body, avail).into_iter().enumerate() {
                 let mut spans = if i == 0 {
                     l.first.clone()
                 } else {
@@ -474,15 +510,9 @@ pub fn render_markdown(text: &str, width: usize, theme: &Theme) -> Vec<Line<'sta
                     spans.push(Span::raw(" ".repeat(rw - fw)));
                 }
                 spans.extend(wl);
-                out.push(Line::from(spans));
+                out.push(rowmark::marked(Line::from(spans), mark));
             }
         }
-    }
-    while out
-        .last()
-        .is_some_and(|l| l.spans.iter().all(|s| s.content.trim().is_empty()))
-    {
-        out.pop();
     }
     out
 }

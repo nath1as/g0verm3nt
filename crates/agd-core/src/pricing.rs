@@ -70,6 +70,18 @@ impl ProviderCacheSpec {
         }
     }
 
+    /// This profile with its cache multipliers derived from list `prices`: read = cache read
+    /// rate over the input rate, write = cache write rate over the input rate (`0` when the
+    /// provider charges nothing for a cache write). Nothing else changes. A zero input rate
+    /// leaves the multipliers as they were (no ratio exists).
+    pub fn with_pricing(mut self, prices: &ModelPricing) -> Self {
+        if prices.input_per_mtok_usd > 0.0 {
+            self.cache_read_multiplier = prices.cached_input_per_mtok_usd / prices.input_per_mtok_usd;
+            self.cache_write_multiplier = prices.cache_write_per_mtok_usd / prices.input_per_mtok_usd;
+        }
+        self
+    }
+
     /// Resolve the cache profile for a concrete `(provider, model)` with per-model overrides.
     pub fn for_model(model: &ModelId) -> Self {
         let mut spec = Self::for_provider(model.provider);
@@ -258,6 +270,78 @@ impl ModelPricing {
     }
 }
 
+/// Date of the built-in list prices below and of the built-in provider tables above.
+pub const BUILTIN_PRICES_DATE: &str = "2026-12-01";
+
+/// Where the price used for a model came from, as shown in reports.
+pub const PRICE_SOURCE_DEFAULT: &str = "default rate";
+
+/// `built-in <date>`.
+pub fn price_source_builtin() -> String {
+    format!("built-in {BUILTIN_PRICES_DATE}")
+}
+
+/// `live catalogue <date>` for prices fetched at `fetched_ms` (Unix milliseconds, UTC date).
+pub fn price_source_live(fetched_ms: u64) -> String {
+    format!("live catalogue {}", iso_date(fetched_ms))
+}
+
+/// `YYYY-MM-DD` (UTC) of a Unix time in milliseconds.
+pub fn iso_date(unix_ms: u64) -> String {
+    // Civil-from-days (Howard Hinnant's algorithm), days since 1970-01-01.
+    let z = (unix_ms / 86_400_000) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Synthetic list prices of `BUILTIN_PRICES_DATE`: (lower-case model name, input, cache read,
+/// output) in USD per million tokens. Cache writes are free at Synthetic. The name is the part of
+/// the id after the last `/` (`hf:zai-org/GLM-5.3` is `glm-5.3`), or the whole `syn:*` id.
+const SYNTHETIC_LIST_PRICES: [(&str, f64, f64, f64); 12] = [
+    ("syn:small:text", 0.10, 0.02, 0.50),
+    ("glm-4.7-flash", 0.10, 0.02, 0.50),
+    ("glm-5.3-flash", 0.15, 0.04, 0.50),
+    ("glm-5.3", 1.40, 0.26, 4.40),
+    ("syn:large:text", 0.60, 0.03, 1.20),
+    ("deepseek-v4.1-flash-1017", 0.60, 0.03, 1.20),
+    ("syn:large:vision", 2.00, 0.20, 10.00),
+    ("kimi-k3.1-pro", 2.00, 0.20, 10.00),
+    ("syn:small:vision", 0.08, 0.02, 0.40),
+    ("inkling-2-mini", 0.08, 0.02, 0.40),
+    ("qwen3.8-27b", 0.45, 0.09, 2.20),
+    ("gpt-oss-120b", 0.10, 0.02, 0.10),
+];
+
+/// The built-in list price of `model`, for the Synthetic ids of [`SYNTHETIC_LIST_PRICES`].
+///
+/// This is deliberately separate from [`ModelPricing::lookup`], which the context materializer
+/// reads when it decides on a rebase: changing that would change what is sent to the model. Only
+/// a [`CostLedger`] that opted in with [`CostLedger::use_builtin_list_prices`] consults it.
+pub fn builtin_list_price(model: &ModelId) -> Option<ModelPricing> {
+    if model.provider != ProviderId::Synthetic {
+        return None;
+    }
+    let lower = model.model.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    SYNTHETIC_LIST_PRICES
+        .iter()
+        .find(|(n, ..)| *n == name)
+        .map(|&(_, input, read, output)| ModelPricing {
+            input_per_mtok_usd: input,
+            cached_input_per_mtok_usd: read,
+            cache_write_per_mtok_usd: 0.0,
+            output_per_mtok_usd: output,
+        })
+}
+
 /// Accumulated usage and USD spend for a single [`ModelId`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelLedgerEntry {
@@ -271,6 +355,12 @@ pub struct ModelLedgerEntry {
 pub struct CostLedger {
     per_model: BTreeMap<ModelId, ModelLedgerEntry>,
     custom_pricing: BTreeMap<ModelId, ModelPricing>,
+    /// Where each custom price came from (`live catalogue <date>`).
+    #[serde(default)]
+    custom_price_source: BTreeMap<ModelId, String>,
+    /// Consult [`builtin_list_price`] before the generic catalogue.
+    #[serde(default)]
+    builtin_list_prices: bool,
     total_usage: UsageReport,
     total_cost_usd: f64,
     call_count: u64,
@@ -294,18 +384,74 @@ impl CostLedger {
         self.custom_pricing.insert(model, pricing);
     }
 
-    /// Resolve effective pricing for `model` (custom override or built-in catalog).
+    /// Register the list price `pricing` of `model` as fetched from the provider (`source` names
+    /// where and when, see [`price_source_live`]). Replaces any earlier custom price.
+    pub fn set_listed_pricing(&mut self, model: ModelId, pricing: ModelPricing, source: String) {
+        self.custom_price_source.insert(model.clone(), source);
+        self.custom_pricing.insert(model, pricing);
+    }
+
+    /// Let this ledger use the built-in Synthetic list prices ([`builtin_list_price`]) for models
+    /// without a registered price.
+    pub fn use_builtin_list_prices(&mut self, on: bool) {
+        self.builtin_list_prices = on;
+    }
+
+    fn builtin_for(&self, model: &ModelId) -> Option<ModelPricing> {
+        if self.builtin_list_prices { builtin_list_price(model) } else { None }
+    }
+
+    /// Resolve effective pricing for `model` (custom override, built-in list price when enabled,
+    /// or built-in catalog).
     pub fn pricing_for(&self, model: &ModelId) -> ModelPricing {
         self.custom_pricing
             .get(model)
             .copied()
+            .or_else(|| self.builtin_for(model))
             .unwrap_or_else(|| ModelPricing::for_model(model))
     }
 
-    /// Whether the price of `model` is known: a custom override, or a model the built-in
-    /// catalogue recognises. When `false`, [`Self::pricing_for`] returns a generic default.
+    /// Whether the price of `model` is known: a custom override, a built-in list price, or a
+    /// model the built-in catalogue recognises. When `false`, [`Self::pricing_for`] returns a
+    /// generic default.
     pub fn pricing_known(&self, model: &ModelId) -> bool {
-        self.custom_pricing.contains_key(model) || ModelPricing::lookup(model).1
+        self.custom_pricing.contains_key(model)
+            || self.builtin_for(model).is_some()
+            || ModelPricing::lookup(model).1
+    }
+
+    /// The registered or built-in list price of `model`, `None` for a guess (default rate or
+    /// a family heuristic of the generic catalogue).
+    pub fn listed_pricing(&self, model: &ModelId) -> Option<ModelPricing> {
+        self.custom_pricing.get(model).copied().or_else(|| self.builtin_for(model))
+    }
+
+    /// Where the price of `model` comes from: `live catalogue <date>`, `built-in <date>` or
+    /// `default rate`.
+    pub fn price_source(&self, model: &ModelId) -> String {
+        if self.custom_pricing.contains_key(model) {
+            return self
+                .custom_price_source
+                .get(model)
+                .cloned()
+                .unwrap_or_else(|| "custom".to_string());
+        }
+        if self.pricing_known(model) {
+            price_source_builtin()
+        } else {
+            PRICE_SOURCE_DEFAULT.to_string()
+        }
+    }
+
+    /// The cache profile of `model` as it prices cache reads and writes: the provider profile
+    /// with its multipliers taken from the effective prices when those are listed or built-in
+    /// list prices (a free cache write stays free), the plain profile otherwise.
+    pub fn cache_spec_for(&self, model: &ModelId) -> ProviderCacheSpec {
+        let spec = ProviderCacheSpec::for_model(model);
+        match self.custom_pricing.get(model).copied().or_else(|| self.builtin_for(model)) {
+            Some(p) => spec.with_pricing(&p),
+            None => spec,
+        }
     }
 
     /// Record a call's `usage` under `model` using [`Self::pricing_for`], returning its USD cost.
@@ -578,5 +724,107 @@ mod tests {
         assert!(ledger.exceeds_usd_budget(5.0));
         assert!(!ledger.exceeds_token_budget(2_750_000));
         assert!(ledger.exceeds_token_budget(2_749_999));
+    }
+
+    fn syn(id: &str) -> ModelId {
+        ModelId::new(ProviderId::Synthetic, id)
+    }
+
+    #[test]
+    fn listed_prices_override_for_that_model_only_and_free_cache_writes_stay_free() {
+        let small = syn("syn:small:text");
+        let other = syn("hf:x/Other");
+        let mut ledger = CostLedger::new();
+        // A plain ledger knows nothing about the built-in list prices.
+        assert!(!ledger.pricing_known(&small));
+        assert_eq!(ledger.price_source(&small), PRICE_SOURCE_DEFAULT);
+
+        let live = ModelPricing {
+            input_per_mtok_usd: 0.10,
+            cached_input_per_mtok_usd: 0.02,
+            cache_write_per_mtok_usd: 0.0,
+            output_per_mtok_usd: 0.50,
+        };
+        ledger.set_listed_pricing(small.clone(), live, price_source_live(1_790_000_000_000));
+        assert_eq!(ledger.pricing_for(&small), live);
+        assert!(ledger.pricing_known(&small));
+        assert_eq!(ledger.price_source(&small), "live catalogue 2026-09-21");
+        assert_eq!(ledger.listed_pricing(&small), Some(live));
+        // The generic profile for Synthetic charges a write like an input token; the listed
+        // prices say writes are free, and only this model's profile changes.
+        let generic = ProviderCacheSpec::for_model(&small);
+        assert_eq!(generic.cache_write_multiplier, 1.0);
+        let spec = ledger.cache_spec_for(&small);
+        assert_eq!(spec.cache_write_multiplier, 0.0);
+        assert!((spec.cache_read_multiplier - 0.2).abs() < 1e-12);
+        assert_eq!(spec.min_cache_tokens, generic.min_cache_tokens);
+        assert_eq!(ledger.cache_spec_for(&other), ProviderCacheSpec::for_model(&other));
+        assert!(!ledger.pricing_known(&other));
+
+        // Cost uses the listed prices, and a cache write costs nothing.
+        let cost = ledger.record(
+            &small,
+            UsageReport {
+                input_tokens: 1_000_000,
+                cached_input_tokens: 1_000_000,
+                cache_write_tokens: 5_000_000,
+                output_tokens: 1_000_000,
+                reasoning_tokens: 0,
+                latency_ms: 0,
+            },
+        );
+        approx_eq(cost, 0.10 + 0.02 + 0.50);
+    }
+
+    #[test]
+    fn builtin_list_prices_cover_the_synthetic_ids_by_name_when_enabled() {
+        let table = [
+            ("syn:small:text", 0.10, 0.02, 0.50),
+            ("hf:zai-org/GLM-4.7-Flash", 0.10, 0.02, 0.50),
+            ("hf:zai-org/GLM-5.3-Flash", 0.15, 0.04, 0.50),
+            ("hf:zai-org/GLM-5.3", 1.40, 0.26, 4.40),
+            ("syn:large:text", 0.60, 0.03, 1.20),
+            ("hf:deepseek-ai/DeepSeek-V4.1-Flash-1017", 0.60, 0.03, 1.20),
+            ("syn:large:vision", 2.00, 0.20, 10.00),
+            ("hf:moonshotai/Kimi-K3.1-Pro", 2.00, 0.20, 10.00),
+            ("syn:small:vision", 0.08, 0.02, 0.40),
+            ("hf:inkling/Inkling-2-Mini", 0.08, 0.02, 0.40),
+            ("hf:Qwen/Qwen3.8-27B", 0.45, 0.09, 2.20),
+            ("hf:openai/gpt-oss-120b", 0.10, 0.02, 0.10),
+        ];
+        let mut ledger = CostLedger::new();
+        ledger.use_builtin_list_prices(true);
+        for (id, input, read, output) in table {
+            let m = syn(id);
+            let p = ledger.pricing_for(&m);
+            assert_eq!(
+                (p.input_per_mtok_usd, p.cached_input_per_mtok_usd, p.cache_write_per_mtok_usd, p.output_per_mtok_usd),
+                (input, read, 0.0, output),
+                "{id}"
+            );
+            assert!(ledger.pricing_known(&m), "{id}");
+            assert_eq!(ledger.price_source(&m), "built-in 2026-12-01", "{id}");
+            assert_eq!(ledger.cache_spec_for(&m).cache_write_multiplier, 0.0, "{id}");
+        }
+        // Not in the table: a guess, as before. Other providers are untouched.
+        assert!(!ledger.pricing_known(&syn("hf:x/Unlisted")));
+        assert_eq!(ledger.pricing_for(&syn("hf:x/Unlisted")), ModelPricing::for_model(&syn("hf:x/Unlisted")));
+        let sonnet = ModelId::new(ProviderId::Anthropic, "claude-sonnet-4-5");
+        assert_eq!(ledger.pricing_for(&sonnet), ModelPricing::for_model(&sonnet));
+        // The materializer's view (`ModelPricing::for_model`) is unchanged: it never sees the table.
+        approx_eq(ModelPricing::for_model(&syn("syn:small:text")).input_per_mtok_usd, 0.50);
+        // A fetched price wins over the built-in one.
+        let live = ModelPricing { input_per_mtok_usd: 0.2, ..ledger.pricing_for(&syn("syn:small:text")) };
+        ledger.set_listed_pricing(syn("syn:small:text"), live, price_source_live(1_790_000_000_000));
+        assert_eq!(ledger.pricing_for(&syn("syn:small:text")).input_per_mtok_usd, 0.2);
+    }
+
+    #[test]
+    fn iso_dates_are_utc_calendar_dates() {
+        assert_eq!(iso_date(0), "1970-01-01");
+        assert_eq!(iso_date(951_782_400_000), "2000-02-29");
+        assert_eq!(iso_date(1_700_000_000_000), "2023-11-14");
+        assert_eq!(iso_date(1_798_761_599_999), "2026-12-31");
+        assert_eq!(iso_date(1_798_761_600_000), "2027-01-01");
     }
 }

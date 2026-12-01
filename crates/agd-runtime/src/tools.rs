@@ -779,6 +779,21 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             !parsed.force_full && cache.get(&cache_key).is_some_and(|h| h == &fp.blake3_hex)
         };
 
+        // What an ordinary harness would have received for this read: the requested lines in
+        // full. Only when the answer given here is a residual stub or a folded view (telemetry
+        // only; the model sees `rendered`).
+        let folded = range_bounds.is_some()
+            && parsed.start_line.is_none()
+            && parsed.end_line.is_none()
+            && !parsed.force_full
+            && total_lines > AUTO_FOLD_LINE_THRESHOLD;
+        let baseline_full = match range_bounds {
+            Some((start, end)) if residual_hit || folded => {
+                Some(render_line_slice(&lines, start, end, parsed.hashlines))
+            }
+            _ => None,
+        };
+
         let rendered = if residual_hit {
             let short_hash = &fp.blake3_hex[..12.min(fp.blake3_hex.len())];
             format!(
@@ -843,7 +858,11 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             &observed_bytes,
         )?;
 
-        Ok(RawToolOutput::ok(rendered).with_taint(TaintLevel::LocalRepo))
+        let mut out = RawToolOutput::ok(rendered).with_taint(TaintLevel::LocalRepo);
+        if let Some(full) = &baseline_full {
+            out = out.with_baseline_full(full);
+        }
+        Ok(out)
     }
 
     async fn exec_fs_write(
@@ -1549,6 +1568,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             exit_code: output.exit_code,
             taint: ctx.taint,
             notices: Vec::new(),
+            baseline_full: None,
         };
         if output.timed_out {
             raw_out.notices.push(format!(
@@ -3830,6 +3850,51 @@ mod tests {
             bash_clf.classify(TOOL_BASH, &json!({ "command": "echo ok" })),
             (ActionCategory::HostShell, "echo ok".to_string())
         );
+    }
+
+    /// The model sees a stub or a folded view; the baseline of `/agatho` is told the size of the
+    /// whole file an ordinary harness would have received.
+    #[tokio::test]
+    async fn fs_read_reports_the_full_file_as_the_baseline_size_for_residual_and_folded_answers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let small = "one\ntwo\nthree\nfour\nfive\nsix\n";
+        std::fs::write(ws.join("small.rs"), small).unwrap();
+        let big: String = (1..=210).map(|i| format!("pub fn f{i}() {{}}\n")).collect();
+        std::fs::write(ws.join("big.rs"), &big).unwrap();
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = Arc::new(BuiltInToolSuite::new(ws, backend).with_sandbox_capabilities(host_full_caps()));
+        let ctx = continuum_ctx();
+        let chars_of = |t: &str| (t.chars().count(), crate::telemetry::events::fnv1a64(t.as_bytes()));
+        let read = |args: serde_json::Value| {
+            let (suite, ctx) = (Arc::clone(&suite), ctx.clone());
+            async move { suite.execute(TOOL_FS_READ, args, &ctx).await.unwrap() }
+        };
+
+        // A first, complete read: what the model sees is what the baseline sees.
+        let first = read(json!({ "path": "small.rs", "hashlines": false })).await;
+        assert!(first.baseline_full.is_none());
+        // The second read is a stub for the model; the baseline counts the file again, with the
+        // very text of the first read (same hash).
+        let stub = read(json!({ "path": "small.rs", "hashlines": false })).await;
+        assert!(stub.content.starts_with("[unchanged_residual]"));
+        let (chars, hash) = stub.baseline_full.expect("residual reads carry the full size");
+        assert_eq!((chars, hash), chars_of(&first.content));
+        assert_eq!(chars, first.content.chars().count());
+        assert_ne!(chars, stub.content.chars().count(), "the stub is not the file");
+
+        // A large file read without a range is folded for the model; the baseline gets it whole.
+        let folded = read(json!({ "path": "big.rs", "hashlines": false })).await;
+        assert!(folded.content.contains("[auto_fold_index: big.rs has 210 lines"));
+        let (chars, _) = folded.baseline_full.expect("folded reads carry the full size");
+        assert_eq!(chars, big.trim_end_matches('\n').chars().count());
+        assert!(chars > folded.content.chars().count(), "the fold is smaller than the file");
+        let forced = read(json!({ "path": "big.rs", "hashlines": false, "force_full": true })).await;
+        assert!(forced.baseline_full.is_none(), "a forced full read is the same for both");
+        assert_eq!(chars_of(&forced.content).0, chars);
+        // A sliced read is the same for both.
+        let slice = read(json!({ "path": "big.rs", "start_line": 3, "end_line": 9 })).await;
+        assert!(slice.baseline_full.is_none());
     }
 
     #[tokio::test]
