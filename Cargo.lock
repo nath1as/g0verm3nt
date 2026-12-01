@@ -32,6 +32,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "agd-client"
+version = "0.1.0"
+dependencies = [
+ "agd-proto",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "agd-core"
 version = "0.1.0"
 dependencies = [
@@ -72,6 +82,7 @@ name = "agd-runtime"
 version = "0.1.0"
 dependencies = [
  "agd-aex",
+ "agd-client",
  "agd-core",
  "agd-proto",
  "agd-providers",

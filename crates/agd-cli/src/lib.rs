@@ -533,7 +533,8 @@ pub struct ShardSummary {
     pub taint: TaintLevel,
 }
 
-fn map_ipc_connect_error(socket: &Path, err: IpcError) -> CliError {
+fn map_ipc_connect_error(socket: &Path, err: impl Into<IpcError>) -> CliError {
+    let err: IpcError = err.into();
     match err {
         IpcError::Io(source) => CliError::DaemonUnavailable {
             socket: socket.to_path_buf(),
@@ -543,8 +544,8 @@ fn map_ipc_connect_error(socket: &Path, err: IpcError) -> CliError {
     }
 }
 
-fn map_ipc_error(err: IpcError) -> CliError {
-    match err {
+fn map_ipc_error(err: impl Into<IpcError>) -> CliError {
+    match err.into() {
         IpcError::Remote { message, .. } | IpcError::InferFailed(message) => {
             CliError::DaemonReturned(message)
         }

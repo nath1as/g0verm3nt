@@ -7,6 +7,7 @@ description = "Continuum daemon, generic lifecycle hooks, Linux sandbox, dirty w
 
 [dependencies]
 agd-aex.workspace = true
+agd-client.workspace = true
 agd-core.workspace = true
 agd-proto.workspace = true
 agd-providers.workspace = true

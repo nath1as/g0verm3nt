@@ -14,15 +14,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{FlockOperation, flock};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use agd_proto::{Intention, ShardId};
 
 
 pub use agd_proto::{
@@ -65,6 +62,24 @@ impl From<agd_proto::ProtoError> for IpcError {
         }
     }
 }
+
+impl From<agd_client::ClientError> for IpcError {
+    fn from(err: agd_client::ClientError) -> Self {
+        use agd_client::ClientError as C;
+        match err {
+            C::FrameTooLarge { size, max } => Self::FrameTooLarge { size, max },
+            C::ConnectionClosed => Self::ConnectionClosed,
+            C::InferFailed(m) => Self::InferFailed(m),
+            C::Remote { code, message } => Self::Remote { code, message },
+            C::InvalidConfig(m) => Self::InvalidConfig(m),
+            C::Json(e) => Self::Json(e),
+            C::Io(e) => Self::Io(e),
+        }
+    }
+}
+
+pub use agd_client::{EventReplay, UnixIpcClient};
+use agd_client::{read_request, write_response};
 
 pub type Result<T> = std::result::Result<T, IpcError>;
 
@@ -242,14 +257,6 @@ impl SteeringQueue {
         let guard = self.inner.lock().expect("steering mutex poisoned");
         guard.follow_up.len()
     }
-}
-
-/// Replay slice returned by [`TurnEventRingBuffer::replay_since`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct EventReplay {
-    pub events: Vec<SequencedTurnEvent>,
-    pub latest_event_id: Option<u64>,
-    pub gap_detected: bool,
 }
 
 /// Bounded active-turn event ring buffer enabling detach-safe TUI reconnect replay.
@@ -647,14 +654,14 @@ async fn serve_peer_connection(
                 }
                 continue;
             }
-            frame = read_frame::<_, IpcRequest>(&mut stream, max_frame_bytes) => frame,
+            frame = read_request(&mut stream, max_frame_bytes) => frame,
         };
 
         let req = match req_res {
             Ok(Some(req)) => req,
             Ok(None) => return,
             Err(err) => {
-                let _ = write_frame(
+                let _ = write_response(
                     &mut stream,
                     &IpcResponse::Error {
                         code: "bad_request".into(),
@@ -669,7 +676,7 @@ async fn serve_peer_connection(
 
         let response =
             dispatch_request(req, &state, &infer_handler, control_handler.as_deref()).await;
-        if write_frame(&mut stream, &response, max_frame_bytes)
+        if write_response(&mut stream, &response, max_frame_bytes)
             .await
             .is_err()
         {
@@ -766,305 +773,12 @@ async fn dispatch_request(
     }
 }
 
-/// Async client for communicating with `agathodaemond` over its local Unix domain socket.
-#[derive(Debug)]
-pub struct UnixIpcClient {
-    stream: UnixStream,
-    max_frame_bytes: usize,
-}
-
-impl UnixIpcClient {
-    pub async fn connect(socket_path: impl AsRef<Path>) -> Result<Self> {
-        Self::connect_with_limit(socket_path, DEFAULT_MAX_IPC_FRAME_BYTES).await
-    }
-
-    pub async fn connect_with_limit(
-        socket_path: impl AsRef<Path>,
-        max_frame_bytes: usize,
-    ) -> Result<Self> {
-        let stream = UnixStream::connect(socket_path).await?;
-        Ok(Self {
-            stream,
-            max_frame_bytes: max_frame_bytes.max(1024),
-        })
-    }
-
-    pub async fn request(&mut self, req: &IpcRequest) -> Result<IpcResponse> {
-        write_frame(&mut self.stream, req, self.max_frame_bytes).await?;
-        read_frame::<_, IpcResponse>(&mut self.stream, self.max_frame_bytes)
-            .await?
-            .ok_or(IpcError::ConnectionClosed)
-    }
-
-    async fn request_ack(&mut self, req: &IpcRequest, op: &str) -> Result<String> {
-        match self.request(req).await? {
-            IpcResponse::Ack {
-                accepted: true,
-                detail,
-            } => Ok(detail.unwrap_or_else(|| "ok".to_string())),
-            IpcResponse::Ack {
-                accepted: false,
-                detail,
-            } => Err(IpcError::Remote {
-                code: "rejected".into(),
-                message: detail.unwrap_or_else(|| format!("{op} rejected")),
-            }),
-            IpcResponse::Error { code, message } => Err(IpcError::Remote { code, message }),
-            other => Err(IpcError::InvalidConfig(format!(
-                "unexpected response to {op}: {other:?}"
-            ))),
-        }
-    }
-
-    pub async fn ping(&mut self) -> Result<bool> {
-        match self.request(&IpcRequest::Ping).await? {
-            IpcResponse::Pong { continuum_idle } => Ok(continuum_idle),
-            IpcResponse::Error { code, message } => Err(IpcError::Remote { code, message }),
-            other => Err(IpcError::InvalidConfig(format!(
-                "unexpected response to Ping: {other:?}"
-            ))),
-        }
-    }
-
-    pub async fn infer(&mut self, mut req: InferRequest) -> Result<InferResponse> {
-        req.no_hooks = true;
-        match self.request(&IpcRequest::Infer(req)).await? {
-            IpcResponse::Infer(resp) => Ok(resp),
-            IpcResponse::Error { code, message } => {
-                Err(IpcError::InferFailed(format!("{code}: {message}")))
-            }
-            other => Err(IpcError::InvalidConfig(format!(
-                "unexpected response to Infer: {other:?}"
-            ))),
-        }
-    }
-
-    pub async fn steer(&mut self, message: impl Into<String>) -> Result<()> {
-        self.request_ack(
-            &IpcRequest::Steer {
-                message: message.into(),
-            },
-            "Steer",
-        )
-        .await
-        .map(|_| ())
-    }
-
-    pub async fn follow_up(&mut self, message: impl Into<String>) -> Result<()> {
-        self.request_ack(
-            &IpcRequest::FollowUp {
-                message: message.into(),
-            },
-            "FollowUp",
-        )
-        .await
-        .map(|_| ())
-    }
-
-    pub async fn client_attach(
-        &mut self,
-        last_seen_event_id: Option<u64>,
-    ) -> Result<EventReplay> {
-        match self
-            .request(&IpcRequest::ClientAttach {
-                last_seen_event_id,
-            })
-            .await?
-        {
-            IpcResponse::AttachReplay {
-                events,
-                latest_event_id,
-                gap_detected,
-            } => Ok(EventReplay {
-                events,
-                latest_event_id,
-                gap_detected,
-            }),
-            IpcResponse::Error { code, message } => Err(IpcError::Remote { code, message }),
-            other => Err(IpcError::InvalidConfig(format!(
-                "unexpected response to ClientAttach: {other:?}"
-            ))),
-        }
-    }
-
-    pub async fn client_detach(&mut self) -> Result<()> {
-        self.request_ack(&IpcRequest::ClientDetach, "ClientDetach")
-            .await
-            .map(|_| ())
-    }
-
-    pub async fn submit_prompt(
-        &mut self,
-        source: impl Into<String>,
-        mode: SubmitQueueMode,
-        message: impl Into<String>,
-        model_alias: Option<String>,
-    ) -> Result<String> {
-        self.request_ack(
-            &IpcRequest::SubmitPrompt {
-                source: source.into(),
-                mode,
-                message: message.into(),
-                model_alias,
-            },
-            "SubmitPrompt",
-        )
-        .await
-    }
-
-    pub async fn clean(&mut self) -> Result<CleanReport> {
-        match self.request(&IpcRequest::Clean).await? {
-            IpcResponse::Clean(report) => Ok(report),
-            IpcResponse::Error { code, message } => Err(IpcError::Remote { code, message }),
-            other => Err(IpcError::InvalidConfig(format!(
-                "unexpected response to Clean: {other:?}"
-            ))),
-        }
-    }
-
-    pub async fn shard_mount(
-        &mut self,
-        shard: ShardId,
-        mount_name: Option<String>,
-        pinned: bool,
-    ) -> Result<String> {
-        self.request_ack(
-            &IpcRequest::ShardMount {
-                shard,
-                mount_name,
-                pinned,
-            },
-            "ShardMount",
-        )
-        .await
-    }
-
-    pub async fn shard_unmount(&mut self, target: impl Into<String>) -> Result<String> {
-        self.request_ack(
-            &IpcRequest::ShardUnmount {
-                target: target.into(),
-            },
-            "ShardUnmount",
-        )
-        .await
-    }
-
-    pub async fn shard_refresh(&mut self, target: Option<String>) -> Result<String> {
-        self.request_ack(&IpcRequest::ShardRefresh { target }, "ShardRefresh")
-            .await
-    }
-
-    pub async fn shard_list(&mut self) -> Result<Vec<IpcShardSummary>> {
-        match self.request(&IpcRequest::ShardList).await? {
-            IpcResponse::ShardList { shards } => Ok(shards),
-            IpcResponse::Error { code, message } => Err(IpcError::Remote { code, message }),
-            other => Err(IpcError::InvalidConfig(format!(
-                "unexpected response to ShardList: {other:?}"
-            ))),
-        }
-    }
-
-    pub async fn status(&mut self) -> Result<DaemonStatusSnapshot> {
-        match self.request(&IpcRequest::Status).await? {
-            IpcResponse::Status(status) => Ok(status),
-            IpcResponse::Error { code, message } => Err(IpcError::Remote { code, message }),
-            other => Err(IpcError::InvalidConfig(format!(
-                "unexpected response to Status: {other:?}"
-            ))),
-        }
-    }
-
-    pub async fn resolve_approval(
-        &mut self,
-        id: impl Into<String>,
-        approve: bool,
-        note: Option<String>,
-    ) -> Result<String> {
-        self.request_ack(
-            &IpcRequest::ResolveApproval {
-                id: id.into(),
-                approve,
-                note,
-            },
-            "ResolveApproval",
-        )
-        .await
-    }
-
-    pub async fn intention_add(&mut self, intention: Intention) -> Result<String> {
-        self.request_ack(&IpcRequest::IntentionAdd { intention }, "IntentionAdd")
-            .await
-    }
-
-    pub async fn intention_list(&mut self) -> Result<Vec<Intention>> {
-        match self.request(&IpcRequest::IntentionList).await? {
-            IpcResponse::IntentionList { intentions } => Ok(intentions),
-            IpcResponse::Error { code, message } => Err(IpcError::Remote { code, message }),
-            other => Err(IpcError::InvalidConfig(format!(
-                "unexpected response to IntentionList: {other:?}"
-            ))),
-        }
-    }
-
-    pub async fn intention_cancel(&mut self, id: impl Into<String>) -> Result<String> {
-        self.request_ack(
-            &IpcRequest::IntentionCancel { id: id.into() },
-            "IntentionCancel",
-        )
-        .await
-    }
-
-    pub async fn stream_snapshot(&mut self) -> Result<StreamSnapshotData> {
-        match self.request(&IpcRequest::StreamSnapshot).await? {
-            IpcResponse::StreamSnapshot(data) => Ok(data),
-            IpcResponse::Error { code, message } => Err(IpcError::Remote { code, message }),
-            other => Err(IpcError::InvalidConfig(format!(
-                "unexpected response to StreamSnapshot: {other:?}"
-            ))),
-        }
-    }
-
-    pub async fn shutdown_daemon(&mut self) -> Result<()> {
-        self.request_ack(&IpcRequest::Shutdown, "Shutdown")
-            .await
-            .map(|_| ())
-    }
-}
-
-async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
-    writer: &mut W,
-    msg: &T,
-    max_frame_bytes: usize,
-) -> Result<()> {
-    let frame = agd_proto::encode_frame(msg, max_frame_bytes)?;
-    writer.write_all(&frame).await?;
-    writer.flush().await?;
-    Ok(())
-}
-
-async fn read_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(
-    reader: &mut R,
-    max_frame_bytes: usize,
-) -> Result<Option<T>> {
-    let mut len_buf = [0u8; 4];
-    match reader.read_exact(&mut len_buf).await {
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(err) => return Err(IpcError::Io(err)),
-    }
-
-    let len = agd_proto::decode_frame_len(len_buf, max_frame_bytes)?;
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).await?;
-    Ok(Some(agd_proto::decode_frame_payload::<T>(&payload)?))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use agd_core::pricing::UsageReport;
     use agd_core::schema::{TaintLevel, TurnOutcome};
-    use agd_proto::PendingApproval;
+    use agd_proto::{Intention, PendingApproval, ShardId};
     use std::sync::atomic::AtomicUsize;
 
     struct MockInferHandler {
@@ -1487,6 +1201,7 @@ mod tests {
         .unwrap();
         let mut basic_client = UnixIpcClient::connect(&basic_sock).await.unwrap();
         let err = basic_client.status().await.unwrap_err();
+        let err = IpcError::from(err);
         assert!(matches!(err, IpcError::Remote { ref code, .. } if code == "unsupported"));
         drop(basic_client);
         basic_server.shutdown().await;
