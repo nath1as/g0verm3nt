@@ -13,7 +13,7 @@ use agd_providers::ProviderError;
 use agd_runtime::config::{default_config_path, default_hooks_path};
 use agd_runtime::daemon::{DaemonHost, DaemonHostConfig};
 use agd_runtime::ipc::{
-    InferRequest, IpcError, IpcRequest, IpcResponse, SubmitQueueMode, UnixIpcClient,
+    ClientInfo, InferRequest, IpcError, IpcRequest, IpcResponse, SubmitQueueMode, UnixIpcClient,
 };
 use agd_runtime::mcp::default_mcp_config_path;
 use agd_runtime::scheduler::Intention;
@@ -546,15 +546,16 @@ fn map_ipc_error(err: impl Into<IpcError>) -> CliError {
 }
 
 async fn connect_client(socket: &Path) -> Result<UnixIpcClient> {
-    UnixIpcClient::connect(socket)
+    UnixIpcClient::connect_unix(socket, ClientInfo::new("agd", env!("CARGO_PKG_VERSION")))
         .await
+        .map(|(client, _welcome)| client)
         .map_err(|e| map_ipc_connect_error(socket, e))
 }
 
 /// Send one length-prefixed JSON [`IpcRequest`] to `socket` via [`UnixIpcClient`] and await [`IpcResponse`].
 pub async fn send_daemon_request(socket: &Path, request: &IpcRequest) -> Result<IpcResponse> {
     let mut client = connect_client(socket).await?;
-    let response = client.request(request).await.map_err(map_ipc_error)?;
+    let response = client.request(request.clone()).await.map_err(map_ipc_error)?;
     if let IpcResponse::Error { message, .. } = response {
         return Err(CliError::DaemonReturned(message));
     }

@@ -1,0 +1,8 @@
+{
+  "t": "res",
+  "id": 7,
+  "body": {
+    "kind": "pong",
+    "continuum_idle": true
+  }
+}

@@ -71,6 +71,7 @@ impl From<agd_client::ClientError> for IpcError {
             C::ConnectionClosed => Self::ConnectionClosed,
             C::InferFailed(m) => Self::InferFailed(m),
             C::Remote { code, message } => Self::Remote { code, message },
+            C::Protocol(m) => Self::InvalidConfig(m),
             C::InvalidConfig(m) => Self::InvalidConfig(m),
             C::Json(e) => Self::Json(e),
             C::Io(e) => Self::Io(e),
@@ -78,8 +79,9 @@ impl From<agd_client::ClientError> for IpcError {
     }
 }
 
-pub use agd_client::{EventReplay, UnixIpcClient};
-use agd_client::{read_request, write_response};
+pub use agd_client::{EventReplay, UnixClient as UnixIpcClient};
+use agd_client::{read_payload, write_bare_response, write_frame};
+pub use agd_proto::{ClientInfo, Frame, PROTOCOL_VERSION, Request, Response};
 
 pub type Result<T> = std::result::Result<T, IpcError>;
 
@@ -383,6 +385,7 @@ pub struct ContinuumIpcState {
     pub steering: Arc<SteeringQueue>,
     pub events: Arc<TurnEventRingBuffer>,
     continuum_idle: AtomicBool,
+    continuum_id: Mutex<String>,
     detach_count: AtomicU64,
     sleep_triggers: AtomicU64,
 }
@@ -393,6 +396,7 @@ impl ContinuumIpcState {
             steering: Arc::new(SteeringQueue::new()),
             events: Arc::new(TurnEventRingBuffer::new(event_ring_capacity)),
             continuum_idle: AtomicBool::new(true),
+            continuum_id: Mutex::new(String::new()),
             detach_count: AtomicU64::new(0),
             sleep_triggers: AtomicU64::new(0),
         }
@@ -404,6 +408,18 @@ impl ContinuumIpcState {
 
     pub fn is_continuum_idle(&self) -> bool {
         self.continuum_idle.load(Ordering::Acquire)
+    }
+
+    /// Stable id of this daemon's Continuum, reported in the handshake `welcome`.
+    pub fn set_continuum_id(&self, id: impl Into<String>) {
+        *self.continuum_id.lock().unwrap_or_else(|e| e.into_inner()) = id.into();
+    }
+
+    pub fn continuum_id(&self) -> String {
+        self.continuum_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn detach_count(&self) -> u64 {
@@ -638,6 +654,131 @@ impl Drop for UnixIpcServer {
     }
 }
 
+/// Capabilities advertised in `welcome`. `subscribe` joins this list in chunk C4b.
+const SERVER_CAPABILITIES: &[&str] = &["infer", "shards", "intentions", "approvals"];
+
+fn error_res(id: u64, code: &str, message: impl Into<String>) -> Frame {
+    Frame::Res {
+        id,
+        body: IpcResponse::Error {
+            code: code.into(),
+            message: message.into(),
+        },
+    }
+}
+
+/// Read the next raw payload, or `None` if the daemon is shutting down.
+async fn read_next_payload(
+    stream: &mut UnixStream,
+    max_frame_bytes: usize,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Option<std::result::Result<Option<Vec<u8>>, agd_client::ClientError>> {
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return None;
+                }
+            }
+            payload = read_payload(stream, max_frame_bytes) => return Some(payload),
+        }
+    }
+}
+
+/// Parse a payload as a [`Frame`]; on failure return the error text.
+fn parse_frame(payload: &[u8]) -> std::result::Result<Frame, String> {
+    serde_json::from_slice::<Frame>(payload).map_err(|e| e.to_string())
+}
+
+/// Enforce the handshake on the first frame. Returns `true` if the connection may proceed.
+async fn perform_handshake(
+    stream: &mut UnixStream,
+    state: &ContinuumIpcState,
+    max_frame_bytes: usize,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    let payload = match read_next_payload(stream, max_frame_bytes, shutdown_rx).await {
+        Some(Ok(Some(p))) => p,
+        Some(Err(err)) => {
+            let _ = write_frame(stream, &error_res(0, "bad_request", err.to_string()), max_frame_bytes).await;
+            return false;
+        }
+        Some(Ok(None)) | None => return false,
+    };
+
+    // Pre-v1 clients send a bare request: top-level `kind`, no `t`.
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(&payload)
+        && !map.contains_key("t")
+        && map.contains_key("kind")
+    {
+        let _ = write_bare_response(
+            stream,
+            &IpcResponse::Error {
+                code: "unsupported_protocol_version".into(),
+                message: "this daemon requires protocol v1; update golem/agd".into(),
+            },
+            max_frame_bytes,
+        )
+        .await;
+        return false;
+    }
+
+    let frame = match parse_frame(&payload) {
+        Ok(f) => f,
+        Err(msg) => {
+            let _ = write_frame(stream, &error_res(0, "bad_request", msg), max_frame_bytes).await;
+            return false;
+        }
+    };
+    match frame {
+        Frame::Req {
+            id,
+            body:
+                IpcRequest::Hello {
+                    protocol_version, ..
+                },
+        } => {
+            if protocol_version != PROTOCOL_VERSION {
+                let _ = write_frame(
+                    stream,
+                    &error_res(
+                        id,
+                        "unsupported_protocol_version",
+                        format!("server speaks {PROTOCOL_VERSION}; client sent {protocol_version}"),
+                    ),
+                    max_frame_bytes,
+                )
+                .await;
+                return false;
+            }
+            let welcome = Frame::Res {
+                id,
+                body: IpcResponse::Welcome {
+                    protocol_version: PROTOCOL_VERSION,
+                    server_version: env!("CARGO_PKG_VERSION").to_string(),
+                    capabilities: SERVER_CAPABILITIES.iter().map(|c| (*c).to_string()).collect(),
+                    continuum_id: state.continuum_id(),
+                    latest_event_id: state.events.latest_event_id(),
+                },
+            };
+            write_frame(stream, &welcome, max_frame_bytes).await.is_ok()
+        }
+        other => {
+            let _ = write_frame(
+                stream,
+                &error_res(
+                    other.id(),
+                    "handshake_required",
+                    "the first frame must be a req with kind hello",
+                ),
+                max_frame_bytes,
+            )
+            .await;
+            false
+        }
+    }
+}
+
 async fn serve_peer_connection(
     mut stream: UnixStream,
     state: Arc<ContinuumIpcState>,
@@ -646,40 +787,45 @@ async fn serve_peer_connection(
     max_frame_bytes: usize,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
+    if !perform_handshake(&mut stream, &state, max_frame_bytes, shutdown_rx).await {
+        return;
+    }
     loop {
-        let req_res = tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    return;
-                }
-                continue;
+        let payload = match read_next_payload(&mut stream, max_frame_bytes, shutdown_rx).await {
+            Some(Ok(Some(p))) => p,
+            Some(Ok(None)) | None => return,
+            Some(Err(err)) => {
+                let _ = write_frame(&mut stream, &error_res(0, "bad_request", err.to_string()), max_frame_bytes).await;
+                return;
             }
-            frame = read_request(&mut stream, max_frame_bytes) => frame,
         };
-
-        let req = match req_res {
-            Ok(Some(req)) => req,
-            Ok(None) => return,
-            Err(err) => {
-                let _ = write_response(
-                    &mut stream,
-                    &IpcResponse::Error {
-                        code: "bad_request".into(),
-                        message: err.to_string(),
-                    },
-                    max_frame_bytes,
-                )
-                .await;
+        let frame = match parse_frame(&payload) {
+            Ok(f) => f,
+            Err(msg) => {
+                let _ = write_frame(&mut stream, &error_res(0, "bad_request", msg), max_frame_bytes).await;
                 return;
             }
         };
 
-        let response =
-            dispatch_request(req, &state, &infer_handler, control_handler.as_deref()).await;
-        if write_response(&mut stream, &response, max_frame_bytes)
-            .await
-            .is_err()
-        {
+        let reply = match frame {
+            Frame::Req {
+                id,
+                body: IpcRequest::Hello { .. },
+            } => error_res(id, "already_connected", "hello was already exchanged"),
+            Frame::Req { id, body } => Frame::Res {
+                id,
+                body: dispatch_request(body, &state, &infer_handler, control_handler.as_deref())
+                    .await,
+            },
+            // The server never sends `sreq`, so a `cres` has nothing to answer; ignore it.
+            Frame::Cres { .. } => continue,
+            other => error_res(
+                other.id(),
+                "bad_frame",
+                "clients may only send req and cres frames",
+            ),
+        };
+        if write_frame(&mut stream, &reply, max_frame_bytes).await.is_err() {
             return;
         }
     }
@@ -877,7 +1023,7 @@ mod tests {
         let turn_mutex = Arc::new(tokio::sync::Mutex::new(()));
         let _turn_guard = turn_mutex.lock().await;
 
-        let mut client = UnixIpcClient::connect(&sock_path).await.unwrap();
+        let mut client = UnixIpcClient::connect_unix(&sock_path, ClientInfo::new("test", "0")).await.unwrap().0;
         assert!(!client.ping().await.unwrap());
 
         let infer_resp = tokio::time::timeout(
@@ -913,12 +1059,157 @@ mod tests {
         .await
         .unwrap();
 
-        let mut unauthorized_client = UnixIpcClient::connect(&denied_sock).await.unwrap();
-        let res = unauthorized_client.ping().await;
+        let res = UnixIpcClient::connect_unix(&denied_sock, ClientInfo::new("test", "0")).await;
         assert!(res.is_err(), "mismatched UID peer must be dropped immediately");
         assert_eq!(handler.calls.load(Ordering::Acquire), 1);
 
         denied_server.shutdown().await;
+    }
+
+    async fn raw_server(
+        dir: &tempfile::TempDir,
+        state: &Arc<ContinuumIpcState>,
+    ) -> (UnixIpcServer, tokio::net::UnixStream) {
+        let sock_path = dir.path().join("sock/hs.sock");
+        let server = UnixIpcServer::bind(
+            IpcServerConfig::new(&sock_path),
+            Arc::clone(state),
+            Arc::new(MockInferHandler::new()),
+        )
+        .await
+        .unwrap();
+        let stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        (server, stream)
+    }
+
+    async fn send_json(stream: &mut tokio::net::UnixStream, v: serde_json::Value) {
+        use tokio::io::AsyncWriteExt;
+        let payload = serde_json::to_vec(&v).unwrap();
+        stream
+            .write_all(&(payload.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        stream.write_all(&payload).await.unwrap();
+    }
+
+    /// Next raw JSON payload, or `None` if the server closed the connection.
+    async fn recv_json(stream: &mut tokio::net::UnixStream) -> Option<serde_json::Value> {
+        let payload = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            agd_client::read_payload(stream, DEFAULT_MAX_IPC_FRAME_BYTES),
+        )
+        .await
+        .expect("server reply timed out")
+        .unwrap()?;
+        Some(serde_json::from_slice(&payload).unwrap())
+    }
+
+    #[tokio::test]
+    async fn handshake_returns_welcome_with_continuum_id_and_latest_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(ContinuumIpcState::new(8));
+        state.set_continuum_id("cafe");
+        state.events.push(TurnEventKind::TurnStarted { exchange_seq: 1 });
+        let (server, mut stream) = raw_server(&dir, &state).await;
+        send_json(
+            &mut stream,
+            serde_json::json!({"t":"req","id":1,"body":{"kind":"hello","protocol_version":1,
+                "client":{"name":"t","version":"0"}}}),
+        )
+        .await;
+        let reply = recv_json(&mut stream).await.unwrap();
+        assert_eq!(reply["t"], "res");
+        assert_eq!(reply["id"], 1);
+        assert_eq!(reply["body"]["kind"], "welcome");
+        assert_eq!(reply["body"]["protocol_version"], 1);
+        assert_eq!(reply["body"]["continuum_id"], "cafe");
+        assert_eq!(reply["body"]["latest_event_id"], 1);
+        // The connection stays usable.
+        send_json(&mut stream, serde_json::json!({"t":"req","id":2,"body":{"kind":"ping"}})).await;
+        let pong = recv_json(&mut stream).await.unwrap();
+        assert_eq!(pong["id"], 2);
+        assert_eq!(pong["body"]["kind"], "pong");
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn handshake_wrong_version_is_refused_and_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(ContinuumIpcState::new(8));
+        let (server, mut stream) = raw_server(&dir, &state).await;
+        send_json(
+            &mut stream,
+            serde_json::json!({"t":"req","id":1,"body":{"kind":"hello","protocol_version":2,
+                "client":{"name":"t","version":"0"}}}),
+        )
+        .await;
+        let reply = recv_json(&mut stream).await.unwrap();
+        assert_eq!(reply["id"], 1);
+        assert_eq!(reply["body"]["kind"], "error");
+        assert_eq!(reply["body"]["code"], "unsupported_protocol_version");
+        assert_eq!(reply["body"]["message"], "server speaks 1; client sent 2");
+        assert!(recv_json(&mut stream).await.is_none(), "must close");
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn handshake_required_before_any_other_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(ContinuumIpcState::new(8));
+        let (server, mut stream) = raw_server(&dir, &state).await;
+        send_json(&mut stream, serde_json::json!({"t":"req","id":1,"body":{"kind":"ping"}})).await;
+        let reply = recv_json(&mut stream).await.unwrap();
+        assert_eq!(reply["id"], 1);
+        assert_eq!(reply["body"]["code"], "handshake_required");
+        assert!(recv_json(&mut stream).await.is_none(), "must close");
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pre_v1_bare_request_gets_bare_error_and_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(ContinuumIpcState::new(8));
+        let (server, mut stream) = raw_server(&dir, &state).await;
+        send_json(&mut stream, serde_json::json!({"kind":"ping"})).await;
+        let reply = recv_json(&mut stream).await.unwrap();
+        assert_eq!(
+            reply,
+            serde_json::json!({"kind":"error","code":"unsupported_protocol_version",
+                "message":"this daemon requires protocol v1; update golem/agd"})
+        );
+        assert!(recv_json(&mut stream).await.is_none(), "must close");
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn client_answers_unknown_sreq_with_unsupported_cres_over_socket() {
+        use agd_client::{Client, UnixTransport};
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("fake.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let fake = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let hello = recv_json(&mut s).await.unwrap();
+            assert_eq!(hello["body"]["kind"], "hello");
+            send_json(&mut s, serde_json::json!({"t":"res","id":1,"body":{"kind":"welcome",
+                "protocol_version":1,"server_version":"x","capabilities":[],
+                "continuum_id":"c","latest_event_id":null}})).await;
+            send_json(&mut s, serde_json::json!({"t":"sreq","id":1,"body":{"op":"mystery"}})).await;
+            let ping = recv_json(&mut s).await.unwrap();
+            assert_eq!(ping["body"]["kind"], "ping");
+            let cres = recv_json(&mut s).await;
+            // The cres is written when the sreq is read, i.e. before the ping response.
+            send_json(&mut s, serde_json::json!({"t":"res","id":2,"body":{"kind":"pong","continuum_idle":true}})).await;
+            cres
+        });
+        let transport = UnixTransport::connect(&sock_path).await.unwrap();
+        let (mut client, welcome) = Client::connect(transport, ClientInfo::new("t", "0")).await.unwrap();
+        assert_eq!(welcome.continuum_id, "c");
+        assert!(client.ping().await.unwrap());
+        let cres = fake.await.unwrap().expect("cres frame");
+        assert_eq!(cres["t"], "cres");
+        assert_eq!(cres["id"], 1);
+        assert_eq!(cres["body"]["error"]["code"], "unsupported");
     }
 
     #[tokio::test]
@@ -936,7 +1227,7 @@ mod tests {
         .await
         .unwrap();
 
-        let mut client = UnixIpcClient::connect(&sock_path).await.unwrap();
+        let mut client = UnixIpcClient::connect_unix(&sock_path, ClientInfo::new("test", "0")).await.unwrap().0;
         client.follow_up("run benchmark after turn").await.unwrap();
         client.steer("stop reading tests, fix parser").await.unwrap();
         client.follow_up("second follow up").await.unwrap();
@@ -987,7 +1278,7 @@ mod tests {
         assert_eq!(e1.event_id, 1);
         assert_eq!(e2.event_id, 2);
 
-        let mut client1 = UnixIpcClient::connect(&sock_path).await.unwrap();
+        let mut client1 = UnixIpcClient::connect_unix(&sock_path, ClientInfo::new("test", "0")).await.unwrap().0;
         let first_attach = client1.client_attach(None).await.unwrap();
         assert_eq!(first_attach.events.len(), 2);
         assert!(!first_attach.gap_detected);
@@ -1009,7 +1300,7 @@ mod tests {
             is_error: false,
         });
 
-        let mut client2 = UnixIpcClient::connect(&sock_path).await.unwrap();
+        let mut client2 = UnixIpcClient::connect_unix(&sock_path, ClientInfo::new("test", "0")).await.unwrap().0;
         // Reconnecting with last_seen = e2 (id=2): retained buffer holds [2, 3, 4], so no gap!
         let seamless_replay = client2.client_attach(Some(e2.event_id)).await.unwrap();
         assert!(!seamless_replay.gap_detected);
@@ -1199,7 +1490,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut basic_client = UnixIpcClient::connect(&basic_sock).await.unwrap();
+        let mut basic_client = UnixIpcClient::connect_unix(&basic_sock, ClientInfo::new("test", "0")).await.unwrap().0;
         let err = basic_client.status().await.unwrap_err();
         let err = IpcError::from(err);
         assert!(matches!(err, IpcError::Remote { ref code, .. } if code == "unsupported"));
@@ -1219,7 +1510,7 @@ mod tests {
         .await
         .unwrap();
 
-        let mut client = UnixIpcClient::connect(&ctrl_sock).await.unwrap();
+        let mut client = UnixIpcClient::connect_unix(&ctrl_sock, ClientInfo::new("test", "0")).await.unwrap().0;
         let submit_detail = client
             .submit_prompt("cli", SubmitQueueMode::StartOrSteer, "hello", Some("sonnet".into()))
             .await

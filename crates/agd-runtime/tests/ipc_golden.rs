@@ -7,7 +7,7 @@ use agd_core::policy::ActionCategory;
 use agd_core::pricing::UsageReport;
 use agd_core::schema::{AttentionLane, ShardId, TaintLevel, TurnOutcome};
 use agd_runtime::ipc::{
-    CleanReport, DaemonStatusSnapshot, InferRequest, InferResponse, IpcRequest, IpcResponse,
+    CleanReport, ClientInfo, DaemonStatusSnapshot, Frame, InferRequest, InferResponse, IpcRequest, IpcResponse,
     IpcShardSummary, SequencedTurnEvent, StreamSnapshotData, SubmitQueueMode, TurnEventKind,
 };
 use agd_runtime::scheduler::{Intention, PendingApproval};
@@ -168,6 +168,13 @@ fn golden_ipc_request() {
         ("intention_cancel", IpcRequest::IntentionCancel { id: "i1".into() }),
         ("stream_snapshot", IpcRequest::StreamSnapshot),
         ("shutdown", IpcRequest::Shutdown),
+        (
+            "hello",
+            IpcRequest::Hello {
+                protocol_version: 1,
+                client: ClientInfo::new("golem", "0.1.0"),
+            },
+        ),
     ];
     for (name, value) in &cases {
         check(&format!("ipc_request.{name}"), value);
@@ -232,6 +239,16 @@ fn golden_ipc_response() {
             "error",
             IpcResponse::Error { code: "bad_request".into(), message: "nope".into() },
         ),
+        (
+            "welcome",
+            IpcResponse::Welcome {
+                protocol_version: 1,
+                server_version: "0.1.0".into(),
+                capabilities: vec!["infer".into(), "shards".into()],
+                continuum_id: "00ff".into(),
+                latest_event_id: Some(41),
+            },
+        ),
     ];
     for (name, value) in &cases {
         check(&format!("ipc_response.{name}"), value);
@@ -273,5 +290,34 @@ fn golden_turn_event_kind() {
     for (name, value) in &cases {
         check(&format!("turn_event_kind.{name}"), value);
         check(&format!("sequenced_turn_event.{name}"), &event(value.clone()));
+    }
+}
+
+#[test]
+fn golden_frame() {
+    let cases: Vec<(&str, Frame)> = vec![
+        ("req", Frame::Req { id: 7, body: IpcRequest::Status }),
+        (
+            "res",
+            Frame::Res { id: 7, body: IpcResponse::Pong { continuum_idle: true } },
+        ),
+        (
+            "evt",
+            Frame::Evt { id: 11, body: event(TurnEventKind::TextDelta { text: "hi".into() }) },
+        ),
+        (
+            "sreq",
+            Frame::Sreq { id: 1, body: serde_json::json!({"op": "example", "args": [1, 2]}) },
+        ),
+        (
+            "cres",
+            Frame::Cres {
+                id: 1,
+                body: serde_json::json!({"error": {"code": "unsupported", "message": "no"}}),
+            },
+        ),
+    ];
+    for (name, value) in &cases {
+        check(&format!("frame.{name}"), value);
     }
 }

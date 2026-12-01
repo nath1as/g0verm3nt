@@ -13,9 +13,9 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agd_client::{ClientError, Transport, UnixIpcClient};
+use agd_client::{Client, ClientError, Transport, UnixClient};
 use agd_proto::{
-    DaemonStatusSnapshot, IpcRequest, IpcResponse, ShardId, StreamSnapshotData, SubmitQueueMode,
+    ClientInfo, DaemonStatusSnapshot, ShardId, StreamSnapshotData, SubmitQueueMode,
     TurnEventKind, TurnOutcome,
 };
 use clap::Args;
@@ -126,24 +126,14 @@ fn map_client_error(err: ClientError) -> GolemError {
     }
 }
 
-/// Fetch a stream snapshot over any [`Transport`].
-pub async fn fetch_snapshot<T: Transport>(transport: &mut T) -> Result<StreamSnapshotData> {
-    match transport
-        .request(IpcRequest::StreamSnapshot)
-        .await
-        .map_err(map_client_error)?
-    {
-        IpcResponse::StreamSnapshot(data) => Ok(data),
-        IpcResponse::Error { message, .. } => Err(GolemError::DaemonReturned(message)),
-        other => Err(GolemError::DaemonProtocol(format!(
-            "unexpected response to StreamSnapshot: {other:?}"
-        ))),
-    }
+/// Fetch a stream snapshot over any [`Client`].
+pub async fn fetch_snapshot<T: Transport>(client: &mut Client<T>) -> Result<StreamSnapshotData> {
+    client.stream_snapshot().await.map_err(map_client_error)
 }
 
 /// Fetch one snapshot over `transport` and render it as a single full frame.
-pub async fn render_once<T: Transport>(transport: &mut T, width: u16, height: u16) -> Result<String> {
-    let snapshot = fetch_snapshot(transport).await?;
+pub async fn render_once<T: Transport>(client: &mut Client<T>, width: u16, height: u16) -> Result<String> {
+    let snapshot = fetch_snapshot(client).await?;
     let state = hydrate_tui_state(&snapshot);
     Ok(DiffRenderer::new().render(&state, width, height))
 }
@@ -277,9 +267,12 @@ fn write_frame_to_stdout(frame: &str) -> Result<()> {
 /// Run the golem terminal UI (or a single frame when `--once` or not on a TTY).
 pub async fn run(args: TuiArgs) -> Result<()> {
     let socket = args.socket.unwrap_or_else(default_socket_path);
-    let mut client = UnixIpcClient::connect(&socket)
-        .await
-        .map_err(|e| map_connect_error(&socket, e))?;
+    let (mut client, _welcome) = UnixClient::connect_unix(
+        &socket,
+        ClientInfo::new("golem", env!("CARGO_PKG_VERSION")),
+    )
+    .await
+    .map_err(|e| map_connect_error(&socket, e))?;
     let snapshot = client.stream_snapshot().await.map_err(map_client_error)?;
     let mut state = hydrate_tui_state(&snapshot);
     let mut renderer = DiffRenderer::new();
@@ -531,6 +524,7 @@ pub async fn run(args: TuiArgs) -> Result<()> {
 mod tests {
     use super::*;
     use agd_client::MockTransport;
+    use agd_proto::{IpcRequest, IpcResponse};
     use agd_proto::{ActionCategory, PendingApproval, TaintLevel, UsageReport};
 
     fn sample_snapshot() -> StreamSnapshotData {
@@ -605,8 +599,9 @@ mod tests {
     async fn render_once_against_mock_transport() {
         let mut t = MockTransport::new();
         t.push_response(IpcResponse::StreamSnapshot(sample_snapshot()));
-        let frame = render_once(&mut t, 100, 30).await.unwrap();
-        assert!(matches!(t.requests(), [IpcRequest::StreamSnapshot]));
+        let mut c = Client::new(t);
+        let frame = render_once(&mut c, 100, 30).await.unwrap();
+        assert!(matches!(c.transport().requests()[..], [IpcRequest::StreamSnapshot]));
         assert!(frame.contains("User: ping"), "frame: {frame:?}");
         assert!(frame.contains("partial reply"), "frame: {frame:?}");
     }
@@ -618,7 +613,7 @@ mod tests {
             code: "x".into(),
             message: "boom".into(),
         });
-        let err = render_once(&mut t, 100, 30).await.unwrap_err();
+        let err = render_once(&mut Client::new(t), 100, 30).await.unwrap_err();
         assert!(matches!(err, GolemError::DaemonReturned(m) if m == "boom"));
     }
 }

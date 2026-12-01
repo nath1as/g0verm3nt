@@ -1,0 +1,12 @@
+{
+  "t": "evt",
+  "id": 11,
+  "body": {
+    "event_id": 11,
+    "timestamp_ms": 1700000000123,
+    "kind": {
+      "type": "text_delta",
+      "text": "hi"
+    }
+  }
+}

@@ -2022,6 +2022,14 @@ impl DaemonHost {
         let scheduler = Arc::new(Mutex::new(scheduler_inner));
 
         let ipc_state = Arc::new(ContinuumIpcState::new(cfg.event_ring_capacity.max(16)));
+        // No dedicated Continuum id exists yet: use the hex of the Continuum History id.
+        ipc_state.set_continuum_id(
+            agd_aex::shard_history_id(&ShardId::Continuum)
+                .0
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+        );
         let live_stream = Arc::new(LiveStreamTracker::new(
             DEFAULT_MAX_COMMITTED_LINES,
             initial_lines,
@@ -2540,7 +2548,7 @@ mod tests {
             .with_transport_override(transport.clone());
 
         let daemon = DaemonHost::start(cfg).await.unwrap();
-        let mut client = crate::ipc::UnixIpcClient::connect(&sock_path).await.unwrap();
+        let mut client = crate::ipc::UnixIpcClient::connect_unix(&sock_path, crate::ipc::ClientInfo::new("test", "0")).await.unwrap().0;
 
         let st0 = client.status().await.unwrap();
         assert!(st0.continuum_idle);
@@ -2607,7 +2615,7 @@ mod tests {
             .with_agd_config(anthropic_test_config())
             .with_transport_override(Arc::new(MockTransport::new()));
         let daemon2 = DaemonHost::start(cfg2).await.unwrap();
-        let mut client2 = crate::ipc::UnixIpcClient::connect(&sock_path).await.unwrap();
+        let mut client2 = crate::ipc::UnixIpcClient::connect_unix(&sock_path, crate::ipc::ClientInfo::new("test", "0")).await.unwrap().0;
 
         let snap2 = client2.stream_snapshot().await.unwrap();
         assert!(
@@ -2668,7 +2676,7 @@ mod tests {
             .with_approval_timeout(Duration::from_secs(15));
 
         let daemon = DaemonHost::start(cfg).await.unwrap();
-        let mut client = crate::ipc::UnixIpcClient::connect(&sock_path).await.unwrap();
+        let mut client = crate::ipc::UnixIpcClient::connect_unix(&sock_path, crate::ipc::ClientInfo::new("test", "0")).await.unwrap().0;
 
         client
             .submit_prompt("tui", SubmitQueueMode::StartOrSteer, "run approved command", None)
@@ -2843,7 +2851,7 @@ mod tests {
             .with_transport_override(transport.clone());
 
         let daemon = DaemonHost::start(cfg).await.unwrap();
-        let mut client = crate::ipc::UnixIpcClient::connect(&sock_path).await.unwrap();
+        let mut client = crate::ipc::UnixIpcClient::connect_unix(&sock_path, crate::ipc::ClientInfo::new("test", "0")).await.unwrap().0;
 
         // Schedule an immediate one-shot intention so it wakes the Continuum loop right away.
         let now_ms = now_epoch_ms();
@@ -2957,7 +2965,7 @@ mod tests {
             ReceiptStatus::Indeterminate { reason } if reason.contains("99999")
         ));
 
-        let mut client = crate::ipc::UnixIpcClient::connect(&sock_path).await.unwrap();
+        let mut client = crate::ipc::UnixIpcClient::connect_unix(&sock_path, crate::ipc::ClientInfo::new("test", "0")).await.unwrap().0;
         client
             .submit_prompt("test", SubmitQueueMode::StartOrSteer, "read note.txt", None)
             .await

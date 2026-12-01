@@ -1,0 +1,11 @@
+{
+  "kind": "welcome",
+  "protocol_version": 1,
+  "server_version": "0.1.0",
+  "capabilities": [
+    "infer",
+    "shards"
+  ],
+  "continuum_id": "00ff",
+  "latest_event_id": 41
+}

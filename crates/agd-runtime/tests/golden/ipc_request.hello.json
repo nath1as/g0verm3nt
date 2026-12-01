@@ -1,0 +1,8 @@
+{
+  "kind": "hello",
+  "protocol_version": 1,
+  "client": {
+    "name": "golem",
+    "version": "0.1.0"
+  }
+}

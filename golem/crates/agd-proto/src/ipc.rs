@@ -108,10 +108,68 @@ pub struct StreamSnapshotData {
     pub latest_event_id: Option<u64>,
 }
 
+/// Wire protocol version spoken by this build.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Request type (formerly `IpcRequest`).
+pub type IpcRequest = Request;
+/// Response type (formerly `IpcResponse`).
+pub type IpcResponse = Response;
+
+/// Identity a client announces in [`Request::Hello`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientInfo {
+    pub name: String,
+    pub version: String,
+}
+
+impl ClientInfo {
+    pub fn new(name: impl Into<String>, version: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            version: version.into(),
+        }
+    }
+}
+
+/// One protocol frame (see `docs/specs/PROTOCOL-V1.md` section 2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum Frame {
+    /// Client request; `id` chosen by the client, strictly increasing from 1.
+    Req { id: u64, body: Request },
+    /// Server response; `id` of the request it answers.
+    Res { id: u64, body: Response },
+    /// Server-pushed event; `id` is the event's `event_id`.
+    Evt { id: u64, body: SequencedTurnEvent },
+    /// Server-to-client request; `id` chosen by the server, strictly increasing from 1.
+    Sreq { id: u64, body: serde_json::Value },
+    /// Client answer to an `sreq`; `id` of the `sreq` it answers.
+    Cres { id: u64, body: serde_json::Value },
+}
+
+impl Frame {
+    /// The frame's `id` field, whatever its kind.
+    pub fn id(&self) -> u64 {
+        match self {
+            Frame::Req { id, .. }
+            | Frame::Res { id, .. }
+            | Frame::Evt { id, .. }
+            | Frame::Sreq { id, .. }
+            | Frame::Cres { id, .. } => *id,
+        }
+    }
+}
+
+/// Body of a `cres` answering an `sreq` the client does not understand.
+pub fn unsupported_cres_body(message: &str) -> serde_json::Value {
+    serde_json::json!({ "error": { "code": "unsupported", "message": message } })
+}
+
 /// IPC requests framed over the local Unix domain socket.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum IpcRequest {
+pub enum Request {
     Infer(InferRequest),
     Steer { message: String },
     FollowUp { message: String },
@@ -161,12 +219,17 @@ pub enum IpcRequest {
     },
     StreamSnapshot,
     Shutdown,
+    /// Handshake: must be the first request on a connection.
+    Hello {
+        protocol_version: u32,
+        client: ClientInfo,
+    },
 }
 
 /// IPC responses returned over the local Unix domain socket.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum IpcResponse {
+pub enum Response {
     Infer(InferResponse),
     Ack {
         accepted: bool,
@@ -192,6 +255,15 @@ pub enum IpcResponse {
         intentions: Vec<Intention>,
     },
     StreamSnapshot(StreamSnapshotData),
+    /// Handshake answer to [`Request::Hello`].
+    Welcome {
+        protocol_version: u32,
+        server_version: String,
+        capabilities: Vec<String>,
+        continuum_id: String,
+        #[serde(default)]
+        latest_event_id: Option<u64>,
+    },
     Error {
         code: String,
         message: String,

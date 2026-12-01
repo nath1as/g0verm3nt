@@ -1,0 +1,7 @@
+{
+  "t": "req",
+  "id": 7,
+  "body": {
+    "kind": "status"
+  }
+}
