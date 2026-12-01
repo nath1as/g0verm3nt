@@ -1,0 +1,27 @@
+[package]
+name = "golem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "golem: terminal UI and local hands for agathodaemon; depends only on agd-proto and agd-client"
+
+[lib]
+name = "golem"
+path = "src/lib.rs"
+
+[[bin]]
+name = "golem"
+path = "src/main.rs"
+
+[dependencies]
+agd-client.workspace = true
+agd-proto.workspace = true
+clap.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+agd-client = { workspace = true, features = ["test-util"] }

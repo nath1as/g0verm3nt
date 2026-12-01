@@ -8,8 +8,8 @@
 use std::fmt::Write as _;
 use std::ops::Range;
 
-use agd_core::pricing::UsageReport;
-use agd_core::schema::TaintLevel;
+use agd_proto::UsageReport;
+use agd_proto::TaintLevel;
 use serde::{Deserialize, Serialize};
 
 /// Continuum execution state displayed in the `Ambient` status bar and used to route `Enter`.

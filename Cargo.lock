@@ -422,6 +422,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "golem"
+version = "0.1.0"
+dependencies = [
+ "agd-client",
+ "agd-proto",
+ "clap",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

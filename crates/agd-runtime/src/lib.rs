@@ -25,5 +25,4 @@ pub mod sandbox;
 pub mod scheduler;
 pub mod store_file;
 pub mod tools;
-pub mod tty;
 pub mod worktree;

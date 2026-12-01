@@ -8,6 +8,7 @@ members = [
     "crates/agd-providers",
     "crates/agd-runtime",
     "crates/agd-cli",
+    "crates/golem",
 ]
 
 [workspace.package]

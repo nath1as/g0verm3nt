@@ -3,33 +3,23 @@
 
 //! CLI command surface, IPC wire client, daemon launcher, and differential 3-lane terminal UI for `agd`.
 
-pub mod tui;
-
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use agd_core::pricing::{ModelPricing, UsageReportExt};
-use agd_core::schema::{CoreError, ModelId, ProviderId, ShardId, TaintLevel, TurnOutcome};
+use agd_core::schema::{CoreError, ModelId, ProviderId, ShardId, TaintLevel};
 use agd_providers::ProviderError;
 use agd_runtime::config::{default_config_path, default_hooks_path};
 use agd_runtime::daemon::{DaemonHost, DaemonHostConfig};
 use agd_runtime::ipc::{
-    DaemonStatusSnapshot, InferRequest, IpcError, IpcRequest, IpcResponse, StreamSnapshotData,
-    SubmitQueueMode, TurnEventKind, UnixIpcClient,
+    InferRequest, IpcError, IpcRequest, IpcResponse, SubmitQueueMode, UnixIpcClient,
 };
 use agd_runtime::mcp::default_mcp_config_path;
 use agd_runtime::scheduler::Intention;
-use agd_runtime::tty::{RawTtyGuard, is_stdin_tty, is_stdout_tty, terminal_size};
 use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::mpsc;
-
-use crate::tui::{
-    DiffRenderer, InputAction, MountedShardBadge, NextItem, NextKind, NowItem, NowKind, TuiState,
-    UserAction, parse_key_sequence,
-};
 
 /// Environment variable disabling lifecycle hooks for lock-free headless `agd infer`.
 pub const ENV_NO_HOOKS: &str = "AGD_NO_HOOKS";
@@ -574,7 +564,7 @@ pub async fn send_daemon_request(socket: &Path, request: &IpcRequest) -> Result<
 /// Dispatch the parsed CLI command.
 pub async fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Tui(args) => run_tui_client(args).await,
+        Command::Tui(args) => run_tui_client(args),
         Command::Daemon(args) => run_daemon(args).await,
         Command::Infer(args) => run_infer(args).await,
         Command::Send(args) => run_send(args).await,
@@ -587,6 +577,48 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Command::Shutdown(args) => run_shutdown(args).await,
         Command::Bench(args) => run_bench(args).await,
     }
+}
+
+/// Locate the `golem` binary: next to the current executable first, then on `PATH`.
+fn golem_program() -> std::ffi::OsString {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join("golem");
+        if candidate.is_file() {
+            return candidate.into_os_string();
+        }
+    }
+    std::ffi::OsString::from("golem")
+}
+
+/// Arguments forwarded to `golem` for an `agd tui` invocation.
+fn golem_args(args: &TuiArgs) -> Vec<std::ffi::OsString> {
+    let mut out: Vec<std::ffi::OsString> = Vec::new();
+    if let Some(socket) = &args.socket {
+        out.push("--socket".into());
+        out.push(socket.clone().into_os_string());
+    }
+    out.push("--width".into());
+    out.push(args.width.to_string().into());
+    out.push("--height".into());
+    out.push(args.height.to_string().into());
+    if args.once {
+        out.push("--once".into());
+    }
+    out
+}
+
+/// Replace this process with `golem` (the TUI now lives in the `golem` crate).
+fn run_tui_client(args: TuiArgs) -> Result<()> {
+    use std::os::unix::process::CommandExt as _;
+    let err = std::process::Command::new(golem_program())
+        .args(golem_args(&args))
+        .exec();
+    Err(CliError::Io(io::Error::new(
+        err.kind(),
+        format!("failed to exec `golem`: {err}"),
+    )))
 }
 
 /// Boot and run the live `agathodaemond` Continuum daemon until IPC `Shutdown` or `Ctrl-C`.
@@ -629,381 +661,6 @@ pub async fn run_daemon(args: DaemonArgs) -> Result<()> {
         .shutdown()
         .await
         .map_err(|e| CliError::DaemonProtocol(e.to_string()))?;
-    Ok(())
-}
-
-/// Hydrate a complete [`TuiState`] from a daemon [`StreamSnapshotData`] payload.
-pub fn hydrate_tui_state(snapshot: &StreamSnapshotData) -> TuiState {
-    let mut state = TuiState::new();
-    for line in &snapshot.committed_lines {
-        state.commit_line(line.clone());
-    }
-    if !snapshot.provisional_buffer.is_empty() {
-        state.begin_provisional_draft();
-        state.append_provisional_delta(&snapshot.provisional_buffer);
-    }
-    apply_status_to_tui(&mut state, &snapshot.status);
-    state
-}
-
-fn apply_status_to_tui(state: &mut TuiState, status: &DaemonStatusSnapshot) {
-    state.set_active(!status.continuum_idle);
-    state.ambient.active_model = Some(status.active_model.clone());
-    state.ambient.effective_taint = status.effective_taint;
-    let prev_kv = state.ambient.kv_cache_hit_pct;
-    state.ambient.kv_cache_hit_pct = status.kv_cache_hit_pct;
-    if (status.kv_cache_hit_pct - prev_kv).abs() >= 0.05 {
-        state.ambient.push_kv_sample(status.kv_cache_hit_pct);
-    }
-    state.ambient.total_billed_usd = status.total_billed_usd;
-    state.ambient.active_workers = status.active_workers;
-    state.ambient.mounted_shards = status
-        .shards
-        .iter()
-        .map(|s| MountedShardBadge {
-            name: s.mount_name.clone(),
-            pinned: s.pinned,
-            stale: s.stale,
-            taint: s.taint,
-        })
-        .collect();
-
-    state.now_lane = status
-        .pending_approvals
-        .iter()
-        .map(|p| NowItem {
-            id: p.id.clone(),
-            title: format!("{:?}", p.category),
-            detail: p.reason.clone(),
-            kind: NowKind::PolicyApproval {
-                principal: "continuum".to_string(),
-                tool: format!("{:?}", p.category),
-                target: p.target.clone(),
-                taint: p.taint,
-            },
-        })
-        .collect();
-
-    if status.queued_follow_ups == 0 {
-        state
-            .next_lane
-            .retain(|item| !matches!(item.kind, NextKind::QueuedFollowUp { .. }));
-    } else if !state
-        .next_lane
-        .iter()
-        .any(|item| matches!(item.kind, NextKind::QueuedFollowUp { .. }))
-    {
-        state.next_lane.push(NextItem {
-            id: "queued-followups".to_string(),
-            kind: NextKind::QueuedFollowUp {
-                source: "daemon".to_string(),
-                text: format!("{} queued follow-up(s)", status.queued_follow_ups),
-            },
-        });
-    }
-}
-
-fn apply_turn_event_to_tui(state: &mut TuiState, kind: TurnEventKind) {
-    match kind {
-        TurnEventKind::TurnStarted { .. } => {
-            state.set_active(true);
-        }
-        TurnEventKind::TextDelta { text } => {
-            state.append_provisional_delta(&text);
-        }
-        TurnEventKind::ReasoningDelta { .. } => {}
-        TurnEventKind::ToolCallStarted {
-            tool_call_id,
-            tool_name,
-        } => {
-            state.commit_line(format!("[tool] {tool_name} ({tool_call_id})"));
-        }
-        TurnEventKind::ToolCallFinished {
-            tool_call_id,
-            is_error,
-        } => {
-            if is_error {
-                state.commit_line(format!("[tool_err] {tool_call_id}"));
-            }
-        }
-        TurnEventKind::StopBlocked {
-            reason,
-            retry_count,
-        } => {
-            state.discard_provisional_draft();
-            state.commit_line(format!("[stop_blocked #{retry_count}] {reason}"));
-        }
-        TurnEventKind::SteerInjected { message } => {
-            state.commit_line(format!("[steer] {message}"));
-        }
-        TurnEventKind::AttentionUpdate { lane, summary } => {
-            state.commit_line(format!("[{lane:?}] {summary}"));
-        }
-        TurnEventKind::TurnFinished { outcome } => {
-            state.commit_provisional_draft();
-            if !matches!(outcome, TurnOutcome::Completed) {
-                state.commit_line(format!("[turn] {outcome:?}"));
-            }
-        }
-    }
-}
-
-fn write_frame_to_stdout(frame: &str) -> Result<()> {
-    if frame.is_empty() {
-        return Ok(());
-    }
-    let mut stdout = io::stdout().lock();
-    stdout.write_all(frame.as_bytes())?;
-    stdout.flush()?;
-    Ok(())
-}
-
-async fn run_tui_client(args: TuiArgs) -> Result<()> {
-    let socket = args.socket.unwrap_or_else(default_socket_path);
-    let mut client = connect_client(&socket).await?;
-    let snapshot = client.stream_snapshot().await.map_err(map_ipc_error)?;
-    let mut state = hydrate_tui_state(&snapshot);
-    let mut renderer = DiffRenderer::new();
-
-    if args.once || !is_stdin_tty() || !is_stdout_tty() {
-        let (width, height) = terminal_size().map_or((args.width, args.height), |s| (s.cols, s.rows));
-        let frame = renderer.render(&state, width, height);
-        write_frame_to_stdout(&frame)?;
-        let _ = client.client_detach().await;
-        return Ok(());
-    }
-
-    let mut tty_guard = RawTtyGuard::acquire_stdin()?;
-    tty_guard.enter_alt_screen()?;
-
-    let (mut width, mut height) =
-        terminal_size().map_or((args.width, args.height), |s| (s.cols, s.rows));
-    let initial_frame = renderer.render(&state, width, height);
-    write_frame_to_stdout(&initial_frame)?;
-
-    let (key_tx, mut key_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    std::thread::spawn(move || {
-        let mut stdin = io::stdin();
-        let mut buf = [0u8; 256];
-        loop {
-            match stdin.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if key_tx.send(buf[..n].to_vec()).is_err() {
-                        break;
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
-    });
-
-    let mut pending_bytes = Vec::new();
-    let mut last_seen_event_id = snapshot.latest_event_id;
-    let mut preferred_model_override: Option<String> = None;
-    let mut poll_tick = tokio::time::interval(Duration::from_millis(60));
-    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-    loop {
-        let mut needs_render = false;
-
-        tokio::select! {
-            maybe_bytes = key_rx.recv() => {
-                let Some(bytes) = maybe_bytes else {
-                    break;
-                };
-                pending_bytes.extend_from_slice(&bytes);
-
-                let mut should_quit = false;
-                while let Some((key, consumed)) = parse_key_sequence(&pending_bytes) {
-                    pending_bytes.drain(..consumed);
-                    match state.handle_key(key) {
-                        InputAction::Noop => {}
-                        InputAction::Redraw => {
-                            needs_render = true;
-                        }
-                        InputAction::Dispatch(action) => {
-                            needs_render = true;
-                            match action {
-                                UserAction::Quit => {
-                                    should_quit = true;
-                                    break;
-                                }
-                                UserAction::ScrollUp(_) | UserAction::ScrollDown(_) => {}
-                                UserAction::StartTurn(msg) => {
-                                    state.set_active(true);
-                                    state.commit_line(format!("User: {msg}"));
-                                    if let Err(err) = client
-                                        .submit_prompt(
-                                            "tui",
-                                            SubmitQueueMode::StartOrSteer,
-                                            msg,
-                                            preferred_model_override.clone(),
-                                        )
-                                        .await
-                                    {
-                                        state.commit_line(format!("[ipc_error] {err}"));
-                                    }
-                                }
-                                UserAction::Steer(msg) => {
-                                    if let Err(err) = client
-                                        .submit_prompt(
-                                            "tui",
-                                            SubmitQueueMode::Steer,
-                                            msg,
-                                            preferred_model_override.clone(),
-                                        )
-                                        .await
-                                    {
-                                        state.commit_line(format!("[ipc_error] {err}"));
-                                    }
-                                }
-                                UserAction::FollowUp(msg) => {
-                                    if let Err(err) = client
-                                        .submit_prompt(
-                                            "tui",
-                                            SubmitQueueMode::FollowUp,
-                                            msg,
-                                            preferred_model_override.clone(),
-                                        )
-                                        .await
-                                    {
-                                        state.commit_line(format!("[ipc_error] {err}"));
-                                    }
-                                }
-                                UserAction::Clean => {
-                                    match client.clean().await {
-                                        Ok(rep) => {
-                                            state.commit_line(format!(
-                                                "[clean] unmounted {} external shard(s); taint={:?}",
-                                                rep.unmounted_external.len(),
-                                                rep.effective_taint
-                                            ));
-                                        }
-                                        Err(err) => state.commit_line(format!("[clean_err] {err}")),
-                                    }
-                                }
-                                UserAction::ApproveNow { id } => {
-                                    if let Err(err) = client.resolve_approval(id, true, None).await {
-                                        state.commit_line(format!("[approve_err] {err}"));
-                                    }
-                                }
-                                UserAction::DenyNow { id, note } => {
-                                    if let Err(err) = client.resolve_approval(id, false, Some(note)).await {
-                                        state.commit_line(format!("[deny_err] {err}"));
-                                    }
-                                }
-                                UserAction::MountShard { shard, name, pin } => {
-                                    match parse_shard_slug(&shard) {
-                                        Ok(shard_id) => match client.shard_mount(shard_id, name, pin).await {
-                                            Ok(msg) => state.commit_line(format!("[shard] {msg}")),
-                                            Err(err) => state.commit_line(format!("[shard_err] {err}")),
-                                        },
-                                        Err(err) => state.commit_line(format!("[shard_err] {err}")),
-                                    }
-                                }
-                                UserAction::UnmountShard { target } => {
-                                    match client.shard_unmount(target).await {
-                                        Ok(msg) => state.commit_line(format!("[shard] {msg}")),
-                                        Err(err) => state.commit_line(format!("[shard_err] {err}")),
-                                    }
-                                }
-                                UserAction::RefreshShard { target } => {
-                                    match client.shard_refresh(target).await {
-                                        Ok(msg) => state.commit_line(format!("[shard] {msg}")),
-                                        Err(err) => state.commit_line(format!("[shard_err] {err}")),
-                                    }
-                                }
-                                UserAction::ListShards => {
-                                    match client.shard_list().await {
-                                        Ok(shards) => {
-                                            if shards.is_empty() {
-                                                state.commit_line("[shards] (none mounted)");
-                                            } else {
-                                                for s in shards {
-                                                    let pin = if s.pinned { " [PIN]" } else { "" };
-                                                    let stale = if s.stale { " [STALE]" } else { "" };
-                                                    state.commit_line(format!(
-                                                        "[shard] {} -> {} ({:?}){pin}{stale}",
-                                                        s.mount_name,
-                                                        s.shard.slug(),
-                                                        s.taint
-                                                    ));
-                                                }
-                                            }
-                                        }
-                                        Err(err) => state.commit_line(format!("[shard_err] {err}")),
-                                    }
-                                }
-                                UserAction::SwitchModel { model } => {
-                                    preferred_model_override = Some(model.clone());
-                                    state.commit_line(format!("[model] active model set to {model}"));
-                                }
-                            }
-                        }
-                    }
-                }
-                if should_quit {
-                    break;
-                }
-                if !pending_bytes.is_empty()
-                    && let Err(err) = std::str::from_utf8(&pending_bytes)
-                    && let Some(bad_len) = err.error_len()
-                {
-                    let drop_n = err.valid_up_to() + bad_len;
-                    pending_bytes.drain(..drop_n.max(1));
-                }
-            }
-            _ = poll_tick.tick() => {
-                if let Some(sz) = terminal_size()
-                    && (sz.cols != width || sz.rows != height)
-                {
-                    width = sz.cols;
-                    height = sz.rows;
-                    needs_render = true;
-                }
-
-                if let Ok(replay) = client.client_attach(last_seen_event_id).await {
-                    if replay.gap_detected {
-                        if let Ok(fresh) = client.stream_snapshot().await {
-                            state = hydrate_tui_state(&fresh);
-                            last_seen_event_id = fresh.latest_event_id;
-                            needs_render = true;
-                        }
-                    } else if !replay.events.is_empty() {
-                        for ev in replay.events {
-                            last_seen_event_id = Some(ev.event_id);
-                            apply_turn_event_to_tui(&mut state, ev.kind);
-                        }
-                        needs_render = true;
-                    }
-                }
-
-                if let Ok(status) = client.status().await {
-                    let prev_ambient = state.ambient.clone();
-                    let prev_now = state.now_lane.clone();
-                    let prev_next = state.next_lane.clone();
-                    apply_status_to_tui(&mut state, &status);
-                    if state.ambient != prev_ambient
-                        || state.now_lane != prev_now
-                        || state.next_lane != prev_next
-                    {
-                        needs_render = true;
-                    }
-                }
-            }
-        }
-
-        if needs_render {
-            let frame = renderer.render(&state, width, height);
-            write_frame_to_stdout(&frame)?;
-        }
-    }
-
-    let _ = client.client_detach().await;
-    let _ = tty_guard.leave_alt_screen();
-    drop(tty_guard);
     Ok(())
 }
 
@@ -1322,9 +979,6 @@ async fn run_bench(args: BenchArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agd_core::policy::ActionCategory;
-    use agd_core::pricing::UsageReport;
-    use agd_runtime::scheduler::PendingApproval;
 
     #[test]
     fn parses_infer_no_hooks_model_and_json() {
@@ -1671,7 +1325,7 @@ mod tests {
     }
 
     #[test]
-    fn ipc_request_json_roundtrip_and_tui_hydration() {
+    fn ipc_request_json_roundtrip() {
         let req = IpcRequest::Infer(InferRequest {
             model_alias: "sonnet".into(),
             system_prompt: None,
@@ -1684,56 +1338,5 @@ mod tests {
         let encoded = serde_json::to_string(&req).unwrap();
         let decoded: IpcRequest = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, req);
-
-        let snap = StreamSnapshotData {
-            committed_lines: vec!["User: ping".into()],
-            provisional_buffer: "partial reply".into(),
-            status: DaemonStatusSnapshot {
-                continuum_idle: false,
-                active_model: "sonnet".into(),
-                effective_taint: TaintLevel::UntrustedExternal,
-                kv_cache_hit_pct: 75.0,
-                total_billed_usd: 0.0123,
-                total_usage: UsageReport::default(),
-                llm_calls: 0,
-                active_workers: 1,
-                pending_approvals: vec![PendingApproval {
-                    id: "apr-000001".into(),
-                    category: ActionCategory::HostShell,
-                    target: "echo hi".into(),
-                    reason: "confirm".into(),
-                    taint: TaintLevel::TrustedUser,
-                    requested_ms: 100,
-                }],
-                queued_steers: 0,
-                queued_follow_ups: 1,
-                shards: Vec::new(),
-                intentions_count: 1,
-                sleep_triggers: 0,
-            },
-            latest_event_id: Some(7),
-        };
-
-        let mut state = hydrate_tui_state(&snap);
-        assert_eq!(state.ambient.status, crate::tui::ContinuumStatus::Active);
-        assert_eq!(state.ambient.effective_taint, TaintLevel::UntrustedExternal);
-        assert_eq!(state.now_lane.len(), 1);
-        assert_eq!(state.next_lane.len(), 1);
-        assert!(state.is_provisional());
-
-        apply_turn_event_to_tui(
-            &mut state,
-            TurnEventKind::TextDelta {
-                text: " +more".into(),
-            },
-        );
-        apply_turn_event_to_tui(
-            &mut state,
-            TurnEventKind::TurnFinished {
-                outcome: TurnOutcome::Completed,
-            },
-        );
-        assert!(!state.is_provisional());
-        assert!(state.stream_lines.contains(&"partial reply +more".to_string()));
     }
 }
