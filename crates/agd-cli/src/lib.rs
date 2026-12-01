@@ -580,8 +580,13 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
     }
 }
 
-/// Locate the `golem` binary: next to the current executable, then `$GOLEM_BIN`, then `PATH`.
+/// Locate the `golem` binary: `$GOLEM_BIN`, then next to the current executable, then the
+/// sibling `golem/` workspace's target directory (development layout), then `PATH`.
 fn golem_program() -> std::ffi::OsString {
+    // An explicit override wins, so a stale sibling binary can never shadow it.
+    if let Some(bin) = std::env::var_os("GOLEM_BIN").filter(|s| !s.is_empty()) {
+        return bin;
+    }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -589,9 +594,15 @@ fn golem_program() -> std::ffi::OsString {
         if candidate.is_file() {
             return candidate.into_os_string();
         }
-    }
-    if let Some(bin) = std::env::var_os("GOLEM_BIN") {
-        return bin;
+        // Development layout: `<repo>/target/<profile>/agd` beside `<repo>/golem/target/<profile>/golem`.
+        if let Some(profile) = dir.file_name()
+            && let Some(repo) = dir.parent().and_then(|target| target.parent())
+        {
+            let candidate = repo.join("golem").join("target").join(profile).join("golem");
+            if candidate.is_file() {
+                return candidate.into_os_string();
+            }
+        }
     }
     std::ffi::OsString::from("golem")
 }
@@ -621,7 +632,9 @@ fn run_tui_client(args: TuiArgs) -> Result<()> {
         .exec();
     Err(CliError::Io(io::Error::new(
         err.kind(),
-        format!("failed to exec `golem`: {err}"),
+        format!(
+            "failed to exec `golem`: {err} (build it with `cargo build` in golem/, put it on PATH, or set GOLEM_BIN)"
+        ),
     )))
 }
 
