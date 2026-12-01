@@ -11,6 +11,7 @@ What this changes in this document:
 - Sections 2.3, 2.4 and the node rows of sections 4 and 6 describe the shared-server option. They are kept as the costed alternative, not the plan.
 - The target for the mind is a scale-to-zero container per tenant (Cloudflare Containers fits the daemon as a long-lived process; it bills memory only while awake and CPU by actual use). It needs the aeXistence object-storage backend so the store survives a sleep.
 - Preparatory work proceeds now and is the same under either hosting: protocol v1, golem, the website and accounts, the effector, runtime credentials.
+- **Sign-in and the account database use Supabase** (Auth and Postgres, free tier) instead of hand-written sign-in on Cloudflare D1. The site still runs on a Cloudflare Worker; golem's device login and access tokens stay ours. Section 2.1's D1 and sign-in rows are superseded by `docs/specs/AUTH.md` revision 2.
 - Build order in section 7: chunks 5 and 8 (gateway with systemd units, node deployment) are on hold until the hosting target is ready. Chunk 5 keeps only the part that is hosting-independent: token verification and the WebSocket endpoint in front of a daemon.
 
 Estimated cost per tenant per month, for a tenant active 40 hours (estimates; server capacity is unmeasured, prices from third-party guides):
