@@ -1204,6 +1204,72 @@ pub(crate) fn build_linear_system_text(tier0_core: &[(String, String)], mounts: 
     parts.join("\n\n")
 }
 
+/// Whether the ordinary harness puts a cache breakpoint after its system text: the provider
+/// takes explicit breakpoints and the text is long enough to be cached at all.
+pub(crate) fn linear_system_breakpoint(spec: &ProviderCacheSpec, system_tokens: u64) -> bool {
+    spec.supports_explicit_breakpoints && system_tokens >= spec.min_cache_tokens as u64
+}
+
+/// The message index the ordinary harness puts its rolling breakpoint on (the one before the
+/// last, so the prefix of the next call is cached), for a transcript of `msg_count` messages.
+pub(crate) fn linear_rolling_breakpoint(spec: &ProviderCacheSpec, msg_count: usize) -> Option<usize> {
+    (spec.supports_explicit_breakpoints && msg_count >= 3).then(|| msg_count - 2)
+}
+
+/// The real prompt of the ordinary harness (`agd eval` arm B), laid out by the very rules of
+/// [`build_linear_prompt`]: full tool list, one system block, every exchange projected to wire
+/// messages, breakpoints from [`linear_system_breakpoint`] and [`linear_rolling_breakpoint`].
+/// `extra_tail` is appended as a final user message (a compaction request) after the
+/// breakpoints are placed.
+pub(crate) fn build_linear_plan(
+    tools: &[ToolDef],
+    system_text: &str,
+    exchanges: &[StreamExchange],
+    model: &ModelId,
+    spec: &ProviderCacheSpec,
+    cpt: f64,
+    extra_tail: Option<&str>,
+) -> PromptPlan {
+    use agd_core::resolve::SystemBlock;
+    use agd_core::wire::CacheBreakpoint;
+    let opts = WireOptions::new(model.clone());
+    let mut messages = project_exchanges(exchanges, &opts).unwrap_or_default();
+    let sys_tokens = estimate_tokens_str(system_text, cpt) as u64;
+    let bp1 = linear_system_breakpoint(spec, sys_tokens);
+    let bp3 = linear_rolling_breakpoint(spec, messages.len());
+    if let Some(idx) = bp3 {
+        messages[idx].cache_breakpoint = Some(CacheBreakpoint::RollingTier2);
+    }
+    if let Some(tail) = extra_tail {
+        messages.push(WireMessage::new(
+            MessageRole::User,
+            vec![ContentBlock::Text { text: tail.to_string() }],
+        ));
+    }
+    let system_blocks = if system_text.is_empty() {
+        Vec::new()
+    } else {
+        vec![SystemBlock {
+            text: system_text.to_string(),
+            cache_breakpoint: bp1.then_some(CacheBreakpoint::Tier0),
+        }]
+    };
+    let mut plan = PromptPlan {
+        tools: tools.to_vec(),
+        system_blocks,
+        messages,
+        estimated_tokens: 0,
+        effective_taint: TaintLevel::TrustedUser,
+        rebase_trigger: RebaseTrigger::None,
+        manifest: String::new(),
+        bp1_active: bp1,
+        bp2_active: false,
+        bp3_message_index: bp3,
+    };
+    plan.estimated_tokens = ceil_tokens(plan.char_count(), cpt);
+    plan
+}
+
 fn build_linear_prompt(
     tools: &[ToolDef],
     system_text: &str,
@@ -1215,7 +1281,7 @@ fn build_linear_prompt(
     let mut blocks = vec![build_tools_block(tools, cpt)];
 
     let sys_tokens = estimate_tokens_str(system_text, cpt) as u64;
-    let bp1 = spec.supports_explicit_breakpoints && sys_tokens >= spec.min_cache_tokens as u64;
+    let bp1 = linear_system_breakpoint(spec, sys_tokens);
     blocks.push(CacheBlock {
         label: "linear_system".into(),
         bytes: system_text.as_bytes().to_vec(),
@@ -1227,7 +1293,7 @@ fn build_linear_prompt(
     let wire_msgs = project_exchanges(exchanges, &opts).unwrap_or_default();
     let msg_len = wire_msgs.len();
     for (idx, msg) in wire_msgs.iter().enumerate() {
-        let is_penultimate = spec.supports_explicit_breakpoints && msg_len >= 3 && idx == msg_len - 2;
+        let is_penultimate = linear_rolling_breakpoint(spec, msg_len) == Some(idx);
         blocks.push(build_wire_message_block(
             &format!("linear_msg_{idx}"),
             msg,
@@ -2984,6 +3050,47 @@ pub fn long_horizon_idle_ttl() -> WorkloadScenario {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The real prompt of the ordinary harness (`agd eval` arm B) has the layout and the cache
+    /// breakpoints of the benchmark's architecture A: one definition of "ordinary harness".
+    #[test]
+    fn the_real_linear_plan_has_the_breakpoints_of_the_benchmark_prompt() {
+        let model = ModelId::new(ProviderId::Anthropic, "claude-sonnet-4-5");
+        let spec = ProviderCacheSpec::for_model(&model);
+        let tools = default_tools();
+        let system = "s".repeat(8_000);
+        let mut exchanges = Vec::new();
+        for seq in 1..=4u64 {
+            exchanges.push(StreamExchange {
+                seq,
+                source: InputSource::InteractiveUser,
+                user_text: format!("question {seq}"),
+                pre_turn_context: None,
+                images: Vec::new(),
+                taint: TaintLevel::TrustedUser,
+                steps: vec![AssistantStep {
+                    model: model.clone(),
+                    blocks: vec![ContentBlock::Text { text: format!("answer {seq}") }],
+                    tool_results: Vec::new(),
+                    post_tool_notices: Vec::new(),
+                }],
+                outcome: TurnOutcome::Completed,
+                timestamp_ms: 0,
+            });
+        }
+        let sim = build_linear_prompt(&tools, &system, &exchanges, &model, &spec, 4.0);
+        let plan = build_linear_plan(&tools, &system, &exchanges, &model, &spec, 4.0, None);
+        // blocks: tools, system, then one per message
+        assert_eq!(sim.blocks[1].breakpoint, plan.bp1_active);
+        let sim_bp3: Vec<usize> = sim.blocks[2..].iter().enumerate().filter(|(_, b)| b.breakpoint).map(|(i, _)| i).collect();
+        assert_eq!(sim_bp3, plan.bp3_message_index.into_iter().collect::<Vec<_>>());
+        assert_eq!(plan.messages.len(), sim.blocks.len() - 2);
+        assert!(plan.bp1_active && plan.bp3_message_index == Some(plan.messages.len() - 2));
+        assert_eq!(plan.tools.len(), tools.len());
+        let tail = build_linear_plan(&tools, &system, &exchanges, &model, &spec, 4.0, Some("summarise"));
+        assert_eq!(tail.messages.len(), plan.messages.len() + 1);
+        assert_eq!(tail.bp3_message_index, plan.bp3_message_index, "the tail does not move the breakpoint");
+    }
     use agd_core::pricing::UsageReportExt;
 
     fn approx_eq(a: f64, b: f64) {

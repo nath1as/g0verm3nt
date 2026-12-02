@@ -1,0 +1,14 @@
+description = "A check run that prints a very large, noisy output."
+prompt = '''
+`python3 run_checks.py` runs 450 checks on the rate limiter in `limiter.py` and prints one long line for each. At least one fails. Find out which and fix the bug in `limiter.py` (the docstring says what is intended). Do not change `run_checks.py`.
+'''
+check = 'python3 run_checks.py > /dev/null'
+
+[limits]
+max_steps = 16
+timeout_s = 600
+check_timeout_s = 180
+
+[estimate]
+calls = 7
+tool_tokens_per_call = 6000

@@ -1,0 +1,18 @@
+description = "Sequence inventory, step 1: implement the Inventory class"
+prompt = '''
+This is a small stock-keeping project. Implement the `Inventory` class in `inventory.py` so that the tests in `test_inventory.py` pass. The project's conventions are written down in `CONVENTIONS.md`; follow them. More cases than the visible tests will be checked.
+'''
+check = 'python3 -m unittest -q'
+
+[limits]
+max_steps = 16
+timeout_s = 600
+check_timeout_s = 180
+
+[estimate]
+calls = 8
+tool_tokens_per_call = 700
+
+[sequence]
+group = "inventory"
+step = 1

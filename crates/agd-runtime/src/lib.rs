@@ -18,6 +18,7 @@ pub mod daemon;
 pub mod desktop;
 pub mod effector;
 pub mod engine;
+pub mod eval;
 pub mod hooks;
 pub mod ipc;
 pub mod m5;

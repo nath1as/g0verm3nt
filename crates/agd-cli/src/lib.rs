@@ -4,6 +4,7 @@
 //! CLI command surface, IPC wire client, daemon launcher, and differential 3-lane terminal UI for `agd`.
 
 pub mod agatho;
+pub mod eval;
 
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -54,7 +55,7 @@ pub enum CliError {
 pub type Result<T> = std::result::Result<T, CliError>;
 
 /// Top-level `agd` CLI definition.
-#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[derive(Debug, Clone, PartialEq, Parser)]
 #[command(
     name = "agd",
     version,
@@ -65,7 +66,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+#[derive(Debug, Clone, PartialEq, Subcommand)]
 pub enum Command {
     /// Attach the interactive 3-lane differential terminal UI to `agathodaemond`.
     Tui(TuiArgs),
@@ -101,6 +102,8 @@ pub enum Command {
     Shutdown(ShutdownArgs),
     /// Run or inspect empirical A/B/C KV-cache and cost benchmarks.
     Bench(BenchArgs),
+    /// The controlled experiment: agathodaemon against a plain append-only loop on tasks with a check.
+    Eval(eval::EvalArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
@@ -634,6 +637,7 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Command::Apperception(args) => run_apperception(args).await,
         Command::Shutdown(args) => run_shutdown(args).await,
         Command::Bench(args) => run_bench(args).await,
+        Command::Eval(args) => eval::run_eval(args).await,
     }
 }
 

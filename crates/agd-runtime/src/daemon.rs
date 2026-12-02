@@ -158,6 +158,9 @@ pub struct DaemonHostConfig {
     /// Fetch provider list prices in the background (`None`: yes, unless a router or transport
     /// override is set, whose scripted answers a catalogue request would disturb).
     pub price_refresh: Option<bool>,
+    /// LLM calls one turn of the mind may make (`None`: the engine's default). `agd eval` sets it
+    /// so both arms run under the same step limit.
+    pub max_steps_per_turn: Option<usize>,
 }
 
 impl fmt::Debug for DaemonHostConfig {
@@ -221,7 +224,14 @@ impl DaemonHostConfig {
             telemetry_clock: None,
             record_store: None,
             price_refresh: None,
+            max_steps_per_turn: None,
         }
+    }
+
+    /// Limit the LLM calls of one turn of the mind (see [`Self::max_steps_per_turn`]).
+    pub fn with_max_steps_per_turn(mut self, steps: usize) -> Self {
+        self.max_steps_per_turn = Some(steps);
+        self
     }
 
     /// Keep the permission engine's files in `dirs`.
@@ -3293,6 +3303,9 @@ impl DaemonHost {
         .with_folder_index(folder_index)
         .with_config(TurnEngineConfig {
             budget_tokens: agd_config.budget_tokens,
+            max_steps_per_turn: cfg
+                .max_steps_per_turn
+                .unwrap_or(TurnEngineConfig::default().max_steps_per_turn),
             ..TurnEngineConfig::default()
         });
         // A rebase or an overflow shrink (the engine's tracker) tells the tools (the shared

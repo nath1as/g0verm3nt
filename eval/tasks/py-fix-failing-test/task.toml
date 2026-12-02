@@ -1,0 +1,14 @@
+description = "Fix a failing test: slugify does not collapse runs of punctuation."
+prompt = '''
+The unit tests in this folder fail. Find the bug in the code and fix it. Do not change the tests.
+'''
+check = 'python3 -m unittest -q'
+
+[limits]
+max_steps = 16
+timeout_s = 600
+check_timeout_s = 180
+
+[estimate]
+calls = 6
+tool_tokens_per_call = 700

@@ -1,0 +1,14 @@
+description = "Fix a failing Rust test: rounding."
+prompt = '''
+`cargo test` fails in this crate. Find the bug in the library and fix it. Do not change the tests.
+'''
+check = 'cargo test --offline -q'
+
+[limits]
+max_steps = 16
+timeout_s = 900
+check_timeout_s = 180
+
+[estimate]
+calls = 6
+tool_tokens_per_call = 700

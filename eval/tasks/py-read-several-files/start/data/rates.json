@@ -1,0 +1,7 @@
+{
+  "bands": [
+    {"up_to_kg": 1,  "zones": {"domestic": 4.00,  "europe": 9.00,  "world": 15.00, "remote": 20.00}},
+    {"up_to_kg": 5,  "zones": {"domestic": 7.50,  "europe": 14.00, "world": 24.00, "remote": 31.00}},
+    {"up_to_kg": 20, "zones": {"domestic": 15.00, "europe": 26.00, "world": 48.00, "remote": 60.00}}
+  ]
+}

@@ -1,0 +1,1410 @@
+2026-11-30 02:03:03 INFO  [ingest] tick 1000 queued=3 running=1 lag_ms=54
+2026-11-30 02:03:04 INFO  [cache] tick 1001 queued=32 running=3 lag_ms=4
+2026-11-30 02:03:05 INFO  [mailer] tick 1002 queued=15 running=1 lag_ms=37
+2026-11-30 02:03:09 DEBUG [scheduler] cache hit ratio 67% entries=3757 evicted=40
+2026-11-30 02:03:10 INFO  [metrics] tick 1004 queued=3 running=3 lag_ms=4
+2026-11-30 02:03:12 INFO  [cache] tick 1005 queued=34 running=1 lag_ms=38
+2026-11-30 02:03:15 DEBUG [metrics] cache hit ratio 71% entries=1788 evicted=37
+2026-11-30 02:03:17 INFO  [cache] tick 1007 queued=4 running=0 lag_ms=41
+2026-11-30 02:03:19 INFO  [mailer] tick 1008 queued=27 running=5 lag_ms=31
+2026-11-30 02:03:23 INFO  [cache] tick 1009 queued=11 running=3 lag_ms=7
+2026-11-30 02:03:26 INFO  [metrics] tick 1010 queued=21 running=7 lag_ms=20
+2026-11-30 02:03:27 INFO  [scheduler] tick 1011 queued=10 running=5 lag_ms=11
+2026-11-30 02:03:31 INFO  [mailer] tick 1012 queued=4 running=8 lag_ms=38
+2026-11-30 02:03:34 INFO  [cache] tick 1013 queued=38 running=7 lag_ms=39
+2026-11-30 02:03:38 DEBUG [scheduler] cache hit ratio 77% entries=7867 evicted=44
+2026-11-30 02:03:39 INFO  [scheduler] tick 1015 queued=19 running=7 lag_ms=20
+2026-11-30 02:03:43 INFO  [billing] tick 1016 queued=29 running=5 lag_ms=12
+2026-11-30 02:03:44 INFO  [mailer] tick 1017 queued=18 running=2 lag_ms=49
+2026-11-30 02:03:46 INFO  [mailer] tick 1018 queued=31 running=1 lag_ms=12
+2026-11-30 02:03:50 INFO  [mailer] tick 1019 queued=8 running=6 lag_ms=57
+2026-11-30 02:03:53 INFO  [billing] tick 1020 queued=22 running=6 lag_ms=16
+2026-11-30 02:03:55 INFO  [scheduler] tick 1021 queued=14 running=3 lag_ms=2
+2026-11-30 02:03:59 INFO  [metrics] tick 1022 queued=18 running=0 lag_ms=11
+2026-11-30 02:04:03 INFO  [metrics] tick 1023 queued=36 running=5 lag_ms=10
+2026-11-30 02:04:04 DEBUG [mailer] cache hit ratio 95% entries=6528 evicted=25
+2026-11-30 02:04:08 INFO  [mailer] tick 1025 queued=40 running=6 lag_ms=5
+2026-11-30 02:04:10 WARN  [scheduler] slow operation took 1702 ms (threshold 750 ms); continuing
+2026-11-30 02:04:12 INFO  [scheduler] tick 1027 queued=3 running=1 lag_ms=2
+2026-11-30 02:04:14 INFO  [metrics] tick 1028 queued=23 running=0 lag_ms=6
+2026-11-30 02:04:16 INFO  [metrics] tick 1029 queued=40 running=4 lag_ms=24
+2026-11-30 02:04:19 INFO  [mailer] tick 1030 queued=31 running=7 lag_ms=32
+2026-11-30 02:04:23 INFO  [cache] tick 1031 queued=6 running=5 lag_ms=49
+2026-11-30 02:04:26 DEBUG [mailer] cache hit ratio 70% entries=8559 evicted=1
+2026-11-30 02:04:28 INFO  [metrics] tick 1033 queued=34 running=0 lag_ms=50
+2026-11-30 02:04:31 DEBUG [billing] cache hit ratio 76% entries=8593 evicted=23
+2026-11-30 02:04:33 INFO  [cache] tick 1035 queued=34 running=8 lag_ms=51
+2026-11-30 02:04:36 INFO  [billing] tick 1036 queued=12 running=3 lag_ms=54
+2026-11-30 02:04:40 DEBUG [billing] cache hit ratio 72% entries=8580 evicted=31
+2026-11-30 02:04:43 INFO  [billing] tick 1038 queued=1 running=4 lag_ms=32
+2026-11-30 02:04:46 INFO  [ingest] tick 1039 queued=22 running=7 lag_ms=53
+2026-11-30 02:04:49 INFO  [cache] tick 1040 queued=6 running=3 lag_ms=32
+2026-11-30 02:04:51 INFO  [cache] tick 1041 queued=39 running=0 lag_ms=32
+2026-11-30 02:04:54 INFO  [billing] tick 1042 queued=7 running=6 lag_ms=52
+2026-11-30 02:04:56 DEBUG [mailer] cache hit ratio 87% entries=5547 evicted=5
+2026-11-30 02:05:00 INFO  [mailer] tick 1044 queued=5 running=2 lag_ms=12
+2026-11-30 02:05:02 INFO  [scheduler] tick 1045 queued=29 running=2 lag_ms=41
+2026-11-30 02:05:06 WARN  [billing] slow operation took 1119 ms (threshold 750 ms); continuing
+2026-11-30 02:05:08 INFO  [scheduler] tick 1047 queued=6 running=8 lag_ms=49
+2026-11-30 02:05:10 WARN  [mailer] slow operation took 1198 ms (threshold 750 ms); continuing
+2026-11-30 02:05:12 INFO  [scheduler] tick 1049 queued=18 running=8 lag_ms=17
+2026-11-30 02:05:15 INFO  [cache] tick 1050 queued=8 running=0 lag_ms=60
+2026-11-30 02:05:18 INFO  [mailer] tick 1051 queued=33 running=6 lag_ms=54
+2026-11-30 02:05:20 INFO  [metrics] tick 1052 queued=32 running=0 lag_ms=57
+2026-11-30 02:05:24 INFO  [ingest] tick 1053 queued=9 running=2 lag_ms=11
+2026-11-30 02:05:28 INFO  [metrics] tick 1054 queued=35 running=0 lag_ms=22
+2026-11-30 02:05:32 DEBUG [scheduler] cache hit ratio 63% entries=4171 evicted=12
+2026-11-30 02:05:35 INFO  [scheduler] tick 1056 queued=32 running=7 lag_ms=37
+2026-11-30 02:05:36 INFO  [scheduler] tick 1057 queued=39 running=8 lag_ms=40
+2026-11-30 02:05:38 INFO  [billing] tick 1058 queued=32 running=8 lag_ms=53
+2026-11-30 02:05:42 WARN  [metrics] slow operation took 2231 ms (threshold 750 ms); continuing
+2026-11-30 02:05:45 DEBUG [metrics] cache hit ratio 72% entries=7432 evicted=8
+2026-11-30 02:05:49 INFO  [scheduler] tick 1061 queued=20 running=1 lag_ms=44
+2026-11-30 02:05:51 INFO  [mailer] tick 1062 queued=19 running=1 lag_ms=59
+2026-11-30 02:05:53 INFO  [billing] tick 1063 queued=23 running=2 lag_ms=18
+2026-11-30 02:05:55 INFO  [mailer] tick 1064 queued=6 running=6 lag_ms=58
+2026-11-30 02:05:59 WARN  [ingest] slow operation took 1258 ms (threshold 750 ms); continuing
+2026-11-30 02:06:01 INFO  [billing] tick 1066 queued=32 running=6 lag_ms=23
+2026-11-30 02:06:05 INFO  [ingest] tick 1067 queued=5 running=5 lag_ms=3
+2026-11-30 02:06:08 INFO  [metrics] tick 1068 queued=1 running=6 lag_ms=23
+2026-11-30 02:06:11 WARN  [metrics] slow operation took 1031 ms (threshold 750 ms); continuing
+2026-11-30 02:06:13 INFO  [scheduler] tick 1070 queued=17 running=0 lag_ms=59
+2026-11-30 02:06:15 INFO  [cache] tick 1071 queued=27 running=4 lag_ms=27
+2026-11-30 02:06:17 DEBUG [metrics] cache hit ratio 96% entries=8203 evicted=44
+2026-11-30 02:06:20 INFO  [scheduler] tick 1073 queued=11 running=6 lag_ms=59
+2026-11-30 02:06:21 WARN  [cache] slow operation took 2099 ms (threshold 750 ms); continuing
+2026-11-30 02:06:22 INFO  [cache] tick 1075 queued=14 running=1 lag_ms=18
+2026-11-30 02:06:23 INFO  [mailer] tick 1076 queued=35 running=6 lag_ms=60
+2026-11-30 02:06:26 INFO  [metrics] tick 1077 queued=33 running=3 lag_ms=9
+2026-11-30 02:06:28 INFO  [cache] tick 1078 queued=12 running=4 lag_ms=42
+2026-11-30 02:06:31 INFO  [metrics] tick 1079 queued=18 running=7 lag_ms=34
+2026-11-30 02:06:33 INFO  [cache] tick 1080 queued=1 running=4 lag_ms=4
+2026-11-30 02:06:34 INFO  [scheduler] tick 1081 queued=35 running=3 lag_ms=34
+2026-11-30 02:06:38 WARN  [ingest] slow operation took 1017 ms (threshold 750 ms); continuing
+2026-11-30 02:06:42 INFO  [billing] tick 1083 queued=25 running=8 lag_ms=21
+2026-11-30 02:06:44 INFO  [ingest] tick 1084 queued=40 running=2 lag_ms=27
+2026-11-30 02:06:47 DEBUG [scheduler] cache hit ratio 60% entries=1258 evicted=40
+2026-11-30 02:06:50 INFO  [mailer] tick 1086 queued=5 running=6 lag_ms=57
+2026-11-30 02:06:53 INFO  [metrics] tick 1087 queued=18 running=0 lag_ms=31
+2026-11-30 02:06:55 INFO  [ingest] tick 1088 queued=0 running=4 lag_ms=25
+2026-11-30 02:06:58 INFO  [metrics] tick 1089 queued=2 running=4 lag_ms=15
+2026-11-30 02:07:01 INFO  [ingest] tick 1090 queued=24 running=1 lag_ms=32
+2026-11-30 02:07:04 INFO  [metrics] tick 1091 queued=15 running=8 lag_ms=51
+2026-11-30 02:07:05 INFO  [scheduler] tick 1092 queued=5 running=2 lag_ms=27
+2026-11-30 02:07:06 INFO  [mailer] tick 1093 queued=19 running=3 lag_ms=7
+2026-11-30 02:07:08 DEBUG [billing] cache hit ratio 98% entries=6481 evicted=48
+2026-11-30 02:07:11 WARN  [billing] slow operation took 1106 ms (threshold 750 ms); continuing
+2026-11-30 02:07:14 INFO  [billing] tick 1096 queued=9 running=0 lag_ms=54
+2026-11-30 02:07:18 INFO  [billing] tick 1097 queued=32 running=2 lag_ms=60
+2026-11-30 02:07:19 INFO  [billing] tick 1098 queued=14 running=1 lag_ms=3
+2026-11-30 02:07:20 INFO  [ingest] tick 1099 queued=6 running=6 lag_ms=55
+2026-11-30 02:07:24 INFO  [metrics] tick 1100 queued=1 running=8 lag_ms=45
+2026-11-30 02:07:26 INFO  [mailer] tick 1101 queued=29 running=1 lag_ms=49
+2026-11-30 02:07:27 INFO  [billing] tick 1102 queued=30 running=4 lag_ms=53
+2026-11-30 02:07:28 INFO  [cache] tick 1103 queued=13 running=3 lag_ms=49
+2026-11-30 02:07:32 DEBUG [mailer] cache hit ratio 64% entries=7948 evicted=43
+2026-11-30 02:07:35 INFO  [scheduler] tick 1105 queued=12 running=1 lag_ms=40
+2026-11-30 02:07:37 INFO  [cache] tick 1106 queued=19 running=2 lag_ms=2
+2026-11-30 02:07:41 INFO  [scheduler] tick 1107 queued=6 running=3 lag_ms=45
+2026-11-30 02:07:45 INFO  [cache] tick 1108 queued=18 running=7 lag_ms=31
+2026-11-30 02:07:49 WARN  [scheduler] slow operation took 1924 ms (threshold 750 ms); continuing
+2026-11-30 02:07:51 WARN  [cache] slow operation took 1768 ms (threshold 750 ms); continuing
+2026-11-30 02:07:52 INFO  [cache] tick 1111 queued=32 running=7 lag_ms=19
+2026-11-30 02:07:56 DEBUG [ingest] cache hit ratio 73% entries=1322 evicted=37
+2026-11-30 02:07:57 INFO  [ingest] tick 1113 queued=16 running=5 lag_ms=10
+2026-11-30 02:08:00 INFO  [scheduler] tick 1114 queued=14 running=7 lag_ms=59
+2026-11-30 02:08:04 INFO  [mailer] tick 1115 queued=0 running=7 lag_ms=45
+2026-11-30 02:08:08 INFO  [mailer] tick 1116 queued=9 running=6 lag_ms=24
+2026-11-30 02:08:12 INFO  [cache] tick 1117 queued=21 running=0 lag_ms=22
+2026-11-30 02:08:15 INFO  [mailer] tick 1118 queued=12 running=0 lag_ms=59
+2026-11-30 02:08:18 INFO  [cache] tick 1119 queued=25 running=6 lag_ms=57
+2026-11-30 02:08:19 DEBUG [cache] cache hit ratio 77% entries=890 evicted=17
+2026-11-30 02:08:20 DEBUG [scheduler] cache hit ratio 78% entries=2539 evicted=15
+2026-11-30 02:08:23 INFO  [mailer] tick 1122 queued=12 running=5 lag_ms=52
+2026-11-30 02:08:27 DEBUG [scheduler] cache hit ratio 85% entries=3433 evicted=46
+2026-11-30 02:08:28 WARN  [scheduler] slow operation took 1641 ms (threshold 750 ms); continuing
+2026-11-30 02:08:32 INFO  [metrics] tick 1125 queued=18 running=7 lag_ms=5
+2026-11-30 02:08:34 INFO  [ingest] tick 1126 queued=21 running=4 lag_ms=21
+2026-11-30 02:08:37 INFO  [billing] tick 1127 queued=16 running=6 lag_ms=43
+2026-11-30 02:08:39 INFO  [cache] tick 1128 queued=25 running=1 lag_ms=12
+2026-11-30 02:08:41 INFO  [scheduler] tick 1129 queued=31 running=8 lag_ms=16
+2026-11-30 02:08:45 WARN  [cache] slow operation took 1721 ms (threshold 750 ms); continuing
+2026-11-30 02:08:49 INFO  [ingest] tick 1131 queued=15 running=1 lag_ms=13
+2026-11-30 02:08:52 INFO  [metrics] tick 1132 queued=15 running=5 lag_ms=18
+2026-11-30 02:08:54 INFO  [scheduler] tick 1133 queued=26 running=6 lag_ms=28
+2026-11-30 02:08:56 INFO  [mailer] tick 1134 queued=3 running=7 lag_ms=19
+2026-11-30 02:08:59 INFO  [ingest] tick 1135 queued=33 running=3 lag_ms=7
+2026-11-30 02:09:02 INFO  [ingest] tick 1136 queued=28 running=6 lag_ms=21
+2026-11-30 02:09:03 INFO  [ingest] tick 1137 queued=30 running=7 lag_ms=2
+2026-11-30 02:09:04 WARN  [mailer] slow operation took 1881 ms (threshold 750 ms); continuing
+2026-11-30 02:09:08 INFO  [mailer] tick 1139 queued=6 running=3 lag_ms=11
+2026-11-30 02:09:10 WARN  [metrics] slow operation took 1023 ms (threshold 750 ms); continuing
+2026-11-30 02:09:14 INFO  [scheduler] tick 1141 queued=2 running=0 lag_ms=52
+2026-11-30 02:09:16 INFO  [ingest] tick 1142 queued=2 running=4 lag_ms=10
+2026-11-30 02:09:19 INFO  [metrics] tick 1143 queued=7 running=1 lag_ms=6
+2026-11-30 02:09:22 WARN  [metrics] slow operation took 1192 ms (threshold 750 ms); continuing
+2026-11-30 02:09:26 INFO  [cache] tick 1145 queued=38 running=0 lag_ms=2
+2026-11-30 02:09:29 INFO  [mailer] tick 1146 queued=20 running=3 lag_ms=32
+2026-11-30 02:09:31 INFO  [metrics] tick 1147 queued=26 running=4 lag_ms=5
+2026-11-30 02:09:32 INFO  [ingest] tick 1148 queued=26 running=1 lag_ms=18
+2026-11-30 02:09:34 INFO  [billing] tick 1149 queued=23 running=3 lag_ms=33
+2026-11-30 02:09:35 INFO  [billing] tick 1150 queued=26 running=5 lag_ms=45
+2026-11-30 02:09:39 INFO  [ingest] tick 1151 queued=18 running=8 lag_ms=6
+2026-11-30 02:09:41 WARN  [mailer] slow operation took 1438 ms (threshold 750 ms); continuing
+2026-11-30 02:09:43 INFO  [ingest] tick 1153 queued=16 running=4 lag_ms=8
+2026-11-30 02:09:47 INFO  [metrics] tick 1154 queued=14 running=7 lag_ms=28
+2026-11-30 02:09:48 INFO  [metrics] tick 1155 queued=25 running=0 lag_ms=15
+2026-11-30 02:09:49 INFO  [metrics] tick 1156 queued=3 running=0 lag_ms=13
+2026-11-30 02:09:53 DEBUG [mailer] cache hit ratio 80% entries=1954 evicted=5
+2026-11-30 02:09:55 INFO  [cache] tick 1158 queued=33 running=7 lag_ms=4
+2026-11-30 02:09:58 INFO  [billing] tick 1159 queued=23 running=5 lag_ms=30
+2026-11-30 02:10:00 INFO  [scheduler] tick 1160 queued=17 running=1 lag_ms=24
+2026-11-30 02:10:04 INFO  [scheduler] tick 1161 queued=13 running=6 lag_ms=24
+2026-11-30 02:10:07 INFO  [mailer] tick 1162 queued=30 running=3 lag_ms=25
+2026-11-30 02:10:11 INFO  [ingest] tick 1163 queued=30 running=0 lag_ms=42
+2026-11-30 02:10:15 DEBUG [ingest] cache hit ratio 85% entries=766 evicted=24
+2026-11-30 02:10:16 INFO  [mailer] tick 1165 queued=3 running=4 lag_ms=14
+2026-11-30 02:10:17 INFO  [metrics] tick 1166 queued=17 running=5 lag_ms=41
+2026-11-30 02:10:18 INFO  [cache] tick 1167 queued=20 running=4 lag_ms=21
+2026-11-30 02:10:19 INFO  [billing] tick 1168 queued=40 running=1 lag_ms=3
+2026-11-30 02:10:21 INFO  [scheduler] tick 1169 queued=29 running=6 lag_ms=52
+2026-11-30 02:10:24 DEBUG [mailer] cache hit ratio 68% entries=8235 evicted=11
+2026-11-30 02:10:25 INFO  [billing] tick 1171 queued=9 running=3 lag_ms=22
+2026-11-30 02:10:28 INFO  [mailer] tick 1172 queued=38 running=1 lag_ms=34
+2026-11-30 02:10:30 INFO  [mailer] tick 1173 queued=15 running=6 lag_ms=6
+2026-11-30 02:10:31 INFO  [mailer] tick 1174 queued=20 running=2 lag_ms=29
+2026-11-30 02:10:32 INFO  [scheduler] tick 1175 queued=5 running=3 lag_ms=8
+2026-11-30 02:10:36 WARN  [mailer] slow operation took 1715 ms (threshold 750 ms); continuing
+2026-11-30 02:10:38 INFO  [ingest] tick 1177 queued=29 running=3 lag_ms=49
+2026-11-30 02:10:39 INFO  [cache] tick 1178 queued=36 running=4 lag_ms=25
+2026-11-30 02:10:42 INFO  [billing] tick 1179 queued=28 running=3 lag_ms=13
+2026-11-30 02:10:44 INFO  [ingest] tick 1180 queued=37 running=3 lag_ms=22
+2026-11-30 02:10:45 INFO  [mailer] tick 1181 queued=15 running=8 lag_ms=35
+2026-11-30 02:10:47 DEBUG [billing] cache hit ratio 89% entries=706 evicted=6
+2026-11-30 02:10:48 DEBUG [mailer] cache hit ratio 74% entries=7444 evicted=23
+2026-11-30 02:10:49 INFO  [cache] tick 1184 queued=3 running=3 lag_ms=40
+2026-11-30 02:10:51 INFO  [scheduler] tick 1185 queued=11 running=7 lag_ms=40
+2026-11-30 02:10:54 WARN  [billing] slow operation took 1016 ms (threshold 750 ms); continuing
+2026-11-30 02:10:57 INFO  [ingest] tick 1187 queued=21 running=2 lag_ms=4
+2026-11-30 02:10:59 INFO  [cache] tick 1188 queued=13 running=0 lag_ms=54
+2026-11-30 02:11:02 INFO  [mailer] tick 1189 queued=11 running=4 lag_ms=6
+2026-11-30 02:11:04 DEBUG [scheduler] cache hit ratio 95% entries=8021 evicted=4
+2026-11-30 02:11:08 DEBUG [scheduler] cache hit ratio 95% entries=2632 evicted=40
+2026-11-30 02:11:09 INFO  [billing] tick 1192 queued=17 running=6 lag_ms=20
+2026-11-30 02:11:12 WARN  [mailer] slow operation took 1439 ms (threshold 750 ms); continuing
+2026-11-30 02:11:15 INFO  [mailer] tick 1194 queued=23 running=3 lag_ms=27
+2026-11-30 02:11:19 WARN  [ingest] slow operation took 1689 ms (threshold 750 ms); continuing
+2026-11-30 02:11:21 INFO  [mailer] tick 1196 queued=5 running=6 lag_ms=38
+2026-11-30 02:11:24 INFO  [mailer] tick 1197 queued=8 running=0 lag_ms=5
+2026-11-30 02:11:26 DEBUG [billing] cache hit ratio 85% entries=1558 evicted=36
+2026-11-30 02:11:29 INFO  [billing] tick 1199 queued=9 running=5 lag_ms=20
+2026-11-30 02:11:31 INFO  [metrics] tick 1200 queued=4 running=1 lag_ms=26
+2026-11-30 02:11:35 INFO  [ingest] tick 1201 queued=2 running=7 lag_ms=22
+2026-11-30 02:11:36 DEBUG [metrics] cache hit ratio 84% entries=1513 evicted=45
+2026-11-30 02:11:38 DEBUG [billing] cache hit ratio 74% entries=6727 evicted=39
+2026-11-30 02:11:40 INFO  [mailer] tick 1204 queued=13 running=0 lag_ms=27
+2026-11-30 02:11:42 INFO  [mailer] tick 1205 queued=9 running=3 lag_ms=48
+2026-11-30 02:11:44 DEBUG [scheduler] cache hit ratio 62% entries=5411 evicted=7
+2026-11-30 02:11:48 INFO  [metrics] tick 1207 queued=40 running=4 lag_ms=43
+2026-11-30 02:11:52 INFO  [cache] tick 1208 queued=27 running=6 lag_ms=44
+2026-11-30 02:11:55 INFO  [mailer] tick 1209 queued=11 running=0 lag_ms=2
+2026-11-30 02:11:59 INFO  [mailer] tick 1210 queued=39 running=7 lag_ms=55
+2026-11-30 02:12:01 INFO  [mailer] tick 1211 queued=4 running=2 lag_ms=24
+2026-11-30 02:12:05 INFO  [cache] tick 1212 queued=28 running=8 lag_ms=34
+2026-11-30 02:12:06 INFO  [scheduler] tick 1213 queued=5 running=5 lag_ms=51
+2026-11-30 02:12:07 INFO  [scheduler] tick 1214 queued=24 running=2 lag_ms=3
+2026-11-30 02:12:08 INFO  [metrics] tick 1215 queued=7 running=3 lag_ms=10
+2026-11-30 02:12:12 WARN  [cache] slow operation took 1138 ms (threshold 750 ms); continuing
+2026-11-30 02:12:14 DEBUG [scheduler] cache hit ratio 99% entries=4232 evicted=10
+2026-11-30 02:12:17 INFO  [metrics] tick 1218 queued=29 running=2 lag_ms=18
+2026-11-30 02:12:21 INFO  [ingest] tick 1219 queued=39 running=8 lag_ms=17
+2026-11-30 02:12:24 INFO  [cache] tick 1220 queued=11 running=6 lag_ms=12
+2026-11-30 02:12:27 INFO  [billing] tick 1221 queued=24 running=2 lag_ms=52
+2026-11-30 02:12:30 INFO  [scheduler] tick 1222 queued=3 running=5 lag_ms=57
+2026-11-30 02:12:34 INFO  [metrics] tick 1223 queued=6 running=4 lag_ms=36
+2026-11-30 02:12:38 DEBUG [billing] cache hit ratio 76% entries=6256 evicted=23
+2026-11-30 02:12:40 INFO  [cache] tick 1225 queued=5 running=7 lag_ms=16
+2026-11-30 02:12:42 INFO  [metrics] tick 1226 queued=3 running=4 lag_ms=54
+2026-11-30 02:12:45 INFO  [cache] tick 1227 queued=37 running=5 lag_ms=48
+2026-11-30 02:12:46 INFO  [billing] tick 1228 queued=9 running=4 lag_ms=41
+2026-11-30 02:12:50 INFO  [mailer] tick 1229 queued=3 running=2 lag_ms=33
+2026-11-30 02:12:52 INFO  [metrics] tick 1230 queued=1 running=0 lag_ms=2
+2026-11-30 02:12:55 INFO  [cache] tick 1231 queued=22 running=8 lag_ms=16
+2026-11-30 02:12:59 INFO  [metrics] tick 1232 queued=8 running=3 lag_ms=25
+2026-11-30 02:13:03 INFO  [ingest] tick 1233 queued=15 running=2 lag_ms=30
+2026-11-30 02:13:04 INFO  [scheduler] tick 1234 queued=17 running=6 lag_ms=53
+2026-11-30 02:13:07 INFO  [scheduler] tick 1235 queued=35 running=5 lag_ms=40
+2026-11-30 02:13:11 WARN  [metrics] slow operation took 2302 ms (threshold 750 ms); continuing
+2026-11-30 02:13:15 INFO  [ingest] tick 1237 queued=0 running=0 lag_ms=5
+2026-11-30 02:13:16 INFO  [mailer] tick 1238 queued=10 running=0 lag_ms=60
+2026-11-30 02:13:17 INFO  [scheduler] tick 1239 queued=12 running=2 lag_ms=28
+2026-11-30 02:13:19 INFO  [metrics] tick 1240 queued=32 running=6 lag_ms=54
+2026-11-30 02:13:21 INFO  [metrics] tick 1241 queued=19 running=0 lag_ms=58
+2026-11-30 02:13:25 INFO  [billing] tick 1242 queued=24 running=6 lag_ms=49
+2026-11-30 02:13:29 INFO  [scheduler] tick 1243 queued=28 running=2 lag_ms=16
+2026-11-30 02:13:30 INFO  [cache] tick 1244 queued=2 running=1 lag_ms=23
+2026-11-30 02:13:33 INFO  [billing] tick 1245 queued=40 running=8 lag_ms=45
+2026-11-30 02:13:37 DEBUG [billing] cache hit ratio 93% entries=4446 evicted=18
+2026-11-30 02:13:39 DEBUG [scheduler] cache hit ratio 60% entries=2881 evicted=16
+2026-11-30 02:13:41 INFO  [billing] tick 1248 queued=10 running=5 lag_ms=14
+2026-11-30 02:13:45 INFO  [cache] tick 1249 queued=24 running=8 lag_ms=32
+2026-11-30 02:13:49 INFO  [metrics] tick 1250 queued=1 running=6 lag_ms=48
+2026-11-30 02:13:51 DEBUG [metrics] cache hit ratio 73% entries=6515 evicted=39
+2026-11-30 02:13:52 DEBUG [metrics] cache hit ratio 69% entries=639 evicted=1
+2026-11-30 02:13:53 INFO  [scheduler] tick 1253 queued=10 running=5 lag_ms=11
+2026-11-30 02:13:54 INFO  [scheduler] tick 1254 queued=40 running=0 lag_ms=46
+2026-11-30 02:13:55 INFO  [billing] tick 1255 queued=37 running=5 lag_ms=14
+2026-11-30 02:13:56 WARN  [billing] slow operation took 1019 ms (threshold 750 ms); continuing
+2026-11-30 02:13:58 INFO  [ingest] tick 1257 queued=2 running=0 lag_ms=56
+2026-11-30 02:13:59 INFO  [billing] tick 1258 queued=30 running=1 lag_ms=10
+2026-11-30 02:14:00 INFO  [billing] tick 1259 queued=20 running=5 lag_ms=29
+2026-11-30 02:14:03 INFO  [scheduler] tick 1260 queued=18 running=0 lag_ms=47
+2026-11-30 02:14:06 INFO  [cache] tick 1261 queued=38 running=8 lag_ms=32
+2026-11-30 02:14:09 INFO  [metrics] tick 1262 queued=26 running=0 lag_ms=29
+2026-11-30 02:14:10 INFO  [cache] tick 1263 queued=3 running=8 lag_ms=38
+2026-11-30 02:14:12 DEBUG [billing] cache hit ratio 65% entries=4804 evicted=10
+2026-11-30 02:14:16 INFO  [scheduler] tick 1265 queued=18 running=0 lag_ms=2
+2026-11-30 02:14:19 INFO  [mailer] tick 1266 queued=11 running=7 lag_ms=39
+2026-11-30 02:14:22 INFO  [metrics] tick 1267 queued=10 running=4 lag_ms=54
+2026-11-30 02:14:24 INFO  [billing] tick 1268 queued=10 running=1 lag_ms=42
+2026-11-30 02:14:25 DEBUG [mailer] cache hit ratio 95% entries=1813 evicted=40
+2026-11-30 02:14:28 INFO  [cache] tick 1270 queued=25 running=1 lag_ms=29
+2026-11-30 02:14:29 INFO  [cache] tick 1271 queued=16 running=6 lag_ms=59
+2026-11-30 02:14:31 WARN  [mailer] slow operation took 2091 ms (threshold 750 ms); continuing
+2026-11-30 02:14:33 INFO  [mailer] tick 1273 queued=38 running=0 lag_ms=24
+2026-11-30 02:14:36 INFO  [metrics] tick 1274 queued=28 running=8 lag_ms=49
+2026-11-30 02:14:39 INFO  [ingest] tick 1275 queued=16 running=3 lag_ms=10
+2026-11-30 02:14:42 INFO  [mailer] tick 1276 queued=15 running=8 lag_ms=14
+2026-11-30 02:14:45 INFO  [cache] tick 1277 queued=39 running=2 lag_ms=48
+2026-11-30 02:14:47 INFO  [ingest] tick 1278 queued=38 running=8 lag_ms=24
+2026-11-30 02:14:49 INFO  [ingest] tick 1279 queued=12 running=4 lag_ms=48
+2026-11-30 02:14:50 WARN  [ingest] slow operation took 1008 ms (threshold 750 ms); continuing
+2026-11-30 02:14:52 INFO  [mailer] tick 1281 queued=9 running=4 lag_ms=48
+2026-11-30 02:14:55 INFO  [mailer] tick 1282 queued=6 running=1 lag_ms=19
+2026-11-30 02:14:57 INFO  [mailer] tick 1283 queued=0 running=6 lag_ms=56
+2026-11-30 02:15:01 INFO  [billing] tick 1284 queued=40 running=4 lag_ms=31
+2026-11-30 02:15:02 INFO  [ingest] tick 1285 queued=25 running=0 lag_ms=49
+2026-11-30 02:15:04 INFO  [mailer] tick 1286 queued=37 running=6 lag_ms=56
+2026-11-30 02:15:06 INFO  [billing] tick 1287 queued=37 running=3 lag_ms=45
+2026-11-30 02:15:08 INFO  [billing] tick 1288 queued=27 running=5 lag_ms=18
+2026-11-30 02:15:09 INFO  [mailer] tick 1289 queued=25 running=2 lag_ms=18
+2026-11-30 02:15:13 INFO  [mailer] tick 1290 queued=39 running=6 lag_ms=35
+2026-11-30 02:15:15 INFO  [billing] tick 1291 queued=0 running=6 lag_ms=55
+2026-11-30 02:15:19 INFO  [scheduler] tick 1292 queued=34 running=3 lag_ms=12
+2026-11-30 02:15:21 INFO  [metrics] tick 1293 queued=36 running=7 lag_ms=36
+2026-11-30 02:15:23 INFO  [billing] tick 1294 queued=1 running=5 lag_ms=35
+2026-11-30 02:15:26 INFO  [mailer] tick 1295 queued=29 running=3 lag_ms=45
+2026-11-30 02:15:28 INFO  [mailer] tick 1296 queued=7 running=5 lag_ms=42
+2026-11-30 02:15:29 INFO  [cache] tick 1297 queued=25 running=0 lag_ms=2
+2026-11-30 02:15:30 DEBUG [mailer] cache hit ratio 82% entries=4444 evicted=6
+2026-11-30 02:15:32 INFO  [cache] tick 1299 queued=33 running=3 lag_ms=53
+2026-11-30 02:15:36 INFO  [mailer] tick 1300 queued=8 running=1 lag_ms=53
+2026-11-30 02:15:38 INFO  [mailer] tick 1301 queued=14 running=2 lag_ms=24
+2026-11-30 02:15:42 WARN  [mailer] slow operation took 2356 ms (threshold 750 ms); continuing
+2026-11-30 02:15:44 INFO  [mailer] tick 1303 queued=14 running=4 lag_ms=47
+2026-11-30 02:15:48 INFO  [billing] tick 1304 queued=27 running=2 lag_ms=32
+2026-11-30 02:15:49 DEBUG [billing] cache hit ratio 82% entries=4113 evicted=41
+2026-11-30 02:15:52 INFO  [cache] tick 1306 queued=27 running=1 lag_ms=44
+2026-11-30 02:15:55 DEBUG [ingest] cache hit ratio 84% entries=1034 evicted=5
+2026-11-30 02:15:58 INFO  [ingest] tick 1308 queued=22 running=0 lag_ms=44
+2026-11-30 02:15:59 WARN  [ingest] slow operation took 2143 ms (threshold 750 ms); continuing
+2026-11-30 02:16:02 INFO  [cache] tick 1310 queued=37 running=2 lag_ms=56
+2026-11-30 02:16:04 INFO  [ingest] tick 1311 queued=22 running=2 lag_ms=15
+2026-11-30 02:16:08 INFO  [metrics] tick 1312 queued=38 running=1 lag_ms=44
+2026-11-30 02:16:11 INFO  [ingest] tick 1313 queued=13 running=8 lag_ms=7
+2026-11-30 02:16:15 DEBUG [billing] cache hit ratio 95% entries=2040 evicted=16
+2026-11-30 02:16:19 DEBUG [ingest] cache hit ratio 90% entries=8178 evicted=35
+2026-11-30 02:16:20 INFO  [mailer] tick 1316 queued=9 running=7 lag_ms=17
+2026-11-30 02:16:24 INFO  [ingest] tick 1317 queued=0 running=2 lag_ms=55
+2026-11-30 02:16:27 INFO  [mailer] tick 1318 queued=31 running=4 lag_ms=55
+2026-11-30 02:16:31 INFO  [cache] tick 1319 queued=4 running=2 lag_ms=42
+2026-11-30 02:16:34 INFO  [billing] tick 1320 queued=1 running=0 lag_ms=45
+2026-11-30 02:16:37 INFO  [scheduler] tick 1321 queued=31 running=2 lag_ms=4
+2026-11-30 02:16:39 INFO  [billing] tick 1322 queued=8 running=5 lag_ms=8
+2026-11-30 02:16:42 INFO  [cache] tick 1323 queued=33 running=8 lag_ms=51
+2026-11-30 02:16:44 INFO  [cache] tick 1324 queued=27 running=4 lag_ms=37
+2026-11-30 02:16:45 INFO  [cache] tick 1325 queued=31 running=6 lag_ms=23
+2026-11-30 02:16:48 INFO  [metrics] tick 1326 queued=13 running=7 lag_ms=52
+2026-11-30 02:16:49 INFO  [cache] tick 1327 queued=19 running=2 lag_ms=39
+2026-11-30 02:16:50 INFO  [scheduler] tick 1328 queued=35 running=6 lag_ms=36
+2026-11-30 02:16:51 INFO  [mailer] tick 1329 queued=0 running=0 lag_ms=14
+2026-11-30 02:16:55 INFO  [metrics] tick 1330 queued=3 running=8 lag_ms=60
+2026-11-30 02:16:59 INFO  [metrics] tick 1331 queued=38 running=1 lag_ms=15
+2026-11-30 02:17:00 INFO  [billing] tick 1332 queued=40 running=2 lag_ms=8
+2026-11-30 02:17:02 INFO  [scheduler] tick 1333 queued=6 running=0 lag_ms=25
+2026-11-30 02:17:04 INFO  [cache] tick 1334 queued=16 running=4 lag_ms=13
+2026-11-30 02:17:08 INFO  [scheduler] tick 1335 queued=27 running=0 lag_ms=33
+2026-11-30 02:17:09 INFO  [scheduler] tick 1336 queued=26 running=6 lag_ms=30
+2026-11-30 02:17:10 INFO  [scheduler] tick 1337 queued=38 running=2 lag_ms=32
+2026-11-30 02:17:14 INFO  [metrics] tick 1338 queued=30 running=3 lag_ms=59
+2026-11-30 02:17:16 INFO  [billing] tick 1339 queued=0 running=0 lag_ms=45
+2026-11-30 02:17:17 INFO  [scheduler] tick 1340 queued=7 running=2 lag_ms=32
+2026-11-30 02:17:18 INFO  [cache] tick 1341 queued=15 running=7 lag_ms=48
+2026-11-30 02:17:20 INFO  [scheduler] tick 1342 queued=9 running=1 lag_ms=20
+2026-11-30 02:17:24 INFO  [mailer] tick 1343 queued=16 running=0 lag_ms=47
+2026-11-30 02:17:25 INFO  [scheduler] tick 1344 queued=39 running=1 lag_ms=26
+2026-11-30 02:17:28 INFO  [cache] tick 1345 queued=10 running=7 lag_ms=40
+2026-11-30 02:17:29 INFO  [cache] tick 1346 queued=36 running=7 lag_ms=32
+2026-11-30 02:17:31 WARN  [ingest] slow operation took 1039 ms (threshold 750 ms); continuing
+2026-11-30 02:17:34 INFO  [billing] tick 1348 queued=26 running=7 lag_ms=26
+2026-11-30 02:17:38 DEBUG [cache] cache hit ratio 96% entries=5570 evicted=18
+2026-11-30 02:17:41 INFO  [scheduler] tick 1350 queued=38 running=5 lag_ms=57
+2026-11-30 02:17:42 INFO  [ingest] tick 1351 queued=19 running=6 lag_ms=58
+2026-11-30 02:17:44 INFO  [mailer] tick 1352 queued=24 running=3 lag_ms=53
+2026-11-30 02:17:48 INFO  [cache] tick 1353 queued=20 running=4 lag_ms=19
+2026-11-30 02:17:52 INFO  [ingest] tick 1354 queued=2 running=4 lag_ms=55
+2026-11-30 02:17:54 INFO  [metrics] tick 1355 queued=35 running=7 lag_ms=24
+2026-11-30 02:17:55 INFO  [metrics] tick 1356 queued=24 running=3 lag_ms=52
+2026-11-30 02:17:57 INFO  [cache] tick 1357 queued=25 running=7 lag_ms=47
+2026-11-30 02:17:59 INFO  [cache] tick 1358 queued=0 running=6 lag_ms=31
+2026-11-30 02:18:00 DEBUG [metrics] cache hit ratio 64% entries=3915 evicted=25
+2026-11-30 02:18:03 INFO  [metrics] tick 1360 queued=32 running=3 lag_ms=14
+2026-11-30 02:18:05 INFO  [ingest] tick 1361 queued=18 running=5 lag_ms=38
+2026-11-30 02:18:08 INFO  [mailer] tick 1362 queued=9 running=3 lag_ms=4
+2026-11-30 02:18:12 DEBUG [cache] cache hit ratio 83% entries=7692 evicted=50
+2026-11-30 02:18:13 INFO  [ingest] tick 1364 queued=1 running=5 lag_ms=19
+2026-11-30 02:18:14 INFO  [scheduler] tick 1365 queued=36 running=7 lag_ms=39
+2026-11-30 02:18:16 DEBUG [cache] cache hit ratio 77% entries=7078 evicted=6
+2026-11-30 02:18:20 DEBUG [metrics] cache hit ratio 68% entries=4261 evicted=2
+2026-11-30 02:18:23 WARN  [ingest] slow operation took 1574 ms (threshold 750 ms); continuing
+2026-11-30 02:18:24 INFO  [scheduler] tick 1369 queued=35 running=5 lag_ms=57
+2026-11-30 02:18:28 WARN  [mailer] slow operation took 931 ms (threshold 750 ms); continuing
+2026-11-30 02:18:32 INFO  [scheduler] tick 1371 queued=5 running=4 lag_ms=22
+2026-11-30 02:18:34 INFO  [billing] tick 1372 queued=32 running=6 lag_ms=13
+2026-11-30 02:18:38 INFO  [ingest] tick 1373 queued=15 running=3 lag_ms=13
+2026-11-30 02:18:39 WARN  [cache] slow operation took 921 ms (threshold 750 ms); continuing
+2026-11-30 02:18:40 INFO  [scheduler] tick 1375 queued=32 running=7 lag_ms=5
+2026-11-30 02:18:41 INFO  [ingest] tick 1376 queued=0 running=3 lag_ms=45
+2026-11-30 02:18:44 INFO  [metrics] tick 1377 queued=6 running=7 lag_ms=22
+2026-11-30 02:18:47 INFO  [cache] tick 1378 queued=23 running=7 lag_ms=26
+2026-11-30 02:18:49 INFO  [mailer] tick 1379 queued=9 running=0 lag_ms=31
+2026-11-30 02:18:51 INFO  [scheduler] tick 1380 queued=14 running=1 lag_ms=41
+2026-11-30 02:18:54 INFO  [billing] tick 1381 queued=28 running=1 lag_ms=26
+2026-11-30 02:18:55 INFO  [billing] tick 1382 queued=21 running=5 lag_ms=54
+2026-11-30 02:18:57 INFO  [mailer] tick 1383 queued=23 running=2 lag_ms=23
+2026-11-30 02:18:59 INFO  [billing] tick 1384 queued=28 running=8 lag_ms=58
+2026-11-30 02:19:01 DEBUG [mailer] cache hit ratio 77% entries=6952 evicted=26
+2026-11-30 02:19:03 INFO  [ingest] tick 1386 queued=36 running=4 lag_ms=23
+2026-11-30 02:19:05 INFO  [cache] tick 1387 queued=20 running=7 lag_ms=59
+2026-11-30 02:19:09 INFO  [scheduler] tick 1388 queued=32 running=0 lag_ms=42
+2026-11-30 02:19:11 INFO  [metrics] tick 1389 queued=18 running=1 lag_ms=18
+2026-11-30 02:19:13 INFO  [cache] tick 1390 queued=16 running=3 lag_ms=17
+2026-11-30 02:19:14 INFO  [mailer] tick 1391 queued=10 running=0 lag_ms=55
+2026-11-30 02:19:17 WARN  [ingest] slow operation took 832 ms (threshold 750 ms); continuing
+2026-11-30 02:19:21 INFO  [metrics] tick 1393 queued=8 running=7 lag_ms=2
+2026-11-30 02:19:24 INFO  [ingest] tick 1394 queued=2 running=6 lag_ms=15
+2026-11-30 02:19:27 INFO  [metrics] tick 1395 queued=11 running=8 lag_ms=51
+2026-11-30 02:19:29 INFO  [billing] tick 1396 queued=38 running=1 lag_ms=55
+2026-11-30 02:19:30 INFO  [metrics] tick 1397 queued=17 running=2 lag_ms=15
+2026-11-30 02:19:32 INFO  [metrics] tick 1398 queued=40 running=3 lag_ms=39
+2026-11-30 02:19:35 INFO  [ingest] tick 1399 queued=33 running=6 lag_ms=55
+2026-11-30 02:19:36 DEBUG [metrics] cache hit ratio 81% entries=4716 evicted=40
+2026-11-30 02:19:40 INFO  [scheduler] tick 1401 queued=30 running=2 lag_ms=57
+2026-11-30 02:19:43 INFO  [ingest] tick 1402 queued=23 running=0 lag_ms=12
+2026-11-30 02:19:46 INFO  [metrics] tick 1403 queued=0 running=5 lag_ms=35
+2026-11-30 02:19:50 INFO  [metrics] tick 1404 queued=22 running=3 lag_ms=54
+2026-11-30 02:19:53 DEBUG [billing] cache hit ratio 96% entries=1102 evicted=18
+2026-11-30 02:19:54 INFO  [billing] tick 1406 queued=32 running=0 lag_ms=35
+2026-11-30 02:19:56 INFO  [scheduler] tick 1407 queued=5 running=3 lag_ms=41
+2026-11-30 02:19:58 INFO  [ingest] tick 1408 queued=16 running=8 lag_ms=54
+2026-11-30 02:19:59 INFO  [scheduler] tick 1409 queued=12 running=4 lag_ms=3
+2026-11-30 02:20:03 INFO  [metrics] tick 1410 queued=28 running=1 lag_ms=24
+2026-11-30 02:20:04 INFO  [billing] tick 1411 queued=17 running=1 lag_ms=31
+2026-11-30 02:20:08 INFO  [metrics] tick 1412 queued=17 running=1 lag_ms=9
+2026-11-30 02:20:09 DEBUG [mailer] cache hit ratio 94% entries=3826 evicted=14
+2026-11-30 02:20:11 INFO  [billing] tick 1414 queued=25 running=2 lag_ms=54
+2026-11-30 02:20:12 INFO  [billing] tick 1415 queued=26 running=8 lag_ms=4
+2026-11-30 02:20:16 INFO  [scheduler] tick 1416 queued=21 running=6 lag_ms=17
+2026-11-30 02:20:19 INFO  [billing] tick 1417 queued=36 running=5 lag_ms=54
+2026-11-30 02:20:23 INFO  [metrics] tick 1418 queued=33 running=2 lag_ms=45
+2026-11-30 02:20:26 DEBUG [ingest] cache hit ratio 60% entries=6070 evicted=6
+2026-11-30 02:20:28 INFO  [scheduler] tick 1420 queued=12 running=8 lag_ms=44
+2026-11-30 02:20:29 INFO  [ingest] tick 1421 queued=25 running=7 lag_ms=42
+2026-11-30 02:20:30 INFO  [scheduler] tick 1422 queued=39 running=4 lag_ms=60
+2026-11-30 02:20:33 INFO  [billing] tick 1423 queued=2 running=1 lag_ms=18
+2026-11-30 02:20:34 INFO  [metrics] tick 1424 queued=15 running=0 lag_ms=20
+2026-11-30 02:20:35 INFO  [cache] tick 1425 queued=10 running=1 lag_ms=5
+2026-11-30 02:20:38 INFO  [scheduler] tick 1426 queued=34 running=2 lag_ms=30
+2026-11-30 02:20:39 INFO  [metrics] tick 1427 queued=18 running=6 lag_ms=38
+2026-11-30 02:20:42 INFO  [cache] tick 1428 queued=5 running=8 lag_ms=20
+2026-11-30 02:20:46 INFO  [metrics] tick 1429 queued=14 running=6 lag_ms=14
+2026-11-30 02:20:49 DEBUG [mailer] cache hit ratio 79% entries=7929 evicted=30
+2026-11-30 02:20:52 INFO  [scheduler] tick 1431 queued=14 running=3 lag_ms=34
+2026-11-30 02:20:56 INFO  [metrics] tick 1432 queued=22 running=2 lag_ms=57
+2026-11-30 02:20:58 INFO  [cache] tick 1433 queued=31 running=4 lag_ms=20
+2026-11-30 02:21:00 INFO  [cache] tick 1434 queued=1 running=2 lag_ms=37
+2026-11-30 02:21:01 DEBUG [metrics] cache hit ratio 88% entries=1116 evicted=33
+2026-11-30 02:21:05 INFO  [mailer] tick 1436 queued=6 running=8 lag_ms=16
+2026-11-30 02:21:07 INFO  [mailer] tick 1437 queued=22 running=2 lag_ms=45
+2026-11-30 02:21:09 INFO  [metrics] tick 1438 queued=17 running=8 lag_ms=8
+2026-11-30 02:21:13 DEBUG [cache] cache hit ratio 68% entries=6867 evicted=6
+2026-11-30 02:21:14 INFO  [mailer] tick 1440 queued=37 running=1 lag_ms=33
+2026-11-30 02:21:18 INFO  [metrics] tick 1441 queued=17 running=1 lag_ms=26
+2026-11-30 02:21:22 INFO  [billing] tick 1442 queued=22 running=4 lag_ms=24
+2026-11-30 02:21:26 INFO  [metrics] tick 1443 queued=24 running=5 lag_ms=2
+2026-11-30 02:21:30 INFO  [mailer] tick 1444 queued=11 running=8 lag_ms=21
+2026-11-30 02:21:32 INFO  [mailer] tick 1445 queued=37 running=3 lag_ms=7
+2026-11-30 02:21:35 WARN  [cache] slow operation took 2045 ms (threshold 750 ms); continuing
+2026-11-30 02:21:37 INFO  [cache] tick 1447 queued=27 running=0 lag_ms=3
+2026-11-30 02:21:38 INFO  [cache] tick 1448 queued=31 running=4 lag_ms=60
+2026-11-30 02:21:41 INFO  [metrics] tick 1449 queued=27 running=8 lag_ms=54
+2026-11-30 02:21:45 INFO  [mailer] tick 1450 queued=2 running=5 lag_ms=30
+2026-11-30 02:21:46 INFO  [billing] tick 1451 queued=14 running=1 lag_ms=28
+2026-11-30 02:21:49 INFO  [metrics] tick 1452 queued=35 running=2 lag_ms=58
+2026-11-30 02:21:51 INFO  [mailer] tick 1453 queued=28 running=5 lag_ms=46
+2026-11-30 02:21:52 INFO  [ingest] tick 1454 queued=23 running=1 lag_ms=54
+2026-11-30 02:21:55 INFO  [metrics] tick 1455 queued=18 running=5 lag_ms=54
+2026-11-30 02:21:59 INFO  [billing] tick 1456 queued=18 running=8 lag_ms=15
+2026-11-30 02:22:01 INFO  [mailer] tick 1457 queued=40 running=1 lag_ms=24
+2026-11-30 02:22:02 INFO  [billing] tick 1458 queued=0 running=4 lag_ms=47
+2026-11-30 02:22:03 INFO  [cache] tick 1459 queued=6 running=0 lag_ms=44
+2026-11-30 02:22:04 INFO  [ingest] tick 1460 queued=35 running=4 lag_ms=57
+2026-11-30 02:22:06 INFO  [metrics] tick 1461 queued=38 running=1 lag_ms=11
+2026-11-30 02:22:08 INFO  [metrics] tick 1462 queued=6 running=0 lag_ms=8
+2026-11-30 02:22:09 WARN  [ingest] slow operation took 1804 ms (threshold 750 ms); continuing
+2026-11-30 02:22:13 INFO  [metrics] tick 1464 queued=3 running=0 lag_ms=45
+2026-11-30 02:22:16 INFO  [ingest] tick 1465 queued=22 running=4 lag_ms=12
+2026-11-30 02:22:17 INFO  [cache] tick 1466 queued=37 running=1 lag_ms=24
+2026-11-30 02:22:19 INFO  [mailer] tick 1467 queued=1 running=0 lag_ms=16
+2026-11-30 02:22:23 INFO  [metrics] tick 1468 queued=2 running=7 lag_ms=5
+2026-11-30 02:22:25 INFO  [ingest] tick 1469 queued=10 running=2 lag_ms=22
+2026-11-30 02:22:26 INFO  [mailer] tick 1470 queued=38 running=4 lag_ms=58
+2026-11-30 02:22:30 INFO  [scheduler] tick 1471 queued=24 running=3 lag_ms=28
+2026-11-30 02:22:33 DEBUG [mailer] cache hit ratio 91% entries=467 evicted=50
+2026-11-30 02:22:35 INFO  [scheduler] tick 1473 queued=22 running=6 lag_ms=13
+2026-11-30 02:22:36 INFO  [cache] tick 1474 queued=23 running=1 lag_ms=23
+2026-11-30 02:22:40 INFO  [cache] tick 1475 queued=4 running=1 lag_ms=29
+2026-11-30 02:22:43 INFO  [metrics] tick 1476 queued=12 running=7 lag_ms=20
+2026-11-30 02:22:46 INFO  [ingest] tick 1477 queued=17 running=0 lag_ms=23
+2026-11-30 02:22:48 INFO  [ingest] tick 1478 queued=5 running=3 lag_ms=19
+2026-11-30 02:22:50 INFO  [metrics] tick 1479 queued=15 running=2 lag_ms=25
+2026-11-30 02:22:53 INFO  [ingest] tick 1480 queued=24 running=3 lag_ms=21
+2026-11-30 02:22:57 INFO  [metrics] tick 1481 queued=28 running=2 lag_ms=47
+2026-11-30 02:23:00 DEBUG [metrics] cache hit ratio 97% entries=6129 evicted=34
+2026-11-30 02:23:02 INFO  [mailer] tick 1483 queued=13 running=2 lag_ms=57
+2026-11-30 02:23:03 INFO  [billing] tick 1484 queued=34 running=4 lag_ms=49
+2026-11-30 02:23:07 INFO  [scheduler] tick 1485 queued=36 running=2 lag_ms=21
+2026-11-30 02:23:08 INFO  [mailer] tick 1486 queued=11 running=3 lag_ms=22
+2026-11-30 02:23:10 DEBUG [billing] cache hit ratio 64% entries=6022 evicted=32
+2026-11-30 02:23:13 INFO  [ingest] tick 1488 queued=19 running=1 lag_ms=16
+2026-11-30 02:23:16 DEBUG [ingest] cache hit ratio 85% entries=4726 evicted=22
+2026-11-30 02:23:20 INFO  [mailer] tick 1490 queued=40 running=2 lag_ms=19
+2026-11-30 02:23:22 INFO  [scheduler] tick 1491 queued=22 running=6 lag_ms=3
+2026-11-30 02:23:26 WARN  [ingest] slow operation took 1620 ms (threshold 750 ms); continuing
+2026-11-30 02:23:29 INFO  [billing] tick 1493 queued=18 running=1 lag_ms=19
+2026-11-30 02:23:31 INFO  [billing] tick 1494 queued=25 running=0 lag_ms=40
+2026-11-30 02:23:33 INFO  [mailer] tick 1495 queued=19 running=2 lag_ms=26
+2026-11-30 02:23:34 INFO  [metrics] tick 1496 queued=40 running=2 lag_ms=38
+2026-11-30 02:23:36 INFO  [metrics] tick 1497 queued=33 running=4 lag_ms=29
+2026-11-30 02:23:39 INFO  [scheduler] tick 1498 queued=18 running=0 lag_ms=58
+2026-11-30 02:23:40 INFO  [ingest] tick 1499 queued=2 running=5 lag_ms=15
+2026-11-30 02:23:43 DEBUG [billing] cache hit ratio 86% entries=6549 evicted=47
+2026-11-30 02:23:45 INFO  [cache] tick 1501 queued=22 running=6 lag_ms=30
+2026-11-30 02:23:48 INFO  [billing] tick 1502 queued=40 running=7 lag_ms=34
+2026-11-30 02:23:49 INFO  [billing] tick 1503 queued=27 running=8 lag_ms=56
+2026-11-30 02:23:51 INFO  [mailer] tick 1504 queued=2 running=8 lag_ms=18
+2026-11-30 02:23:53 INFO  [metrics] tick 1505 queued=40 running=3 lag_ms=36
+2026-11-30 02:23:56 WARN  [ingest] slow operation took 1144 ms (threshold 750 ms); continuing
+2026-11-30 02:23:59 INFO  [cache] tick 1507 queued=12 running=4 lag_ms=10
+2026-11-30 02:24:01 INFO  [billing] tick 1508 queued=30 running=3 lag_ms=47
+2026-11-30 02:24:03 INFO  [scheduler] tick 1509 queued=28 running=2 lag_ms=43
+2026-11-30 02:24:06 INFO  [billing] tick 1510 queued=9 running=3 lag_ms=23
+2026-11-30 02:24:07 INFO  [metrics] tick 1511 queued=10 running=2 lag_ms=40
+2026-11-30 02:24:11 DEBUG [mailer] cache hit ratio 67% entries=4840 evicted=0
+2026-11-30 02:24:14 INFO  [mailer] tick 1513 queued=3 running=4 lag_ms=21
+2026-11-30 02:24:16 INFO  [scheduler] tick 1514 queued=28 running=1 lag_ms=12
+2026-11-30 02:24:19 INFO  [mailer] tick 1515 queued=23 running=4 lag_ms=12
+2026-11-30 02:24:20 INFO  [scheduler] tick 1516 queued=31 running=1 lag_ms=49
+2026-11-30 02:24:23 INFO  [billing] tick 1517 queued=6 running=7 lag_ms=29
+2026-11-30 02:24:27 DEBUG [ingest] cache hit ratio 80% entries=236 evicted=22
+2026-11-30 02:24:28 INFO  [billing] tick 1519 queued=39 running=4 lag_ms=43
+2026-11-30 02:24:30 INFO  [scheduler] tick 1520 queued=1 running=0 lag_ms=51
+2026-11-30 02:24:34 INFO  [ingest] tick 1521 queued=11 running=8 lag_ms=56
+2026-11-30 02:24:36 DEBUG [scheduler] cache hit ratio 79% entries=5452 evicted=24
+2026-11-30 02:24:38 DEBUG [billing] cache hit ratio 80% entries=3872 evicted=23
+2026-11-30 02:24:40 DEBUG [metrics] cache hit ratio 76% entries=4021 evicted=3
+2026-11-30 02:24:41 INFO  [scheduler] tick 1525 queued=40 running=6 lag_ms=59
+2026-11-30 02:24:42 INFO  [ingest] tick 1526 queued=31 running=2 lag_ms=21
+2026-11-30 02:24:43 INFO  [ingest] tick 1527 queued=10 running=2 lag_ms=30
+2026-11-30 02:24:47 WARN  [scheduler] slow operation took 1700 ms (threshold 750 ms); continuing
+2026-11-30 02:24:51 INFO  [ingest] tick 1529 queued=23 running=0 lag_ms=4
+2026-11-30 02:24:55 INFO  [ingest] tick 1530 queued=3 running=8 lag_ms=47
+2026-11-30 02:24:59 INFO  [cache] tick 1531 queued=0 running=2 lag_ms=59
+2026-11-30 02:25:01 INFO  [mailer] tick 1532 queued=28 running=5 lag_ms=38
+2026-11-30 02:25:03 INFO  [mailer] tick 1533 queued=20 running=8 lag_ms=31
+2026-11-30 02:25:07 DEBUG [metrics] cache hit ratio 69% entries=6675 evicted=38
+2026-11-30 02:25:08 INFO  [scheduler] tick 1535 queued=21 running=4 lag_ms=38
+2026-11-30 02:25:12 INFO  [cache] tick 1536 queued=8 running=4 lag_ms=57
+2026-11-30 02:25:15 DEBUG [metrics] cache hit ratio 61% entries=3194 evicted=14
+2026-11-30 02:25:19 INFO  [billing] tick 1538 queued=37 running=5 lag_ms=37
+2026-11-30 02:25:23 INFO  [cache] tick 1539 queued=36 running=7 lag_ms=27
+2026-11-30 02:25:26 INFO  [scheduler] tick 1540 queued=12 running=8 lag_ms=49
+2026-11-30 02:25:27 DEBUG [ingest] cache hit ratio 76% entries=1655 evicted=12
+2026-11-30 02:25:30 INFO  [billing] tick 1542 queued=35 running=7 lag_ms=16
+2026-11-30 02:25:31 INFO  [billing] tick 1543 queued=37 running=1 lag_ms=56
+2026-11-30 02:25:35 INFO  [billing] tick 1544 queued=28 running=2 lag_ms=57
+2026-11-30 02:25:36 WARN  [billing] slow operation took 2277 ms (threshold 750 ms); continuing
+2026-11-30 02:25:37 DEBUG [mailer] cache hit ratio 85% entries=2905 evicted=12
+2026-11-30 02:25:41 INFO  [scheduler] tick 1547 queued=39 running=0 lag_ms=27
+2026-11-30 02:25:43 INFO  [scheduler] tick 1548 queued=0 running=3 lag_ms=31
+2026-11-30 02:25:46 INFO  [scheduler] tick 1549 queued=27 running=1 lag_ms=41
+2026-11-30 02:25:48 INFO  [metrics] tick 1550 queued=22 running=2 lag_ms=25
+2026-11-30 02:25:51 INFO  [billing] tick 1551 queued=16 running=1 lag_ms=17
+2026-11-30 02:25:54 INFO  [metrics] tick 1552 queued=22 running=7 lag_ms=4
+2026-11-30 02:25:57 INFO  [scheduler] tick 1553 queued=20 running=1 lag_ms=4
+2026-11-30 02:25:59 INFO  [cache] tick 1554 queued=28 running=0 lag_ms=55
+2026-11-30 02:26:03 DEBUG [scheduler] cache hit ratio 91% entries=1909 evicted=4
+2026-11-30 02:26:06 INFO  [ingest] tick 1556 queued=18 running=6 lag_ms=55
+2026-11-30 02:26:08 DEBUG [metrics] cache hit ratio 94% entries=4502 evicted=28
+2026-11-30 02:26:09 INFO  [scheduler] tick 1558 queued=9 running=7 lag_ms=34
+2026-11-30 02:26:13 DEBUG [scheduler] cache hit ratio 62% entries=1322 evicted=11
+2026-11-30 02:26:17 WARN  [mailer] slow operation took 2219 ms (threshold 750 ms); continuing
+2026-11-30 02:26:21 INFO  [mailer] tick 1561 queued=39 running=8 lag_ms=6
+2026-11-30 02:26:24 INFO  [cache] tick 1562 queued=19 running=2 lag_ms=39
+2026-11-30 02:26:25 INFO  [ingest] tick 1563 queued=23 running=7 lag_ms=23
+2026-11-30 02:26:29 WARN  [mailer] slow operation took 1443 ms (threshold 750 ms); continuing
+2026-11-30 02:26:30 INFO  [cache] tick 1565 queued=21 running=3 lag_ms=3
+2026-11-30 02:26:32 DEBUG [mailer] cache hit ratio 98% entries=843 evicted=40
+2026-11-30 02:26:34 INFO  [billing] tick 1567 queued=17 running=6 lag_ms=19
+2026-11-30 02:26:35 WARN  [metrics] slow operation took 1530 ms (threshold 750 ms); continuing
+2026-11-30 02:26:37 INFO  [billing] tick 1569 queued=35 running=1 lag_ms=57
+2026-11-30 02:26:39 INFO  [mailer] tick 1570 queued=40 running=1 lag_ms=25
+2026-11-30 02:26:42 DEBUG [ingest] cache hit ratio 69% entries=1280 evicted=19
+2026-11-30 02:26:45 INFO  [billing] tick 1572 queued=40 running=3 lag_ms=24
+2026-11-30 02:26:49 INFO  [cache] tick 1573 queued=21 running=5 lag_ms=58
+2026-11-30 02:26:53 INFO  [metrics] tick 1574 queued=15 running=3 lag_ms=24
+2026-11-30 02:26:55 INFO  [ingest] tick 1575 queued=29 running=6 lag_ms=30
+2026-11-30 02:26:59 INFO  [metrics] tick 1576 queued=10 running=1 lag_ms=11
+2026-11-30 02:27:02 INFO  [billing] tick 1577 queued=36 running=8 lag_ms=44
+2026-11-30 02:27:05 DEBUG [scheduler] cache hit ratio 97% entries=1411 evicted=37
+2026-11-30 02:27:07 INFO  [cache] tick 1579 queued=29 running=5 lag_ms=51
+2026-11-30 02:27:11 DEBUG [billing] cache hit ratio 64% entries=8038 evicted=20
+2026-11-30 02:27:13 DEBUG [cache] cache hit ratio 94% entries=478 evicted=48
+2026-11-30 02:27:15 INFO  [billing] tick 1582 queued=1 running=3 lag_ms=5
+2026-11-30 02:27:19 INFO  [mailer] tick 1583 queued=38 running=4 lag_ms=57
+2026-11-30 02:27:20 INFO  [ingest] tick 1584 queued=3 running=2 lag_ms=40
+2026-11-30 02:27:21 INFO  [scheduler] tick 1585 queued=36 running=5 lag_ms=48
+2026-11-30 02:27:23 INFO  [scheduler] tick 1586 queued=34 running=0 lag_ms=42
+2026-11-30 02:27:26 INFO  [scheduler] tick 1587 queued=20 running=0 lag_ms=43
+2026-11-30 02:27:30 INFO  [mailer] tick 1588 queued=21 running=2 lag_ms=5
+2026-11-30 02:27:34 INFO  [scheduler] tick 1589 queued=39 running=5 lag_ms=51
+2026-11-30 02:27:38 INFO  [metrics] tick 1590 queued=29 running=0 lag_ms=3
+2026-11-30 02:27:41 INFO  [metrics] tick 1591 queued=20 running=0 lag_ms=28
+2026-11-30 02:27:44 INFO  [ingest] tick 1592 queued=9 running=3 lag_ms=11
+2026-11-30 02:27:45 DEBUG [cache] cache hit ratio 87% entries=5737 evicted=34
+2026-11-30 02:27:47 WARN  [billing] slow operation took 1977 ms (threshold 750 ms); continuing
+2026-11-30 02:27:50 INFO  [ingest] tick 1595 queued=16 running=7 lag_ms=50
+2026-11-30 02:27:51 INFO  [billing] tick 1596 queued=35 running=7 lag_ms=37
+2026-11-30 02:27:54 INFO  [cache] tick 1597 queued=17 running=2 lag_ms=18
+2026-11-30 02:27:55 INFO  [metrics] tick 1598 queued=23 running=2 lag_ms=42
+2026-11-30 02:27:57 INFO  [mailer] tick 1599 queued=5 running=0 lag_ms=41
+2026-11-30 02:27:59 INFO  [scheduler] tick 1600 queued=32 running=3 lag_ms=37
+2026-11-30 02:28:01 WARN  [cache] slow operation took 1548 ms (threshold 750 ms); continuing
+2026-11-30 02:28:03 DEBUG [ingest] cache hit ratio 70% entries=8758 evicted=1
+2026-11-30 02:28:06 INFO  [billing] tick 1603 queued=31 running=3 lag_ms=42
+2026-11-30 02:28:09 INFO  [mailer] tick 1604 queued=20 running=0 lag_ms=8
+2026-11-30 02:28:10 DEBUG [scheduler] cache hit ratio 85% entries=5845 evicted=3
+2026-11-30 02:28:12 INFO  [metrics] tick 1606 queued=24 running=3 lag_ms=3
+2026-11-30 02:28:15 INFO  [scheduler] tick 1607 queued=27 running=3 lag_ms=16
+2026-11-30 02:28:18 INFO  [ingest] tick 1608 queued=27 running=4 lag_ms=21
+2026-11-30 02:28:22 WARN  [ingest] slow operation took 1120 ms (threshold 750 ms); continuing
+2026-11-30 02:28:26 WARN  [cache] slow operation took 1079 ms (threshold 750 ms); continuing
+2026-11-30 02:28:29 INFO  [cache] tick 1611 queued=0 running=7 lag_ms=57
+2026-11-30 02:28:31 INFO  [ingest] tick 1612 queued=39 running=7 lag_ms=15
+2026-11-30 02:28:32 DEBUG [ingest] cache hit ratio 83% entries=856 evicted=49
+2026-11-30 02:28:36 INFO  [ingest] tick 1614 queued=8 running=4 lag_ms=45
+2026-11-30 02:28:37 INFO  [scheduler] tick 1615 queued=0 running=2 lag_ms=60
+2026-11-30 02:28:40 INFO  [ingest] tick 1616 queued=22 running=1 lag_ms=50
+2026-11-30 02:28:42 INFO  [mailer] tick 1617 queued=5 running=6 lag_ms=23
+2026-11-30 02:28:46 WARN  [cache] slow operation took 867 ms (threshold 750 ms); continuing
+2026-11-30 02:28:48 DEBUG [ingest] cache hit ratio 60% entries=720 evicted=8
+2026-11-30 02:28:50 INFO  [metrics] tick 1620 queued=6 running=0 lag_ms=5
+2026-11-30 02:28:53 DEBUG [scheduler] cache hit ratio 67% entries=8084 evicted=8
+2026-11-30 02:28:57 INFO  [scheduler] tick 1622 queued=34 running=2 lag_ms=42
+2026-11-30 02:28:58 INFO  [metrics] tick 1623 queued=31 running=1 lag_ms=24
+2026-11-30 02:29:00 INFO  [ingest] tick 1624 queued=17 running=2 lag_ms=2
+2026-11-30 02:29:03 INFO  [cache] tick 1625 queued=2 running=3 lag_ms=34
+2026-11-30 02:29:04 DEBUG [mailer] cache hit ratio 83% entries=4477 evicted=0
+2026-11-30 02:29:07 INFO  [billing] tick 1627 queued=29 running=8 lag_ms=20
+2026-11-30 02:29:10 INFO  [billing] tick 1628 queued=17 running=6 lag_ms=29
+2026-11-30 02:29:13 INFO  [metrics] tick 1629 queued=9 running=6 lag_ms=50
+2026-11-30 02:29:17 DEBUG [mailer] cache hit ratio 60% entries=4017 evicted=38
+2026-11-30 02:29:20 INFO  [billing] tick 1631 queued=24 running=3 lag_ms=54
+2026-11-30 02:29:22 INFO  [billing] tick 1632 queued=39 running=0 lag_ms=60
+2026-11-30 02:29:23 INFO  [mailer] tick 1633 queued=20 running=7 lag_ms=37
+2026-11-30 02:29:26 WARN  [mailer] slow operation took 801 ms (threshold 750 ms); continuing
+2026-11-30 02:29:30 INFO  [billing] tick 1635 queued=30 running=8 lag_ms=23
+2026-11-30 02:29:34 DEBUG [ingest] cache hit ratio 84% entries=5919 evicted=45
+2026-11-30 02:29:35 WARN  [mailer] slow operation took 1345 ms (threshold 750 ms); continuing
+2026-11-30 02:29:38 INFO  [scheduler] tick 1638 queued=34 running=3 lag_ms=41
+2026-11-30 02:29:41 DEBUG [cache] cache hit ratio 90% entries=5797 evicted=33
+2026-11-30 02:29:45 INFO  [metrics] tick 1640 queued=9 running=1 lag_ms=50
+2026-11-30 02:29:48 INFO  [metrics] tick 1641 queued=10 running=5 lag_ms=17
+2026-11-30 02:29:50 DEBUG [ingest] cache hit ratio 89% entries=3011 evicted=40
+2026-11-30 02:29:51 INFO  [cache] tick 1643 queued=27 running=1 lag_ms=28
+2026-11-30 02:29:53 INFO  [billing] tick 1644 queued=6 running=5 lag_ms=24
+2026-11-30 02:29:56 INFO  [mailer] tick 1645 queued=17 running=6 lag_ms=20
+2026-11-30 02:30:00 INFO  [billing] tick 1646 queued=40 running=7 lag_ms=48
+2026-11-30 02:30:02 INFO  [metrics] tick 1647 queued=8 running=5 lag_ms=33
+2026-11-30 02:30:04 INFO  [metrics] tick 1648 queued=21 running=6 lag_ms=18
+2026-11-30 02:30:05 INFO  [metrics] tick 1649 queued=36 running=4 lag_ms=5
+2026-11-30 02:30:07 INFO  [cache] tick 1650 queued=17 running=5 lag_ms=18
+2026-11-30 02:30:09 DEBUG [cache] cache hit ratio 65% entries=8704 evicted=40
+2026-11-30 02:30:13 INFO  [scheduler] tick 1652 queued=27 running=4 lag_ms=41
+2026-11-30 02:30:16 INFO  [scheduler] tick 1653 queued=24 running=5 lag_ms=4
+2026-11-30 02:30:19 INFO  [mailer] tick 1654 queued=38 running=4 lag_ms=24
+2026-11-30 02:30:21 DEBUG [mailer] cache hit ratio 68% entries=3239 evicted=45
+2026-11-30 02:30:24 INFO  [scheduler] tick 1656 queued=21 running=1 lag_ms=7
+2026-11-30 02:30:28 INFO  [mailer] tick 1657 queued=26 running=7 lag_ms=59
+2026-11-30 02:30:29 INFO  [scheduler] tick 1658 queued=29 running=7 lag_ms=46
+2026-11-30 02:30:33 WARN  [mailer] slow operation took 1160 ms (threshold 750 ms); continuing
+2026-11-30 02:30:34 INFO  [mailer] tick 1660 queued=8 running=8 lag_ms=50
+2026-11-30 02:30:35 INFO  [billing] tick 1661 queued=12 running=6 lag_ms=36
+2026-11-30 02:30:36 INFO  [billing] tick 1662 queued=21 running=6 lag_ms=51
+2026-11-30 02:30:40 INFO  [scheduler] tick 1663 queued=4 running=0 lag_ms=8
+2026-11-30 02:30:44 DEBUG [scheduler] cache hit ratio 73% entries=7542 evicted=3
+2026-11-30 02:30:46 INFO  [billing] tick 1665 queued=3 running=8 lag_ms=46
+2026-11-30 02:30:50 INFO  [metrics] tick 1666 queued=26 running=0 lag_ms=57
+2026-11-30 02:30:52 INFO  [cache] tick 1667 queued=33 running=0 lag_ms=13
+2026-11-30 02:30:55 INFO  [metrics] tick 1668 queued=20 running=6 lag_ms=18
+2026-11-30 02:30:58 INFO  [metrics] tick 1669 queued=26 running=0 lag_ms=21
+2026-11-30 02:31:01 DEBUG [ingest] cache hit ratio 87% entries=8940 evicted=16
+2026-11-30 02:31:04 INFO  [ingest] tick 1671 queued=13 running=8 lag_ms=43
+2026-11-30 02:31:07 INFO  [mailer] tick 1672 queued=37 running=2 lag_ms=25
+2026-11-30 02:31:10 INFO  [ingest] tick 1673 queued=35 running=0 lag_ms=48
+2026-11-30 02:31:13 INFO  [scheduler] tick 1674 queued=26 running=5 lag_ms=4
+2026-11-30 02:31:16 DEBUG [ingest] cache hit ratio 78% entries=3385 evicted=45
+2026-11-30 02:31:18 INFO  [metrics] tick 1676 queued=25 running=7 lag_ms=15
+2026-11-30 02:31:20 INFO  [scheduler] tick 1677 queued=40 running=1 lag_ms=5
+2026-11-30 02:31:22 DEBUG [scheduler] cache hit ratio 91% entries=3051 evicted=0
+2026-11-30 02:31:24 INFO  [mailer] tick 1679 queued=18 running=3 lag_ms=36
+2026-11-30 02:31:26 INFO  [ingest] tick 1680 queued=13 running=8 lag_ms=8
+2026-11-30 02:31:30 INFO  [scheduler] tick 1681 queued=5 running=0 lag_ms=28
+2026-11-30 02:31:32 DEBUG [billing] cache hit ratio 88% entries=7056 evicted=9
+2026-11-30 02:31:33 INFO  [billing] tick 1683 queued=10 running=7 lag_ms=20
+2026-11-30 02:31:35 DEBUG [metrics] cache hit ratio 95% entries=2622 evicted=19
+2026-11-30 02:31:38 INFO  [cache] tick 1685 queued=13 running=2 lag_ms=53
+2026-11-30 02:31:40 WARN  [mailer] slow operation took 1470 ms (threshold 750 ms); continuing
+2026-11-30 02:31:44 INFO  [ingest] tick 1687 queued=14 running=8 lag_ms=46
+2026-11-30 02:31:45 INFO  [ingest] tick 1688 queued=11 running=6 lag_ms=23
+2026-11-30 02:31:49 INFO  [scheduler] tick 1689 queued=22 running=1 lag_ms=44
+2026-11-30 02:31:51 WARN  [billing] slow operation took 1877 ms (threshold 750 ms); continuing
+2026-11-30 02:31:52 INFO  [cache] tick 1691 queued=1 running=7 lag_ms=58
+2026-11-30 02:31:53 INFO  [ingest] tick 1692 queued=19 running=8 lag_ms=50
+2026-11-30 02:31:54 INFO  [ingest] tick 1693 queued=17 running=3 lag_ms=39
+2026-11-30 02:31:57 INFO  [scheduler] tick 1694 queued=6 running=0 lag_ms=24
+2026-11-30 02:31:59 INFO  [ingest] tick 1695 queued=3 running=2 lag_ms=23
+2026-11-30 02:32:02 INFO  [mailer] tick 1696 queued=21 running=5 lag_ms=13
+2026-11-30 02:32:03 DEBUG [cache] cache hit ratio 95% entries=7554 evicted=6
+2026-11-30 02:32:04 INFO  [ingest] tick 1698 queued=29 running=0 lag_ms=4
+2026-11-30 02:32:05 INFO  [metrics] tick 1699 queued=26 running=2 lag_ms=28
+2026-11-30 02:32:08 INFO  [scheduler] tick 1700 queued=10 running=5 lag_ms=12
+2026-11-30 02:32:09 INFO  [cache] tick 1701 queued=30 running=4 lag_ms=11
+2026-11-30 02:32:12 INFO  [scheduler] tick 1702 queued=15 running=1 lag_ms=11
+2026-11-30 02:32:16 INFO  [cache] tick 1703 queued=7 running=5 lag_ms=31
+2026-11-30 02:32:18 INFO  [ingest] tick 1704 queued=2 running=8 lag_ms=18
+2026-11-30 02:32:21 INFO  [ingest] tick 1705 queued=35 running=3 lag_ms=10
+2026-11-30 02:32:23 DEBUG [billing] cache hit ratio 92% entries=4026 evicted=6
+2026-11-30 02:32:24 WARN  [scheduler] slow operation took 1800 ms (threshold 750 ms); continuing
+2026-11-30 02:32:26 INFO  [billing] tick 1708 queued=5 running=2 lag_ms=11
+2026-11-30 02:32:29 INFO  [scheduler] tick 1709 queued=39 running=8 lag_ms=9
+2026-11-30 02:32:32 DEBUG [metrics] cache hit ratio 65% entries=3665 evicted=14
+2026-11-30 02:32:34 INFO  [metrics] tick 1711 queued=32 running=0 lag_ms=54
+2026-11-30 02:32:36 INFO  [scheduler] tick 1712 queued=6 running=0 lag_ms=15
+2026-11-30 02:32:38 INFO  [cache] tick 1713 queued=29 running=2 lag_ms=2
+2026-11-30 02:32:41 DEBUG [mailer] cache hit ratio 62% entries=1542 evicted=50
+2026-11-30 02:32:43 INFO  [ingest] tick 1715 queued=10 running=2 lag_ms=53
+2026-11-30 02:32:46 INFO  [ingest] tick 1716 queued=14 running=5 lag_ms=47
+2026-11-30 02:32:47 DEBUG [scheduler] cache hit ratio 90% entries=718 evicted=31
+2026-11-30 02:32:50 INFO  [scheduler] tick 1718 queued=40 running=1 lag_ms=14
+2026-11-30 02:32:51 DEBUG [cache] cache hit ratio 65% entries=5821 evicted=37
+2026-11-30 02:32:53 INFO  [mailer] tick 1720 queued=31 running=2 lag_ms=18
+2026-11-30 02:32:56 INFO  [scheduler] tick 1721 queued=37 running=2 lag_ms=29
+2026-11-30 02:33:00 DEBUG [billing] cache hit ratio 92% entries=4998 evicted=47
+2026-11-30 02:33:01 WARN  [scheduler] slow operation took 1316 ms (threshold 750 ms); continuing
+2026-11-30 02:33:03 INFO  [ingest] tick 1724 queued=29 running=8 lag_ms=17
+2026-11-30 02:33:07 DEBUG [metrics] cache hit ratio 63% entries=6522 evicted=42
+2026-11-30 02:33:11 INFO  [billing] tick 1726 queued=21 running=6 lag_ms=27
+2026-11-30 02:33:12 INFO  [ingest] tick 1727 queued=21 running=6 lag_ms=52
+2026-11-30 02:33:15 INFO  [scheduler] tick 1728 queued=38 running=0 lag_ms=9
+2026-11-30 02:33:19 INFO  [mailer] tick 1729 queued=19 running=7 lag_ms=11
+2026-11-30 02:33:22 INFO  [metrics] tick 1730 queued=22 running=6 lag_ms=56
+2026-11-30 02:33:26 INFO  [metrics] tick 1731 queued=21 running=1 lag_ms=19
+2026-11-30 02:33:28 DEBUG [billing] cache hit ratio 86% entries=8917 evicted=15
+2026-11-30 02:33:29 INFO  [ingest] tick 1733 queued=2 running=6 lag_ms=54
+2026-11-30 02:33:31 INFO  [mailer] tick 1734 queued=9 running=5 lag_ms=12
+2026-11-30 02:33:33 DEBUG [cache] cache hit ratio 99% entries=6561 evicted=19
+2026-11-30 02:33:37 WARN  [cache] slow operation took 1837 ms (threshold 750 ms); continuing
+2026-11-30 02:33:39 INFO  [ingest] tick 1737 queued=0 running=0 lag_ms=56
+2026-11-30 02:33:41 WARN  [scheduler] slow operation took 1730 ms (threshold 750 ms); continuing
+2026-11-30 02:33:44 INFO  [billing] tick 1739 queued=6 running=8 lag_ms=49
+2026-11-30 02:33:48 DEBUG [ingest] cache hit ratio 76% entries=6916 evicted=4
+2026-11-30 02:33:51 INFO  [mailer] tick 1741 queued=18 running=5 lag_ms=21
+2026-11-30 02:33:55 DEBUG [metrics] cache hit ratio 63% entries=8261 evicted=31
+2026-11-30 02:33:58 WARN  [billing] slow operation took 916 ms (threshold 750 ms); continuing
+2026-11-30 02:33:59 INFO  [metrics] tick 1744 queued=19 running=8 lag_ms=59
+2026-11-30 02:34:01 INFO  [billing] tick 1745 queued=29 running=0 lag_ms=22
+2026-11-30 02:34:05 INFO  [ingest] tick 1746 queued=17 running=2 lag_ms=14
+2026-11-30 02:34:06 INFO  [mailer] tick 1747 queued=37 running=4 lag_ms=42
+2026-11-30 02:34:08 INFO  [cache] tick 1748 queued=1 running=6 lag_ms=37
+2026-11-30 02:34:12 INFO  [billing] tick 1749 queued=40 running=6 lag_ms=33
+2026-11-30 02:34:15 DEBUG [billing] cache hit ratio 80% entries=2752 evicted=36
+2026-11-30 02:34:19 DEBUG [scheduler] cache hit ratio 82% entries=2391 evicted=12
+2026-11-30 02:34:20 INFO  [ingest] tick 1752 queued=33 running=2 lag_ms=45
+2026-11-30 02:34:23 INFO  [scheduler] tick 1753 queued=24 running=5 lag_ms=46
+2026-11-30 02:34:25 INFO  [cache] tick 1754 queued=30 running=3 lag_ms=41
+2026-11-30 02:34:28 INFO  [mailer] tick 1755 queued=16 running=5 lag_ms=27
+2026-11-30 02:34:31 DEBUG [mailer] cache hit ratio 90% entries=4472 evicted=7
+2026-11-30 02:34:33 INFO  [metrics] tick 1757 queued=26 running=2 lag_ms=51
+2026-11-30 02:34:36 INFO  [scheduler] tick 1758 queued=34 running=7 lag_ms=44
+2026-11-30 02:34:40 INFO  [scheduler] tick 1759 queued=23 running=6 lag_ms=35
+2026-11-30 02:34:43 INFO  [billing] tick 1760 queued=28 running=0 lag_ms=4
+2026-11-30 02:34:46 INFO  [cache] tick 1761 queued=23 running=4 lag_ms=17
+2026-11-30 02:34:47 INFO  [metrics] tick 1762 queued=38 running=6 lag_ms=55
+2026-11-30 02:34:48 INFO  [cache] tick 1763 queued=11 running=1 lag_ms=51
+2026-11-30 02:34:52 DEBUG [mailer] cache hit ratio 81% entries=6653 evicted=25
+2026-11-30 02:34:56 INFO  [cache] tick 1765 queued=11 running=2 lag_ms=36
+2026-11-30 02:35:00 DEBUG [billing] cache hit ratio 78% entries=2288 evicted=13
+2026-11-30 02:35:03 INFO  [billing] tick 1767 queued=26 running=1 lag_ms=34
+2026-11-30 02:35:04 INFO  [metrics] tick 1768 queued=36 running=6 lag_ms=27
+2026-11-30 02:35:06 INFO  [metrics] tick 1769 queued=8 running=2 lag_ms=16
+2026-11-30 02:35:08 INFO  [metrics] tick 1770 queued=18 running=0 lag_ms=49
+2026-11-30 02:35:12 INFO  [cache] tick 1771 queued=24 running=4 lag_ms=47
+2026-11-30 02:35:13 INFO  [metrics] tick 1772 queued=32 running=4 lag_ms=40
+2026-11-30 02:35:15 INFO  [ingest] tick 1773 queued=23 running=1 lag_ms=25
+2026-11-30 02:35:16 INFO  [billing] tick 1774 queued=7 running=5 lag_ms=15
+2026-11-30 02:35:17 INFO  [mailer] tick 1775 queued=8 running=7 lag_ms=19
+2026-11-30 02:35:18 INFO  [mailer] tick 1776 queued=38 running=0 lag_ms=4
+2026-11-30 02:35:22 INFO  [scheduler] tick 1777 queued=18 running=5 lag_ms=23
+2026-11-30 02:35:24 INFO  [ingest] tick 1778 queued=13 running=4 lag_ms=55
+2026-11-30 02:35:25 INFO  [ingest] tick 1779 queued=1 running=8 lag_ms=19
+2026-11-30 02:35:29 INFO  [cache] tick 1780 queued=40 running=4 lag_ms=48
+2026-11-30 02:35:30 INFO  [metrics] tick 1781 queued=24 running=8 lag_ms=39
+2026-11-30 02:35:34 INFO  [ingest] tick 1782 queued=3 running=5 lag_ms=36
+2026-11-30 02:35:37 WARN  [billing] slow operation took 946 ms (threshold 750 ms); continuing
+2026-11-30 02:35:41 INFO  [metrics] tick 1784 queued=29 running=7 lag_ms=14
+2026-11-30 02:35:44 INFO  [metrics] tick 1785 queued=25 running=2 lag_ms=20
+2026-11-30 02:35:46 INFO  [scheduler] tick 1786 queued=33 running=0 lag_ms=30
+2026-11-30 02:35:48 INFO  [billing] tick 1787 queued=16 running=3 lag_ms=37
+2026-11-30 02:35:51 DEBUG [billing] cache hit ratio 61% entries=358 evicted=4
+2026-11-30 02:35:54 INFO  [ingest] tick 1789 queued=40 running=8 lag_ms=18
+2026-11-30 02:35:57 INFO  [billing] tick 1790 queued=40 running=5 lag_ms=24
+2026-11-30 02:36:00 INFO  [scheduler] tick 1791 queued=11 running=5 lag_ms=28
+2026-11-30 02:36:01 INFO  [billing] tick 1792 queued=6 running=5 lag_ms=8
+2026-11-30 02:36:03 INFO  [cache] tick 1793 queued=30 running=7 lag_ms=7
+2026-11-30 02:36:06 INFO  [cache] tick 1794 queued=8 running=1 lag_ms=35
+2026-11-30 02:36:09 INFO  [metrics] tick 1795 queued=22 running=4 lag_ms=44
+2026-11-30 02:36:10 INFO  [ingest] tick 1796 queued=33 running=6 lag_ms=51
+2026-11-30 02:36:14 DEBUG [ingest] cache hit ratio 87% entries=2292 evicted=8
+2026-11-30 02:36:15 INFO  [scheduler] tick 1798 queued=37 running=8 lag_ms=26
+2026-11-30 02:36:16 DEBUG [scheduler] cache hit ratio 65% entries=7697 evicted=49
+2026-11-30 02:36:17 DEBUG [ingest] cache hit ratio 94% entries=1262 evicted=20
+2026-11-30 02:36:20 INFO  [metrics] tick 1801 queued=29 running=7 lag_ms=51
+2026-11-30 02:36:22 INFO  [scheduler] tick 1802 queued=22 running=6 lag_ms=58
+2026-11-30 02:36:23 INFO  [scheduler] tick 1803 queued=8 running=3 lag_ms=30
+2026-11-30 02:36:27 INFO  [metrics] tick 1804 queued=40 running=7 lag_ms=50
+2026-11-30 02:36:28 INFO  [metrics] tick 1805 queued=3 running=7 lag_ms=12
+2026-11-30 02:36:32 INFO  [billing] tick 1806 queued=15 running=7 lag_ms=46
+2026-11-30 02:36:36 INFO  [metrics] tick 1807 queued=31 running=6 lag_ms=6
+2026-11-30 02:36:38 INFO  [ingest] tick 1808 queued=36 running=3 lag_ms=42
+2026-11-30 02:36:39 INFO  [ingest] tick 1809 queued=12 running=0 lag_ms=4
+2026-11-30 02:36:43 INFO  [scheduler] tick 1810 queued=14 running=0 lag_ms=37
+2026-11-30 02:36:47 INFO  [cache] tick 1811 queued=29 running=0 lag_ms=32
+2026-11-30 02:36:48 INFO  [billing] tick 1812 queued=9 running=8 lag_ms=12
+2026-11-30 02:36:51 INFO  [scheduler] tick 1813 queued=24 running=0 lag_ms=6
+2026-11-30 02:36:52 INFO  [metrics] tick 1814 queued=5 running=8 lag_ms=37
+2026-11-30 02:36:53 INFO  [billing] tick 1815 queued=34 running=4 lag_ms=31
+2026-11-30 02:36:57 INFO  [billing] tick 1816 queued=13 running=0 lag_ms=13
+2026-11-30 02:37:01 INFO  [ingest] tick 1817 queued=13 running=6 lag_ms=9
+2026-11-30 02:37:02 INFO  [metrics] tick 1818 queued=6 running=1 lag_ms=48
+2026-11-30 02:37:04 INFO  [scheduler] tick 1819 queued=17 running=4 lag_ms=21
+2026-11-30 02:37:07 INFO  [ingest] tick 1820 queued=36 running=5 lag_ms=51
+2026-11-30 02:37:09 INFO  [scheduler] tick 1821 queued=2 running=1 lag_ms=45
+2026-11-30 02:37:11 INFO  [metrics] tick 1822 queued=26 running=3 lag_ms=60
+2026-11-30 02:37:12 DEBUG [scheduler] cache hit ratio 61% entries=2312 evicted=27
+2026-11-30 02:37:13 INFO  [ingest] tick 1824 queued=18 running=7 lag_ms=18
+2026-11-30 02:37:15 DEBUG [cache] cache hit ratio 82% entries=564 evicted=20
+2026-11-30 02:37:19 INFO  [scheduler] tick 1826 queued=10 running=7 lag_ms=50
+2026-11-30 02:37:22 DEBUG [cache] cache hit ratio 60% entries=6857 evicted=34
+2026-11-30 02:37:23 INFO  [cache] tick 1828 queued=22 running=5 lag_ms=2
+2026-11-30 02:37:25 DEBUG [cache] cache hit ratio 94% entries=2742 evicted=6
+2026-11-30 02:37:26 INFO  [cache] tick 1830 queued=21 running=5 lag_ms=6
+2026-11-30 02:37:27 INFO  [mailer] tick 1831 queued=33 running=0 lag_ms=43
+2026-11-30 02:37:29 WARN  [mailer] slow operation took 1862 ms (threshold 750 ms); continuing
+2026-11-30 02:37:30 INFO  [billing] tick 1833 queued=18 running=0 lag_ms=47
+2026-11-30 02:37:33 INFO  [mailer] tick 1834 queued=11 running=7 lag_ms=41
+2026-11-30 02:37:35 WARN  [billing] slow operation took 1382 ms (threshold 750 ms); continuing
+2026-11-30 02:37:39 INFO  [ingest] tick 1836 queued=1 running=1 lag_ms=46
+2026-11-30 02:37:41 INFO  [billing] tick 1837 queued=37 running=2 lag_ms=43
+2026-11-30 02:37:42 INFO  [metrics] tick 1838 queued=25 running=4 lag_ms=6
+2026-11-30 02:37:43 INFO  [billing] tick 1839 queued=0 running=1 lag_ms=25
+2026-11-30 02:37:44 INFO  [ingest] tick 1840 queued=31 running=8 lag_ms=46
+2026-11-30 02:37:47 INFO  [mailer] tick 1841 queued=6 running=4 lag_ms=21
+2026-11-30 02:37:51 INFO  [mailer] tick 1842 queued=11 running=7 lag_ms=48
+2026-11-30 02:37:52 INFO  [mailer] tick 1843 queued=13 running=0 lag_ms=26
+2026-11-30 02:37:54 DEBUG [scheduler] cache hit ratio 82% entries=5597 evicted=17
+2026-11-30 02:37:55 INFO  [ingest] tick 1845 queued=5 running=2 lag_ms=52
+2026-11-30 02:37:58 INFO  [billing] tick 1846 queued=2 running=2 lag_ms=32
+2026-11-30 02:37:59 INFO  [scheduler] tick 1847 queued=5 running=3 lag_ms=5
+2026-11-30 02:38:00 INFO  [cache] tick 1848 queued=8 running=5 lag_ms=25
+2026-11-30 02:38:02 INFO  [ingest] tick 1849 queued=16 running=5 lag_ms=25
+2026-11-30 02:38:04 INFO  [metrics] tick 1850 queued=15 running=2 lag_ms=20
+2026-11-30 02:38:08 INFO  [scheduler] tick 1851 queued=12 running=3 lag_ms=50
+2026-11-30 02:38:12 INFO  [cache] tick 1852 queued=30 running=4 lag_ms=57
+2026-11-30 02:38:13 INFO  [scheduler] tick 1853 queued=24 running=5 lag_ms=17
+2026-11-30 02:38:16 INFO  [scheduler] tick 1854 queued=31 running=1 lag_ms=9
+2026-11-30 02:38:20 INFO  [metrics] tick 1855 queued=5 running=6 lag_ms=9
+2026-11-30 02:38:24 DEBUG [mailer] cache hit ratio 74% entries=7076 evicted=28
+2026-11-30 02:38:25 INFO  [scheduler] tick 1857 queued=17 running=5 lag_ms=30
+2026-11-30 02:38:29 WARN  [ingest] slow operation took 1936 ms (threshold 750 ms); continuing
+2026-11-30 02:38:30 INFO  [scheduler] tick 1859 queued=30 running=3 lag_ms=38
+2026-11-30 02:38:34 INFO  [scheduler] tick 1860 queued=27 running=8 lag_ms=5
+2026-11-30 02:38:36 INFO  [metrics] tick 1861 queued=20 running=3 lag_ms=8
+2026-11-30 02:38:37 INFO  [mailer] tick 1862 queued=29 running=2 lag_ms=6
+2026-11-30 02:38:41 INFO  [billing] tick 1863 queued=13 running=4 lag_ms=44
+2026-11-30 02:38:44 INFO  [scheduler] tick 1864 queued=30 running=7 lag_ms=18
+2026-11-30 02:38:46 INFO  [metrics] tick 1865 queued=32 running=0 lag_ms=43
+2026-11-30 02:38:50 INFO  [billing] tick 1866 queued=34 running=3 lag_ms=51
+2026-11-30 02:38:54 INFO  [billing] tick 1867 queued=23 running=2 lag_ms=26
+2026-11-30 02:38:57 INFO  [billing] tick 1868 queued=23 running=2 lag_ms=46
+2026-11-30 02:38:59 INFO  [scheduler] tick 1869 queued=5 running=7 lag_ms=15
+2026-11-30 02:39:00 INFO  [cache] tick 1870 queued=8 running=3 lag_ms=21
+2026-11-30 02:39:03 INFO  [metrics] tick 1871 queued=4 running=6 lag_ms=3
+2026-11-30 02:39:05 INFO  [scheduler] tick 1872 queued=30 running=3 lag_ms=6
+2026-11-30 02:39:09 INFO  [cache] tick 1873 queued=31 running=3 lag_ms=41
+2026-11-30 02:39:11 DEBUG [ingest] cache hit ratio 72% entries=5177 evicted=50
+2026-11-30 02:39:15 INFO  [cache] tick 1875 queued=20 running=0 lag_ms=28
+2026-11-30 02:39:17 INFO  [cache] tick 1876 queued=1 running=5 lag_ms=51
+2026-11-30 02:39:19 DEBUG [ingest] cache hit ratio 60% entries=2636 evicted=38
+2026-11-30 02:39:22 INFO  [metrics] tick 1878 queued=35 running=8 lag_ms=47
+2026-11-30 02:39:26 INFO  [ingest] tick 1879 queued=35 running=1 lag_ms=19
+2026-11-30 02:39:30 DEBUG [ingest] cache hit ratio 93% entries=2316 evicted=37
+2026-11-30 02:39:33 INFO  [scheduler] tick 1881 queued=27 running=2 lag_ms=7
+2026-11-30 02:39:37 INFO  [mailer] tick 1882 queued=36 running=3 lag_ms=57
+2026-11-30 02:39:39 INFO  [billing] tick 1883 queued=26 running=1 lag_ms=5
+2026-11-30 02:39:43 WARN  [scheduler] slow operation took 1393 ms (threshold 750 ms); continuing
+2026-11-30 02:39:44 INFO  [cache] tick 1885 queued=11 running=2 lag_ms=28
+2026-11-30 02:39:45 INFO  [metrics] tick 1886 queued=19 running=8 lag_ms=39
+2026-11-30 02:39:46 INFO  [mailer] tick 1887 queued=33 running=5 lag_ms=59
+2026-11-30 02:39:48 INFO  [mailer] tick 1888 queued=16 running=6 lag_ms=13
+2026-11-30 02:39:51 INFO  [billing] tick 1889 queued=23 running=8 lag_ms=18
+2026-11-30 02:39:52 INFO  [billing] tick 1890 queued=39 running=7 lag_ms=15
+2026-11-30 02:39:55 INFO  [scheduler] tick 1891 queued=21 running=2 lag_ms=31
+2026-11-30 02:39:58 WARN  [ingest] slow operation took 982 ms (threshold 750 ms); continuing
+2026-11-30 02:40:00 INFO  [metrics] tick 1893 queued=8 running=3 lag_ms=25
+2026-11-30 02:40:03 INFO  [mailer] tick 1894 queued=23 running=2 lag_ms=16
+2026-11-30 02:40:05 INFO  [cache] tick 1895 queued=32 running=2 lag_ms=58
+2026-11-30 02:40:09 INFO  [metrics] tick 1896 queued=4 running=7 lag_ms=39
+2026-11-30 02:40:13 INFO  [cache] tick 1897 queued=22 running=5 lag_ms=47
+2026-11-30 02:40:17 INFO  [cache] tick 1898 queued=30 running=0 lag_ms=45
+2026-11-30 02:40:19 INFO  [mailer] tick 1899 queued=40 running=4 lag_ms=55
+2026-11-30 02:40:21 INFO  [billing] tick 1900 queued=37 running=3 lag_ms=25
+2026-11-30 02:40:24 INFO  [billing] tick 1901 queued=4 running=7 lag_ms=56
+2026-11-30 02:40:25 DEBUG [ingest] cache hit ratio 98% entries=8863 evicted=26
+2026-11-30 02:40:28 INFO  [scheduler] tick 1903 queued=0 running=2 lag_ms=7
+2026-11-30 02:40:30 INFO  [scheduler] tick 1904 queued=11 running=4 lag_ms=59
+2026-11-30 02:40:32 INFO  [scheduler] tick 1905 queued=5 running=1 lag_ms=14
+2026-11-30 02:40:34 INFO  [mailer] tick 1906 queued=33 running=5 lag_ms=22
+2026-11-30 02:40:37 INFO  [mailer] tick 1907 queued=16 running=5 lag_ms=5
+2026-11-30 02:40:38 INFO  [cache] tick 1908 queued=5 running=1 lag_ms=41
+2026-11-30 02:40:39 WARN  [billing] slow operation took 1069 ms (threshold 750 ms); continuing
+2026-11-30 02:40:42 INFO  [cache] tick 1910 queued=9 running=3 lag_ms=40
+2026-11-30 02:40:43 DEBUG [ingest] cache hit ratio 87% entries=6411 evicted=18
+2026-11-30 02:40:44 INFO  [ingest] tick 1912 queued=4 running=7 lag_ms=8
+2026-11-30 02:40:45 INFO  [metrics] tick 1913 queued=28 running=7 lag_ms=52
+2026-11-30 02:40:47 INFO  [metrics] tick 1914 queued=30 running=6 lag_ms=10
+2026-11-30 02:40:48 WARN  [ingest] slow operation took 1241 ms (threshold 750 ms); continuing
+2026-11-30 02:40:49 INFO  [billing] tick 1916 queued=16 running=8 lag_ms=29
+2026-11-30 02:40:52 INFO  [billing] tick 1917 queued=14 running=0 lag_ms=16
+2026-11-30 02:40:55 INFO  [ingest] tick 1918 queued=29 running=3 lag_ms=59
+2026-11-30 02:40:57 WARN  [ingest] slow operation took 2156 ms (threshold 750 ms); continuing
+2026-11-30 02:41:00 INFO  [ingest] tick 1920 queued=14 running=7 lag_ms=51
+2026-11-30 02:41:03 INFO  [billing] tick 1921 queued=19 running=6 lag_ms=22
+2026-11-30 02:41:06 INFO  [scheduler] tick 1922 queued=20 running=1 lag_ms=20
+2026-11-30 02:41:07 INFO  [cache] tick 1923 queued=9 running=2 lag_ms=42
+2026-11-30 02:41:09 INFO  [mailer] tick 1924 queued=20 running=1 lag_ms=52
+2026-11-30 02:41:12 INFO  [billing] tick 1925 queued=33 running=4 lag_ms=51
+2026-11-30 02:41:13 INFO  [scheduler] tick 1926 queued=39 running=6 lag_ms=29
+2026-11-30 02:41:17 INFO  [scheduler] tick 1927 queued=32 running=3 lag_ms=30
+2026-11-30 02:41:20 WARN  [mailer] slow operation took 1656 ms (threshold 750 ms); continuing
+2026-11-30 02:41:23 INFO  [metrics] tick 1929 queued=20 running=0 lag_ms=8
+2026-11-30 02:41:27 INFO  [scheduler] tick 1930 queued=17 running=2 lag_ms=4
+2026-11-30 02:41:29 INFO  [scheduler] tick 1931 queued=39 running=0 lag_ms=21
+2026-11-30 02:41:30 INFO  [billing] tick 1932 queued=27 running=8 lag_ms=7
+2026-11-30 02:41:32 INFO  [mailer] tick 1933 queued=3 running=0 lag_ms=20
+2026-11-30 02:41:34 INFO  [metrics] tick 1934 queued=4 running=5 lag_ms=12
+2026-11-30 02:41:38 INFO  [ingest] tick 1935 queued=24 running=6 lag_ms=47
+2026-11-30 02:41:41 INFO  [cache] tick 1936 queued=15 running=7 lag_ms=37
+2026-11-30 02:41:42 INFO  [scheduler] tick 1937 queued=24 running=7 lag_ms=16
+2026-11-30 02:41:44 DEBUG [metrics] cache hit ratio 89% entries=6542 evicted=45
+2026-11-30 02:41:46 DEBUG [billing] cache hit ratio 72% entries=8145 evicted=6
+2026-11-30 02:41:49 INFO  [ingest] tick 1940 queued=32 running=7 lag_ms=54
+2026-11-30 02:41:51 INFO  [metrics] tick 1941 queued=11 running=5 lag_ms=45
+2026-11-30 02:41:53 INFO  [billing] tick 1942 queued=0 running=3 lag_ms=38
+2026-11-30 02:41:56 DEBUG [scheduler] cache hit ratio 76% entries=744 evicted=2
+2026-11-30 02:41:59 DEBUG [ingest] cache hit ratio 77% entries=6093 evicted=19
+2026-11-30 02:42:02 INFO  [metrics] tick 1945 queued=24 running=4 lag_ms=9
+2026-11-30 02:42:04 DEBUG [scheduler] cache hit ratio 86% entries=4103 evicted=41
+2026-11-30 02:42:05 INFO  [billing] tick 1947 queued=9 running=4 lag_ms=18
+2026-11-30 02:42:08 INFO  [mailer] tick 1948 queued=19 running=2 lag_ms=17
+2026-11-30 02:42:11 DEBUG [billing] cache hit ratio 82% entries=2928 evicted=20
+2026-11-30 02:42:13 DEBUG [billing] cache hit ratio 94% entries=886 evicted=50
+2026-11-30 02:42:17 INFO  [cache] tick 1951 queued=29 running=3 lag_ms=48
+2026-11-30 02:42:20 INFO  [cache] tick 1952 queued=6 running=1 lag_ms=22
+2026-11-30 02:42:21 INFO  [scheduler] tick 1953 queued=4 running=1 lag_ms=33
+2026-11-30 02:42:22 DEBUG [ingest] cache hit ratio 85% entries=5197 evicted=30
+2026-11-30 02:42:26 INFO  [cache] tick 1955 queued=36 running=7 lag_ms=22
+2026-11-30 02:42:29 DEBUG [billing] cache hit ratio 82% entries=1834 evicted=38
+2026-11-30 02:42:30 INFO  [mailer] tick 1957 queued=0 running=3 lag_ms=15
+2026-11-30 02:42:32 INFO  [cache] tick 1958 queued=7 running=0 lag_ms=31
+2026-11-30 02:42:36 INFO  [scheduler] tick 1959 queued=27 running=1 lag_ms=13
+2026-11-30 02:42:39 DEBUG [metrics] cache hit ratio 82% entries=1763 evicted=14
+2026-11-30 02:42:40 INFO  [ingest] tick 1961 queued=27 running=2 lag_ms=26
+2026-11-30 02:42:41 INFO  [mailer] tick 1962 queued=19 running=5 lag_ms=34
+2026-11-30 02:42:43 INFO  [mailer] tick 1963 queued=32 running=0 lag_ms=44
+2026-11-30 02:42:45 WARN  [metrics] slow operation took 1949 ms (threshold 750 ms); continuing
+2026-11-30 02:42:47 INFO  [ingest] tick 1965 queued=35 running=1 lag_ms=57
+2026-11-30 02:42:50 DEBUG [scheduler] cache hit ratio 73% entries=8372 evicted=1
+2026-11-30 02:42:52 INFO  [metrics] tick 1967 queued=9 running=8 lag_ms=15
+2026-11-30 02:42:54 INFO  [ingest] tick 1968 queued=1 running=6 lag_ms=10
+2026-11-30 02:42:57 INFO  [metrics] tick 1969 queued=26 running=3 lag_ms=34
+2026-11-30 02:43:01 INFO  [scheduler] tick 1970 queued=0 running=5 lag_ms=59
+2026-11-30 02:43:03 DEBUG [billing] cache hit ratio 94% entries=4288 evicted=14
+2026-11-30 02:43:05 INFO  [ingest] tick 1972 queued=12 running=1 lag_ms=49
+2026-11-30 02:43:09 INFO  [billing] tick 1973 queued=13 running=4 lag_ms=55
+2026-11-30 02:43:13 INFO  [metrics] tick 1974 queued=0 running=7 lag_ms=57
+2026-11-30 02:43:14 DEBUG [scheduler] cache hit ratio 95% entries=6900 evicted=9
+2026-11-30 02:43:17 INFO  [mailer] tick 1976 queued=13 running=8 lag_ms=23
+2026-11-30 02:43:21 INFO  [billing] tick 1977 queued=12 running=3 lag_ms=12
+2026-11-30 02:43:25 INFO  [cache] tick 1978 queued=19 running=4 lag_ms=12
+2026-11-30 02:43:27 INFO  [mailer] tick 1979 queued=12 running=5 lag_ms=9
+2026-11-30 02:43:30 INFO  [ingest] tick 1980 queued=28 running=7 lag_ms=32
+2026-11-30 02:43:33 INFO  [mailer] tick 1981 queued=30 running=8 lag_ms=11
+2026-11-30 02:43:35 INFO  [ingest] tick 1982 queued=24 running=1 lag_ms=27
+2026-11-30 02:43:36 INFO  [cache] tick 1983 queued=21 running=5 lag_ms=47
+2026-11-30 02:43:40 INFO  [billing] tick 1984 queued=36 running=8 lag_ms=2
+2026-11-30 02:43:41 INFO  [billing] tick 1985 queued=32 running=6 lag_ms=29
+2026-11-30 02:43:44 INFO  [ingest] tick 1986 queued=0 running=2 lag_ms=42
+2026-11-30 02:43:47 DEBUG [billing] cache hit ratio 80% entries=3699 evicted=21
+2026-11-30 02:43:49 INFO  [metrics] tick 1988 queued=11 running=4 lag_ms=9
+2026-11-30 02:43:51 INFO  [scheduler] tick 1989 queued=30 running=7 lag_ms=33
+2026-11-30 02:43:54 INFO  [cache] tick 1990 queued=1 running=5 lag_ms=37
+2026-11-30 02:43:57 WARN  [billing] slow operation took 1038 ms (threshold 750 ms); continuing
+2026-11-30 02:44:00 INFO  [cache] tick 1992 queued=38 running=4 lag_ms=3
+2026-11-30 02:44:03 INFO  [mailer] tick 1993 queued=40 running=8 lag_ms=2
+2026-11-30 02:44:06 INFO  [cache] tick 1994 queued=31 running=2 lag_ms=46
+2026-11-30 02:44:10 INFO  [scheduler] tick 1995 queued=13 running=0 lag_ms=49
+2026-11-30 02:44:12 INFO  [ingest] tick 1996 queued=14 running=0 lag_ms=29
+2026-11-30 02:44:15 INFO  [scheduler] tick 1997 queued=6 running=2 lag_ms=37
+2026-11-30 02:44:16 INFO  [ingest] tick 1998 queued=12 running=0 lag_ms=49
+2026-11-30 02:44:20 INFO  [billing] tick 1999 queued=5 running=2 lag_ms=40
+2026-11-30 02:44:22 INFO  [cache] tick 2000 queued=3 running=2 lag_ms=9
+2026-11-30 02:44:23 INFO  [scheduler] tick 2001 queued=40 running=2 lag_ms=9
+2026-11-30 02:44:27 INFO  [ingest] tick 2002 queued=12 running=5 lag_ms=45
+2026-11-30 02:44:29 INFO  [cache] tick 2003 queued=27 running=5 lag_ms=27
+2026-11-30 02:44:33 INFO  [cache] tick 2004 queued=30 running=0 lag_ms=45
+2026-11-30 02:44:35 INFO  [ingest] tick 2005 queued=9 running=5 lag_ms=42
+2026-11-30 02:44:36 INFO  [mailer] tick 2006 queued=2 running=7 lag_ms=37
+2026-11-30 02:44:37 INFO  [mailer] tick 2007 queued=1 running=5 lag_ms=44
+2026-11-30 02:44:41 WARN  [metrics] slow operation took 898 ms (threshold 750 ms); continuing
+2026-11-30 02:44:43 INFO  [mailer] tick 2009 queued=24 running=2 lag_ms=46
+2026-11-30 02:44:44 DEBUG [metrics] cache hit ratio 92% entries=191 evicted=23
+2026-11-30 02:44:48 INFO  [billing] tick 2011 queued=36 running=6 lag_ms=48
+2026-11-30 02:44:52 WARN  [cache] slow operation took 1987 ms (threshold 750 ms); continuing
+2026-11-30 02:44:54 DEBUG [cache] cache hit ratio 72% entries=4506 evicted=13
+2026-11-30 02:44:55 INFO  [metrics] tick 2014 queued=20 running=8 lag_ms=18
+2026-11-30 02:44:58 INFO  [ingest] tick 2015 queued=34 running=7 lag_ms=19
+2026-11-30 02:44:59 WARN  [mailer] slow operation took 2350 ms (threshold 750 ms); continuing
+2026-11-30 02:45:00 INFO  [ingest] tick 2017 queued=5 running=6 lag_ms=60
+2026-11-30 02:45:03 INFO  [metrics] tick 2018 queued=0 running=1 lag_ms=39
+2026-11-30 02:45:05 INFO  [scheduler] tick 2019 queued=7 running=6 lag_ms=30
+2026-11-30 02:45:08 INFO  [scheduler] tick 2020 queued=23 running=1 lag_ms=4
+2026-11-30 02:45:12 INFO  [billing] tick 2021 queued=4 running=4 lag_ms=19
+2026-11-30 02:45:15 DEBUG [ingest] cache hit ratio 92% entries=8734 evicted=27
+2026-11-30 02:45:18 INFO  [mailer] tick 2023 queued=20 running=6 lag_ms=45
+2026-11-30 02:45:22 INFO  [scheduler] tick 2024 queued=9 running=4 lag_ms=5
+2026-11-30 02:45:24 INFO  [cache] tick 2025 queued=24 running=3 lag_ms=18
+2026-11-30 02:45:25 INFO  [mailer] tick 2026 queued=5 running=1 lag_ms=56
+2026-11-30 02:45:26 INFO  [ingest] tick 2027 queued=30 running=1 lag_ms=48
+2026-11-30 02:45:29 DEBUG [cache] cache hit ratio 98% entries=3136 evicted=8
+2026-11-30 02:45:30 INFO  [billing] tick 2029 queued=32 running=4 lag_ms=23
+2026-11-30 02:45:32 DEBUG [ingest] cache hit ratio 74% entries=7864 evicted=50
+2026-11-30 02:45:34 INFO  [cache] tick 2031 queued=3 running=3 lag_ms=12
+2026-11-30 02:45:37 INFO  [scheduler] tick 2032 queued=34 running=7 lag_ms=15
+2026-11-30 02:45:38 DEBUG [mailer] cache hit ratio 80% entries=1090 evicted=47
+2026-11-30 02:45:42 INFO  [ingest] tick 2034 queued=30 running=8 lag_ms=14
+2026-11-30 02:45:45 INFO  [ingest] tick 2035 queued=7 running=8 lag_ms=22
+2026-11-30 02:45:49 DEBUG [ingest] cache hit ratio 90% entries=7793 evicted=31
+2026-11-30 02:45:52 INFO  [metrics] tick 2037 queued=35 running=7 lag_ms=50
+2026-11-30 02:45:55 INFO  [ingest] tick 2038 queued=6 running=5 lag_ms=26
+2026-11-30 02:45:56 INFO  [ingest] tick 2039 queued=18 running=5 lag_ms=26
+2026-11-30 02:45:58 INFO  [cache] tick 2040 queued=20 running=3 lag_ms=31
+2026-11-30 02:45:59 INFO  [cache] tick 2041 queued=23 running=5 lag_ms=32
+2026-11-30 02:46:01 WARN  [metrics] slow operation took 2161 ms (threshold 750 ms); continuing
+2026-11-30 02:46:03 INFO  [cache] tick 2043 queued=12 running=4 lag_ms=20
+2026-11-30 02:46:05 WARN  [billing] slow operation took 931 ms (threshold 750 ms); continuing
+2026-11-30 02:46:09 INFO  [scheduler] tick 2045 queued=4 running=3 lag_ms=34
+2026-11-30 02:46:10 INFO  [ingest] tick 2046 queued=18 running=1 lag_ms=14
+2026-11-30 02:46:11 INFO  [cache] tick 2047 queued=27 running=1 lag_ms=19
+2026-11-30 02:46:14 INFO  [metrics] tick 2048 queued=32 running=6 lag_ms=24
+2026-11-30 02:46:16 INFO  [scheduler] tick 2049 queued=11 running=3 lag_ms=8
+2026-11-30 02:46:18 INFO  [scheduler] tick 2050 queued=32 running=5 lag_ms=45
+2026-11-30 02:46:22 WARN  [mailer] slow operation took 855 ms (threshold 750 ms); continuing
+2026-11-30 02:46:23 DEBUG [metrics] cache hit ratio 87% entries=1910 evicted=47
+2026-11-30 02:46:26 INFO  [metrics] tick 2053 queued=23 running=0 lag_ms=3
+2026-11-30 02:46:27 INFO  [mailer] tick 2054 queued=24 running=2 lag_ms=25
+2026-11-30 02:46:30 INFO  [metrics] tick 2055 queued=23 running=4 lag_ms=36
+2026-11-30 02:46:32 INFO  [ingest] tick 2056 queued=9 running=1 lag_ms=39
+2026-11-30 02:46:33 INFO  [ingest] tick 2057 queued=36 running=1 lag_ms=37
+2026-11-30 02:46:37 INFO  [mailer] tick 2058 queued=0 running=0 lag_ms=17
+2026-11-30 02:46:41 INFO  [ingest] tick 2059 queued=0 running=3 lag_ms=59
+2026-11-30 02:46:44 INFO  [ingest] tick 2060 queued=30 running=6 lag_ms=29
+2026-11-30 02:46:47 INFO  [mailer] tick 2061 queued=14 running=0 lag_ms=30
+2026-11-30 02:46:49 INFO  [scheduler] tick 2062 queued=11 running=3 lag_ms=6
+2026-11-30 02:46:52 INFO  [scheduler] tick 2063 queued=5 running=5 lag_ms=43
+2026-11-30 02:46:53 INFO  [mailer] tick 2064 queued=4 running=8 lag_ms=51
+2026-11-30 02:46:57 INFO  [ingest] tick 2065 queued=11 running=4 lag_ms=29
+2026-11-30 02:47:00 INFO  [scheduler] tick 2066 queued=27 running=2 lag_ms=39
+2026-11-30 02:47:01 INFO  [mailer] tick 2067 queued=10 running=0 lag_ms=20
+2026-11-30 02:47:02 INFO  [cache] tick 2068 queued=33 running=3 lag_ms=34
+2026-11-30 02:47:06 INFO  [ingest] tick 2069 queued=13 running=6 lag_ms=18
+2026-11-30 02:47:10 INFO  [scheduler] tick 2070 queued=29 running=0 lag_ms=46
+2026-11-30 02:47:12 INFO  [billing] tick 2071 queued=12 running=6 lag_ms=7
+2026-11-30 02:47:15 INFO  [cache] tick 2072 queued=17 running=5 lag_ms=16
+2026-11-30 02:47:16 INFO  [mailer] tick 2073 queued=27 running=1 lag_ms=11
+2026-11-30 02:47:17 INFO  [scheduler] tick 2074 queued=12 running=4 lag_ms=60
+2026-11-30 02:47:18 INFO  [mailer] tick 2075 queued=31 running=4 lag_ms=14
+2026-11-30 02:47:19 DEBUG [billing] cache hit ratio 96% entries=7438 evicted=18
+2026-11-30 02:47:20 DEBUG [metrics] cache hit ratio 90% entries=2179 evicted=9
+2026-11-30 02:47:21 INFO  [mailer] tick 2078 queued=1 running=2 lag_ms=39
+2026-11-30 02:47:22 DEBUG [billing] cache hit ratio 64% entries=1949 evicted=20
+2026-11-30 02:47:24 INFO  [scheduler] tick 2080 queued=17 running=5 lag_ms=12
+2026-11-30 02:47:27 INFO  [mailer] tick 2081 queued=17 running=2 lag_ms=30
+2026-11-30 02:47:31 INFO  [ingest] tick 2082 queued=5 running=8 lag_ms=48
+2026-11-30 02:47:35 INFO  [ingest] tick 2083 queued=9 running=4 lag_ms=47
+2026-11-30 02:47:36 DEBUG [scheduler] cache hit ratio 65% entries=3720 evicted=0
+2026-11-30 02:47:38 DEBUG [scheduler] cache hit ratio 65% entries=5114 evicted=37
+2026-11-30 02:47:41 DEBUG [billing] cache hit ratio 97% entries=7341 evicted=41
+2026-11-30 02:47:43 INFO  [cache] tick 2087 queued=30 running=5 lag_ms=10
+2026-11-30 02:47:46 INFO  [cache] tick 2088 queued=37 running=3 lag_ms=41
+2026-11-30 02:47:49 INFO  [billing] tick 2089 queued=32 running=0 lag_ms=28
+2026-11-30 02:47:53 INFO  [billing] tick 2090 queued=2 running=8 lag_ms=20
+2026-11-30 02:47:56 INFO  [scheduler] tick 2091 queued=28 running=5 lag_ms=35
+2026-11-30 02:48:00 INFO  [ingest] tick 2092 queued=32 running=8 lag_ms=26
+2026-11-30 02:48:03 INFO  [cache] tick 2093 queued=2 running=4 lag_ms=32
+2026-11-30 02:48:06 INFO  [billing] tick 2094 queued=28 running=5 lag_ms=47
+2026-11-30 02:48:09 INFO  [mailer] tick 2095 queued=23 running=3 lag_ms=54
+2026-11-30 02:48:11 INFO  [mailer] tick 2096 queued=16 running=5 lag_ms=46
+2026-11-30 02:48:12 INFO  [cache] tick 2097 queued=21 running=5 lag_ms=28
+2026-11-30 02:48:13 WARN  [mailer] slow operation took 1874 ms (threshold 750 ms); continuing
+2026-11-30 02:48:16 INFO  [ingest] tick 2099 queued=30 running=1 lag_ms=48
+2026-11-30 02:48:18 INFO  [mailer] tick 2100 queued=12 running=4 lag_ms=59
+2026-11-30 02:48:22 INFO  [scheduler] tick 2101 queued=21 running=6 lag_ms=57
+2026-11-30 02:48:26 INFO  [cache] tick 2102 queued=20 running=2 lag_ms=43
+2026-11-30 02:48:28 INFO  [billing] tick 2103 queued=17 running=0 lag_ms=45
+2026-11-30 02:48:30 INFO  [cache] tick 2104 queued=11 running=0 lag_ms=29
+2026-11-30 02:48:34 INFO  [ingest] tick 2105 queued=23 running=8 lag_ms=9
+2026-11-30 02:48:35 INFO  [cache] tick 2106 queued=25 running=4 lag_ms=3
+2026-11-30 02:48:39 INFO  [mailer] tick 2107 queued=0 running=5 lag_ms=9
+2026-11-30 02:48:42 INFO  [cache] tick 2108 queued=2 running=3 lag_ms=15
+2026-11-30 02:48:43 INFO  [metrics] tick 2109 queued=39 running=3 lag_ms=20
+2026-11-30 02:48:44 INFO  [ingest] tick 2110 queued=15 running=3 lag_ms=32
+2026-11-30 02:48:47 INFO  [scheduler] tick 2111 queued=20 running=8 lag_ms=43
+2026-11-30 02:48:48 INFO  [metrics] tick 2112 queued=15 running=3 lag_ms=30
+2026-11-30 02:48:51 DEBUG [mailer] cache hit ratio 60% entries=3839 evicted=7
+2026-11-30 02:48:54 INFO  [mailer] tick 2114 queued=27 running=3 lag_ms=23
+2026-11-30 02:48:56 INFO  [mailer] tick 2115 queued=33 running=8 lag_ms=53
+2026-11-30 02:48:59 INFO  [cache] tick 2116 queued=30 running=7 lag_ms=2
+2026-11-30 02:49:00 INFO  [billing] tick 2117 queued=14 running=2 lag_ms=51
+2026-11-30 02:49:04 WARN  [metrics] slow operation took 1127 ms (threshold 750 ms); continuing
+2026-11-30 02:49:05 INFO  [cache] tick 2119 queued=28 running=1 lag_ms=21
+2026-11-30 02:49:09 INFO  [ingest] tick 2120 queued=4 running=1 lag_ms=59
+2026-11-30 02:49:10 INFO  [ingest] tick 2121 queued=27 running=6 lag_ms=34
+2026-11-30 02:49:14 DEBUG [cache] cache hit ratio 82% entries=8555 evicted=23
+2026-11-30 02:49:16 INFO  [scheduler] tick 2123 queued=31 running=1 lag_ms=25
+2026-11-30 02:49:19 INFO  [metrics] tick 2124 queued=24 running=5 lag_ms=56
+2026-11-30 02:49:22 INFO  [metrics] tick 2125 queued=36 running=4 lag_ms=20
+2026-11-30 02:49:23 WARN  [metrics] slow operation took 1556 ms (threshold 750 ms); continuing
+2026-11-30 02:49:24 INFO  [cache] tick 2127 queued=34 running=5 lag_ms=10
+2026-11-30 02:49:27 DEBUG [billing] cache hit ratio 81% entries=2744 evicted=26
+2026-11-30 02:49:28 INFO  [cache] tick 2129 queued=0 running=2 lag_ms=44
+2026-11-30 02:49:30 INFO  [billing] tick 2130 queued=23 running=6 lag_ms=18
+2026-11-30 02:49:32 DEBUG [ingest] cache hit ratio 89% entries=2796 evicted=23
+2026-11-30 02:49:33 INFO  [scheduler] tick 2132 queued=20 running=6 lag_ms=45
+2026-11-30 02:49:34 INFO  [mailer] tick 2133 queued=12 running=8 lag_ms=13
+2026-11-30 02:49:35 INFO  [billing] tick 2134 queued=11 running=4 lag_ms=53
+2026-11-30 02:49:37 INFO  [billing] tick 2135 queued=10 running=8 lag_ms=57
+2026-11-30 02:49:40 INFO  [cache] tick 2136 queued=8 running=7 lag_ms=48
+2026-11-30 02:49:41 INFO  [ingest] tick 2137 queued=19 running=3 lag_ms=36
+2026-11-30 02:49:43 INFO  [billing] tick 2138 queued=20 running=2 lag_ms=50
+2026-11-30 02:49:46 INFO  [mailer] tick 2139 queued=10 running=0 lag_ms=43
+2026-11-30 02:49:47 INFO  [scheduler] tick 2140 queued=2 running=8 lag_ms=48
+2026-11-30 02:49:49 DEBUG [cache] cache hit ratio 64% entries=3003 evicted=33
+2026-11-30 02:49:50 INFO  [scheduler] tick 2142 queued=14 running=7 lag_ms=7
+2026-11-30 02:49:54 INFO  [metrics] tick 2143 queued=11 running=3 lag_ms=22
+2026-11-30 02:49:57 INFO  [metrics] tick 2144 queued=21 running=5 lag_ms=6
+2026-11-30 02:49:58 INFO  [scheduler] tick 2145 queued=7 running=0 lag_ms=12
+2026-11-30 02:50:01 INFO  [billing] tick 2146 queued=5 running=3 lag_ms=30
+2026-11-30 02:50:04 DEBUG [metrics] cache hit ratio 63% entries=4790 evicted=14
+2026-11-30 02:50:07 WARN  [scheduler] slow operation took 2154 ms (threshold 750 ms); continuing
+2026-11-30 02:50:11 INFO  [metrics] tick 2149 queued=9 running=6 lag_ms=46
+2026-11-30 02:50:15 DEBUG [mailer] cache hit ratio 89% entries=3322 evicted=14
+2026-11-30 02:50:18 INFO  [cache] tick 2151 queued=32 running=3 lag_ms=10
+2026-11-30 02:50:21 INFO  [mailer] tick 2152 queued=6 running=3 lag_ms=30
+2026-11-30 02:50:24 INFO  [mailer] tick 2153 queued=32 running=7 lag_ms=3
+2026-11-30 02:50:27 INFO  [mailer] tick 2154 queued=22 running=7 lag_ms=48
+2026-11-30 02:50:31 INFO  [ingest] tick 2155 queued=9 running=6 lag_ms=60
+2026-11-30 02:50:33 WARN  [mailer] slow operation took 1229 ms (threshold 750 ms); continuing
+2026-11-30 02:50:35 INFO  [billing] tick 2157 queued=22 running=1 lag_ms=18
+2026-11-30 02:50:38 INFO  [cache] tick 2158 queued=30 running=4 lag_ms=26
+2026-11-30 02:50:40 INFO  [cache] tick 2159 queued=0 running=4 lag_ms=18
+2026-11-30 02:50:42 INFO  [metrics] tick 2160 queued=36 running=2 lag_ms=46
+2026-11-30 02:50:44 INFO  [cache] tick 2161 queued=6 running=6 lag_ms=54
+2026-11-30 02:50:48 DEBUG [mailer] cache hit ratio 87% entries=3198 evicted=6
+2026-11-30 02:50:50 INFO  [mailer] tick 2163 queued=9 running=5 lag_ms=16
+2026-11-30 02:50:54 INFO  [mailer] tick 2164 queued=6 running=2 lag_ms=48
+2026-11-30 02:50:56 INFO  [ingest] tick 2165 queued=34 running=3 lag_ms=30
+2026-11-30 02:51:00 INFO  [scheduler] tick 2166 queued=12 running=7 lag_ms=4
+2026-11-30 02:51:01 INFO  [metrics] tick 2167 queued=19 running=3 lag_ms=38
+2026-11-30 02:51:03 INFO  [billing] tick 2168 queued=6 running=7 lag_ms=53
+2026-11-30 02:51:04 INFO  [billing] tick 2169 queued=19 running=2 lag_ms=18
+2026-11-30 02:51:05 DEBUG [scheduler] cache hit ratio 63% entries=3334 evicted=15
+2026-11-30 02:51:07 INFO  [scheduler] tick 2171 queued=5 running=4 lag_ms=33
+2026-11-30 02:51:09 INFO  [cache] tick 2172 queued=29 running=3 lag_ms=25
+2026-11-30 02:51:11 INFO  [billing] tick 2173 queued=14 running=0 lag_ms=9
+2026-11-30 02:51:14 INFO  [billing] tick 2174 queued=31 running=0 lag_ms=16
+2026-11-30 02:51:16 INFO  [cache] tick 2175 queued=24 running=6 lag_ms=43
+2026-11-30 02:51:20 INFO  [ingest] tick 2176 queued=4 running=8 lag_ms=49
+2026-11-30 02:51:24 INFO  [billing] tick 2177 queued=33 running=7 lag_ms=19
+2026-11-30 02:51:26 DEBUG [mailer] cache hit ratio 86% entries=3558 evicted=42
+2026-11-30 02:51:27 INFO  [metrics] tick 2179 queued=36 running=3 lag_ms=37
+2026-11-30 02:51:28 INFO  [scheduler] tick 2180 queued=27 running=0 lag_ms=2
+2026-11-30 02:51:30 INFO  [scheduler] starting job nightly-export attempt 1
+2026-11-30 02:51:30 ERROR [worker] job nightly-export failed
+Traceback (most recent call last):
+  File "app/worker.py", line 22, in run_job
+    limit = retry_limit()
+  File "app/worker.py", line 14, in retry_limit
+    return settings.RETRY["limit"]
+KeyError: 'limit'
+2026-11-30 02:51:30 ERROR [scheduler] job nightly-export aborted: no retry limit available
+2026-11-30 02:51:33 INFO  [billing] tick 2181 queued=10 running=3 lag_ms=32
+2026-11-30 02:51:35 INFO  [cache] tick 2182 queued=40 running=3 lag_ms=11
+2026-11-30 02:51:39 INFO  [billing] tick 2183 queued=18 running=0 lag_ms=26
+2026-11-30 02:51:43 INFO  [billing] tick 2184 queued=38 running=3 lag_ms=23
+2026-11-30 02:51:44 INFO  [ingest] tick 2185 queued=5 running=4 lag_ms=4
+2026-11-30 02:51:47 DEBUG [cache] cache hit ratio 70% entries=1993 evicted=5
+2026-11-30 02:51:48 INFO  [cache] tick 2187 queued=23 running=2 lag_ms=41
+2026-11-30 02:51:52 INFO  [billing] tick 2188 queued=26 running=1 lag_ms=9
+2026-11-30 02:51:56 INFO  [cache] tick 2189 queued=28 running=6 lag_ms=8
+2026-11-30 02:52:00 INFO  [ingest] tick 2190 queued=12 running=5 lag_ms=32
+2026-11-30 02:52:04 INFO  [mailer] tick 2191 queued=35 running=4 lag_ms=55
+2026-11-30 02:52:05 INFO  [metrics] tick 2192 queued=28 running=4 lag_ms=57
+2026-11-30 02:52:07 INFO  [ingest] tick 2193 queued=39 running=4 lag_ms=25
+2026-11-30 02:52:09 INFO  [metrics] tick 2194 queued=27 running=2 lag_ms=19
+2026-11-30 02:52:11 INFO  [scheduler] tick 2195 queued=26 running=1 lag_ms=4
+2026-11-30 02:52:15 DEBUG [billing] cache hit ratio 79% entries=7306 evicted=45
+2026-11-30 02:52:16 DEBUG [scheduler] cache hit ratio 66% entries=6736 evicted=19
+2026-11-30 02:52:17 INFO  [mailer] tick 2198 queued=30 running=1 lag_ms=3
+2026-11-30 02:52:18 INFO  [ingest] tick 2199 queued=40 running=1 lag_ms=54
+2026-11-30 02:52:19 INFO  [metrics] tick 2200 queued=33 running=1 lag_ms=10
+2026-11-30 02:52:22 INFO  [mailer] tick 2201 queued=37 running=3 lag_ms=22
+2026-11-30 02:52:23 INFO  [metrics] tick 2202 queued=6 running=8 lag_ms=44
+2026-11-30 02:52:27 INFO  [cache] tick 2203 queued=7 running=1 lag_ms=29
+2026-11-30 02:52:28 INFO  [metrics] tick 2204 queued=37 running=4 lag_ms=45
+2026-11-30 02:52:32 INFO  [cache] tick 2205 queued=27 running=0 lag_ms=20
+2026-11-30 02:52:36 INFO  [metrics] tick 2206 queued=35 running=4 lag_ms=42
+2026-11-30 02:52:37 DEBUG [scheduler] cache hit ratio 91% entries=5677 evicted=14
+2026-11-30 02:52:40 INFO  [scheduler] tick 2208 queued=32 running=4 lag_ms=48
+2026-11-30 02:52:43 INFO  [cache] tick 2209 queued=32 running=4 lag_ms=40
+2026-11-30 02:52:45 WARN  [mailer] slow operation took 1326 ms (threshold 750 ms); continuing
+2026-11-30 02:52:47 WARN  [ingest] slow operation took 2126 ms (threshold 750 ms); continuing
+2026-11-30 02:52:49 INFO  [metrics] tick 2212 queued=16 running=2 lag_ms=25
+2026-11-30 02:52:52 INFO  [billing] tick 2213 queued=12 running=6 lag_ms=31
+2026-11-30 02:52:54 INFO  [billing] tick 2214 queued=19 running=1 lag_ms=13
+2026-11-30 02:52:58 INFO  [billing] tick 2215 queued=26 running=0 lag_ms=59
+2026-11-30 02:53:00 INFO  [mailer] tick 2216 queued=27 running=3 lag_ms=25
+2026-11-30 02:53:03 INFO  [mailer] tick 2217 queued=25 running=8 lag_ms=27
+2026-11-30 02:53:05 WARN  [mailer] slow operation took 1849 ms (threshold 750 ms); continuing
+2026-11-30 02:53:08 INFO  [metrics] tick 2219 queued=5 running=3 lag_ms=45
+2026-11-30 02:53:09 INFO  [billing] tick 2220 queued=11 running=5 lag_ms=58
+2026-11-30 02:53:12 INFO  [mailer] tick 2221 queued=19 running=5 lag_ms=53
+2026-11-30 02:53:14 INFO  [metrics] tick 2222 queued=10 running=1 lag_ms=11
+2026-11-30 02:53:16 INFO  [mailer] tick 2223 queued=6 running=8 lag_ms=11
+2026-11-30 02:53:18 INFO  [billing] tick 2224 queued=21 running=4 lag_ms=21
+2026-11-30 02:53:19 INFO  [cache] tick 2225 queued=0 running=6 lag_ms=16
+2026-11-30 02:53:23 INFO  [mailer] tick 2226 queued=40 running=6 lag_ms=52
+2026-11-30 02:53:24 WARN  [scheduler] slow operation took 1267 ms (threshold 750 ms); continuing
+2026-11-30 02:53:28 INFO  [cache] tick 2228 queued=37 running=1 lag_ms=31
+2026-11-30 02:53:32 INFO  [metrics] tick 2229 queued=5 running=3 lag_ms=30
+2026-11-30 02:53:35 WARN  [ingest] slow operation took 1562 ms (threshold 750 ms); continuing
+2026-11-30 02:53:36 INFO  [scheduler] tick 2231 queued=37 running=0 lag_ms=42
+2026-11-30 02:53:40 INFO  [metrics] tick 2232 queued=25 running=2 lag_ms=59
+2026-11-30 02:53:44 INFO  [cache] tick 2233 queued=10 running=3 lag_ms=7
+2026-11-30 02:53:47 INFO  [metrics] tick 2234 queued=12 running=4 lag_ms=38
+2026-11-30 02:53:50 DEBUG [scheduler] cache hit ratio 83% entries=8404 evicted=6
+2026-11-30 02:53:51 INFO  [cache] tick 2236 queued=16 running=4 lag_ms=29
+2026-11-30 02:53:55 INFO  [mailer] tick 2237 queued=36 running=5 lag_ms=60
+2026-11-30 02:53:56 INFO  [billing] tick 2238 queued=7 running=3 lag_ms=49
+2026-11-30 02:53:58 INFO  [ingest] tick 2239 queued=31 running=5 lag_ms=14
+2026-11-30 02:54:01 INFO  [billing] tick 2240 queued=2 running=2 lag_ms=54
+2026-11-30 02:54:02 INFO  [ingest] tick 2241 queued=4 running=7 lag_ms=3
+2026-11-30 02:54:03 INFO  [mailer] tick 2242 queued=32 running=1 lag_ms=28
+2026-11-30 02:54:05 INFO  [ingest] tick 2243 queued=37 running=6 lag_ms=17
+2026-11-30 02:54:08 INFO  [cache] tick 2244 queued=26 running=6 lag_ms=5
+2026-11-30 02:54:09 INFO  [cache] tick 2245 queued=27 running=3 lag_ms=16
+2026-11-30 02:54:12 INFO  [scheduler] tick 2246 queued=3 running=6 lag_ms=56
+2026-11-30 02:54:16 INFO  [billing] tick 2247 queued=23 running=1 lag_ms=39
+2026-11-30 02:54:20 INFO  [metrics] tick 2248 queued=24 running=4 lag_ms=28
+2026-11-30 02:54:21 INFO  [mailer] tick 2249 queued=24 running=1 lag_ms=33
+2026-11-30 02:54:22 INFO  [mailer] tick 2250 queued=31 running=6 lag_ms=53
+2026-11-30 02:54:23 INFO  [scheduler] tick 2251 queued=30 running=4 lag_ms=4
+2026-11-30 02:54:27 INFO  [billing] tick 2252 queued=0 running=7 lag_ms=59
+2026-11-30 02:54:29 INFO  [cache] tick 2253 queued=24 running=1 lag_ms=20
+2026-11-30 02:54:30 INFO  [cache] tick 2254 queued=15 running=6 lag_ms=60
+2026-11-30 02:54:31 INFO  [mailer] tick 2255 queued=35 running=2 lag_ms=41
+2026-11-30 02:54:35 INFO  [cache] tick 2256 queued=34 running=0 lag_ms=47
+2026-11-30 02:54:38 INFO  [billing] tick 2257 queued=20 running=0 lag_ms=50
+2026-11-30 02:54:40 DEBUG [scheduler] cache hit ratio 70% entries=4401 evicted=15
+2026-11-30 02:54:44 INFO  [ingest] tick 2259 queued=33 running=5 lag_ms=41
+2026-11-30 02:54:46 INFO  [scheduler] tick 2260 queued=33 running=6 lag_ms=24
+2026-11-30 02:54:48 INFO  [mailer] tick 2261 queued=35 running=4 lag_ms=25
+2026-11-30 02:54:49 INFO  [metrics] tick 2262 queued=31 running=0 lag_ms=9
+2026-11-30 02:54:51 INFO  [scheduler] tick 2263 queued=35 running=1 lag_ms=22
+2026-11-30 02:54:54 INFO  [scheduler] tick 2264 queued=8 running=4 lag_ms=36
+2026-11-30 02:54:55 DEBUG [metrics] cache hit ratio 89% entries=8411 evicted=48
+2026-11-30 02:54:57 DEBUG [mailer] cache hit ratio 67% entries=3651 evicted=9
+2026-11-30 02:55:00 DEBUG [ingest] cache hit ratio 63% entries=4331 evicted=6
+2026-11-30 02:55:02 INFO  [mailer] tick 2268 queued=20 running=2 lag_ms=60
+2026-11-30 02:55:04 INFO  [cache] tick 2269 queued=25 running=2 lag_ms=56
+2026-11-30 02:55:08 DEBUG [cache] cache hit ratio 98% entries=8993 evicted=11
+2026-11-30 02:55:10 DEBUG [metrics] cache hit ratio 69% entries=4069 evicted=44
+2026-11-30 02:55:11 DEBUG [billing] cache hit ratio 72% entries=5117 evicted=49
+2026-11-30 02:55:12 INFO  [cache] tick 2273 queued=18 running=7 lag_ms=53
+2026-11-30 02:55:14 INFO  [mailer] tick 2274 queued=22 running=6 lag_ms=58
+2026-11-30 02:55:16 INFO  [ingest] tick 2275 queued=0 running=1 lag_ms=60
+2026-11-30 02:55:20 INFO  [scheduler] tick 2276 queued=29 running=0 lag_ms=57
+2026-11-30 02:55:24 INFO  [billing] tick 2277 queued=1 running=6 lag_ms=23
+2026-11-30 02:55:26 INFO  [ingest] tick 2278 queued=27 running=5 lag_ms=52
+2026-11-30 02:55:30 INFO  [metrics] tick 2279 queued=8 running=6 lag_ms=6
+2026-11-30 02:55:33 INFO  [mailer] tick 2280 queued=7 running=3 lag_ms=29
+2026-11-30 02:55:36 INFO  [mailer] tick 2281 queued=40 running=7 lag_ms=21
+2026-11-30 02:55:40 DEBUG [metrics] cache hit ratio 67% entries=7467 evicted=4
+2026-11-30 02:55:44 INFO  [mailer] tick 2283 queued=16 running=6 lag_ms=8
+2026-11-30 02:55:46 INFO  [metrics] tick 2284 queued=10 running=8 lag_ms=29
+2026-11-30 02:55:48 INFO  [scheduler] tick 2285 queued=24 running=5 lag_ms=26
+2026-11-30 02:55:49 INFO  [metrics] tick 2286 queued=5 running=6 lag_ms=44
+2026-11-30 02:55:51 INFO  [cache] tick 2287 queued=8 running=4 lag_ms=22
+2026-11-30 02:55:55 INFO  [mailer] tick 2288 queued=37 running=7 lag_ms=41
+2026-11-30 02:55:57 DEBUG [ingest] cache hit ratio 92% entries=359 evicted=26
+2026-11-30 02:55:58 DEBUG [cache] cache hit ratio 91% entries=6231 evicted=13
+2026-11-30 02:56:02 INFO  [scheduler] tick 2291 queued=26 running=3 lag_ms=46
+2026-11-30 02:56:03 INFO  [scheduler] tick 2292 queued=14 running=4 lag_ms=26
+2026-11-30 02:56:05 INFO  [mailer] tick 2293 queued=29 running=6 lag_ms=25
+2026-11-30 02:56:09 INFO  [scheduler] tick 2294 queued=19 running=8 lag_ms=9
+2026-11-30 02:56:13 INFO  [mailer] tick 2295 queued=36 running=6 lag_ms=42
+2026-11-30 02:56:15 WARN  [ingest] slow operation took 2010 ms (threshold 750 ms); continuing
+2026-11-30 02:56:19 INFO  [cache] tick 2297 queued=20 running=7 lag_ms=48
+2026-11-30 02:56:23 WARN  [scheduler] slow operation took 1953 ms (threshold 750 ms); continuing
+2026-11-30 02:56:25 INFO  [billing] tick 2299 queued=10 running=0 lag_ms=24
+2026-11-30 02:56:28 DEBUG [scheduler] cache hit ratio 75% entries=8265 evicted=49
+2026-11-30 02:56:31 DEBUG [mailer] cache hit ratio 86% entries=8831 evicted=4
+2026-11-30 02:56:32 INFO  [billing] tick 2302 queued=13 running=1 lag_ms=26
+2026-11-30 02:56:34 DEBUG [metrics] cache hit ratio 79% entries=6022 evicted=4
+2026-11-30 02:56:36 INFO  [metrics] tick 2304 queued=27 running=3 lag_ms=9
+2026-11-30 02:56:37 INFO  [scheduler] tick 2305 queued=2 running=6 lag_ms=42
+2026-11-30 02:56:40 INFO  [cache] tick 2306 queued=14 running=4 lag_ms=13
+2026-11-30 02:56:44 INFO  [ingest] tick 2307 queued=29 running=5 lag_ms=50
+2026-11-30 02:56:46 INFO  [metrics] tick 2308 queued=25 running=8 lag_ms=6
+2026-11-30 02:56:48 WARN  [cache] slow operation took 2176 ms (threshold 750 ms); continuing
+2026-11-30 02:56:51 INFO  [metrics] tick 2310 queued=6 running=8 lag_ms=23
+2026-11-30 02:56:55 INFO  [ingest] tick 2311 queued=20 running=0 lag_ms=2
+2026-11-30 02:56:59 DEBUG [billing] cache hit ratio 83% entries=5040 evicted=31
+2026-11-30 02:57:01 INFO  [metrics] tick 2313 queued=19 running=3 lag_ms=48
+2026-11-30 02:57:04 INFO  [metrics] tick 2314 queued=36 running=5 lag_ms=54
+2026-11-30 02:57:08 WARN  [scheduler] slow operation took 820 ms (threshold 750 ms); continuing
+2026-11-30 02:57:09 INFO  [metrics] tick 2316 queued=24 running=5 lag_ms=33
+2026-11-30 02:57:11 DEBUG [mailer] cache hit ratio 95% entries=3530 evicted=31
+2026-11-30 02:57:12 INFO  [mailer] tick 2318 queued=13 running=5 lag_ms=32
+2026-11-30 02:57:13 INFO  [billing] tick 2319 queued=8 running=7 lag_ms=53
+2026-11-30 02:57:15 INFO  [cache] tick 2320 queued=38 running=2 lag_ms=48
+2026-11-30 02:57:17 INFO  [cache] tick 2321 queued=1 running=1 lag_ms=20
+2026-11-30 02:57:20 INFO  [billing] tick 2322 queued=9 running=2 lag_ms=28
+2026-11-30 02:57:23 INFO  [scheduler] tick 2323 queued=37 running=2 lag_ms=8
+2026-11-30 02:57:26 INFO  [cache] tick 2324 queued=26 running=4 lag_ms=43
+2026-11-30 02:57:30 INFO  [cache] tick 2325 queued=35 running=5 lag_ms=18
+2026-11-30 02:57:31 INFO  [ingest] tick 2326 queued=20 running=3 lag_ms=53
+2026-11-30 02:57:35 DEBUG [cache] cache hit ratio 61% entries=5161 evicted=18
+2026-11-30 02:57:36 DEBUG [metrics] cache hit ratio 77% entries=2350 evicted=13
+2026-11-30 02:57:39 INFO  [scheduler] tick 2329 queued=21 running=1 lag_ms=34
+2026-11-30 02:57:41 INFO  [mailer] tick 2330 queued=37 running=7 lag_ms=33
+2026-11-30 02:57:44 INFO  [cache] tick 2331 queued=2 running=5 lag_ms=28
+2026-11-30 02:57:47 INFO  [metrics] tick 2332 queued=31 running=5 lag_ms=60
+2026-11-30 02:57:49 DEBUG [ingest] cache hit ratio 98% entries=1715 evicted=15
+2026-11-30 02:57:51 INFO  [ingest] tick 2334 queued=33 running=3 lag_ms=10
+2026-11-30 02:57:55 DEBUG [cache] cache hit ratio 83% entries=1047 evicted=12
+2026-11-30 02:57:57 INFO  [mailer] tick 2336 queued=30 running=3 lag_ms=4
+2026-11-30 02:58:00 INFO  [scheduler] tick 2337 queued=22 running=1 lag_ms=33
+2026-11-30 02:58:02 INFO  [metrics] tick 2338 queued=11 running=1 lag_ms=35
+2026-11-30 02:58:04 INFO  [mailer] tick 2339 queued=13 running=5 lag_ms=32
+2026-11-30 02:58:05 INFO  [mailer] tick 2340 queued=25 running=3 lag_ms=51
+2026-11-30 02:58:08 WARN  [scheduler] slow operation took 1800 ms (threshold 750 ms); continuing
+2026-11-30 02:58:10 INFO  [ingest] tick 2342 queued=7 running=7 lag_ms=51
+2026-11-30 02:58:12 INFO  [metrics] tick 2343 queued=21 running=2 lag_ms=8
+2026-11-30 02:58:14 INFO  [metrics] tick 2344 queued=20 running=5 lag_ms=45
+2026-11-30 02:58:15 INFO  [mailer] tick 2345 queued=34 running=0 lag_ms=21
+2026-11-30 02:58:19 INFO  [mailer] tick 2346 queued=21 running=4 lag_ms=54
+2026-11-30 02:58:20 INFO  [ingest] tick 2347 queued=5 running=3 lag_ms=56
+2026-11-30 02:58:23 INFO  [billing] tick 2348 queued=12 running=1 lag_ms=44
+2026-11-30 02:58:24 INFO  [metrics] tick 2349 queued=2 running=2 lag_ms=3
+2026-11-30 02:58:28 WARN  [mailer] slow operation took 2153 ms (threshold 750 ms); continuing
+2026-11-30 02:58:31 DEBUG [cache] cache hit ratio 86% entries=4532 evicted=33
+2026-11-30 02:58:32 INFO  [cache] tick 2352 queued=13 running=3 lag_ms=17
+2026-11-30 02:58:34 DEBUG [scheduler] cache hit ratio 97% entries=4517 evicted=8
+2026-11-30 02:58:38 INFO  [mailer] tick 2354 queued=0 running=6 lag_ms=28
+2026-11-30 02:58:39 WARN  [metrics] slow operation took 1013 ms (threshold 750 ms); continuing
+2026-11-30 02:58:43 DEBUG [metrics] cache hit ratio 62% entries=6738 evicted=44
+2026-11-30 02:58:45 INFO  [mailer] tick 2357 queued=11 running=2 lag_ms=51
+2026-11-30 02:58:49 INFO  [ingest] tick 2358 queued=26 running=4 lag_ms=19
+2026-11-30 02:58:50 INFO  [ingest] tick 2359 queued=23 running=1 lag_ms=58
+2026-11-30 02:58:52 INFO  [metrics] tick 2360 queued=1 running=1 lag_ms=23
+2026-11-30 02:58:54 INFO  [cache] tick 2361 queued=3 running=6 lag_ms=13
+2026-11-30 02:58:55 DEBUG [scheduler] cache hit ratio 90% entries=3556 evicted=48
+2026-11-30 02:58:59 INFO  [cache] tick 2363 queued=40 running=3 lag_ms=11
+2026-11-30 02:59:03 INFO  [mailer] tick 2364 queued=22 running=8 lag_ms=54
+2026-11-30 02:59:05 WARN  [cache] slow operation took 1042 ms (threshold 750 ms); continuing
+2026-11-30 02:59:07 INFO  [mailer] tick 2366 queued=21 running=8 lag_ms=51
+2026-11-30 02:59:09 INFO  [billing] tick 2367 queued=17 running=0 lag_ms=33
+2026-11-30 02:59:13 INFO  [metrics] tick 2368 queued=21 running=6 lag_ms=42
+2026-11-30 02:59:17 INFO  [scheduler] tick 2369 queued=35 running=8 lag_ms=25
+2026-11-30 02:59:21 INFO  [ingest] tick 2370 queued=23 running=4 lag_ms=40
+2026-11-30 02:59:22 INFO  [mailer] tick 2371 queued=7 running=6 lag_ms=33
+2026-11-30 02:59:26 INFO  [ingest] tick 2372 queued=23 running=0 lag_ms=17
+2026-11-30 02:59:27 DEBUG [ingest] cache hit ratio 78% entries=7722 evicted=43
+2026-11-30 02:59:30 DEBUG [scheduler] cache hit ratio 75% entries=4049 evicted=28
+2026-11-30 02:59:33 DEBUG [billing] cache hit ratio 90% entries=7379 evicted=24
+2026-11-30 02:59:34 INFO  [ingest] tick 2376 queued=23 running=1 lag_ms=24
+2026-11-30 02:59:38 WARN  [ingest] slow operation took 1669 ms (threshold 750 ms); continuing
+2026-11-30 02:59:40 INFO  [scheduler] tick 2378 queued=28 running=7 lag_ms=52
+2026-11-30 02:59:42 INFO  [scheduler] tick 2379 queued=0 running=6 lag_ms=28
+2026-11-30 02:59:44 DEBUG [metrics] cache hit ratio 67% entries=3850 evicted=28
+2026-11-30 02:59:47 INFO  [ingest] tick 2381 queued=20 running=1 lag_ms=30
+2026-11-30 02:59:49 INFO  [billing] tick 2382 queued=21 running=1 lag_ms=22
+2026-11-30 02:59:50 INFO  [scheduler] tick 2383 queued=39 running=2 lag_ms=42
+2026-11-30 02:59:53 INFO  [scheduler] tick 2384 queued=20 running=8 lag_ms=15
+2026-11-30 02:59:55 INFO  [cache] tick 2385 queued=9 running=8 lag_ms=19
+2026-11-30 02:59:58 INFO  [metrics] tick 2386 queued=28 running=2 lag_ms=20
+2026-11-30 03:00:01 INFO  [billing] tick 2387 queued=38 running=2 lag_ms=39
+2026-11-30 03:00:03 INFO  [mailer] tick 2388 queued=13 running=5 lag_ms=13
+2026-11-30 03:00:07 INFO  [cache] tick 2389 queued=30 running=6 lag_ms=11
+2026-11-30 03:00:10 INFO  [scheduler] tick 2390 queued=16 running=2 lag_ms=60
+2026-11-30 03:00:13 INFO  [billing] tick 2391 queued=17 running=2 lag_ms=10
+2026-11-30 03:00:16 DEBUG [billing] cache hit ratio 92% entries=8728 evicted=38
+2026-11-30 03:00:18 INFO  [ingest] tick 2393 queued=21 running=8 lag_ms=18
+2026-11-30 03:00:19 INFO  [billing] tick 2394 queued=27 running=2 lag_ms=6
+2026-11-30 03:00:22 INFO  [scheduler] tick 2395 queued=18 running=8 lag_ms=33
+2026-11-30 03:00:25 INFO  [metrics] tick 2396 queued=18 running=4 lag_ms=52
+2026-11-30 03:00:28 DEBUG [billing] cache hit ratio 63% entries=1959 evicted=36
+2026-11-30 03:00:29 INFO  [scheduler] tick 2398 queued=16 running=8 lag_ms=7
+2026-11-30 03:00:33 INFO  [ingest] tick 2399 queued=34 running=5 lag_ms=31
+2026-11-30 03:00:36 INFO  [scheduler] shutting down after 1 failed job

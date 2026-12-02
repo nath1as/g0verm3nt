@@ -1,0 +1,14 @@
+description = "A two-file refactor checked by tests and structure."
+prompt = '''
+`scheduler.py` imports `parse_duration` from `cli.py`, which is the wrong way round. Move `parse_duration` into a new module `durations.py`, and make both `cli.py` and `scheduler.py` import it from there (`from durations import parse_duration`). Behaviour must not change and all tests must pass. Do not change the tests.
+'''
+check = 'python3 -m unittest -q && grep -q "from durations import" cli.py && grep -q "from durations import" scheduler.py && ! grep -q "def parse_duration" cli.py && ! grep -q "from cli import" scheduler.py'
+
+[limits]
+max_steps = 16
+timeout_s = 600
+check_timeout_s = 180
+
+[estimate]
+calls = 8
+tool_tokens_per_call = 700

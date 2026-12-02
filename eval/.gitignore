@@ -1,0 +1,2 @@
+tasks/**/target/
+tasks/**/__pycache__/

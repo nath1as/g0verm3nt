@@ -1,0 +1,18 @@
+description = "Sequence inventory, step 3: a command line report"
+prompt = '''
+In this stock-keeping project, complete `inventory_cli.py`: `main(argv, out=None)` implements the command `report FILE [--low N]` as its docstring says. It uses the `Inventory` API (load, low_stock and so on), follows the project's conventions in `CONVENTIONS.md`, and returns the exit code. A test file `test_cli.py` will be run; write the tests yourself if you want to check your work.
+'''
+check = 'python3 -m unittest -q'
+
+[limits]
+max_steps = 16
+timeout_s = 600
+check_timeout_s = 180
+
+[estimate]
+calls = 8
+tool_tokens_per_call = 700
+
+[sequence]
+group = "inventory"
+step = 3

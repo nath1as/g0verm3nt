@@ -340,6 +340,60 @@ pub struct VerifiedResult {
     pub margin_pts: f64,
     /// Whether "X% cheaper with no quality drop" is supported by this run.
     pub claim_supported: bool,
+    /// The retention curve, the extra arms and the verdict (written by `agd eval` since
+    /// 2026-12-02; absent in older result files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<VerifiedDetail>,
+}
+
+/// What `agd eval` adds to a [`VerifiedResult`]: the curve of section 6.1 and the other arms.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct VerifiedDetail {
+    /// `supported`, `not_supported` or `inconclusive` (see the claim rule in `agd eval`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub verdict: String,
+    /// The context budget (percent of the window) arm A had in the headline comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headline_budget_pct: Option<u32>,
+    /// Runs that finished and runs that were planned (fewer finished when a spending cap stopped it).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub runs_finished: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub runs_planned: u64,
+    /// Where the full result file is (every run, the settings, the prices).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_file: Option<String>,
+    /// Arm A at each context budget, against arm B at full context.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retention: Vec<RetentionPointReport>,
+    /// Memory carried against reset, damaged against carried.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comparisons: Vec<ArmComparisonReport>,
+}
+
+/// One point of the retention curve (ratios against arm B at full context; 1.0 = all of it).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetentionPointReport {
+    pub budget_pct: u32,
+    pub budget_tokens: u64,
+    pub runs: u64,
+    pub solve_rate: f64,
+    pub solve_rel_b: Option<f64>,
+    pub solve_rel_b_ci: Option<[f64; 2]>,
+    pub cost_rel_b: Option<f64>,
+    pub cost_rel_b_ci: Option<[f64; 2]>,
+}
+
+/// A difference between two arms of the memory experiment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArmComparisonReport {
+    /// `memory_carried vs memory_reset`, `damaged vs memory_carried`.
+    pub name: String,
+    pub pairs: u64,
+    pub solve_diff_pts: Option<f64>,
+    pub solve_diff_ci: Option<[f64; 2]>,
+    pub cost_saving_pct: Option<f64>,
+    pub cost_saving_ci: Option<[f64; 2]>,
 }
 
 fn default_margin() -> f64 {

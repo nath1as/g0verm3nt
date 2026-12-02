@@ -61,6 +61,18 @@ A local daemon reads a secret marked `provider = "<id>"` as that provider's key 
 above `config.toml` and the environment. It picks the key up at start and when the file changes.
 A daemon with `effector = "client"` never reads it (the file is on another machine).
 
+## Verifying the savings: `agd eval`
+
+The figures from `agd bench` and `/agatho` are a simulation and an estimate. `agd eval` is the experiment that can support or refute "X% cheaper with no drop in quality": the same model, tools and tasks, real provider calls, two arms (agathodaemon as it runs, and a plain append-only loop), each task decided by a check command, repeated, with bootstrap intervals and a fixed claim rule. It spends real tokens, so it prints an estimate first and asks.
+
+```bash
+agd eval self-test                                   # no provider calls: reference solutions + the whole pipeline against a scripted model
+agd eval --dry-run --budgets 100,50,25 --repeats 3   # the plan and a cost estimate; nothing is called
+SYNTHETIC_API_KEY=... agd eval --repeats 3 --max-usd 1   # a real run (asks for confirmation unless --yes)
+```
+
+The result goes to `eval/results/<timestamp>.json` and its summary to the daemon's store, where `/agatho` shows it as **verified**. See [eval/README.md](eval/README.md).
+
 ## Permissions
 
 What the agent may do on your machine is decided by golem's permission engine, with the same files

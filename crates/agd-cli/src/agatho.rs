@@ -293,7 +293,11 @@ pub fn render_agatho(r: &AgathoReport) -> String {
             ),
             format!(
                 "  claim {}",
-                if v.claim_supported { "supported" } else { "not supported" }
+                match v.detail.as_ref().map(|d| d.verdict.as_str()).filter(|d| !d.is_empty()) {
+                    Some("inconclusive") => "inconclusive",
+                    _ if v.claim_supported => "supported",
+                    _ => "not supported",
+                }
             ),
         ],
         None => vec![

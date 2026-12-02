@@ -382,6 +382,7 @@ pub fn verified_result() -> VerifiedResult {
         solve_diff_ci: [-2.0, 8.0],
         margin_pts: 3.0,
         claim_supported: true,
+        detail: None,
     }
 }
 

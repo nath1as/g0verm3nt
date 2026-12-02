@@ -1,0 +1,14 @@
+description = "Implement a function whose rules are spread over several files."
+prompt = '''
+Implement `shipping_cost` in `shipping.py`. The rules are written down in `docs/shipping-rules.md`; the prices are in `data/rates.json` and the zones in `regions.py`. The tests in `test_shipping.py` show the call shape; more cases will be checked. Do not change the data files.
+'''
+check = 'python3 -m unittest -q'
+
+[limits]
+max_steps = 16
+timeout_s = 600
+check_timeout_s = 180
+
+[estimate]
+calls = 9
+tool_tokens_per_call = 900

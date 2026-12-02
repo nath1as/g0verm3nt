@@ -1,0 +1,14 @@
+description = "A two-file Rust refactor checked by tests and structure."
+prompt = '''
+`src/lib.rs` holds `mean` and `median`, and `src/report.rs` uses them through the crate root. Move both functions into a new module `src/stats.rs` (declared `pub mod stats;`), keep them available as `stats_demo::mean` and `stats_demo::median` by re-exporting them from the crate root, and make `report.rs` use `crate::stats`. Behaviour must not change; all tests must pass. Do not change the tests.
+'''
+check = 'cargo test --offline -q && grep -q "mod stats" src/lib.rs && ! grep -q "pub fn mean" src/lib.rs && grep -q "crate::stats" src/report.rs'
+
+[limits]
+max_steps = 16
+timeout_s = 900
+check_timeout_s = 180
+
+[estimate]
+calls = 9
+tool_tokens_per_call = 700

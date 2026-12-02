@@ -646,6 +646,7 @@ fn agatho_report() -> agd_proto::AgathoReport {
             solve_diff_ci: [-6.5, 2.1],
             margin_pts: 3.0,
             claim_supported: false,
+            detail: None,
         }),
         notes: vec!["price unknown for synthetic:syn:small:text, cost uses the default rate".into()],
     }

@@ -435,6 +435,11 @@ pub struct BuiltInToolSuite<B: ContinuumBackend + Send + 'static> {
     /// The last run of each command whose answer is still in the model's context (see
     /// [`repeat`]); cleared with the residual read cache.
     command_memory: Arc<Mutex<repeat::CommandMemory>>,
+    /// Ordinary-harness behaviour (`agd eval` arm B): a file read is always answered with the
+    /// requested lines in full (no auto-fold, no "unchanged" stub). Everything else is the same
+    /// code; callers that want raw outputs also send `RawToolOutput::content`, never
+    /// `model_text`. Off by default.
+    plain_outputs: bool,
 }
 
 /// Receives the notices a tool call wants shown to the user.
@@ -463,6 +468,7 @@ impl<B: ContinuumBackend + Send + 'static> Clone for BuiltInToolSuite<B> {
             implicit_failed: Arc::clone(&self.implicit_failed),
             downgraded: Arc::clone(&self.downgraded),
             command_memory: Arc::clone(&self.command_memory),
+            plain_outputs: self.plain_outputs,
         }
     }
 }
@@ -513,7 +519,15 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             implicit_failed: Arc::default(),
             downgraded: Arc::default(),
             command_memory: Arc::default(),
+            plain_outputs: false,
         }
+    }
+
+    /// Answer reads like an ordinary harness would (see [`Self::plain_outputs`] field docs):
+    /// never fold a long file and never answer a repeated read with a stub.
+    pub fn with_plain_outputs(mut self) -> Self {
+        self.plain_outputs = true;
+        self
     }
 
     /// Where the notice about an implicitly opened folder goes.
@@ -944,7 +958,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
 
             let slice = if parsed.start_line.is_some() || parsed.end_line.is_some() {
                 Some(format!("{start}..={end}"))
-            } else if !parsed.force_full && total_lines > AUTO_FOLD_LINE_THRESHOLD {
+            } else if !parsed.force_full && !self.plain_outputs && total_lines > AUTO_FOLD_LINE_THRESHOLD {
                 Some(format!(
                     "fold:1..={}/{}",
                     AUTO_FOLD_HEAD_LINES.min(total_lines),
@@ -963,7 +977,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 .unwrap_or_else(|e| e.into_inner());
             (tracker.tracked_paths().is_empty(), tracker.epoch())
         };
-        let remembers = reads_are_remembered_for(&ctx.principal);
+        let remembers = reads_are_remembered_for(&ctx.principal) && !self.plain_outputs;
         let cache_key = (
             relpath.clone(),
             parsed.start_line,
@@ -994,6 +1008,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             && parsed.start_line.is_none()
             && parsed.end_line.is_none()
             && !parsed.force_full
+            && !self.plain_outputs
             && total_lines > AUTO_FOLD_LINE_THRESHOLD;
         let baseline_full = match range_bounds {
             Some((start, end)) if residual_hit || folded => {
@@ -1014,6 +1029,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                     if parsed.start_line.is_none()
                         && parsed.end_line.is_none()
                         && !parsed.force_full
+                        && !self.plain_outputs
                         && total_lines > AUTO_FOLD_LINE_THRESHOLD =>
                 {
                     render_auto_fold(&relpath, &lines, parsed.hashlines)
@@ -1351,6 +1367,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             format_post_edit_hashlines(&updated_content, &converted_edits);
         if let Some((win_start, win_end)) = single_window
             && reads_are_remembered_for(&ctx.principal)
+            && !self.plain_outputs
         {
             let epoch = self.context_epoch();
             let mut cache = self

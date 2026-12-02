@@ -1,0 +1,14 @@
+description = "Implement two functions so that the given tests pass."
+prompt = '''
+`roman.py` has two functions that raise NotImplementedError. Implement them as their docstrings say, so that the tests in `test_roman.py` pass.
+'''
+check = 'python3 -m unittest -q'
+
+[limits]
+max_steps = 16
+timeout_s = 600
+check_timeout_s = 180
+
+[estimate]
+calls = 6
+tool_tokens_per_call = 700

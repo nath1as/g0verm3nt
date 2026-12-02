@@ -1,0 +1,14 @@
+description = "Find the cause in a long log and fix it."
+prompt = '''
+Last night's export job failed. The scheduler log is `logs/nightly.log` (it is long). Find out why it failed and fix the code so that the tests pass (`python3 -m unittest discover -s tests -q`). Do not change the tests.
+'''
+check = 'python3 -m unittest discover -s tests -q'
+
+[limits]
+max_steps = 16
+timeout_s = 600
+check_timeout_s = 180
+
+[estimate]
+calls = 7
+tool_tokens_per_call = 1200
