@@ -36,7 +36,7 @@ So the reason for not launching hosting (`docs/INFRASTRUCTURE.md` section 0: "di
 | Epoch counter for "still in the model's context" | **Keep** | — | The prompt sent to a provider is not something the store knows |
 | Delta output for repeated commands | **Keep** | `set_similar` is storage compression only; `view_diff` compares rows, not text | Line diff with masking |
 | Bounding durable memory | **Keep, build** | `reclaim(target_bytes)` covers only derived, remakable values | Consolidation of given facts is ours (an operator plus `prune` of its sources) |
-| Golem's undo journal | **Keep for now** | Technically a History of file versions fits | The library is large to link into golem and has **no licence file yet**; the owner must choose one before golem could ship it |
+| Golem's undo journal | **Keep for now** | Technically a History of file versions fits | aeXistence is private to the owner and never shipped (decided 2026-12-02), so it cannot be linked into golem at all |
 | Sync | **Available** | `cnt-sync` / `cnt-sync-net`: a checked read-only copy of a History on another machine, resumable; one writer per History; remote work (`ask_tcp`) | — |
 
 **Outcome of adopting the index (2026-12-02):** tried, measured, and set aside for now. The library index starts far worse than linearly (`docs/aexistence-findings.md` item 10) and its neighbours differ from our exact scorer's results. Recall and matching use our own feature cache with an exact scan; the library path stays behind a switch.
