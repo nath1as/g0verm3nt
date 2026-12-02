@@ -290,6 +290,19 @@ In order of when each becomes sensible:
 2. A small model on the user's machine, reached through golem, for users who run one. Needed for the safety second opinions to stay on the machine with the guard.
 3. **Our own small model**, trained on the recorded decisions and their outcomes. This is what makes the system improve with use. On a hosted service it runs on our servers, so it is a cost per tenant that the savings it produces must exceed; it is trained only on data whose owner agreed.
 
+### 11.5.1 Candidate small model: Needle (noted 2026-12-02, not evaluated)
+
+Cactus Compute's Needle is built for exactly the shape of Jarvis's questions: given a small set of functions it picks one and fills its arguments, returns nothing when none fits, reports a confidence, does schema-bound extraction whose output always parses, and gives text embeddings. It is 29 to 121 million parameters in an 8 to 29 MB file, runs on a CPU (the vendor quotes hundreds to thousands of tokens per second on a Raspberry Pi 5), and can be fine-tuned with LoRA. That would let Jarvis run inside the daemon and inside golem with no model call to a provider at all.
+
+How it would map: routing and thread choice as function selection with the confidence deciding "doubt goes up"; skills shortlist, thread matching and recall relevance on its embeddings; titles, plan steps and "this plain sentence is really a command" as extraction; the safety second opinions on the user's machine, since it is small enough to ship with golem.
+
+Open before it can be relied on, from the vendor's page and one web search:
+- **Licence.** Sources disagree (Apache 2.0, MIT, and an older note of a source-available engine licence). The actual licence files for the current weights and engine must be read.
+- **Integration.** The official interface is a Python package and a CLI. The daemon and golem are Rust; a C interface or a Rust binding has to exist or be written. A third-party Rust runtime exists for an older release.
+- **Claims.** The accuracy claims are the vendor's, shown as charts; the page itself says tool sets should stay small and that results are best on narrow tasks after fine-tuning. It must be measured on our own recorded decisions, per decision kind, like any other Jarvis model.
+
+None of this changes the order below: the interface and the record come first, so that any small model, this one included, can be measured against the rules and against a hosted cheap model.
+
 ### 11.6 Order of introduction
 
 1. The interface and the record, with the existing turn decision moved onto it (no behaviour change).
