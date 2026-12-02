@@ -233,6 +233,42 @@ impl<B: ContinuumBackend> ContinuumBackend for SharedBackend<B> {
         let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         guard.recall_similar(query, shard_filter, limit)
     }
+
+    fn put_derived(
+        &mut self,
+        shard: &ShardId,
+        key: &str,
+        prop: Prop,
+        value: &[u8],
+        from: &[String],
+    ) -> agd_core::schema::Result<u64> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.put_derived(shard, key, prop, value, from)
+    }
+
+    fn stale_notes(
+        &self,
+        shard: &ShardId,
+    ) -> agd_core::schema::Result<Vec<agd_core::backend::StaleNote>> {
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.stale_notes(shard)
+    }
+
+    fn note_sources(&self, shard: &ShardId) -> agd_core::schema::Result<Vec<String>> {
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.note_sources(shard)
+    }
+
+    fn set_observed_content(
+        &mut self,
+        shard: &ShardId,
+        path: &str,
+        value: &str,
+        create: bool,
+    ) -> agd_core::schema::Result<bool> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.set_observed_content(shard, path, value, create)
+    }
 }
 
 /// Execution context passed into registered core and deferred [`ToolExecutor`] implementations.
@@ -3818,7 +3854,13 @@ fn load_tier0_core<B: ContinuumBackend>(
     Ok(by_key.into_iter().collect())
 }
 
-fn load_tier1_mounts<B: ContinuumBackend>(
+/// What is appended to a note in the rendered memory when the files it was written from have
+/// changed.
+pub fn stale_note_suffix(changed: &str) -> String {
+    format!(" [may be out of date: {changed} changed]")
+}
+
+pub(crate) fn load_tier1_mounts<B: ContinuumBackend>(
     backend: &B,
     owner_shard: &ShardId,
     prefix_filters: &HashMap<String, Vec<String>>,
@@ -3834,6 +3876,14 @@ fn load_tier1_mounts<B: ContinuumBackend>(
         let stale = backend.is_mount_stale(&mount)?;
         let facts = backend.list_prefix(&mount.target, "", usize::MAX)?;
         let filters = prefix_filters.get(&mount.mount_name);
+        // Notes written `from` files that changed since: the library's staleness, one reason
+        // each. The rendered text of a note changes only when its standing does.
+        let stale_notes: HashMap<String, String> = backend
+            .stale_notes(&mount.target)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|n| (n.key, n.changed))
+            .collect();
 
         let mut entries = Vec::new();
         for fact in facts {
@@ -3846,10 +3896,14 @@ fn load_tier1_mounts<B: ContinuumBackend>(
             {
                 continue;
             }
+            let mut content = String::from_utf8_lossy(&fact.value).into_owned();
+            if let Some(changed) = stale_notes.get(&fact.key) {
+                content.push_str(&stale_note_suffix(changed));
+            }
             entries.push(ShardEntry {
                 key: fact.key,
                 prop: fact.prop,
-                content: String::from_utf8_lossy(&fact.value).into_owned(),
+                content,
                 blake3_hex: Some(fact.blake3_hex),
             });
         }

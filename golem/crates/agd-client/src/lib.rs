@@ -769,6 +769,7 @@ impl<T: Transport> Client<T> {
                 untrusted_sources,
                 estimated,
                 split_estimated,
+                ..
             } => Ok(ContextSnapshot {
                 budget_tokens,
                 used_tokens,

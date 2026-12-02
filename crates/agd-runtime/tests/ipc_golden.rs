@@ -441,6 +441,7 @@ fn golden_ipc_response() {
                 untrusted_sources: 0,
                 estimated: false,
                 split_estimated: true,
+                stale_notes: 0,
             },
         ),
         (
@@ -457,6 +458,7 @@ fn golden_ipc_response() {
                 untrusted_sources: 2,
                 estimated: true,
                 split_estimated: true,
+                stale_notes: 0,
             },
         ),
         (
@@ -470,6 +472,7 @@ fn golden_ipc_response() {
                 untrusted_sources: 0,
                 estimated: false,
                 split_estimated: false,
+                stale_notes: 0,
             },
         ),
         (

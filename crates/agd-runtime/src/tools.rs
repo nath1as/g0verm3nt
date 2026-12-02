@@ -1084,6 +1084,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             Prop::Json,
             &observed_bytes,
         )?;
+        self.record_content(&relpath, &observed.blake3_hex).await;
 
         let mut out = RawToolOutput::ok(rendered).with_taint(TaintLevel::LocalRepo);
         if let Some(full) = &baseline_full {
@@ -1205,8 +1206,9 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 tracker.record_baseline(relpath.clone(), old_fp, old_text);
             }
             let tracker_content = existed_before.then(|| parsed.content.clone());
-            tracker.record_tool_edit(relpath.clone(), new_fp, tracker_content);
+            tracker.record_tool_edit(relpath.clone(), new_fp.clone(), tracker_content);
         }
+        self.record_content(&relpath, &new_fp.blake3_hex).await;
         self.invalidate_epoch_read_paths(&[relpath.as_str()]);
 
         let bytes_written = parsed.content.len();
@@ -1354,6 +1356,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             }
             tracker.record_tool_edit(relpath.clone(), new_fp.clone(), Some(updated_content.clone()));
         }
+        self.record_content(&relpath, &new_fp.blake3_hex).await;
         self.invalidate_epoch_read_paths(&[relpath.as_str()]);
 
         let old_lines = current_content.lines().count();
@@ -1486,6 +1489,10 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         let mut changed_relpaths = Vec::with_capacity(validated_targets.len());
         for (target_abs, relpath, pre_state) in validated_targets {
             let post_state = read_live_fingerprint(&*self.effector, &target_abs).await.ok();
+            let content_after = match &post_state {
+                Some((fp, _)) => fp.blake3_hex.clone(),
+                None => agd_core::backend::CONTENT_ABSENT.to_string(),
+            };
             {
                 let mut tracker = self
                     .diff_tracker
@@ -1517,6 +1524,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                     }
                 }
             }
+            self.record_content(&relpath, &content_after).await;
             changed_relpaths.push(relpath);
         }
         let invalidated: Vec<&str> = changed_relpaths.iter().map(String::as_str).collect();
@@ -2239,6 +2247,111 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         Ok(())
     }
 
+    /// Keeps the content fact of `relpath` (the hash that notes written `from` the file witness)
+    /// as the file is now. A content change changes it, a touch does not. Best effort: a failure
+    /// to write it never fails the tool.
+    async fn record_content(&self, relpath: &str, hash: &str) {
+        // Only with a project id already resolved: resolving it runs git on the host, and a
+        // write must not cause effects of its own. (The refresh at the start of a turn covers
+        // what this misses.)
+        let cached = self
+            .project_id_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(repo_id) = cached else {
+            return;
+        };
+        let mut backend = self.backend.clone();
+        let _ = backend.set_observed_content(&ShardId::Project(repo_id), relpath, hash, true);
+    }
+
+    /// For `shard_write` with `from`: resolves each path against the workspace, and makes sure
+    /// its content fact exists (taken from the file as it is now when the mind has not read or
+    /// written it before; one the mind's own read or write made is left as it is, so that a
+    /// change since is seen). Returns the project shard and the relative paths, or the message
+    /// of the tool error.
+    pub async fn ensure_note_sources(
+        &self,
+        from: &[String],
+    ) -> std::result::Result<(ShardId, Vec<String>), String> {
+        let host = self.attached_host().map_err(|out| out.content)?;
+        let mut rels = Vec::with_capacity(from.len());
+        for raw in from {
+            if raw.trim().is_empty() {
+                return Err("shard_write 'from' holds an empty path".to_string());
+            }
+            let resolved = self.resolve_and_guard_path(&host, raw).await?;
+            let rel = self.relpath_for(&host, &resolved).await;
+            let (fp, _) = read_live_fingerprint(&*self.effector, &resolved)
+                .await
+                .map_err(|e| format!("shard_write 'from': cannot read '{rel}': {e}"))?;
+            let repo_id = self.project_id().await;
+            let shard = ShardId::Project(repo_id);
+            let backend = self.backend.clone();
+            let existing = backend
+                .get(
+                    &shard,
+                    &keys::observed(&rel),
+                    &Prop::Custom(agd_core::backend::OBSERVED_CONTENT_PROP.to_string()),
+                )
+                .map_err(|e| e.to_string())?;
+            if existing.is_none() {
+                let mut backend = backend;
+                backend
+                    .set_observed_content(&shard, &rel, &fp.blake3_hex, true)
+                    .map_err(|e| e.to_string())?;
+            }
+            rels.push(rel);
+        }
+        let repo_id = self.project_id().await;
+        Ok((ShardId::Project(repo_id), rels))
+    }
+
+    /// Brings the content facts of the files that standing notes were written from up to date
+    /// with the disk (a file that is gone becomes `absent`). The disk is outside the store, so
+    /// this is what makes the library's staleness see an external change; it runs where the
+    /// drift scan runs. Returns how many facts changed.
+    pub async fn refresh_note_sources(&self) -> usize {
+        let Some(info) = self.effector.host() else {
+            return 0;
+        };
+        let root = PathBuf::from(&info.workspace_root);
+        // Nothing to do, and no effect on the host (resolving the project id runs git), unless
+        // some project shard holds a note written from files.
+        let any_notes = self
+            .backend
+            .known_shards()
+            .unwrap_or_default()
+            .iter()
+            .filter(|s| matches!(s, ShardId::Project(_)))
+            .any(|s| self.backend.note_sources(s).map(|p| !p.is_empty()).unwrap_or(false));
+        if !any_notes {
+            return 0;
+        }
+        let repo_id = self.project_id().await;
+        let shard = ShardId::Project(repo_id);
+        let paths = match self.backend.note_sources(&shard) {
+            Ok(p) => p,
+            Err(_) => return 0,
+        };
+        let mut changed = 0;
+        for rel in paths {
+            let live = match read_live_fingerprint(&*self.effector, &root.join(&rel)).await {
+                Ok((fp, _)) => fp.blake3_hex,
+                Err(_) => agd_core::backend::CONTENT_ABSENT.to_string(),
+            };
+            let mut backend = self.backend.clone();
+            if backend
+                .set_observed_content(&shard, &rel, &live, true)
+                .unwrap_or(false)
+            {
+                changed += 1;
+            }
+        }
+        changed
+    }
+
     async fn resolve_and_guard_path(
         &self,
         host: &HostCtx,
@@ -2515,6 +2628,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                     let _ = tracker.check_external_drift(&relpath, Some(fp.clone()));
                 }
             }
+            self.record_content(&relpath, &fp.blake3_hex).await;
             {
                 let mut pending = self
                     .pending_reread

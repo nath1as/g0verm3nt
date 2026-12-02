@@ -30,6 +30,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 mod handle;
+mod matching;
+mod notes;
+mod recall;
+mod scan;
 pub use handle::DynHome;
 
 /// The in-memory and fault-injecting homes, for tests of everything above the adapter (no
@@ -42,7 +46,9 @@ use handle::{Backing, Handle, fenced_at};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-use aex::{Alone, Ask, Bound, ComputeOptions, Distance, Present, Request, Standing};
+use aex::{
+    Alone, Ask, Bound, ComputeOptions, Distance, Present, Request, Sketch, Sketches, Standing,
+};
 use aex_core::{
     Cut, Error as AexError, Expr, FactIn, HistoryId, Order, PropSet, Region, TraceRead,
     ValueState,
@@ -50,8 +56,8 @@ use aex_core::{
 use aex_trace::file::Durability;
 use aex_trace::io::std::StdDir;
 use agd_core::backend::{
-    ContinuumBackend, FactStanding, MountRecord, RecallHit, StoredFact, compute_minhash_sketch,
-    score_recall_candidate_with_mismatch,
+    ContinuumBackend, FactStanding, MountRecord, OBSERVED_CONTENT_PROP, RecallHit, StaleNote,
+    StoredFact, compute_minhash_sketch, score_recall_candidate_with_mismatch,
 };
 use agd_core::schema::{CoreError, Prop, Result, ShardId};
 use serde::{Deserialize, Serialize};
@@ -96,6 +102,7 @@ enum AuxHistory {
     Telemetry,
     Apperception,
     State,
+    Match,
 }
 
 impl AuxHistory {
@@ -104,6 +111,7 @@ impl AuxHistory {
             Self::Telemetry => telemetry_history_id(),
             Self::Apperception => apperception_history_id(),
             Self::State => state_history_id(),
+            Self::Match => match_history_id(),
         }
     }
 
@@ -112,6 +120,7 @@ impl AuxHistory {
             Self::Telemetry => TELEMETRY_PROP,
             Self::Apperception => APPERCEPTION_PROP,
             Self::State => STATE_PROP,
+            Self::Match => matching::MATCH_PROP,
         }
     }
 
@@ -120,6 +129,7 @@ impl AuxHistory {
             Self::Telemetry => "telemetry",
             Self::Apperception => "apperception",
             Self::State => "state",
+            Self::Match => "match",
         }
     }
 
@@ -129,6 +139,7 @@ impl AuxHistory {
             Self::Telemetry => "telemetry",
             Self::Apperception => "apperception",
             Self::State => "daemon-state",
+            Self::Match => "match-index",
         }
     }
 }
@@ -143,10 +154,31 @@ pub fn state_history_id() -> HistoryId {
     HistoryId(*blake3::hash(b"agathodaemon/state/v1").as_bytes())
 }
 
+/// Deterministic 32-byte [`HistoryId`] of the daemon-owned History that holds the item sets of
+/// `match_text`. Not derived from a [`ShardId`]: nothing can mount, list or recall it.
+pub fn match_history_id() -> HistoryId {
+    HistoryId(*blake3::hash(b"agathodaemon/match/v1").as_bytes())
+}
+
 /// Deterministic 32-byte [`HistoryId`] of the daemon-owned telemetry History. It is not derived
 /// from a [`ShardId`]: no shard (and so no mount, listing, recall or materialisation) can name it.
 pub fn telemetry_history_id() -> HistoryId {
     HistoryId(*blake3::hash(b"agathodaemon/telemetry/v1").as_bytes())
+}
+
+/// How recall (and `match_text`) find their answer. Both give the same result as scoring every
+/// fact; they differ in how.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecallMode {
+    /// A scan over an in-memory cache of what the scorer needs of each fact. Exact at every size;
+    /// writes nothing to the store. The default.
+    #[default]
+    Scan,
+    /// The library's nearest-match index (`Sketches::nearest_to`) over one execution per fact in
+    /// the store, rescored by the same scorer. Off by default: the library's cold start after a
+    /// restart is too slow, and only the strong hits are guaranteed to be the scan's (see
+    /// `recall.rs`).
+    Library,
 }
 
 /// Default maximum open `Present<Handle>` handles in [`ShardPool`].
@@ -154,7 +186,14 @@ pub const DEFAULT_MAX_OPEN_SHARDS: usize = 32;
 
 /// User-visible property set excluding internal mount/link, derived catalog, and shard-index facts.
 fn user_props() -> PropSet {
-    PropSet::all_but(&[aex::LINK, MOUNT_META_PROP, CATALOG_PROP, SHARD_INDEX_PROP])
+    PropSet::all_but(&[
+        aex::LINK,
+        MOUNT_META_PROP,
+        CATALOG_PROP,
+        SHARD_INDEX_PROP,
+        recall::RECALL_PROD_PROP,
+        OBSERVED_CONTENT_PROP.as_bytes(),
+    ])
 }
 
 fn shard_index_key(shard: &ShardId) -> String {
@@ -267,6 +306,8 @@ struct OwnedRow {
     prop: Vec<u8>,
     time: u64,
     hash: [u8; 32],
+    /// The value is kept (not pruned or never kept).
+    kept: bool,
     value: Option<Vec<u8>>,
 }
 
@@ -305,6 +346,7 @@ fn request_rows(
             prop: row.prop.as_bytes().to_vec(),
             time: row.time,
             hash: row.hash.0,
+            kept: row.state == ValueState::Kept,
             value,
         });
     }
@@ -398,6 +440,27 @@ struct ShardPool {
     /// Open group commits (see [`AexBackend::begin_batch`]); handles touched for writing while
     /// it is above zero begin a batch of their own.
     batch_depth: usize,
+    /// The sketches of the recall index and of `match_text`, beside the Presents (never under a
+    /// digest). Built lazily by the first query of each History.
+    sketches: Sketches,
+    /// What the recall index of each shard still owes.
+    recall: BTreeMap<ShardId, recall::RecallState>,
+    /// How long one recall may spend indexing.
+    recall_budget: std::time::Duration,
+    /// Candidates asked of the index per shard: (at least, per hit wanted).
+    recall_pool: (usize, usize),
+    /// Shards of more facts than this are scanned while the library's index of them is cold.
+    recall_index_limit: usize,
+    /// How recall answers (see [`RecallMode`]).
+    recall_mode: RecallMode,
+    /// The recall caches of the scan, by shard, with their cap and a use counter.
+    scan: BTreeMap<ShardId, scan::ShardScan>,
+    scan_cap: usize,
+    scan_tick: u64,
+    /// Sketches of the items of `match_text`, by namespace, then id: (value hash, sketch).
+    match_cache: BTreeMap<String, std::collections::HashMap<String, ([u8; 32], [i64; 64])>>,
+    /// Per shard: (length when last looked at, time of the last entry that is not an index entry).
+    user_heads: BTreeMap<ShardId, (u64, u64)>,
 }
 
 impl ShardPool {
@@ -413,7 +476,51 @@ impl ShardPool {
             known_shards: BTreeSet::new(),
             aux: BTreeMap::new(),
             batch_depth: 0,
+            sketches: {
+                let mut s = Sketches::new();
+                s.set(recall::RECALL_OP, recall::text_sketch());
+                s
+            },
+            recall: BTreeMap::new(),
+            recall_budget: recall::DEFAULT_INDEX_BUDGET,
+            recall_pool: (recall::POOL_MIN, recall::POOL_PER_HIT),
+            recall_index_limit: recall::DEFAULT_INDEX_LIMIT,
+            recall_mode: RecallMode::Scan,
+            scan: BTreeMap::new(),
+            scan_cap: scan::DEFAULT_CACHE_CAP,
+            scan_tick: 0,
+            match_cache: BTreeMap::new(),
+            user_heads: BTreeMap::new(),
         }
+    }
+
+    /// The time of the last entry of the open `shard` that is not an entry of [`recall::RECALL_OP`]
+    /// (incremental: only entries added since the last look are examined).
+    fn user_head(&mut self, shard: &ShardId) -> u64 {
+        let Some(entry) = self.open.get(shard) else {
+            return 0;
+        };
+        let present = &entry.present;
+        let len = present.len();
+        let (seen_len, seen_head) = self.user_heads.get(shard).copied().unwrap_or((0, 0));
+        let (floor, base) = if len < seen_len { (0, 0) } else { (seen_len, seen_head) };
+        if len == seen_len && len >= seen_len {
+            return seen_head;
+        }
+        let mut t = len;
+        while t > floor {
+            let is_index = matches!(
+                present.trace().origin(t),
+                Ok(Some(o)) if o.op.as_bytes() == recall::RECALL_OP
+            );
+            if !is_index {
+                break;
+            }
+            t -= 1;
+        }
+        let head = if t > floor { t } else { base };
+        self.user_heads.insert(shard.clone(), (len, head));
+        head
     }
 
     fn open_handle(&self, id: HistoryId, label: &str) -> Result<Present<Handle>> {
@@ -1051,6 +1158,8 @@ impl AexBackend {
                 if row.prop == aex::LINK
                     || row.prop == MOUNT_META_PROP
                     || row.prop == SHARD_INDEX_PROP
+                    || row.prop == recall::RECALL_PROD_PROP
+                    || row.prop == OBSERVED_CONTENT_PROP.as_bytes()
                 {
                     return ControlFlow::Continue(());
                 }
@@ -1394,7 +1503,12 @@ impl AexBackend {
                     (shard_history_id(s), kind)
                 })
                 .collect();
-            for which in [AuxHistory::Telemetry, AuxHistory::Apperception, AuxHistory::State] {
+            for which in [
+                AuxHistory::Telemetry,
+                AuxHistory::Apperception,
+                AuxHistory::State,
+                AuxHistory::Match,
+            ] {
                 names.insert(which.id(), which.kind().to_string());
             }
             (names, self.backing.is_homed())
@@ -1476,12 +1590,20 @@ impl AexBackend {
 }
 
 impl ContinuumBackend for AexBackend {
+    /// The time of the last change (in the `library` recall mode, that is not a recall-index entry). Index entries (derivations
+    /// that only record a sketch) are made lazily, in the same History, and must not make a
+    /// mount of this shard look stale or move a pinned time.
     fn head_time(&self, shard: &ShardId) -> Result<u64> {
         let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         let Some(present) = guard.get_existing_mut(shard)? else {
             return Ok(0);
         };
-        Ok(present.len())
+        let len = present.len();
+        // Only the library index adds entries that are not facts.
+        if guard.recall_mode == RecallMode::Scan {
+            return Ok(len);
+        }
+        Ok(guard.user_head(shard))
     }
 
     fn put_in_place(
@@ -1503,8 +1625,52 @@ impl ContinuumBackend for AexBackend {
             }])
             .map_err(|e| map_aex_err("Present::arise_in_place", e))?;
         Self::finish_write(present, sync_on_write)?;
+        if prop_str.as_bytes() != OBSERVED_CONTENT_PROP.as_bytes() {
+            guard.recall_note(shard, key);
+        }
         Self::register_shard_locked(&mut guard, shard, sync_on_write)?;
         Ok(time)
+    }
+
+    /// A note as the derivation of what it is about: the execution of [`notes::NOTE_OP`] with the
+    /// note's key as argument, whose questions are the `observed/<path>` content facts of
+    /// `from`, and whose product is the note itself. Staleness is then the library's: the
+    /// product is stale once any of those facts is not the one it read.
+    fn put_derived(
+        &mut self,
+        shard: &ShardId,
+        key: &str,
+        prop: Prop,
+        value: &[u8],
+        from: &[String],
+    ) -> Result<u64> {
+        if from.is_empty() {
+            return self.put_in_place(shard, key, prop, value);
+        }
+        let sync_on_write = self.config.sync_on_write;
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let present = guard.get_or_open_mut(shard)?;
+        let time = notes::write_derived(present, key, prop.as_str(), value, from)?;
+        Self::finish_write(present, sync_on_write)?;
+        guard.recall_note(shard, key);
+        Self::register_shard_locked(&mut guard, shard, sync_on_write)?;
+        Ok(time)
+    }
+
+    fn stale_notes(&self, shard: &ShardId) -> Result<Vec<StaleNote>> {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(present) = guard.get_existing_mut(shard)? else {
+            return Ok(Vec::new());
+        };
+        notes::stale(present)
+    }
+
+    fn note_sources(&self, shard: &ShardId) -> Result<Vec<String>> {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(present) = guard.get_existing_mut(shard)? else {
+            return Ok(Vec::new());
+        };
+        notes::sources(present)
     }
 
     fn append(&mut self, shard: &ShardId, key: &str, prop: Prop, value: &[u8]) -> Result<u64> {
@@ -1520,6 +1686,7 @@ impl ContinuumBackend for AexBackend {
             }])
             .map_err(|e| map_aex_err("Present::arise", e))?;
         Self::finish_write(present, sync_on_write)?;
+        guard.recall_note(shard, key);
         Self::register_shard_locked(&mut guard, shard, sync_on_write)?;
         Ok(time)
     }
@@ -1546,6 +1713,7 @@ impl ContinuumBackend for AexBackend {
             .eject(&form, &Alone)
             .map_err(|e| map_aex_err("Present::eject", e))?;
         Self::finish_write(present, sync_on_write)?;
+        guard.recall_note(shard, key);
         Ok(time)
     }
 
@@ -1877,50 +2045,22 @@ impl ContinuumBackend for AexBackend {
                 .collect(),
         };
 
-        let query_sketch = compute_minhash_sketch(query);
-        let mut hits = Vec::new();
-        for shard in &candidate_shards {
-            let facts = self.list_prefix(shard, "", usize::MAX)?;
-            for fact in facts {
-                let scored = score_recall_candidate_with_mismatch(
-                    query,
-                    &fact.key,
-                    &fact.prop,
-                    &fact.value,
-                    |doc_text| {
-                        let doc_sketch = compute_minhash_sketch(doc_text);
-                        Distance::Mismatch.between(&query_sketch, &doc_sketch) as u64
-                    },
-                );
-                if let Some((score, snippet)) = scored {
-                    hits.push(RecallHit {
-                        shard: fact.shard,
-                        time: fact.time,
-                        key: fact.key,
-                        prop: fact.prop,
-                        snippet,
-                        score,
-                        blake3_hex: fact.blake3_hex,
-                    });
-                }
-            }
+        let mode = self.pool.lock().unwrap_or_else(|e| e.into_inner()).recall_mode;
+        match mode {
+            RecallMode::Scan => self.recall_cached_scan(query, &candidate_shards, limit),
+            RecallMode::Library => self.recall_with_fallback(query, &candidate_shards, limit),
         }
-
-        hits.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| b.time.cmp(&a.time))
-                .then_with(|| a.key.cmp(&b.key))
-                .then_with(|| a.shard.cmp(&b.shard))
-                .then_with(|| a.prop.cmp(&b.prop))
-        });
-        hits.truncate(limit);
-        Ok(hits)
     }
 }
 
 #[cfg(test)]
 mod homed_tests;
+#[cfg(test)]
+mod recall_tests;
+#[cfg(test)]
+mod notes_tests;
+#[cfg(test)]
+mod scan_tests;
 
 #[cfg(test)]
 mod tests {

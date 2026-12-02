@@ -44,3 +44,6 @@ walkdir = "2.5.1"
 
 [profile.dev.package.blake3]
 opt-level = 3
+
+[profile.dev.package.agd-core]
+opt-level = 3

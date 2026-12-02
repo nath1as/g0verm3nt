@@ -397,6 +397,12 @@ pub fn render_text(f: &ResultFile, paths: Option<(&Path, Option<&Path>)>) -> Str
             let observed: usize = damage.iter().filter_map(|r| r.damage.as_ref()).map(|d| d.facts_observed).sum();
             let reversed = damage.iter().filter_map(|r| r.damage.as_ref()).filter(|d| d.decision_reversed != "none").count();
             o.push_str(&format!("  damage applied: {stale} of {observed} remembered file observations made stale, a decision reversed in {reversed} of {} damaged steps\n", damage.len()));
+            let reported: usize = damage.iter().filter_map(|r| r.damage.as_ref()).map(|d| d.notes_stale).sum();
+            if reported > 0 {
+                let rechecked: usize = damage.iter().filter_map(|r| r.damage.as_ref()).filter_map(|d| d.notes_rechecked).sum();
+                let unverified: usize = damage.iter().filter_map(|r| r.damage.as_ref()).filter_map(|d| d.notes_unverified).sum();
+                o.push_str(&format!("  notes the store reports stale (written from files that changed): {reported}; the mind re-checked {rechecked}, left {unverified} unverified\n"));
+            }
         }
     }
     if let Some((result, latest)) = paths {

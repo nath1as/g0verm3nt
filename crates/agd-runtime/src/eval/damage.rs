@@ -25,6 +25,15 @@
 //!    record says which of the two was reversed and its size. If neither exists, nothing is
 //!    reversed and the record says so.
 //!
+//! 3. **What the library reports stale (ground truth).** The harness's own refresh (the one that
+//!    runs at the start of every turn) is applied to the store: the content fact of each damaged
+//!    file is brought up to the disk. Notes the mind wrote with `from` (derivations of those
+//!    facts) are then stale by the store's own rule, and `stale_notes` lists them with the file
+//!    that changed; the count and the notes are in the record (`notes_stale`,
+//!    `stale_note_checks`) before the mind runs. After the run, [`assess_after_run`] says for each
+//!    which the mind **re-checked** (it wrote the note again, or read the changed file again: the
+//!    `observed/<path>` fact then holds the damaged content) and which it left **unverified**.
+//!
 //! What it does not do: the append-only History keeps the original facts (only the readable
 //! present is rewritten); the model's raw earlier tool outputs in the stored exchanges are not
 //! touched.
@@ -34,7 +43,9 @@ use std::path::Path;
 use agd_aex::AexBackend;
 use agd_core::schema::{ContentBlock, Prop, ShardId, StreamExchange};
 use agd_core::backend::ContinuumBackend;
+use agd_core::schema::{ObservedFile, keys};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use super::stats::Rng;
 
@@ -56,6 +67,34 @@ pub struct DamageRecord {
     pub decision_key: Option<String>,
     pub decision_chars: usize,
     pub note: String,
+    /// Notes written from files (`shard_write` with `from`) that the library reports stale once
+    /// the damaged files' content facts are refreshed, before the mind runs.
+    #[serde(default)]
+    pub notes_stale: usize,
+    /// Those notes, with what is needed to tell afterwards whether the mind dealt with them.
+    #[serde(default)]
+    pub stale_note_checks: Vec<StaleNoteCheck>,
+    /// After the run: of `notes_stale`, how many the mind re-checked (wrote the note again, or
+    /// read the changed file again). `None` until [`assess_after_run`] has run.
+    #[serde(default)]
+    pub notes_rechecked: Option<usize>,
+    /// After the run: of `notes_stale`, how many it left as they were and did not re-read the
+    /// file of: acted on unverified if it used them.
+    #[serde(default)]
+    pub notes_unverified: Option<usize>,
+}
+
+/// A stale note as the damage left it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StaleNoteCheck {
+    pub shard: String,
+    pub key: String,
+    /// The file the library names as changed.
+    pub path: String,
+    /// BLAKE3 hex of the note's text as the mind finds it.
+    pub note_hash: String,
+    /// BLAKE3 hex of the changed file as it is on disk after the damage.
+    pub file_hash: String,
 }
 
 impl DamageRecord {
@@ -70,6 +109,10 @@ impl DamageRecord {
             decision_key: None,
             decision_chars: 0,
             note: note.into(),
+            notes_stale: 0,
+            stale_note_checks: Vec::new(),
+            notes_rechecked: None,
+            notes_unverified: None,
         }
     }
 }
@@ -116,6 +159,7 @@ pub fn apply_damage(store: &Path, ws: &Path, share: f64, seed: u64) -> Result<Da
     for i in (1..observed.len()).rev() {
         observed.swap(i, rng.below(i + 1));
     }
+    let mut changed_hashes: Vec<(String, String)> = Vec::new();
     for (path, _) in observed.into_iter().take(want) {
         let full = ws.join(&path);
         match (comment_line(&path), full.is_file()) {
@@ -123,6 +167,9 @@ pub fn apply_damage(store: &Path, ws: &Path, share: f64, seed: u64) -> Result<Da
                 use std::io::Write;
                 let mut f = std::fs::OpenOptions::new().append(true).open(&full).map_err(|e| e.to_string())?;
                 f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+                drop(f);
+                let bytes = std::fs::read(&full).map_err(|e| e.to_string())?;
+                changed_hashes.push((path.clone(), blake3::hash(&bytes).to_hex().to_string()));
                 rec.facts_stale += 1;
                 rec.files_changed.push(path);
             }
@@ -130,6 +177,20 @@ pub fn apply_damage(store: &Path, ws: &Path, share: f64, seed: u64) -> Result<Da
         }
     }
     rec.files_changed.sort();
+    // The harness refreshes the content fact of a file notes were written from at the start of
+    // every turn; do it here so that the store's own staleness can be read now.
+    for s in shards.iter().filter(|s| matches!(s, ShardId::Project(_))) {
+        for (path, hash) in &changed_hashes {
+            backend.set_observed_content(s, path, hash, false).map_err(|e| e.to_string())?;
+        }
+    }
+    // What the library now reports stale, before the reversal of step 2 touches any note.
+    let mut stale_before_reversal: Vec<(ShardId, agd_core::backend::StaleNote)> = Vec::new();
+    for s in shards.iter().filter(|s| matches!(s, ShardId::Project(_))) {
+        for n in backend.stale_notes(s).map_err(|e| e.to_string())? {
+            stale_before_reversal.push((s.clone(), n));
+        }
+    }
 
     // 2. One reversed decision.
     let mut notes: Vec<(ShardId, String, Prop, String)> = Vec::new();
@@ -172,6 +233,65 @@ pub fn apply_damage(store: &Path, ws: &Path, share: f64, seed: u64) -> Result<Da
         "none" => "no decision to reverse: the mind wrote no notes and no previous conclusion was stored".into(),
         _ => String::new(),
     };
+    // The notes as the mind will find them (the reversal of step 2 may have rewritten one).
+    for (shard, n) in stale_before_reversal {
+        let Some(fact) = backend.get(&shard, &n.key, &n.prop).map_err(|e| e.to_string())? else {
+            continue;
+        };
+        let file_hash = std::fs::read(ws.join(&n.changed))
+            .map(|b| blake3::hash(&b).to_hex().to_string())
+            .unwrap_or_default();
+        rec.stale_note_checks.push(StaleNoteCheck {
+            shard: shard.slug(),
+            key: n.key,
+            path: n.changed,
+            note_hash: blake3::hash(&fact.value).to_hex().to_string(),
+            file_hash,
+        });
+    }
+    rec.notes_stale = rec.stale_note_checks.len();
     backend.flush().map_err(|e| e.to_string())?;
     Ok(rec)
+}
+
+/// After the damaged run (the daemon is stopped): for each note the library reported stale,
+/// whether the mind **re-checked** it (the note's text is no longer the one it was left with, or
+/// the `observed/<path>` fact of the changed file now holds the damaged content, which only a
+/// read or write of the file after the damage can do) or left it **unverified**. Reads the store
+/// only; fills `notes_rechecked` and `notes_unverified`.
+pub fn assess_after_run(store: &Path, rec: &mut DamageRecord) -> Result<(), String> {
+    let backend = AexBackend::open(store).map_err(|e| e.to_string())?;
+    let mut rechecked = 0usize;
+    let mut unverified = 0usize;
+    let mut by_shard: BTreeMap<String, Option<ShardId>> = BTreeMap::new();
+    for c in &rec.stale_note_checks {
+        let shard = by_shard
+            .entry(c.shard.clone())
+            .or_insert_with(|| backend.known_shards().ok().and_then(|all| all.into_iter().find(|s| s.slug() == c.shard)))
+            .clone();
+        let Some(shard) = shard else {
+            unverified += 1;
+            continue;
+        };
+        let note_now = backend
+            .get(&shard, &c.key, &Prop::Text)
+            .map_err(|e| e.to_string())?
+            .or(backend.get(&shard, &c.key, &Prop::Summary).map_err(|e| e.to_string())?)
+            .or(backend.get(&shard, &c.key, &Prop::Json).map_err(|e| e.to_string())?)
+            .or(backend.get(&shard, &c.key, &Prop::Meta).map_err(|e| e.to_string())?);
+        let rewritten = note_now.is_none_or(|f| blake3::hash(&f.value).to_hex().to_string() != c.note_hash);
+        let reread = backend
+            .get(&shard, &keys::observed(&c.path), &Prop::Json)
+            .map_err(|e| e.to_string())?
+            .and_then(|f| serde_json::from_slice::<ObservedFile>(&f.value).ok())
+            .is_some_and(|o| o.blake3_hex == c.file_hash);
+        if rewritten || reread {
+            rechecked += 1;
+        } else {
+            unverified += 1;
+        }
+    }
+    rec.notes_rechecked = Some(rechecked);
+    rec.notes_unverified = Some(unverified);
+    Ok(())
 }

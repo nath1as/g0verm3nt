@@ -363,3 +363,66 @@ async fn saved_list_prices_price_the_first_turn_and_the_report_names_their_sourc
     drop(client);
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_written_from_a_file_that_changed_is_counted_in_the_context_report() {
+    use agd_aex::AexBackend;
+    use agd_core::backend::ContinuumBackend;
+    use agd_core::schema::{Prop, ShardId};
+
+    let env = Env::new();
+    std::fs::write(env.ws.join("notes.txt"), "alpha\nbeta\n").unwrap();
+    let transport = Arc::new(MockTransport::new());
+    transport.push_sse_chunks(sse_tool("t1", "fs_read", json!({"path": "notes.txt"})));
+    transport.push_sse_chunks(sse_text("read it"));
+    let daemon = DaemonHost::start(env.config(EffectorMode::Local, transport)).await.unwrap();
+    let (mut client, _) = env.client().await;
+    run_turn(&mut client, "read notes.txt please", "read it").await;
+    let Response::ContextReport { stale_notes, .. } = context(&mut client).await else {
+        panic!("context report")
+    };
+    assert_eq!(stale_notes, 0);
+    drop(client);
+    daemon.shutdown().await.unwrap();
+
+    // Between two runs: a note written from the file the mind read (as `shard_write` with
+    // `from` does), in the memory that is mounted.
+    {
+        let mut b = AexBackend::open(&env.store).unwrap();
+        let project = b
+            .known_shards()
+            .unwrap()
+            .into_iter()
+            .find(|s| matches!(s, ShardId::Project(_)))
+            .expect("the read observed the file in a project shard");
+        b.put_derived(&project, "notes/n", Prop::Text, b"notes.txt holds two words", &["notes.txt".to_string()])
+            .unwrap();
+        if b.mounts(&ShardId::Continuum).unwrap().iter().all(|m| m.target != project) {
+            let head = b.head_time(&project).unwrap();
+            b.mount(&ShardId::Continuum, "project", &project, head, true).unwrap();
+        }
+        assert!(b.stale_notes(&project).unwrap().is_empty());
+        b.flush().unwrap();
+    }
+    // A touch changes nothing; a change of content does. The daemon's refresh at the start of a
+    // turn (the disk is outside the store) is what lets the store see it.
+    std::fs::write(env.ws.join("notes.txt"), "alpha\nbeta\n").unwrap();
+    let transport = Arc::new(MockTransport::new());
+    transport.push_sse_chunks(sse_text("touched"));
+    transport.push_sse_chunks(sse_text("changed"));
+    let daemon = DaemonHost::start(env.config(EffectorMode::Local, transport)).await.unwrap();
+    let (mut client, _) = env.client().await;
+    run_turn(&mut client, "anything", "touched").await;
+    let Response::ContextReport { stale_notes, .. } = context(&mut client).await else {
+        panic!("context report")
+    };
+    assert_eq!(stale_notes, 0, "an mtime-only change leaves the note current");
+    std::fs::write(env.ws.join("notes.txt"), "alpha\ngamma\n").unwrap();
+    run_turn(&mut client, "and again", "changed").await;
+    let Response::ContextReport { stale_notes, .. } = context(&mut client).await else {
+        panic!("context report")
+    };
+    assert_eq!(stale_notes, 1);
+    drop(client);
+    daemon.shutdown().await.unwrap();
+}

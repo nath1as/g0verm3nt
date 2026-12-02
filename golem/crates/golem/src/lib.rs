@@ -3417,6 +3417,7 @@ mod tests {
                     untrusted_sources: 0,
                     estimated: false,
                     split_estimated: true,
+                    stale_notes: 0,
                 },
             ),
         ])

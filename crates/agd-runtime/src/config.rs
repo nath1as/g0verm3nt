@@ -304,6 +304,29 @@ pub struct AgdConfig {
     /// Where the mind's store lives: a local directory (default) or a bucket (`[store]`).
     #[serde(default)]
     pub store: StoreSettings,
+    /// How `shard_recall` and `match_text` find their answer (`[recall]`).
+    #[serde(default)]
+    pub recall: RecallSettings,
+}
+
+/// `[recall]` in `config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RecallSettings {
+    /// `"scan"` (default): a scan over an in-memory cache of what the scorer needs of each fact;
+    /// exact at every size and writes nothing to the store. `"library"`: the library's
+    /// nearest-match index; faster per query on a warm small shard, but its cold start after a
+    /// restart is slow above a few hundred facts and the weak tail of the results may differ.
+    pub index: RecallIndex,
+}
+
+/// The values of `[recall] index`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallIndex {
+    #[default]
+    Scan,
+    Library,
 }
 
 /// Where the store's truth lives.
@@ -484,6 +507,7 @@ impl Default for AgdConfig {
             telemetry: TelemetrySettings::default(),
             apperception: ApperceptionSettings::default(),
             store: StoreSettings::default(),
+            recall: RecallSettings::default(),
         }
     }
 }
@@ -1636,5 +1660,20 @@ mod store_settings_tests {
         let bad = AgdConfig::from_toml_str("[store]\nhome = \"s3\"\n").unwrap();
         assert!(bad.store.s3_settings().is_err());
         assert!(bad.store.cache_dir_required().is_err());
+    }
+
+    #[test]
+    fn recall_index_defaults_to_scan_and_takes_library() {
+        assert_eq!(AgdConfig::default().recall.index, RecallIndex::Scan);
+        assert_eq!(AgdConfig::from_toml_str("").unwrap().recall.index, RecallIndex::Scan);
+        assert_eq!(
+            AgdConfig::from_toml_str("[recall]\nindex = \"library\"\n").unwrap().recall.index,
+            RecallIndex::Library
+        );
+        assert_eq!(
+            AgdConfig::from_toml_str("[recall]\nindex = \"scan\"\n").unwrap().recall.index,
+            RecallIndex::Scan
+        );
+        assert!(AgdConfig::from_toml_str("[recall]\nindex = \"fast\"\n").is_err());
     }
 }

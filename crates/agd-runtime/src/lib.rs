@@ -37,3 +37,6 @@ pub mod telemetry;
 pub mod tools;
 pub mod vault;
 pub mod worktree;
+
+#[cfg(test)]
+mod stale_notes_tests;

@@ -579,7 +579,44 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
 
         let mode_norm = parsed.mode.trim().to_ascii_lowercase();
         let mut backend = self.backend.clone();
+        let from: Vec<String> = parsed
+            .from
+            .iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        let derived_from = if from.is_empty() {
+            None
+        } else {
+            if mode_norm != "in_place" {
+                return Ok(RawToolOutput::err(
+                    "shard_write with 'from' needs mode 'in_place'",
+                ));
+            }
+            let Some(suite) = self.builtin_tools.as_ref() else {
+                return Ok(RawToolOutput::err("shard_write 'from' is not available here"));
+            };
+            match suite.ensure_note_sources(&from).await {
+                Ok((project, rels)) => {
+                    if target_shard != project {
+                        return Ok(RawToolOutput::err(format!(
+                            "shard_write with 'from' must write to this workspace's project shard '{}' (the files' observed facts live there)",
+                            project.slug()
+                        )));
+                    }
+                    Some(rels)
+                }
+                Err(msg) => return Ok(RawToolOutput::err(msg)),
+            }
+        };
         let time = match mode_norm.as_str() {
+            "in_place" if derived_from.is_some() => backend.put_derived(
+                &target_shard,
+                key_raw,
+                prop.clone(),
+                parsed.content.as_bytes(),
+                derived_from.as_deref().unwrap_or(&[]),
+            )?,
             "in_place" => backend.put_in_place(
                 &target_shard,
                 key_raw,
@@ -1640,7 +1677,8 @@ fn shard_write_def() -> ToolDef {
                 "key": { "type": "string" },
                 "content": { "type": "string" },
                 "prop": { "type": "string", "enum": ["text", "summary", "json", "meta"], "default": "text" },
-                "mode": { "type": "string", "enum": ["in_place", "append"], "default": "in_place" }
+                "mode": { "type": "string", "enum": ["in_place", "append"], "default": "in_place" },
+                "from": { "type": "array", "items": { "type": "string" }, "description": "files this note is about; the note is flagged when they change" }
             },
             "required": ["shard", "key", "content"]
         }),
@@ -1776,6 +1814,8 @@ struct ShardWriteArgs {
     prop: String,
     #[serde(default = "default_mode_in_place")]
     mode: String,
+    #[serde(default)]
+    from: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]

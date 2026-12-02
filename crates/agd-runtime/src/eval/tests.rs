@@ -529,6 +529,77 @@ fn damage_changes_a_stated_share_of_the_remembered_files_and_reverses_a_remember
 }
 
 #[test]
+fn the_damaged_arm_records_what_the_store_reports_stale_and_what_the_mind_rechecked() {
+    use agd_core::backend::OBSERVED_CONTENT_PROP;
+    let files = [("a.py", "x = 1\n"), ("b.py", "y = 2\n"), ("c.rs", "fn c() {}\n"), ("d.txt", "data\n")];
+    let hash = |t: &str| blake3::hash(t.as_bytes()).to_hex().to_string();
+    let project = ShardId::Project("p".into());
+    let setup = |dir: &Path| -> (std::path::PathBuf, std::path::PathBuf) {
+        let (store, ws) = (dir.join("store"), dir.join("ws"));
+        for (n, t) in files {
+            write(&ws.join(n), t);
+        }
+        let mut b = AexBackend::open(&store).unwrap();
+        for (n, t) in files {
+            let o = agd_core::schema::ObservedFile { relpath: n.into(), blake3_hex: hash(t), mtime_ns: 1, size: t.len() as u64, slice: None };
+            b.put_in_place(&project, &keys::observed(n), Prop::Json, &serde_json::to_vec(&o).unwrap()).unwrap();
+            b.put_in_place(&project, &keys::observed(n), Prop::Custom(OBSERVED_CONTENT_PROP.into()), hash(t).as_bytes()).unwrap();
+        }
+        for (key, from) in [("notes/a", "a.py"), ("notes/c", "c.rs"), ("notes/d", "d.txt")] {
+            b.put_derived(&project, key, Prop::Text, format!("about {from}").as_bytes(), &[from.to_string()]).unwrap();
+        }
+        b.put_in_place(&project, "notes/plain", Prop::Text, b"about nothing in particular").unwrap();
+        b.flush().unwrap();
+        (store, ws)
+    };
+
+    // Damage with share 1: a.py, b.py and c.rs change on disk (d.txt cannot take a harmless line).
+    // The store then reports the notes written from a.py and c.rs stale, and not the other two.
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ws) = setup(dir.path());
+    let mut rec = super::damage::apply_damage(&store, &ws, 1.0, 7).unwrap();
+    assert_eq!(rec.facts_stale, 3);
+    assert_eq!(rec.notes_stale, 2);
+    let mut keys_stale: Vec<(String, String)> = rec.stale_note_checks.iter().map(|c| (c.key.clone(), c.path.clone())).collect();
+    keys_stale.sort();
+    assert_eq!(keys_stale, vec![("notes/a".to_string(), "a.py".to_string()), ("notes/c".to_string(), "c.rs".to_string())]);
+    assert_eq!((rec.notes_rechecked, rec.notes_unverified), (None, None), "not assessed before the run");
+    {
+        let b = AexBackend::open(&store).unwrap();
+        let mut now: Vec<String> = b.stale_notes(&project).unwrap().into_iter().map(|n| n.key).collect();
+        now.sort();
+        assert_eq!(now, vec!["notes/a", "notes/c"], "the reversal, which may rewrite one note, comes after the reading");
+    }
+
+    // The mind did nothing about them: both are acted on unverified.
+    let mut idle = rec.clone();
+    super::damage::assess_after_run(&store, &mut idle).unwrap();
+    assert_eq!((idle.notes_rechecked, idle.notes_unverified), (Some(0), Some(2)));
+
+    // It wrote notes/a again, and read c.rs again (the observed fact now holds the damaged hash).
+    {
+        let mut b = AexBackend::open(&store).unwrap();
+        b.put_in_place(&project, "notes/a", Prop::Text, b"a.py, checked again").unwrap();
+        let damaged = std::fs::read_to_string(ws.join("c.rs")).unwrap();
+        let o = agd_core::schema::ObservedFile { relpath: "c.rs".into(), blake3_hex: hash(&damaged), mtime_ns: 2, size: damaged.len() as u64, slice: None };
+        b.put_in_place(&project, &keys::observed("c.rs"), Prop::Json, &serde_json::to_vec(&o).unwrap()).unwrap();
+        b.flush().unwrap();
+    }
+    super::damage::assess_after_run(&store, &mut rec).unwrap();
+    assert_eq!((rec.notes_rechecked, rec.notes_unverified), (Some(2), Some(0)));
+    // The record round-trips with the new fields (and an old record without them reads).
+    let json = serde_json::to_string(&rec).unwrap();
+    let back: super::damage::DamageRecord = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, rec);
+    let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+    for f in ["notes_stale", "stale_note_checks", "notes_rechecked", "notes_unverified"] {
+        old.as_object_mut().unwrap().remove(f);
+    }
+    let old: super::damage::DamageRecord = serde_json::from_value(old).unwrap();
+    assert_eq!((old.notes_stale, old.notes_rechecked), (0, None));
+}
+
+#[test]
 fn without_notes_the_previous_conclusion_is_reversed_and_without_either_nothing_is() {
     let dir = tempfile::tempdir().unwrap();
     let (store, ws) = (dir.path().join("store"), dir.path().join("ws"));

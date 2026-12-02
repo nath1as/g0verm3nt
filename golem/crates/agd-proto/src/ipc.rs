@@ -510,6 +510,11 @@ pub enum Response {
         /// the wire when true (an old daemon's answer reads as true).
         #[serde(default = "split_estimated_default", skip_serializing_if = "is_true")]
         split_estimated: bool,
+        /// Notes in the mounted memory that were written from files and whose files have
+        /// changed since, by the store's own staleness (they carry a "may be out of date" mark
+        /// in the context). Absent on the wire when 0 (and from an old daemon).
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        stale_notes: u32,
     },
     /// Answer to [`Request::AgathoReport`].
     AgathoReport {
@@ -667,4 +672,8 @@ fn split_estimated_default() -> bool {
 
 fn is_true(b: &bool) -> bool {
     *b
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }

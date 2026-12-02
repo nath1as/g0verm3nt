@@ -58,9 +58,15 @@ pub fn open_backend(
     vault_key_present: bool,
 ) -> Result<OpenedStore, StoreOpenError> {
     let homed = cfg.store.is_homed() || home_override.is_some();
+    let recall_mode = match cfg.recall.index {
+        crate::config::RecallIndex::Scan => agd_aex::RecallMode::Scan,
+        crate::config::RecallIndex::Library => agd_aex::RecallMode::Library,
+    };
     if !homed {
+        let backend = AexBackend::open(store_dir)?;
+        backend.set_recall_mode(recall_mode);
         return Ok(OpenedStore {
-            backend: AexBackend::open(store_dir)?,
+            backend,
             homed: false,
             secrets: Vec::new(),
         });
@@ -87,6 +93,7 @@ pub fn open_backend(
         cfg.store.homed_options(),
         AexConfig::default(),
     )?;
+    backend.set_recall_mode(recall_mode);
     Ok(OpenedStore { backend, homed: true, secrets })
 }
 

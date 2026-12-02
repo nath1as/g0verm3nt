@@ -1068,9 +1068,10 @@ async fn run_context(args: ContextArgs) -> Result<()> {
             untrusted_sources,
             estimated,
             split_estimated,
+            stale_notes,
         } => {
             if args.json {
-                let value = serde_json::json!({
+                let mut value = serde_json::json!({
                     "budget_tokens": budget_tokens,
                     "used_tokens": used_tokens,
                     "parts": parts,
@@ -1080,6 +1081,9 @@ async fn run_context(args: ContextArgs) -> Result<()> {
                     "estimated": estimated,
                     "split_estimated": split_estimated,
                 });
+                if stale_notes > 0 {
+                    value["stale_notes"] = stale_notes.into();
+                }
                 println!("{}", serde_json::to_string_pretty(&value)?);
             } else {
                 print!(

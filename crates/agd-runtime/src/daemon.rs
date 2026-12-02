@@ -1201,6 +1201,21 @@ impl DaemonControlHandler {
                     .iter()
                     .filter(|m| matches!(m.target, ShardId::External(_)))
                     .count();
+                // Notes written from files that changed since, among the memory that is mounted.
+                let mut stale_notes = 0usize;
+                for m in self
+                    .backend
+                    .mounts(&ShardId::Continuum)
+                    .map_err(|e| ("backend_error".into(), e.to_string()))?
+                {
+                    if !matches!(m.target, ShardId::External(_)) {
+                        stale_notes += self
+                            .backend
+                            .stale_notes(&m.target)
+                            .map(|n| n.len())
+                            .unwrap_or(0);
+                    }
+                }
                 Ok(IpcResponse::ContextReport {
                     budget_tokens: snap.budget_tokens,
                     used_tokens: snap.used_tokens,
@@ -1220,6 +1235,7 @@ impl DaemonControlHandler {
                     untrusted_sources: u32::try_from(untrusted_sources).unwrap_or(u32::MAX),
                     estimated: snap.estimated,
                     split_estimated: snap.split_estimated,
+                    stale_notes: u32::try_from(stale_notes).unwrap_or(u32::MAX),
                 })
             }
             IpcRequest::AgathoReport { window } => Ok(IpcResponse::AgathoReport {
@@ -2793,6 +2809,9 @@ async fn execute_queued_turn(
 
     let drift_notices =
         scan_external_drift_notices(res.builtin_suite.effector().as_ref(), &res.diff_tracker).await;
+    // The disk is outside the store: bring the content facts of the files that notes were
+    // written from up to date, so that the store's own staleness sees an external change.
+    res.builtin_suite.refresh_note_sources().await;
     let mut pre_turn_parts = Vec::new();
     if let Some(drift) = drift_notices {
         pre_turn_parts.push(drift);

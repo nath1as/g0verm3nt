@@ -39,6 +39,8 @@ So the reason for not launching hosting (`docs/INFRASTRUCTURE.md` section 0: "di
 | Golem's undo journal | **Keep for now** | Technically a History of file versions fits | The library is large to link into golem and has **no licence file yet**; the owner must choose one before golem could ship it |
 | Sync | **Available** | `cnt-sync` / `cnt-sync-net`: a checked read-only copy of a History on another machine, resumable; one writer per History; remote work (`ask_tcp`) | — |
 
+**Outcome of adopting the index (2026-12-02):** tried, measured, and set aside for now. The library index starts far worse than linearly (`docs/aexistence-findings.md` item 10) and its neighbours differ from our exact scorer's results. Recall and matching use our own feature cache with an exact scan; the library path stays behind a switch.
+
 ## 3. Order of adoption
 
 1. **`agd-aex` on the homed store, and the small clean-ups** (delete `retry_transient_lock`, group commit, usage, export): unblocks hosting.

@@ -24,7 +24,7 @@ use agd_proto::{SubmitQueueMode, TurnEventKind};
 use serde::{Deserialize, Serialize};
 
 use super::armb::{MAX_OVERFLOW_RETRIES, PlainConfig, PlainLoop, PlainOutcome, TOOL_OUTPUT_CAP_CHARS};
-use super::damage::{DamageRecord, apply_damage};
+use super::damage::{DamageRecord, apply_damage, assess_after_run};
 use super::iso::{APPROVAL_TIMEOUT, RunDir};
 use super::task::{CheckEnv, Task, materialize, run_check};
 use crate::bench::LINEAR_COMPACTION_RATIO_PCT;
@@ -597,6 +597,12 @@ pub async fn run_arm_a(
             damage = Some(apply_damage(&rd.store, &rd.workspace, env.damage_share, env.seed ^ ((repeat as u64) << 8) ^ i as u64).unwrap_or_else(|e| DamageRecord::none(env.damage_share, &format!("damage failed: {e}"))));
         }
         let mut rec = a_step_after_damage(env, &rd, task, &settings, repeat, step, spend, damage.is_some()).await;
+        if let Some(d) = damage.as_mut()
+            && d.notes_stale > 0
+            && let Err(e) = assess_after_run(&rd.store, d)
+        {
+            d.note = format!("{} stale notes could not be assessed after the run: {e}", d.notes_stale);
+        }
         rec.damage = damage;
         out.push(rec);
     }

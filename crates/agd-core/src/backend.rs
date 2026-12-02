@@ -4,7 +4,7 @@
 //! while [`InMemoryBackend`] allows full testing of `agd-core`, `agd-providers`, and
 //! `agd-runtime` independently of `aexistence`.
 
-use crate::schema::{CoreError, Prop, Result, ShardId};
+use crate::schema::{CoreError, Prop, Result, ShardId, keys};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -34,6 +34,26 @@ pub enum FactStanding {
     Given,
     Current,
     Stale,
+}
+
+/// Property of the hidden fact at `observed/<path>` that holds only a file's content hash (the
+/// BLAKE3 hex, or [`CONTENT_ABSENT`] when the file is gone). Unlike the `observed/<path>` JSON
+/// fact it carries no mtime, so it changes when the content changes and not when the file is only
+/// touched. Backends keep it out of listings and recall.
+pub const OBSERVED_CONTENT_PROP: &str = "agd/content";
+
+/// Value of the content fact of a file that no longer exists.
+pub const CONTENT_ABSENT: &str = "absent";
+
+/// A note written with `from` whose files have changed since: what `stale_notes` reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleNote {
+    pub key: String,
+    pub prop: Prop,
+    /// The first file (relative path) whose content fact is not the one the note was written
+    /// against. The library's `why_not_open` names one place; after that file is dealt with the
+    /// next one shows.
+    pub changed: String,
 }
 
 /// A ranked cross-shard / cross-epoch recall match returned by [`ContinuumBackend::recall_similar`].
@@ -131,60 +151,102 @@ fn format_utf8_snippet(text: &str) -> String {
     }
 }
 
-/// Deterministically score a candidate fact using hybrid exact/key, token-coverage, and
-/// 64-component MinHash similarity, letting callers supply a custom MinHash mismatch counter
-/// (such as `aexistence`'s `Distance::Mismatch`).
-pub fn score_recall_candidate_with_mismatch(
-    query: &str,
-    key: &str,
-    _prop: &Prop,
-    value: &[u8],
-    mismatch_count: impl FnOnce(&str) -> u64,
-) -> Option<(u64, String)> {
-    let q_trimmed = query.trim();
-    if q_trimmed.is_empty() {
-        return None;
-    }
-    let q_lower = q_trimmed.to_lowercase();
+/// A recall query, prepared once for scoring many facts.
+#[derive(Debug, Clone)]
+pub struct RecallQuery {
+    q_lower: String,
+    tokens: Vec<String>,
+}
 
+impl RecallQuery {
+    /// `None` for a blank query (nothing matches it).
+    pub fn new(query: &str) -> Option<Self> {
+        let q_trimmed = query.trim();
+        if q_trimmed.is_empty() {
+            return None;
+        }
+        let q_lower = q_trimmed.to_lowercase();
+        let tokens = tokenize_words_sorted(&q_lower);
+        Some(Self { q_lower, tokens })
+    }
+}
+
+/// What the lexical scorer needs of one fact, computed once from its key and value: lowercased
+/// text, the snippet, and the sorted words of key and text. The MinHash sketch of the fact (for
+/// the sketch part of the score) is kept beside it by the caller.
+#[derive(Debug, Clone)]
+pub struct RecallDoc {
+    val_lower: String,
+    snippet: String,
+    is_binary: bool,
+    /// Sorted, deduplicated words of the key and (unless binary) the text.
+    words: Vec<String>,
+}
+
+impl RecallDoc {
+    pub fn new(key: &str, value: &[u8]) -> Self {
+        let key_lower = key.to_lowercase();
+        let (val_lower, snippet, is_binary) = match std::str::from_utf8(value) {
+            Ok(text) => (text.to_lowercase(), format_utf8_snippet(text), false),
+            Err(_) => (String::new(), format!("<binary {} bytes>", value.len()), true),
+        };
+        let words = if is_binary {
+            tokenize_words_sorted(&key_lower)
+        } else {
+            tokenize_words_sorted(&format!("{key_lower} {val_lower}"))
+        };
+        Self {
+            val_lower,
+            snippet,
+            is_binary,
+            words,
+        }
+    }
+
+    /// An estimate of the bytes this holds (heap and inline).
+    pub fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.val_lower.len()
+            + self.snippet.len()
+            + self
+                .words
+                .iter()
+                .map(|w| w.len() + std::mem::size_of::<String>())
+                .sum::<usize>()
+    }
+}
+
+/// Deterministically score a prepared fact: hybrid exact/key, token-coverage and MinHash
+/// similarity. `mismatch_count` gives the number of the 64 sketch components in which the query
+/// and the fact's sketch differ; it is called only when the score needs it. This is the one
+/// scorer: the unprepared entry points below build the same parts and call it.
+pub fn score_recall_prepared(
+    q: &RecallQuery,
+    key: &str,
+    doc: &RecallDoc,
+    mismatch_count: impl FnOnce() -> u64,
+) -> Option<(u64, String)> {
+    let q_lower = q.q_lower.as_str();
     for noise_prefix in ["receipts/", "mounts/", "harness/"] {
         let prefix_word = noise_prefix.trim_end_matches('/');
         if key.starts_with(noise_prefix) && !q_lower.contains(prefix_word) {
             return None;
         }
     }
-
-    let query_tokens = tokenize_words_sorted(&q_lower);
+    let query_tokens = &q.tokens;
     let key_lower = key.to_lowercase();
-
-    let (val_lower, snippet, sketch_input, is_binary) = match std::str::from_utf8(value) {
-        Ok(text) => (
-            text.to_lowercase(),
-            format_utf8_snippet(text),
-            if text.trim().is_empty() {
-                key.to_string()
-            } else {
-                text.to_string()
-            },
-            false,
-        ),
-        Err(_) => (
-            String::new(),
-            format!("<binary {} bytes>", value.len()),
-            key.to_string(),
-            true,
-        ),
-    };
+    let is_binary = doc.is_binary;
+    let val_lower = doc.val_lower.as_str();
 
     let exact_bonus: u64 = if key_lower == q_lower
         || (!is_binary
             && (val_lower == q_lower
-                || (val_lower.contains(&q_lower) && key_lower.contains(&q_lower))))
+                || (val_lower.contains(q_lower) && key_lower.contains(q_lower))))
     {
         4000
-    } else if !is_binary && val_lower.contains(&q_lower) {
+    } else if !is_binary && val_lower.contains(q_lower) {
         3200
-    } else if key_lower.contains(&q_lower) {
+    } else if key_lower.contains(q_lower) {
         2800
     } else if !query_tokens.is_empty() {
         let key_hits = query_tokens
@@ -196,25 +258,27 @@ pub fn score_recall_candidate_with_mismatch(
         0
     };
 
-    let combined_lower = if is_binary {
-        key_lower.clone()
-    } else {
-        format!("{key_lower} {val_lower}")
-    };
-    let combined_words = tokenize_words_sorted(&combined_lower);
-
     let token_score: u64 = if query_tokens.is_empty() {
-        if combined_lower.contains(&q_lower) {
+        let combined_lower = if is_binary {
+            key_lower.clone()
+        } else {
+            format!("{key_lower} {val_lower}")
+        };
+        if combined_lower.contains(q_lower) {
             4000
         } else {
             0
         }
     } else {
         let mut credits = 0u64;
-        for tok in &query_tokens {
-            if combined_words.binary_search(tok).is_ok() {
+        for tok in query_tokens {
+            if doc.words.binary_search(tok).is_ok() {
                 credits += 2;
-            } else if tok.chars().count() >= 3 && combined_lower.contains(tok.as_str()) {
+            } else if tok.chars().count() >= 3
+                // The tokens hold no space, so a substring of the joined text lies in one part.
+                && (key_lower.contains(tok.as_str())
+                    || (!is_binary && val_lower.contains(tok.as_str())))
+            {
                 credits += 1;
             }
         }
@@ -225,7 +289,7 @@ pub fn score_recall_candidate_with_mismatch(
         return None;
     }
 
-    let mismatch = mismatch_count(&sketch_input).min(RECALL_MINHASH_DIM as u64);
+    let mismatch = mismatch_count().min(RECALL_MINHASH_DIM as u64);
     let agreement = (RECALL_MINHASH_DIM as u64).saturating_sub(mismatch);
     let minhash_score = (agreement * 2000) / (RECALL_MINHASH_DIM as u64);
 
@@ -238,7 +302,30 @@ pub fn score_recall_candidate_with_mismatch(
         return None;
     }
 
-    Some((total, snippet))
+    Some((total, doc.snippet.clone()))
+}
+
+/// The text a fact is sketched by: its text when it is non-blank UTF-8, else its key.
+pub fn recall_sketch_input(key: &str, value: &[u8]) -> String {
+    match std::str::from_utf8(value) {
+        Ok(text) if !text.trim().is_empty() => text.to_string(),
+        _ => key.to_string(),
+    }
+}
+
+/// Deterministically score a candidate fact using hybrid exact/key, token-coverage, and
+/// 64-component MinHash shingle similarity, letting callers supply a custom MinHash mismatch counter
+/// (such as `aexistence`'s `Distance::Mismatch`).
+pub fn score_recall_candidate_with_mismatch(
+    query: &str,
+    key: &str,
+    _prop: &Prop,
+    value: &[u8],
+    mismatch_count: impl FnOnce(&str) -> u64,
+) -> Option<(u64, String)> {
+    let q = RecallQuery::new(query)?;
+    let doc = RecallDoc::new(key, value);
+    score_recall_prepared(&q, key, &doc, || mismatch_count(&recall_sketch_input(key, value)))
 }
 
 /// Deterministically score a candidate fact and render its snippet preview using
@@ -314,6 +401,55 @@ pub trait ContinuumBackend {
     /// List all active mounts on `parent`.
     fn mounts(&self, parent: &ShardId) -> Result<Vec<MountRecord>>;
 
+    /// Writes a note that was derived from the files named in `from` (paths relative to the
+    /// workspace, whose `observed/<path>` content facts it witnesses): it is flagged by
+    /// [`Self::stale_notes`] once any of them changes. Without a backend that tracks
+    /// derivations this is a plain in-place write and nothing is ever stale.
+    fn put_derived(
+        &mut self,
+        shard: &ShardId,
+        key: &str,
+        prop: Prop,
+        value: &[u8],
+        from: &[String],
+    ) -> Result<u64> {
+        let _ = from;
+        self.put_in_place(shard, key, prop, value)
+    }
+
+    /// Notes of `shard` written with `from` whose files have changed since, each with the first
+    /// changed file. Reads hashes, not values.
+    fn stale_notes(&self, _shard: &ShardId) -> Result<Vec<StaleNote>> {
+        Ok(Vec::new())
+    }
+
+    /// The files (relative paths) that the notes of `shard` currently standing were derived from.
+    fn note_sources(&self, _shard: &ShardId) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// Sets the content fact of `path` in `shard` to `value` (a hash, or [`CONTENT_ABSENT`]) when
+    /// it differs from what is there, or when `create` and there is none. Returns whether it
+    /// wrote. Notes derived from the file become stale by the library's rule when it changes.
+    fn set_observed_content(
+        &mut self,
+        shard: &ShardId,
+        path: &str,
+        value: &str,
+        create: bool,
+    ) -> Result<bool> {
+        let key = keys::observed(path);
+        let prop = Prop::Custom(OBSERVED_CONTENT_PROP.to_string());
+        match self.get(shard, &key, &prop)? {
+            Some(f) if f.value == value.as_bytes() => Ok(false),
+            None if !create => Ok(false),
+            _ => {
+                self.put_in_place(shard, &key, prop, value.as_bytes())?;
+                Ok(true)
+            }
+        }
+    }
+
     /// Report whether a mounted shard has newer commits than its pinned time.
     fn is_mount_stale(&self, mount: &MountRecord) -> Result<bool> {
         Ok(self.head_time(&mount.target)? > mount.pinned_time)
@@ -329,6 +465,11 @@ pub trait ContinuumBackend {
     /// shingle similarity.
     ///
     /// Untrusted `ShardId::External(_)` shards are excluded unless explicitly requested via `shard_filter`.
+    ///
+    /// This is lexical matching (words and 3-character shingles), not semantic recall. A backend
+    /// may answer from an index of sketches and score only the nearest candidates with the same
+    /// scorer: the strong hits are those a full scan gives; a weak one (a few partial-word
+    /// credits in a long text) may be missed.
     fn recall_similar(
         &self,
         _query: &str,
@@ -371,6 +512,17 @@ impl InMemoryBackend {
 }
 
 impl ContinuumBackend for InMemoryBackend {
+    /// The in-memory backend tracks no derivations, so keeps no content facts.
+    fn set_observed_content(
+        &mut self,
+        _shard: &ShardId,
+        _path: &str,
+        _value: &str,
+        _create: bool,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     fn head_time(&self, shard: &ShardId) -> Result<u64> {
         Ok(self.shards.get(shard).map(|s| s.time).unwrap_or(0))
     }
