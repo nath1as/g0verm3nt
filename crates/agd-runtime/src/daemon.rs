@@ -3279,7 +3279,7 @@ impl DaemonHost {
             Some(g) => crate::secret_index::SecretIndexSource::Local(Arc::clone(g)),
             None => crate::secret_index::SecretIndexSource::Sent(sent_index.clone()),
         };
-        let engine = TurnEngine::new(
+        let mut engine = TurnEngine::new(
             Arc::clone(&router),
             registry,
             policy_config.clone(),
@@ -3294,6 +3294,11 @@ impl DaemonHost {
             budget_tokens: agd_config.budget_tokens,
             ..TurnEngineConfig::default()
         });
+        // A rebase or an overflow shrink (the engine's tracker) tells the tools (the shared
+        // tracker) that earlier results may be out of the model's context.
+        engine
+            .diff_tracker
+            .share_epoch_signal_with(&shared_diff_tracker.lock().unwrap_or_else(|e| e.into_inner()));
 
         // 6. Run HookRunner::run_wake.
         let hook_runner = HookRunner::new(hooks_config);

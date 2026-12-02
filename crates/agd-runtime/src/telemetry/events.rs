@@ -125,6 +125,8 @@ pub struct ToolEvent {
     /// `kept_chars`, elision) is unaffected.
     pub baseline_full: Option<Sized>,
     pub raw_lines: usize,
+    /// A repeated command was answered as a delta against its previous run.
+    pub delta_answer: bool,
     /// Characters of the output that went into the context.
     pub kept_chars: usize,
     pub omitted_lines: usize,

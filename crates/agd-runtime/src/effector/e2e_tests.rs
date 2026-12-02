@@ -1293,3 +1293,125 @@ async fn client_mode_secrets_end_to_end_values_never_reach_the_daemon() {
     assert!(hits.is_empty(), "the secret reached the daemon: {hits:?}");
     task.abort();
 }
+
+// ---- raw text of a malformed call ---------------------------------------------------------
+
+/// A tool call whose argument text arrives as `raw` (not necessarily JSON).
+fn sse_raw_tool(id: &str, name: &str, raw: &str) -> Vec<String> {
+    let start = json!({
+        "type": "content_block_start", "index": 0,
+        "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}
+    });
+    let delta = json!({
+        "type": "content_block_delta", "index": 0,
+        "delta": {"type": "input_json_delta", "partial_json": raw}
+    });
+    vec![
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_raw\",\"model\":\"claude-sonnet-4-5\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":10,\"cache_creation_input_tokens\":0,\"output_tokens\":0}}}\n\n".to_string(),
+        format!("event: content_block_start\ndata: {start}\n\n"),
+        format!("event: content_block_delta\ndata: {delta}\n\n"),
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n".to_string(),
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":20}}\n\n".to_string(),
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_inside_malformed_tool_arguments_appears_in_no_event_snapshot_or_stored_record() {
+    let mut world = start_local(Duration::from_secs(20), |dirs, info| {
+        let mut e = Engine::open(dirs.clone(), info.clone()).unwrap();
+        e.add_secret("TEST_TOKEN", E2E_SECRET, "token for the test CLI", None).unwrap();
+    })
+    .await;
+    let raw = format!("{{\"command\": echo {E2E_SECRET} , oops");
+    world.transport.push_sse_chunks(sse_raw_tool("m1", "bash", &raw));
+    world.transport.push_sse_chunks(sse_text("noted"));
+    let mut client = world.ipc().await;
+    world.run_turn(&mut client, "run it", "noted").await;
+
+    let reqs = world.requests();
+    let texts: Vec<String> = reqs.iter().map(|r| serde_json::to_string(r).unwrap()).collect();
+    // The model got its own text back with the secret redacted.
+    let last = texts.last().unwrap();
+    assert!(last.contains("were not valid JSON") && last.contains("[REDACTED"), "{last}");
+    // The event ring (what every client is replayed), the snapshot, the status, the report.
+    let replay = client.client_attach(None).await.unwrap();
+    let events = serde_json::to_string(&replay.events).unwrap();
+    assert!(events.contains("\"bash\""), "the call was announced: {events}");
+    let snapshot = serde_json::to_string(&client.stream_snapshot().await.unwrap()).unwrap();
+    let status = serde_json::to_string(&client.status().await.unwrap()).unwrap();
+    let report = serde_json::to_string(&client.agatho_report(Default::default()).await.unwrap()).unwrap();
+    // The report counts it (numbers only).
+    assert!(report.contains("\"malformed_tool_calls\":1"), "{report}");
+    let mut extra = texts.clone();
+    extra.extend([events, snapshot, status, report]);
+    drop(client);
+    world.stop().await;
+    let b64 = agd_proto::effect::base64_encode(E2E_SECRET.as_bytes());
+    let hits = leaks(&world, &extra, &[E2E_SECRET.to_string(), b64]);
+    assert!(hits.is_empty(), "the secret leaked: {hits:?}");
+    // The oops part never reached a client either: only the capped, redacted preview did.
+    let audit = std::fs::read_to_string(world_dirs(&world).audit_path()).unwrap_or_default();
+    assert!(!audit.contains(E2E_SECRET));
+}
+
+// ---- delta output for a repeated command ----------------------------------------------------
+
+/// A command that prints 60 lines, fails on line 30 the third time it runs, and ends with a
+/// timing line that changes on every run.
+const REPEATING_COMMAND: &str = "n=$(ls run_* 2>/dev/null | wc -l); touch run_$n; \
+for i in $(seq 1 60); do if [ \"$i\" = 30 ] && [ \"$n\" = 2 ]; then echo \"test case_$i ... FAILED\"; else echo \"test case_$i ... ok\"; fi; done; \
+echo \"finished in 0.${n}1s\"";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_mode_a_repeated_command_is_answered_as_a_delta_and_the_report_counts_it() {
+    let mut world = start_local(Duration::from_secs(20), |_, _| {}).await;
+    if !Host::probe(&world.daemon_ws).info().sandbox.bwrap_available {
+        return;
+    }
+    for id in ["r1", "r2", "r3"] {
+        world.transport.push_sse_chunks(sse_tool(id, "bash", json!({"command": REPEATING_COMMAND})));
+    }
+    world.transport.push_sse_chunks(sse_text("all ran"));
+    let mut client = world.ipc().await;
+    world.run_turn(&mut client, "run the tests three times", "all ran").await;
+
+    let reqs = world.requests();
+    assert_eq!(reqs.len(), 4);
+    for r in &reqs {
+        assert_wire_valid(r);
+    }
+    let tool_results = |req: &serde_json::Value| -> Vec<String> {
+        req["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["content"].as_array())
+            .flatten()
+            .filter(|b| b["type"] == "tool_result")
+            .map(|b| b["content"].to_string())
+            .collect()
+    };
+    let results = tool_results(&reqs[3]);
+    assert_eq!(results.len(), 3, "{results:?}");
+    // First run in full; the second differs only in its timing line; the third has one line.
+    assert!(results[0].contains("test case_1 ... ok") && results[0].contains("test case_60 ... ok"), "{}", results[0]);
+    assert!(results[1].contains("same output as the previous run of this command (exit 0, 61 lines)"), "{}", results[1]);
+    assert!(!results[1].contains("test case_1 "), "{}", results[1]);
+    assert!(
+        results[2].contains("2 lines changed of 61 since the previous run")
+            && results[2].contains("+test case_30 ... FAILED")
+            && results[2].contains("-test case_30 ... ok")
+            && results[2].contains("full\\\": true"),
+        "{}",
+        results[2]
+    );
+    assert!(results[2].len() < results[0].len() / 3, "{} vs {}", results[2].len(), results[0].len());
+
+    // The report counts the answers, numbers only.
+    let report = client.agatho_report(Default::default()).await.unwrap();
+    assert_eq!(report.context.delta_answers, 2);
+    assert!(report.context.tool_output_kept_chars < report.context.tool_output_raw_chars);
+    drop(client);
+    world.stop().await;
+}

@@ -2,6 +2,8 @@
 //! epoch-based external-drift tracking (`TurnDiffTracker`).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -246,6 +248,10 @@ struct TrackedFile {
 #[derive(Debug, Clone, Default)]
 pub struct TurnDiffTracker {
     files: BTreeMap<String, TrackedFile>,
+    /// Counts the points where earlier tool results may have left the model's context (a rebase,
+    /// an overflow shrink, a host change). Shareable, so a tool suite can tell whether a result
+    /// it produced earlier is still in context.
+    epoch_signal: Arc<AtomicU64>,
 }
 
 impl TurnDiffTracker {
@@ -397,6 +403,22 @@ impl TurnDiffTracker {
     /// Clear all per-epoch state after a Materializer Rebase.
     pub fn reset_epoch(&mut self) {
         self.files.clear();
+        self.bump_epoch();
+    }
+
+    /// Say that earlier tool results may no longer be in the model's context.
+    pub fn bump_epoch(&self) {
+        self.epoch_signal.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// How many times [`Self::bump_epoch`] was called on this tracker or any sharing its signal.
+    pub fn epoch(&self) -> u64 {
+        self.epoch_signal.load(Ordering::Acquire)
+    }
+
+    /// Count epochs on the same signal as `other` from now on.
+    pub fn share_epoch_signal_with(&mut self, other: &TurnDiffTracker) {
+        self.epoch_signal = Arc::clone(&other.epoch_signal);
     }
 }
 
@@ -775,5 +797,17 @@ mod tests {
         tracker.reset_epoch();
         assert_eq!(tracker.max_edit_count(), None);
         assert_eq!(tracker.unified_summary_diff("src/lib.rs", v2), None);
+    }
+
+    #[test]
+    fn the_epoch_counts_resets_and_can_be_shared() {
+        let mut engine_side = TurnDiffTracker::new();
+        let tool_side = TurnDiffTracker::new();
+        assert_eq!(tool_side.epoch(), 0);
+        engine_side.share_epoch_signal_with(&tool_side);
+        engine_side.reset_epoch();
+        engine_side.bump_epoch();
+        assert_eq!(tool_side.epoch(), 2);
+        assert_eq!(engine_side.epoch(), 2);
     }
 }

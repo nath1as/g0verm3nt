@@ -260,9 +260,19 @@ pub struct RawToolOutput {
     /// the plain harness would have received the file again, in full). `(chars, FNV-1a 64)`.
     /// Telemetry only: it never reaches the model.
     pub baseline_full: Option<(usize, u64)>,
+    /// What the model gets instead of `content` (a repeated command answered relative to its
+    /// previous run). `content` stays the full output for the stored history; redaction and
+    /// deterministic elision apply to this text as they do to `content`.
+    pub model_text: Option<String>,
 }
 
 impl RawToolOutput {
+    /// Send `text` to the model in place of `content` (which is still archived in full).
+    pub fn with_model_text(mut self, text: impl Into<String>) -> Self {
+        self.model_text = Some(text.into());
+        self
+    }
+
     /// Say that an ordinary harness would have received `full` instead of `content` (for the
     /// shadow baseline of `/agatho` only).
     pub fn with_baseline_full(mut self, full: &str) -> Self {
@@ -278,6 +288,7 @@ impl RawToolOutput {
             taint: TaintLevel::TrustedUser,
             notices: Vec::new(),
             baseline_full: None,
+            model_text: None,
         }
     }
 
@@ -289,6 +300,7 @@ impl RawToolOutput {
             taint: TaintLevel::TrustedUser,
             notices: Vec::new(),
             baseline_full: None,
+            model_text: None,
         }
     }
 
@@ -1571,12 +1583,12 @@ impl ToolDispatcher {
             let tool_key = format!("tools/{tseq:020}");
             backend.append(owner_shard, &tool_key, Prop::Raw, redacted.text.as_bytes())?;
 
-            let elided = elide_tool_output(&redacted.text, raw.exit_code, &self.elision);
+            let (elided, delta_answer) = self.elide_for_model(&raw, &redacted.text);
             let mut notices = Vec::with_capacity(raw.notices.len());
             for notice in &raw.notices {
                 notices.push(self.redactor.redact(notice).text);
             }
-            let raw_stats = Some(RawOutputStats::of(&redacted.text, &elided, raw.baseline_full));
+            let raw_stats = Some(RawOutputStats::of(&redacted.text, &elided, raw.baseline_full, delta_answer));
             outcomes.push(DispatchedToolOutcome {
                 result: ToolResult {
                     tool_call_id,
@@ -1592,6 +1604,25 @@ impl ToolDispatcher {
             });
         }
         Ok(outcomes)
+    }
+
+    /// The text for the model: the deterministic trimming of `model_text` when the tool gave
+    /// one (a delta answer; the history keeps `redacted_full`), else of the full output.
+    fn elide_for_model(
+        &self,
+        raw: &RawToolOutput,
+        redacted_full: &str,
+    ) -> (agd_core::elision::ElidedOutput, bool) {
+        match &raw.model_text {
+            Some(text) => {
+                let sent = self.redactor.redact(text).text;
+                let mut elided = elide_tool_output(&sent, raw.exit_code, &self.elision);
+                // Sizes in telemetry describe the full output the history keeps.
+                elided.original_lines = redacted_full.lines().count();
+                (elided, true)
+            }
+            None => (elide_tool_output(redacted_full, raw.exit_code, &self.elision), false),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1950,7 +1981,7 @@ impl ToolDispatcher {
         backend.append(owner_shard, &tool_key, Prop::Raw, redacted.text.as_bytes())?;
 
         // 4. Deterministically elide bulky output for StreamExchange / Present.
-        let elided = elide_tool_output(&redacted.text, raw.exit_code, &self.elision);
+        let (elided, delta_answer) = self.elide_for_model(&raw, &redacted.text);
         let result_taint = match min_result_taint {
             Some(min_t) => raw.taint.join(min_t),
             None => raw.taint,
@@ -1961,7 +1992,7 @@ impl ToolDispatcher {
             notices.push(self.redactor.redact(notice).text);
         }
 
-        let raw_stats = Some(RawOutputStats::of(&redacted.text, &elided, raw.baseline_full));
+        let raw_stats = Some(RawOutputStats::of(&redacted.text, &elided, raw.baseline_full, delta_answer));
         Ok(DispatchedToolOutcome {
             result: ToolResult {
                 tool_call_id: tool_call_id.to_string(),
@@ -2258,16 +2289,24 @@ pub struct RawOutputStats {
     /// What an ordinary harness would have received instead (see
     /// [`RawToolOutput::baseline_full`]).
     pub baseline_full: Option<(usize, u64)>,
+    /// The model got a delta against the previous run of the command, not the output.
+    pub delta_answer: bool,
 }
 
 impl RawOutputStats {
-    fn of(raw: &str, elided: &agd_core::elision::ElidedOutput, baseline_full: Option<(usize, u64)>) -> Self {
+    fn of(
+        raw: &str,
+        elided: &agd_core::elision::ElidedOutput,
+        baseline_full: Option<(usize, u64)>,
+        delta_answer: bool,
+    ) -> Self {
         Self {
             chars: raw.chars().count(),
             lines: elided.original_lines,
             omitted_lines: elided.omitted_lines,
             hash: fnv1a64(raw.as_bytes()),
             baseline_full,
+            delta_answer,
         }
     }
 }
@@ -2418,6 +2457,33 @@ struct PreparedParallelCall<'a> {
 
 /// Longest stretch of a malformed call's raw argument text echoed back to the model.
 const MALFORMED_ECHO_CHARS: usize = 200;
+
+/// Longest stretch of text a malformed call may carry on the live event channel (the same
+/// bound as the `args_preview` a client sees).
+const STREAM_PREVIEW_CHARS: usize = 200;
+
+/// What may leave the engine on the live event channel. A call whose arguments were not a JSON
+/// object carries the model's raw argument text from the provider; here it is secret-redacted
+/// and cut to [`STREAM_PREVIEW_CHARS`] (with `\u{2026}`), as `args_preview` is, so the text
+/// of a broken call never travels further than that.
+fn sanitize_stream_event(redactor: &SecretRedactor, mut ev: StreamEvent) -> StreamEvent {
+    if let StreamEvent::ToolUseCompleted { call } = &mut ev
+        && let Some(m) = call.malformed.as_mut()
+    {
+        let cut = |text: &str| {
+            let redacted = redactor.redact(text).text;
+            if redacted.chars().count() <= STREAM_PREVIEW_CHARS {
+                return redacted;
+            }
+            let mut out: String = redacted.chars().take(STREAM_PREVIEW_CHARS - 1).collect();
+            out.push('\u{2026}');
+            out
+        };
+        m.raw = cut(&m.raw);
+        m.error = cut(&m.error);
+    }
+    ev
+}
 
 /// Consecutive all-malformed assistant messages after which a turn is stopped.
 const MAX_MALFORMED_STRIKES: usize = 3;
@@ -3221,9 +3287,10 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             }
 
             let event_tx = params.event_tx.clone();
+            let event_redactor = dispatcher.redactor.clone();
             let mut on_event = move |ev: StreamEvent| {
                 if let Some(tx) = &event_tx {
-                    let _ = tx.send(ev);
+                    let _ = tx.send(sanitize_stream_event(&event_redactor, ev));
                 }
             };
 
@@ -3332,6 +3399,10 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                     epoch_state.chars_per_token = mat_input.chars_per_token;
                     epoch_state.tier1_stale_tokens = 0;
                     epoch_state.unmount_tombstones.clear();
+                    // Older exchanges may be gone from the context now.
+                    if let Some(tracker) = diff_tracker.as_deref() {
+                        tracker.bump_epoch();
+                    }
 
                     // Reflect evicted prior Tier 2 exchanges & unmounted Tier 1 mounts in Present
                     // while preserving History non-destructively.
@@ -3638,6 +3709,7 @@ fn tool_event(call: &ToolCall, outcome: &DispatchedToolOutcome) -> ToolEvent {
         raw,
         baseline_full,
         raw_lines,
+        delta_answer: outcome.raw_stats.is_some_and(|r| r.delta_answer),
         kept_chars: content.chars().count(),
         omitted_lines,
         call_hash: fnv1a64(&identity),
@@ -5756,6 +5828,8 @@ mod tests {
         save_epoch_state(&mut backend, &ShardId::Continuum, &init_state).unwrap();
 
         // Turn 2 arrives past TTL (50_000 - 1_000 > 10_000) -> triggers FreeTtlExpired rebase!
+        // Tools learn about it through the tracker's epoch (earlier results left the context).
+        let epoch_before = engine.diff_tracker.epoch();
         let r1 = engine
             .run_turn(
                 &mut backend,
@@ -5765,6 +5839,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r1.rebased, Some(RebaseTrigger::FreeTtlExpired));
+        assert!(engine.diff_tracker.epoch() > epoch_before, "a rebase bumps the context epoch");
         assert_eq!(r1.effective_taint, TaintLevel::UntrustedExternal);
 
         // Stale repo mount was refreshed and bulky prior exchange was compacted in Present.
@@ -6947,6 +7022,55 @@ mod tests {
         assert!(!results[0].contains("hunter2-secret-value"));
         let uses_only = uses[0].to_string();
         assert!(!uses_only.contains("projB"));
+    }
+
+    #[tokio::test]
+    async fn the_raw_text_of_a_malformed_call_leaves_the_engine_redacted_and_capped() {
+        let transport = Arc::new(MockTransport::new());
+        let long_tail = "x".repeat(600);
+        let raw = format!("{{\"path\": /tmp/x, key: hunter2-secret-value, {long_tail}");
+        transport.push_sse_chunks(sse_raw_tool_calls(&[("c1", "folder_open", &raw)]));
+        transport.push_sse_chunks(sse_text_response("done"));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut engine = malformed_engine(&transport, &runs);
+        let mut backend = InMemoryBackend::new();
+        let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
+        let report = engine
+            .run_turn(
+                &mut backend,
+                TurnRequest::new("sonnet", "open it").with_now_ms(50_000).with_event_tx(tx),
+                || None,
+            )
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        let call = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::ToolUseCompleted { call } => Some(call.clone()),
+                _ => None,
+            })
+            .expect("the call was announced");
+        let m = call.malformed.expect("marked malformed");
+        assert!(m.raw.starts_with("{\"path\": /tmp/x, key: [REDACTED:known_secret]"), "{}", m.raw);
+        assert_eq!(m.raw.chars().count(), 200);
+        assert!(m.raw.ends_with('\u{2026}'));
+        // Nothing that left the engine holds the secret: events, the stored exchange, the wire.
+        let everything = format!(
+            "{}{}{}",
+            serde_json::to_string(&events).unwrap(),
+            serde_json::to_string(&report.exchange).unwrap(),
+            transport
+                .take_recorded()
+                .iter()
+                .map(|r| String::from_utf8_lossy(&r.body).to_string())
+                .collect::<String>()
+        );
+        assert!(!everything.contains("hunter2-secret-value"), "{everything}");
+        assert!(!everything.contains(&"x".repeat(300)), "capped");
     }
 
     #[tokio::test]

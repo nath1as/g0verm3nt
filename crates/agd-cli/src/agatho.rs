@@ -236,7 +236,7 @@ pub fn render_agatho(r: &AgathoReport) -> String {
 
     let x = &r.context;
     let q = &r.quality;
-    let ctx_col = vec![
+    let mut ctx_col = vec![
         "CONTEXT".to_string(),
         format!(
             "  tool output trimmed   {} → {} chars",
@@ -246,6 +246,9 @@ pub fn render_agatho(r: &AgathoReport) -> String {
         format!("  re-read after trim    {}", ratio(x.rereads_after_elision, x.elided_outputs)),
         format!("  overflow recoveries   {}", x.overflow_recoveries),
     ];
+    if x.delta_answers > 0 {
+        ctx_col.push(format!("  repeats as deltas     {}", x.delta_answers));
+    }
     let mut quality_col = vec![
         "QUALITY SIGNALS".to_string(),
         format!("  turns completed      {}", ratio(q.turns_completed, q.turns)),
@@ -438,5 +441,18 @@ mod tests {
         for text in [&more, &less] {
             assert!(!text.contains("+") && !text.contains("−") && !text.contains("-6"), "{text}");
         }
+    }
+
+    #[test]
+    fn delta_answers_and_malformed_calls_show_in_text_output_only_when_non_zero() {
+        let mut r = report_with(&[]);
+        let plain = render_agatho(&r);
+        assert!(!plain.contains("repeats as deltas") && !plain.contains("malformed"), "{plain}");
+        r.context.delta_answers = 4;
+        r.quality.malformed_tool_calls = 2;
+        r.quality.repaired_tool_calls = 1;
+        let text = render_agatho(&r);
+        assert!(text.contains("repeats as deltas     4"), "{text}");
+        assert!(text.contains("malformed tool calls 2 (1 repaired)"), "{text}");
     }
 }

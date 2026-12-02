@@ -271,6 +271,7 @@ pub fn full_report(window: AgathoWindow) -> AgathoReport {
             rereads_after_elision: 1,
             overflow_recoveries: 0,
             avg_prompt_tokens: 20_000,
+            delta_answers: 0,
         },
         savings: SavingsSection {
             figures: vec![

@@ -1123,6 +1123,7 @@ impl Telemetry {
                         ArgsIssue::Malformed => "malformed".to_string(),
                     },
                     reread_after_elision: reread,
+                    delta_answer: e.delta_answer,
                     role: if subagent { ROLE_SUBAGENT.to_string() } else { String::new() },
                 }),
             );

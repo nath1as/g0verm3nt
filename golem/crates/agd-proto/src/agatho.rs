@@ -143,6 +143,9 @@ pub struct ContextSection {
     pub overflow_recoveries: u64,
     /// Estimated prompt tokens per call, averaged over the mind's calls.
     pub avg_prompt_tokens: u64,
+    /// Repeated command outputs answered as a delta against the previous run (a count only).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub delta_answers: u64,
 }
 
 /// One figure of the savings section, always tagged with its kind.
@@ -205,6 +208,9 @@ pub struct ToolCount {
     /// Calls whose arguments were reconstructed by a safe repair.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub repaired: u64,
+    /// Repeated command outputs answered as a delta against the previous run.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub deltas: u64,
 }
 
 fn is_zero(n: &u64) -> bool {

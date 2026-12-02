@@ -120,6 +120,7 @@ fn tool_event(id: &str, name: &str, raw_chars: usize, kept: usize, omitted: usiz
         raw: Sized::new(raw_chars, hash),
         baseline_full: None,
         raw_lines: raw_chars / 40,
+        delta_answer: false,
         kept_chars: kept,
         omitted_lines: omitted,
         call_hash: hash,
@@ -764,7 +765,7 @@ fn records_hold_numbers_and_names_only() {
     for w in AgathoWindow::ALL {
         assert!(!serde_json::to_string(&r.t.report(w)).unwrap().contains("MARKER"));
     }
-    let _ = ToolRecord { ts_ms: 0, turn_id: None, tool: String::new(), ok: true, duration_ms: 0, raw_chars: 0, raw_lines: 0, kept_chars: 0, omitted_lines: 0, edit: None, verify_passed: None, reread_after_elision: false, role: String::new(), args_issue: String::new() };
+    let _ = ToolRecord { ts_ms: 0, turn_id: None, tool: String::new(), ok: true, duration_ms: 0, raw_chars: 0, raw_lines: 0, kept_chars: 0, omitted_lines: 0, edit: None, verify_passed: None, reread_after_elision: false, role: String::new(), args_issue: String::new(), delta_answer: false };
 }
 
 // ----- list prices, price source, subagents, timeouts, repeated reads --------------------
@@ -1143,4 +1144,50 @@ fn malformed_and_repaired_tool_calls_are_counted_per_tool_without_any_text() {
     assert!(!json.contains("malformed") && !json.contains("repaired"));
     let rows = r.store.scan("raw/tool/", usize::MAX, false).unwrap();
     assert!(rows.iter().any(|(_, v)| String::from_utf8_lossy(v).contains("\"args_issue\":\"malformed\"")));
+}
+
+/// A repeated command answered as a delta: the real side keeps the delta (the kept size), the
+/// baseline counts the full output, the answers are counted per tool and in the context
+/// section, and the count is absent from the wire when zero.
+#[test]
+fn a_delta_answer_counts_the_full_output_for_the_baseline_and_is_counted_per_tool() {
+    let full_chars = 20_000usize;
+    let delta_chars = 300usize;
+    let run = |delta: bool| {
+        let r = rig(fixed_cfg());
+        let (m, tools) = (sonnet(), [tool_def()]);
+        r.t.begin_turn();
+        r.t.turn_started(&TurnStart { user: Sized::new(100, 1), pre_turn: None });
+        for (i, id) in ["a", "b"].into_iter().enumerate() {
+            plan(&r.t, &m, &tools, Sized::new(100, 2), None);
+            r.t.call_finished(&obs(&m, "mind", usage(100, 0, 0, 10), 0, None));
+            r.t.assistant_message(&AssistantMessage { parts: vec![tool_use(id, "bash", 30)] });
+            let kept = if delta && i == 1 { delta_chars } else { full_chars };
+            let mut ev = tool_event(id, "bash", full_chars, kept, 0, 9);
+            if delta && i == 1 {
+                ev.delta_answer = true;
+                ev.baseline_full = Some(Sized::new(full_chars, 9));
+            }
+            r.t.tool_finished(&ev);
+        }
+        plan(&r.t, &m, &tools, Sized::new(100, 2), None);
+        r.t.call_finished(&obs(&m, "mind", usage(100, 0, 0, 10), 0, None));
+        r.t.end_turn(&TurnOutcome::Completed);
+        r.t.report(AgathoWindow::Hour)
+    };
+    let plain = run(false);
+    let delta = run(true);
+    assert_eq!(delta.context.delta_answers, 1);
+    assert_eq!(delta.quality.tools.iter().find(|t| t.tool == "bash").map(|t| t.deltas), Some(1));
+    assert_eq!(delta.context.tool_output_raw_chars, 2 * full_chars as u64);
+    assert_eq!(delta.context.tool_output_kept_chars, (full_chars + delta_chars) as u64);
+    // The baseline sees the same conversation as without the delta.
+    assert_eq!(
+        delta.savings.baseline.as_ref().unwrap().linear_uncached_prompt_tokens,
+        plain.savings.baseline.as_ref().unwrap().linear_uncached_prompt_tokens
+    );
+    // Numbers only, and absent when zero.
+    let json = serde_json::to_string(&plain).unwrap();
+    assert!(!json.contains("delta_answers") && !json.contains("deltas"), "{json}");
+    assert!(serde_json::to_string(&delta).unwrap().contains("\"delta_answers\":1"));
 }

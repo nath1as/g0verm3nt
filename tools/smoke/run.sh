@@ -122,6 +122,11 @@ TOML
 import json, sys
 sibling, workspace = sys.argv[2], sys.argv[3]
 secret_cmd = 'echo "token=$SMOKE_TOKEN"; printf %s "$SMOKE_TOKEN" | base64 -w0; echo'
+# The same command twice with one line different (and a timing line that always differs): the
+# second answer is a delta against the first.
+repeat_cmd = ('n=$(ls rep_* 2>/dev/null | wc -l); touch rep_$n; '
+              'for i in $(seq 1 60); do if [ "$i" = 30 ] && [ "$n" = 1 ]; then echo "test case_$i ... FAILED"; '
+              'else echo "test case_$i ... ok"; fi; done; echo "finished in 0.${n}1s"')
 json.dump({"marker": "SMOKE-TOOLS", "script": [
     {"tool": "bash", "id": "toolu_local_grep", "input": {"command": "grep -c hello smoke_input.txt"}},
     {"tool": "bash", "id": "toolu_local_rm", "input": {"command": "rm -rf build"}},
@@ -131,6 +136,8 @@ json.dump({"marker": "SMOKE-TOOLS", "script": [
     {"tool": "bash", "id": "toolu_local_sibcat", "input": {"command": "cat README.md", "cwd": sibling}},
     {"tool": "fs_read", "id": "toolu_local_sibread", "input": {"path": sibling + "/README.md"}},
     {"tool": "fs_write", "id": "toolu_local_sibwrite", "input": {"path": sibling + "/made_by_mind.txt", "content": "from the mind\n"}},
+    {"tool": "bash", "id": "toolu_local_rep1", "input": {"command": repeat_cmd}},
+    {"tool": "bash", "id": "toolu_local_rep2", "input": {"command": repeat_cmd}},
     {"text": "local scenario done"},
 ]}, open(sys.argv[1], "w"))
 PY
@@ -253,6 +260,10 @@ sys.exit(0 if t is not None and eval(sys.argv[3]) else 1)' "$MOCK_LOG" "$1" "$2"
     local_result toolu_local_sibcat 'not t["is_error"] and "sibling readme smoke" in t["content"] and "are hidden from this command" not in t["content"]'
   check "other folders: fs_read in the sibling worked" \
     local_result toolu_local_sibread 'not t["is_error"] and "sibling readme smoke" in t["content"]'
+  check "repeated command: the first run is the full output" \
+    local_result toolu_local_rep1 'not t["is_error"] and "case_1 ... ok" in t["content"] and "lines changed" not in t["content"]'
+  check "repeated command: the second run (one line different, timing differs) is a delta, not the full output" \
+    local_result toolu_local_rep2 '"2 lines changed of 61 since the previous run" in t["content"] and "+test case_30 ... FAILED" in t["content"] and "-test case_30 ... ok" in t["content"] and "case_1 ... ok" not in t["content"] and "run with" in t["content"]'
   check "other folders: fs_write in the sibling landed (auto mode, no question)" \
     bash -c "[[ \$(cat '$SIBLING/made_by_mind.txt') == 'from the mind' ]]"
   LOCAL_AUDIT="$XDG1/config/golem/audit.log"

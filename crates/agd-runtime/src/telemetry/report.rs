@@ -224,6 +224,7 @@ impl Telemetry {
             elided_outputs: a.elided_outputs,
             rereads_after_elision: a.rereads,
             overflow_recoveries: a.overflow_recoveries,
+            delta_answers: a.tools.values().map(|t| t.deltas).sum(),
             avg_prompt_tokens: if a.mind_calls > 0 {
                 a.mind_est_prompt_tokens / a.mind_calls
             } else {
@@ -320,6 +321,7 @@ impl Telemetry {
                     errors: t.errors,
                     malformed: t.malformed,
                     repaired: t.repaired,
+                    deltas: t.deltas,
                 })
                 .collect(),
             malformed_tool_calls: a.tools.values().map(|t| t.malformed).sum(),

@@ -641,6 +641,7 @@ impl DesktopController {
             taint: TaintLevel::UntrustedExternal,
             notices: Vec::new(),
             baseline_full: None,
+            model_text: None,
         })
     }
 

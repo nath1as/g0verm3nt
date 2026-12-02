@@ -449,6 +449,15 @@ fn context_block(r: &AgathoReport, w: usize, theme: &Theme) -> Vec<Line<'static>
         w,
         plain,
     ));
+    if x.delta_answers > 0 {
+        out.extend(kv(
+            "repeats as deltas",
+            20,
+            &x.delta_answers.to_string(),
+            w,
+            plain,
+        ));
+    }
     out
 }
 
@@ -494,6 +503,20 @@ fn quality_block(r: &AgathoReport, w: usize, theme: &Theme) -> Vec<Line<'static>
         w,
         plain,
     ));
+    if q.malformed_tool_calls > 0 || q.repaired_tool_calls > 0 {
+        let repaired = if q.repaired_tool_calls > 0 {
+            format!(" ({} repaired)", q.repaired_tool_calls)
+        } else {
+            String::new()
+        };
+        out.extend(kv(
+            "malformed tool calls",
+            20,
+            &format!("{}{repaired}", q.malformed_tool_calls),
+            w,
+            plain,
+        ));
+    }
     out
 }
 

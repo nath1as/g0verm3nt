@@ -765,3 +765,30 @@ fn model_facts_format_prices_and_context() {
     assert_eq!(f(None, None), "");
     assert_eq!(f(None, Some((0.005, 0.02))), "$0.005 / $0.02 per Mtok");
 }
+
+#[test]
+fn quality_signals_show_malformed_calls_and_context_shows_delta_answers_only_when_non_zero() {
+    let plain = agatho_rig(full_report(AgathoWindow::Day)).screen(110, 60);
+    assert!(!plain.contains("malformed tool calls"), "{plain}");
+    assert!(!plain.contains("repeats as deltas"), "{plain}");
+
+    let mut report = full_report(AgathoWindow::Day);
+    report.quality.malformed_tool_calls = 3;
+    report.quality.repaired_tool_calls = 1;
+    report.context.delta_answers = 7;
+    let screen = agatho_rig(report.clone()).screen(110, 60);
+    assert!(
+        screen.contains("malformed tool calls 3 (1 repaired)"),
+        "{screen}"
+    );
+    assert!(screen.contains("repeats as deltas"), "{screen}");
+    assert!(screen.contains(" 7"), "{screen}");
+
+    report.quality.repaired_tool_calls = 0;
+    let screen = agatho_rig(report).screen(110, 60);
+    assert!(
+        screen.contains("malformed tool calls 3\n") || screen.contains("malformed tool calls 3 "),
+        "{screen}"
+    );
+    assert!(!screen.contains("repaired"), "{screen}");
+}

@@ -402,12 +402,16 @@ pub struct BuiltInToolSuite<B: ContinuumBackend + Send + 'static> {
     /// The commands that already ran confined in place of `needs: unconfined` (when the model
     /// asks for the same command again the normal question is raised).
     downgraded: Arc<Mutex<std::collections::VecDeque<(String, String)>>>,
+    /// The last run of each command whose answer is still in the model's context (see
+    /// [`repeat`]); cleared with the residual read cache.
+    command_memory: Arc<Mutex<repeat::CommandMemory>>,
 }
 
 /// Receives the notices a tool call wants shown to the user.
 pub type NoticeSink = Arc<dyn Fn(&str) + Send + Sync>;
 
 mod implicit;
+mod repeat;
 
 impl<B: ContinuumBackend + Send + 'static> Clone for BuiltInToolSuite<B> {
     fn clone(&self) -> Self {
@@ -428,6 +432,7 @@ impl<B: ContinuumBackend + Send + 'static> Clone for BuiltInToolSuite<B> {
             notice_sink: self.notice_sink.clone(),
             implicit_failed: Arc::clone(&self.implicit_failed),
             downgraded: Arc::clone(&self.downgraded),
+            command_memory: Arc::clone(&self.command_memory),
         }
     }
 }
@@ -477,6 +482,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             notice_sink: None,
             implicit_failed: Arc::default(),
             downgraded: Arc::default(),
+            command_memory: Arc::default(),
         }
     }
 
@@ -667,6 +673,10 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             }
         };
         if changed {
+            self.command_memory
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             self.epoch_read_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1142,16 +1152,17 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         let lines_written = parsed.content.lines().count();
         let verb = if existed_before { "wrote" } else { "created" };
         let mut summary = format!("{verb} {relpath} ({bytes_written} bytes, {lines_written} lines)");
-        if let Some((exit_code, verify_out)) = self
+        let mut verify_sent = None;
+        if let Some(v) = self
             .run_inline_verify(parsed.verify_cmd.as_deref(), ctx)
             .await?
         {
-            summary.push_str(&format!("\n[verify_cmd exit={exit_code}]\n{verify_out}"));
+            verify_sent = v.append_to(&mut summary);
         }
         let notice =
             format!("fs_write: {verb} {relpath} ({bytes_written} bytes, {lines_written} lines)");
 
-        Ok(RawToolOutput::ok(summary).with_notice(notice))
+        Ok(edit_output(summary, verify_sent, notice))
     }
 
     async fn exec_fs_edit_hashline(
@@ -1308,17 +1319,18 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         } else {
             format!("{header}\n{echoed_window}")
         };
-        if let Some((exit_code, verify_out)) = self
+        let mut verify_sent = None;
+        if let Some(v) = self
             .run_inline_verify(parsed.verify_cmd.as_deref(), ctx)
             .await?
         {
-            summary.push_str(&format!("\n[verify_cmd exit={exit_code}]\n{verify_out}"));
+            verify_sent = v.append_to(&mut summary);
         }
         let notice = format!(
             "fs_edit_hashline: {edit_count} edit(s) on {relpath} ({old_lines} -> {new_lines} lines)"
         );
 
-        Ok(RawToolOutput::ok(summary).with_notice(notice))
+        Ok(edit_output(summary, verify_sent, notice))
     }
 
     async fn exec_apply_patch(
@@ -1449,17 +1461,18 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             "applied patch cleanly to {} file(s): {joined}",
             changed_relpaths.len()
         );
-        if let Some((exit_code, verify_out)) = self
+        let mut verify_sent = None;
+        if let Some(v) = self
             .run_inline_verify(parsed.verify_cmd.as_deref(), ctx)
             .await?
         {
-            summary.push_str(&format!("\n[verify_cmd exit={exit_code}]\n{verify_out}"));
+            verify_sent = v.append_to(&mut summary);
         }
         let notice = format!(
             "apply_patch: modified {} file(s): {joined}",
             changed_relpaths.len()
         );
-        Ok(RawToolOutput::ok(summary).with_notice(notice))
+        Ok(edit_output(summary, verify_sent, notice))
     }
 
     async fn exec_search_code(&self, args: Value) -> EngineResult<RawToolOutput> {
@@ -1730,20 +1743,23 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let mut sections = Vec::new();
+        // Sections before the output (a timeout or cancel), the output itself (exit code,
+        // stdout, stderr: what a repeat is answered relative to) and the notes after it.
+        let mut head = Vec::new();
         if output.timed_out {
-            sections.push(format!(
+            head.push(format!(
                 "timed_out: true (limit {} ms)",
                 parsed
                     .timeout_ms
                     .unwrap_or_else(|| u64::try_from(self.default_timeout.as_millis()).unwrap_or(DEFAULT_BASH_TIMEOUT_MS))
             ));
         } else if output.cancelled {
-            sections.push("cancelled: true".to_string());
+            head.push("cancelled: true".to_string());
         }
+        let mut body = Vec::new();
         match output.exit_code {
-            Some(code) => sections.push(format!("exit_code: {code}")),
-            None => sections.push("exit_code: none".to_string()),
+            Some(code) => body.push(format!("exit_code: {code}")),
+            None => body.push("exit_code: none".to_string()),
         }
 
         if !stdout.is_empty() {
@@ -1752,7 +1768,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             } else {
                 ""
             };
-            sections.push(format!("stdout{trunc}:\n{stdout}"));
+            body.push(format!("stdout{trunc}:\n{stdout}"));
         }
         if !stderr.is_empty() {
             let trunc = if output.stderr_truncated {
@@ -1760,33 +1776,65 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             } else {
                 ""
             };
-            sections.push(format!("stderr{trunc}:\n{stderr}"));
+            body.push(format!("stderr{trunc}:\n{stderr}"));
         }
 
         let is_error = output.timed_out || output.cancelled || output.exit_code != Some(0);
+        let mut tail = Vec::new();
         if is_error
             && profile != SandboxProfile::HostFull
             && let Some(hint) = retry_hint(&stdout, &stderr, profile)
         {
-            sections.push(hint.to_string());
+            tail.push(hint.to_string());
         }
         if profile != SandboxProfile::HostFull
             && names_hidden_path(&parsed.command, &effective_cwd, &host)
         {
-            sections.push(HIDDEN_PATHS_NOTE.to_string());
+            tail.push(HIDDEN_PATHS_NOTE.to_string());
         }
-        if let Some(line) = ran_confined {
-            // First: it explains why the command was not run as asked.
-            sections.insert(0, line);
-        }
+        // A repeat of the same command (same folder, same mode) is answered relative to its
+        // previous run when that is still in the model's context.
+        let delta = self.repeat_answer(
+            ctx,
+            repeat::CommandKey::new(
+                TOOL_BASH,
+                &parsed.command,
+                &effective_cwd.to_string_lossy(),
+                parsed.needs.as_deref(),
+                &parsed.secrets,
+                &format!("{profile:?}"),
+            ),
+            repeat::Run {
+                stdout: stdout.to_string(),
+                stderr: stderr.to_string(),
+                exit: output.exit_code,
+            },
+            &output,
+            !parsed.full,
+        );
+        let assemble = |middle: &[String]| {
+            // The line that explains why the command was not run as asked comes first.
+            let mut sections: Vec<String> = ran_confined.iter().cloned().collect();
+            sections.extend(head.iter().cloned());
+            sections.extend(middle.iter().cloned());
+            sections.extend(tail.iter().cloned());
+            sections.join("\n")
+        };
+        let content = assemble(&body);
         let mut raw_out = RawToolOutput {
-            content: sections.join("\n"),
+            content,
             is_error,
             exit_code: output.exit_code,
             taint: ctx.taint,
             notices: Vec::new(),
             baseline_full: None,
+            model_text: None,
         };
+        if let Some(delta) = delta {
+            raw_out.model_text = Some(assemble(&[delta]));
+            let full = raw_out.content.clone();
+            raw_out = raw_out.with_baseline_full(&full);
+        }
         if output.timed_out {
             raw_out.notices.push(format!(
                 "bash command timed out (receipt {receipt_key} marked Indeterminate)"
@@ -1865,18 +1913,64 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         })
     }
 
+    /// Decide how a finished run is answered and remember it. Returns the delta text when the
+    /// previous run of the same command is still in the model's context and the output is worth
+    /// answering relative to it; `None` means "send the full output". Only the mind's own calls
+    /// take part (a subagent has a context of its own). A run that was cancelled, timed out,
+    /// had its output cut by the cap or has no exit code is never compared and makes the next
+    /// run of that command a full one.
+    fn repeat_answer(
+        &self,
+        ctx: &ToolExecutionContext,
+        key: repeat::CommandKey,
+        run: repeat::Run,
+        output: &CommandOutput,
+        allow_delta: bool,
+    ) -> Option<String> {
+        if ctx.principal != Principal::Continuum {
+            return None;
+        }
+        let clean = !output.timed_out
+            && !output.cancelled
+            && !output.stdout_truncated
+            && !output.stderr_truncated
+            && output.exit_code.is_some();
+        let epoch = self
+            .diff_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .epoch();
+        let mut mem = self
+            .command_memory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        mem.sync_epoch(epoch);
+        let answer = if clean && allow_delta {
+            mem.previous(&key)
+                .and_then(|prev| repeat::delta_answer(prev, &run))
+        } else {
+            None
+        };
+        if clean {
+            mem.remember(key, run);
+        } else {
+            mem.forget(&key);
+        }
+        answer
+    }
+
     async fn run_inline_verify(
         &self,
         verify_cmd: Option<&str>,
         ctx: &ToolExecutionContext,
-    ) -> EngineResult<Option<(i32, String)>> {
+    ) -> EngineResult<Option<VerifyRun>> {
         let Some(cmd) = verify_cmd.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
 
         let host = match self.attached_host() {
             Ok(h) => h,
-            Err(out) => return Ok(Some((1, out.content))),
+            Err(out) => return Ok(Some(VerifyRun::plain(1, out.content))),
         };
         let effective_cwd = host.root.clone();
         let effective_sandbox = tighter(self.default_sandbox, ctx.sandbox);
@@ -1896,7 +1990,10 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         let output = match outcome {
             ShellOutcome::Finished { output, .. } => output,
             ShellOutcome::SpawnFailed(err_msg) => {
-                return Ok(Some((1, format!("verify_cmd failed to spawn: {err_msg}"))));
+                return Ok(Some(VerifyRun::plain(
+                    1,
+                    format!("verify_cmd failed to spawn: {err_msg}"),
+                )));
             }
         };
 
@@ -1922,8 +2019,26 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             combined.push_str("[stderr]\n");
             combined.push_str(&stderr);
         }
+        let run = repeat::Run {
+            stdout: stdout.to_string(),
+            stderr: stderr.to_string(),
+            exit: output.exit_code,
+        };
+        let key = repeat::CommandKey::new(
+            "verify_cmd",
+            cmd,
+            &effective_cwd.to_string_lossy(),
+            None,
+            &[],
+            &format!("{effective_sandbox:?}"),
+        );
+        let delta = self.repeat_answer(ctx, key, run, &output, true);
         let elided = elide_tool_output(&combined, Some(exit_code), &ElisionConfig::default());
-        Ok(Some((exit_code, elided.content)))
+        Ok(Some(VerifyRun {
+            exit: exit_code,
+            text: elided.content,
+            delta,
+        }))
     }
 
     async fn run_sandboxed_shell(
@@ -2437,6 +2552,41 @@ fn retry_hint(stdout: &str, stderr: &str, profile: SandboxProfile) -> Option<&'s
     None
 }
 
+/// What an inline `verify_cmd` produced: the (trimmed) output, and the delta against the
+/// previous run when one applies.
+struct VerifyRun {
+    exit: i32,
+    text: String,
+    delta: Option<String>,
+}
+
+impl VerifyRun {
+    fn plain(exit: i32, text: String) -> Self {
+        Self { exit, text, delta: None }
+    }
+
+    /// Append the verify section to `summary` (the full text, archived) and return the text
+    /// for the model when it differs.
+    fn append_to(self, summary: &mut String) -> Option<String> {
+        let head = format!("\n[verify_cmd exit={}]\n", self.exit);
+        let base_len = summary.len();
+        summary.push_str(&head);
+        summary.push_str(&self.text);
+        self.delta
+            .map(|d| format!("{}{head}{d}", &summary[..base_len]))
+    }
+}
+
+/// An edit tool's answer: `summary` is archived in full, `sent` (a verify delta) is what the
+/// model gets when it differs.
+fn edit_output(summary: String, sent: Option<String>, notice: String) -> RawToolOutput {
+    let mut out = RawToolOutput::ok(summary.clone()).with_notice(notice);
+    if let Some(sent) = sent {
+        out = out.with_model_text(sent).with_baseline_full(&summary);
+    }
+    out
+}
+
 enum ShellOutcome {
     Finished {
         receipt_key: String,
@@ -2568,6 +2718,10 @@ fn bash_def() -> ToolDef {
                     "type": "array",
                     "items": { "type": "string" },
                     "description": "Names of secrets from the secret index; set as environment variables for this command, never shown."
+                },
+                "full": {
+                    "type": "boolean",
+                    "description": "true: the whole output, not a delta against the previous run of this command."
                 }
             },
             "required": ["command"]
@@ -2880,6 +3034,9 @@ struct BashArgs {
     /// Names of stored secrets to expose to this command as environment variables.
     #[serde(default)]
     secrets: Vec<String>,
+    /// Send the whole output even when it repeats the previous run of this command.
+    #[serde(default)]
+    full: bool,
 }
 
 // ============================================================================
@@ -5430,9 +5587,9 @@ mod effector_tests {
         // It sits in the cached prefix: changing it is a deliberate act (update both numbers).
         assert_eq!(
             text,
-            r#"{"name":"bash","description":"Run a shell command confined to the workspace: writes only inside it, no network, home hidden. Ask for more with `needs`; the user is asked unless a rule allows it. Commands see only the opened folders (listed in context). Another folder is opened with `folder_open`.","input_schema":{"properties":{"command":{"type":"string"},"cwd":{"type":"string"},"needs":{"description":"network: still confined, network on. unconfined: no sandbox (home and the rest of the machine); not needed for paths in a folder the user mentioned.","enum":["network","unconfined"],"type":"string"},"secrets":{"description":"Names of secrets from the secret index; set as environment variables for this command, never shown.","items":{"type":"string"},"type":"array"},"timeout_ms":{"default":30000,"minimum":1,"type":"integer"}},"required":["command"],"type":"object"}}"#
+            r#"{"name":"bash","description":"Run a shell command confined to the workspace: writes only inside it, no network, home hidden. Ask for more with `needs`; the user is asked unless a rule allows it. Commands see only the opened folders (listed in context). Another folder is opened with `folder_open`.","input_schema":{"properties":{"command":{"type":"string"},"cwd":{"type":"string"},"full":{"description":"true: the whole output, not a delta against the previous run of this command.","type":"boolean"},"needs":{"description":"network: still confined, network on. unconfined: no sandbox (home and the rest of the machine); not needed for paths in a folder the user mentioned.","enum":["network","unconfined"],"type":"string"},"secrets":{"description":"Names of secrets from the secret index; set as environment variables for this command, never shown.","items":{"type":"string"},"type":"array"},"timeout_ms":{"default":30000,"minimum":1,"type":"integer"}},"required":["command"],"type":"object"}}"#
         );
-        assert!(text.len() < 920, "{} bytes", text.len());
+        assert!(text.len() < 1010, "{} bytes", text.len());
     }
 
     #[tokio::test]
@@ -5496,6 +5653,353 @@ mod effector_tests {
         assert!(out.is_error);
         assert!(out.content.starts_with("bash cwd '/ws/missing' does not exist"));
         assert_eq!(ops(&rec), vec!["stat"]);
+    }
+
+    // ---- delta answers for repeated commands ------------------------------------------------
+
+    fn log_lines(n: usize, bad: Option<usize>, tail: &str) -> String {
+        let mut s: String = (1..=n)
+            .map(|i| match bad {
+                Some(b) if b == i => format!("test case_{i:03} ... FAILED\n"),
+                _ => format!("test case_{i:03} ... ok\n"),
+            })
+            .collect();
+        s.push_str(tail);
+        s
+    }
+
+    fn exec_full(
+        stdout: &str,
+        stderr: &str,
+        exit: i32,
+        truncated: bool,
+        timed_out: bool,
+        cancelled: bool,
+    ) -> EffectResponse {
+        EffectResponse::Exec {
+            exit_code: Some(exit),
+            stdout: FileContent::Utf8(stdout.to_string()),
+            stderr: FileContent::Utf8(stderr.to_string()),
+            truncated,
+            timed_out,
+            cancelled,
+            pgid: Some(1),
+        }
+    }
+
+    /// A suite whose commands answer with `runs`, one after the other.
+    fn suite_running(
+        runs: Vec<EffectResponse>,
+    ) -> (
+        Arc<BuiltInToolSuite<InMemoryBackend>>,
+        Arc<RecordingEffector>,
+    ) {
+        let rec = Arc::new(RecordingEffector::new(&[("/ws/sub/keep", "")]));
+        let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(runs)));
+        rec.set_exec_handler(move |_, _| {
+            queue.lock().unwrap().pop_front().expect("a scripted run")
+        });
+        let (suite, _) = suite_on(&rec);
+        (suite, rec)
+    }
+
+    async fn run_cmd(
+        suite: &BuiltInToolSuite<InMemoryBackend>,
+        args: serde_json::Value,
+    ) -> RawToolOutput {
+        suite.execute(TOOL_BASH, args, &ctx()).await.unwrap()
+    }
+
+    fn sent(out: &RawToolOutput) -> &str {
+        out.model_text.as_deref().unwrap_or(&out.content)
+    }
+
+    #[tokio::test]
+    async fn a_repeated_command_with_the_same_output_is_answered_as_the_same() {
+        let log = log_lines(60, None, "");
+        let (suite, _) = suite_running(vec![
+            exec_full(&log, "", 0, false, false, false),
+            exec_full(&log, "", 0, false, false, false),
+        ]);
+        let first = run_cmd(&suite, json!({"command": "cargo test"})).await;
+        assert!(first.model_text.is_none() && first.baseline_full.is_none());
+        let second = run_cmd(&suite, json!({"command": "cargo test"})).await;
+        assert_eq!(
+            sent(&second),
+            "same output as the previous run of this command (exit 0, 60 lines)\n(full output: run with \"full\": true)"
+        );
+        // History and the baseline keep the full output.
+        assert_eq!(second.content, first.content);
+        assert_eq!(second.baseline_full.map(|b| b.0), Some(first.content.chars().count()));
+        assert!(!second.is_error);
+    }
+
+    #[tokio::test]
+    async fn a_small_change_in_a_long_output_shows_exactly_the_changed_lines() {
+        let (suite, _) = suite_running(vec![
+            exec_full(&log_lines(80, None, ""), "", 0, false, false, false),
+            exec_full(&log_lines(80, Some(40), ""), "", 0, false, false, false),
+        ]);
+        run_cmd(&suite, json!({"command": "cargo test"})).await;
+        let second = run_cmd(&suite, json!({"command": "cargo test"})).await;
+        let text = sent(&second);
+        assert_eq!(
+            text,
+            "2 lines changed of 80 since the previous run\n\
+             stdout:\n\
+             @@ -38,5 +38,5 @@\n \
+             test case_038 ... ok\n \
+             test case_039 ... ok\n\
+             -test case_040 ... ok\n\
+             +test case_040 ... FAILED\n \
+             test case_041 ... ok\n \
+             test case_042 ... ok\n\
+             (full output: run with \"full\": true)"
+        );
+        assert!(second.content.contains("test case_001 ... ok"), "full output archived");
+    }
+
+    #[tokio::test]
+    async fn an_exit_code_change_is_part_of_the_delta() {
+        let log = log_lines(60, None, "");
+        let (suite, _) = suite_running(vec![
+            exec_full(&log, "", 0, false, false, false),
+            exec_full(&log, "", 101, false, false, false),
+        ]);
+        run_cmd(&suite, json!({"command": "cargo test"})).await;
+        let second = run_cmd(&suite, json!({"command": "cargo test"})).await;
+        assert!(
+            sent(&second).starts_with("0 lines changed of 60 since the previous run; exit code 0 -> 101"),
+            "{}",
+            sent(&second)
+        );
+        assert!(second.is_error);
+    }
+
+    #[tokio::test]
+    async fn timing_only_differences_count_as_the_same() {
+        let (suite, _) = suite_running(vec![
+            exec_full(&log_lines(60, None, "test result: ok. finished in 0.42s\n"), "", 0, false, false, false),
+            exec_full(&log_lines(60, None, "test result: ok. finished in 1.97s\n"), "", 0, false, false, false),
+        ]);
+        run_cmd(&suite, json!({"command": "cargo test"})).await;
+        let second = run_cmd(&suite, json!({"command": "cargo test"})).await;
+        assert!(sent(&second).starts_with("same output as the previous run"), "{}", sent(&second));
+    }
+
+    #[tokio::test]
+    async fn a_rebase_between_runs_gives_the_full_output() {
+        let log = log_lines(60, None, "");
+        let (suite, _) = suite_running(vec![
+            exec_full(&log, "", 0, false, false, false),
+            exec_full(&log, "", 0, false, false, false),
+            exec_full(&log, "", 0, false, false, false),
+        ]);
+        run_cmd(&suite, json!({"command": "cargo test"})).await;
+        suite.diff_tracker().lock().unwrap().bump_epoch();
+        let after = run_cmd(&suite, json!({"command": "cargo test"})).await;
+        assert!(after.model_text.is_none());
+        // The run after the rebase is the new reference.
+        let again = run_cmd(&suite, json!({"command": "cargo test"})).await;
+        assert!(again.model_text.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_different_folder_mode_or_secret_set_gives_the_full_output() {
+        let log = log_lines(60, None, "");
+        let (suite, _) = suite_running(vec![
+            exec_full(&log, "", 0, false, false, false),
+            exec_full(&log, "", 0, false, false, false),
+            exec_full(&log, "", 0, false, false, false),
+            exec_full(&log, "", 0, false, false, false),
+            exec_full(&log, "", 0, false, false, false),
+        ]);
+        run_cmd(&suite, json!({"command": "cargo test"})).await;
+        let other_cwd = run_cmd(&suite, json!({"command": "cargo test", "cwd": "sub"})).await;
+        assert!(other_cwd.model_text.is_none());
+        let other_mode = run_cmd(&suite, json!({"command": "cargo test", "needs": "network"})).await;
+        assert!(other_mode.model_text.is_none());
+        let secrets = run_cmd(&suite, json!({"command": "cargo test", "secrets": ["TOKEN"]})).await;
+        assert!(secrets.model_text.is_none());
+        // Back in the first place, the first run is still the reference.
+        let back = run_cmd(&suite, json!({"command": "  cargo test\n"})).await;
+        assert!(back.model_text.is_some());
+    }
+
+    #[tokio::test]
+    async fn full_true_bypasses_the_delta_and_becomes_the_reference() {
+        let log = log_lines(60, None, "");
+        let (suite, _) = suite_running(vec![
+            exec_full(&log, "", 0, false, false, false),
+            exec_full(&log, "", 0, false, false, false),
+            exec_full(&log, "", 0, false, false, false),
+        ]);
+        run_cmd(&suite, json!({"command": "cargo test"})).await;
+        let forced = run_cmd(&suite, json!({"command": "cargo test", "full": true})).await;
+        assert!(forced.model_text.is_none() && forced.baseline_full.is_none());
+        assert!(forced.content.contains("test case_001 ... ok"));
+        let next = run_cmd(&suite, json!({"command": "cargo test"})).await;
+        assert!(next.model_text.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_unclean_earlier_run_gives_the_full_output() {
+        let log = log_lines(60, None, "");
+        for (truncated, timed_out, cancelled) in [(true, false, false), (false, true, false), (false, false, true)] {
+            let (suite, _) = suite_running(vec![
+                exec_full(&log, "", 0, false, false, false),
+                exec_full(&log, "", 0, truncated, timed_out, cancelled),
+                exec_full(&log, "", 0, false, false, false),
+                exec_full(&log, "", 0, false, false, false),
+            ]);
+            run_cmd(&suite, json!({"command": "cargo test"})).await;
+            // The unclean run itself is never a delta ...
+            let unclean = run_cmd(&suite, json!({"command": "cargo test"})).await;
+            assert!(unclean.model_text.is_none(), "{truncated} {timed_out} {cancelled}");
+            // ... and the run after it has no reference.
+            let after = run_cmd(&suite, json!({"command": "cargo test"})).await;
+            assert!(after.model_text.is_none(), "{truncated} {timed_out} {cancelled}");
+            let then = run_cmd(&suite, json!({"command": "cargo test"})).await;
+            assert!(then.model_text.is_some(), "{truncated} {timed_out} {cancelled}");
+        }
+    }
+
+    #[tokio::test]
+    async fn small_outputs_and_large_deltas_and_other_principals_get_the_full_output() {
+        let (suite, _) = suite_running(vec![
+            exec_full("a\nb\nc\n", "", 0, false, false, false),
+            exec_full("a\nb\nc\n", "", 0, false, false, false),
+            exec_full(&log_lines(60, None, ""), "", 0, false, false, false),
+            exec_full(&log_lines(60, Some(1), "").replace("ok", "FAILED"), "", 0, false, false, false),
+            exec_full(&log_lines(60, None, ""), "", 0, false, false, false),
+            exec_full(&log_lines(60, None, ""), "", 0, false, false, false),
+        ]);
+        run_cmd(&suite, json!({"command": "ls"})).await;
+        let small = run_cmd(&suite, json!({"command": "ls"})).await;
+        assert!(small.model_text.is_none(), "under 1 kB");
+        run_cmd(&suite, json!({"command": "big"})).await;
+        let large = run_cmd(&suite, json!({"command": "big"})).await;
+        assert!(large.model_text.is_none(), "a delta over 60% of the output is not worth it");
+        let sub_ctx = ToolExecutionContext {
+            principal: Principal::Subagent("explore".into()),
+            ..ctx()
+        };
+        let a = suite.execute(TOOL_BASH, json!({"command": "other"}), &sub_ctx).await.unwrap();
+        let b = suite.execute(TOOL_BASH, json!({"command": "other"}), &sub_ctx).await.unwrap();
+        assert!(a.model_text.is_none() && b.model_text.is_none(), "a subagent has its own context");
+    }
+
+    #[tokio::test]
+    async fn the_mask_hides_noise_but_the_lines_shown_are_the_real_ones() {
+        let noisy = |t: &str, pid: u32| {
+            let mut s = log_lines(60, None, "");
+            s.push_str(&format!("started pid {pid} at {t} in /tmp/.tmpAb{pid}Cd/x\n"));
+            s
+        };
+        let (suite, _) = suite_running(vec![
+            exec_full(&noisy("10:00:01", 4001), "", 0, false, false, false),
+            exec_full(&noisy("10:07:59", 4999), "", 0, false, false, false),
+        ]);
+        run_cmd(&suite, json!({"command": "run"})).await;
+        let second = run_cmd(&suite, json!({"command": "run"})).await;
+        assert!(sent(&second).starts_with("same output"), "{}", sent(&second));
+    }
+
+    #[tokio::test]
+    async fn verify_cmd_repeats_are_answered_as_deltas_and_the_edit_keeps_its_own_text() {
+        let (suite, _) = suite_running(vec![
+            exec_full(&log_lines(80, None, ""), "", 0, false, false, false),
+            exec_full(&log_lines(80, Some(10), ""), "", 0, false, false, false),
+        ]);
+        let write = |content: &str| {
+            json!({ "path": "notes/out.txt", "content": content, "verify_cmd": "cargo test" })
+        };
+        let first = suite.execute(TOOL_FS_WRITE, write("one\n"), &ctx()).await.unwrap();
+        assert!(first.model_text.is_none());
+        assert!(first.content.contains("[verify_cmd exit=0]\n"));
+        let second = suite.execute(TOOL_FS_WRITE, write("two\n"), &ctx()).await.unwrap();
+        let text = sent(&second);
+        assert!(text.starts_with("wrote notes/out.txt (4 bytes, 1 lines)\n[verify_cmd exit=0]\n2 lines changed of 80 since the previous run\nstdout:\n@@ -8,5 +8,5 @@"), "{text}");
+        assert!(text.contains("+test case_010 ... FAILED"));
+        // The archived text has the verify output in full (as before).
+        assert!(second.content.contains("test case_001 ... ok") || second.content.contains("omitted"), "{}", second.content);
+        assert!(second.baseline_full.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_delta_answer_goes_through_the_dispatcher_with_history_in_full_and_telemetry_sizes() {
+        use crate::engine::ToolDispatcher;
+        let log = log_lines(120, None, "");
+        let changed = log_lines(120, Some(60), "");
+        let (suite, _) = suite_running(vec![
+            exec_full(&log, "", 0, false, false, false),
+            exec_full(&changed, "", 1, false, false, false),
+        ]);
+        let mut registry = ToolRegistry::new();
+        suite.register_into(&mut registry);
+        let policy = PolicyConfig::from_toml(
+            r#"
+            [[rules]]
+            principal = "*"
+            tool = "*"
+            target = "*"
+            categories = ["host_shell"]
+            verdict = "allow"
+            "#,
+        )
+        .unwrap();
+        let dispatcher = ToolDispatcher::new(
+            registry,
+            policy,
+            agd_core::redact::SecretRedactor::new(&[]),
+            ElisionConfig::default(),
+        );
+        let mut backend = InMemoryBackend::new();
+        let (mut receipt_seq, mut tool_seq) = (1u64, 1u64);
+        let mut results = Vec::new();
+        for id in ["c1", "c2"] {
+            let call = agd_core::schema::ToolCall {
+                id: id.into(),
+                name: TOOL_BASH.into(),
+                arguments: json!({"command": "cargo test"}),
+                malformed: None,
+                repaired: false,
+            };
+            let out = dispatcher
+                .dispatch_call(
+                    &mut backend,
+                    &ShardId::Continuum,
+                    &Principal::Continuum,
+                    None,
+                    TaintLevel::TrustedUser,
+                    1_000,
+                    &mut receipt_seq,
+                    &mut tool_seq,
+                    &call,
+                )
+                .await
+                .unwrap();
+            results.push(out);
+        }
+        let (first, second) = (&results[0], &results[1]);
+        let a = first.raw_stats.unwrap();
+        let b = second.raw_stats.unwrap();
+        assert!(!a.delta_answer && a.baseline_full.is_none());
+        assert!(b.delta_answer);
+        // Raw size is the full output; what was kept is the delta; the baseline is the full text.
+        assert!(b.chars > 2_000, "{}", b.chars);
+        assert!(second.result.content.chars().count() < b.chars / 5, "{}", second.result.content);
+        assert!(b.baseline_full.is_some_and(|(chars, _)| chars >= b.chars));
+        assert!(second.result.content.contains("+test case_060 ... FAILED"));
+        assert!(second.result.is_error);
+        // The stored history of the second call holds the full output.
+        let stored = backend
+            .get(&ShardId::Continuum, "tools/00000000000000000002", &agd_core::schema::Prop::Raw)
+            .unwrap()
+            .expect("history entry");
+        let stored = String::from_utf8(stored.value).unwrap();
+        assert!(stored.contains("test case_001 ... ok") && stored.contains("test case_060 ... FAILED"), "{stored}");
+        assert!(!stored.contains("lines changed of"));
     }
 
     #[tokio::test]

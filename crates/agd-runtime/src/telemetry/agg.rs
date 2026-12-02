@@ -173,6 +173,9 @@ pub struct ToolRecord {
     /// `repaired` (arguments reconstructed by a safe repair); empty otherwise. Never the text.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub args_issue: String,
+    /// A repeated command answered as a delta against its previous run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delta_answer: bool,
 }
 
 /// One turn of the mind (a queued prompt, including its stop-hook retries and steers).
@@ -202,6 +205,8 @@ pub struct ToolAgg {
     pub malformed: u64,
     #[serde(default)]
     pub repaired: u64,
+    #[serde(default)]
+    pub deltas: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -372,6 +377,9 @@ impl Agg {
             "repaired" => e.repaired += 1,
             _ => {}
         }
+        if t.delta_answer {
+            e.deltas += 1;
+        }
         self.tool_raw_chars += t.raw_chars;
         self.tool_kept_chars += t.kept_chars;
         if t.omitted_lines > 0 {
@@ -464,6 +472,7 @@ impl Agg {
             e.errors += v.errors;
             e.malformed += v.malformed;
             e.repaired += v.repaired;
+            e.deltas += v.deltas;
         }
         self.ttft.merge(&o.ttft);
         self.turn_ms.merge(&o.turn_ms);
