@@ -129,6 +129,16 @@ A separate chunk (plan item H3, now `agd eval`); this spec fixes its shape so `/
 - **The claim.** "X% cheaper with no quality drop" is supported when the cost interval excludes zero and the solve-rate difference interval is within a stated margin (default: arm A no worse than 3 points below arm B). Otherwise the report says what it does show.
 - The latest result file is read by the daemon and returned in `report.verified`.
 
+### 6.1 A retention curve, and two more arms (added 2026-12-02)
+
+From `docs/research/2611.39952-active-vision-transformers.md`, ideas 1, 6 and 7.
+
+- **Retention curve.** Arm A is run at several context budgets (for example 100%, 50%, 25% and 12% of the model's window given to the mind). The report gives, per budget, the solve rate **relative to arm B at full context** and the cost relative to arm B: a curve, not one number. The headline claim is then stated as "at budget X we keep Y% of the solve rate for Z% of the cost", and the curve shows where quality starts to fall.
+- **Memory carried against memory reset.** For task sets that come in sequences on one project, arm A runs twice: waking with what it learned on the earlier tasks, and starting each task fresh with the same brief. This answers whether the long-lived memory helps, and on which kinds of task.
+- **Damaged memory.** Arm A again, with a share of its remembered facts made stale or removed before the task (files changed behind its back, a remembered decision reversed). Measured: does it notice and re-check, or act on the stale fact; and the solve rate against the undamaged run.
+- Every arm is recorded in the result file with its settings, so `/agatho` can show the curve and the comparisons, each with its sample size and interval.
+- Runs spend real tokens. The command prints an estimate (calls, tokens and cost from the task count, repeats and budgets, using the catalogue prices) and asks for confirmation before it starts, unless `--yes` is given; `--dry-run` prints the plan only; a spending cap (`--max-usd`) stops the run when reached and reports what was completed.
+
 ## 7. Tests and acceptance
 
 - A scripted session with fixed usage, tool outputs and timestamps produces an exactly expected report (every measured field).
