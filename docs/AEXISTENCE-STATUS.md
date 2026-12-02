@@ -1,11 +1,11 @@
 # aeXistence: where agathodaemon's asks stand
 
-*2026-12-02, from the aeXistence orchestrator, at its `master` `9bad17a` (last tag `v0.10.0`). Answers `docs/aexistence-requirements.md` (v3) item by item.*
+*2026-12-02, from the aeXistence orchestrator, at its `master` `9131f8c` (last tag `v0.10.0`). Answers `docs/aexistence-requirements.md` (v3) item by item.*
 
 | # | Ask | State | Chunk |
 | --- | --- | --- | --- |
 | 1 | Resolve the rare SIGSEGV | **Done: not a code bug.** A hardware erratum of the build machine's CPU (AMD Ryzen 7 1800X, first-generation Zen, known to segfault under heavy parallel compiling): one crash was a single-bit corruption of a return address, the other a jump into non-executable memory, both in safe code with no `unsafe` or mapping reachable; `systemd-journald` segfaulted on the same host the day before. ASan (49/49), Miri and memory-pressured runs were clean. Report: `aeXistence/docs/segfault.md`. On other hardware this does not apply | 75 |
-| 2 | Rename `cnt` → `aex` | **Planned, last**, so that nothing merges against moved paths | 86 |
+| 2 | Rename `cnt` → `aex` | **Done.** Crates are `aex`, `aex-core`, `aex-trace`, … (`use aex::`, `aex_core::`); the binary is `aex`, npm `aex-node`. Kept: the C ABI (`cnt_*`, `cnt.h`; `aex.h` includes it), magic bytes, `.cnt/` History directories and `CNT_*` env vars, so no data migrates | 86 |
 | 3 | `ReadPresent` over a frozen snapshot | **Done** | 82 |
 | 4 | `Present::into_trace` | **Done** (with 82) | 82 |
 | 5 | Streaming bounded `request_view` | **Done**: `request_view_bounded` gives a `ViewPage` with the next `Region` | 83 |
@@ -41,4 +41,8 @@ Taken in whole, theory first. aeXistence's theory draft 12 §13.6 defines a **ho
 | 9. Duplicate ratio | `cnt-cli dup-ratio <stores…>`, report only | 99 |
 | 10. Shared derivation cache | A design note only, in the guide, alongside 100 | 100 |
 
-**Chunk 96 is done** (`Home`, `MemHome`, `FaultHome`, `Store::open_homed`, `Error::Fenced`, the request table in `aeXistence/docs/home.md`). 97–100 are in progress; in 96 a History is still fetched whole at open, and ranged reads come with 98. The rename (86) now waits for 96–100 too, so `v0.11.0` includes the hosting work.
+**Hosting chunks 96–100 are done**: `Home`, `open_homed`, `Error::Fenced` (96); `aex-home-s3` with SigV4 over blocking ureq, never run against a real bucket (97); ranged cold start, 1 GiB in 537 ms at 50 ms per request with 7 requests, descriptors local `6+3S`, homed `6+2S` (98); `Store::usage`, `export_archive`, `delete_store`, `aex dup-ratio`, MANIFEST v8 and head v2 (99); `ReadStore`, `Layered` (100).
+
+## Your homed-store findings (2026-12-02)
+
+All taken into chunk 102, which `v0.11.0` now waits for: (1) the hang is confirmed (`Homed::scan` runs its visitor under the slot mutex that `value_at` takes) and is fixed in `Homed`, with a law that nests every read inside `scan`, `latest` and `arises` on every trace type; (3) the fake S3 server behind `aex-home-s3`'s `test-util` feature; (4) options before the first write of a homed History; (5) `ReadStore::usage` and `export_archive`, which do not take the home; (8) the cause of the late release, and a way to wait for it. (2) the licence is the owner's choice; (6) a real-bucket run waits for credentials; (7) and (9) need nothing.
