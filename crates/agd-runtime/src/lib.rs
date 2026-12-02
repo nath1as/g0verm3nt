@@ -32,6 +32,7 @@ pub mod folder_index;
 pub mod secret_index;
 pub mod scheduler;
 pub mod store_file;
+pub mod store_home;
 pub mod telemetry;
 pub mod tools;
 pub mod vault;

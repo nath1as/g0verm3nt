@@ -5,6 +5,7 @@
 
 pub mod agatho;
 pub mod eval;
+pub mod store;
 
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -50,6 +51,20 @@ pub enum CliError {
     Core(#[from] CoreError),
     #[error(transparent)]
     Provider(#[from] ProviderError),
+    /// Another instance took the store's home; this daemon stopped (exit status
+    /// [`agd_runtime::store_home::EXIT_FENCED`]).
+    #[error("{}", agd_runtime::store_home::FENCED_NOTICE)]
+    Fenced,
+}
+
+impl CliError {
+    /// The process exit status: 75 for a fenced daemon, 1 for everything else.
+    pub fn exit_status(&self) -> u8 {
+        match self {
+            CliError::Fenced => agd_runtime::store_home::EXIT_FENCED,
+            _ => 1,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, CliError>;
@@ -104,6 +119,9 @@ pub enum Command {
     Bench(BenchArgs),
     /// The controlled experiment: agathodaemon against a plain append-only loop on tasks with a check.
     Eval(eval::EvalArgs),
+    /// What the store holds and how to take it elsewhere (`usage`, `export`, `import-state`).
+    #[command(hide = true)]
+    Store(store::StoreArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
@@ -638,6 +656,7 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Command::Shutdown(args) => run_shutdown(args).await,
         Command::Bench(args) => run_bench(args).await,
         Command::Eval(args) => eval::run_eval(args).await,
+        Command::Store(args) => store::run_store(args).await,
     }
 }
 
@@ -744,10 +763,14 @@ pub async fn run_daemon(args: DaemonArgs) -> Result<()> {
         }
     }
 
+    let fenced = daemon.fenced();
     daemon
         .shutdown()
         .await
         .map_err(|e| CliError::DaemonProtocol(e.to_string()))?;
+    if fenced {
+        return Err(CliError::Fenced);
+    }
     Ok(())
 }
 
@@ -1180,6 +1203,41 @@ async fn run_bench(args: BenchArgs) -> Result<()> {
 mod tests {
     use super::*;
     use agd_core::schema::ProviderId;
+
+    #[test]
+    fn a_fenced_daemon_has_its_own_exit_status() {
+        assert_eq!(CliError::Fenced.exit_status(), 75);
+        assert_eq!(CliError::InvalidArgument("x".into()).exit_status(), 1);
+        assert_eq!(CliError::Fenced.to_string(), "this mind was opened elsewhere; this instance is stopping");
+    }
+
+    #[tokio::test]
+    async fn store_usage_and_export_work_on_a_local_store() {
+        use agd_aex::AexBackend;
+        use agd_core::backend::ContinuumBackend;
+        use agd_core::schema::{Prop, ShardId};
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        {
+            let mut b = AexBackend::open(&store).unwrap();
+            b.put_in_place(&ShardId::Continuum, "k", Prop::Text, b"value").unwrap();
+            b.flush().unwrap();
+        }
+        let config = dir.path().join("none.toml");
+        let archive = dir.path().join("out.agdarchive");
+        let args = |sub| store::StoreArgs { sub, store: Some(store.clone()), config: Some(config.clone()) };
+        store::run_store(args(store::StoreSub::Usage { json: true })).await.unwrap();
+        store::run_store(args(store::StoreSub::Export { file: archive.clone() })).await.unwrap();
+        assert!(std::fs::metadata(&archive).unwrap().len() > 0);
+        // An existing archive is never overwritten.
+        assert!(store::run_store(args(store::StoreSub::Export { file: archive })).await.is_err());
+        // There is no home to import into from a local configuration.
+        let err = store::run_store(args(store::StoreSub::ImportState { from: store.clone(), vault_path: None }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no home"), "{err}");
+    }
+
 
     #[test]
     fn parses_infer_no_hooks_model_and_json() {

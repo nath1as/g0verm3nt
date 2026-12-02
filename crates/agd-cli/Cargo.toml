@@ -15,6 +15,7 @@ path = "src/bin/agathodaemond.rs"
 
 [dependencies]
 clap.workspace = true
+agd-aex.workspace = true
 agd-core.workspace = true
 agd-proto.workspace = true
 agd-providers.workspace = true
@@ -25,3 +26,6 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 toml.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

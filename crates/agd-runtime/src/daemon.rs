@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agd_aex::AexBackend;
+use agd_aex::{AexBackend, StoreControl};
 use agd_core::backend::ContinuumBackend;
 use agd_core::decider::{
     DeciderInput, ModelTierChoice, RouteQuestion, RoutingDecision, extract_workspace_file_candidates,
@@ -68,6 +68,7 @@ use crate::sandbox::SandboxedRunner;
 use crate::scheduler::{
     ApprovalBroker, ApprovalNotice, IdleAction, IdleRestTracker, IntentionScheduler,
 };
+use crate::store_home::{EXIT_FENCED, FENCED_NOTICE, StateSync, state_files};
 use crate::tools::BuiltInToolSuite;
 
 const DEFAULT_EVENT_RING_CAPACITY: usize = 512;
@@ -161,6 +162,11 @@ pub struct DaemonHostConfig {
     /// LLM calls one turn of the mind may make (`None`: the engine's default). `agd eval` sets it
     /// so both arms run under the same step limit.
     pub max_steps_per_turn: Option<usize>,
+    /// Test hook: an in-memory home standing in for the bucket (no network). Makes the store
+    /// homed, with the cache and durability of `[store]`.
+    pub store_home: Option<agd_aex::DynHome>,
+    /// How long a store that could not be saved waits before the daemon tries again.
+    pub store_retry: Duration,
 }
 
 impl fmt::Debug for DaemonHostConfig {
@@ -225,7 +231,21 @@ impl DaemonHostConfig {
             record_store: None,
             price_refresh: None,
             max_steps_per_turn: None,
+            store_home: None,
+            store_retry: Duration::from_millis(STORE_RETRY_MS),
         }
+    }
+
+    /// How long a store that could not be saved waits before trying again (default 5 s).
+    pub fn with_store_retry(mut self, retry: Duration) -> Self {
+        self.store_retry = retry;
+        self
+    }
+
+    /// Test hook: use `home` as the store's home (see [`Self::store_home`]).
+    pub fn with_store_home(mut self, home: agd_aex::DynHome) -> Self {
+        self.store_home = Some(home);
+        self
     }
 
     /// Limit the LLM calls of one turn of the mind (see [`Self::max_steps_per_turn`]).
@@ -1034,6 +1054,7 @@ struct DaemonControlHandler {
     note_user_text: Arc<dyn Fn(&str) + Send + Sync>,
     telemetry: Arc<Telemetry>,
     apperception: Arc<Apperception>,
+    store: Arc<StoreWatch>,
 }
 
 /// Builds [`DaemonStatusSnapshot`]s and publishes `StatusChanged` events (PROTOCOL-V1 section 6).
@@ -1709,6 +1730,21 @@ impl ControlHandler for DaemonControlHandler {
                     | IpcRequest::ContextReport
                     | IpcRequest::AgathoReport { .. }
             );
+            let is_shutdown = matches!(req, IpcRequest::Shutdown);
+            // A fenced daemon accepts no more work (it may still be asked to stop).
+            if !read_only && !is_shutdown && self.store.check_fenced() {
+                return Ok(IpcResponse::Error {
+                    code: "fenced".into(),
+                    message: FENCED_NOTICE.into(),
+                });
+            }
+            // What the answer tells the user is saved must be in the home first.
+            let saves = matches!(
+                req,
+                IpcRequest::SetModel { .. }
+                    | IpcRequest::ProviderSetCredential { .. }
+                    | IpcRequest::ProviderClear { .. }
+            );
             let result = match req {
                 req @ (IpcRequest::ProviderList
                 | IpcRequest::ListModels
@@ -1717,10 +1753,27 @@ impl ControlHandler for DaemonControlHandler {
                 | IpcRequest::ProviderClear { .. }) => self.handle_provider(req).await,
                 req => self.handle_sync(req),
             };
-            let resp = match result {
+            let mut resp = match result {
                 Ok(resp) => resp,
                 Err((code, message)) => IpcResponse::Error { code, message },
             };
+            if (saves || is_shutdown) && self.store.homed() {
+                let store = Arc::clone(&self.store);
+                let settled = tokio::task::spawn_blocking(move || store.settle())
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                if let (Err(why), IpcResponse::Ack { detail, .. }) = (settled, &mut resp) {
+                    let note = if self.store.is_fenced() {
+                        FENCED_NOTICE.to_string()
+                    } else {
+                        format!("not saved to the store yet: {why}; it will be retried")
+                    };
+                    *detail = Some(match detail.take() {
+                        Some(d) => format!("{d} ({note})"),
+                        None => note,
+                    });
+                }
+            }
             if !read_only {
                 // Queues, mounts, intentions, approvals or taint may have changed.
                 self.status.publish();
@@ -2094,6 +2147,180 @@ fn save_pin_registry(store_dir: &Path, pins: &McpPinRegistry) {
     }
 }
 
+/// How long a store that could not be saved waits before the loop tries again.
+const STORE_RETRY_MS: u64 = 5_000;
+/// How often a homed store is asked whether a commit is due (the library has no timer thread).
+const STORE_COMMIT_TICK: Duration = Duration::from_millis(250);
+
+/// The daemon's view of its store's home: saving (acknowledgement), the fence, and the small
+/// state files. In a local store it does nothing (every method is a no-op), so today's behaviour
+/// is untouched.
+///
+/// "Saved" is only ever said after [`StoreWatch::settle`] returned Ok: a head naming every
+/// change so far is in the home. The daemon says it at: turn end (before `TurnFinished`), before
+/// it reports idle, before sleep and shutdown, and before answering `Shutdown`, a key or a model
+/// choice.
+struct StoreWatch {
+    backend: SharedBackend<AexBackend>,
+    control: StoreControl,
+    homed: bool,
+    state: Option<StateSync>,
+    live: Arc<LiveStreamTracker>,
+    ipc_state: Arc<ContinuumIpcState>,
+    shutdown_tx: watch::Sender<bool>,
+    wakeup: Arc<Notify>,
+    fenced: AtomicBool,
+    retry_ms: u64,
+    /// The last flush error, while the store is not saved.
+    unsettled: Mutex<Option<String>>,
+}
+
+impl StoreWatch {
+    fn homed(&self) -> bool {
+        self.homed
+    }
+
+    fn is_fenced(&self) -> bool {
+        self.fenced.load(Ordering::Acquire)
+    }
+
+    /// Whether the home was taken by another instance (asks the store; no request is made).
+    fn check_fenced(&self) -> bool {
+        if self.homed && self.control.fenced().is_some() {
+            self.note_fenced();
+        }
+        self.is_fenced()
+    }
+
+    /// Tells attached clients once, and stops the daemon. Nothing is retried or written.
+    fn note_fenced(&self) {
+        if self.fenced.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.live.record_event(
+            &self.ipc_state.events,
+            TurnEventKind::AttentionUpdate {
+                lane: AttentionLane::Now,
+                summary: FENCED_NOTICE.to_string(),
+            },
+        );
+        let _ = self.shutdown_tx.send(true);
+        self.wakeup.notify_waiters();
+    }
+
+    /// Whether the last attempt to save failed (the daemon does not report idle meanwhile).
+    fn unsettled(&self) -> bool {
+        self.unsettled.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    fn note_error(&self, err: &CoreError) -> String {
+        if matches!(err, CoreError::Fenced { .. }) {
+            self.note_fenced();
+            return FENCED_NOTICE.to_string();
+        }
+        let msg = err.to_string();
+        let first = {
+            let mut u = self.unsettled.lock().unwrap_or_else(|e| e.into_inner());
+            let first = u.as_deref() != Some(msg.as_str());
+            *u = Some(msg.clone());
+            first
+        };
+        if first {
+            self.live.record_event(
+                &self.ipc_state.events,
+                TurnEventKind::AttentionUpdate {
+                    lane: AttentionLane::Now,
+                    summary: format!(
+                        "Not saved: the store could not reach its home ({msg}). Changes since the last save are not safe yet; trying again."
+                    ),
+                },
+            );
+        }
+        msg
+    }
+
+    /// Writes the state files that changed, then commits a head naming every change so far.
+    /// Ok only once that head is in the home. A failure is shown (event, and the daemon does
+    /// not report idle) and is retried at the next opportunity.
+    fn settle(&self) -> std::result::Result<(), String> {
+        if !self.homed {
+            return Ok(());
+        }
+        if self.check_fenced() {
+            return Err(FENCED_NOTICE.to_string());
+        }
+        let mut result = Ok(());
+        if let Some(state) = &self.state {
+            // An unreadable file is no reason not to save the rest.
+            if let Err(e) = state.push_changed() {
+                result = Err(e);
+            }
+        }
+        let flushed = self
+            .backend
+            .inner()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .flush();
+        if let Err(e) = flushed {
+            result = Err(e);
+        }
+        match result {
+            Ok(()) => {
+                let was = self.unsettled.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if was.is_some() {
+                    self.live.record_event(
+                        &self.ipc_state.events,
+                        TurnEventKind::AttentionUpdate {
+                            lane: AttentionLane::Ambient,
+                            summary: "The store is saved to its home again.".to_string(),
+                        },
+                    );
+                }
+                Ok(())
+            }
+            Err(e) => Err(self.note_error(&e)),
+        }
+    }
+
+    /// Group commit for a burst of writes to a local store (no-op for a homed one).
+    fn burst(self: &Arc<Self>) -> Burst {
+        if !self.homed {
+            self.backend.inner().lock().unwrap_or_else(|e| e.into_inner()).begin_batch();
+        }
+        Burst { watch: Arc::clone(self), open: true }
+    }
+}
+
+/// Ends the group commit [`StoreWatch::burst`] began (also on an early return).
+struct Burst {
+    watch: Arc<StoreWatch>,
+    open: bool,
+}
+
+impl Burst {
+    fn end(&mut self) {
+        if std::mem::take(&mut self.open) && !self.watch.homed {
+            let r = self
+                .watch
+                .backend
+                .inner()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .end_batch();
+            if let Err(err) = r {
+                tracing::warn!(error = %err, "group commit at turn end failed");
+            }
+        }
+    }
+}
+
+impl Drop for Burst {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
 struct TurnLoopResources {
     /// Client-effector mode: host-bound tools are unavailable and must not be mentioned.
     hosted: bool,
@@ -2125,6 +2352,7 @@ struct TurnLoopResources {
     shutdown_rx: watch::Receiver<bool>,
     telemetry: Arc<Telemetry>,
     apperception: Arc<Apperception>,
+    store: Arc<StoreWatch>,
 }
 
 impl TurnLoopResources {
@@ -2152,6 +2380,27 @@ async fn run_continuum_loop(mut res: TurnLoopResources) {
             let mut b = res.backend.clone();
             if let Err(err) = sched.collect_due(&mut b, now_ms, &res.ipc_state.steering) {
                 tracing::warn!(error = %err, "failed collecting due intentions");
+            }
+        }
+
+        // 1b. A homed store: stop when the home was taken; and before the daemon can report
+        //     idle, save everything so far (state files and a head naming every change).
+        if res.store.homed() {
+            if res.store.check_fenced() {
+                break;
+            }
+            let nothing_queued = {
+                let mb = res.mailbox.lock().unwrap_or_else(|e| e.into_inner());
+                mb.prompts.is_empty()
+                    && !res.ipc_state.steering.has_steer()
+                    && res.ipc_state.steering.follow_up_len() == 0
+            };
+            if nothing_queued {
+                let store = Arc::clone(&res.store);
+                let _ = tokio::task::spawn_blocking(move || store.settle()).await;
+                if res.store.is_fenced() {
+                    break;
+                }
             }
         }
 
@@ -2189,7 +2438,8 @@ async fn run_continuum_loop(mut res: TurnLoopResources) {
                 })
             } else {
                 mb.turn_active = false;
-                res.ipc_state.set_continuum_idle(true);
+                // Idle is said only for a store that is saved.
+                res.ipc_state.set_continuum_idle(!res.store.unsettled());
                 None
             }
         };
@@ -2250,6 +2500,12 @@ async fn run_continuum_loop(mut res: TurnLoopResources) {
             }
         }
 
+        if idle_action == IdleAction::FireSleepNow && res.store.homed() {
+            // Before the mind sleeps (and its container may): everything is in the home.
+            let store = Arc::clone(&res.store);
+            let _ = tokio::task::spawn_blocking(move || store.settle()).await;
+        }
+
         let next_idle_ms = match idle_action {
             IdleAction::WaitUntilMs(t) => Some(t),
             _ => None,
@@ -2259,6 +2515,13 @@ async fn run_continuum_loop(mut res: TurnLoopResources) {
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
             (None, None) => None,
+        };
+        // A store that could not be saved is tried again, with no one asking.
+        let wake_at_ms = if res.store.unsettled() {
+            let retry = now_epoch_ms().saturating_add(res.store.retry_ms);
+            Some(wake_at_ms.map_or(retry, |t| t.min(retry)))
+        } else {
+            wake_at_ms
         };
 
         match wake_at_ms {
@@ -2832,6 +3095,7 @@ async fn execute_queued_turn(
         }
     }
 
+    let mut burst = res.store.burst();
     res.telemetry.end_turn(&final_outcome);
     if let Some(id) = &decision_id {
         res.apperception.finish_turn(
@@ -2844,13 +3108,23 @@ async fn execute_queued_turn(
             ),
         );
     }
+    if res.store.homed() {
+        // Turn end in a homed store: the telemetry of the turn is written, then everything is
+        // saved to the home, and only then is the turn said to be finished.
+        res.telemetry.flush();
+        let store = Arc::clone(&res.store);
+        let _ = tokio::task::spawn_blocking(move || store.settle()).await;
+    }
+    burst.end();
     res.live_stream.record_event(
         &res.ipc_state.events,
         TurnEventKind::TurnFinished {
             outcome: final_outcome,
         },
     );
-    res.telemetry.flush_in_background();
+    if !res.store.homed() {
+        res.telemetry.flush_in_background();
+    }
 
     finish_turn_mailbox_state(res);
 }
@@ -2864,7 +3138,7 @@ fn finish_turn_mailbox_state(res: &TurnLoopResources) {
             || res.ipc_state.steering.follow_up_len() > 0
     };
     if !has_more_queued {
-        res.ipc_state.set_continuum_idle(true);
+        res.ipc_state.set_continuum_idle(!res.store.unsettled());
     }
     // End of turn: usage totals, cost, idle flag and queue counts.
     res.status.publish();
@@ -2899,11 +3173,7 @@ impl DaemonHost {
         // 1. Single-daemon exclusive flock.
         let lock = DaemonLock::acquire(&cfg.lock_path, &cfg.socket_path)?;
 
-        // 2. Native aexistence Store<StdDir> + LRU ShardPool backend + crash receipt reconciliation.
-        let mut backend = SharedBackend::new(AexBackend::open(&cfg.store_dir)?);
-        let reconciled_receipts_on_boot = reconcile_planned_receipts_on_boot(&mut backend)?;
-
-        // 3. Config, policy, hooks, redactor, router.
+        // 2. Config first: it says where the store lives (`[store]`).
         let raw_config_toml = match (&cfg.agd_config, cfg.config_path.as_deref()) {
             (None, Some(p)) => std::fs::read_to_string(p).ok(),
             _ => None,
@@ -2911,6 +3181,43 @@ impl DaemonHost {
         let agd_config = match cfg.agd_config {
             Some(c) => c,
             None => AgdConfig::load_from_path_or_default(cfg.config_path.as_deref())?,
+        };
+
+        // The durable backend: a local directory store (default) or a homed store over a bucket,
+        // behind the same `AexBackend`; then crash receipt reconciliation.
+        let opened = crate::store_home::open_backend(
+            &cfg.store_dir,
+            &agd_config,
+            cfg.store_home.clone(),
+            cfg.vault_key
+                .as_ref()
+                .is_some_and(|k| !k.expose().trim().is_empty()),
+        )
+        .map_err(|e| match e {
+            crate::store_home::StoreOpenError::Config(c) => DaemonError::Config(c),
+            crate::store_home::StoreOpenError::Store(c) => DaemonError::Core(c),
+            other => DaemonError::Config(ConfigError::Invalid(other.to_string())),
+        })?;
+        let store_homed = opened.homed;
+        let store_secrets = opened.secrets;
+        let store_control = opened.backend.control();
+        let mut backend = SharedBackend::new(opened.backend);
+        let reconciled_receipts_on_boot = reconcile_planned_receipts_on_boot(&mut backend)?;
+
+        // 3. Policy, hooks, redactor, router.
+        // In a homed store the small state files (vault, chosen model, prices, MCP pins, eval
+        // summary) are carried by the store, not by this machine's disk: laid down now, before
+        // anything reads them, and written back when they change.
+        let state_sync = if store_homed {
+            let vault_path = cfg
+                .vault_path
+                .clone()
+                .unwrap_or_else(|| cfg.store_dir.join(VAULT_FILE));
+            let sync = StateSync::new(backend.clone(), state_files(&cfg.store_dir, &vault_path));
+            sync.pull()?;
+            Some(sync)
+        } else {
+            None
         };
         // One shared Host (probed once) behind the runner used by m5/orchestration and the
         // effector used by the built-in tools.
@@ -3002,6 +3309,10 @@ impl DaemonHost {
             router_keys.entry(id.clone()).or_insert_with(|| key.clone());
         }
         let redactor = agd_config.build_secret_redactor();
+        for secret in &store_secrets {
+            // The object-store credentials never reach a log, an event or a record.
+            redactor.add_secret(secret);
+        }
         if let Some(g) = &guarded {
             // Every stored secret value, so that no path that was not scrubbed by the engine
             // can carry one into the history, events or logs either.
@@ -3156,6 +3467,20 @@ impl DaemonHost {
             redactor.clone(),
         ));
         let wakeup_notify = Arc::new(Notify::new());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let store = Arc::new(StoreWatch {
+            backend: backend.clone(),
+            control: store_control,
+            homed: store_homed,
+            state: state_sync,
+            live: Arc::clone(&live_stream),
+            ipc_state: Arc::clone(&ipc_state),
+            shutdown_tx: shutdown_tx.clone(),
+            wakeup: Arc::clone(&wakeup_notify),
+            fenced: AtomicBool::new(false),
+            retry_ms: u64::try_from(cfg.store_retry.as_millis()).unwrap_or(u64::MAX).max(1),
+            unsettled: Mutex::new(None),
+        });
         let shared_diff_tracker = Arc::new(Mutex::new(TurnDiffTracker::new()));
 
         // 5. Approval broker, built-in tools, orchestration tools, desktop & MCP servers.
@@ -3276,6 +3601,9 @@ impl DaemonHost {
             }
         }
         save_pin_registry(&cfg.store_dir, &pin_registry);
+        if let Err(why) = store.settle() {
+            eprintln!("agd: warning: the store could not be saved to its home at start: {why}");
+        }
         registry = registry.with_pin_registry(pin_registry);
         registry.pin_server_deferred_tools("builtin");
         if client_mode {
@@ -3339,7 +3667,6 @@ impl DaemonHost {
         let pending_model: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let active_workers = Arc::new(AtomicUsize::new(0));
         let pending_clean_rebase = Arc::new(AtomicBool::new(false));
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let status = Arc::new(StatusPublisher {
             ipc_state: Arc::clone(&ipc_state),
@@ -3420,8 +3747,37 @@ impl DaemonHost {
             shutdown_rx: shutdown_rx.clone(),
             telemetry: Arc::clone(&telemetry),
             apperception: Arc::clone(&apperception),
+            store: Arc::clone(&store),
         };
         let loop_handle = tokio::spawn(run_continuum_loop(loop_res));
+        if store_homed {
+            // The library has no timer thread: a `Batch { millis }` commit by age is driven here.
+            let store = Arc::clone(&store);
+            let mut stop = shutdown_rx.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        () = tokio::time::sleep(STORE_COMMIT_TICK) => {}
+                        _ = stop.changed() => break,
+                    }
+                    if store.is_fenced() {
+                        break;
+                    }
+                    if store.control.next_commit_due().is_none_or(|t| t > std::time::Instant::now()) {
+                        continue;
+                    }
+                    let control = store.control.clone();
+                    let done = tokio::task::spawn_blocking(move || control.commit_due()).await;
+                    match done {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            let _ = store.note_error(&e);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            });
+        }
 
         // Provider keys marked in the secrets file follow the file: picked up when golem changes
         // it (local daemon only). Errors from a file that became invalid go to the log once.
@@ -3487,6 +3843,7 @@ impl DaemonHost {
             note_user_text,
             telemetry: Arc::clone(&telemetry),
             apperception: Arc::clone(&apperception),
+            store: Arc::clone(&store),
         });
 
         let ipc_server = UnixIpcServer::bind_with_control(
@@ -3514,6 +3871,7 @@ impl DaemonHost {
             mcp_clients,
             reconciled_receipts_on_boot,
             telemetry,
+            store,
         })
     }
 }
@@ -3625,12 +3983,22 @@ pub struct RunningDaemon {
     mcp_clients: Vec<McpClient>,
     reconciled_receipts_on_boot: usize,
     telemetry: Arc<Telemetry>,
+    store: Arc<StoreWatch>,
 }
 
 impl RunningDaemon {
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
+
+    /// Whether another instance took this one's home: the daemon is stopping, wrote nothing
+    /// more, and the process should exit with [`EXIT_FENCED`].
+    pub fn fenced(&self) -> bool {
+        self.store.check_fenced()
+    }
+
+    /// The exit status for a fenced daemon.
+    pub const EXIT_FENCED: u8 = EXIT_FENCED;
 
     /// Number of orphaned `Planned` receipts reconciled into `Indeterminate` on daemon boot.
     pub fn reconciled_receipts_on_boot(&self) -> usize {
@@ -3682,8 +4050,21 @@ impl RunningDaemon {
             server.shutdown().await;
         }
 
-        self.telemetry.flush();
-        {
+        if self.store.homed() {
+            if !self.store.check_fenced() {
+                self.telemetry.flush();
+                if let Err(why) = self.store.settle() {
+                    if !self.store.is_fenced() {
+                        // Visible to the caller (exit status, stderr): not everything was saved.
+                        return Err(CoreError::Backend(format!(
+                            "the store could not be saved to its home at shutdown: {why}"
+                        ))
+                        .into());
+                    }
+                }
+            }
+        } else {
+            self.telemetry.flush();
             let guard = self
                 .backend
                 .inner()

@@ -29,18 +29,26 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+mod handle;
+pub use handle::DynHome;
+
+/// The in-memory and fault-injecting homes, for tests of everything above the adapter (no
+/// network). `Home` is the trait a driver implements.
+pub mod home {
+    pub use super::aex_trace::home::{FaultHome, Home, MemHome};
+}
+use handle::{Backing, Handle, fenced_at};
+
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use aex::{Alone, Ask, Bound, ComputeOptions, Distance, Present, Request, Standing};
 use aex_core::{
-    Cut, Error as AexError, Expr, FactIn, HistoryId, Order, PropSet, Region, Trace, TraceRead,
+    Cut, Error as AexError, Expr, FactIn, HistoryId, Order, PropSet, Region, TraceRead,
     ValueState,
 };
 use aex_trace::file::Durability;
-use aex_trace::io::Dir;
 use aex_trace::io::std::StdDir;
-use aex_trace::store::{Store, Stored};
 use agd_core::backend::{
     ContinuumBackend, FactStanding, MountRecord, RecallHit, StoredFact, compute_minhash_sketch,
     score_recall_candidate_with_mismatch,
@@ -87,6 +95,7 @@ pub fn apperception_history_id() -> HistoryId {
 enum AuxHistory {
     Telemetry,
     Apperception,
+    State,
 }
 
 impl AuxHistory {
@@ -94,6 +103,7 @@ impl AuxHistory {
         match self {
             Self::Telemetry => telemetry_history_id(),
             Self::Apperception => apperception_history_id(),
+            Self::State => state_history_id(),
         }
     }
 
@@ -101,6 +111,7 @@ impl AuxHistory {
         match self {
             Self::Telemetry => TELEMETRY_PROP,
             Self::Apperception => APPERCEPTION_PROP,
+            Self::State => STATE_PROP,
         }
     }
 
@@ -108,8 +119,28 @@ impl AuxHistory {
         match self {
             Self::Telemetry => "telemetry",
             Self::Apperception => "apperception",
+            Self::State => "state",
         }
     }
+
+    /// The kind name used by `agd store usage`.
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Telemetry => "telemetry",
+            Self::Apperception => "apperception",
+            Self::State => "daemon-state",
+        }
+    }
+}
+
+/// Property of the facts in the daemon-owned state History (small daemon files that must
+/// survive a sleep of a hosted mind: vault, chosen model, prices, MCP pins, eval summary).
+const STATE_PROP: &[u8] = b"agd/state";
+
+/// Deterministic 32-byte [`HistoryId`] of the daemon-owned state History. Like the telemetry
+/// History it is not derived from a [`ShardId`]: nothing can mount, list, recall or materialise it.
+pub fn state_history_id() -> HistoryId {
+    HistoryId(*blake3::hash(b"agathodaemon/state/v1").as_bytes())
 }
 
 /// Deterministic 32-byte [`HistoryId`] of the daemon-owned telemetry History. It is not derived
@@ -118,7 +149,7 @@ pub fn telemetry_history_id() -> HistoryId {
     HistoryId(*blake3::hash(b"agathodaemon/telemetry/v1").as_bytes())
 }
 
-/// Default maximum open `Present<Stored<StdDir>>` handles in [`ShardPool`].
+/// Default maximum open `Present<Handle>` handles in [`ShardPool`].
 pub const DEFAULT_MAX_OPEN_SHARDS: usize = 32;
 
 /// User-visible property set excluding internal mount/link, derived catalog, and shard-index facts.
@@ -202,7 +233,7 @@ impl ShardStandingReport {
 /// Configuration for [`AexBackend`] and its [`ShardPool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AexConfig {
-    /// Maximum open `Present<Stored<StdDir>>` writers held simultaneously (`>= 2`).
+    /// Maximum open `Present<Handle>` writers held simultaneously (`>= 2`).
     pub max_open_shards: usize,
     /// Whether to `sync()` the shard's `FileTrace` after each mutation.
     pub sync_on_write: bool,
@@ -224,13 +255,65 @@ pub fn shard_history_id(shard: &ShardId) -> HistoryId {
 }
 
 fn map_aex_err(context: &str, err: AexError) -> CoreError {
+    if let Some(at) = fenced_at(&err) {
+        return CoreError::Fenced { at };
+    }
     CoreError::Backend(format!("{context}: {err:?}"))
 }
 
-/// Retry transient `AexError::Invalid("locked")` that can occur on POSIX when a sibling thread
-/// calls `fork()` in the microsecond window between `Stored::files()` dropping its creation lock
-/// and `FileTrace::create_as` re-acquiring `LOCK` before the forked child finishes `execve`.
-fn retry_transient_lock<T>(mut op: impl FnMut() -> aex_core::Result<T>) -> aex_core::Result<T> {
+/// A row of an answer with its value, owned.
+struct OwnedRow {
+    key: Vec<u8>,
+    prop: Vec<u8>,
+    time: u64,
+    hash: [u8; 32],
+    value: Option<Vec<u8>>,
+}
+
+/// `Present::request` with values, as owned rows. `Present::request` reads each value from inside
+/// the scan of the trace; a homed History holds its lock for the whole scan and takes it again
+/// for the value, so for one the rows are asked for without values and the values read after
+/// (the same bytes, read by `(time, key, prop)`).
+fn request_rows(
+    present: &Present<Handle>,
+    mut req: Request,
+) -> std::result::Result<Vec<OwnedRow>, AexError> {
+    let want_values = req.values;
+    let two_phase = want_values && present.trace().is_homed();
+    if two_phase {
+        req.values = false;
+    }
+    let ans = present.request(&req, &Alone)?;
+    let mut out = Vec::with_capacity(ans.rows.len());
+    for row in ans.rows {
+        let value = if two_phase {
+            if row.state == ValueState::Kept {
+                Some(
+                    present
+                        .trace()
+                        .value(row.time, row.key.as_bytes(), row.prop.as_bytes())?
+                        .into_owned(),
+                )
+            } else {
+                None
+            }
+        } else {
+            row.value.map(|v| v.into_owned())
+        };
+        out.push(OwnedRow {
+            key: row.key.as_bytes().to_vec(),
+            prop: row.prop.as_bytes().to_vec(),
+            time: row.time,
+            hash: row.hash.0,
+            value,
+        });
+    }
+    Ok(out)
+}
+
+/// Retries `Invalid("locked")` for a short while: a previous holder of the History in this
+/// process is still letting go.
+fn retry_while_released<T>(mut op: impl FnMut() -> aex_core::Result<T>) -> aex_core::Result<T> {
     let mut tries = 0u32;
     loop {
         match op() {
@@ -294,88 +377,69 @@ impl From<PersistedMountMeta> for MountRecord {
     }
 }
 
-/// Apply `agathodaemon` storage policies to a freshly opened writer.
-///
-/// Options set on an empty `Stored` are queued and applied when its files are created, i.e. before
-/// the first write, and persist in `MANIFEST` (v7) across reopen. For a History that already has
-/// files (possibly created under the old per-open scheme) each option is applied only when it is
-/// not already in effect, so a modern reopen writes nothing. Durability follows the runtime
-/// config and is set on every open.
-fn configure_stored(stored: &mut Stored<StdDir>, sync_on_write: bool) {
-    let (similar, compressed, mapped) = match stored.trace() {
-        Some(ft) => (
-            ft.similar().clone(),
-            ft.compressed().clone(),
-            ft.mapping_enabled(),
-        ),
-        None => Default::default(),
-    };
-    for prop in [&b"text"[..], b"summary"] {
-        if !similar.contains(prop) {
-            stored.set_similar(prop, true);
-        }
-    }
-    for prop in [&b"json"[..], b"raw"] {
-        if !compressed.contains(prop) {
-            stored.set_compressed(prop, true);
-        }
-    }
-    stored.set_durability(if sync_on_write {
-        Durability::EveryChange
-    } else {
-        Durability::Os
-    });
-    if !mapped {
-        let _ = stored.enable_mapping();
-    }
-}
-
 struct PooledShard {
-    present: Present<Stored<StdDir>>,
+    present: Present<Handle>,
     last_used_tick: u64,
 }
 
-/// LRU pool of open `Present<Stored<StdDir>>` handles bounding open file descriptors.
+/// LRU pool of open `Present<Handle>` writers bounding open file descriptors.
 struct ShardPool {
-    store: Store<StdDir>,
+    store: Backing,
     config: AexConfig,
+    /// Commit policy of a homed History (ignored for a local store).
+    durability: Durability,
     tick: u64,
     open: BTreeMap<ShardId, PooledShard>,
     evictions: u64,
     known_shards: BTreeSet<ShardId>,
-    /// The daemon-owned Histories (telemetry, apperception record), each opened on first use.
-    /// Never in `open` or `known_shards`.
-    aux: BTreeMap<AuxHistory, Present<Stored<StdDir>>>,
+    /// The daemon-owned Histories (telemetry, apperception record, daemon state), each opened
+    /// on first use. Never in `open` or `known_shards`.
+    aux: BTreeMap<AuxHistory, Present<Handle>>,
+    /// Open group commits (see [`AexBackend::begin_batch`]); handles touched for writing while
+    /// it is above zero begin a batch of their own.
+    batch_depth: usize,
 }
 
 impl ShardPool {
-    fn new(store: Store<StdDir>, mut config: AexConfig) -> Self {
+    fn new(store: Backing, durability: Durability, mut config: AexConfig) -> Self {
         config.max_open_shards = config.max_open_shards.max(2);
         Self {
             store,
             config,
+            durability,
             tick: 0,
             open: BTreeMap::new(),
             evictions: 0,
             known_shards: BTreeSet::new(),
             aux: BTreeMap::new(),
+            batch_depth: 0,
         }
     }
 
-    /// Borrow the `Present` of a daemon-owned History, creating the History on first use.
-    fn aux_mut(&mut self, which: AuxHistory) -> Result<&mut Present<Stored<StdDir>>> {
-        if !self.aux.contains_key(&which) {
-            let label = which.label();
-            let mut stored = retry_transient_lock(|| {
-                self.store.writer(which.id(), Some(WRITER_HOLDER_NAME))
-            })
+    fn open_handle(&self, id: HistoryId, label: &str) -> Result<Present<Handle>> {
+        // Only here can `locked` be a passing state: a previous holder of the History in this
+        // process (a daemon that has just shut down, whose last clones drop on other threads) is
+        // still letting go. Creation itself needs no retry: `Store::writer` holds the History's
+        // creation lock into the trace (aexistence chunk 87), so a sibling thread's fork cannot
+        // leave it held (see the fork test).
+        let mut handle = retry_while_released(|| self.store.writer(id, WRITER_HOLDER_NAME))
             .map_err(|e| map_aex_err(&format!("Store::writer({label})"), e))?;
-            configure_stored(&mut stored, self.config.sync_on_write);
-            let present = Present::open(stored)
-                .map_err(|e| map_aex_err(&format!("Present::open({label})"), e))?;
+        handle.configure(self.config.sync_on_write, self.durability);
+        Present::open(handle).map_err(|e| map_aex_err(&format!("Present::open({label})"), e))
+    }
+
+    /// Borrow the `Present` of a daemon-owned History, creating the History on first use.
+    fn aux_mut(&mut self, which: AuxHistory) -> Result<&mut Present<Handle>> {
+        if !self.aux.contains_key(&which) {
+            let present = self.open_handle(which.id(), which.label())?;
             self.aux.insert(which, present);
         }
-        Ok(self.aux.get_mut(&which).expect("just opened"))
+        let depth = self.batch_depth;
+        let present = self.aux.get_mut(&which).expect("just opened");
+        if depth > 0 {
+            present.trace_mut().begin_batch();
+        }
+        Ok(present)
     }
 
     fn has_persisted_history(&self, id: HistoryId) -> Result<bool> {
@@ -407,14 +471,29 @@ impl ShardPool {
         if let Some(victim_shard) = candidate
             && let Some(mut victim) = self.open.remove(&victim_shard)
         {
-            let _ = victim.present.trace_mut().sync();
+            let t = victim.present.trace_mut();
+            let _ = t.end_batch();
+            let _ = t.sync_local();
             self.evictions = self.evictions.saturating_add(1);
         }
     }
 
-    /// Borrow an open `Present` only if the shard is already open or exists on disk in `STORE`.
+    /// Borrow an open `Present` only if the shard is already open or exists in `STORE`.
     /// Never allocates or opens handles for untouched empty shards on read paths.
-    fn get_existing_mut(&mut self, shard: &ShardId) -> Result<Option<&mut Present<Stored<StdDir>>>> {
+    fn get_existing_mut(&mut self, shard: &ShardId) -> Result<Option<&mut Present<Handle>>> {
+        self.get_existing_inner(shard, false)
+    }
+
+    /// As [`Self::get_existing_mut`], for a path that is about to write.
+    fn get_existing_for_write(&mut self, shard: &ShardId) -> Result<Option<&mut Present<Handle>>> {
+        self.get_existing_inner(shard, true)
+    }
+
+    fn get_existing_inner(
+        &mut self,
+        shard: &ShardId,
+        write: bool,
+    ) -> Result<Option<&mut Present<Handle>>> {
         if !self.open.contains_key(shard) {
             let hid = shard_history_id(shard);
             if !self.has_persisted_history(hid)? {
@@ -422,33 +501,33 @@ impl ShardPool {
             }
             self.open_into_pool(shard.clone(), hid)?;
         }
-        self.tick = self.tick.saturating_add(1);
-        let tick = self.tick;
-        let entry = self.open.get_mut(shard).expect("just opened shard");
-        entry.last_used_tick = tick;
-        Ok(Some(&mut entry.present))
+        Ok(Some(self.touch(shard, write)))
     }
 
     /// Borrow or create an open `Present` for write paths.
-    fn get_or_open_mut(&mut self, shard: &ShardId) -> Result<&mut Present<Stored<StdDir>>> {
+    fn get_or_open_mut(&mut self, shard: &ShardId) -> Result<&mut Present<Handle>> {
         if !self.open.contains_key(shard) {
             let hid = shard_history_id(shard);
             self.open_into_pool(shard.clone(), hid)?;
         }
+        Ok(self.touch(shard, true))
+    }
+
+    fn touch(&mut self, shard: &ShardId, write: bool) -> &mut Present<Handle> {
         self.tick = self.tick.saturating_add(1);
         let tick = self.tick;
+        let depth = self.batch_depth;
         let entry = self.open.get_mut(shard).expect("just opened shard");
         entry.last_used_tick = tick;
-        Ok(&mut entry.present)
+        if write && depth > 0 {
+            entry.present.trace_mut().begin_batch();
+        }
+        &mut entry.present
     }
 
     fn open_into_pool(&mut self, shard: ShardId, hid: HistoryId) -> Result<()> {
         self.evict_one_if_needed();
-        let mut stored = retry_transient_lock(|| self.store.writer(hid, Some(WRITER_HOLDER_NAME)))
-            .map_err(|e| map_aex_err(&format!("Store::writer({})", shard.slug()), e))?;
-        configure_stored(&mut stored, self.config.sync_on_write);
-        let present = Present::open(stored)
-            .map_err(|e| map_aex_err(&format!("Present::open({})", shard.slug()), e))?;
+        let present = self.open_handle(hid, &shard.slug())?;
         self.tick = self.tick.saturating_add(1);
         self.open.insert(
             shard,
@@ -460,32 +539,68 @@ impl ShardPool {
         Ok(())
     }
 
+    /// Ends one level of group commit; at the outermost, one sync per handle that began one.
+    fn end_batch(&mut self) -> Result<()> {
+        if self.batch_depth == 0 {
+            return Ok(());
+        }
+        self.batch_depth -= 1;
+        if self.batch_depth > 0 {
+            return Ok(());
+        }
+        let mut first: Option<CoreError> = None;
+        let handles = self
+            .aux
+            .iter_mut()
+            .map(|(w, p)| (w.label().to_string(), p))
+            .chain(self.open.iter_mut().map(|(s, e)| (s.slug(), &mut e.present)));
+        for (label, present) in handles {
+            if let Err(e) = present.trace_mut().end_batch()
+                && first.is_none()
+            {
+                first = Some(map_aex_err(&format!("commit_batch({label})"), e));
+            }
+        }
+        match first {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
     fn flush_all(&mut self) -> Result<()> {
         for (which, t) in &mut self.aux {
-            t.trace_mut()
-                .sync()
+            let t = t.trace_mut();
+            t.end_batch()
+                .and_then(|()| t.sync_local())
                 .map_err(|e| map_aex_err(&format!("Stored::sync({})", which.label()), e))?;
         }
         for (shard, entry) in &mut self.open {
-            entry
-                .present
-                .trace_mut()
-                .sync()
+            let t = entry.present.trace_mut();
+            t.end_batch()
+                .and_then(|()| t.sync_local())
                 .map_err(|e| map_aex_err(&format!("Stored::sync({})", shard.slug()), e))?;
         }
-        self.store
-            .dir()
-            .sync()
-            .map_err(|e| map_aex_err("StdDir::sync", e))?;
+        self.store.sync_store().map_err(|e| {
+            map_aex_err(
+                if self.store.is_homed() {
+                    "HomeStore::flush"
+                } else {
+                    "StdDir::sync"
+                },
+                e,
+            )
+        })?;
         Ok(())
     }
 }
 
-/// Native `aexistence`-backed [`ContinuumBackend`] over `Store<StdDir>` and an LRU [`ShardPool`].
+/// Native `aexistence`-backed [`ContinuumBackend`] over a local directory store or a homed store
+/// (see [`AexBackend::open_homed`]) and an LRU [`ShardPool`].
 pub struct AexBackend {
     store_dir: PathBuf,
     aex_dir: PathBuf,
     config: AexConfig,
+    backing: Backing,
     pool: Mutex<ShardPool>,
 }
 
@@ -499,10 +614,67 @@ impl std::fmt::Debug for AexBackend {
         f.debug_struct("AexBackend")
             .field("store_dir", &self.store_dir)
             .field("aex_dir", &self.aex_dir)
+            .field("homed", &self.backing.is_homed())
             .field("config", &self.config)
             .field("open_shards", &open_len)
             .field("evictions", &evictions)
             .finish()
+    }
+}
+
+/// Options of a homed store beyond the [`DynHome`] itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HomedOptions {
+    /// When a change is committed to the home (see `docs/home.md`, "Acknowledgement and durability").
+    pub durability: StoreDurability,
+    /// Bytes of the cache's History files and read blocks kept (`None`: unbounded).
+    pub cache_budget_bytes: Option<u64>,
+}
+
+impl Default for HomedOptions {
+    fn default() -> Self {
+        Self {
+            durability: StoreDurability::default(),
+            cache_budget_bytes: None,
+        }
+    }
+}
+
+/// Commit policy for the Histories of a homed store (config key `[store] durability`). Local
+/// stores ignore it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreDurability {
+    /// Every change commits a head before it returns: at most the one call in flight is lost.
+    EveryChange,
+    /// The change that leaves `changes` uncommitted commits, and so does the first call that
+    /// finds the oldest uncommitted change `millis` old (the daemon also drives `commit_due`).
+    Batch { changes: u32, millis: u64 },
+    /// Only at `flush` (turn end, idle, sleep, shutdown) and when a handle drops.
+    Flush,
+}
+
+/// The default for a hosted mind: `Batch { changes: 16, millis: 1000 }`.
+pub const DEFAULT_BATCH_CHANGES: u32 = 16;
+/// See [`DEFAULT_BATCH_CHANGES`].
+pub const DEFAULT_BATCH_MILLIS: u64 = 1000;
+
+impl Default for StoreDurability {
+    fn default() -> Self {
+        StoreDurability::Batch {
+            changes: DEFAULT_BATCH_CHANGES,
+            millis: DEFAULT_BATCH_MILLIS,
+        }
+    }
+}
+
+impl StoreDurability {
+    fn to_library(self) -> Durability {
+        match self {
+            StoreDurability::EveryChange => Durability::EveryChange,
+            StoreDurability::Batch { changes, millis } => Durability::Batch { changes, millis },
+            StoreDurability::Flush => Durability::Os,
+        }
     }
 }
 
@@ -514,8 +686,62 @@ impl AexBackend {
 
     /// Open or initialize an `aexistence` store under `<store_dir>/aex` with custom [`AexConfig`].
     pub fn open_with_config(store_dir: impl AsRef<Path>, config: AexConfig) -> Result<Self> {
-        let store_dir = store_dir.as_ref().to_path_buf();
-        let aex_dir = store_dir.join(AEX_STORE_SUBDIR);
+        let (store_dir, aex_dir) = Self::prepare_dirs(store_dir.as_ref(), AEX_STORE_SUBDIR)?;
+        let backing = Backing::open_local(StdDir::new(&aex_dir))
+            .map_err(|e| map_aex_err("Store::open", e))?;
+        Self::finish_open(store_dir, aex_dir, config, backing, Durability::Os)
+    }
+
+    /// Open the store whose truth is `home`. `store_dir` is local and may vanish; `cache_dir`
+    /// is the cache (any directory; it is emptied of what the home does not name). Taking the
+    /// home fences any other instance. Nothing above the adapter changes.
+    pub fn open_homed(
+        store_dir: impl AsRef<Path>,
+        home: DynHome,
+        cache_dir: impl AsRef<Path>,
+        homed: HomedOptions,
+        config: AexConfig,
+    ) -> Result<Self> {
+        let store_dir = store_dir.as_ref();
+        fs::create_dir_all(store_dir).map_err(|e| {
+            CoreError::Backend(format!(
+                "failed to create directory '{}': {e}",
+                store_dir.display()
+            ))
+        })?;
+        let cache_dir = cache_dir.as_ref();
+        fs::create_dir_all(cache_dir).map_err(|e| {
+            CoreError::Backend(format!(
+                "failed to create cache directory '{}': {e}",
+                cache_dir.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        let _ = fs::set_permissions(cache_dir, fs::Permissions::from_mode(0o700));
+        let backing = Backing::open_homed(
+            home,
+            StdDir::new(cache_dir),
+            homed.cache_budget_bytes,
+        )
+        .map_err(|e| map_aex_err("Store::open_homed", e))?;
+        let config = AexConfig {
+            // A homed History's commit policy is its durability; a per-write sync would be a
+            // store-wide commit.
+            sync_on_write: false,
+            ..config
+        };
+        Self::finish_open(
+            store_dir.to_path_buf(),
+            cache_dir.to_path_buf(),
+            config,
+            backing,
+            homed.durability.to_library(),
+        )
+    }
+
+    fn prepare_dirs(store_dir: &Path, sub: &str) -> Result<(PathBuf, PathBuf)> {
+        let store_dir = store_dir.to_path_buf();
+        let aex_dir = store_dir.join(sub);
         fs::create_dir_all(&aex_dir).map_err(|e| {
             CoreError::Backend(format!(
                 "failed to create store directory '{}': {e}",
@@ -537,15 +763,23 @@ impl AexBackend {
                 ))
             })?;
         }
+        Ok((store_dir, aex_dir))
+    }
 
-        let store = Store::open(StdDir::new(&aex_dir))
-            .map_err(|e| map_aex_err("Store::open", e))?;
-        let mut pool = ShardPool::new(store, config);
+    fn finish_open(
+        store_dir: PathBuf,
+        aex_dir: PathBuf,
+        config: AexConfig,
+        backing: Backing,
+        durability: Durability,
+    ) -> Result<Self> {
+        let mut pool = ShardPool::new(backing.clone(), durability, config);
         Self::seed_known_shards(&mut pool)?;
         Ok(Self {
             store_dir,
             aex_dir,
             config,
+            backing,
             pool: Mutex::new(pool),
         })
     }
@@ -607,14 +841,13 @@ impl AexBackend {
         let key = shard_index_key(shard);
         let slug = shard.slug();
         let present = pool.get_or_open_mut(&ShardId::Continuum)?;
-        retry_transient_lock(|| {
-            present.arise_in_place(&[FactIn {
+        present
+            .arise_in_place(&[FactIn {
                 key: key.as_bytes(),
                 prop: SHARD_INDEX_PROP,
                 value: slug.as_bytes(),
             }])
-        })
-        .map_err(|e| map_aex_err("Present::arise_in_place(shard_index)", e))?;
+            .map_err(|e| map_aex_err("Present::arise_in_place(shard_index)", e))?;
         Self::finish_write(present, sync_on_write)?;
         pool.known_shards.insert(ShardId::Continuum);
         pool.known_shards.insert(shard.clone());
@@ -631,9 +864,24 @@ impl AexBackend {
         &self.aex_dir
     }
 
-    /// Number of currently open `Present<Stored<StdDir>>` handles in the pool.
+    /// Number of currently open `Present<Handle>` handles in the pool.
     pub fn open_shard_count(&self) -> usize {
         self.pool.lock().unwrap_or_else(|e| e.into_inner()).open.len()
+    }
+
+    /// Length and digest of a shard's History (its identity at its present length), or `None`
+    /// when it has no files. Equal digests mean equal Histories.
+    pub fn shard_digest(&self, shard: &ShardId) -> Result<Option<(u64, [u8; 32])>> {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(present) = guard.get_existing_mut(shard)? else {
+            return Ok(None);
+        };
+        let len = present.len();
+        let digest = present
+            .trace()
+            .digest(len)
+            .map_err(|e| map_aex_err("TraceRead::digest", e))?;
+        Ok(Some((len, digest.0)))
     }
 
     /// Total number of LRU handle evictions performed since open.
@@ -693,7 +941,7 @@ impl AexBackend {
         Ok(out)
     }
 
-    fn read_shard_catalog(present: &Present<Stored<StdDir>>) -> Result<Option<ShardCatalog>> {
+    fn read_shard_catalog(present: &Present<Handle>) -> Result<Option<ShardCatalog>> {
         if present.len() == 0 {
             return Ok(None);
         }
@@ -735,8 +983,8 @@ impl AexBackend {
         let sync_on_write = self.config.sync_on_write;
         let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         let present = guard.get_or_open_mut(shard)?;
-        let computed = retry_transient_lock(|| {
-            present.compute_with(
+        let computed = present
+            .compute_with(
                 CATALOG_OP,
                 shard.slug().as_bytes(),
                 &ComputeOptions {
@@ -770,8 +1018,7 @@ impl AexBackend {
                     )])
                 },
             )
-        })
-        .map_err(|e| map_aex_err("Present::compute_with(catalog)", e))?;
+            .map_err(|e| map_aex_err("Present::compute_with(catalog)", e))?;
         Self::finish_write(present, sync_on_write)?;
         let catalog = Self::read_shard_catalog(present)?.ok_or_else(|| {
             CoreError::Backend(format!(
@@ -877,11 +1124,14 @@ impl AexBackend {
                 value: v,
             })
             .collect();
-        retry_transient_lock(|| present.arise_in_place(&ins))
+        // Measured: one `arise_in_place` call is one change, so a group commit around it saves
+        // nothing (`with_batch` pays off across calls: see `begin_batch`).
+        present
+            .arise_in_place(&ins)
             .map_err(|e| map_aex_err(&format!("Present::arise_in_place({label})"), e))?;
         present
             .trace_mut()
-            .sync()
+            .sync_local()
             .map_err(|e| map_aex_err(&format!("Stored::sync({label})"), e))?;
         Ok(())
     }
@@ -924,15 +1174,13 @@ impl AexBackend {
             ground: None,
             values: true,
         };
-        let ans = present
-            .request(&req, &Alone)
+        let rows = request_rows(present, req)
             .map_err(|e| map_aex_err(&format!("Present::request({label})"), e))?;
-        let mut out: Vec<(String, Vec<u8>)> = ans
-            .rows
+        let mut out: Vec<(String, Vec<u8>)> = rows
             .into_iter()
             .filter_map(|row| {
-                let value = row.value?.into_owned();
-                let key = std::str::from_utf8(row.key.as_bytes()).ok()?.to_string();
+                let value = row.value?;
+                let key = std::str::from_utf8(&row.key).ok()?.to_string();
                 Some((key, value))
             })
             .collect();
@@ -962,22 +1210,268 @@ impl AexBackend {
             .map_err(|e| map_aex_err(&format!("Present::eject({label})"), e))?;
         present
             .trace_mut()
-            .sync()
+            .sync_local()
             .map_err(|e| map_aex_err(&format!("Stored::sync({label})"), e))?;
         Ok(())
     }
 
     fn finish_write(
-        present: &mut Present<Stored<StdDir>>,
+        present: &mut Present<Handle>,
         sync_on_write: bool,
     ) -> Result<()> {
         if sync_on_write {
             present
                 .trace_mut()
-                .sync()
+                .sync_local()
                 .map_err(|e| map_aex_err("Stored::sync", e))?;
         }
         Ok(())
+    }
+}
+
+/// Credentials and place of an S3-compatible home (AWS S3, Cloudflare R2, MinIO). The secret
+/// never appears in `Debug`.
+#[derive(Clone)]
+pub struct S3Settings {
+    pub endpoint: String,
+    pub bucket: String,
+    /// Empty, or ending in `/`.
+    pub prefix: String,
+    /// `auto` for R2.
+    pub region: String,
+    pub access_key: String,
+    pub secret_key: String,
+    pub session_token: Option<String>,
+}
+
+impl std::fmt::Debug for S3Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Settings")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("region", &self.region)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An S3-compatible [`DynHome`] (the only place that names `cnt-home-s3`).
+pub fn s3_home(s: &S3Settings) -> Result<DynHome> {
+    let home = cnt_home_s3::S3Home::new(
+        &s.endpoint,
+        &s.bucket,
+        &s.prefix,
+        cnt_home_s3::Credentials {
+            access_key: s.access_key.clone(),
+            secret_key: s.secret_key.clone(),
+            session_token: s.session_token.clone(),
+            region: s.region.clone(),
+        },
+    )
+    .map_err(|e| map_aex_err("S3Home::new", e))?;
+    Ok(DynHome::new(home))
+}
+
+/// Storage used by one History.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HistoryUsageRow {
+    /// Hex of the History id.
+    pub id: String,
+    /// `continuum`, `project`, `topic`, `external`, `agent`, `swarm`, `telemetry`,
+    /// `apperception`, `daemon-state`, or `unknown`.
+    pub kind: String,
+    pub logical: u64,
+    pub stored: u64,
+}
+
+/// Logical and stored bytes per History kind and in total (see `agd store usage`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StoreUsage {
+    /// `"dir"` or `"homed"`.
+    pub home: String,
+    pub logical: u64,
+    /// Local: the bytes in the store directory. Homed: every object the home holds for the
+    /// store (as of the last committed head), retired ones included.
+    pub stored: u64,
+    pub by_kind: BTreeMap<String, (u64, u64)>,
+    pub histories: Vec<HistoryUsageRow>,
+}
+
+/// The parts of the store the daemon needs without the shard pool's lock: committing, fencing,
+/// usage. Clones share the store.
+#[derive(Clone)]
+pub struct StoreControl(Backing);
+
+impl StoreControl {
+    pub fn is_homed(&self) -> bool {
+        self.0.is_homed()
+    }
+
+    /// `Some(at)` once another instance has taken the home.
+    pub fn fenced(&self) -> Option<u64> {
+        self.0.fenced()
+    }
+
+    /// Commits a head naming every change so far (homed only; a local store has nothing to do).
+    /// Returns only after the head is in the home.
+    pub fn flush(&self) -> Result<()> {
+        match self.0.homed() {
+            Some(h) => h.flush().map_err(|e| map_aex_err("HomeStore::flush", e)),
+            None => Ok(()),
+        }
+    }
+
+    /// Commits if the durability setting says a commit is due now (the library has no timer).
+    pub fn commit_due(&self) -> Result<bool> {
+        match self.0.homed() {
+            Some(h) => h
+                .commit_due()
+                .map_err(|e| map_aex_err("HomeStore::commit_due", e)),
+            None => Ok(false),
+        }
+    }
+
+    /// The instant the next commit is due, if one is pending.
+    pub fn next_commit_due(&self) -> Option<std::time::Instant> {
+        self.0.homed().and_then(|h| h.due())
+    }
+
+    /// Bytes of the cache (homed only).
+    pub fn cached_bytes(&self) -> u64 {
+        self.0.homed().map_or(0, |h| h.cached_bytes())
+    }
+
+    /// Number of the last head this instance committed (homed only).
+    pub fn acknowledged_head(&self) -> u64 {
+        self.0.homed().map_or(0, |h| h.acknowledged())
+    }
+}
+
+impl AexBackend {
+    /// Whether the store's truth is a home rather than the local directory.
+    pub fn is_homed(&self) -> bool {
+        self.backing.is_homed()
+    }
+
+    /// `Some(at)` once another instance has taken the home: nothing more is written from here.
+    pub fn fenced(&self) -> Option<u64> {
+        self.backing.fenced()
+    }
+
+    /// A handle for committing, fencing and usage that does not take the pool's lock.
+    pub fn control(&self) -> StoreControl {
+        StoreControl(self.backing.clone())
+    }
+
+    /// Opens a group commit: until the matching [`Self::end_batch`], each local History written
+    /// defers its syncs and does one at the end. For a burst of writes (turn end). Homed
+    /// Histories are unaffected (their durability setting decides, `flush` acknowledges).
+    pub fn begin_batch(&self) {
+        self.pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .batch_depth += 1;
+    }
+
+    /// Ends the group commit [`Self::begin_batch`] opened.
+    pub fn end_batch(&self) -> Result<()> {
+        self.pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .end_batch()
+    }
+
+    /// Storage used, by History kind and in all.
+    pub fn usage(&self) -> Result<StoreUsage> {
+        let (names, homed) = {
+            let guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            let mut names: BTreeMap<HistoryId, String> = guard
+                .known_shards
+                .iter()
+                .map(|s| {
+                    let kind = s.slug();
+                    let kind = kind.split(':').next().unwrap_or("unknown").to_string();
+                    (shard_history_id(s), kind)
+                })
+                .collect();
+            for which in [AuxHistory::Telemetry, AuxHistory::Apperception, AuxHistory::State] {
+                names.insert(which.id(), which.kind().to_string());
+            }
+            (names, self.backing.is_homed())
+        };
+        let (logical, stored, rows): (u64, u64, Vec<(HistoryId, u64, u64)>) = match &self.backing {
+            Backing::Local(s) => {
+                let u = s.usage().map_err(|e| map_aex_err("Store::usage", e))?;
+                (
+                    u.logical,
+                    u.stored,
+                    u.histories
+                        .iter()
+                        .map(|(id, h)| (*id, h.logical, h.stored))
+                        .collect(),
+                )
+            }
+            Backing::Homed(s) => {
+                let u = s.usage();
+                (
+                    u.logical,
+                    u.stored,
+                    u.histories
+                        .iter()
+                        .map(|(id, h)| (*id, h.logical, h.stored))
+                        .collect(),
+                )
+            }
+        };
+        let mut by_kind: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        let mut histories = Vec::with_capacity(rows.len());
+        for (id, l, st) in rows {
+            let kind = names.get(&id).cloned().unwrap_or_else(|| "unknown".into());
+            let e = by_kind.entry(kind.clone()).or_default();
+            e.0 = e.0.saturating_add(l);
+            e.1 = e.1.saturating_add(st);
+            histories.push(HistoryUsageRow {
+                id: id.0.iter().map(|b| format!("{b:02x}")).collect(),
+                kind,
+                logical: l,
+                stored: st,
+            });
+        }
+        Ok(StoreUsage {
+            home: if homed { "homed" } else { "dir" }.into(),
+            logical,
+            stored,
+            by_kind,
+            histories,
+        })
+    }
+
+    /// Writes the whole store as one archive (`aex` extracts it as a local store). Everything so
+    /// far is committed first. Returns the files and bytes written.
+    pub fn export_archive(&self, w: &mut dyn std::io::Write) -> Result<(u64, u64)> {
+        self.flush()?;
+        let done = match &self.backing {
+            Backing::Local(s) => s.export_archive(w),
+            Backing::Homed(s) => s.export_archive(w),
+        }
+        .map_err(|e| map_aex_err("export_archive", e))?;
+        Ok((done.files, done.bytes))
+    }
+
+    /// Writes (replaces) small state files of the daemon (`name` is a file name such as
+    /// `vault.json`) in the daemon-owned state History. The caller flushes when the write must
+    /// be acknowledged.
+    pub fn state_put(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.aux_put(AuxHistory::State, &[(format!("state/{name}"), bytes.to_vec())])
+    }
+
+    /// The state files stored by [`Self::state_put`], by name.
+    pub fn state_all(&self) -> Result<BTreeMap<String, Vec<u8>>> {
+        Ok(self
+            .aux_scan(AuxHistory::State, "state/", usize::MAX, false)?
+            .into_iter()
+            .filter_map(|(k, v)| k.strip_prefix("state/").map(|n| (n.to_string(), v)))
+            .collect())
     }
 }
 
@@ -1001,14 +1495,13 @@ impl ContinuumBackend for AexBackend {
         let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         let present = guard.get_or_open_mut(shard)?;
         let prop_str = prop.as_str();
-        let time = retry_transient_lock(|| {
-            present.arise_in_place(&[FactIn {
+        let time = present
+            .arise_in_place(&[FactIn {
                 key: key.as_bytes(),
                 prop: prop_str.as_bytes(),
                 value,
             }])
-        })
-        .map_err(|e| map_aex_err("Present::arise_in_place", e))?;
+            .map_err(|e| map_aex_err("Present::arise_in_place", e))?;
         Self::finish_write(present, sync_on_write)?;
         Self::register_shard_locked(&mut guard, shard, sync_on_write)?;
         Ok(time)
@@ -1019,14 +1512,13 @@ impl ContinuumBackend for AexBackend {
         let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         let present = guard.get_or_open_mut(shard)?;
         let prop_str = prop.as_str();
-        let time = retry_transient_lock(|| {
-            present.arise(&[FactIn {
+        let time = present
+            .arise(&[FactIn {
                 key: key.as_bytes(),
                 prop: prop_str.as_bytes(),
                 value,
             }])
-        })
-        .map_err(|e| map_aex_err("Present::arise", e))?;
+            .map_err(|e| map_aex_err("Present::arise", e))?;
         Self::finish_write(present, sync_on_write)?;
         Self::register_shard_locked(&mut guard, shard, sync_on_write)?;
         Ok(time)
@@ -1035,7 +1527,7 @@ impl ContinuumBackend for AexBackend {
     fn eject(&mut self, shard: &ShardId, key: &str, prop: &Prop) -> Result<u64> {
         let sync_on_write = self.config.sync_on_write;
         let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(present) = guard.get_existing_mut(shard)? else {
+        let Some(present) = guard.get_existing_for_write(shard)? else {
             return Ok(0);
         };
         let len = present.len();
@@ -1138,18 +1630,16 @@ impl ContinuumBackend for AexBackend {
             ground: None,
             values: true,
         };
-        let ans = present
-            .request(&req, &Alone)
+        let rows = request_rows(present, req)
             .map_err(|e| map_aex_err("Present::request(list_prefix)", e))?;
 
-        let mut facts: Vec<StoredFact> = ans
-            .rows
+        let mut facts: Vec<StoredFact> = rows
             .into_iter()
             .filter_map(|row| {
-                let value = row.value?.into_owned();
-                let key = std::str::from_utf8(row.key.as_bytes()).ok()?.to_string();
-                let prop = prop_from_bytes(row.prop.as_bytes());
-                let blake3_hex = blake3::Hash::from_bytes(row.hash.0).to_hex().to_string();
+                let value = row.value?;
+                let key = std::str::from_utf8(&row.key).ok()?.to_string();
+                let prop = prop_from_bytes(&row.prop);
+                let blake3_hex = blake3::Hash::from_bytes(row.hash).to_hex().to_string();
                 Some(StoredFact {
                     shard: shard.clone(),
                     time: row.time,
@@ -1212,18 +1702,16 @@ impl ContinuumBackend for AexBackend {
             ground: None,
             values: true,
         };
-        let ans = present
-            .request(&req, &Alone)
+        let rows = request_rows(present, req)
             .map_err(|e| map_aex_err("Present::request(list_prefix_rev)", e))?;
 
-        let mut facts: Vec<StoredFact> = ans
-            .rows
+        let mut facts: Vec<StoredFact> = rows
             .into_iter()
             .filter_map(|row| {
-                let value = row.value?.into_owned();
-                let key = std::str::from_utf8(row.key.as_bytes()).ok()?.to_string();
-                let prop = prop_from_bytes(row.prop.as_bytes());
-                let blake3_hex = blake3::Hash::from_bytes(row.hash.0).to_hex().to_string();
+                let value = row.value?;
+                let key = std::str::from_utf8(&row.key).ok()?.to_string();
+                let prop = prop_from_bytes(&row.prop);
+                let blake3_hex = blake3::Hash::from_bytes(row.hash).to_hex().to_string();
                 Some(StoredFact {
                     shard: shard.clone(),
                     time: row.time,
@@ -1270,7 +1758,8 @@ impl ContinuumBackend for AexBackend {
         let present = guard.get_or_open_mut(parent)?;
 
         // 1. Native `aexistence` LINK fact (`Present::link_at`) so `Present::view` & `Present::links` work.
-        retry_transient_lock(|| present.link_at(link_key.as_bytes(), target_hid, pinned_time))
+        present
+            .link_at(link_key.as_bytes(), target_hid, pinned_time)
             .map_err(|e| map_aex_err("Present::link_at", e))?;
 
         // 2. Structured MountRecord metadata (`MOUNT_META_PROP`) for O(mounts) reconstruction & Focus locks.
@@ -1290,7 +1779,7 @@ impl ContinuumBackend for AexBackend {
     fn unmount(&mut self, parent: &ShardId, mount_name: &str) -> Result<u64> {
         let sync_on_write = self.config.sync_on_write;
         let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(present) = guard.get_existing_mut(parent)? else {
+        let Some(present) = guard.get_existing_for_write(parent)? else {
             return Ok(0);
         };
         let len = present.len();
@@ -1431,8 +1920,12 @@ impl ContinuumBackend for AexBackend {
 }
 
 #[cfg(test)]
+mod homed_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use aex_trace::store::Store;
     use agd_core::schema::keys;
     use tempfile::TempDir;
 

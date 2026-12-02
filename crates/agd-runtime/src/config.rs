@@ -301,6 +301,123 @@ pub struct AgdConfig {
     /// The small decider and the record of its decisions.
     #[serde(default)]
     pub apperception: ApperceptionSettings,
+    /// Where the mind's store lives: a local directory (default) or a bucket (`[store]`).
+    #[serde(default)]
+    pub store: StoreSettings,
+}
+
+/// Where the store's truth lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreHomeKind {
+    /// The store directory beside the daemon's state (today's behaviour).
+    #[default]
+    Dir,
+    /// An S3-compatible bucket (AWS S3, Cloudflare R2, MinIO); the local disk is a cache.
+    S3,
+}
+
+/// `[store]` in `config.toml`. Object-store credentials are never part of the config: it names
+/// the environment variables that hold them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoreSettings {
+    /// `"dir"` (default) or `"s3"`.
+    pub home: StoreHomeKind,
+    /// `https://<account>.r2.cloudflarestorage.com`, `https://s3.<region>.amazonaws.com`, ...
+    pub endpoint: String,
+    pub bucket: String,
+    /// Empty, or ending in `/` (one bucket can hold many minds, each under its own prefix).
+    pub prefix: String,
+    /// `"auto"` for Cloudflare R2.
+    pub region: String,
+    /// Names of the environment variables holding the access key id, the secret and the
+    /// (optional) session token.
+    pub access_key_env: String,
+    pub secret_key_env: String,
+    pub session_token_env: String,
+    /// The local cache (may vanish at any moment). Required for `home = "s3"`.
+    pub cache_dir: Option<PathBuf>,
+    /// Bytes of the cache kept (the Histories' files and read blocks); unbounded when absent.
+    pub cache_budget_bytes: Option<u64>,
+    /// When a change is committed to the home: `"every_change"`, `"flush"`, or
+    /// `{ batch = { changes = 16, millis = 1000 } }` (the default). Ignored for `home = "dir"`.
+    pub durability: agd_aex::StoreDurability,
+}
+
+impl Default for StoreSettings {
+    fn default() -> Self {
+        Self {
+            home: StoreHomeKind::Dir,
+            endpoint: String::new(),
+            bucket: String::new(),
+            prefix: String::new(),
+            region: "auto".to_string(),
+            access_key_env: "AGD_S3_ACCESS_KEY_ID".to_string(),
+            secret_key_env: "AGD_S3_SECRET_ACCESS_KEY".to_string(),
+            session_token_env: "AGD_S3_SESSION_TOKEN".to_string(),
+            cache_dir: None,
+            cache_budget_bytes: None,
+            durability: agd_aex::StoreDurability::default(),
+        }
+    }
+}
+
+impl StoreSettings {
+    pub fn is_homed(&self) -> bool {
+        self.home == StoreHomeKind::S3
+    }
+
+    /// The place and credentials of the bucket, with the secrets read from the named
+    /// environment variables now. Errors name the variable, never its value.
+    pub fn s3_settings(&self) -> Result<agd_aex::S3Settings, ConfigError> {
+        let need = |what: &str, v: &str| {
+            if v.trim().is_empty() {
+                Err(ConfigError::Invalid(format!("[store] {what} is required for home = \"s3\"")))
+            } else {
+                Ok(())
+            }
+        };
+        need("endpoint", &self.endpoint)?;
+        need("bucket", &self.bucket)?;
+        need("region", &self.region)?;
+        let env = |name: &str, required: bool| -> Result<Option<String>, ConfigError> {
+            match std::env::var(name) {
+                Ok(v) if !v.trim().is_empty() => Ok(Some(v.trim().to_string())),
+                _ if required => Err(ConfigError::Invalid(format!(
+                    "the environment variable {name} (named in [store]) is not set"
+                ))),
+                _ => Ok(None),
+            }
+        };
+        Ok(agd_aex::S3Settings {
+            endpoint: self.endpoint.trim().to_string(),
+            bucket: self.bucket.trim().to_string(),
+            prefix: self.prefix.clone(),
+            region: self.region.trim().to_string(),
+            access_key: env(&self.access_key_env, true)?.unwrap_or_default(),
+            secret_key: env(&self.secret_key_env, true)?.unwrap_or_default(),
+            session_token: if self.session_token_env.trim().is_empty() {
+                None
+            } else {
+                env(&self.session_token_env, false)?
+            },
+        })
+    }
+
+    /// The cache directory of a homed store.
+    pub fn cache_dir_required(&self) -> Result<&Path, ConfigError> {
+        self.cache_dir.as_deref().ok_or_else(|| {
+            ConfigError::Invalid("[store] cache_dir is required for home = \"s3\"".into())
+        })
+    }
+
+    pub fn homed_options(&self) -> agd_aex::HomedOptions {
+        agd_aex::HomedOptions {
+            durability: self.durability,
+            cache_budget_bytes: self.cache_budget_bytes,
+        }
+    }
 }
 
 /// `[apperception]` in `config.toml`.
@@ -366,6 +483,7 @@ impl Default for AgdConfig {
             effector: EffectorMode::default(),
             telemetry: TelemetrySettings::default(),
             apperception: ApperceptionSettings::default(),
+            store: StoreSettings::default(),
         }
     }
 }
@@ -1460,5 +1578,63 @@ deep_model = "anthropic:claude-opus-4-1"
             parsed.decider.deep_model.as_deref(),
             Some("anthropic:claude-opus-4-1")
         );
+    }
+}
+
+#[cfg(test)]
+mod store_settings_tests {
+    use super::*;
+    use agd_aex::StoreDurability;
+
+    #[test]
+    fn store_defaults_to_the_local_directory() {
+        let cfg = AgdConfig::from_toml_str("").unwrap();
+        assert_eq!(cfg.store.home, StoreHomeKind::Dir);
+        assert!(!cfg.store.is_homed());
+    }
+
+    #[test]
+    fn every_durability_form_parses_and_the_default_is_a_batch() {
+        let d = |s: &str| {
+            AgdConfig::from_toml_str(&format!("[store]\nhome = \"s3\"\n{s}\n")).unwrap().store.durability
+        };
+        assert_eq!(d(""), StoreDurability::Batch { changes: 16, millis: 1000 });
+        assert_eq!(d("durability = \"every_change\""), StoreDurability::EveryChange);
+        assert_eq!(d("durability = \"flush\""), StoreDurability::Flush);
+        assert_eq!(
+            d("durability = { batch = { changes = 4, millis = 250 } }"),
+            StoreDurability::Batch { changes: 4, millis: 250 }
+        );
+    }
+
+    #[test]
+    fn s3_settings_read_credentials_from_the_named_variables_only() {
+        // Variables that exist in any environment stand in for the credentials (no unsafe
+        // `set_var`): the point is that the values come from the named variables.
+        let (ak, sk) = (std::env::var("PATH").unwrap(), std::env::var("HOME").unwrap());
+        let cfg = AgdConfig::from_toml_str(
+            "[store]\nhome = \"s3\"\nendpoint = \"https://x.example\"\nbucket = \"b\"\nprefix = \"t/\"\n\
+             access_key_env = \"PATH\"\nsecret_key_env = \"HOME\"\nsession_token_env = \"\"\n\
+             cache_dir = \"/tmp/c\"\n",
+        )
+        .unwrap();
+        let s = cfg.store.s3_settings().unwrap();
+        assert_eq!((s.access_key.as_str(), s.secret_key.as_str()), (ak.trim(), sk.trim()));
+        assert!(s.session_token.is_none());
+        // Neither the config nor the settings' Debug can carry the secret.
+        assert!(!format!("{s:?}").contains(sk.trim()));
+        assert!(!toml::to_string(&cfg).unwrap().contains(sk.trim()));
+        // A variable that is not set is an error that names it, never a value.
+        let unset = AgdConfig::from_toml_str(
+            "[store]\nhome = \"s3\"\nendpoint = \"https://x.example\"\nbucket = \"b\"\n\
+             access_key_env = \"AGD_TEST_SURELY_UNSET_AK\"\n",
+        )
+        .unwrap();
+        let err = unset.store.s3_settings().unwrap_err().to_string();
+        assert!(err.contains("AGD_TEST_SURELY_UNSET_AK"), "{err}");
+        // Missing endpoint / cache_dir are refused.
+        let bad = AgdConfig::from_toml_str("[store]\nhome = \"s3\"\n").unwrap();
+        assert!(bad.store.s3_settings().is_err());
+        assert!(bad.store.cache_dir_required().is_err());
     }
 }

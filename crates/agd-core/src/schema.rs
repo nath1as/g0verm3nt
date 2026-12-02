@@ -16,6 +16,10 @@ pub enum CoreError {
     BudgetExceeded { needed: usize, budget: usize },
     #[error("backend error: {0}")]
     Backend(String),
+    /// Another instance took over the store's home (`aexistence` `Error::Fenced`): nothing more
+    /// may be written from this instance. `at` is the number of the last head it committed.
+    #[error("this mind was opened elsewhere; this instance is stopping")]
+    Fenced { at: u64 },
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
 }

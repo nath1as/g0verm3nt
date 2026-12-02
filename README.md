@@ -108,6 +108,34 @@ checks that a turn completes with a non-empty reply, printing the reported token
 - `~/.local/share/agathodaemon/store/` — Continuum store directory + synchronized `mirror/` JSONL transcripts.
 - `$XDG_RUNTIME_DIR/agathodaemon/daemon.sock` & `daemon.lock` — `0600` Unix socket & exclusive `flock` daemon lock.
 
+## Store home
+
+By default the mind's store is a directory (`~/.local/share/agathodaemon/store/`) and nothing below applies. For a mind hosted on a container whose disk does not survive a sleep, the store's truth can be a bucket (AWS S3, Cloudflare R2, MinIO) with the local disk as a cache:
+
+```toml
+[store]
+home = "s3"                       # "dir" (default) or "s3"
+endpoint = "https://<account>.r2.cloudflarestorage.com"
+bucket = "minds"
+prefix = "tenant-42/"             # empty, or ending in "/"
+region = "auto"                   # "auto" for R2
+access_key_env = "AGD_S3_ACCESS_KEY_ID"        # names of environment variables; the
+secret_key_env = "AGD_S3_SECRET_ACCESS_KEY"    # credentials are never in this file
+session_token_env = "AGD_S3_SESSION_TOKEN"     # optional
+cache_dir = "/var/cache/agd"      # required; may vanish at any moment
+cache_budget_bytes = 536870912    # optional bound on the cache
+durability = { batch = { changes = 16, millis = 1000 } }  # or "every_change" or "flush"
+```
+
+- The credentials are read from the named variables at start, registered with the secret redactor and never logged.
+- `AGD_VAULT_KEY` is required: the provider-key vault, the chosen model, prices, MCP pins and the eval summary are kept in the store (the vault only encrypted) and laid down again on the new disk at start.
+- Opening the store takes it: an instance that was running on it is fenced, tells its clients "this mind was opened elsewhere; this instance is stopping", writes nothing more and exits with status 75.
+- The daemon says a turn finished, that it is idle, a key or a model choice was accepted, or that it is shutting down only after the change is in the bucket; a failed save is shown and retried, and the daemon does not report idle meanwhile. With the default durability an abrupt kill loses at most 16 changes and, with the daemon running, nothing older than about a second.
+- Hidden helpers: `agd store usage [--json]`, `agd store export <file>`, `agd store import-state --from <dir>` (carry a local store's state files into the bucket). On a homed store they take it, so run them with the daemon stopped.
+- **Status:** the S3 driver is tested in the library against an in-process S3 server only. The daemon is tested over an in-memory home. Nothing here has run against a real bucket until the opt-in test is run: `cargo test -p agd-runtime --test homed -- --ignored real_bucket` with `CNT_S3_ENDPOINT`, `CNT_S3_BUCKET`, `CNT_S3_ACCESS_KEY`, `CNT_S3_SECRET_KEY` set (a unique prefix is used and left in the bucket).
+
+See [docs/HOSTING-RUNBOOK.md](docs/HOSTING-RUNBOOK.md) (draft, not run).
+
 ## Documents
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Complete 5-crate Rust architecture (v3), Continuum data model, Cache-Aware Materializer, Wire State Machine, generic hook surface, kernel policy, and M0–M5 delivery roadmap.
