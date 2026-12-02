@@ -94,6 +94,9 @@ pub enum Command {
     Context(ContextArgs),
     /// Measured and estimated cost, cache, quality and latency figures (`/agatho`).
     Agatho(AgathoArgs),
+    /// The decision record of the small decider: export it or count it.
+    #[command(hide = true)]
+    Apperception(ApperceptionArgs),
     /// Gracefully shut down the running `agathodaemond` daemon.
     Shutdown(ShutdownArgs),
     /// Run or inspect empirical A/B/C KV-cache and cost benchmarks.
@@ -403,6 +406,44 @@ pub struct AgathoArgs {
     pub socket: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct ApperceptionArgs {
+    #[command(subcommand)]
+    pub action: ApperceptionCommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum ApperceptionCommand {
+    /// Write the decision record as JSON lines on stdout (it holds the user's words, secrets
+    /// redacted: the future training and evaluation set).
+    Export(ApperceptionExportArgs),
+    /// Count the recorded decisions by question kind.
+    Stats(ApperceptionStatsArgs),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct ApperceptionExportArgs {
+    /// Only this question kind (`route`, `is_command`).
+    #[arg(long, value_name = "KIND")]
+    pub kind: Option<String>,
+    /// Only records of the last this many days.
+    #[arg(long, value_name = "DAYS")]
+    pub since: Option<u64>,
+    /// One JSON object per line (the only format; accepted for clarity).
+    #[arg(long)]
+    pub jsonl: bool,
+    /// Path to the `agathodaemond` Unix domain socket.
+    #[arg(long, value_name = "PATH")]
+    pub socket: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct ApperceptionStatsArgs {
+    /// Path to the `agathodaemond` Unix domain socket.
+    #[arg(long, value_name = "PATH")]
+    pub socket: Option<PathBuf>,
+}
+
 fn parse_window_arg(s: &str) -> std::result::Result<agd_proto::AgathoWindow, String> {
     agatho::parse_window(s).ok_or_else(|| format!("unknown window `{s}`: use turn, hour, day, week or all"))
 }
@@ -590,6 +631,7 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Command::Snapshot(args) => run_snapshot(args).await,
         Command::Context(args) => run_context(args).await,
         Command::Agatho(args) => run_agatho(args).await,
+        Command::Apperception(args) => run_apperception(args).await,
         Command::Shutdown(args) => run_shutdown(args).await,
         Command::Bench(args) => run_bench(args).await,
     }
@@ -1055,6 +1097,42 @@ async fn run_agatho(args: AgathoArgs) -> Result<()> {
     }
 }
 
+async fn run_apperception(args: ApperceptionArgs) -> Result<()> {
+    use std::io::Write as _;
+    let (socket, request) = match args.action {
+        ApperceptionCommand::Export(a) => (
+            a.socket,
+            IpcRequest::ApperceptionExport { question: a.kind, since_days: a.since },
+        ),
+        ApperceptionCommand::Stats(a) => (a.socket, IpcRequest::ApperceptionStats),
+    };
+    let mut client = connect_client(&socket.unwrap_or_else(default_socket_path)).await?;
+    match client.request(request).await.map_err(map_ipc_error)? {
+        IpcResponse::ApperceptionExport { lines, truncated } => {
+            let mut out = io::stdout().lock();
+            for line in &lines {
+                writeln!(out, "{line}")?;
+            }
+            if truncated {
+                eprintln!("note: the export was cut; use --since or --kind to narrow it");
+            }
+            Ok(())
+        }
+        IpcResponse::ApperceptionStats { kinds, recording } => {
+            println!("recording: {}", if recording { "on" } else { "off" });
+            if kinds.is_empty() {
+                println!("no decisions recorded");
+            }
+            for (kind, count, with_outcome) in kinds {
+                println!("{kind}: {count} recorded, {with_outcome} with an outcome");
+            }
+            Ok(())
+        }
+        IpcResponse::Error { code, message } => Err(CliError::DaemonReturned(format!("{code}: {message}"))),
+        other => Err(CliError::DaemonProtocol(format!("unexpected response to apperception: {other:?}"))),
+    }
+}
+
 async fn run_shutdown(args: ShutdownArgs) -> Result<()> {
     let socket = args.socket.unwrap_or_else(default_socket_path);
     let mut client = connect_client(&socket).await?;
@@ -1381,6 +1459,25 @@ mod tests {
             Command::Agatho(AgathoArgs { window: agd_proto::AgathoWindow::Week, json: true, .. })
         ));
         assert!(Cli::try_parse_from(["agd", "agatho", "--window", "session"]).is_err());
+        let export = Cli::try_parse_from([
+            "agd", "apperception", "export", "--kind", "route", "--since", "30", "--jsonl",
+        ])
+        .expect("valid apperception export");
+        assert_eq!(
+            export.command,
+            Command::Apperception(ApperceptionArgs {
+                action: ApperceptionCommand::Export(ApperceptionExportArgs {
+                    kind: Some("route".into()),
+                    since: Some(30),
+                    jsonl: true,
+                    socket: None,
+                })
+            })
+        );
+        assert!(matches!(
+            Cli::try_parse_from(["agd", "apperception", "stats"]).unwrap().command,
+            Command::Apperception(ApperceptionArgs { action: ApperceptionCommand::Stats(_) })
+        ));
         let context = Cli::try_parse_from(["agd", "context", "--json"]).expect("valid context");
         assert_eq!(context.command, Command::Context(ContextArgs { json: true, socket: None }));
 

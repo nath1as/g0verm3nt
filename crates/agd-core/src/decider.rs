@@ -354,6 +354,95 @@ impl EpistemologicalGate {
     }
 }
 
+/// The per-turn routing decision as an apperception [`Question`](crate::apperception::Question)
+/// of kind `route`: the three tiers of this module under the common interface. Tier 1 is the
+/// rules, tier 2 the responder (the router-model classifier call), tier 3 the gate applied to
+/// whichever answer is taken. The closed answer set is a model tier, a strategy and a subset
+/// of the Bank-1 tools; the cautious choice is the rules' own ambiguous answer (standard tier,
+/// edit-and-verify), which the gate also enforces below [`ROUTE_SURE_BPS`].
+#[derive(Debug, Clone)]
+pub struct RouteQuestion {
+    pub input: DeciderInput,
+}
+
+/// Rules' confidence (basis points) at which the routing decision needs no classifier. The
+/// static decider answers either at 8 500 or more, or at 5 000 when it flags the prompt as
+/// ambiguous; the gate's low-confidence floor is 5 500.
+pub const ROUTE_SURE_BPS: u16 = 5_500;
+
+impl crate::apperception::Question for RouteQuestion {
+    type Choice = RoutingDecision;
+
+    fn kind(&self) -> &'static str {
+        crate::apperception::KIND_ROUTE
+    }
+
+    fn sure_at_bps(&self) -> u16 {
+        ROUTE_SURE_BPS
+    }
+
+    fn rules(&self) -> crate::apperception::RuleAnswer<RoutingDecision> {
+        let choice = StaticDecider::evaluate(&self.input);
+        crate::apperception::RuleAnswer {
+            confidence_bps: choice.confidence_bps,
+            choice,
+        }
+    }
+
+    fn prompt(&self) -> Option<crate::apperception::Prompt> {
+        let (system, user) = Tier2ClassifierPrompt::build_classifier_prompt(&self.input);
+        Some(crate::apperception::Prompt { system, user })
+    }
+
+    fn parse(
+        &self,
+        raw: &str,
+        rules: &crate::apperception::RuleAnswer<RoutingDecision>,
+    ) -> Option<crate::apperception::ModelAnswer<RoutingDecision>> {
+        let choice = Tier2ClassifierPrompt::parse_tier2_choice(raw, &rules.choice)?;
+        Some(crate::apperception::ModelAnswer {
+            confidence_bps: choice.confidence_bps,
+            choice,
+        })
+    }
+
+    fn cautious(
+        &self,
+        rules: &crate::apperception::RuleAnswer<RoutingDecision>,
+    ) -> RoutingDecision {
+        rules.choice.clone()
+    }
+
+    fn settle(&self, choice: RoutingDecision) -> RoutingDecision {
+        EpistemologicalGate::apply(&self.input, choice)
+    }
+
+    fn record_inputs(&self) -> serde_json::Value {
+        serde_json::json!({
+            "request": self.input.user_text,
+            "taint": self.input.effective_taint,
+        })
+    }
+
+    fn record_options(&self) -> serde_json::Value {
+        serde_json::json!({
+            "tier": ["fast", "standard", "deep"],
+            "strategy": ["inline", "batch", "explore", "swarm"],
+            "tools": ["preview_edit", "swarm_run", "intention_set", "intention_list", "intention_cancel"],
+        })
+    }
+
+    fn record_choice(&self, choice: &RoutingDecision) -> serde_json::Value {
+        serde_json::json!({
+            "tier": choice.model_tier,
+            "strategy": choice.strategy,
+            "tools": choice.activate_bank1_tools,
+            "mounts": choice.mount_shards.len(),
+            "decided_by": choice.decided_by,
+        })
+    }
+}
+
 fn detect_bank1_tools(lower: &str) -> Vec<String> {
     let mut tools = Vec::new();
     if lower.contains("preview_edit") || contains_word(lower, "speculative") {

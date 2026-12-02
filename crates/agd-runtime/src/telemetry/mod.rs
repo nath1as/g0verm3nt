@@ -31,7 +31,8 @@ use agd_providers::router::{CallObservation, CallObserver, CallOutcome};
 use serde::{Deserialize, Serialize};
 
 use agg::{
-    Agg, BaselineRecord, CallRecord, MakeUpRecord, ROLE_MIND, ROLE_SUBAGENT, ToolRecord, TurnRecord,
+    Agg, BaselineRecord, CallRecord, DecisionAskRecord, DecisionOutcomeRecord, MakeUpRecord,
+    ROLE_MIND, ROLE_SUBAGENT, ToolRecord, TurnRecord,
 };
 use baseline::{BaselineInput, LinearBaseline, TOOL_OUTPUT_CAP_CHARS};
 use events::{
@@ -195,6 +196,8 @@ enum Record {
     Call(CallRecord),
     Tool(ToolRecord),
     Turn(TurnRecord),
+    DecisionAsk(DecisionAskRecord),
+    DecisionOutcome(DecisionOutcomeRecord),
 }
 
 impl Record {
@@ -203,6 +206,8 @@ impl Record {
             Record::Call(c) => c.ts_ms,
             Record::Tool(t) => t.ts_ms,
             Record::Turn(t) => t.end_ms,
+            Record::DecisionAsk(d) => d.ts_ms,
+            Record::DecisionOutcome(d) => d.ts_ms,
         }
     }
 }
@@ -521,6 +526,29 @@ impl Telemetry {
         self.with_turn(|t| t.approvals_denied += 1);
     }
 
+    // ----- apperception ------------------------------------------------------------------
+
+    /// An apperception question was answered (numbers and names only).
+    pub fn note_decision(&self, rec: DecisionAskRecord) {
+        self.guarded(|| {
+            let mut g = self.lock();
+            self.push_locked(&mut g, Record::DecisionAsk(rec));
+        });
+    }
+
+    /// The turn a decision led to ended.
+    pub fn note_decision_outcome(&self, rec: DecisionOutcomeRecord) {
+        self.guarded(|| {
+            let mut g = self.lock();
+            self.push_locked(&mut g, Record::DecisionOutcome(rec));
+        });
+    }
+
+    /// The id the next turn will get. A decision made before the turn starts is joined to it.
+    pub fn next_turn_id(&self) -> u64 {
+        self.lock().next_turn_id
+    }
+
     // ----- recording ---------------------------------------------------------------------
 
     fn push_locked(&self, g: &mut Inner, record: Record) {
@@ -737,6 +765,8 @@ impl Telemetry {
                 Record::Call(c) => ("call", serde_json::to_vec(c)),
                 Record::Tool(t) => ("tool", serde_json::to_vec(t)),
                 Record::Turn(t) => ("turn", serde_json::to_vec(t)),
+                Record::DecisionAsk(d) => ("decision", serde_json::to_vec(d)),
+                Record::DecisionOutcome(d) => ("decision_outcome", serde_json::to_vec(d)),
             };
             let Ok(bytes) = bytes else {
                 self.count_error("encode");
@@ -752,6 +782,8 @@ impl Telemetry {
                 Record::Call(c) => agg.fold_call(c),
                 Record::Tool(t) => agg.fold_tool(t),
                 Record::Turn(t) => agg.fold_turn(t),
+                Record::DecisionAsk(d) => agg.fold_decision(d),
+                Record::DecisionOutcome(d) => agg.fold_decision_outcome(d),
             }
         }
 
@@ -843,7 +875,7 @@ impl Telemetry {
     /// Eject raw records older than the retention at `now_ms`.
     pub fn prune_raw(&self, now_ms: u64) {
         let cutoff = now_ms.saturating_sub(self.cfg.raw_retention_days.saturating_mul(MS_PER_DAY));
-        for kind in ["call", "tool", "turn"] {
+        for kind in ["call", "tool", "turn", "decision", "decision_outcome"] {
             let lo = format!("raw/{kind}/");
             let hi = format!("raw/{kind}/{cutoff:016}");
             if self.store.eject_range(&lo, &hi).is_err() {

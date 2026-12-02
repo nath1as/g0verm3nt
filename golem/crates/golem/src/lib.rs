@@ -3301,6 +3301,7 @@ mod tests {
             quality: Default::default(),
             latency: Default::default(),
             per_model: vec![],
+            apperception: vec![],
             verified: None,
             notes: vec![],
         }

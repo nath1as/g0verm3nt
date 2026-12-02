@@ -11,6 +11,7 @@
 //! - [`worktree`] — Live `rg` + `git` search, dirty-aware git worktrees (`git diff --binary HEAD`),
 //!   CoW `target/` pre-seeding, and serialized 3-way merge gate.
 
+pub mod apperception;
 pub mod bench;
 pub mod config;
 pub mod daemon;

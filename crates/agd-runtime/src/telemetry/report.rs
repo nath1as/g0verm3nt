@@ -12,11 +12,14 @@ use std::path::Path;
 
 use agd_proto::{
     AgathoReport, AgathoWindow, BaselineSection, CacheSection, ContextSection, CostSection,
+    DecisionKindSection,
     FigureKind, LatencySection, MIN_CONFIDENT_CALLS, ModelSection, QualitySection, RoleCost,
     SavingFigure, SavingsSection, ToolCount, TriggerCount, VerifiedResult,
 };
 
-use super::agg::{Agg, CallRecord, ToolRecord, TurnRecord};
+use super::agg::{
+    Agg, CallRecord, DecisionAskRecord, DecisionOutcomeRecord, ToolRecord, TurnRecord,
+};
 use super::baseline;
 use super::store::{MS_PER_DAY, MS_PER_HOUR, hour_day_prefix, hour_start_of_key};
 use super::Telemetry;
@@ -65,6 +68,7 @@ impl Telemetry {
         &self,
         agg: &mut Agg,
         keep: impl Fn(u64, Option<u64>) -> bool,
+        keep_decision: impl Fn(u64, Option<u64>) -> bool,
         turns: Vec<TurnRecord>,
     ) {
         for (_, c) in self.scan_json::<CallRecord>("raw/call/", RAW_TAIL_LIMIT, true) {
@@ -75,6 +79,18 @@ impl Telemetry {
         for (_, t) in self.scan_json::<ToolRecord>("raw/tool/", RAW_TAIL_LIMIT, true) {
             if keep(t.ts_ms, t.turn_id) {
                 agg.fold_tool(&t);
+            }
+        }
+        for (_, d) in self.scan_json::<DecisionAskRecord>("raw/decision/", RAW_TAIL_LIMIT, true) {
+            if keep_decision(d.ts_ms, d.turn_id) {
+                agg.fold_decision(&d);
+            }
+        }
+        for (_, d) in
+            self.scan_json::<DecisionOutcomeRecord>("raw/decision_outcome/", RAW_TAIL_LIMIT, true)
+        {
+            if keep_decision(d.ts_ms, d.turn_id) {
+                agg.fold_decision_outcome(&d);
             }
         }
         for t in &turns {
@@ -96,6 +112,8 @@ impl Telemetry {
                     self.fold_raw(
                         &mut agg,
                         |ts, turn| turn == Some(id) && ts >= start && ts <= end,
+                        // A decision is made just before its turn starts.
+                        |_, turn| turn == Some(id),
                         vec![t],
                     );
                 }
@@ -108,7 +126,7 @@ impl Telemetry {
                     .map(|(_, t)| t)
                     .filter(|t| t.end_ms >= cutoff)
                     .collect();
-                self.fold_raw(&mut agg, |ts, _| ts >= cutoff, turns);
+                self.fold_raw(&mut agg, |ts, _| ts >= cutoff, |ts, _| ts >= cutoff, turns);
             }
             AgathoWindow::Day | AgathoWindow::Week => {
                 let span = if window == AgathoWindow::Day { MS_PER_DAY } else { 7 * MS_PER_DAY };
@@ -380,6 +398,27 @@ impl Telemetry {
             quality,
             latency,
             per_model,
+            apperception: a
+                .decisions
+                .iter()
+                .map(|(kind, d)| DecisionKindSection {
+                    kind: kind.clone(),
+                    asked: d.asked,
+                    by_rules: d.by_rules,
+                    by_model: d.by_model,
+                    by_fallback: d.by_fallback,
+                    deadline_misses: d.deadline_misses,
+                    latency_median_ms: d.latency.quantile(0.5),
+                    latency_p95_ms: d.latency.quantile(0.95),
+                    outcomes: d.outcomes,
+                    completed: d.completed,
+                    with_tool_errors: d.with_tool_errors,
+                    with_stop_blocked: d.with_stop_blocked,
+                    with_interventions: d.with_interventions,
+                    reruns: d.reruns,
+                    escalations: d.escalations,
+                })
+                .collect(),
             verified: self.read_verified(),
             notes,
         }

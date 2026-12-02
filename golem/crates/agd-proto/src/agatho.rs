@@ -282,6 +282,41 @@ pub struct ModelSection {
     pub chars_per_token: Option<f64>,
 }
 
+/// Apperception (the small decider) for one kind of question: how often rules, a model or the
+/// fallback answered, how long it took, and how the turns it decided went (measured, numbers
+/// only). Absent from the report when no question was asked in the window.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DecisionKindSection {
+    /// `route`, `is_command`, ...
+    pub kind: String,
+    pub asked: u64,
+    pub by_rules: u64,
+    pub by_model: u64,
+    pub by_fallback: u64,
+    /// Questions whose responder did not answer within the deadline (they got the fallback).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub deadline_misses: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_median_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_p95_ms: Option<u64>,
+    /// Decisions whose outcome is known, and how those turns went.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub outcomes: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub completed: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub with_tool_errors: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub with_stop_blocked: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub with_interventions: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reruns: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub escalations: u64,
+}
+
 /// Result of a controlled experiment (`agd eval`), read from a result file when present.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VerifiedResult {
@@ -331,6 +366,9 @@ pub struct AgathoReport {
     pub quality: QualitySection,
     pub latency: LatencySection,
     pub per_model: Vec<ModelSection>,
+    /// The small decider, per question kind. Absent when none was asked in the window.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apperception: Vec<DecisionKindSection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified: Option<VerifiedResult>,
     /// Data problems: unknown prices, small samples, telemetry errors.

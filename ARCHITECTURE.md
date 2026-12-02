@@ -284,7 +284,7 @@ Every question has the same shape:
 | Rules | A deterministic answer with a confidence. Free and instant. Most questions end here. |
 | A small model | Asked only when the rules are unsure, with a deadline of a few hundred milliseconds. |
 | A fallback | What happens on timeout, a malformed answer or low confidence. Always the cautious choice. |
-| A record | Question kind, answer, who answered (rules or model), confidence, time, and later the outcome. Numbers and names only, in the telemetry History. |
+| A record | Question kind, the question's inputs and options, the answer, who answered (rules or model), confidence, time, and later the outcome. It holds the user's words, so it lives in its own History, never mounted and never part of telemetry; telemetry gets the counts only. This is the future training and evaluation set (`agd apperception export`). |
 
 ### 11.3 Where it sits
 

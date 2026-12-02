@@ -544,6 +544,58 @@ fn latency_block(r: &AgathoReport, w: usize, theme: &Theme) -> Vec<Line<'static>
     out
 }
 
+/// The small decider, per question kind. Empty (no heading either) when nothing was asked.
+fn apperception_block(r: &AgathoReport, w: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let kinds: Vec<_> = r.apperception.iter().filter(|d| d.asked > 0 || d.outcomes > 0).collect();
+    if kinds.is_empty() {
+        return Vec::new();
+    }
+    let lat = |m: Option<u64>, p: Option<u64>| match (m, p) {
+        (Some(m), Some(p)) => format!("{} median · {} p95", fmt_ms(m), fmt_ms(p)),
+        _ => "-".to_string(),
+    };
+    let mut out = vec![heading("APPERCEPTION", Some("the small decider"), theme)];
+    for d in kinds {
+        let misses = if d.deadline_misses > 0 {
+            format!(" ({} deadline misses)", d.deadline_misses)
+        } else {
+            String::new()
+        };
+        out.extend(kv(
+            &d.kind,
+            12,
+            &format!(
+                "{} asked · rules {} · model {} · fallback {}{misses} · {}",
+                d.asked,
+                d.by_rules,
+                d.by_model,
+                d.by_fallback,
+                lat(d.latency_median_ms, d.latency_p95_ms)
+            ),
+            w,
+            Style::new(),
+        ));
+        if d.outcomes > 0 {
+            out.extend(kv(
+                "",
+                12,
+                &format!(
+                    "outcomes {}: completed {} · tool errors {} · stop-blocked {} · interventions {} · re-runs {}",
+                    d.outcomes,
+                    d.completed,
+                    d.with_tool_errors,
+                    d.with_stop_blocked,
+                    d.with_interventions,
+                    d.reruns
+                ),
+                w,
+                Style::new(),
+            ));
+        }
+    }
+    out
+}
+
 fn verified_block(r: &AgathoReport, w: usize, theme: &Theme) -> Vec<Line<'static>> {
     let mut out = vec![heading("VERIFIED", None, theme)];
     let Some(v) = &r.verified else {
@@ -662,6 +714,11 @@ pub fn overlay_lines(
             out.extend(pair(context_block, quality_block));
             out.push(Line::default());
             out.extend(pair(latency_block, verified_block));
+            let decider = apperception_block(r, inner_w, theme);
+            if !decider.is_empty() {
+                out.push(Line::default());
+                out.extend(decider);
+            }
             if !r.notes.is_empty() {
                 out.push(Line::default());
                 for n in &r.notes {

@@ -72,6 +72,46 @@ const SHARD_INDEX_PROP: &[u8] = b"agd/shard_index";
 /// Property of the facts in the daemon-owned telemetry History.
 const TELEMETRY_PROP: &[u8] = b"agd/telemetry";
 
+/// Property of the facts in the daemon-owned apperception-record History.
+const APPERCEPTION_PROP: &[u8] = b"agd/apperception";
+
+/// Deterministic 32-byte [`HistoryId`] of the daemon-owned apperception-record History (the
+/// decisions the small decider took, with the user's words). Like the telemetry History it is
+/// not derived from a [`ShardId`], so nothing can mount, list, recall or materialise it.
+pub fn apperception_history_id() -> HistoryId {
+    HistoryId(*blake3::hash(b"agathodaemon/apperception/v1").as_bytes())
+}
+
+/// The daemon-owned Histories that are not shards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AuxHistory {
+    Telemetry,
+    Apperception,
+}
+
+impl AuxHistory {
+    fn id(self) -> HistoryId {
+        match self {
+            Self::Telemetry => telemetry_history_id(),
+            Self::Apperception => apperception_history_id(),
+        }
+    }
+
+    fn prop(self) -> &'static [u8] {
+        match self {
+            Self::Telemetry => TELEMETRY_PROP,
+            Self::Apperception => APPERCEPTION_PROP,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Telemetry => "telemetry",
+            Self::Apperception => "apperception",
+        }
+    }
+}
+
 /// Deterministic 32-byte [`HistoryId`] of the daemon-owned telemetry History. It is not derived
 /// from a [`ShardId`]: no shard (and so no mount, listing, recall or materialisation) can name it.
 pub fn telemetry_history_id() -> HistoryId {
@@ -303,8 +343,9 @@ struct ShardPool {
     open: BTreeMap<ShardId, PooledShard>,
     evictions: u64,
     known_shards: BTreeSet<ShardId>,
-    /// The telemetry History, opened on first use. Never in `open` or `known_shards`.
-    telemetry: Option<Present<Stored<StdDir>>>,
+    /// The daemon-owned Histories (telemetry, apperception record), each opened on first use.
+    /// Never in `open` or `known_shards`.
+    aux: BTreeMap<AuxHistory, Present<Stored<StdDir>>>,
 }
 
 impl ShardPool {
@@ -317,24 +358,24 @@ impl ShardPool {
             open: BTreeMap::new(),
             evictions: 0,
             known_shards: BTreeSet::new(),
-            telemetry: None,
+            aux: BTreeMap::new(),
         }
     }
 
-    /// Borrow the telemetry `Present`, creating the History on first use.
-    fn telemetry_mut(&mut self) -> Result<&mut Present<Stored<StdDir>>> {
-        if self.telemetry.is_none() {
+    /// Borrow the `Present` of a daemon-owned History, creating the History on first use.
+    fn aux_mut(&mut self, which: AuxHistory) -> Result<&mut Present<Stored<StdDir>>> {
+        if !self.aux.contains_key(&which) {
+            let label = which.label();
             let mut stored = retry_transient_lock(|| {
-                self.store
-                    .writer(telemetry_history_id(), Some(WRITER_HOLDER_NAME))
+                self.store.writer(which.id(), Some(WRITER_HOLDER_NAME))
             })
-            .map_err(|e| map_aex_err("Store::writer(telemetry)", e))?;
+            .map_err(|e| map_aex_err(&format!("Store::writer({label})"), e))?;
             configure_stored(&mut stored, self.config.sync_on_write);
             let present = Present::open(stored)
-                .map_err(|e| map_aex_err("Present::open(telemetry)", e))?;
-            self.telemetry = Some(present);
+                .map_err(|e| map_aex_err(&format!("Present::open({label})"), e))?;
+            self.aux.insert(which, present);
         }
-        Ok(self.telemetry.as_mut().expect("just opened"))
+        Ok(self.aux.get_mut(&which).expect("just opened"))
     }
 
     fn has_persisted_history(&self, id: HistoryId) -> Result<bool> {
@@ -420,10 +461,10 @@ impl ShardPool {
     }
 
     fn flush_all(&mut self) -> Result<()> {
-        if let Some(t) = &mut self.telemetry {
+        for (which, t) in &mut self.aux {
             t.trace_mut()
                 .sync()
-                .map_err(|e| map_aex_err("Stored::sync(telemetry)", e))?;
+                .map_err(|e| map_aex_err(&format!("Stored::sync({})", which.label()), e))?;
         }
         for (shard, entry) in &mut self.open {
             entry
@@ -781,26 +822,7 @@ impl AexBackend {
     /// Write (replace) facts in the telemetry History in one change, then sync once. Keys are
     /// ordinary strings; `value` is opaque to the store.
     pub fn telemetry_put(&self, facts: &[(String, Vec<u8>)]) -> Result<()> {
-        if facts.is_empty() {
-            return Ok(());
-        }
-        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        let present = guard.telemetry_mut()?;
-        let ins: Vec<FactIn<'_>> = facts
-            .iter()
-            .map(|(k, v)| FactIn {
-                key: k.as_bytes(),
-                prop: TELEMETRY_PROP,
-                value: v,
-            })
-            .collect();
-        retry_transient_lock(|| present.arise_in_place(&ins))
-            .map_err(|e| map_aex_err("Present::arise_in_place(telemetry)", e))?;
-        present
-            .trace_mut()
-            .sync()
-            .map_err(|e| map_aex_err("Stored::sync(telemetry)", e))?;
-        Ok(())
+        self.aux_put(AuxHistory::Telemetry, facts)
     }
 
     /// Active telemetry facts under `prefix`, at most `limit`: oldest first, or the newest
@@ -811,14 +833,75 @@ impl AexBackend {
         limit: usize,
         newest: bool,
     ) -> Result<Vec<(String, Vec<u8>)>> {
+        self.aux_scan(AuxHistory::Telemetry, prefix, limit, newest)
+    }
+
+    /// Eject the active telemetry facts whose key lies in `[lo, hi)` from `Present`. The
+    /// History itself is append-only and keeps them on disk; they are no longer read.
+    pub fn telemetry_eject_range(&self, lo: &str, hi: &str) -> Result<()> {
+        self.aux_eject_range(AuxHistory::Telemetry, lo, hi)
+    }
+
+    /// Like [`Self::telemetry_put`], for the apperception-record History.
+    pub fn apperception_put(&self, facts: &[(String, Vec<u8>)]) -> Result<()> {
+        self.aux_put(AuxHistory::Apperception, facts)
+    }
+
+    /// Like [`Self::telemetry_scan`], for the apperception-record History.
+    pub fn apperception_scan(
+        &self,
+        prefix: &str,
+        limit: usize,
+        newest: bool,
+    ) -> Result<Vec<(String, Vec<u8>)>> {
+        self.aux_scan(AuxHistory::Apperception, prefix, limit, newest)
+    }
+
+    /// Like [`Self::telemetry_eject_range`], for the apperception-record History.
+    pub fn apperception_eject_range(&self, lo: &str, hi: &str) -> Result<()> {
+        self.aux_eject_range(AuxHistory::Apperception, lo, hi)
+    }
+
+    fn aux_put(&self, which: AuxHistory, facts: &[(String, Vec<u8>)]) -> Result<()> {
+        if facts.is_empty() {
+            return Ok(());
+        }
+        let label = which.label();
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let present = guard.aux_mut(which)?;
+        let ins: Vec<FactIn<'_>> = facts
+            .iter()
+            .map(|(k, v)| FactIn {
+                key: k.as_bytes(),
+                prop: which.prop(),
+                value: v,
+            })
+            .collect();
+        retry_transient_lock(|| present.arise_in_place(&ins))
+            .map_err(|e| map_aex_err(&format!("Present::arise_in_place({label})"), e))?;
+        present
+            .trace_mut()
+            .sync()
+            .map_err(|e| map_aex_err(&format!("Stored::sync({label})"), e))?;
+        Ok(())
+    }
+
+    fn aux_scan(
+        &self,
+        which: AuxHistory,
+        prefix: &str,
+        limit: usize,
+        newest: bool,
+    ) -> Result<Vec<(String, Vec<u8>)>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let label = which.label();
         let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.telemetry.is_none() && !guard.has_persisted_history(telemetry_history_id())? {
+        if !guard.aux.contains_key(&which) && !guard.has_persisted_history(which.id())? {
             return Ok(Vec::new());
         }
-        let present = guard.telemetry_mut()?;
+        let present = guard.aux_mut(which)?;
         let len = present.len();
         if len == 0 {
             return Ok(Vec::new());
@@ -828,7 +911,7 @@ impl AexBackend {
         } else {
             Region::prefix(prefix.as_bytes())
         };
-        let Some(cut) = Cut::single(PropSet::only(&[TELEMETRY_PROP]), region) else {
+        let Some(cut) = Cut::single(PropSet::only(&[which.prop()]), region) else {
             return Ok(Vec::new());
         };
         let req = Request {
@@ -843,7 +926,7 @@ impl AexBackend {
         };
         let ans = present
             .request(&req, &Alone)
-            .map_err(|e| map_aex_err("Present::request(telemetry)", e))?;
+            .map_err(|e| map_aex_err(&format!("Present::request({label})"), e))?;
         let mut out: Vec<(String, Vec<u8>)> = ans
             .rows
             .into_iter()
@@ -857,31 +940,30 @@ impl AexBackend {
         Ok(out)
     }
 
-    /// Eject the active telemetry facts whose key lies in `[lo, hi)` from `Present`. The
-    /// History itself is append-only and keeps them on disk; they are no longer read.
-    pub fn telemetry_eject_range(&self, lo: &str, hi: &str) -> Result<()> {
+    fn aux_eject_range(&self, which: AuxHistory, lo: &str, hi: &str) -> Result<()> {
+        let label = which.label();
         let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.telemetry.is_none() && !guard.has_persisted_history(telemetry_history_id())? {
+        if !guard.aux.contains_key(&which) && !guard.has_persisted_history(which.id())? {
             return Ok(());
         }
-        let present = guard.telemetry_mut()?;
+        let present = guard.aux_mut(which)?;
         let len = present.len();
         if len == 0 {
             return Ok(());
         }
         let region = Region::range(lo.as_bytes(), Some(hi.as_bytes()))
-            .map_err(|e| map_aex_err("Region::range(telemetry)", e))?;
-        let Some(cut) = Cut::single(PropSet::only(&[TELEMETRY_PROP]), region) else {
+            .map_err(|e| map_aex_err(&format!("Region::range({label})"), e))?;
+        let Some(cut) = Cut::single(PropSet::only(&[which.prop()]), region) else {
             return Ok(());
         };
         let form = Expr::Within(Box::new(Expr::Now(present.id(), len)), cut);
         present
             .eject(&form, &Alone)
-            .map_err(|e| map_aex_err("Present::eject(telemetry)", e))?;
+            .map_err(|e| map_aex_err(&format!("Present::eject({label})"), e))?;
         present
             .trace_mut()
             .sync()
-            .map_err(|e| map_aex_err("Stored::sync(telemetry)", e))?;
+            .map_err(|e| map_aex_err(&format!("Stored::sync({label})"), e))?;
         Ok(())
     }
 
@@ -1411,6 +1493,46 @@ mod tests {
         let raw = backend.telemetry_scan("raw/", 10, false).unwrap();
         assert_eq!(raw, vec![("raw/a/2".to_string(), b"two-b".to_vec())]);
         assert_eq!(backend.telemetry_scan("roll/", 10, false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn apperception_history_is_separate_from_telemetry_and_invisible_to_shards() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("store");
+        {
+            let mut backend = AexBackend::open(&store_dir).unwrap();
+            backend
+                .put_in_place(&ShardId::Topic("t".into()), "k", Prop::Text, b"zebra note")
+                .unwrap();
+            assert!(backend.apperception_scan("", 10, false).unwrap().is_empty());
+            backend
+                .apperception_put(&[("rec/1".into(), b"zebra request".to_vec())])
+                .unwrap();
+            backend.telemetry_put(&[("rec/1".into(), b"numbers".to_vec())]).unwrap();
+            assert_eq!(
+                backend.apperception_scan("rec/", 10, false).unwrap(),
+                vec![("rec/1".to_string(), b"zebra request".to_vec())]
+            );
+            assert_eq!(
+                backend.telemetry_scan("rec/", 10, false).unwrap(),
+                vec![("rec/1".to_string(), b"numbers".to_vec())]
+            );
+            let known = backend.known_shards().unwrap();
+            assert_eq!(known.len(), 2, "{known:?}");
+            let hits = backend.recall_similar("zebra", None, 10).unwrap();
+            assert!(hits.iter().all(|h| h.shard == ShardId::Topic("t".into())), "{hits:?}");
+            backend.apperception_eject_range("rec/", "rec/~").unwrap();
+            assert!(backend.apperception_scan("rec/", 10, false).unwrap().is_empty());
+            assert_eq!(backend.telemetry_scan("rec/", 10, false).unwrap().len(), 1);
+            backend
+                .apperception_put(&[("rec/2".into(), b"kept".to_vec())])
+                .unwrap();
+        }
+        let backend = AexBackend::open(&store_dir).unwrap();
+        assert_eq!(
+            backend.apperception_scan("rec/", 10, false).unwrap(),
+            vec![("rec/2".to_string(), b"kept".to_vec())]
+        );
     }
 
     #[test]

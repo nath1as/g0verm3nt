@@ -196,6 +196,55 @@ pub struct TurnRecord {
     pub rebases: u64,
 }
 
+/// One asked apperception question: numbers and names only. The question's inputs and answer
+/// are in the apperception record, which holds the user's words and so is kept apart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecisionAskRecord {
+    pub ts_ms: u64,
+    #[serde(default)]
+    pub turn_id: Option<u64>,
+    /// The question kind (`route`, `is_command`).
+    pub kind: String,
+    /// `rules`, `model` or `fallback`.
+    pub by: String,
+    pub deadline_missed: bool,
+    pub latency_ms: u64,
+}
+
+/// What came of the turn a decision led to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecisionOutcomeRecord {
+    pub ts_ms: u64,
+    #[serde(default)]
+    pub turn_id: Option<u64>,
+    pub kind: String,
+    pub turn_outcome: String,
+    pub tool_errors: u64,
+    pub stop_blocked: u64,
+    pub interventions: u64,
+    pub rerun: bool,
+    pub escalated: bool,
+}
+
+/// Counts of one decision kind.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DecisionAgg {
+    pub asked: u64,
+    pub by_rules: u64,
+    pub by_model: u64,
+    pub by_fallback: u64,
+    pub deadline_misses: u64,
+    pub latency: Hist,
+    /// Decisions whose outcome is known.
+    pub outcomes: u64,
+    pub completed: u64,
+    pub with_tool_errors: u64,
+    pub with_stop_blocked: u64,
+    pub with_interventions: u64,
+    pub reruns: u64,
+    pub escalations: u64,
+}
+
 /// Counts of one tool.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolAgg {
@@ -300,6 +349,10 @@ pub struct Agg {
 
     pub ttft: Hist,
     pub turn_ms: Hist,
+
+    /// Apperception questions by kind. Absent from a roll-up that has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub decisions: BTreeMap<String, DecisionAgg>,
 }
 
 impl Agg {
@@ -424,6 +477,41 @@ impl Agg {
         self.turn_ms.add(t.end_ms.saturating_sub(t.start_ms));
     }
 
+    pub fn fold_decision(&mut self, d: &DecisionAskRecord) {
+        self.touch(d.ts_ms);
+        let e = self.decisions.entry(d.kind.clone()).or_default();
+        e.asked += 1;
+        match d.by.as_str() {
+            "rules" => e.by_rules += 1,
+            "model" => e.by_model += 1,
+            _ => e.by_fallback += 1,
+        }
+        if d.deadline_missed {
+            e.deadline_misses += 1;
+        }
+        e.latency.add(d.latency_ms);
+    }
+
+    pub fn fold_decision_outcome(&mut self, d: &DecisionOutcomeRecord) {
+        self.touch(d.ts_ms);
+        let e = self.decisions.entry(d.kind.clone()).or_default();
+        e.outcomes += 1;
+        if d.turn_outcome == "completed" {
+            e.completed += 1;
+        }
+        if d.tool_errors > 0 {
+            e.with_tool_errors += 1;
+        }
+        if d.stop_blocked > 0 {
+            e.with_stop_blocked += 1;
+        }
+        if d.interventions > 0 {
+            e.with_interventions += 1;
+        }
+        e.reruns += u64::from(d.rerun);
+        e.escalations += u64::from(d.escalated);
+    }
+
     pub fn merge(&mut self, o: &Agg) {
         if let Some(f) = o.first_ms {
             self.first_ms = Some(self.first_ms.map_or(f, |x| x.min(f)));
@@ -476,6 +564,22 @@ impl Agg {
         }
         self.ttft.merge(&o.ttft);
         self.turn_ms.merge(&o.turn_ms);
+        for (k, v) in &o.decisions {
+            let e = self.decisions.entry(k.clone()).or_default();
+            e.asked += v.asked;
+            e.by_rules += v.by_rules;
+            e.by_model += v.by_model;
+            e.by_fallback += v.by_fallback;
+            e.deadline_misses += v.deadline_misses;
+            e.latency.merge(&v.latency);
+            e.outcomes += v.outcomes;
+            e.completed += v.completed;
+            e.with_tool_errors += v.with_tool_errors;
+            e.with_stop_blocked += v.with_stop_blocked;
+            e.with_interventions += v.with_interventions;
+            e.reruns += v.reruns;
+            e.escalations += v.escalations;
+        }
     }
 
     /// Usage of all calls.

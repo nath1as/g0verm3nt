@@ -792,3 +792,41 @@ fn quality_signals_show_malformed_calls_and_context_shows_delta_answers_only_whe
     );
     assert!(!screen.contains("repaired"), "{screen}");
 }
+
+#[test]
+fn the_apperception_block_is_shown_only_when_questions_were_asked() {
+    let mut r = agatho_rig(full_report(AgathoWindow::Day));
+    let s = r.screen(100, 40);
+    assert!(!s.contains("APPERCEPTION"), "nothing asked, nothing shown:\n{s}");
+
+    let mut report = full_report(AgathoWindow::Day);
+    report.apperception = vec![agd_proto::DecisionKindSection {
+        kind: "route".into(),
+        asked: 12,
+        by_rules: 10,
+        by_model: 1,
+        by_fallback: 1,
+        deadline_misses: 1,
+        latency_median_ms: Some(3),
+        latency_p95_ms: Some(900),
+        outcomes: 11,
+        completed: 10,
+        with_tool_errors: 2,
+        ..agd_proto::DecisionKindSection::default()
+    }];
+    let mut r = agatho_rig(report);
+    let s = r.screen(100, 40);
+    for needle in [
+        "APPERCEPTION",
+        "12 asked",
+        "rules 10",
+        "model 1",
+        "fallback 1 (1 deadline misses)",
+        "3ms median",
+        "outcomes 11: completed 10",
+        "tool errors 2",
+    ] {
+        assert!(s.contains(needle), "missing {needle:?}:\n{s}");
+    }
+    assert_fits(&s, 100);
+}

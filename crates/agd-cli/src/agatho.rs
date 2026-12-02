@@ -303,6 +303,37 @@ pub fn render_agatho(r: &AgathoReport) -> String {
     };
     out.push_str(&two_cols(&lat_col, &ver_col, 40));
 
+    if r.apperception.iter().any(|d| d.asked > 0 || d.outcomes > 0) {
+        out.push_str("\nAPPERCEPTION  the small decider, per question\n");
+        for d in r.apperception.iter().filter(|d| d.asked > 0 || d.outcomes > 0) {
+            let misses = if d.deadline_misses > 0 {
+                format!(" ({} deadline misses)", d.deadline_misses)
+            } else {
+                String::new()
+            };
+            out.push_str(&format!(
+                "  {:<11} {} asked · rules {} · model {} · fallback {}{misses} · {}\n",
+                d.kind,
+                d.asked,
+                d.by_rules,
+                d.by_model,
+                d.by_fallback,
+                lat(d.latency_median_ms, d.latency_p95_ms),
+            ));
+            if d.outcomes > 0 {
+                out.push_str(&format!(
+                    "              outcomes {}: completed {} · tool errors {} · stop-blocked {} · interventions {} · re-runs {}\n",
+                    d.outcomes,
+                    d.completed,
+                    d.with_tool_errors,
+                    d.with_stop_blocked,
+                    d.with_interventions,
+                    d.reruns,
+                ));
+            }
+        }
+    }
+
     if !r.notes.is_empty() {
         out.push('\n');
         for n in &r.notes {
@@ -454,5 +485,37 @@ mod tests {
         let text = render_agatho(&r);
         assert!(text.contains("repeats as deltas     4"), "{text}");
         assert!(text.contains("malformed tool calls 2 (1 repaired)"), "{text}");
+    }
+
+    #[test]
+    fn the_apperception_block_shows_in_text_output_only_when_non_zero() {
+        // A report from a daemon that predates the field reads as "nothing asked".
+        let mut r = report_with(&[]);
+        assert!(r.apperception.is_empty());
+        let plain = render_agatho(&r);
+        assert!(!plain.contains("APPERCEPTION"), "{plain}");
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(!json.contains("apperception"), "skipped when empty: {json}");
+
+        r.apperception = vec![agd_proto::DecisionKindSection {
+            kind: "route".into(),
+            asked: 12,
+            by_rules: 10,
+            by_model: 1,
+            by_fallback: 1,
+            deadline_misses: 1,
+            latency_median_ms: Some(3),
+            latency_p95_ms: Some(900),
+            outcomes: 11,
+            completed: 10,
+            with_tool_errors: 2,
+            reruns: 1,
+            ..agd_proto::DecisionKindSection::default()
+        }];
+        let text = render_agatho(&r);
+        assert!(text.contains("APPERCEPTION"), "{text}");
+        assert!(text.contains("route"), "{text}");
+        assert!(text.contains("12 asked · rules 10 · model 1 · fallback 1 (1 deadline misses)"), "{text}");
+        assert!(text.contains("outcomes 11: completed 10 · tool errors 2 · stop-blocked 0 · interventions 0 · re-runs 1"), "{text}");
     }
 }

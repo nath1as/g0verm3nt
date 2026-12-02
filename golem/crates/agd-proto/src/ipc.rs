@@ -420,6 +420,18 @@ pub enum Request {
         #[serde(default)]
         window: AgathoWindow,
     },
+    /// The decision record of the small decider as JSON lines (hidden `agd apperception
+    /// export`). The record holds the user's words; it is read only on request.
+    ApperceptionExport {
+        /// Only this question kind.
+        #[serde(default)]
+        question: Option<String>,
+        /// Only records of the last this many days.
+        #[serde(default)]
+        since_days: Option<u64>,
+    },
+    /// How many decisions are recorded, by question kind (hidden `agd apperception stats`).
+    ApperceptionStats,
 }
 
 /// IPC responses returned over the local Unix domain socket.
@@ -502,6 +514,20 @@ pub enum Response {
     /// Answer to [`Request::AgathoReport`].
     AgathoReport {
         report: Box<AgathoReport>,
+    },
+    /// Answer to [`Request::ApperceptionExport`]: one JSON object per line, oldest first,
+    /// cut at about 8 MiB (`truncated`; the newest are the ones left out).
+    ApperceptionExport {
+        lines: Vec<String>,
+        #[serde(default)]
+        truncated: bool,
+    },
+    /// Answer to [`Request::ApperceptionStats`].
+    ApperceptionStats {
+        /// `(kind, count, with an outcome)` per question kind.
+        kinds: Vec<(String, u64, u64)>,
+        /// Whether recording is switched on.
+        recording: bool,
     },
     Error {
         code: String,

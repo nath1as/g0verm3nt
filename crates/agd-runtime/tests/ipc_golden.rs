@@ -505,6 +505,7 @@ fn golden_ipc_response() {
                     quality: Default::default(),
                     latency: Default::default(),
                     per_model: vec![],
+                    apperception: vec![],
                     verified: None,
                     notes: vec!["no calls of the mind in this window; no baseline estimate".into()],
                 }),
@@ -631,6 +632,7 @@ fn agatho_report() -> agd_proto::AgathoReport {
             output_tokens: 9_100,
             chars_per_token: Some(3.8),
         }],
+        apperception: vec![],
         verified: Some(VerifiedResult {
             date: "2026-12-01".into(),
             model: "synthetic:syn:small:text".into(),

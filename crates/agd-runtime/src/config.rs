@@ -298,6 +298,43 @@ pub struct AgdConfig {
     /// Measurement of the mind (`/agatho`): numbers only, kept in the tenant's own store.
     #[serde(default)]
     pub telemetry: TelemetrySettings,
+    /// The small decider and the record of its decisions.
+    #[serde(default)]
+    pub apperception: ApperceptionSettings,
+}
+
+/// `[apperception]` in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApperceptionSettings {
+    /// Keep a record of every decision (the user's words included, secrets redacted) in a
+    /// History of the tenant's own store. It is never sent anywhere, never mounted and never
+    /// part of a prompt; it is the future training and evaluation set. `false` stops writing.
+    pub record: bool,
+    /// Records older than this many days are dropped from the readable present.
+    pub record_retention_days: u64,
+    /// How long the routing decision waits for its classifier model before it takes the
+    /// cautious choice (milliseconds).
+    pub route_deadline_ms: u64,
+    /// Observe and record whether each message is one of golem's commands in plain words
+    /// (rules only, nothing is acted on).
+    pub is_command: bool,
+}
+
+/// Records are kept this many days unless configured otherwise.
+pub const DEFAULT_RECORD_RETENTION_DAYS: u64 = 180;
+/// The routing classifier call's own timeout has always been this long.
+pub const DEFAULT_ROUTE_DEADLINE_MS: u64 = 15_000;
+
+impl Default for ApperceptionSettings {
+    fn default() -> Self {
+        Self {
+            record: true,
+            record_retention_days: DEFAULT_RECORD_RETENTION_DAYS,
+            route_deadline_ms: DEFAULT_ROUTE_DEADLINE_MS,
+            is_command: false,
+        }
+    }
 }
 
 /// `[telemetry]` in `config.toml`.
@@ -328,6 +365,7 @@ impl Default for AgdConfig {
             decider: DeciderConfig::default(),
             effector: EffectorMode::default(),
             telemetry: TelemetrySettings::default(),
+            apperception: ApperceptionSettings::default(),
         }
     }
 }

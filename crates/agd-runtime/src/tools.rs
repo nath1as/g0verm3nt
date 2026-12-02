@@ -375,7 +375,37 @@ fn names_hidden_path(command: &str, cwd: &Path, host: &HostCtx) -> bool {
 }
 
 type EpochReadKey = (String, Option<usize>, Option<usize>, bool);
-type EpochReadCache = Arc<Mutex<BTreeMap<EpochReadKey, String>>>;
+
+/// What the model has been shown of the files it read, so that a re-read of an unchanged file
+/// can be answered with a short stub. A stub is only true while the earlier answer is still in
+/// the model's context, so the entries are tied to the context epoch they were made in and
+/// forgotten when it changes (a rebase, overflow recovery or a wake rebuild drops or compacts
+/// earlier tool results; see [`TurnDiffTracker::epoch`]). Nothing here is ever promoted into
+/// the rebuilt context: observed-file facts keep a hash, never the text.
+#[derive(Debug, Default)]
+struct ReadMemory {
+    epoch: u64,
+    entries: BTreeMap<EpochReadKey, String>,
+}
+
+impl ReadMemory {
+    /// Forget everything when the context epoch is not the one the entries were made in.
+    fn sync_epoch(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.entries.clear();
+        }
+    }
+}
+
+type EpochReadCache = Arc<Mutex<ReadMemory>>;
+
+/// Only the main mind's own reads are remembered. Subagents, hooks and intentions have contexts
+/// of their own (and a swarm's workers share one suite), so what one of them was shown says
+/// nothing about what the main context holds, and the other way round.
+fn reads_are_remembered_for(principal: &Principal) -> bool {
+    *principal == Principal::Continuum
+}
 
 /// Complete built-in computer-wide tool suite bound to a workspace and shared Continuum backend.
 pub struct BuiltInToolSuite<B: ContinuumBackend + Send + 'static> {
@@ -470,7 +500,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             backend,
             diff_tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
             pending_reread: Arc::new(Mutex::new(BTreeSet::new())),
-            epoch_read_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            epoch_read_cache: Arc::default(),
             effector,
             host_key: Arc::new(Mutex::new(None)),
             default_sandbox: SandboxProfile::WorktreeRwNetDisabled,
@@ -680,6 +710,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             self.epoch_read_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
+                .entries
                 .clear();
             self.diff_tracker
                 .lock()
@@ -790,7 +821,11 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         }
     }
 
-    async fn exec_fs_read(&self, args: Value) -> EngineResult<RawToolOutput> {
+    async fn exec_fs_read(
+        &self,
+        args: Value,
+        ctx: &ToolExecutionContext,
+    ) -> EngineResult<RawToolOutput> {
         let parsed: FsReadArgs = match serde_json::from_value(args) {
             Ok(a) => a,
             Err(err) => {
@@ -921,13 +956,14 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             (slice, Some((start, end)))
         };
 
-        let epoch_empty = {
+        let (epoch_empty, context_epoch) = {
             let tracker = self
                 .diff_tracker
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            tracker.tracked_paths().is_empty()
+            (tracker.tracked_paths().is_empty(), tracker.epoch())
         };
+        let remembers = reads_are_remembered_for(&ctx.principal);
         let cache_key = (
             relpath.clone(),
             parsed.start_line,
@@ -939,10 +975,16 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 .epoch_read_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            cache.sync_epoch(context_epoch);
             if epoch_empty {
-                cache.clear();
+                cache.entries.clear();
             }
-            !parsed.force_full && cache.get(&cache_key).is_some_and(|h| h == &fp.blake3_hex)
+            remembers
+                && !parsed.force_full
+                && cache
+                    .entries
+                    .get(&cache_key)
+                    .is_some_and(|h| h == &fp.blake3_hex)
         };
 
         // What an ordinary harness would have received for this read: the requested lines in
@@ -978,11 +1020,14 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 }
                 Some((start, end)) => render_line_slice(&lines, start, end, parsed.hashlines),
             };
-            let mut cache = self
-                .epoch_read_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            cache.insert(cache_key, fp.blake3_hex.clone());
+            if remembers {
+                let mut cache = self
+                    .epoch_read_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cache.sync_epoch(context_epoch);
+                cache.entries.insert(cache_key, fp.blake3_hex.clone());
+            }
             body
         };
 
@@ -1304,12 +1349,16 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         );
         let (echoed_window, single_window) =
             format_post_edit_hashlines(&updated_content, &converted_edits);
-        if let Some((win_start, win_end)) = single_window {
+        if let Some((win_start, win_end)) = single_window
+            && reads_are_remembered_for(&ctx.principal)
+        {
+            let epoch = self.context_epoch();
             let mut cache = self
                 .epoch_read_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cache.insert(
+            cache.sync_epoch(epoch);
+            cache.entries.insert(
                 (relpath.clone(), Some(win_start), Some(win_end), true),
                 new_fp.blake3_hex,
             );
@@ -2321,7 +2370,17 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             .epoch_read_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        cache.retain(|(p, _, _, _), _| !relpaths.contains(&p.as_str()));
+        cache
+            .entries
+            .retain(|(p, _, _, _), _| !relpaths.contains(&p.as_str()));
+    }
+
+    /// How many times the model's context was rebuilt or shrunk (see [`ReadMemory`]).
+    fn context_epoch(&self) -> u64 {
+        self.diff_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .epoch()
     }
 
     /// Pre-hydrate up to 3 small readable workspace files into `<pre_hydrated_files>` XML
@@ -2334,19 +2393,25 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         taint: TaintLevel,
         max_total_bytes: usize,
     ) -> Option<String> {
-        let epoch_empty = {
+        let (epoch_empty, context_epoch) = {
             let tracker = self
                 .diff_tracker
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            tracker.tracked_paths().is_empty()
+            (tracker.tracked_paths().is_empty(), tracker.epoch())
         };
-        if epoch_empty {
+        // The pre-hydrated block goes into the caller's own context; only the main mind's is
+        // the one the residual read answers speak for.
+        let remembers = reads_are_remembered_for(principal);
+        {
             let mut cache = self
                 .epoch_read_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cache.clear();
+            cache.sync_epoch(context_epoch);
+            if epoch_empty {
+                cache.entries.clear();
+            }
         }
 
         if candidate_paths.is_empty() || max_total_bytes == 0 {
@@ -2402,7 +2467,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                     .epoch_read_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if cache.get(&cache_key) == Some(&fp.blake3_hex) {
+                if remembers && cache.entries.get(&cache_key) == Some(&fp.blake3_hex) {
                     continue;
                 }
             }
@@ -2440,12 +2505,13 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                     .unwrap_or_else(|e| e.into_inner());
                 pending.remove(&relpath);
             }
-            {
+            if remembers {
                 let mut cache = self
                     .epoch_read_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                cache.insert(cache_key, fp.blake3_hex.clone());
+                cache.sync_epoch(context_epoch);
+                cache.entries.insert(cache_key, fp.blake3_hex.clone());
             }
 
             total_bytes = total_bytes.saturating_add(rendered.len());
@@ -2480,7 +2546,7 @@ impl<B: ContinuumBackend + Send + 'static> ToolExecutor for BuiltInToolSuite<B> 
             // `folder_open` would (so the call is decided with it open).
             self.open_referenced(tool_name, &args).await;
             match tool_name {
-                TOOL_FS_READ => self.exec_fs_read(args).await,
+                TOOL_FS_READ => self.exec_fs_read(args, ctx).await,
                 TOOL_FS_WRITE => self.exec_fs_write(args, ctx).await,
                 TOOL_FS_EDIT_HASHLINE => self.exec_fs_edit_hashline(args, ctx).await,
                 TOOL_APPLY_PATCH => self.exec_apply_patch(args, ctx).await,
@@ -4454,6 +4520,123 @@ mod tests {
         assert!(slice.baseline_full.is_none());
     }
 
+    fn residual_suite(files: &[(&str, &str)]) -> (tempfile::TempDir, BuiltInToolSuite<InMemoryBackend>) {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, body) in files {
+            std::fs::write(tmp.path().join(name), body).unwrap();
+        }
+        let suite = BuiltInToolSuite::new(tmp.path(), SharedBackend::new(InMemoryBackend::new()))
+            .with_sandbox_capabilities(host_full_caps());
+        (tmp, suite)
+    }
+
+    async fn read_of(
+        suite: &BuiltInToolSuite<InMemoryBackend>,
+        ctx: &ToolExecutionContext,
+        path: &str,
+    ) -> String {
+        suite
+            .execute(TOOL_FS_READ, json!({ "path": path }), ctx)
+            .await
+            .unwrap()
+            .content
+    }
+
+    fn subagent_ctx() -> ToolExecutionContext {
+        ToolExecutionContext {
+            principal: Principal::Subagent("explore".to_string()),
+            ..continuum_ctx()
+        }
+    }
+
+    /// The engine's tracker is another object than the suite's and only shares the epoch signal
+    /// with it: a rebase, an overflow recovery or a wake rebuild moves that signal, and an
+    /// "unchanged since you last read it" stub is then no longer true.
+    #[tokio::test]
+    async fn a_residual_stub_is_not_given_after_the_context_epoch_moved() {
+        let (_tmp, suite) = residual_suite(&[("a.txt", "one\ntwo\nthree\n")]);
+        let mut engine_side = TurnDiffTracker::new();
+        engine_side.share_epoch_signal_with(&suite.diff_tracker().lock().unwrap());
+        let ctx = continuum_ctx();
+
+        assert!(read_of(&suite, &ctx, "a.txt").await.contains("1:"));
+        assert!(read_of(&suite, &ctx, "a.txt").await.starts_with("[unchanged_residual]"));
+
+        // A rebase (the engine's tracker is reset; the suite's own is not).
+        engine_side.reset_epoch();
+        let after_rebase = read_of(&suite, &ctx, "a.txt").await;
+        assert!(!after_rebase.contains("[unchanged_residual]"), "{after_rebase}");
+        assert!(after_rebase.contains("3:"), "full content again: {after_rebase}");
+        // ...and the new read is remembered for the new epoch.
+        assert!(read_of(&suite, &ctx, "a.txt").await.starts_with("[unchanged_residual]"));
+
+        // Overflow recovery and the model ejecting an exchange only bump the signal.
+        engine_side.bump_epoch();
+        let after_overflow = read_of(&suite, &ctx, "a.txt").await;
+        assert!(after_overflow.contains("3:"), "{after_overflow}");
+        assert!(read_of(&suite, &ctx, "a.txt").await.starts_with("[unchanged_residual]"));
+    }
+
+    /// A ranged read is keyed on its range; every kind of stub goes with the epoch.
+    #[tokio::test]
+    async fn ranged_residual_stubs_and_the_forced_read_follow_the_epoch_too() {
+        let (_tmp, suite) = residual_suite(&[("a.txt", "one\ntwo\nthree\nfour\n")]);
+        let ctx = continuum_ctx();
+        let ranged = || json!({ "path": "a.txt", "start_line": 2, "end_line": 3 });
+        suite.execute(TOOL_FS_READ, ranged(), &ctx).await.unwrap();
+        let stub = suite.execute(TOOL_FS_READ, ranged(), &ctx).await.unwrap();
+        assert!(stub.content.starts_with("[unchanged_residual]"));
+        suite.diff_tracker().lock().unwrap().bump_epoch();
+        let again = suite.execute(TOOL_FS_READ, ranged(), &ctx).await.unwrap();
+        assert!(again.content.contains("2:") && again.content.contains("3:"));
+        assert!(again.baseline_full.is_none(), "a full answer has no baseline gap");
+    }
+
+    /// Subagents, hooks and intentions have contexts of their own (a swarm's workers even share
+    /// one suite): their reads neither get a stub nor make one for the main mind.
+    #[tokio::test]
+    async fn only_the_main_minds_own_reads_are_remembered() {
+        let (_tmp, suite) = residual_suite(&[("a.txt", "one\ntwo\n"), ("b.txt", "x\ny\n")]);
+        let main = continuum_ctx();
+        let sub = subagent_ctx();
+
+        // A subagent reading twice sees the file twice, and the main mind still gets it in full.
+        assert!(read_of(&suite, &sub, "a.txt").await.contains("1:"));
+        assert!(read_of(&suite, &sub, "a.txt").await.contains("1:"));
+        assert!(read_of(&suite, &main, "a.txt").await.contains("1:"));
+        // The main mind's read does not turn into a stub for a subagent either.
+        assert!(read_of(&suite, &main, "a.txt").await.starts_with("[unchanged_residual]"));
+        assert!(read_of(&suite, &sub, "a.txt").await.contains("1:"));
+
+        // Pre-hydrating for a subagent puts the file into the subagent's task, not into the
+        // main context: it must not make the main read a stub, nor be skipped itself.
+        let policy = PolicyConfig::default_personal();
+        let paths = vec!["b.txt".to_string()];
+        let sub_principal = Principal::Subagent("explore".to_string());
+        let hydrate = || {
+            suite.prehydrate_paths(&paths, &policy, &sub_principal, TaintLevel::TrustedUser, 8_192)
+        };
+        assert!(hydrate().await.is_some());
+        assert!(hydrate().await.is_some(), "no cache hit for a subagent");
+        assert!(read_of(&suite, &main, "b.txt").await.contains("1:"));
+    }
+
+    #[tokio::test]
+    async fn pre_hydrated_files_are_hydrated_again_after_the_epoch_moved() {
+        let (_tmp, suite) = residual_suite(&[("a.txt", "one\ntwo\n")]);
+        let policy = PolicyConfig::default_personal();
+        let paths = vec!["a.txt".to_string()];
+        let go = || {
+            suite.prehydrate_paths(&paths, &policy, &Principal::Continuum, TaintLevel::TrustedUser, 8_192)
+        };
+        assert!(go().await.is_some());
+        assert!(go().await.is_none(), "already in this context");
+        suite.diff_tracker().lock().unwrap().bump_epoch();
+        assert!(go().await.is_some(), "the earlier block left the context");
+        // And the main read after a pre-hydration in the same epoch is a stub: it is in context.
+        assert!(read_of(&suite, &continuum_ctx(), "a.txt").await.starts_with("[unchanged_residual]"));
+    }
+
     #[tokio::test]
     async fn fs_read_returns_unchanged_residual_on_repeat_and_invalidates_after_edit() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4880,7 +5063,7 @@ mod tests {
         let backend = SharedBackend::new(InMemoryBackend::new());
         let suite = BuiltInToolSuite::new(ws, backend).with_diff_tracker(Arc::clone(&diff_tracker));
         let policy = PolicyConfig::default_personal();
-        let principal = Principal::Subagent("explore".to_string());
+        let principal = Principal::Continuum;
 
         let candidates = vec![
             "src/a.rs".to_string(),

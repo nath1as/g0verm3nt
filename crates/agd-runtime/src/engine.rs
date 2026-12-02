@@ -3572,6 +3572,21 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                 });
             }
         }
+        // The model ejected an earlier exchange from its own context: what that exchange held
+        // (file reads included) is gone, so earlier "unchanged" answers no longer point at it.
+        if let Some(tracker) = diff_tracker.as_deref()
+            && tool_calls.iter().zip(&batch.outcomes).any(|(call, outcome)| {
+                call.name == TOOL_CONTEXT_EJECT
+                    && !outcome.result.is_error
+                    && call
+                        .arguments
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| k.starts_with("stream/"))
+            })
+        {
+            tracker.bump_epoch();
+        }
         let mut step_results = Vec::with_capacity(batch.outcomes.len());
         let mut step_notices = Vec::new();
         for outcome in batch.outcomes {
@@ -5740,6 +5755,75 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    /// A rebase drops or compacts the earlier file reads from the model's context, so the
+    /// "unchanged since you last read it" answer must not outlive it. The suite and the engine
+    /// have different trackers sharing one epoch signal, as in the daemon.
+    #[tokio::test]
+    async fn a_rebase_that_drops_an_earlier_read_makes_the_next_read_a_full_one() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("a.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        let read_call = || {
+            sse_tool_calls_response(&[("c", "fs_read", json!({"path": "a.txt"}))])
+        };
+
+        let transport = Arc::new(MockTransport::new());
+        for _ in 0..3 {
+            transport.push_sse_chunks(read_call());
+            transport.push_sse_chunks(sse_text_response("ok"));
+        }
+        let suite = crate::tools::BuiltInToolSuite::new(
+            ws.path(),
+            SharedBackend::new(InMemoryBackend::new()),
+        );
+        let mut registry = ToolRegistry::new();
+        suite.register_into(&mut registry);
+        let mut engine = TurnEngine::new(
+            anthropic_router(Arc::clone(&transport)),
+            registry,
+            PolicyConfig::default_personal(),
+            SecretRedactor::new(&[]),
+            ElisionConfig::default(),
+        )
+        .with_resolve(Resolve::new(CachePolicy {
+            provider_ttl_ms: 10_000,
+            ..CachePolicy::default()
+        }));
+        engine
+            .diff_tracker
+            .share_epoch_signal_with(&suite.diff_tracker().lock().unwrap());
+
+        let mut backend = InMemoryBackend::new();
+        async fn read_in_turn(
+            engine: &mut TurnEngine,
+            backend: &mut InMemoryBackend,
+            now_ms: u64,
+        ) -> (Option<RebaseTrigger>, String) {
+            let req = TurnRequest::new("sonnet", "read a.txt").with_now_ms(now_ms);
+            let report = engine.run_turn(backend, req, || None).await.unwrap();
+            let content = report
+                .exchange
+                .steps
+                .iter()
+                .flat_map(|s| s.tool_results.iter())
+                .map(|r| r.content.clone())
+                .next()
+                .expect("the turn read the file");
+            (report.rebased, content)
+        }
+
+        let (_, first) = read_in_turn(&mut engine, &mut backend, 1_000).await;
+        assert!(first.contains("alpha"), "{first}");
+        // Same context, nothing dropped: the stub is true.
+        let (rebased, second) = read_in_turn(&mut engine, &mut backend, 2_000).await;
+        assert_eq!(rebased, None);
+        assert!(second.starts_with("[unchanged_residual]"), "{second}");
+        // Past the cache TTL the next turn rebases; the earlier reads are compacted away.
+        let (rebased, third) = read_in_turn(&mut engine, &mut backend, 60_000).await;
+        assert_eq!(rebased, Some(RebaseTrigger::FreeTtlExpired));
+        assert!(!third.contains("[unchanged_residual]"), "{third}");
+        assert!(third.contains("alpha"), "the file is read in full again: {third}");
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@
 //! (`aexistence`) to plug in directly while keeping core domain logic fast, deterministic,
 //! and thoroughly unit-testable.
 
+pub mod apperception;
 pub mod backend;
 pub mod decider;
 pub mod edit;

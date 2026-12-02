@@ -317,6 +317,7 @@ pub fn full_report(window: AgathoWindow) -> AgathoReport {
             turn_p95_ms: Some(51_000),
         },
         per_model: vec![],
+        apperception: vec![],
         verified: None,
         notes: vec![],
     }
@@ -338,6 +339,7 @@ pub fn empty_report(window: AgathoWindow) -> AgathoReport {
         quality: QualitySection::default(),
         latency: LatencySection::default(),
         per_model: vec![],
+        apperception: vec![],
         verified: None,
         notes: vec![],
     }

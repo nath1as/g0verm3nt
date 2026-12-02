@@ -15,9 +15,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use agd_aex::AexBackend;
 use agd_core::backend::ContinuumBackend;
 use agd_core::decider::{
-    DeciderInput, EpistemologicalGate, ModelTierChoice, RoutingDecision, StaticDecider,
-    Tier2ClassifierPrompt, extract_workspace_file_candidates, select_epoch_bank0_tools,
+    DeciderInput, ModelTierChoice, RouteQuestion, RoutingDecision, extract_workspace_file_candidates,
+    select_epoch_bank0_tools,
 };
+use crate::apperception::{Apperception, DecisionId, RecordStore, RouterModelResponder};
 use agd_core::edit::{DriftKind, FileFingerprint, TurnDiffTracker};
 use agd_core::elision::ElisionConfig;
 use agd_core::redact::SecretRedactor;
@@ -151,6 +152,9 @@ pub struct DaemonHostConfig {
     pub telemetry_store: Option<Arc<dyn TelemetryStore>>,
     /// Test hook: the clock telemetry uses (default: the system clock).
     pub telemetry_clock: Option<Arc<dyn Clock>>,
+    /// Test hook: where the decision record is stored (default: the daemon-owned
+    /// apperception History in the store).
+    pub record_store: Option<Arc<dyn RecordStore>>,
     /// Fetch provider list prices in the background (`None`: yes, unless a router or transport
     /// override is set, whose scripted answers a catalogue request would disturb).
     pub price_refresh: Option<bool>,
@@ -215,6 +219,7 @@ impl DaemonHostConfig {
             host_factory: None,
             telemetry_store: None,
             telemetry_clock: None,
+            record_store: None,
             price_refresh: None,
         }
     }
@@ -248,6 +253,12 @@ impl DaemonHostConfig {
     }
 
     /// Test hook: drive telemetry (and so the shadow baseline's cache expiry) from `clock`.
+    /// Test hook: keep the decision record in `store` instead of the apperception History.
+    pub fn with_record_store(mut self, store: Arc<dyn RecordStore>) -> Self {
+        self.record_store = Some(store);
+        self
+    }
+
     pub fn with_telemetry_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.telemetry_clock = Some(clock);
         self
@@ -1012,6 +1023,7 @@ struct DaemonControlHandler {
     /// folders without a question (see `BuiltInToolSuite::note_user_text`).
     note_user_text: Arc<dyn Fn(&str) + Send + Sync>,
     telemetry: Arc<Telemetry>,
+    apperception: Arc<Apperception>,
 }
 
 /// Builds [`DaemonStatusSnapshot`]s and publishes `StatusChanged` events (PROTOCOL-V1 section 6).
@@ -1181,6 +1193,15 @@ impl DaemonControlHandler {
             }
             IpcRequest::AgathoReport { window } => Ok(IpcResponse::AgathoReport {
                 report: Box::new(self.telemetry.report(window)),
+            }),
+            IpcRequest::ApperceptionExport { question, since_days } => {
+                let (lines, truncated) =
+                    self.apperception.export_lines(question.as_deref(), since_days);
+                Ok(IpcResponse::ApperceptionExport { lines, truncated })
+            }
+            IpcRequest::ApperceptionStats => Ok(IpcResponse::ApperceptionStats {
+                kinds: self.apperception.stats(),
+                recording: self.apperception.settings().record,
             }),
             IpcRequest::Steer { message } => {
                 if message.trim().is_empty() {
@@ -2093,6 +2114,7 @@ struct TurnLoopResources {
     wakeup_notify: Arc<Notify>,
     shutdown_rx: watch::Receiver<bool>,
     telemetry: Arc<Telemetry>,
+    apperception: Arc<Apperception>,
 }
 
 impl TurnLoopResources {
@@ -2261,7 +2283,7 @@ async fn run_three_tier_decider(
     res: &TurnLoopResources,
     requested_alias: &str,
     user_text: &str,
-) -> (String, Option<String>, Option<Vec<String>>) {
+) -> (String, Option<String>, Option<Vec<String>>, Option<DecisionId>) {
     let effective_taint = compute_effective_taint(&res.backend).unwrap_or(TaintLevel::TrustedUser);
     let mounted_shards: Vec<String> = res
         .backend
@@ -2286,94 +2308,32 @@ async fn run_three_tier_decider(
         estimated_context_tokens: 0,
     };
 
-    // Tier 1: zero-token deterministic feature decider.
-    let mut candidate: RoutingDecision = StaticDecider::evaluate(&input);
-
-    // Tier 2: non-generating constrained classifier side-call (`max_tokens = 64`, `temperature = 0.0`)
-    // invoked ONLY when Tier 1 flags ambiguity (`needs_tier2_probe`) and `router_model` is configured.
-    if candidate.needs_tier2_probe
-        && let Some(router_alias) = res
-            .decider
-            .router_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        && res.engine.router.resolve_alias(router_alias).is_ok()
-    {
-        let (sys_prompt, user_payload) = Tier2ClassifierPrompt::build_classifier_prompt(&input);
-        let plan = PromptPlan {
-            tools: Vec::new(),
-            system_blocks: vec![SystemBlock {
-                text: sys_prompt,
-                cache_breakpoint: None,
-            }],
-            messages: vec![WireMessage::new(
-                MessageRole::User,
-                vec![ContentBlock::Text { text: user_payload }],
-            )],
-            estimated_tokens: 0,
-            effective_taint,
-            rebase_trigger: RebaseTrigger::None,
-            manifest: String::new(),
-            bp1_active: false,
-            bp2_active: false,
-            bp3_message_index: None,
-        };
-        let opts = GenerateOptions {
-            max_output_tokens: 64,
-            temperature: Some(0.0),
-            reasoning_effort: Some("low".to_string()),
-            timeout_ms: 15_000,
-            ..GenerateOptions::default()
-        };
-        let call_res = agd_providers::router::with_call_label("decider", async {
-        match res.engine.transport.as_deref() {
-            Some(t) => {
-                res.engine
-                    .router
-                    .generate_with_transport(
-                        t,
-                        router_alias,
-                        CallerRole::SideCallOrSubagent,
-                        &plan,
-                        &opts,
-                        &mut |_| {},
-                    )
-                    .await
-            }
-            None => {
-                res.engine
-                    .router
-                    .generate(
-                        router_alias,
-                        CallerRole::SideCallOrSubagent,
-                        &plan,
-                        &opts,
-                        &mut |_| {},
-                    )
-                    .await
-            }
-        }
-        })
-        .await;
-        if let Ok(resp) = call_res {
-            let raw_text: String = resp
-                .blocks
-                .iter()
-                .filter_map(|b| match b {
-                    ContentBlock::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            if let Some(parsed) = Tier2ClassifierPrompt::parse_tier2_choice(&raw_text, &candidate) {
-                candidate = parsed;
-            }
-        }
-    }
-
-    // Tier 3: epistemological taint-safety & expected-loss crossover gate.
-    let final_decision = EpistemologicalGate::apply(&input, candidate);
+    // The turn decision is the `route` question of the apperception interface: tier 1 is the
+    // rules (zero tokens), tier 2 the router-model classifier side call (`max_tokens = 64`,
+    // `temperature = 0.0`) asked ONLY when the rules are unsure and `router_model` is
+    // configured, tier 3 the epistemological gate applied to whichever answer is taken.
+    let question = RouteQuestion { input: input.clone() };
+    let responder_alias = res
+        .decider
+        .router_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|alias| res.engine.router.resolve_alias(alias).is_ok());
+    let responder = responder_alias.map(|alias| RouterModelResponder {
+        router: res.engine.router.as_ref(),
+        transport: res.engine.transport.as_deref(),
+        alias,
+        taint: effective_taint,
+    });
+    let answer = crate::apperception::ask(
+        &question,
+        responder.as_ref().map(|r| r as &dyn crate::apperception::Responder),
+        Duration::from_millis(res.apperception.settings().route_deadline_ms),
+    )
+    .await;
+    let decision_id = res.apperception.note(&question, &answer, true);
+    let final_decision: RoutingDecision = answer.choice;
 
     // Resolve model alias only when `requested_alias == "auto"` so explicit user model choices
     // keep warm intra-epoch session affinity intact.
@@ -2424,7 +2384,7 @@ async fn run_three_tier_decider(
         names.into_iter().map(str::to_string).collect()
     });
 
-    (resolved_alias, bank1_hint, epoch_bank0)
+    (resolved_alias, bank1_hint, epoch_bank0, Some(decision_id))
 }
 
 async fn execute_queued_turn(
@@ -2531,7 +2491,7 @@ async fn execute_queued_turn(
         }
     };
 
-    let (model_alias, decider_hint, epoch_bank0_tools) = if res.decider.enabled {
+    let (model_alias, decider_hint, epoch_bank0_tools, decision_id) = if res.decider.enabled {
         run_three_tier_decider(res, &model_alias, &turn.user_text).await
     } else {
         let resolved = if model_alias == "auto" {
@@ -2539,7 +2499,7 @@ async fn execute_queued_turn(
         } else {
             model_alias
         };
-        (resolved, None, None)
+        (resolved, None, None, None)
     };
 
     let effective_taint = compute_effective_taint(&res.backend).unwrap_or(TaintLevel::TrustedUser);
@@ -2579,7 +2539,20 @@ async fn execute_queued_turn(
         Some(pre_turn_parts.join("\n\n"))
     };
 
+    // "Is this one of golem's commands in plain words?": observed and recorded, never acted on.
+    if res.apperception.settings().is_command {
+        let question = agd_core::apperception::IsCommandQuestion { text: turn.user_text.clone() };
+        let answer = crate::apperception::ask(&question, None, Duration::ZERO).await;
+        res.apperception.note(&question, &answer, false);
+    }
+
+    let turn_id = res.telemetry.next_turn_id();
     res.telemetry.begin_turn();
+    if let Some(id) = &decision_id {
+        res.apperception.attach_turn(id, turn_id);
+    }
+    let tool_errors = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let user_steers = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut current_req = TurnRequest::new(model_alias.clone(), turn.user_text)
         .with_source(turn.source)
         .with_now_ms(now_epoch_ms());
@@ -2618,6 +2591,7 @@ async fn execute_queued_turn(
         let events_for_stream = Arc::clone(&res.ipc_state.events);
         let redactor_for_stream = res.redactor.clone();
         let status_for_stream = Arc::clone(&res.status);
+        let tool_errors_for_stream = Arc::clone(&tool_errors);
         let stream_task = tokio::spawn(async move {
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
@@ -2651,6 +2625,9 @@ async fn execute_queued_turn(
                         is_error,
                         content,
                     } => {
+                        if is_error {
+                            tool_errors_for_stream.fetch_add(1, Ordering::Relaxed);
+                        }
                         live_for_stream.record_event(
                             &events_for_stream,
                             TurnEventKind::ToolCallFinished {
@@ -2691,12 +2668,14 @@ async fn execute_queued_turn(
         let live_for_steer = Arc::clone(&res.live_stream);
         let status_for_steer = Arc::clone(&res.status);
         let telemetry_for_steer = Arc::clone(&res.telemetry);
+        let steers_for_turn = Arc::clone(&user_steers);
         let mut backend_for_turn = res.backend.clone();
         let turn_res = res
             .engine
             .run_turn_with_steer(&mut backend_for_turn, req_with_tx, move || {
                 let msg = ipc_for_steer.steering.take_steer()?;
                 telemetry_for_steer.note_steer();
+                steers_for_turn.fetch_add(1, Ordering::Relaxed);
                 live_for_steer.record_event(
                     &ipc_for_steer.events,
                     TurnEventKind::SteerInjected {
@@ -2844,6 +2823,17 @@ async fn execute_queued_turn(
     }
 
     res.telemetry.end_turn(&final_outcome);
+    if let Some(id) = &decision_id {
+        res.apperception.finish_turn(
+            id,
+            res.apperception.outcome_of(
+                &final_outcome,
+                tool_errors.load(Ordering::Relaxed),
+                u64::try_from(stop_retry_count).unwrap_or(u64::MAX),
+                user_steers.load(Ordering::Relaxed),
+            ),
+        );
+    }
     res.live_stream.record_event(
         &res.ipc_state.events,
         TurnEventKind::TurnFinished {
@@ -3052,6 +3042,17 @@ impl DaemonHost {
                 verified_path: Some(cfg.store_dir.join("eval").join("latest.json")),
                 ..TelemetryConfig::default()
             },
+        );
+        // The decision record: the user's words, so its own History, never telemetry.
+        let apperception = Apperception::new(
+            match &cfg.record_store {
+                Some(s) => Arc::clone(s),
+                None => Arc::new(crate::apperception::AexRecordStore(backend.clone())),
+            },
+            cfg.telemetry_clock.clone().unwrap_or_else(|| Arc::new(SystemClock)),
+            agd_config.apperception.clone(),
+            redactor.clone(),
+            Some(Arc::clone(&telemetry)),
         );
         // Lifetime totals: the ledger starts from what earlier runs recorded.
         telemetry.seed_ledger();
@@ -3405,6 +3406,7 @@ impl DaemonHost {
             wakeup_notify: Arc::clone(&wakeup_notify),
             shutdown_rx: shutdown_rx.clone(),
             telemetry: Arc::clone(&telemetry),
+            apperception: Arc::clone(&apperception),
         };
         let loop_handle = tokio::spawn(run_continuum_loop(loop_res));
 
@@ -3471,6 +3473,7 @@ impl DaemonHost {
             remote_effector,
             note_user_text,
             telemetry: Arc::clone(&telemetry),
+            apperception: Arc::clone(&apperception),
         });
 
         let ipc_server = UnixIpcServer::bind_with_control(
