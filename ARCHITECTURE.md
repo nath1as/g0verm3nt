@@ -241,9 +241,32 @@ Highly customizable rule chain evaluated in `agd-core` top-to-bottom per `(princ
 
 ---
 
-## 11. Jarvis: the small decider (planned)
+## 11. Apperception: Jarvis, the small decider (planned)
 
 *Added 2026-12-01. A planned component, not built. The name is the owner's; it is our own design and uses nothing from the OpenJarvis project.*
+
+### 11.0 The mind's faculties (the owner's framing, 2026-12-02)
+
+The system is a mind, and Jarvis with its small model is its **apperception**: the faculty that is always deciding what the mind attends to. The term fits in three senses, and each one is a design rule.
+
+| Sense | In the system |
+|---|---|
+| **Focus within a field** (Wundt: contents enter the focal point of consciousness from a wider field) | The Present is the field, held coarsely; the focus is what is shown in full. Apperception decides what is at the focus, what stays in the field, and what returns to memory. It owns a level of detail for every item, and the materialiser builds the prompt from those levels. |
+| **Assimilation** (Herbart: the new is taken in by what is already known) | Every new result is related to memory before it enters context: unchanged, changed in this way, new. Deterministic where it can be (residual reads, delta output); the small model where meaning is involved. |
+| **Unity** (Kant: the one "I" that accompanies every representation) | There is one apperception per mind, not one per thread. It is what makes many threads one mind: it routes requests to threads, gives them the same core, and carries what one learns to where another needs it. |
+
+The other faculties, for orientation:
+
+| Faculty | Component |
+|---|---|
+| Senses and hands | Golem and the effector |
+| Perception | Deterministic shaping of what comes back: trimming, redaction, hashing |
+| **Apperception** | Jarvis: rules, and a small model (section 11.5) |
+| Thought | The large model, working in the context apperception gave it |
+| Memory | aeXistence: History, Present, Future |
+| Limits | The permission engine and the policy layer. Not part of apperception: attention decides what is looked at, never what is allowed |
+
+Two consequences. First, **always deciding does not mean always running**: apperception is driven by events (a message, a result, a file changing, a thread finishing), never by a clock, so an idle mind still costs nothing. A small model that runs locally in milliseconds is what makes it affordable to consult on every event rather than only when the rules are unsure. Second, apperception is the part of the mind most able to make it wrong without anyone noticing, because thought only sees what it is shown; that is why its decisions are recorded, measured per kind, and introduced in order of risk (11.6).
 
 ### 11.1 What it is
 
