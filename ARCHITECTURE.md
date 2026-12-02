@@ -311,7 +311,7 @@ In order of when each becomes sensible:
 
 1. A cheap hosted model on the user's own key (the flash tier). Works today through `decider.router_model`.
 2. A small model on the user's machine, reached through golem, for users who run one. Needed for the safety second opinions to stay on the machine with the guard.
-3. **Our own small model**, trained on the recorded decisions and their outcomes. This is what makes the system improve with use. On a hosted service it runs on our servers, so it is a cost per tenant that the savings it produces must exceed; it is trained only on data whose owner agreed.
+3. **Our own small model**, trained on the recorded decisions and their outcomes. Decided 2026-12-02: we design our own rather than depend on a closed engine; the staged plan is `docs/specs/APPERCEPTION-MODEL.md`. This is what makes the system improve with use. On a hosted service it runs on our servers, so it is a cost per tenant that the savings it produces must exceed; it is trained only on data whose owner agreed.
 
 ### 11.5.1 Candidate small model: Needle (noted 2026-12-02; spike in `research/needle-spike/REPORT.md`)
 
@@ -325,6 +325,8 @@ Open before it can be relied on, from the vendor's page and one web search:
 - **Claims.** The accuracy claims are the vendor's, shown as charts; the page itself says tool sets should stay small and that results are best on narrow tasks after fine-tuning. It must be measured on our own recorded decisions, per decision kind, like any other Jarvis model.
 
 **Spike result (2026-12-02).** Licence: weights, prebuilt engine and Python package are Apache-2.0 (the conflicting older notes are from earlier versions); the engine's source is not published. Integration: an official C interface exists and a small Rust proof over it ran here: 17 ms load, about 80 MB resident, about 80 ms per function selection, about 8 ms per embedding. On five test sentences it selected correctly, including returning nothing for an off-topic one, but its confidence was erratic (0.15 on a correct call), and raw embedding similarity barely separated related from unrelated text. It emits only calls and typed fields, so it does not fit the chores (titles, summaries). Uploading data to the vendor's platform gives them the right to train on it; fine-tune locally.
+
+**Decision.** Needle is kept as a baseline to beat, not adopted as a dependency.
 
 None of this changes the order below: the interface and the record come first, so that any small model, this one included, can be measured against the rules and against a hosted cheap model.
 

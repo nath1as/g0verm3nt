@@ -19,7 +19,9 @@
 
 **Not yet verified by a person:** golem in a real terminal; a real turn against Synthetic (`tools/smoke/run.sh --real` needs `SYNTHETIC_API_KEY`); anything against a deployed website.
 
-**Next, in order:** brief for aeXistence (phase 7, now including the object-storage backend); P1 and P4 (provider keys entered in golem with `/login`, vault); slash commands C6–C13; the token-verifying WebSocket endpoint in front of a daemon; H3 (port the A/B eval); E4–E6; first deployment of `web/` (owner's step).
+**Added 2026-12-02 (see `docs/specs/`):** permissions and secrets (built), opened folders (built), measurement and `/agatho` (built), golem Vim interface (built); designs awaiting build: threads, skills and agent types, browser, apperception (Jarvis) and our own apperception model (`APPERCEPTION-MODEL.md`), early-user feature requests.
+
+**Next, in order (original list, partly superseded by the line above):** brief for aeXistence (phase 7, now including the object-storage backend); P1 and P4 (provider keys entered in golem with `/login`, vault); slash commands C6–C13; the token-verifying WebSocket endpoint in front of a daemon; H3 (port the A/B eval); E4–E6; first deployment of `web/` (owner's step).
 
 ## 1. Decisions (settled with the owner)
 
