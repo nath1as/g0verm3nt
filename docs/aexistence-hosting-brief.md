@@ -1,3 +1,5 @@
+> **Status 2026-12-02:** aeXistence has since built asks 1 to 9 (chunks 96 to 100). See `docs/aexistence-capability-map.md`. This brief is kept as the record of what was asked.
+
 # `aexistence` Hosting Brief from `agathodaemon` (addendum to v3)
 
 *2026-12-01. Addendum to `docs/aexistence-requirements.md`; state of its asks is in `docs/AEXISTENCE-STATUS.md`. Written against aeXistence `master` as read on this date (paths below are relative to `/home/nathias/Code/aeXistence`). Anything I could not confirm in code is marked "not verified". Asks are numbered 1 to 10 within this brief; "chunk N" means an aeXistence chunk.*

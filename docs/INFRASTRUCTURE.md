@@ -2,6 +2,10 @@
 
 *2026-12-01. Companion to `GOLEM-HOSTED-PLAN.md`. Prices and product limits are from web searches on this date, mostly third-party guides, and from memory where marked; confirm on the vendors' pricing pages before committing money.*
 
+## 0a. Update 2026-12-02: the library side of hosting exists
+
+aeXistence now has a store whose home is an S3-compatible bucket (Cloudflare R2 included), with fencing, a durability contract, cold start by ranged reads (reported 537 ms for a 1 GiB History at 50 ms per request), usage, export, deletion and shared read-only Histories. See `docs/aexistence-capability-map.md`. The decision below ("distributed aeXistence comes first") is therefore largely met; hosting now waits on our side: `agd-aex` opening a homed store, a test against a real bucket, the token-verifying front door, where the key vault lives, and deployment to scale-to-zero containers.
+
 ## 0. Decision update (2026-12-01, later the same day)
 
 The owner decided **not to launch on a rented server**. Distributed aeXistence comes first, and the mind will be hosted on scale-to-zero infrastructure once a History can live in object storage. Rework of the daemon is not a constraint.
