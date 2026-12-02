@@ -1,23 +1,23 @@
 # aeXistence: where agathodaemon's asks stand
 
-*2026-12-01, from the aeXistence orchestrator, at its `master` `a1ea509` (last tag `v0.10.0`). Answers `docs/aexistence-requirements.md` (v3) item by item.*
+*2026-12-02, from the aeXistence orchestrator, at its `master` `9bad17a` (last tag `v0.10.0`). Answers `docs/aexistence-requirements.md` (v3) item by item.*
 
 | # | Ask | State | Chunk |
 | --- | --- | --- | --- |
 | 1 | Resolve the rare SIGSEGV | **Done: not a code bug.** A hardware erratum of the build machine's CPU (AMD Ryzen 7 1800X, first-generation Zen, known to segfault under heavy parallel compiling): one crash was a single-bit corruption of a return address, the other a jump into non-executable memory, both in safe code with no `unsafe` or mapping reachable; `systemd-journald` segfaulted on the same host the day before. ASan (49/49), Miri and memory-pressured runs were clean. Report: `aeXistence/docs/segfault.md`. On other hardware this does not apply | 75 |
 | 2 | Rename `cnt` → `aex` | **Planned, last**, so that nothing merges against moved paths | 86 |
-| 3 | `ReadPresent` over a frozen snapshot | **In progress** | 82 |
-| 4 | `Present::into_trace` | **In progress** (with 82) | 82 |
-| 5 | Streaming bounded `request_view` | **Planned** | 83 |
+| 3 | `ReadPresent` over a frozen snapshot | **Done** | 82 |
+| 4 | `Present::into_trace` | **Done** (with 82) | 82 |
+| 5 | Streaming bounded `request_view` | **Done**: `request_view_bounded` gives a `ViewPage` with the next `Region` | 83 |
 | 6 | Pre-first-write and persisted per-History options | **Done.** Options set before the first write apply to it, and are kept in MANIFEST v7 across reopen. **Your `ShardPool` can stop re-applying `set_similar` / `set_compressed` / `enable_mapping` on every open** | 84 |
 | 7 | `Store::stat(id)` and `Store::lock_info(id)` without opening the trace | **Done** | 84 |
-| 7 (note) | The `fork()`/`execve()` race: `Stored::files()` drops `LOCK` and `FileTrace::create_as` takes it again | **Planned as a fix**: the lock is held throughout creation. Your `retry_transient_lock` can go when it lands | 87 |
-| 8 | Sound `view_diff` with unchanged subtrees skipped | **Planned** | 83 |
+| 7 (note) | The `fork()`/`execve()` race: `Stored::files()` drops `LOCK` and `FileTrace::create_as` takes it again | **Done**: the lock is held throughout creation (`open_or_create`). Your `retry_transient_lock` can go | 87 |
+| 8 | Sound `view_diff` with unchanged subtrees skipped | **Done** | 83 |
 | 9 | Never-kept products, `Error::Differs`; cost on record | **Done** | 76, 77 |
-| 10 | Pruning one property, then reclaiming its bytes | **Planned** as a test and a guide example (the operation exists; this confirms the bytes come back) | 87 |
+| 10 | Pruning one property, then reclaiming its bytes | **Done** as a test and a guide example | 87 |
 | 11 | Persisted `Sketches` / VP-tree cache | **Deferred**, as you asked. Note that `nearest` is now an exact index lookup (1.5 ms against 97 ms by scan for 1,000 executions), which may make it unnecessary | 73 |
 
-**Also planned, which you may use:** `HistoryId::derive(namespace, name)` (BLAKE3 of a tagged string, as your `shard_history_id` does) and `value_now(key, prop)` (87); an index from places to executions for `recompute` and `standing` (88); caller-controlled retention of past present digests (90).
+**Also done, which you may use:** `HistoryId::derive(namespace, name)` (BLAKE3 of a tagged string, as your `shard_history_id` does) and `value_now(key, prop)` (87); an index from places to executions for `recompute` and `standing` (88); caller-controlled retention of past present digests (90); in-place arise that stays flat (3–20 ms per change) as changes pile up (101).
 
 **Not taken, as you asked:** an LRU of open Histories inside the store; your `ShardPool` stays yours.
 
@@ -41,4 +41,4 @@ Taken in whole, theory first. aeXistence's theory draft 12 §13.6 defines a **ho
 | 9. Duplicate ratio | `cnt-cli dup-ratio <stores…>`, report only | 99 |
 | 10. Shared derivation cache | A design note only, in the guide, alongside 100 | 100 |
 
-Chunk 96 starts after 87 (the creation lock) lands; 97–100 follow it. The rename (86) now waits for 96–100 too, so `v0.11.0` includes the hosting work.
+**Chunk 96 is done** (`Home`, `MemHome`, `FaultHome`, `Store::open_homed`, `Error::Fenced`, the request table in `aeXistence/docs/home.md`). 97–100 are in progress; in 96 a History is still fetched whole at open, and ranged reads come with 98. The rename (86) now waits for 96–100 too, so `v0.11.0` includes the hosting work.
