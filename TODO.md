@@ -34,6 +34,7 @@ https://x.com/viviencheng__/status/2125631050319831474
 https://x.com/dcolascione/status/2125763755539837308
 https://x.com/MozarellaPesto/status/2126692725361959321
 https://arxiv.org/abs/2611.27425
+https://ruxytrace.com/research/thought-transfer/
 
 https://x.com/hturan/status/2125609297895903294
 weight as code!
