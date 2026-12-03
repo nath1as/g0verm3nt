@@ -58,6 +58,12 @@ For work to continue with no window open, a hosted mind needs a small background
 - The protocol gains a thread id on prompts, events, snapshots, subscriptions and effect requests, plus `ThreadList`, `ThreadOpen`, `ThreadStatus` and a `ThreadChanged` event. A client subscribes to the overview (cheap, all threads) and to full events for the threads it shows.
 - Short-lived subagents remain what they are; a thread may spawn them.
 - Budgets: each thread has its own context budget; the mind's daily spending limit is shared.
+- **How many threads work at once: adaptive, no fixed number** (decided 2026-12-03). A thread that has work runs unless one of four conditions holds; then it waits, visibly (`⧗ waiting: <reason>` in the tab line and the overview), and resumes by itself when the condition clears:
+  1. **The provider is pushing back.** After a rate-limit answer the mind lowers the number of threads allowed to call that provider at once (halve, minimum one) and raises it again slowly while calls succeed. Per provider, not global.
+  2. **Another thread is writing the same folder.** One writer per folder at a time; any number of readers. A thread that only reads is never held for this. Folder here is the opened folder a write lands in.
+  3. **The daily spending limit is near.** Above a set share of the limit (default 80%) only threads the user is looking at, or has spoken to since, keep running; the rest wait until the user raises the limit or the day turns.
+  4. **The machine is saturated.** When commands already running on the hands' machine occupy all its processors, new commands queue rather than start; thinking continues.
+  The user can always pause or resume a thread by hand, and can set a hard ceiling if they want one (`max_threads`, unset by default).
 
 This is the largest daemon change since the effector. It builds on the existing child-Present and subagent code.
 
@@ -81,5 +87,4 @@ This is the largest daemon change since the effector. It builds on the existing 
 - Forking (from the history tree, `FEATURE-REQUESTS.md` item 8) simply opens a new thread that starts from a past point of another; there is no rule of one thread per folder for it to break.
 
 **Still open:**
-- How many threads may work at the same time before the mind should queue them (a spending and attention question; the proposal is a configurable limit, default three).
 - The name: "thread" is used because the owner used it; the code calls the same thing a hand or a child Present.
