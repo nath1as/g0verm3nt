@@ -1,3 +1,5 @@
+Optimize swarms (tpes + https://agent-sciences.org/blog/ams/ )
+
 check
 https://arxiv.org/abs/2611.33896
 https://www.reddit.com/r/BestGitHubRepos/comments/1y3dmdq/openjarvis_personal_ai_on_personal_devices_15k/

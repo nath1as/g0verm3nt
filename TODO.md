@@ -16,6 +16,7 @@ programming:
 https://sgiannopoulos.github.io/blog/machine-code-programming/
 
 models:
+https://www.nature.com/articles/s42256-026-01345-2.epdf?sharing_token=nBFNfCHNvC7ujFXYDMGwX9RgN0jAjWel9jnR3ZoTv0OKzwJk1dWNxGsq65suNfOTSDK1Pf0Z6HfHe05RupAuxvj9TIbcAHkltTpjgp4nqiMMKmJtEQn0PPL3roKgJTHFdwk7Pw1FS_3JvcY017_j5aHtDfsDtfMXT6RdhWoBbuQ%3D
 https://www.reddit.com/r/processing/comments/1ybc3ju/neural_canvas_cnn_visualization_with_p5js/
 mogoce koncept ce je empiricen tud sliko zravn dobi
 https://sentience-engineering.ai/ goes both ways
