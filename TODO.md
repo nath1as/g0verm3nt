@@ -16,6 +16,11 @@ programming:
 https://sgiannopoulos.github.io/blog/machine-code-programming/
 
 models:
+https://www.reddit.com/r/processing/comments/1ybc3ju/neural_canvas_cnn_visualization_with_p5js/
+mogoce koncept ce je empiricen tud sliko zravn dobi
+https://sentience-engineering.ai/ goes both ways
+https://arxiv.org/abs/2611.39952
+https://www.reddit.com/r/accelerate/comments/1y9ulpx/i_deleted_linux_and_every_app_on_the_os_my_113_kb/
 https://x.com/fraserpricee/status/2100357683060613259
 https://arxiv.org/abs/2611.21885
 https://thinkingmachines.ai/news/inkling-2-mini/
@@ -32,6 +37,8 @@ https://arxiv.org/abs/2611.27425
 https://x.com/hturan/status/2125609297895903294
 weight as code!
 https://weights-as-code.pages.dev/
+
+CONCEPTS AS CODE!!!11
 
 
 creativity: (define in terms of abstraction)
