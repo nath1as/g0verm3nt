@@ -1,5 +1,8 @@
 Optimize swarms (tpes + https://agent-sciences.org/blog/ams/ )
 
+permissions:
+https://ut-infraai.github.io/2026/12/01/agent-harnesses-need-their-ebpf/
+
 check
 https://arxiv.org/abs/2611.33896
 https://www.reddit.com/r/BestGitHubRepos/comments/1y3dmdq/openjarvis_personal_ai_on_personal_devices_15k/
