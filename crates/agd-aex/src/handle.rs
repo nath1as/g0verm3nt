@@ -7,8 +7,8 @@ use std::borrow::Cow;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use cnt::cnt_core as aex_core;
-use cnt::cnt_trace as aex_trace;
+use aex::aex_core;
+use aex::aex_trace;
 
 use aex_core::{
     Entry, Error as AexError, Extent, Hash32, HistoryId, Order, PropSet, Region, Result, RowRef,

@@ -8,8 +8,8 @@ description = "Sole synchronous aexistence (cnt -> aex) Store<StdDir> and LRU Sh
 [dependencies]
 agd-core.workspace = true
 blake3.workspace = true
-cnt.workspace = true
-cnt-home-s3.workspace = true
+aex.workspace = true
+aex-home-s3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

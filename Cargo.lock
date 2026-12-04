@@ -13,13 +13,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "aex"
+version = "0.1.0"
+dependencies = [
+ "aex-core",
+ "aex-trace",
+]
+
+[[package]]
+name = "aex-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "smallvec",
+]
+
+[[package]]
+name = "aex-home-s3"
+version = "0.1.0"
+dependencies = [
+ "aex-core",
+ "aex-trace",
+ "hmac",
+ "sha2",
+ "ureq",
+]
+
+[[package]]
+name = "aex-trace"
+version = "0.1.0"
+dependencies = [
+ "aex-core",
+ "memmap2",
+ "rustix",
+ "ruzstd",
+]
+
+[[package]]
 name = "agd-aex"
 version = "0.1.0"
 dependencies = [
+ "aex",
+ "aex-home-s3",
  "agd-core",
  "blake3",
- "cnt",
- "cnt-home-s3",
  "serde",
  "serde_json",
  "tempfile",
@@ -430,43 +467,6 @@ name = "clap_lex"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
-
-[[package]]
-name = "cnt"
-version = "0.1.0"
-dependencies = [
- "cnt-core",
- "cnt-trace",
-]
-
-[[package]]
-name = "cnt-core"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "smallvec",
-]
-
-[[package]]
-name = "cnt-home-s3"
-version = "0.1.0"
-dependencies = [
- "cnt-core",
- "cnt-trace",
- "hmac",
- "sha2",
- "ureq",
-]
-
-[[package]]
-name = "cnt-trace"
-version = "0.1.0"
-dependencies = [
- "cnt-core",
- "memmap2",
- "rustix",
- "ruzstd",
-]
 
 [[package]]
 name = "colorchoice"

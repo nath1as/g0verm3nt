@@ -332,6 +332,91 @@ pub fn run_check(task: &Task, ws: &Path, env: &CheckEnv) -> CheckResult {
     run_command(&task.check, ws, env, Duration::from_secs(task.limits.check_timeout_s))
 }
 
+/// Where the installed toolchains live, resolved the way rustup itself does:
+/// `RUSTUP_HOME`, else `$HOME/.rustup`, else the passwd entry for our uid.
+///
+/// Checks are spawned with `env_clear()` and `HOME` pointed at the scratch dir
+/// (see [`run_command`]), so the child cannot resolve this for itself. A parent
+/// running with `HOME` unset *or empty* (sandboxes, some CI) used to leave
+/// rustup with a relative `RUSTUP_HOME` and no toolchain at all, which made
+/// every `cargo` task look unsolvable: `agd eval self-test` reported
+/// rs-fix-failing-test, rs-implement-function and rs-refactor-two-files as
+/// "fails with its reference" while all three pass when run by hand.
+fn rustup_home() -> Option<PathBuf> {
+    let non_empty = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    pick_rustup_home(non_empty("RUSTUP_HOME"), non_empty("HOME"), passwd_home)
+}
+
+fn pick_rustup_home(
+    rustup_env: Option<PathBuf>,
+    home_env: Option<PathBuf>,
+    passwd_home: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    rustup_env
+        .or_else(|| home_env.map(|h| h.join(".rustup")))
+        .or_else(|| passwd_home().map(|h| h.join(".rustup")))
+}
+
+#[cfg(unix)]
+fn passwd_home() -> Option<PathBuf> {
+    // Safe equivalent of getpwuid, since the crate denies unsafe: read our real
+    // uid from /proc, then look that uid up in /etc/passwd. On a platform
+    // without either file this degrades to None, which just means no fallback.
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let uid = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .next()?
+        .to_owned();
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|line| {
+        let mut f = line.split(':');
+        f.next()?;
+        f.next()?;
+        let this_uid = f.next()?;
+        f.next()?;
+        f.next()?;
+        let home = f.next()?;
+        (this_uid == uid && !home.is_empty()).then(|| PathBuf::from(home))
+    })
+}
+
+#[cfg(not(unix))]
+fn passwd_home() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(test)]
+mod rustup_home_tests {
+    use super::pick_rustup_home;
+    use std::path::PathBuf;
+
+    #[test]
+    fn falls_back_to_passwd_when_home_is_missing_or_empty() {
+        // The bug: an empty HOME produced a relative ".rustup", which rustup
+        // then resolved against the scratch dir and found no toolchain in.
+        let got = pick_rustup_home(None, None, || Some(PathBuf::from("/home/n")));
+        assert_eq!(got, Some(PathBuf::from("/home/n/.rustup")));
+    }
+
+    #[test]
+    fn rustup_home_env_wins() {
+        let got = pick_rustup_home(Some(PathBuf::from("/opt/rustup")), Some(PathBuf::from("/home/n")), || None);
+        assert_eq!(got, Some(PathBuf::from("/opt/rustup")));
+    }
+
+    #[test]
+    fn home_beats_passwd() {
+        let got = pick_rustup_home(None, Some(PathBuf::from("/home/other")), || Some(PathBuf::from("/home/n")));
+        assert_eq!(got, Some(PathBuf::from("/home/other/.rustup")));
+    }
+
+    #[test]
+    fn none_when_nothing_resolves() {
+        assert_eq!(pick_rustup_home(None, None, || None), None);
+    }
+}
 pub fn run_command(cmd: &str, ws: &Path, env: &CheckEnv, limit: Duration) -> CheckResult {
     let _ = std::fs::create_dir_all(&env.home);
     let mut c = Command::new("sh");
@@ -344,8 +429,7 @@ pub fn run_command(cmd: &str, ws: &Path, env: &CheckEnv, limit: Duration) -> Che
     c.env("PYTHONDONTWRITEBYTECODE", "1");
     c.env("LANG", "C.UTF-8");
     // Toolchains are read from where they are installed; nothing is written there.
-    let real_home = std::env::var_os("HOME").map(PathBuf::from);
-    if let Some(r) = std::env::var_os("RUSTUP_HOME").map(PathBuf::from).or_else(|| real_home.as_ref().map(|h| h.join(".rustup"))) {
+    if let Some(r) = rustup_home() {
         c.env("RUSTUP_HOME", r);
     }
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());

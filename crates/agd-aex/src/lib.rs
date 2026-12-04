@@ -19,9 +19,8 @@
 //!   stay synchronized across restarts.
 
 // Alias upstream crates here so Wave 36 (`cnt` -> `aex`) is a 3-line swap.
-use cnt as aex;
-use cnt::cnt_core as aex_core;
-use cnt::cnt_trace as aex_trace;
+use aex::aex_core;
+use aex::aex_trace;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -1366,11 +1365,11 @@ impl std::fmt::Debug for S3Settings {
 
 /// An S3-compatible [`DynHome`] (the only place that names `cnt-home-s3`).
 pub fn s3_home(s: &S3Settings) -> Result<DynHome> {
-    let home = cnt_home_s3::S3Home::new(
+    let home = aex_home_s3::S3Home::new(
         &s.endpoint,
         &s.bucket,
         &s.prefix,
-        cnt_home_s3::Credentials {
+        aex_home_s3::Credentials {
             access_key: s.access_key.clone(),
             secret_key: s.secret_key.clone(),
             session_token: s.session_token.clone(),

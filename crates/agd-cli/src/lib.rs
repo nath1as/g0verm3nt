@@ -499,9 +499,32 @@ pub struct BenchArgs {
 pub fn default_socket_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) {
         PathBuf::from(dir).join("agathodaemon").join("daemon.sock")
+    } else if let Some(runtime) = user_runtime_dir() {
+        // The daemon resolves `XDG_RUNTIME_DIR` from its *own* environment, so a
+        // client started without it has to look in the same place instead of /tmp.
+        // Otherwise `agd agatho` reports "daemon unavailable" while the daemon is
+        // running and recording -- which makes a headless client look like no data
+        // (systemd units, CI, agent sandboxes, `env -u XDG_RUNTIME_DIR`).
+        runtime.join("agathodaemon").join("daemon.sock")
     } else {
         std::env::temp_dir().join("agathodaemon").join("daemon.sock")
     }
+}
+
+/// `/run/user/<uid>`, when it exists: the usual `XDG_RUNTIME_DIR` for a login
+/// session, and where the daemon's socket lands when the client's environment
+/// does not carry the variable.
+#[cfg(unix)]
+fn user_runtime_dir() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata("/proc/self").ok()?.uid();
+    let dir = PathBuf::from(format!("/run/user/{uid}"));
+    dir.is_dir().then_some(dir)
+}
+
+#[cfg(not(unix))]
+fn user_runtime_dir() -> Option<PathBuf> {
+    None
 }
 
 /// Default durable store path (`~/.local/share/agathodaemon/store`).

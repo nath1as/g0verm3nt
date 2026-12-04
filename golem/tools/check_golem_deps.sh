@@ -13,7 +13,11 @@ if [ -n "$bad" ]; then
 fi
 
 # Self-containment: every path dependency / workspace member must live under golem/.
-outside=$(cargo metadata --offline --format-version 1 | python3 -c '
+# --no-deps: full cross-platform resolution needs Windows-only crates (e.g.
+# crossterm_winapi) that are never downloaded on Linux, so `cargo metadata
+# --offline` fails. Members are enough: any path dependency inside golem/ is a
+# member itself, so its own path dependencies are checked too.
+outside=$(cargo metadata --offline --no-deps --format-version 1 | python3 -c '
 import json, os, sys
 root = sys.argv[1]
 m = json.load(sys.stdin)
