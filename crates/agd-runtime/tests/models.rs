@@ -206,7 +206,11 @@ async fn set_model_while_idle_takes_effect_at_once_and_is_announced() {
     let env = Env::new();
     let transport = Arc::new(MockTransport::new());
     transport.push_sse_chunks(text_chunks("from haiku"));
-    let daemon = start(env.config(keyed_config(), transport.clone())).await;
+    let mut cfg = keyed_config();
+    cfg.decider.enabled = true;
+    cfg.decider.fast_model = Some("synthetic:syn:small:text".into());
+    cfg.decider.deep_model = Some("synthetic:syn:small:text".into());
+    let daemon = start(env.config(cfg, transport.clone())).await;
     let mut client = env.client().await;
     let mut sub = env.client().await;
     sub.subscribe(None).await.unwrap();
@@ -225,7 +229,16 @@ async fn set_model_while_idle_takes_effect_at_once_and_is_announced() {
     let events = drain_events(&mut sub, Duration::from_millis(300)).await;
     assert!(!events.iter().any(|k| matches!(k, TurnEventKind::ModelChanged { .. })));
 
-    client.submit_prompt("cli", SubmitQueueMode::StartOrSteer, "hi", None).await.unwrap();
+    // Configured tier models must not override a concrete model chosen with SetModel.
+    client
+        .submit_prompt(
+            "cli",
+            SubmitQueueMode::StartOrSteer,
+            "deep security audit across all crates",
+            None,
+        )
+        .await
+        .unwrap();
     wait_turn_done(&mut client, "from haiku").await;
     let recorded = posts(transport.take_recorded());
     assert_eq!(body_model(&recorded[0]), "claude-haiku-4-5");

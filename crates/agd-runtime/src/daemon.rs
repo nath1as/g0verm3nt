@@ -3046,17 +3046,6 @@ enum TurnModelSelection {
     Explicit(String),
 }
 
-fn has_configured_tier_models(decider: &DeciderConfig) -> bool {
-    decider
-        .fast_model
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-        || decider
-            .deep_model
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-}
-
 fn concrete_active_model(res: &TurnLoopResources) -> String {
     let active = res
         .active_model
@@ -3189,8 +3178,8 @@ async fn run_three_tier_decider(
     let decision_id = res.apperception.note(&question, &answer, true);
     let final_decision: RoutingDecision = answer.choice;
 
-    // Apply tiering only on unpinned (`None`) turns with tier models (or `"auto"` mode) and
-    // explicit `"auto"` requests, never overwriting concrete per-turn overrides.
+    // Apply tiering only in explicit `"auto"` mode, on either an unpinned (`None`) turn or an
+    // explicit `"auto"` request. Never overwrite a concrete active model or per-turn override.
     // When `fast_model` is local (`ProviderId::Local`) and the Builder is non-local:
     // - `Fast` tier turns route solo to `local_fast` at $0 API cost with frontier fallback
     //   (`escalation_model = Some(builder_alias)`).
@@ -3457,10 +3446,9 @@ async fn execute_queued_turn(
             } else {
                 active
             };
-            let allow_tiering = is_auto_mode || has_configured_tier_models(&res.decider);
             TurnModelSelection::Auto {
                 standard_fallback,
-                allow_tiering,
+                allow_tiering: is_auto_mode,
             }
         }
     };
@@ -7204,7 +7192,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn decider_auto_tiering_routes_unpinned_turns_respects_explicit_and_supports_model_auto() {
+    async fn decider_auto_tiering_requires_auto_mode_and_respects_explicit_models() {
         let tmp = tempfile::tempdir().unwrap();
         let store_dir = tmp.path().join("store");
         let workspace = tmp.path().join("ws");
@@ -7271,9 +7259,11 @@ mod tests {
             .expect("turn should complete");
         }
 
-        // 1. Unpinned Fast prompt -> fast_model (haiku).
+        client.set_model("auto").await.unwrap();
+
+        // 1. Unpinned Fast prompt in auto mode -> fast_model (haiku).
         submit_and_wait(&mut client, "hey, status check?", None, "fast reply").await;
-        // 2. Unpinned Standard prompt -> active_model (sonnet).
+        // 2. Unpinned Standard prompt in auto mode -> concrete fallback (sonnet).
         submit_and_wait(
             &mut client,
             "refactor crates/a.rs and crates/b.rs",
@@ -7281,7 +7271,7 @@ mod tests {
             "standard reply",
         )
         .await;
-        // 3. Unpinned Deep prompt -> deep_model (opus).
+        // 3. Unpinned Deep prompt in auto mode -> deep_model (opus).
         submit_and_wait(
             &mut client,
             "deep security audit across all crates",
@@ -7396,6 +7386,7 @@ mod tests {
         .unwrap()
         .0;
 
+        client.set_model("auto").await.unwrap();
         client
             .submit_prompt(
                 "cli",
@@ -7530,6 +7521,7 @@ mod tests {
         .unwrap()
         .0;
 
+        client.set_model("auto").await.unwrap();
         client
             .submit_prompt(
                 "cli",
