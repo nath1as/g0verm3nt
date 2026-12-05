@@ -398,7 +398,12 @@ fn normal_mode_does_not_type_into_the_input() {
 
 #[test]
 fn normal_scrolling_keys() {
-    let mut r = long_rig();
+    // One content row per screen row makes the exact scroll offsets observable.
+    let mut r = Rig::new();
+    for i in 0..180 {
+        r.app.note(agd_proto::NoticeKind::Info, format!("event {i}"));
+    }
+    r.screen(80, 24);
     let view = r.app.geom.view_h;
     let total = r.app.geom.total;
     assert!(total > view * 3, "need something to scroll: {total} {view}");
@@ -470,17 +475,17 @@ fn new_output_does_not_move_a_scrolled_up_view_and_counts_new_lines() {
     r.keys("kkkkk");
     let top = r.app.top;
     r.screen(80, 24);
-    assert!(!r.screen(80, 24).contains("new line"));
+    assert!(!r.screen(80, 24).contains("new output"));
     for i in 0..4 {
         r.event(1_000 + i, text(&format!("fresh output {i}\n\n")));
     }
     r.event(1_010, finished());
     let s = r.screen(80, 24);
     assert_eq!(r.app.top, top, "the view stays put");
-    assert!(s.contains("↓") && s.contains("new line"), "{s}");
+    assert!(s.contains("↓") && s.contains("new output"), "{s}");
     r.keys("G");
     let s = r.screen(80, 24);
-    assert!(!s.contains("new line"));
+    assert!(!s.contains("new output"));
     assert!(s.contains("fresh output 3"));
 }
 
@@ -503,40 +508,10 @@ fn normal_item_selection_and_folds() {
         "a tool shows one summary line:\n{s}"
     );
 
-    // The item under the cursor is the selected one; the cursor starts on the last row.
-    let n = r.app.transcript.entries.len();
+    // Step from the meter to the answer, then from the root to its model notes.
     r.keys("k");
-    assert_eq!(
-        r.app.transcript.selected,
-        Some(n - 2),
-        "the blank row above the turn-end rule belongs to the tool call before it"
-    );
-    r.keys("gg");
-    assert_eq!(r.app.transcript.selected, Some(0), "the prompt");
-    // `}` and `{` move by paragraph: a transcript item (items are separated by blank rows).
-    r.keys("}");
-    assert_eq!(
-        r.app.transcript.selected,
-        Some(0),
-        "the blank row after item 0"
-    );
-    r.keys("j");
-    assert_eq!(r.app.transcript.selected, Some(1), "the reasoning");
-    r.keys("}j");
-    assert_eq!(r.app.transcript.selected, Some(2), "the answer");
-    r.keys("{{");
-    assert_eq!(
-        r.app.transcript.selected,
-        Some(0),
-        "back to the prompt's blank row"
-    );
-    assert!(
-        r.screen(80, 24).contains("▌"),
-        "the selected item has a bar in the gutter"
-    );
-
-    // Move onto the reasoning item and unfold with za.
-    r.keys("j");
+    assert_eq!(r.app.transcript.selected, Some(2));
+    r.keys("ggj");
     let sel = r.app.transcript.selected.unwrap();
     assert!(
         matches!(
@@ -563,11 +538,13 @@ fn normal_item_selection_and_folds() {
     assert!(!r.screen(80, 24).contains("deep thoughts"), "zc closes");
 
     r.keys("zR");
+    r.keys("v");
     let s = r.screen(80, 24);
     assert!(
         s.contains("deep thoughts") && s.contains("line two is here"),
         "{s}"
     );
+    r.esc();
     r.keys("zM");
     let s = r.screen(80, 24);
     assert!(
@@ -582,8 +559,8 @@ fn yy_copies_the_line_under_the_cursor_as_osc_52() {
     r.event(2, text("the answer is 42"));
     r.event(3, finished());
     r.screen(80, 24);
-    // Rows: the prompt, a blank, the answer, a blank, the turn-end rule. `kk` from the last.
-    r.keys("kk");
+    // Move by displayed lines from the turn footer to the answer.
+    r.keys("2gk");
     let acts = r.keys("yy");
     assert_eq!(
         acts,

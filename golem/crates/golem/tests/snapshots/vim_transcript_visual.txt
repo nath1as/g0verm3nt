@@ -1,32 +1,32 @@
- > fix the failing test in parser
+╭─ You ────────────────────────────────────────────────────────────────────────────────────────────╮
+│> fix the failing test in parser                                                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 
- ✻ Thought for 4s
+ ✻ Model notes · 4s
 
- ● I'll read the parser, then run the tests.
+╭─ Golem ──────────────────────────────────────────────────────────────────────────────────────────╮
+│● I'll read the parser, then run the tests.                                                       │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 
  ● fs_read(src/parser.rs)
    ⎿ 212 lines
  ● bash(cargo test parser)
    ⎿ exit 101 · 1 passed; 2 failed
 
-▌● The test fails because parse_span drops the last token.
-▌
-▌  │ rust
-▌  │ let end = tokens.len() - 1;
-▌  │ Span::new(start, tokens[end].pos)
-▌
-▌  Two changes fix it:
-▌
-▌  • use tokens.len() as the exclusive bound
-▌  • add a regression test for a one-token input
-
- ─ 1.9k in · 70 out · 63% cached · 7.9s ──────────────────────────────────────────────────
-
-
-╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+╭─ Golem ──────────────────────────────────────────────────────────────────────────────────────────╮
+│● The test fails because parse_span drops the last token.                                         │
+│                                                                                                  │
+│  │ rust                                                                                          │
+│  │ let end = tokens.len() - 1;                                                                   │
+│  │ Span::new(start, tokens[end].pos)                                                             │
+│                                                                                                  │
+│  Two changes fix it:                                                                             │
+│                                                                                                  │
+╭──────────────────────────────────────────────────────────────────────────────────── ↓ new output ╮
 │ > type a message, / for commands                                                                 │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
- VISUAL   syn:small:text  ~/Code/proj                                  63% cached  $0.0011  ● local
+ Total tokens  10k in · 250 out · $0.0011 metered · 63% cached
+ VISUAL   syn:small:text  ~/Code/proj                                                       ● local
  move to extend · y yank · d delete · o other end · iw ip objects · esc leave
---- cursor: column 10, row 11
---- selected: row 11, columns 3..=10
+--- cursor: column 10, row 16
+--- selected: row 16, columns 3..=10

@@ -15,11 +15,15 @@
 //!   budgeted, non-recursive subagent and multi-worker swarm execution over `agent:<id>` and
 //!   `swarm:<id>` shards.
 
+pub(crate) mod background;
+pub mod cache_scope;
+mod retry;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::future::{Future, poll_fn};
+use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agd_core::backend::{ContinuumBackend, MountRecord, RecallHit, StoredFact};
@@ -81,6 +85,8 @@ pub enum EngineError {
     },
     #[error("subagent '{id}' budget exceeded: {reason}")]
     SubagentBudgetExceeded { id: String, reason: String },
+    #[error("parent turn stopped the background worker '{id}'")]
+    BackgroundCancelled { id: String },
     #[error("subagent '{id}' recursion denied: {action}")]
     SubagentRecursionDenied { id: String, action: String },
     #[error("invalid engine configuration: {0}")]
@@ -286,6 +292,8 @@ pub struct ToolExecutionContext {
 /// Unredacted, pre-elision output returned by a [`ToolExecutor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawToolOutput {
+    /// Workspace-relative paths confirmed by a file-editing tool.
+    pub changed_files: Vec<String>,
     pub content: String,
     pub is_error: bool,
     pub exit_code: Option<i32>,
@@ -325,6 +333,7 @@ impl RawToolOutput {
             notices: Vec::new(),
             baseline_full: None,
             model_text: None,
+            changed_files: Vec::new(),
         }
     }
 
@@ -337,6 +346,7 @@ impl RawToolOutput {
             notices: Vec::new(),
             baseline_full: None,
             model_text: None,
+            changed_files: Vec::new(),
         }
     }
 
@@ -567,13 +577,14 @@ pub struct BlockedDeferredTool {
 
 /// Registry holding frozen core Continuum tools, caller core tools, and deferred MCP/desktop tools
 /// guarded by [`McpPinRegistry`] discovery pinning.
+#[derive(Clone)]
 pub struct ToolRegistry {
     core_order: Vec<String>,
     core_defs: HashMap<String, ToolDef>,
     core_entries: HashMap<String, RegisteredCoreTool>,
     deferred_order: Vec<String>,
     deferred_entries: HashMap<String, RegisteredDeferredTool>,
-    pins: Mutex<McpPinRegistry>,
+    pins: Arc<Mutex<McpPinRegistry>>,
     strict_mcp_pinning: bool,
     /// Tool names that must never run (hosted profile); see [`Self::with_hosted_profile`].
     unavailable: HashSet<String>,
@@ -601,7 +612,7 @@ impl ToolRegistry {
             core_entries: HashMap::new(),
             deferred_order: Vec::new(),
             deferred_entries: HashMap::new(),
-            pins: Mutex::new(McpPinRegistry::new()),
+            pins: Arc::new(Mutex::new(McpPinRegistry::new())),
             strict_mcp_pinning: true,
             unavailable: HashSet::new(),
         };
@@ -617,7 +628,7 @@ impl ToolRegistry {
     }
 
     pub fn with_pin_registry(mut self, pins: McpPinRegistry) -> Self {
-        self.pins = Mutex::new(pins);
+        self.pins = Arc::new(Mutex::new(pins));
         self
     }
 
@@ -1108,6 +1119,7 @@ fn builtin_continuum_tool_defs() -> Vec<ToolDef> {
 
 /// Dispatcher validating policy, MCP pins, receipts, secret redaction, and deterministic elision
 /// across core Continuum tools, caller-registered core tools, and deferred tools.
+#[derive(Clone)]
 pub struct ToolDispatcher {
     pub registry: Arc<ToolRegistry>,
     pub policy: PolicyConfig,
@@ -1347,9 +1359,8 @@ impl ToolDispatcher {
         }
     }
 
-    /// Execute a slice of [`ToolCall`]s, running contiguous parallel-read-safe core tool slices
-    /// (`>= 2` calls with `Allow` or `Sandbox` policy verdicts) concurrently via [`poll_all_futures`]
-    /// while preserving exact receipt/tool-log ordering and `poll_steer` checkpoints between segments.
+    /// Run compatible reads or coder launches concurrently when policy allows every call.
+    /// Keep receipts and tool logs in request order and check for steering between batches.
     #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_batch<B: ContinuumBackend>(
         &self,
@@ -1364,28 +1375,59 @@ impl ToolDispatcher {
         tool_calls: &[ToolCall],
         poll_steer: &mut impl FnMut() -> Option<String>,
     ) -> Result<BatchDispatchOutcome> {
+        self.dispatch_batch_observed(
+            backend, owner_shard, principal, role, initial_taint, now_ms, receipt_seq,
+            tool_log_seq, tool_calls, poll_steer, None,
+        ).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_batch_observed<B: ContinuumBackend>(
+        &self,
+        backend: &mut B,
+        owner_shard: &ShardId,
+        principal: &Principal,
+        role: Option<AgentRole>,
+        initial_taint: TaintLevel,
+        now_ms: u64,
+        receipt_seq: &mut u64,
+        tool_log_seq: &mut u64,
+        tool_calls: &[ToolCall],
+        poll_steer: &mut impl FnMut() -> Option<String>,
+        worker: Option<&dyn TurnObserver>,
+    ) -> Result<BatchDispatchOutcome> {
+        // Publish each completed operation before starting the next one. A later error or
+        // cancellation can discard the batch while a previous edit has already reached disk.
+        let publish = |call: &ToolCall, outcome: &DispatchedToolOutcome| {
+            if let Some(worker) = worker {
+                let detail = self.redactor.redact(&worker_tool_detail(call, outcome)).text;
+                worker.worker_result(&detail, &outcome.changed_files);
+            }
+        };
         let mut outcomes = Vec::with_capacity(tool_calls.len());
         let mut running_taint = initial_taint;
         let mut idx = 0;
 
         while idx < tool_calls.len() {
-            let parallel_ok =
-                |c: &ToolCall| {
-                    c.malformed.is_none()
-                        && is_parallel_read_call(c)
-                        && !self.registry.is_unavailable(&c.name)
-                };
-            if tool_calls.len() >= 2 && parallel_ok(&tool_calls[idx]) {
+            let (completed_taint, _workspace_guard) = background::before_call(&tool_calls[idx]).await;
+            running_taint = running_taint.join(completed_taint);
+            let group = |call: &ToolCall| {
+                if call.malformed.is_some() || self.registry.is_unavailable(&call.name) {
+                    None
+                } else {
+                    parallel_group(call)
+                }
+            };
+            if let Some(kind) = group(&tool_calls[idx]) {
                 let mut end = idx + 1;
-                while end < tool_calls.len() && parallel_ok(&tool_calls[end]) {
+                while end < tool_calls.len() && group(&tool_calls[end]) == Some(kind) {
                     end += 1;
                 }
                 let slice = &tool_calls[idx..end];
                 if slice.len() >= 2
                     && self.can_parallelize_slice(slice, principal, role, running_taint)
                 {
-                    let slice_started = Instant::now();
-                    let mut slice_outcomes = self
+                    let slice_outcomes = self
                         .dispatch_parallel_core_slice(
                             backend,
                             owner_shard,
@@ -1397,11 +1439,8 @@ impl ToolDispatcher {
                             slice,
                         )
                         .await?;
-                    let slice_ms = u64::try_from(slice_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    for outcome in &mut slice_outcomes {
-                        outcome.duration_ms = slice_ms;
-                    }
-                    for outcome in slice_outcomes {
+                    for (call, outcome) in slice.iter().zip(slice_outcomes) {
+                        publish(call, &outcome);
                         running_taint = running_taint.join(outcome.result.taint);
                         outcomes.push(outcome);
                     }
@@ -1419,7 +1458,14 @@ impl ToolDispatcher {
             }
 
             let call_started = Instant::now();
-            let mut outcome = self
+            let shell_observer = worker.filter(|_| tool_calls[idx].name == "bash");
+            if let Some(observer) = shell_observer
+                && let Some(command) = tool_calls[idx].arguments["command"].as_str() {
+                let redacted = self.redactor.redact(command).text;
+                let preview: String = redacted.chars().take(180).collect();
+                observer.worker_command(Some(&preview));
+            }
+            let result = self
                 .dispatch_call(
                     backend,
                     owner_shard,
@@ -1431,8 +1477,13 @@ impl ToolDispatcher {
                     tool_log_seq,
                     &tool_calls[idx],
                 )
-                .await?;
+                .await;
+            if let Some(observer) = shell_observer {
+                observer.worker_command(None);
+            }
+            let mut outcome = result?;
             outcome.duration_ms = u64::try_from(call_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            publish(&tool_calls[idx], &outcome);
             running_taint = running_taint.join(outcome.result.taint);
             outcomes.push(outcome);
             idx += 1;
@@ -1461,7 +1512,18 @@ impl ToolDispatcher {
         role: Option<AgentRole>,
         taint: TaintLevel,
     ) -> bool {
+        // A named worker owns agent:<id>. Serialize reused IDs, including explicit IDs
+        // in the automatic sub-NNNN namespace mixed with an unnamed sibling.
+        let mut worker_ids = HashSet::new();
+        let mut auto_id = false;
         for call in slice {
+            if call.name == "subagent_spawn" {
+                match call.arguments["id"].as_str().map(str::trim).filter(|id| !id.is_empty()) {
+                    Some(id) if !worker_ids.insert(id) => return false,
+                    Some(_) => (),
+                    None => auto_id = true,
+                }
+            }
             let Some(entry) = self.registry.core_entries.get(call.name.as_str()) else {
                 return false;
             };
@@ -1491,7 +1553,7 @@ impl ToolDispatcher {
                 return false;
             }
         }
-        true
+        !(auto_id && worker_ids.iter().any(|id| id.strip_prefix("sub-").is_some_and(|s| s.parse::<u64>().is_ok())))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1572,20 +1634,18 @@ impl ToolDispatcher {
             });
         }
 
-        let exec_results = {
-            let futs: Vec<EngineFuture<'_, Result<RawToolOutput>>> = prepared
-                .iter()
-                .map(|item| {
-                    item.executor
-                        .execute(&item.call.name, item.call.arguments.clone(), &item.ctx)
-                })
-                .collect();
-            poll_all_futures(futs).await
-        };
+        let exec_results = futures::future::join_all(prepared.iter().map(|item| async move {
+            let started = Instant::now();
+            let result = item.executor
+                .execute(&item.call.name, item.call.arguments.clone(), &item.ctx)
+                .await;
+            let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            (result, elapsed)
+        })).await;
 
         let mut raw_outputs = Vec::with_capacity(prepared.len());
         let mut first_err: Option<EngineError> = None;
-        for (mut item, exec_res) in prepared.into_iter().zip(exec_results) {
+        for (mut item, (exec_res, elapsed)) in prepared.into_iter().zip(exec_results) {
             match exec_res {
                 Ok(out) => {
                     item.receipt.status = ReceiptStatus::Observed {
@@ -1593,15 +1653,20 @@ impl ToolDispatcher {
                     };
                     let obs_bytes = serde_json::to_vec(&item.receipt)?;
                     backend.put_in_place(owner_shard, &item.receipt_key, Prop::Json, &obs_bytes)?;
-                    raw_outputs.push((item.call.id.clone(), out));
+                    raw_outputs.push((item.call.id.clone(), item.call.name.clone(), out, elapsed));
                 }
                 Err(err) => {
-                    item.receipt.status = ReceiptStatus::Indeterminate {
-                        reason: err.to_string(),
-                    };
+                    let reason = self.redactor.redact(&err.to_string()).text;
+                    item.receipt.status = ReceiptStatus::Indeterminate { reason: reason.clone() };
                     let ind_bytes = serde_json::to_vec(&item.receipt)?;
                     backend.put_in_place(owner_shard, &item.receipt_key, Prop::Json, &ind_bytes)?;
-                    if first_err.is_none() {
+                    if item.call.name == "subagent_spawn" {
+                        // A failed worker is an individual outcome. Keep every sibling's result.
+                        let id = item.call.arguments["id"].as_str().unwrap_or(&item.call.id);
+                        let raw = RawToolOutput::err(json!({"id": id, "error": reason}).to_string())
+                            .with_taint(TaintLevel::UntrustedExternal);
+                        raw_outputs.push((item.call.id.clone(), item.call.name.clone(), raw, elapsed));
+                    } else if first_err.is_none() {
                         first_err = Some(err);
                     }
                 }
@@ -1612,14 +1677,14 @@ impl ToolDispatcher {
         }
 
         let mut outcomes = Vec::with_capacity(raw_outputs.len());
-        for (tool_call_id, raw) in raw_outputs {
+        for (tool_call_id, name, raw, duration_ms) in raw_outputs {
             let redacted = self.redactor.redact(&raw.content);
             let tseq = *tool_log_seq;
             *tool_log_seq += 1;
             let tool_key = format!("tools/{tseq:020}");
             backend.append(owner_shard, &tool_key, Prop::Raw, redacted.text.as_bytes())?;
 
-            let (elided, delta_answer) = self.elide_for_model(&raw, &redacted.text);
+            let (elided, delta_answer) = self.elide_for_model(&name, &raw, &redacted.text);
             let mut notices = Vec::with_capacity(raw.notices.len());
             for notice in &raw.notices {
                 notices.push(self.redactor.redact(notice).text);
@@ -1635,8 +1700,9 @@ impl ToolDispatcher {
                 notices,
                 unmount_tombstone: None,
                 security_ejection_pending: false,
-                duration_ms: 0,
+                duration_ms,
                 raw_stats,
+                changed_files: raw.changed_files.iter().map(|p| self.redactor.redact(p).text).collect(),
             });
         }
         Ok(outcomes)
@@ -1646,10 +1712,11 @@ impl ToolDispatcher {
     /// one (a delta answer; the history keeps `redacted_full`), else of the full output.
     fn elide_for_model(
         &self,
+        name: &str,
         raw: &RawToolOutput,
         redacted_full: &str,
     ) -> (agd_core::elision::ElidedOutput, bool) {
-        match &raw.model_text {
+        let (mut output, delta) = match &raw.model_text {
             Some(text) => {
                 let sent = self.redactor.redact(text).text;
                 let mut elided = elide_tool_output(&sent, raw.exit_code, &self.elision);
@@ -1658,7 +1725,16 @@ impl ToolDispatcher {
                 (elided, true)
             }
             None => (elide_tool_output(redacted_full, raw.exit_code, &self.elision), false),
+        };
+        // Preserve the first failure or complete test totals even if elision drops that line.
+        if name == "bash" && (output.was_elided || delta)
+            && let Some(finding) = crate::operation_result::finding(name, redacted_full, raw.is_error)
+            && crate::operation_result::finding(name, &output.content, raw.is_error).as_ref() != Some(&finding)
+        {
+            let input = format!("Result · {finding}\n{}", output.content);
+            output.content = elide_tool_output(&input, raw.exit_code, &self.elision).content;
         }
+        (output, delta)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2017,7 +2093,7 @@ impl ToolDispatcher {
         backend.append(owner_shard, &tool_key, Prop::Raw, redacted.text.as_bytes())?;
 
         // 4. Deterministically elide bulky output for StreamExchange / Present.
-        let (elided, delta_answer) = self.elide_for_model(&raw, &redacted.text);
+        let (elided, delta_answer) = self.elide_for_model(exec_tool_name, &raw, &redacted.text);
         let result_taint = match min_result_taint {
             Some(min_t) => raw.taint.join(min_t),
             None => raw.taint,
@@ -2041,6 +2117,7 @@ impl ToolDispatcher {
             security_ejection_pending: false,
             duration_ms: 0,
             raw_stats,
+            changed_files: raw.changed_files.iter().map(|p| self.redactor.redact(p).text).collect(),
         })
     }
 
@@ -2206,6 +2283,7 @@ impl ToolDispatcher {
                     security_ejection_pending: is_external,
                     duration_ms: 0,
                     raw_stats: None,
+                    changed_files: Vec::new(),
                 })
             }
             TOOL_SHARD_REFRESH => {
@@ -2261,6 +2339,7 @@ impl ToolDispatcher {
                         security_ejection_pending: is_ext,
                         duration_ms: 0,
                         raw_stats: None,
+                        changed_files: Vec::new(),
                     });
                 }
                 let Some(key) = call.arguments.get("key").and_then(Value::as_str) else {
@@ -2293,6 +2372,7 @@ impl ToolDispatcher {
                     security_ejection_pending: security_eject,
                     duration_ms: 0,
                     raw_stats: None,
+                    changed_files: Vec::new(),
                 })
             }
             _ => unreachable!(),
@@ -2303,6 +2383,8 @@ impl ToolDispatcher {
 /// Output of a single dispatched tool call along with any post-tool notices or rebase signals.
 #[derive(Debug, Clone)]
 pub struct DispatchedToolOutcome {
+    /// Redacted paths confirmed by the executor.
+    pub changed_files: Vec<String>,
     pub result: ToolResult,
     pub notices: Vec<String>,
     pub unmount_tombstone: Option<String>,
@@ -2356,6 +2438,7 @@ impl DispatchedToolOutcome {
             security_ejection_pending: false,
             duration_ms: 0,
             raw_stats: None,
+            changed_files: Vec::new(),
         }
     }
 }
@@ -2536,16 +2619,21 @@ fn unavailable_tool_outcome(call_id: &str, name: &str, taint: TaintLevel) -> Dis
     })
 }
 
-fn is_parallel_read_call(call: &ToolCall) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParallelGroup {
+    Read,
+    Coder,
+}
+
+fn parallel_group(call: &ToolCall) -> Option<ParallelGroup> {
     match call.name.as_str() {
-        "fs_read" | "search_code" | "shard_recall" => true,
-        "subagent_spawn" => call
-            .arguments
-            .get("role")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase())
-            .is_some_and(|r| matches!(r.as_str(), "explore" | "plan")),
-        _ => false,
+        "fs_read" | "search_code" | "shard_recall" => Some(ParallelGroup::Read),
+        "subagent_spawn" => match call.arguments["role"].as_str()?.trim().to_ascii_lowercase().as_str() {
+            "explore" | "plan" => Some(ParallelGroup::Read),
+            "coder" => Some(ParallelGroup::Coder),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -2558,36 +2646,6 @@ fn push_cancelled_by_steer(remaining: &[ToolCall], outcomes: &mut Vec<Dispatched
             taint: TaintLevel::TrustedUser,
         }));
     }
-}
-
-async fn poll_all_futures<'a, T>(mut futs: Vec<EngineFuture<'a, T>>) -> Vec<T> {
-    let mut results: Vec<Option<T>> = (0..futs.len()).map(|_| None).collect();
-    poll_fn(|cx| {
-        let mut any_pending = false;
-        for (idx, fut) in futs.iter_mut().enumerate() {
-            if results[idx].is_some() {
-                continue;
-            }
-            match fut.as_mut().poll(cx) {
-                Poll::Ready(val) => {
-                    results[idx] = Some(val);
-                }
-                Poll::Pending => {
-                    any_pending = true;
-                }
-            }
-        }
-        if any_pending {
-            Poll::Pending
-        } else {
-            Poll::Ready(())
-        }
-    })
-    .await;
-    results
-        .into_iter()
-        .map(|opt| opt.expect("all futures resolved"))
-        .collect()
 }
 
 /// Persisted epoch metadata stored under `harness/epoch_state` (outside Tier 0/1/2).
@@ -2670,6 +2728,9 @@ pub struct TurnEngineConfig {
     pub rebase_retain_recent_exchanges: usize,
     pub rebase_compact_tool_bytes: usize,
     pub generate_options: GenerateOptions,
+    /// Optional per-store cache routing for dialects that accept a key.
+    #[serde(skip)]
+    pub prompt_cache_scope: Option<cache_scope::PromptCacheScope>,
     /// The observer subagent loops started with this config report to (their calls and tool
     /// calls, with role `subagent`). Not part of the serialised config.
     #[serde(skip)]
@@ -2697,20 +2758,33 @@ impl Default for TurnEngineConfig {
     fn default() -> Self {
         Self {
             budget_tokens: 128_000,
-            max_steps_per_turn: 16,
+            max_steps_per_turn: usize::MAX,
             max_overflow_retries: 3,
             supports_vision: None,
             rebase_retain_recent_exchanges: 8,
             rebase_compact_tool_bytes: 512,
             generate_options: GenerateOptions::default(),
+            prompt_cache_scope: None,
             subagent_observer: ObserverSlot::default(),
         }
+    }
+}
+
+impl TurnEngineConfig {
+    fn options_for(&self, supplied: Option<GenerateOptions>, worker: Option<(&ShardId, AgentRole, &str)>) -> GenerateOptions {
+        let mut options = supplied.unwrap_or_else(|| self.generate_options.clone());
+        if options.prompt_cache_key.is_none() {
+            options.prompt_cache_key = self.generate_options.prompt_cache_key.clone()
+                .or_else(|| self.prompt_cache_scope.as_ref().map(|scope| scope.key(worker)));
+        }
+        options
     }
 }
 
 /// Input parameters for executing a single Continuum turn via [`TurnEngine::run_turn`].
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
+    pub(crate) node_input: Option<crate::node_reply::NodeInput>,
     pub model_alias: String,
     pub user_text: String,
     pub source: InputSource,
@@ -2718,12 +2792,16 @@ pub struct TurnRequest {
     pub images: Vec<ImageAttachment>,
     pub now_ms: Option<u64>,
     pub event_tx: Option<mpsc::UnboundedSender<StreamEvent>>,
+    pub steer_queue: Option<Arc<crate::ipc::SteeringQueue>>,
     pub allowed_bank0_tools: Option<Vec<String>>,
+    pub escalation_model: Option<String>,
+    pub extra_tier0: Vec<(String, String)>,
 }
 
 impl TurnRequest {
     pub fn new(model_alias: impl Into<String>, user_text: impl Into<String>) -> Self {
         Self {
+            node_input: None,
             model_alias: model_alias.into(),
             user_text: user_text.into(),
             source: InputSource::InteractiveUser,
@@ -2731,7 +2809,10 @@ impl TurnRequest {
             images: Vec::new(),
             now_ms: None,
             event_tx: None,
+            steer_queue: None,
             allowed_bank0_tools: None,
+            escalation_model: None,
+            extra_tier0: Vec::new(),
         }
     }
 
@@ -2764,6 +2845,18 @@ impl TurnRequest {
         self.allowed_bank0_tools = Some(names);
         self
     }
+
+    pub fn with_escalation_model(mut self, alias: impl Into<String>) -> Self {
+        let alias = alias.into();
+        let trimmed = alias.trim();
+        self.escalation_model = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self
+    }
+
+    pub fn with_extra_tier0(mut self, extra: Vec<(String, String)>) -> Self {
+        self.extra_tier0 = extra;
+        self
+    }
 }
 
 /// Outcome summary produced by [`TurnEngine::run_turn`].
@@ -2779,6 +2872,17 @@ pub struct TurnReport {
     pub pending_steer: Option<String>,
     pub effective_taint: TaintLevel,
     pub frozen_tools_count: usize,
+    #[serde(default)]
+    pub escalated: bool,
+}
+
+impl TurnReport {
+    pub(crate) fn retry_note(&self, redactor: &SecretRedactor) -> Option<String> {
+        if self.effective_taint == TaintLevel::UntrustedExternal {
+            return None;
+        }
+        retry::note(&self.exchange.steps, redactor)
+    }
 }
 
 /// Core Continuum Turn Engine orchestrating materialization, rebase, overflow recovery,
@@ -2914,13 +3018,18 @@ impl TurnEngine {
     ) -> Result<TurnReport> {
         let params = TurnLoopParams {
             owner_shard: ShardId::Continuum,
+            inherited_taint: req.node_input.as_ref().and_then(|input| input.taint),
+            node_input: req.node_input.clone(),
             caller_role: CallerRole::Continuum,
             principal: Principal::Continuum,
             agent_role: None,
             model_alias: req.model_alias,
             user_text: req.user_text,
             source: req.source,
-            pre_turn_context: req.pre_turn_context,
+            pre_turn_context: match (req.pre_turn_context, req.node_input.and_then(|input| input.context)) {
+                (Some(context), Some(quote)) => Some(format!("{context}\n\n{quote}")),
+                (a, b) => a.or(b),
+            },
             images: req.images,
             now_ms: req.now_ms,
             budget: SubagentBudget {
@@ -2929,10 +3038,12 @@ impl TurnEngine {
                 max_steps: self.config.max_steps_per_turn,
             },
             shard_prefix_filters: HashMap::new(),
-            extra_tier0: Vec::new(),
-            generate_options: self.config.generate_options.clone(),
+            extra_tier0: req.extra_tier0,
+            generate_options: self.config.options_for(None, None),
             event_tx: req.event_tx,
+            steer_queue: req.steer_queue,
             allowed_bank0_tools: req.allowed_bank0_tools,
+            escalation_model: req.escalation_model,
             observer: self.observer.clone(),
             secret_index: self.secret_index.clone(),
             folder_index: self.folder_index.clone(),
@@ -2957,29 +3068,64 @@ impl TurnEngine {
     pub async fn run_turn_with_steer<B: ContinuumBackend>(
         &mut self,
         backend: &mut B,
-        mut req: TurnRequest,
+        req: TurnRequest,
         mut poll_steer: impl FnMut() -> Option<String>,
     ) -> Result<Vec<TurnReport>> {
+        self.run_turn_with_node_steer(backend, req, || poll_steer().map(|text| (text, None))).await
+    }
+
+    pub(crate) async fn run_turn_with_node_steer<B: ContinuumBackend>(
+        &mut self, backend: &mut B, mut req: TurnRequest,
+        mut poll_steer: impl FnMut() -> Option<(String, Option<crate::node_reply::NodeInput>)>,
+    ) -> Result<Vec<TurnReport>> {
+        let live_daemon = req.node_input.is_some();
         let mut reports = Vec::new();
         loop {
             let now_ms = req.now_ms;
             let model_alias = req.model_alias.clone();
+            let escalation_model = req.escalation_model.clone();
             let event_tx = req.event_tx.clone();
-            let report = self.run_turn(backend, req, &mut poll_steer).await?;
+            let steer_queue = req.steer_queue.clone();
+            let extra_tier0 = req.extra_tier0.clone();
+            let mut node_input = None;
+            let report = self.run_turn(backend, req, || {
+                let (text, input) = poll_steer()?;
+                node_input = input;
+                Some(text)
+            }).await?;
             let steer_next = report.pending_steer.clone();
+            let did_escalate = report.escalated;
             reports.push(report);
             let Some(steer_text) = steer_next else {
                 break;
             };
+            let mut input = node_input.unwrap_or_else(|| crate::node_reply::NodeInput::new(None));
+            input.node.queue_mode = Some(agd_proto::SubmitQueueMode::Steer);
+            let timestamp_ms = if live_daemon { current_time_ms() } else {
+                now_ms.map_or_else(current_time_ms, |t| t.saturating_add(1))
+            };
+            if let Some(tx) = &event_tx {
+                let message = self.dispatcher.redactor.redact(&steer_text).text;
+                let _ = tx.send(StreamEvent::Steered { message, node: Some(input.node.clone()), timestamp_ms });
+            }
+            let (next_model_alias, next_escalation_model) = if did_escalate {
+                (escalation_model.unwrap_or(model_alias), None)
+            } else {
+                (model_alias, escalation_model)
+            };
             req = TurnRequest {
-                model_alias,
+                node_input: Some(input),
+                model_alias: next_model_alias,
                 user_text: steer_text,
                 source: InputSource::InteractiveUser,
                 pre_turn_context: None,
                 images: Vec::new(),
-                now_ms: now_ms.map(|t| t + 1),
+                now_ms: Some(timestamp_ms),
                 event_tx,
+                steer_queue,
                 allowed_bank0_tools: None,
+                escalation_model: next_escalation_model,
+                extra_tier0,
             };
         }
         Ok(reports)
@@ -3005,7 +3151,9 @@ impl TurnEngine {
 }
 
 struct TurnLoopParams {
+    node_input: Option<crate::node_reply::NodeInput>,
     owner_shard: ShardId,
+    inherited_taint: Option<TaintLevel>,
     caller_role: CallerRole,
     principal: Principal,
     agent_role: Option<AgentRole>,
@@ -3020,7 +3168,9 @@ struct TurnLoopParams {
     extra_tier0: Vec<(String, String)>,
     generate_options: GenerateOptions,
     event_tx: Option<mpsc::UnboundedSender<StreamEvent>>,
+    steer_queue: Option<Arc<crate::ipc::SteeringQueue>>,
     allowed_bank0_tools: Option<Vec<String>>,
+    escalation_model: Option<String>,
     observer: Option<Arc<dyn TurnObserver>>,
     secret_index: Option<crate::secret_index::SecretIndexSource>,
     folder_index: Option<crate::folder_index::FolderIndexSource>,
@@ -3045,19 +3195,74 @@ fn apply_bank0_filter(base: Vec<ToolDef>, allow: Option<&[String]>) -> Vec<ToolD
     }
 }
 
+const COMMIT_OPEN: &str = "<agd_commit_if_ok>";
+const COMMIT_CLOSE: &str = "</agd_commit_if_ok>";
+
+/// Keep conditional summaries private until their tool batch succeeds. Provider chunks can
+/// split either delimiter. Hold only the suffix that could start the next delimiter.
+#[derive(Default)]
+struct CommitStreamFilter {
+    pending: String,
+    inside: bool,
+}
+
+impl CommitStreamFilter {
+    fn visible(&mut self, delta: &str) -> String {
+        self.pending.push_str(delta);
+        let mut visible = String::new();
+        loop {
+            let marker = if self.inside { COMMIT_CLOSE } else { COMMIT_OPEN };
+            if let Some(pos) = self.pending.find(marker) {
+                if !self.inside {
+                    visible.push_str(&self.pending[..pos]);
+                }
+                self.pending.drain(..pos + marker.len());
+                self.inside = !self.inside;
+                continue;
+            }
+
+            let held = (1..marker.len()).rev()
+                .find(|&n| self.pending.ends_with(&marker[..n]))
+                .unwrap_or(0);
+            let end = self.pending.len() - held;
+            if !self.inside {
+                visible.push_str(&self.pending[..end]);
+            }
+            self.pending.drain(..end);
+            return visible;
+        }
+    }
+
+    fn finish(&mut self) -> String {
+        if self.inside { self.pending.clear(); }
+        std::mem::take(&mut self.pending)
+    }
+}
+
 fn extract_and_strip_commit_if_ok(blocks: &mut Vec<ContentBlock>) -> Option<String> {
     let mut extracted: Option<String> = None;
-    blocks.retain(|block| {
+    blocks.retain_mut(|block| {
         if let ContentBlock::Text { text } = block {
-            let trimmed = text.trim();
-            if let Some(rest) = trimmed.strip_prefix("<agd_commit_if_ok>")
-                && let Some(inner) = rest.strip_suffix("</agd_commit_if_ok>")
-            {
-                let summary = inner.trim();
+            while let Some(start) = text.find(COMMIT_OPEN) {
+                let after_open = start + COMMIT_OPEN.len();
+                let Some(rel_end) = text[after_open..].find(COMMIT_CLOSE) else {
+                    text.truncate(start);
+                    break;
+                };
+                let inner_end = after_open + rel_end;
+                let close_end = inner_end + COMMIT_CLOSE.len();
+                let summary = text[after_open..inner_end].trim();
                 if !summary.is_empty() {
                     extracted = Some(summary.to_string());
                 }
+                text.replace_range(start..close_end, "");
+            }
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
                 return false;
+            }
+            if trimmed.len() != text.len() {
+                *text = trimmed.to_string();
             }
         }
         true
@@ -3088,12 +3293,14 @@ fn can_commit_if_ok(
 
     let mut has_code_edit = false;
     let mut has_verified_edit = false;
+    let mut has_passing_bash = false;
     for call in tool_calls {
         let eligible = matches!(
             call.name.as_str(),
             "fs_edit_hashline"
                 | "fs_write"
                 | "apply_patch"
+                | "bash"
                 | "shard_write"
                 | "shard_mount"
                 | "shard_unmount"
@@ -3104,6 +3311,9 @@ fn can_commit_if_ok(
         );
         if !eligible {
             return false;
+        }
+        if call.name == "bash" {
+            has_passing_bash = true;
         }
         if matches!(
             call.name.as_str(),
@@ -3121,7 +3331,18 @@ fn can_commit_if_ok(
         }
     }
 
-    !has_code_edit || has_verified_edit
+    !has_code_edit || has_verified_edit || has_passing_bash
+}
+
+fn hash_tool_batch_signature(tool_calls: &[ToolCall]) -> u64 {
+    let mut bytes = Vec::new();
+    for call in tool_calls {
+        bytes.extend_from_slice(call.name.as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(call.arguments.to_string().as_bytes());
+        bytes.push(1);
+    }
+    fnv1a64(&bytes)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3136,9 +3357,10 @@ async fn execute_turn_loop<B: ContinuumBackend>(
     params: TurnLoopParams,
     poll_steer: &mut impl FnMut() -> Option<String>,
 ) -> Result<TurnReport> {
-    let (_, target_model) = router.resolve_alias(&params.model_alias)?;
-    let cache_spec = ProviderCacheSpec::for_model(&target_model);
-    let supports_vision = config.supports_vision.unwrap_or(cache_spec.supports_vision);
+    let mut active_model_alias = params.model_alias.clone();
+    let (_, mut target_model) = router.resolve_alias(&active_model_alias)?;
+    let mut cache_spec = ProviderCacheSpec::for_model(&target_model);
+    let mut supports_vision = config.supports_vision.unwrap_or(cache_spec.supports_vision);
     let base_frozen_tools = dispatcher.frozen_tools_for_role(params.agent_role);
 
     let mut epoch_state = load_epoch_state(backend, &params.owner_shard)?;
@@ -3148,6 +3370,13 @@ async fn execute_turn_loop<B: ContinuumBackend>(
     {
         epoch_state.epoch_bank0_tools = Some(allow.clone());
     }
+    // Existing conversations may have an epoch allowlist from before task history shipped.
+    if params.agent_role.is_none() && base_frozen_tools.iter().any(|t| t.name == "task_update")
+        && let Some(names) = epoch_state.epoch_bank0_tools.as_mut()
+        && !names.iter().any(|name| name == "task_update")
+    {
+        names.push("task_update".into());
+    }
     let mut frozen_tools =
         apply_bank0_filter(base_frozen_tools.clone(), epoch_state.epoch_bank0_tools.as_deref());
     let mut frozen_tools_count = frozen_tools.len();
@@ -3156,12 +3385,13 @@ async fn execute_turn_loop<B: ContinuumBackend>(
     epoch_state.next_stream_seq += 1;
 
     let mut current_exchange = StreamExchange {
+        node: params.node_input.as_ref().map(|input| input.node.clone()),
         seq,
         source: params.source,
         user_text: params.user_text,
         pre_turn_context: params.pre_turn_context,
         images: params.images,
-        taint: params.owner_shard.default_taint(),
+        taint: params.owner_shard.default_taint().join(params.inherited_taint.unwrap_or(TaintLevel::TrustedUser)),
         steps: Vec::new(),
         outcome: TurnOutcome::Completed,
         timestamp_ms: turn_now_ms,
@@ -3184,14 +3414,26 @@ async fn execute_turn_loop<B: ContinuumBackend>(
     let mut total_tokens_used: u64 = 0;
     let mut pending_steer: Option<String> = None;
     let mut malformed_strikes: usize = 0;
+    let mut consecutive_non_bash_errors: usize = 0;
+    let mut consecutive_bash_errors: usize = 0;
+    let mut edit_failures: usize = 0;
+    let mut escalated = false;
+    let mut last_failed_batch_sig: Option<u64> = None;
+    let mut repeated_failed_batch_count: usize = 0;
+    let mut consecutive_failed_verify_no_edit: usize = 0;
+    let mut consecutive_failed_same_edit_path: Option<(String, usize)> = None;
     let mut last_effective_taint = TaintLevel::TrustedUser;
     let mut final_text = String::new();
     let started = Instant::now();
 
-    for step_idx in 0..=params.budget.max_steps {
+    let workers = background::Workers::new(params.event_tx.clone());
+    let mut provider_error = None;
+    'turn: for step_idx in 0..=params.budget.max_steps {
+        workers.deliver(false, backend, &params.owner_shard, &mut current_exchange, &mut epoch_state, dispatcher).await?;
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         if step_idx >= params.budget.max_steps
             || total_tokens_used >= params.budget.max_tokens
+            || swarm_token_limit_reached()
             || elapsed_ms >= params.budget.max_wall_ms
         {
             current_exchange.outcome = TurnOutcome::BudgetExhausted;
@@ -3324,10 +3566,25 @@ async fn execute_turn_loop<B: ContinuumBackend>(
 
             let event_tx = params.event_tx.clone();
             let event_redactor = dispatcher.redactor.clone();
-            let mut on_event = move |ev: StreamEvent| {
-                if let Some(tx) = &event_tx {
-                    let _ = tx.send(sanitize_stream_event(&event_redactor, ev));
+            let mut filter = CommitStreamFilter::default();
+            let awaiting_workers = workers.pending();
+            let mut on_event = |mut ev: StreamEvent| {
+                let Some(tx) = &event_tx else { return };
+                match &mut ev {
+                    StreamEvent::TextDelta { text } => {
+                        if awaiting_workers { return; }
+                        *text = filter.visible(text);
+                        if text.is_empty() { return; }
+                    }
+                    StreamEvent::Finished { .. } | StreamEvent::ToolUseCompleted { .. } => {
+                        let tail = filter.finish();
+                        if !tail.is_empty() {
+                            let _ = tx.send(StreamEvent::TextDelta { text: tail });
+                        }
+                    }
+                    _ => {}
                 }
+                let _ = tx.send(sanitize_stream_event(&event_redactor, ev));
             };
 
             let call_fut = async {
@@ -3336,7 +3593,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                         router
                             .generate_with_transport(
                                 t,
-                                &params.model_alias,
+                                &active_model_alias,
                                 params.caller_role,
                                 &plan,
                                 &params.generate_options,
@@ -3347,7 +3604,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                     None => {
                         router
                             .generate(
-                                &params.model_alias,
+                                &active_model_alias,
                                 params.caller_role,
                                 &plan,
                                 &params.generate_options,
@@ -3367,7 +3624,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                     Err(_) => {
                         // The cancelled call is observed (outcome `timeout`, no usage).
                         router.record_timeout(
-                            &params.model_alias,
+                            &active_model_alias,
                             params.caller_role,
                             call_started.elapsed(),
                             plan.estimated_tokens,
@@ -3387,10 +3644,8 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                     message,
                 }) => {
                     if overflow_retries >= config.max_overflow_retries {
-                        return Err(EngineError::Provider(ProviderError::ContextOverflow {
-                            actual_tokens,
-                            message,
-                        }));
+                        provider_error = Some(ProviderError::ContextOverflow { actual_tokens, message });
+                        break 'turn;
                     }
                     overflow_retries += 1;
                     if let Some(obs) = &observer {
@@ -3462,7 +3717,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
 
                     last_effective_taint = plan.effective_taint;
                 }
-                Err(other) => return Err(EngineError::Provider(other)),
+                Err(other) => { provider_error = Some(other); break 'turn; },
             }
         };
 
@@ -3477,6 +3732,9 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                 usage: response.usage,
             });
         }
+        let _ = SWARM_TOKENS.try_with(|(used, _)| {
+            used.fetch_add(response.usage.total_tokens(), AtomicOrdering::Relaxed);
+        });
         total_usage.accumulate(&response.usage);
         total_tokens_used = total_tokens_used.saturating_add(response.usage.total_tokens());
         if let Some(obs) = &observer {
@@ -3515,7 +3773,43 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             }
         }
 
+        let commit_if_ok = if !tool_calls.is_empty() || response.blocks.iter().any(
+            |b| matches!(b, ContentBlock::Text { text } if text.contains(COMMIT_OPEN))
+        ) {
+            extract_and_strip_commit_if_ok(&mut response.blocks)
+        } else {
+            None
+        };
+        if tool_calls.is_empty() && workers.pending() {
+            // The model ran out of independent work. Deliver the workers' evidence before
+            // accepting a final answer. The speculative text was held back from the UI.
+            let steer = async {
+                if let Some(queue) = &params.steer_queue {
+                    queue.wait_for_steer().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                _ = workers.wait_until_done() => {},
+                _ = steer => if let Some(message) = poll_steer() {
+                    pending_steer = Some(message);
+                    current_exchange.outcome = TurnOutcome::CancelledBySteer;
+                    break;
+                }
+            }
+            workers.deliver(true, backend, &params.owner_shard, &mut current_exchange, &mut epoch_state, dispatcher).await?;
+            continue;
+        }
         if tool_calls.is_empty() {
+            if response.blocks.iter().all(|b| !matches!(b, ContentBlock::Text { .. }))
+                && let Some(text) = commit_if_ok
+            {
+                if let Some(tx) = &params.event_tx {
+                    let _ = tx.send(StreamEvent::TextDelta { text: text.clone() });
+                }
+                response.blocks.push(ContentBlock::Text { text });
+            }
             for block in &response.blocks {
                 if let ContentBlock::Text { text } = block
                     && !text.is_empty()
@@ -3539,7 +3833,6 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             malformed_strikes = 0;
         }
 
-        let commit_if_ok = extract_and_strip_commit_if_ok(&mut response.blocks);
         final_text.clear();
         for block in &response.blocks {
             if let ContentBlock::Text { text } = block
@@ -3557,6 +3850,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         if step_idx + 1 >= params.budget.max_steps
             || total_tokens_used >= params.budget.max_tokens
+            || swarm_token_limit_reached()
             || elapsed_after_gen >= params.budget.max_wall_ms
         {
             let budget_results = tool_calls
@@ -3578,8 +3872,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             break;
         }
 
-        let batch = dispatcher
-            .dispatch_batch(
+        let dispatch = dispatcher.dispatch_batch_observed(
                 backend,
                 &params.owner_shard,
                 &params.principal,
@@ -3590,8 +3883,23 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                 &mut epoch_state.next_tool_log_seq,
                 &tool_calls,
                 poll_steer,
-            )
-            .await?;
+                observer.as_deref().filter(|_| params.agent_role.is_some()),
+            );
+        let dispatch = background::CURRENT.scope(workers.clone(), dispatch);
+        let batch = if tool_calls.iter().any(|call| call.name == "ask_user") {
+            let issuing = if params.agent_role.is_some() {
+                let worker = observer.as_ref().and_then(|obs| obs.worker_run_id())
+                    .map(|run_id| agd_proto::ConversationNodeRef::Worker { run_id });
+                let calls = tool_calls.iter().filter(|c| c.name == "ask_user")
+                    .filter_map(|c| Some((c.id.clone(), worker.clone()?))).collect();
+                (None, calls)
+            } else {
+                (Some(current_exchange.seq), crate::questions::owners(&current_exchange, &response.blocks))
+            };
+            crate::questions::ISSUING.scope(issuing, dispatch).await?
+        } else {
+            dispatch.await?
+        };
 
         last_effective_taint = batch.final_taint;
         if let Some(obs) = &observer {
@@ -3600,8 +3908,9 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             }
         }
         if let Some(tx) = &params.event_tx {
-            for outcome in &batch.outcomes {
+            for (call, outcome) in tool_calls.iter().zip(&batch.outcomes) {
                 let _ = tx.send(StreamEvent::ToolFinished {
+                    tool_name: call.name.clone(),
                     tool_call_id: outcome.result.tool_call_id.clone(),
                     is_error: outcome.result.is_error,
                     content: outcome.result.content.clone(),
@@ -3641,6 +3950,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
         }
 
         if let Some(summary) = commit_if_ok
+            && !workers.pending()
             && can_commit_if_ok(
                 &tool_calls,
                 &step_results,
@@ -3672,12 +3982,162 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             break;
         }
 
+        let step_model = target_model.clone();
+        let mut step_has_non_bash_err = false;
+        let mut step_has_non_bash_ok = false;
+        let mut step_has_bash_err = false;
+        let mut step_has_bash_ok = false;
+        let mut step_has_verify_fail = false;
+        let mut step_has_verify_ok = false;
+        let mut step_has_successful_edit = false;
+        let mut step_failed_edit_path: Option<String> = None;
+        for (call, tr) in tool_calls.iter().zip(&step_results) {
+            let is_edit_tool = retry::edit_tool(&call.name);
+            let verify_failed =
+                tr.content.contains("[verify_cmd exit=") && !tr.content.contains("[verify_cmd exit=0]");
+            let verify_ok = tr.content.contains("[verify_cmd exit=0]");
+            if verify_failed {
+                step_has_verify_fail = true;
+            } else if verify_ok {
+                step_has_verify_ok = true;
+            }
+            let is_edit_failure = is_edit_tool
+                && (tr.is_error || retry::edit_rejected(&tr.content));
+            if is_edit_failure {
+                edit_failures += 1;
+            } else if is_edit_tool {
+                step_has_successful_edit = true;
+            }
+            if (is_edit_failure || (is_edit_tool && verify_failed))
+                && step_failed_edit_path.is_none()
+                && let Some(p) = call.arguments.get("path").and_then(Value::as_str)
+            {
+                step_failed_edit_path = Some(p.to_string());
+            }
+            let is_fail = tr.is_error || is_edit_failure;
+            if call.name == "bash" {
+                if is_fail {
+                    step_has_bash_err = true;
+                } else {
+                    step_has_bash_ok = true;
+                    step_has_verify_ok = true;
+                }
+            } else if is_fail {
+                step_has_non_bash_err = true;
+            } else {
+                step_has_non_bash_ok = true;
+            }
+        }
+        if step_has_non_bash_err {
+            consecutive_non_bash_errors += 1;
+        } else if step_has_non_bash_ok {
+            consecutive_non_bash_errors = 0;
+        }
+        if step_has_bash_err {
+            consecutive_bash_errors += 1;
+        } else if step_has_bash_ok {
+            consecutive_bash_errors = 0;
+        }
+        let step_has_any_failure =
+            step_has_non_bash_err || step_has_bash_err || step_has_verify_fail;
+        if step_has_verify_ok && !step_has_any_failure {
+            consecutive_failed_verify_no_edit = 0;
+            consecutive_failed_same_edit_path = None;
+        } else {
+            if (step_has_bash_err || step_has_verify_fail) && !step_has_successful_edit {
+                consecutive_failed_verify_no_edit += 1;
+            } else if step_has_successful_edit || step_has_verify_ok {
+                consecutive_failed_verify_no_edit = 0;
+            }
+            if let Some(path) = step_failed_edit_path {
+                consecutive_failed_same_edit_path = match consecutive_failed_same_edit_path.take() {
+                    Some((prev, n)) if prev == path => Some((prev, n + 1)),
+                    _ => Some((path, 1)),
+                };
+            } else if step_has_successful_edit && !step_has_verify_fail {
+                consecutive_failed_same_edit_path = None;
+            }
+        }
+        let all_malformed = tool_calls.iter().all(|c| c.malformed.is_some());
+        if step_has_any_failure && !steered && !all_malformed {
+            let sig = hash_tool_batch_signature(&tool_calls);
+            if last_failed_batch_sig == Some(sig) {
+                repeated_failed_batch_count += 1;
+            } else {
+                last_failed_batch_sig = Some(sig);
+                repeated_failed_batch_count = 1;
+            }
+        } else {
+            last_failed_batch_sig = None;
+            repeated_failed_batch_count = 0;
+        }
+
+        let mut just_escalated = false;
+        if !escalated
+            && !steered
+            && malformed_strikes < MAX_MALFORMED_STRIKES
+            && (edit_failures >= 2
+                || consecutive_non_bash_errors >= 2
+                || consecutive_bash_errors >= 3)
+            && let Some(esc_alias) = params.escalation_model.as_deref()
+            && esc_alias != active_model_alias
+            && let Ok((_, esc_model)) = router.resolve_alias(esc_alias)
+            && esc_model != target_model
+        {
+            active_model_alias = esc_alias.to_string();
+            target_model = esc_model;
+            cache_spec = ProviderCacheSpec::for_model(&target_model);
+            supports_vision = config.supports_vision.unwrap_or(cache_spec.supports_vision);
+            open_tool_loop_model = Some(target_model.clone());
+            escalated = true;
+            just_escalated = true;
+            last_failed_batch_sig = None;
+            repeated_failed_batch_count = 0;
+            consecutive_failed_verify_no_edit = 0;
+            consecutive_failed_same_edit_path = None;
+            step_notices.push(
+                "[escalated from fast tier after tool/edit errors; resolve cleanly]".to_string(),
+            );
+        }
+
+        let check_progress = !steered && !just_escalated && !all_malformed;
+        let stop_repeated = check_progress && repeated_failed_batch_count >= 3;
+        let warn_repeated = check_progress && (repeated_failed_batch_count == 2
+            || consecutive_failed_verify_no_edit == 3
+            || consecutive_failed_same_edit_path.as_ref().is_some_and(|(_, c)| *c >= 4));
+        if warn_repeated && !stop_repeated {
+            step_notices.push("[loop_warning: repeated failing tool/test step without progress]".into());
+        }
+
         current_exchange.steps.push(AssistantStep {
-            model: target_model.clone(),
+            model: step_model,
             blocks: response.blocks,
             tool_results: step_results,
             post_tool_notices: step_notices,
         });
+        if just_escalated || stop_repeated || warn_repeated {
+            let evidence = if epoch_state.security_ejection_pending {
+                None
+            } else {
+                retry::note(&current_exchange.steps, &dispatcher.redactor)
+            };
+            if stop_repeated {
+                let mut stop_msg = "Stopped after 3 identical failing tool batches without progress.".to_owned();
+                if let Some(note) = evidence {
+                    stop_msg.push('\n');
+                    stop_msg.push_str(&note);
+                }
+                if let Some(tx) = &params.event_tx {
+                    let _ = tx.send(StreamEvent::TextDelta { text: stop_msg.clone() });
+                }
+                final_text = stop_msg;
+                current_exchange.outcome = TurnOutcome::BudgetExhausted;
+                break;
+            }
+            if let Some(note) = evidence {
+                current_exchange.steps.last_mut().unwrap().post_tool_notices.push(note);
+            }
+        }
 
         if steered {
             current_exchange.outcome = TurnOutcome::CancelledBySteer;
@@ -3695,6 +4155,21 @@ async fn execute_turn_loop<B: ContinuumBackend>(
         }
     }
 
+    if provider_error.is_some() {
+        // Once the last model has failed, commit the addressed prompt and settle its
+        // journal entry. Restarting the daemon must not rerun this finished attempt.
+        let terminal_node_reply = params.node_input.as_ref().is_some_and(|input| input.journaled())
+            && params.escalation_model.is_none();
+        if let Some(error) = provider_error.take_if(|_| !workers.started() && !terminal_node_reply) {
+            return Err(EngineError::Provider(error));
+        }
+        current_exchange.outcome = TurnOutcome::InterruptedByCrash;
+    }
+    // Cancel inference at stop boundaries. Worktree setup and merge finish atomically, and
+    // each interrupted coder returns its preserved worktree location to the parent.
+    workers.stop();
+    workers.deliver(true, backend, &params.owner_shard, &mut current_exchange, &mut epoch_state, dispatcher).await?;
+    last_effective_taint = last_effective_taint.join(current_exchange.taint);
     // Persist completed/cancelled/budgeted StreamExchange to `stream/<seq>`.
     let exchange_bytes = serde_json::to_vec(&current_exchange)?;
     backend.put_in_place(
@@ -3704,10 +4179,16 @@ async fn execute_turn_loop<B: ContinuumBackend>(
         &exchange_bytes,
     )?;
 
+    if let Some(input) = &params.node_input && input.journaled() {
+        backend.eject(&params.owner_shard, &input.pending_key(), &Prop::Json)?;
+    }
     epoch_state.last_turn_ms = Some(turn_now_ms);
     epoch_state.last_model = Some(target_model);
     save_epoch_state(backend, &params.owner_shard, &epoch_state)?;
 
+    if let Some(error) = provider_error {
+        return Err(EngineError::Provider(error));
+    }
     let steps_executed = current_exchange.steps.len();
     Ok(TurnReport {
         outcome: current_exchange.outcome.clone(),
@@ -3720,7 +4201,37 @@ async fn execute_turn_loop<B: ContinuumBackend>(
         pending_steer,
         effective_taint: last_effective_taint,
         frozen_tools_count,
+        escalated,
     })
+}
+
+/// A short, redacted-at-publication workflow entry. File contents stay out of the inspector.
+fn worker_tool_detail(call: &ToolCall, outcome: &DispatchedToolOutcome) -> String {
+    if let Some(detail) = crate::operation_result::finding(
+        &call.name,
+        &outcome.result.content,
+        outcome.result.is_error,
+    ) {
+        return detail;
+    }
+    if outcome.result.is_error {
+        return format!("{} failed", call.name);
+    }
+    if let Some(path) = outcome.changed_files.first() {
+        let action = match call.name.as_str() {
+            "fs_write" => "Wrote",
+            "fs_edit_hashline" => "Edited",
+            "apply_patch" => "Applied patch",
+            name => name,
+        };
+        return format!("{action} · {path}");
+    }
+    if call.name == "fs_read"
+        && let Some(path) = call.arguments.get("path").and_then(Value::as_str)
+    {
+        return format!("Read · {path}");
+    }
+    format!("{} finished", call.name)
 }
 
 /// Telemetry description of a finished tool call: sizes, counts and outcome classes only.
@@ -4256,11 +4767,17 @@ impl AgentRole {
             Self::Explore | Self::Plan => matches!(category, ActionCategory::Read),
             Self::Coder => matches!(
                 category,
-                ActionCategory::Read | ActionCategory::WorktreeEdit | ActionCategory::WorktreeTest
+                ActionCategory::Read
+                    | ActionCategory::WorktreeEdit
+                    | ActionCategory::WorktreeTest
+                    | ActionCategory::HostShell
             ),
             Self::Desktop => matches!(category, ActionCategory::Read | ActionCategory::DesktopInput),
             Self::Verifier => {
-                matches!(category, ActionCategory::Read | ActionCategory::WorktreeTest)
+                matches!(
+                    category,
+                    ActionCategory::Read | ActionCategory::WorktreeTest | ActionCategory::HostShell
+                )
             }
         }
     }
@@ -4311,6 +4828,28 @@ impl AgentRole {
         }
         Ok(())
     }
+
+    /// Minimal Bank-0 core tool allowlist tailored to `self`.
+    ///
+    /// Returns `None` for `Desktop` (whose capability mask already gates desktop tools).
+    pub fn default_bank0_tools(self) -> Option<Vec<String>> {
+        let names: &[&str] = match self {
+            Self::Explore => &["fs_read", "search_code", "shard_recall", "shard_write"],
+            Self::Verifier => &["bash", "fs_read", "search_code"],
+            Self::Plan => &["fs_read", "search_code", "shard_recall"],
+            Self::Coder => &[
+                "fs_read",
+                "fs_edit_hashline",
+                "fs_write",
+                "search_code",
+                "bash",
+                "shard_recall",
+                "shard_write",
+            ],
+            Self::Desktop => return None,
+        };
+        Some(names.iter().map(|s| (*s).to_string()).collect())
+    }
 }
 
 /// Hard execution bounds enforced on every spawned subagent.
@@ -4322,27 +4861,18 @@ pub struct SubagentBudget {
 }
 
 impl SubagentBudget {
-    /// Default execution budget tailored to `role` (`explore`: 3 steps, `plan`: 4 steps, others: 8).
-    pub fn default_for_role(role: AgentRole) -> Self {
-        let max_steps = match role {
-            AgentRole::Explore => 3,
-            AgentRole::Plan => 4,
-            AgentRole::Coder | AgentRole::Desktop | AgentRole::Verifier => 8,
-        };
-        Self {
-            max_tokens: 64_000,
-            max_wall_ms: 60_000,
-            max_steps,
-        }
+    /// Each role uses the same open-ended budget unless a caller supplies limits.
+    pub fn default_for_role(_role: AgentRole) -> Self {
+        Self::default()
     }
 }
 
 impl Default for SubagentBudget {
     fn default() -> Self {
         Self {
-            max_tokens: 64_000,
-            max_wall_ms: 60_000,
-            max_steps: 8,
+            max_tokens: u64::MAX,
+            max_wall_ms: u64::MAX,
+            max_steps: usize::MAX,
         }
     }
 }
@@ -4382,9 +4912,18 @@ impl ShardCut {
 /// Specification for launching an isolated subagent via [`spawn_subagent`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubagentSpec {
+    #[serde(skip)]
+    pub(crate) awaiting_merge: bool,
     pub id: String,
     pub role: AgentRole,
     pub task: String,
+    /// Original assignment when the harness prepends file contents or workspace instructions.
+    #[serde(skip)]
+    pub(crate) display_task: Option<String>,
+    #[serde(skip)]
+    pub(crate) origin_tool_call_id: Option<String>,
+    #[serde(skip)]
+    pub(crate) inherited_taint: Option<TaintLevel>,
     pub model_alias: String,
     pub budget: SubagentBudget,
     pub shard_cuts: Vec<ShardCut>,
@@ -4394,6 +4933,8 @@ pub struct SubagentSpec {
     pub mount_result_on_parent: bool,
     pub now_ms: Option<u64>,
     pub generate_options: Option<GenerateOptions>,
+    #[serde(default)]
+    pub allowed_bank0_tools: Option<Vec<String>>,
 }
 
 impl SubagentSpec {
@@ -4404,9 +4945,13 @@ impl SubagentSpec {
         task: impl Into<String>,
     ) -> Self {
         Self {
+            awaiting_merge: false,
             id: id.into(),
             role,
             task: task.into(),
+            display_task: None,
+            origin_tool_call_id: None,
+            inherited_taint: None,
             model_alias: model_alias.into(),
             budget: SubagentBudget::default_for_role(role),
             shard_cuts: Vec::new(),
@@ -4416,6 +4961,7 @@ impl SubagentSpec {
             mount_result_on_parent: false,
             now_ms: None,
             generate_options: None,
+            allowed_bank0_tools: role.default_bank0_tools(),
         }
     }
 
@@ -4438,11 +4984,18 @@ impl SubagentSpec {
         self.compact_result_max_bytes = max_bytes;
         self
     }
+
+    pub fn with_allowed_bank0_tools(mut self, tools: Option<Vec<String>>) -> Self {
+        self.allowed_bank0_tools = tools;
+        self
+    }
 }
 
 /// Compact summary returned by [`spawn_subagent`] and persisted back to the parent shard.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubagentReport {
+    #[serde(skip)]
+    pub(crate) merge_observer: ObserverSlot,
     pub id: String,
     pub role: AgentRole,
     pub agent_shard: ShardId,
@@ -4454,6 +5007,24 @@ pub struct SubagentReport {
     pub wall_ms: u64,
     pub usage: UsageReport,
     pub effective_taint: TaintLevel,
+}
+
+impl SubagentReport {
+    pub(crate) fn question(&self) -> Option<&str> {
+        if self.outcome != TurnOutcome::Completed { return None; }
+        self.compact_result.trim_start().strip_prefix("Question for parent:").map(str::trim).filter(|q| !q.is_empty())
+    }
+
+    pub(crate) fn status(&self) -> &'static str {
+        match self.outcome {
+            TurnOutcome::Completed if self.question().is_some() => "blocked",
+            TurnOutcome::Completed => "completed",
+            TurnOutcome::BudgetExhausted => "budget exhausted",
+            TurnOutcome::CancelledBySteer => "cancelled",
+            TurnOutcome::InterruptedByCrash => "interrupted",
+            TurnOutcome::BlockedByStop { .. } => "blocked",
+        }
+    }
 }
 
 /// Initialize an isolated `ShardId::Agent(spec.id)` in `backend` with ONLY the requested
@@ -4468,6 +5039,53 @@ pub async fn spawn_subagent<B: ContinuumBackend>(
     resolve: &Resolve,
     config: &TurnEngineConfig,
     spec: SubagentSpec,
+) -> Result<SubagentReport> {
+    let observer = config.subagent_observer.0.as_ref().and_then(|o| {
+        let redactor = &dispatcher.redactor;
+        let assignment = redactor.redact(spec.display_task.as_deref().unwrap_or(&spec.task));
+        let title: String = assignment.text.chars().take(2048).collect();
+        let origin = spec.origin_tool_call_id.as_ref().map(|id| redactor.redact(id).text);
+        o.for_subagent(
+            &redactor.redact(&spec.id).text,
+            spec.role.as_str(),
+            &title,
+            origin.as_deref(),
+        )
+    });
+    let id = spec.id.clone();
+    let awaiting_merge = spec.awaiting_merge;
+    let mut result = tokio::select! {
+        result = run_subagent(backend, router, explicit_transport, dispatcher, resolve, config, spec, observer.clone()) => result,
+        _ = background::cancelled() => Err(EngineError::BackgroundCancelled { id }),
+    };
+    if let Some(obs) = observer {
+        match &mut result {
+            Ok(report) if awaiting_merge && report.status() == "completed" => {
+                obs.worker_result("Applying worker changes to the parent workspace", &[]);
+                report.merge_observer = ObserverSlot(Some(obs));
+            }
+            Ok(report) => obs.worker_finished(report.status(), &report.compact_result),
+            Err(EngineError::BackgroundCancelled { .. }) => {
+                obs.worker_finished("cancelled", "Parent turn ended.");
+            }
+            Err(error) => {
+                obs.worker_finished("failed", &dispatcher.redactor.redact(&error.to_string()).text);
+            }
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_subagent<B: ContinuumBackend>(
+    backend: &mut B,
+    router: &ModelRouter,
+    explicit_transport: Option<&dyn HttpTransport>,
+    dispatcher: &ToolDispatcher,
+    resolve: &Resolve,
+    config: &TurnEngineConfig,
+    spec: SubagentSpec,
+    observer: Option<Arc<dyn TurnObserver>>,
 ) -> Result<SubagentReport> {
     if spec.id.trim().is_empty() {
         return Err(EngineError::InvalidConfig(
@@ -4506,7 +5124,7 @@ pub async fn spawn_subagent<B: ContinuumBackend>(
     }
 
     let mut role_instruction = format!(
-        "You are an isolated '{}' subagent (non-recursive). Stay strictly within your mounted shard cuts and role permissions.",
+        "You are an isolated '{}' subagent (non-recursive). Stay strictly within your mounted shard cuts and role permissions. If a necessary capability is missing or a decision changes the assignment, briefly check the available evidence. If it is still unresolved, stop the affected work and return a final reply beginning with 'Question for parent:' followed by the blocker and the specific decision needed. The parent can answer from context or ask the user.",
         spec.role.as_str()
     );
     if spec.role == AgentRole::Explore {
@@ -4517,9 +5135,10 @@ pub async fn spawn_subagent<B: ContinuumBackend>(
     let mut extra_tier0 = vec![("subagent_role".to_string(), role_instruction)];
     extra_tier0.extend(spec.tier0_core.clone());
 
-    let mut generate_options = spec
-        .generate_options
-        .unwrap_or_else(|| config.generate_options.clone());
+    let mut generate_options = config.options_for(
+        spec.generate_options,
+        Some((&spec.parent_shard, spec.role, &spec.id)),
+    );
     if spec.role == AgentRole::Explore {
         generate_options.max_output_tokens = if generate_options.max_output_tokens == 0 {
             320
@@ -4530,6 +5149,8 @@ pub async fn spawn_subagent<B: ContinuumBackend>(
 
     let params = TurnLoopParams {
         owner_shard: agent_shard.clone(),
+        inherited_taint: spec.inherited_taint,
+        node_input: None,
         caller_role: CallerRole::SideCallOrSubagent,
         principal: spec.role.principal(),
         agent_role: Some(spec.role),
@@ -4544,9 +5165,11 @@ pub async fn spawn_subagent<B: ContinuumBackend>(
         extra_tier0,
         generate_options,
         event_tx: None,
-        allowed_bank0_tools: None,
+        steer_queue: None,
+        allowed_bank0_tools: spec.allowed_bank0_tools.clone(),
+        escalation_model: None,
         // Calls and tool calls of the subagent are recorded with role `subagent`.
-        observer: config.subagent_observer.0.as_ref().and_then(|o| o.for_subagent()),
+        observer,
         secret_index: None,
         folder_index: None,
     };
@@ -4573,7 +5196,7 @@ pub async fn spawn_subagent<B: ContinuumBackend>(
     let budget_exhausted = matches!(turn_report.outcome, TurnOutcome::BudgetExhausted);
 
     // 2. Redact & compact final text for `agent:<id>/result` and parent summary.
-    let raw_summary = if !turn_report.final_text.trim().is_empty() {
+    let mut raw_summary = if !turn_report.final_text.trim().is_empty() {
         turn_report.final_text.clone()
     } else if budget_exhausted {
         format!(
@@ -4586,6 +5209,13 @@ pub async fn spawn_subagent<B: ContinuumBackend>(
     } else {
         "[subagent completed with empty response]".to_string()
     };
+
+    if budget_exhausted && let Some(note) = turn_report.retry_note(&dispatcher.redactor)
+        && !raw_summary.ends_with(&note)
+    {
+        raw_summary.push('\n');
+        raw_summary.push_str(&note);
+    }
 
     let redacted_summary = dispatcher.redactor.redact(&raw_summary).text;
     let compact_cfg = ElisionConfig {
@@ -4615,6 +5245,7 @@ pub async fn spawn_subagent<B: ContinuumBackend>(
     }
 
     let report = SubagentReport {
+        merge_observer: ObserverSlot::default(),
         id: spec.id.clone(),
         role: spec.role,
         agent_shard: agent_shard.clone(),
@@ -4695,12 +5326,38 @@ impl SwarmSpec {
     }
 }
 
+/// A worker that could not deliver a turn report. Isolated edits remain available here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerFailure {
+    pub id: String,
+    pub error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preserved_worktree: Option<std::path::PathBuf>,
+}
+
+pub(crate) type PreparedCoders = HashMap<String, std::result::Result<
+    (Arc<ToolDispatcher>, std::path::PathBuf), String,
+>>;
+
+// Count each provider response, including calls made before a worker's eventual error.
+tokio::task_local! {
+    static SWARM_TOKENS: (Arc<AtomicU64>, u64);
+}
+
+fn swarm_token_limit_reached() -> bool {
+    SWARM_TOKENS.try_with(|(used, limit)| {
+        used.load(AtomicOrdering::Relaxed) >= *limit
+    }).unwrap_or(false)
+}
+
 /// Consolidated summary produced by [`SwarmCoordinator::run_swarm`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SwarmReport {
     pub swarm_id: String,
     pub swarm_shard: ShardId,
     pub worker_reports: Vec<SubagentReport>,
+    #[serde(default)]
+    pub worker_failures: Vec<WorkerFailure>,
     pub summary: String,
     pub total_tokens_used: u64,
     pub wall_ms: u64,
@@ -4760,8 +5417,18 @@ impl SwarmCoordinator {
     /// enforcing `spec.budget.max_wall_ms` and `spec.budget.max_tokens`.
     pub async fn run_swarm<B: ContinuumBackend + Send + 'static>(
         &self,
+        backend: SharedBackend<B>,
+        spec: SwarmSpec,
+    ) -> Result<SwarmReport> {
+        self.run_prepared_swarm(backend, spec, HashMap::new(), Instant::now()).await
+    }
+
+    pub(crate) async fn run_prepared_swarm<B: ContinuumBackend + Send + 'static>(
+        &self,
         mut backend: SharedBackend<B>,
         spec: SwarmSpec,
+        mut coders: PreparedCoders,
+        started: Instant,
     ) -> Result<SwarmReport> {
         if spec.swarm_id.trim().is_empty() {
             return Err(EngineError::InvalidConfig(
@@ -4769,7 +5436,6 @@ impl SwarmCoordinator {
             ));
         }
         let swarm_shard = ShardId::Swarm(spec.swarm_id.clone());
-        let started = Instant::now();
 
         let redacted_goal = self.dispatcher.redactor.redact(&spec.goal).text;
         backend.put_in_place(&swarm_shard, "goal", Prop::Text, redacted_goal.as_bytes())?;
@@ -4784,6 +5450,9 @@ impl SwarmCoordinator {
         let semaphore = Arc::new(Semaphore::new(concurrency));
         let mut join_set: JoinSet<Result<SubagentReport>> = JoinSet::new();
 
+        let mut identities = HashMap::new();
+        let used = Arc::new(AtomicU64::new(0));
+        let limit = spec.budget.max_tokens;
         for mut worker_spec in spec.workers {
             worker_spec.parent_shard = swarm_shard.clone();
             worker_spec.mount_result_on_parent = false;
@@ -4792,11 +5461,19 @@ impl SwarmCoordinator {
             let mut worker_backend = backend.clone();
             let router = Arc::clone(&self.router);
             let transport = self.transport.clone();
-            let dispatcher = Arc::clone(&self.dispatcher);
+            let id = worker_spec.id.clone();
+            let prepared = coders.remove(&id);
+            let worktree = prepared.as_ref().and_then(|r| r.as_ref().ok()).map(|(_, p)| p.clone());
+            worker_spec.awaiting_merge = worktree.is_some();
+            let dispatcher = match prepared {
+                Some(result) => result.map(|(d, _)| d).map_err(EngineError::InvalidConfig),
+                None => Ok(Arc::clone(&self.dispatcher)),
+            };
             let resolve = self.resolve.clone();
             let config = self.config.clone();
 
-            join_set.spawn(async move {
+            let handle = join_set.spawn(SWARM_TOKENS.scope((Arc::clone(&used), limit), async move {
+                let dispatcher = dispatcher?;
                 let _permit = sem.acquire_owned().await.map_err(|_| {
                     EngineError::InvalidConfig("swarm concurrency semaphore closed".into())
                 })?;
@@ -4810,62 +5487,68 @@ impl SwarmCoordinator {
                     worker_spec,
                 )
                 .await
-            });
+            }));
+            identities.insert(handle.id(), (id, worktree));
         }
 
         let mut worker_reports = Vec::new();
-        let mut total_tokens_used: u64 = 0;
+        let mut worker_failures = Vec::new();
         let mut swarm_budget_exhausted = false;
-
-        loop {
-            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let remaining_ms = spec.budget.max_wall_ms.saturating_sub(elapsed_ms);
-            if remaining_ms == 0 {
+        let mut stopping = false;
+        while !join_set.is_empty() {
+            let time_left = Duration::from_millis(spec.budget.max_wall_ms)
+                .saturating_sub(started.elapsed());
+            if !stopping && (time_left.is_zero() || used.load(AtomicOrdering::Relaxed) >= limit) {
+                stopping = true;
                 swarm_budget_exhausted = true;
                 join_set.abort_all();
-                break;
             }
-
-            let next_res =
-                tokio::time::timeout(Duration::from_millis(remaining_ms), join_set.join_next())
-                    .await;
-            match next_res {
-                Ok(Some(Ok(Ok(report)))) => {
-                    total_tokens_used = total_tokens_used.saturating_add(report.tokens_used);
-                    if report.budget_exhausted || total_tokens_used > spec.budget.max_tokens {
-                        swarm_budget_exhausted = true;
-                    }
-                    let board_seq = u64::try_from(worker_reports.len() + 1).unwrap_or(u64::MAX);
-                    let board_key = format!("board/{board_seq:020}");
-                    let board_bytes = serde_json::to_vec(&report)?;
-                    backend.put_in_place(&swarm_shard, &board_key, Prop::Json, &board_bytes)?;
+            let joined = if stopping {
+                join_set.join_next_with_id().await
+            } else {
+                match tokio::time::timeout(time_left, join_set.join_next_with_id()).await {
+                    Ok(next) => next,
+                    Err(_) => continue,
+                }
+            };
+            let Some(joined) = joined else { break };
+            let (task, result) = match joined {
+                Ok((task, result)) => (task, result.map_err(|err| err.to_string())),
+                Err(err) if err.is_cancelled() && stopping =>
+                    (err.id(), Err("shared swarm budget exhausted".into())),
+                Err(err) => (err.id(), Err(format!("worker task failed: {err}"))),
+            };
+            let (id, preserved_worktree) = identities.remove(&task).expect("registered swarm task");
+            let seq = worker_reports.len() + worker_failures.len() + 1;
+            let result = match result {
+                Ok(report) if preserved_worktree.is_some() && report.outcome != TurnOutcome::Completed => {
+                    swarm_budget_exhausted |= report.budget_exhausted;
+                    Err(format!("worker ended with {:?}: {}", report.outcome, report.compact_result))
+                }
+                other => other,
+            };
+            let bytes = match result {
+                Ok(report) => {
+                    swarm_budget_exhausted |= report.budget_exhausted;
+                    let bytes = serde_json::to_vec(&report)?;
                     worker_reports.push(report);
-
-                    if total_tokens_used >= spec.budget.max_tokens {
-                        swarm_budget_exhausted = true;
-                        join_set.abort_all();
-                        break;
-                    }
+                    bytes
                 }
-                Ok(Some(Ok(Err(err)))) => {
-                    join_set.abort_all();
-                    return Err(err);
+                Err(error) => {
+                    let failure = WorkerFailure {
+                        id, error: self.dispatcher.redactor.redact(&error).text, preserved_worktree,
+                    };
+                    let bytes = serde_json::to_vec(&failure)?;
+                    worker_failures.push(failure);
+                    bytes
                 }
-                Ok(Some(Err(join_err))) => {
-                    join_set.abort_all();
-                    return Err(EngineError::InvalidConfig(format!(
-                        "swarm worker task failed: {join_err}"
-                    )));
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    swarm_budget_exhausted = true;
-                    join_set.abort_all();
-                    break;
-                }
-            }
+            };
+            backend.put_in_place(&swarm_shard, &format!("board/{seq:020}"), Prop::Json, &bytes)?;
         }
 
+        let total_tokens_used = used.load(AtomicOrdering::Relaxed);
+        swarm_budget_exhausted |= total_tokens_used >= limit;
+        worker_failures.sort_by(|a, b| a.id.cmp(&b.id));
         worker_reports.sort_by(|a, b| a.id.cmp(&b.id));
         let summary_lines: Vec<String> = worker_reports
             .iter()
@@ -4878,6 +5561,7 @@ impl SwarmCoordinator {
                     r.compact_result
                 )
             })
+            .chain(worker_failures.iter().map(|f| format!("- [{} failed] {}", f.id, f.error)))
             .collect();
         let summary = self
             .dispatcher
@@ -4891,6 +5575,7 @@ impl SwarmCoordinator {
             swarm_id: spec.swarm_id,
             swarm_shard: swarm_shard.clone(),
             worker_reports,
+            worker_failures,
             summary,
             total_tokens_used,
             wall_ms,
@@ -5209,6 +5894,7 @@ mod tests {
             .unwrap();
 
         let old_ex = StreamExchange {
+            node: None,
             seq: 1,
             source: InputSource::InteractiveUser,
             user_text: "old bulky turn ".repeat(60),
@@ -5327,12 +6013,18 @@ mod tests {
         let mut backend = InMemoryBackend::new();
 
         // Steer arrives right after tool 1 of 3 finishes.
-        let mut steer_queue = VecDeque::from([Some("stop searching and run tests".to_string())]);
+        let target = agd_proto::ConversationNodeRef::Task { id: "verification".into() };
+        let mut input = crate::node_reply::NodeInput::new(Some(target));
+        input.node.queue_mode = Some(agd_proto::SubmitQueueMode::Steer);
+        input.context = Some("Quoted verification task".into());
+        input.taint = Some(TaintLevel::LocalRepo);
+        let mut steer_queue = VecDeque::from([("stop searching and run tests".to_string(), Some(input.clone()))]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let reports = engine
-            .run_turn_with_steer(
+            .run_turn_with_node_steer(
                 &mut backend,
-                TurnRequest::new("sonnet", "search codebase").with_now_ms(50_000),
-                || steer_queue.pop_front().flatten(),
+                TurnRequest::new("sonnet", "search codebase").with_now_ms(50_000).with_event_tx(tx),
+                || steer_queue.pop_front(),
             )
             .await
             .unwrap();
@@ -5340,10 +6032,20 @@ mod tests {
         assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
         assert_eq!(reports.len(), 2);
 
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() { events.push(event); }
+        let boundary = events.iter().position(|e| matches!(e, StreamEvent::Steered { message, .. } if message == "stop searching and run tests")).unwrap();
+        assert!(events[..boundary].iter().any(|e| matches!(e, StreamEvent::ToolFinished { tool_call_id, .. } if tool_call_id == "c1")));
+        assert!(events[boundary + 1..].iter().any(|e| matches!(e, StreamEvent::TextDelta { text } if text.contains("Stopped old search"))));
+
         let ex1 = &reports[0].exchange;
         let ex2 = &reports[1].exchange;
         assert_eq!(ex1.outcome, TurnOutcome::CancelledBySteer);
         assert_eq!(ex2.outcome, TurnOutcome::Completed);
+        assert_eq!(ex2.node.as_ref(), Some(&input.node));
+        assert_eq!(ex2.pre_turn_context, input.context);
+        assert!(ex2.taint >= TaintLevel::LocalRepo);
+        assert!(matches!(&events[boundary], StreamEvent::Steered { node, timestamp_ms, .. } if node.as_ref() == Some(&input.node) && *timestamp_ms == ex2.timestamp_ms));
         assert_eq!(ex2.user_text, "stop searching and run tests");
 
         let trs = &ex1.steps[0].tool_results;
@@ -5590,13 +6292,24 @@ mod tests {
 
         let router = anthropic_router(Arc::clone(&transport));
 
+        let telemetry = crate::telemetry::Telemetry::open(
+            crate::telemetry::store::MemoryStore::new(),
+            crate::telemetry::ManualClock::new(1),
+            Arc::clone(router.ledger()),
+            Default::default(),
+        );
+        router.set_observer(telemetry.clone());
         let engine = TurnEngine::new(
             router,
             registry,
             PolicyConfig::default_personal(),
             SecretRedactor::new(&[]),
             ElisionConfig::default(),
-        );
+        )
+        .with_config(TurnEngineConfig {
+            subagent_observer: ObserverSlot(Some(telemetry.clone())),
+            ..Default::default()
+        });
 
         let mut backend = InMemoryBackend::new();
         let proj = ShardId::Project("repo-1".into());
@@ -5612,7 +6325,7 @@ mod tests {
             .put_in_place(&unrelated, "secret", Prop::Text, b"UNRELATED_TOPIC_DATA")
             .unwrap();
 
-        let spec = SubagentSpec::new("exp-1", AgentRole::Explore, "sonnet", "locate Resolve")
+        let mut spec = SubagentSpec::new("exp-1", AgentRole::Explore, "sonnet", "locate Resolve")
             .with_budget(SubagentBudget {
                 max_tokens: 100_000,
                 max_wall_ms: 5_000,
@@ -5620,11 +6333,25 @@ mod tests {
             })
             .with_shard_cut(ShardCut::new("repo", proj.clone()).with_prefixes(["notes/"]));
 
+        spec.origin_tool_call_id = Some("parent-launch".into());
         let report = engine.spawn_subagent(&mut backend, spec).await.unwrap();
         assert_eq!(report.outcome, TurnOutcome::Completed);
         assert!(!report.budget_exhausted);
         assert_eq!(report.steps_executed, 2);
         assert_eq!(spawn_attempts.load(Ordering::SeqCst), 0);
+
+        {
+            let runs = telemetry.workers.borrow();
+            assert!(runs.active.is_empty());
+            let finished = runs.recent.back().unwrap();
+            assert_eq!(finished.origin_tool_call_id.as_deref(), Some("parent-launch"));
+            assert_eq!(finished.usage, Some(report.usage));
+            assert_eq!(finished.latest_result.as_deref(), Some(report.compact_result.as_str()));
+            assert_eq!(finished.progress.len(), 2);
+            let visible = serde_json::to_string(finished).unwrap();
+            assert!(!visible.contains("sk-ant-api03-abcdef"));
+            assert!(!visible.contains("ghp_123456"));
+        }
 
         // Final compact result was redacted before saving to agent:exp-1 and continuum!
         assert!(report.compact_result.contains("Found Resolve in src/resolve.rs"));
@@ -5695,7 +6422,7 @@ mod tests {
                 },
                 ActionCategory::Read,
                 Arc::new(FnToolExecutor(|_, _, _| async {
-                    Ok(RawToolOutput::ok("hit"))
+                    Ok(RawToolOutput::err("missing directory: src/legacy"))
                 })),
             )),
             PolicyConfig::default_personal(),
@@ -5716,6 +6443,8 @@ mod tests {
             .unwrap();
         assert_eq!(budget_report.outcome, TurnOutcome::BudgetExhausted);
         assert!(budget_report.budget_exhausted);
+        assert!(budget_report.compact_result.contains("missing directory: src/legacy"), "{}", budget_report.compact_result);
+        assert!(!budget_report.compact_result.contains("[budget_exhausted]"));
         assert_eq!(budget_report.steps_executed, 2);
     }
 
@@ -5809,6 +6538,84 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn subagent_role_default_bank0_tools_and_spawn_wiring() {
+        assert_eq!(
+            AgentRole::Explore.default_bank0_tools(),
+            Some(vec![
+                "fs_read".to_string(),
+                "search_code".to_string(),
+                "shard_recall".to_string(),
+                "shard_write".to_string(),
+            ])
+        );
+        assert_eq!(
+            AgentRole::Verifier.default_bank0_tools(),
+            Some(vec![
+                "bash".to_string(),
+                "fs_read".to_string(),
+                "search_code".to_string(),
+            ])
+        );
+        assert_eq!(
+            AgentRole::Plan.default_bank0_tools(),
+            Some(vec![
+                "fs_read".to_string(),
+                "search_code".to_string(),
+                "shard_recall".to_string(),
+            ])
+        );
+        assert_eq!(
+            AgentRole::Coder.default_bank0_tools(),
+            Some(vec![
+                "fs_read".to_string(),
+                "fs_edit_hashline".to_string(),
+                "fs_write".to_string(),
+                "search_code".to_string(),
+                "bash".to_string(),
+                "shard_recall".to_string(),
+                "shard_write".to_string(),
+            ])
+        );
+        assert_eq!(AgentRole::Desktop.default_bank0_tools(), None);
+
+        // Verify spawn_subagent wires spec.allowed_bank0_tools into the request's frozen tools[].
+        // Without Bank-0 filtering, Explore would also receive `folder_open` and the 6 Continuum
+        // context tools (`shard_mount`, `tool_search`, ...), since they are ActionCategory::Read.
+        let ws = tempfile::tempdir().unwrap();
+        let transport = Arc::new(MockTransport::new());
+        transport.push_sse_chunks(sse_text_response("explored"));
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = crate::tools::BuiltInToolSuite::new(ws.path(), backend.clone());
+        let mut registry = ToolRegistry::new();
+        suite.register_into(&mut registry);
+
+        let engine = TurnEngine::new(
+            anthropic_router(Arc::clone(&transport)),
+            registry,
+            PolicyConfig::default_personal(),
+            SecretRedactor::new(&[]),
+            ElisionConfig::default(),
+        );
+        let mut mut_backend = backend;
+        let spec = SubagentSpec::new("exp-bank0", AgentRole::Explore, "sonnet", "scan repo");
+        assert_eq!(
+            spec.allowed_bank0_tools,
+            AgentRole::Explore.default_bank0_tools()
+        );
+        let report = engine.spawn_subagent(&mut mut_backend, spec).await.unwrap();
+        assert_eq!(report.outcome, TurnOutcome::Completed);
+
+        let req_body: Value = serde_json::from_slice(&transport.take_recorded()[0].body).unwrap();
+        let advertised: Vec<&str> = req_body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(advertised, vec!["fs_read", "search_code"]);
     }
 
     /// A rebase drops or compacts the earlier file reads from the model's context, so the
@@ -5922,6 +6729,7 @@ mod tests {
 
         // Prior exchange with bulky tool dump + pre_turn_context + untrusted tool result.
         let prior_bulky = StreamExchange {
+            node: None,
             seq: 1,
             source: InputSource::InteractiveUser,
             user_text: "earlier task".into(),
@@ -6201,11 +7009,6 @@ mod tests {
         assert!(direct_mcp.result.is_error);
         assert!(direct_mcp.result.content.contains("unknown tool"));
 
-        // 6. Verify SubagentBudget::default_for_role tightens Explore to 3 and Plan to 4 steps.
-        assert_eq!(SubagentBudget::default_for_role(AgentRole::Explore).max_steps, 3);
-        assert_eq!(SubagentBudget::default_for_role(AgentRole::Plan).max_steps, 4);
-        assert_eq!(SubagentBudget::default_for_role(AgentRole::Coder).max_steps, 8);
-        assert_eq!(SubagentBudget::default_for_role(AgentRole::Verifier).max_steps, 8);
     }
 
     #[tokio::test]
@@ -6215,6 +7018,7 @@ mod tests {
 
         // Exchange 1 (older): reads src/lib.rs + src/unchanged.rs, runs passing bash + failing bash.
         let ex1 = StreamExchange {
+            node: None,
             seq: 1,
             source: InputSource::InteractiveUser,
             user_text: "inspect lib and run tests".into(),
@@ -6287,6 +7091,7 @@ mod tests {
 
         // Exchange 2 (newest): edits src/lib.rs, then reads src/lib.rs again, plus recent bash.
         let ex2 = StreamExchange {
+            node: None,
             seq: 2,
             source: InputSource::InteractiveUser,
             user_text: "edit lib and verify".into(),
@@ -6446,6 +7251,16 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn conditional_summary_is_private_across_stream_chunks() {
+        let mut filter = CommitStreamFilter::default();
+        let input = "π before <agd_commit_if_ok>draft</agd_commit_if_ok> after <";
+        let mut visible = String::new();
+        for ch in input.chars() { visible.push_str(&filter.visible(&ch.to_string())); }
+        visible.push_str(&filter.finish());
+        assert_eq!(visible, "π before  after <");
+    }
+
     #[tokio::test]
     async fn commit_if_ok_commits_on_verify_exit_zero_and_loops_on_exit_one() {
         let mut registry = ToolRegistry::new();
@@ -6506,15 +7321,21 @@ mod tests {
             ElisionConfig::default(),
         );
         let mut backend_ok = InMemoryBackend::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let report_ok = engine_ok
             .run_turn(
                 &mut backend_ok,
-                TurnRequest::new("sonnet", "patch lib.rs").with_now_ms(10_000),
+                TurnRequest::new("sonnet", "patch lib.rs").with_now_ms(10_000).with_event_tx(tx),
                 || None,
             )
             .await
             .unwrap();
 
+        let mut visible = String::new();
+        while let Ok(event) = rx.try_recv() {
+            if let StreamEvent::TextDelta { text } = event { visible.push_str(&text); }
+        }
+        assert_eq!(visible, "Patched lib.rs and tests pass.");
         assert_eq!(report_ok.outcome, TurnOutcome::Completed);
         assert_eq!(report_ok.final_text, "Patched lib.rs and tests pass.");
         assert_eq!(report_ok.steps_executed, 2);
@@ -6652,7 +7473,12 @@ mod tests {
                 Arc::new(FnToolExecutor(
                     |_tool: String, args: Value, _ctx: ToolExecutionContext| async move {
                         let path = args["path"].as_str().unwrap_or("");
-                        Ok(RawToolOutput::ok(format!("wrote:{path}")))
+                        if args["fail"] == true {
+                            return Err(EngineError::InvalidConfig("injected write failure".into()));
+                        }
+                        let mut out = RawToolOutput::ok(format!("wrote:{path}"));
+                        out.changed_files.push(path.to_owned());
+                        Ok(out)
                     },
                 )),
             )
@@ -6732,6 +7558,34 @@ mod tests {
         assert_eq!(receipt_seq, 4);
         assert_eq!(tool_log_seq, 4);
         assert_eq!(batch.final_taint, TaintLevel::LocalRepo);
+
+        // The returned batch can fail after an earlier file operation has completed.
+        #[derive(Default)]
+        struct Written(std::sync::Mutex<Vec<String>>);
+        impl TurnObserver for Written {
+            fn worker_result(&self, _: &str, paths: &[String]) {
+                self.0.lock().unwrap().extend_from_slice(paths);
+            }
+        }
+        let written = Written::default();
+        let mut failing_call = calls[2].clone();
+        failing_call.id = "w2".into();
+        failing_call.arguments = json!({ "path": "failed.rs", "fail": true });
+        let result = dispatcher.dispatch_batch_observed(
+            &mut backend,
+            &ShardId::Continuum,
+            &Principal::Continuum,
+            None,
+            TaintLevel::TrustedUser,
+            1_000,
+            &mut receipt_seq,
+            &mut tool_log_seq,
+            &[calls[2].clone(), failing_call],
+            &mut || None,
+            Some(&written),
+        ).await;
+        assert!(result.is_err());
+        assert_eq!(*written.0.lock().unwrap(), ["c.rs"]);
     }
 
     #[tokio::test]
@@ -6849,7 +7703,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subagent_calls_and_tool_calls_are_recorded_with_role_subagent_and_stay_out_of_the_savings_pair() {
+    async fn subagent_calls_count_in_savings_but_require_parent_replay_for_an_estimate() {
         use agd_proto::AgathoWindow;
         let transport = Arc::new(MockTransport::new());
         transport.push_sse_chunks(sse_tool_calls_response(&[("s_rg", "rg", json!({ "query": "resolve" }))]));
@@ -6879,8 +7733,8 @@ mod tests {
         // The tool call shows in the tool figures.
         let rg = rep.quality.tools.iter().find(|t| t.tool == "rg").expect("rg recorded");
         assert_eq!((rg.calls, rg.errors), (1, 0));
-        // Outside the savings pair: excluded, no baseline, no mind calls.
-        assert_eq!((rep.savings.calls, rep.savings.excluded_calls), (0, 2));
+        // Both workers count. A worker-only window has no parent context to replay.
+        assert_eq!((rep.savings.calls, rep.savings.excluded_calls), (2, 0));
         assert!(rep.savings.baseline.is_none());
 
         let calls: Vec<crate::telemetry::agg::CallRecord> = store
@@ -7332,5 +8186,170 @@ mod tests {
         let shown = shown.split(". Send the call again").next().unwrap();
         assert_eq!(shown.chars().count(), 203);
         assert!(shown.ends_with("..."));
+    }
+
+    #[test]
+    fn commit_if_ok_extracts_embedded_tag_and_allows_passing_bash() {
+        let mut blocks = vec![ContentBlock::Text {
+            text: "Running checks.\n<agd_commit_if_ok>Fixed parser and tests pass.</agd_commit_if_ok>\n"
+                .into(),
+        }];
+        let summary = extract_and_strip_commit_if_ok(&mut blocks);
+        assert_eq!(summary.as_deref(), Some("Fixed parser and tests pass."));
+        assert_eq!(
+            blocks,
+            vec![ContentBlock::Text {
+                text: "Running checks.".into(),
+            }]
+        );
+
+        // Standalone passing bash is eligible.
+        assert!(can_commit_if_ok(
+            &[ToolCall {
+                id: "b1".into(),
+                name: "bash".into(),
+                arguments: json!({ "command": "pytest" }),
+                malformed: None,
+                repaired: false,
+            }],
+            &[ToolResult {
+                tool_call_id: "b1".into(),
+                content: "OK".into(),
+                is_error: false,
+                taint: TaintLevel::LocalRepo,
+            }],
+            false,
+            false,
+        ));
+
+        // Edit + passing bash in same batch is eligible.
+        assert!(can_commit_if_ok(
+            &[
+                ToolCall {
+                    id: "e1".into(),
+                    name: "fs_edit_hashline".into(),
+                    arguments: json!({ "path": "src/lib.rs" }),
+                    malformed: None,
+                    repaired: false,
+                },
+                ToolCall {
+                    id: "b2".into(),
+                    name: "bash".into(),
+                    arguments: json!({ "command": "cargo test" }),
+                    malformed: None,
+                    repaired: false,
+                },
+            ],
+            &[
+                ToolResult {
+                    tool_call_id: "e1".into(),
+                    content: "applied".into(),
+                    is_error: false,
+                    taint: TaintLevel::LocalRepo,
+                },
+                ToolResult {
+                    tool_call_id: "b2".into(),
+                    content: "ok".into(),
+                    is_error: false,
+                    taint: TaintLevel::LocalRepo,
+                },
+            ],
+            false,
+            false,
+        ));
+
+        // Failing bash is rejected.
+        assert!(!can_commit_if_ok(
+            &[ToolCall {
+                id: "b3".into(),
+                name: "bash".into(),
+                arguments: json!({ "command": "pytest" }),
+                malformed: None,
+                repaired: false,
+            }],
+            &[ToolResult {
+                tool_call_id: "b3".into(),
+                content: "FAILED".into(),
+                is_error: true,
+                taint: TaintLevel::LocalRepo,
+            }],
+            false,
+            false,
+        ));
+    }
+
+    #[tokio::test]
+    async fn stuck_loop_breaker_warns_at_two_and_stops_at_three_identical_failing_batches() {
+        let mut registry = ToolRegistry::new();
+        registry.register_core_tool(
+            CoreToolSpec::new(
+                ToolDef {
+                    name: "bash".into(),
+                    description: "Mock bash".into(),
+                    input_schema: json!({ "type": "object" }),
+                },
+                ActionCategory::HostShell,
+                Arc::new(FnToolExecutor(
+                    |_tool: String, _args: Value, _ctx: ToolExecutionContext| async move {
+                        Ok(RawToolOutput::err("AssertionError: FAIL"))
+                    },
+                )),
+            ),
+        );
+        let policy_allow = PolicyConfig {
+            rules: vec![agd_core::policy::PolicyRule {
+                principal: "*".into(),
+                tool: "*".into(),
+                target: "*".into(),
+                min_taint: None,
+                categories: None,
+                verdict: agd_core::policy::RuleVerdict::Allow,
+            }],
+            desktop_allowlist: agd_core::policy::DesktopAllowlist::default(),
+        };
+
+        let transport = Arc::new(MockTransport::new());
+        for i in 0..4 {
+            transport.push_sse_chunks(sse_tool_calls_response(&[(
+                &format!("tc_{i}"),
+                "bash",
+                json!({ "command": "pytest" }),
+            )]));
+        }
+        let mut engine = TurnEngine::new(
+            anthropic_router(Arc::clone(&transport)),
+            registry,
+            policy_allow,
+            SecretRedactor::new(&[]),
+            ElisionConfig::default(),
+        );
+        let mut backend = InMemoryBackend::new();
+        let report = engine
+            .run_turn(
+                &mut backend,
+                TurnRequest::new("sonnet", "fix tests").with_now_ms(10_000),
+                || None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(report.outcome, TurnOutcome::BudgetExhausted);
+        assert!(report.final_text.starts_with("Stopped after 3 identical failing tool batches without progress."));
+        let warning = &report.exchange.steps[1].post_tool_notices;
+        let note = warning.iter().find(|line| line.starts_with("Last failure")).unwrap();
+        assert!(note.contains("bash pytest"), "{note}");
+        assert!(note.contains("AssertionError: FAIL"), "{note}");
+        assert!(note.contains("Next:"), "{note}");
+        assert!(report.final_text.ends_with(note));
+        assert_eq!(report.steps_executed, 3);
+        let requests = transport.take_recorded();
+        assert_eq!(requests.len(), 3);
+        assert!(String::from_utf8_lossy(&requests[2].body).contains("Last failure (bash pytest)"));
+        assert!(
+            report.exchange.steps[1]
+                .post_tool_notices
+                .iter()
+                .any(|n| n.contains("[loop_warning:"))
+        );
     }
 }

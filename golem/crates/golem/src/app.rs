@@ -4,7 +4,7 @@
 //! time as an argument), state changes, and a list of [`Action`]s comes out for the session
 //! loop to carry out. The key tables are in [`crate::keymap`]; drawing is in [`crate::view`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use agd_proto::{
@@ -71,6 +71,10 @@ impl Mode {
             Mode::Secret => "SECRET",
             Mode::Confirm => "CONFIRM",
         }
+    }
+
+    pub fn shows_transcript_details(self) -> bool {
+        matches!(self, Mode::Visual | Mode::VisualLine | Mode::VisualBlock)
     }
 
     /// NORMAL or one of the VISUAL modes: a Vim cursor in a window, keys are commands.
@@ -352,11 +356,22 @@ impl Approval {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum NodeReply {
+    #[default]
+    Inactive,
+    Editing,
+    FromOverview,
+    Collapsed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Overlay {
     Help,
     /// Pending approvals and queues, optionally filtered.
     Inspector(Option<String>),
+    Node(Vec<String>),
+    Worker,
     /// One approval's command in full.
     Approval(String),
     /// `:registers`.
@@ -408,13 +423,25 @@ pub struct Pending {
     pub text: String,
 }
 
+#[derive(Debug, Default)]
+struct ThreadComposer {
+    draft: InputBuf,
+    history: Vec<String>,
+    pending: Vec<Pending>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Ambient {
     pub model: Option<String>,
     pub taint: Option<TaintLevel>,
+    pub total_usage: Option<agd_proto::UsageReport>,
     pub kv_pct: f64,
     pub billed_usd: f64,
     pub workers: usize,
+    pub worker_activity: Vec<agd_proto::WorkerActivity>,
+    pub recent_workers: Vec<agd_proto::WorkerActivity>,
+    pub tasks: Vec<agd_proto::TaskActivity>,
+    pub pending_questions: Vec<agd_proto::PendingQuestion>,
     pub queued_follow_ups: usize,
 }
 
@@ -469,10 +496,22 @@ pub struct App {
     /// Capabilities from the daemon's `Welcome`; `None` until known (all commands visible).
     pub capabilities: Option<Vec<String>>,
     pub ambient: Ambient,
+    answered_questions: HashSet<String>,
     pub reconnecting: bool,
     pub notice: Option<String>,
 
     pub transcript: Transcript,
+    /// None selects the thread overview and its new-query composer.
+    pub thread_id: Option<String>,
+    pub(crate) node_focus_ref: Option<agd_proto::ConversationNodeRef>,
+    pub(crate) reply_target: Option<agd_proto::ConversationNodeRef>,
+    pub(crate) focus_main_prompt: bool,
+    pub(crate) node_focus: Option<(usize, Option<crate::transcript::ChildNode>)>,
+    pub(crate) threads: Vec<agd_proto::ConversationThread>,
+    thread_picker_after_load: Option<commands::Choices>,
+    pub(crate) thread_previews: HashMap<String, StreamSnapshotData>,
+    preview_reply_origin: Option<(usize, usize, Option<crate::transcript::ChildNode>)>,
+    thread_composers: HashMap<Option<String>, ThreadComposer>,
     /// The turn state as the daemon reports it.
     pub running: bool,
     pub turn_started: Option<Instant>,
@@ -492,6 +531,7 @@ pub struct App {
     pub mode: Mode,
     /// The window NORMAL and VISUAL keys act in.
     pub focus: Focus,
+    pub(crate) node_reply: NodeReply,
     /// Vim state shared by the windows: registers, last search, dot-repeat.
     pub vim: Vim,
     /// The prompt window's cursor, mode, marks and undo.
@@ -529,6 +569,8 @@ pub struct App {
     prefix: Vec<Key>,
 
     pub overlay: Option<Overlay>,
+    /// Identity of the selected run in the process tray, retained when it finishes.
+    pub(crate) selected_run: Option<String>,
     pub overlay_scroll: usize,
     /// `g` was pressed in an overlay: a second one scrolls to the top.
     overlay_g: bool,
@@ -560,9 +602,20 @@ impl App {
             conn: ConnInfo::default(),
             capabilities: None,
             ambient: Ambient::default(),
+            answered_questions: HashSet::new(),
             reconnecting: false,
             notice: None,
             transcript: Transcript::new(),
+            thread_id: None,
+            node_focus: None,
+            node_focus_ref: None,
+            reply_target: None,
+            focus_main_prompt: false,
+            threads: Vec::new(),
+            thread_picker_after_load: None,
+            thread_composers: HashMap::new(),
+            thread_previews: HashMap::new(),
+            preview_reply_origin: None,
             running: false,
             turn_started: None,
             turn_in: 0,
@@ -575,6 +628,7 @@ impl App {
             approval_guard_until: None,
             mode: Mode::Normal,
             focus: Focus::Transcript,
+            node_reply: NodeReply::Inactive,
             vim: Vim::new(),
             pwin: Window::new(),
             twin: TWin::new(),
@@ -599,6 +653,7 @@ impl App {
             menu_dismissed: false,
             prefix: Vec::new(),
             overlay: None,
+            selected_run: None,
             overlay_scroll: 0,
             overlay_g: false,
             agatho: None,
@@ -647,6 +702,137 @@ impl App {
 
     pub fn history(&self) -> &[String] {
         &self.history
+    }
+
+    pub(crate) fn thread_overview(&self) -> bool {
+        self.has_capability(agd_proto::CAPABILITY_THREADS) && self.thread_id.is_none()
+    }
+
+    pub(crate) fn update_threads(&mut self, threads: Vec<agd_proto::ConversationThread>) {
+        if self.threads != threads {
+            self.threads = threads;
+            if self.thread_overview() {
+                self.show_thread_nodes();
+                self.refresh_picker();
+            }
+        }
+    }
+
+    fn toggle_thread_preview(&mut self, id: String) -> Vec<Action> {
+        self.transcript.selected = self.transcript.thread_slot(&id);
+        self.twin.at_end = false;
+        self.transcript.selected_child = None;
+        self.follow = false;
+        if self.thread_previews.remove(&id).is_some() {
+            self.show_thread_nodes();
+            self.twin.cur.off = 0;
+            Vec::new()
+        } else {
+            vec![Action::User(UserAction::PreviewThread(id))]
+        }
+    }
+
+    pub(crate) fn show_thread_nodes(&mut self) {
+        self.transcript.set_thread_nodes(&self.threads, &self.thread_previews);
+        if let Some(slot) = self.transcript.selected {
+            self.twin.cur.slot = slot;
+        }
+    }
+
+    pub(crate) fn switch_thread(&mut self, id: Option<String>) {
+        self.switch_thread_view(id, true);
+    }
+
+    fn switch_thread_view(&mut self, id: Option<String>, edit: bool) {
+        if self.thread_id == id {
+            return;
+        }
+        self.thread_picker_after_load = None;
+        self.node_focus = id.as_ref().map(|_| (0, None));
+        self.focus_main_prompt = id.is_some();
+        self.node_focus_ref = None;
+        self.reply_target = None;
+        let previous = std::mem::replace(&mut self.thread_id, id);
+        let composer = ThreadComposer {
+            draft: std::mem::take(&mut self.input),
+            history: std::mem::take(&mut self.history),
+            pending: std::mem::take(&mut self.pending),
+        };
+        if !composer.draft.is_empty()
+            || !composer.history.is_empty()
+            || !composer.pending.is_empty()
+        {
+            self.thread_composers.insert(previous, composer);
+        }
+        let restored = self
+            .thread_composers
+            .remove(&self.thread_id)
+            .unwrap_or_default();
+        self.input = restored.draft;
+        self.history = restored.history;
+        self.pending = restored.pending;
+        self.input_changed();
+        self.pwin = Window::new();
+        self.twin.reset();
+        self.vim.cancel_pending();
+        self.search = None;
+        self.follow = true;
+        self.selected_run = None;
+        self.armed = None;
+        self.armed_before = None;
+        self.ambient.tasks.clear();
+        self.ambient.worker_activity.clear();
+        self.ambient.recent_workers.clear();
+        self.ambient.pending_questions.clear();
+        self.answered_questions.clear();
+        self.ambient.queued_follow_ups = 0;
+        self.ambient.workers = 0;
+        self.approvals.retain(|a| a.guard);
+        self.approval_meta.clear();
+        self.set_running(false, self.now);
+        self.transcript = Transcript::new();
+        if self.thread_overview() {
+            self.show_thread_nodes();
+        }
+        self.mode = Mode::Normal;
+        if edit {
+            self.focus = Focus::Prompt;
+            self.node_reply = if self.thread_id.is_some() { NodeReply::Editing } else { NodeReply::Inactive };
+            self.begin_thread_input();
+        } else {
+            self.focus = Focus::Transcript;
+            self.node_reply = NodeReply::Collapsed;
+        }
+    }
+
+    fn show_questions(&mut self, select_one: bool) -> Vec<Action> {
+        self.selected_run = None;
+        if self.thread_overview() {
+            self.open_picker(commands::PickerSpec {
+                command: "Questions".into(),
+                choices: commands::Choices::ThreadsWithQuestions,
+            });
+            return Vec::new();
+        }
+        if select_one && self.ambient.pending_questions.len() == 1 {
+            self.apply_effect(commands::UiEffect::ComposeAnswer(self.ambient.pending_questions[0].id.clone()));
+            return Vec::new();
+        }
+        self.run_command_line("/answer")
+    }
+
+    fn show_workers(&mut self) {
+        if self.thread_overview() {
+            self.open_picker(commands::PickerSpec {
+                command: "Workers".into(),
+                choices: commands::Choices::RunningThreads,
+            });
+        } else if self.selected_run.is_none() {
+            self.select_worker(0);
+            if self.selected_run.is_none() {
+                self.flash("No workers in this thread");
+            }
+        }
     }
 
     pub fn current_approval(&self) -> Option<&Approval> {
@@ -766,7 +952,7 @@ impl App {
             0 => {}
             1 => self.flash(lines.into_iter().next().unwrap_or_default()),
             _ => {
-                self.transcript.push_local(lines);
+                self.transcript.push_to(crate::transcript::Item::Local(lines), self.node_focus.as_ref());
                 self.follow = true;
             }
         }
@@ -774,7 +960,11 @@ impl App {
 
     /// A notice that stays in the transcript (connection changes, tools attached).
     pub fn note(&mut self, kind: NoticeKind, text: impl Into<String>) {
-        self.transcript.push_note(kind, text);
+        if self.thread_overview() {
+            if kind == NoticeKind::Error { self.flash_error(text); } else { self.flash(text); }
+        } else {
+            self.transcript.push_to(crate::transcript::Item::Note { kind, text: text.into() }, self.node_focus.as_ref());
+        }
     }
 
     /// Apply the local effect of a slash command.
@@ -782,8 +972,14 @@ impl App {
         use commands::UiEffect;
         match effect {
             UiEffect::Nothing => {}
+            UiEffect::ComposeAnswer(id) => {
+                self.reveal_question(&id);
+                self.mode = Mode::Command;
+                self.cmdline.set(&format!("answer {id} "));
+                self.menu_dismissed = true;
+            }
             UiEffect::Lines(lines) => {
-                self.transcript.push_local(lines);
+                self.transcript.push_to(crate::transcript::Item::Local(lines), self.node_focus.as_ref());
                 self.follow = true;
             }
             UiEffect::ToggleInspector => {
@@ -984,6 +1180,29 @@ impl App {
         }
     }
 
+    fn resolve_focused_node(&mut self, snapshot: bool) {
+        if self.node_focus.is_none() { return; }
+        if self.focus_main_prompt {
+            if let Some(slot) = self.transcript.entries.iter().position(|e| matches!(e.item,
+                crate::transcript::Item::Daemon(agd_proto::TranscriptItem::User { .. }))) {
+                self.node_focus = Some((slot, None));
+                self.node_focus_ref = self.transcript.node_ref(slot, None);
+                self.focus_main_prompt = false;
+            }
+        } else if let Some(reference) = &self.node_focus_ref {
+            if let Some(node) = self.transcript.resolve_node_ref(reference) {
+                self.node_focus = Some(node);
+            } else if snapshot && !self.transcript.entries.is_empty() {
+                self.node_focus = None;
+                self.node_focus_ref = None;
+                self.reply_target = None;
+                self.flash("This node is outside the available history");
+            }
+        } else if let Some((slot, child)) = &self.node_focus {
+            self.node_focus_ref = self.transcript.node_ref(*slot, child.as_ref());
+        }
+    }
+
     /// Replace the transcript and status with a snapshot's (keeping what is being typed).
     pub fn load_snapshot(&mut self, snap: &StreamSnapshotData, now: Instant) {
         self.now = now;
@@ -998,10 +1217,42 @@ impl App {
                 snap.partial_reasoning.as_deref(),
             );
         }
+        self.transcript.sync_activity(&snap.status.worker_activity, &snap.status.recent_workers, &snap.status.tasks);
+        self.resolve_focused_node(true);
         self.search = None;
         self.follow = true;
         self.twin.reset();
         self.apply_status(&snap.status, now);
+        match self.thread_picker_after_load.take() {
+            Some(commands::Choices::ThreadsWithQuestions) => { self.show_questions(true); }
+            Some(commands::Choices::RunningThreads) => self.show_workers(),
+            _ => {
+                if self.mode == Mode::Command
+                    && let Some(id) = self.cmdline.text().strip_prefix("answer ")
+                        .and_then(|line| line.split_whitespace().next()).map(str::to_owned)
+                {
+                    self.reveal_question(&id);
+                }
+            }
+        }
+        if self.thread_id.is_some() {
+            // Repeat subscriptions hydrate delivered messages. Keep only the newest local
+            // queue entries that the daemon still reports as waiting.
+            let mut steers = snap.status.queued_steers;
+            let mut followups = snap.status.queued_follow_ups;
+            self.pending.reverse();
+            self.pending.retain(|entry| {
+                let remaining = match entry.kind {
+                    PendingKind::Steer => &mut steers,
+                    PendingKind::FollowUp => &mut followups,
+                    PendingKind::Start => return false,
+                };
+                if *remaining == 0 { return false; }
+                *remaining -= 1;
+                true
+            });
+            self.pending.reverse();
+        }
         // A rebuilt view starts at its end in the transcript window; the approval box takes the
         // keyboard when NORMAL mode is entered with one pending. Typing is not disturbed.
         if self.mode == Mode::Normal && !self.vim.has_pending() {
@@ -1013,14 +1264,57 @@ impl App {
         }
     }
 
+    pub(crate) fn composer_question(&self) -> Option<&agd_proto::PendingQuestion> {
+        if self.thread_overview() {
+            return None;
+        }
+        let (slot, child) = self.transcript.resolve_node_ref(self.reply_target.as_ref()?)?;
+        let mut questions = self.transcript.questions_for_node(slot, child.as_ref());
+        let question = questions.next()?;
+        questions.next().is_none().then_some(question)
+    }
+
+    pub(crate) fn dismiss_question(&mut self, id: String) {
+        self.ambient.pending_questions.retain(|q| q.id != id);
+        self.transcript.sync_questions(&self.ambient.pending_questions);
+        if let Some(thread_id) = &self.thread_id {
+            if let Some(thread) = self.threads.iter_mut().find(|t| &t.id == thread_id) {
+                thread.pending_question_count = self.ambient.pending_questions.len();
+            }
+            if let Some(snapshot) = self.thread_previews.get_mut(thread_id) {
+                snapshot.status.pending_questions.retain(|q| q.id != id);
+            }
+        }
+        self.answered_questions.insert(id);
+        self.refresh_picker();
+    }
+
     pub fn apply_status(&mut self, status: &DaemonStatusSnapshot, now: Instant) {
         self.now = now;
         self.set_running(!status.continuum_idle, now);
         self.ambient.model = Some(status.active_model.clone());
         self.ambient.taint = Some(status.effective_taint);
+        self.ambient.total_usage = Some(status.total_usage);
         self.ambient.kv_pct = status.kv_cache_hit_pct;
         self.ambient.billed_usd = status.total_billed_usd;
+        // Events buffered before the answer acknowledgement may still list the question.
+        self.answered_questions.retain(|id| status.pending_questions.iter().any(|q| &q.id == id));
+        self.ambient.pending_questions.clone_from(&status.pending_questions);
+        self.ambient.pending_questions.retain(|q| !self.answered_questions.contains(&q.id));
         self.ambient.workers = status.active_workers;
+        if self.ambient.worker_activity != status.worker_activity || self.ambient.recent_workers != status.recent_workers || self.ambient.tasks != status.tasks {
+            self.transcript.sync_activity(&status.worker_activity, &status.recent_workers, &status.tasks);
+            self.ambient.tasks.clone_from(&status.tasks);
+        }
+        self.transcript.sync_questions(&self.ambient.pending_questions);
+        self.ambient.worker_activity.clone_from(&status.worker_activity);
+        self.ambient.recent_workers.clone_from(&status.recent_workers);
+        if self.selected_run.is_some() && self.selected_worker().is_none() {
+            if self.overlay == Some(Overlay::Worker) {
+                self.close_overlay();
+            }
+            self.select_worker(0);
+        }
         self.ambient.queued_follow_ups = status.queued_follow_ups;
         self.approval_meta = status
             .pending_approvals
@@ -1057,20 +1351,16 @@ impl App {
         }
     }
 
-    fn reconcile_user(&mut self, text: &str) {
-        // The daemon may have redacted the text, so fall back to the oldest start/follow-up.
-        let pos = self
-            .pending
-            .iter()
-            .position(|p| p.kind != PendingKind::Steer && p.text == text)
-            .or_else(|| {
-                self.pending
-                    .iter()
-                    .position(|p| p.kind != PendingKind::Steer)
-            });
-        if let Some(i) = pos {
-            self.pending.remove(i);
-        }
+    fn reconcile_user(&mut self, text: &str, mode: agd_proto::SubmitQueueMode) {
+        let eligible = |p: &Pending| match mode {
+            agd_proto::SubmitQueueMode::Steer => p.kind == PendingKind::Steer,
+            agd_proto::SubmitQueueMode::FollowUp => p.kind == PendingKind::FollowUp,
+            agd_proto::SubmitQueueMode::StartOrSteer => p.kind != PendingKind::Steer,
+        };
+        // Redaction can change the echoed text. In that case settle the oldest matching delivery.
+        let pos = self.pending.iter().position(|p| eligible(p) && p.text == text)
+            .or_else(|| self.pending.iter().position(eligible));
+        if let Some(i) = pos { self.pending.remove(i); }
     }
 
     /// Apply one event from the daemon (already past the `last_seen` check).
@@ -1090,6 +1380,8 @@ impl App {
                     let p = self.pending.remove(i);
                     self.transcript.push(crate::transcript::Item::Daemon(
                         agd_proto::TranscriptItem::User {
+                            node_id: None,
+                            reply_to: None,
                             text: p.text,
                             source: "user".into(),
                             queue_mode: SubmitQueueMode::StartOrSteer,
@@ -1098,9 +1390,9 @@ impl App {
                     ));
                 }
             }
-            TurnEventKind::UserMessage { text, source, .. } => {
+            TurnEventKind::UserMessage { text, source, queue_mode, .. } => {
                 if source == "user" || source == "tui" {
-                    self.reconcile_user(text);
+                    self.reconcile_user(text, *queue_mode);
                 }
                 if !self.running {
                     self.set_running(true, now);
@@ -1118,8 +1410,10 @@ impl App {
                 self.turn_in += usage.total_prompt_tokens();
                 self.turn_out += usage.output_tokens;
             }
-            TurnEventKind::TurnFinished { .. } => {
-                self.pending.retain(|p| p.kind == PendingKind::FollowUp);
+            TurnEventKind::TurnFinished { outcome } => {
+                if *outcome != agd_proto::TurnOutcome::CancelledBySteer {
+                    self.pending.retain(|p| p.kind == PendingKind::FollowUp);
+                }
                 self.set_running(false, now);
             }
             TurnEventKind::StatusChanged { status } => self.apply_status(status, now),
@@ -1133,8 +1427,18 @@ impl App {
             _ => {}
         }
         let before = self.transcript.entries.len();
-        if self.transcript.apply_event(ev) && self.follow {
-            let _ = before;
+        let dropped = self.transcript.dropped;
+        self.transcript.apply_event(ev);
+        if self.transcript.dropped != dropped || (self.node_focus_ref.is_none() && self.transcript.entries.len() != before) {
+            self.resolve_focused_node(false);
+        }
+        if matches!(ev.kind, TurnEventKind::ToolCallStarted { .. }) {
+            self.transcript.sync_activity(&self.ambient.worker_activity, &self.ambient.recent_workers, &self.ambient.tasks);
+        }
+        if !self.ambient.pending_questions.is_empty()
+            && matches!(ev.kind, TurnEventKind::ToolCallStarted { .. } | TurnEventKind::ToolCallFinished { .. })
+        {
+            self.transcript.sync_questions(&self.ambient.pending_questions);
         }
     }
 
@@ -1188,6 +1492,9 @@ impl App {
             }
             return Vec::new();
         }
+        if self.selected_run.is_some() {
+            return Vec::new();
+        }
         if let Some(buf) = self.perm.as_mut().and_then(|p| p.field.as_mut())
             && self.overlay == Some(Overlay::Permissions)
         {
@@ -1210,6 +1517,14 @@ impl App {
             _ => {}
         }
         Vec::new()
+    }
+
+    pub(crate) fn reply_gutter(&self) -> u16 {
+        if self.thread_id.is_some() && self.secret.is_none() && self.confirm.is_none() && self.geom.width >= 6 { 2 } else { 0 }
+    }
+
+    pub(crate) fn transcript_width(&self) -> usize {
+        self.geom.width.saturating_sub(usize::from(self.reply_gutter())).max(1)
     }
 
     pub fn on_resize(&mut self, width: usize, height: usize) {
@@ -1238,6 +1553,34 @@ impl App {
             // A confirmation prompt is outside Vim too: only the keys typed here advance it.
             return self.confirm_key(key, ev);
         }
+        if key.mods == KeyModifiers::ALT && self.has_capability(agd_proto::CAPABILITY_THREADS)
+            && matches!(key.code, KeyCode::Char('1' | '2' | '3'))
+            && self.overlay.is_none() && !matches!(self.mode, Mode::Search | Mode::Command)
+        {
+            self.close_picker();
+            match key.code {
+                KeyCode::Char('1') => {
+                    self.selected_run = None;
+                    if self.thread_id.is_some() {
+                        self.return_to_thread_list();
+                    } else if self.mode.is_typing() {
+                        return self.leave_insert(true);
+                    }
+                }
+                KeyCode::Char('2') => return self.show_questions(false),
+                KeyCode::Char('3') => self.show_workers(),
+                _ => {}
+            }
+            return Vec::new();
+        }
+        if key.code == KeyCode::F(2)
+            && self.picker.is_none()
+            && self.overlay.is_none()
+            && (!self.ambient.pending_questions.is_empty() || self.thread_overview())
+            && !matches!(self.mode, Mode::Command | Mode::Search)
+        {
+            return self.show_questions(true);
+        }
         if key.code == KeyCode::Char('z') && key.mods == KeyModifiers::CONTROL {
             return vec![Action::Suspend];
         }
@@ -1246,6 +1589,37 @@ impl App {
         }
         if self.overlay.is_some() {
             return self.overlay_key(key);
+        }
+        if self.thread_id.is_some() && self.mode.is_typing() && key.mods.is_empty()
+            && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+        {
+            let page = self.geom.view_h.saturating_sub(2).max(1) as isize;
+            self.scroll_by(if key.code == KeyCode::PageUp { -page } else { page });
+            return Vec::new();
+        }
+        if key == Key::new(KeyCode::F(3)) && !matches!(self.mode, Mode::Command | Mode::Search) {
+            if self.selected_run.take().is_none() {
+                self.show_workers();
+            }
+            return Vec::new();
+        }
+        if self.selected_run.is_some() {
+            let index = self.selected_worker().map_or(0, |(index, _)| index);
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => self.selected_run = None,
+                KeyCode::Enter => {
+                    self.overlay = Some(Overlay::Worker);
+                    self.overlay_scroll = 0;
+                }
+                KeyCode::Up | KeyCode::Char('k') => self.select_worker(index.saturating_sub(1)),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if self.workers().nth(index + 1).is_some() {
+                        self.select_worker(index + 1);
+                    }
+                }
+                _ => {}
+            }
+            return Vec::new();
         }
         if self.reg_pending {
             self.reg_pending = false;
@@ -1291,6 +1665,24 @@ impl App {
     }
 
     // ---- overlays
+
+    pub(crate) fn workers(&self) -> impl Iterator<Item = &agd_proto::WorkerActivity> {
+        self.ambient.worker_activity.iter().chain(self.ambient.recent_workers.iter().rev())
+    }
+
+    fn run_key(worker: &agd_proto::WorkerActivity) -> &str {
+        if worker.run_id.is_empty() { &worker.id } else { &worker.run_id }
+    }
+
+    fn select_worker(&mut self, index: usize) {
+        let run = self.workers().nth(index).map(|w| Self::run_key(w).to_owned());
+        self.selected_run = run;
+    }
+
+    pub(crate) fn selected_worker(&self) -> Option<(usize, &agd_proto::WorkerActivity)> {
+        let run = self.selected_run.as_deref()?;
+        self.workers().enumerate().find(|(_, w)| Self::run_key(w) == run)
+    }
 
     fn close_overlay(&mut self) {
         self.perm = None;
@@ -1795,6 +2187,10 @@ impl App {
     // ---- INSERT
 
     fn insert_key(&mut self, key: Key, ev: KeyEvent, armed: bool) -> Vec<Action> {
+        if key.code == KeyCode::Esc && matches!(self.node_reply, NodeReply::Editing | NodeReply::FromOverview) {
+            self.menu_dismissed = true;
+            return self.leave_insert(true);
+        }
         if self.menu_open()
             && let Lookup::Act(act) = keymap::lookup(Scope::Menu, &[key])
         {
@@ -1837,7 +2233,7 @@ impl App {
                 if self.menu_open() {
                     self.menu_dismissed = true;
                 } else {
-                    return self.leave_insert();
+                    return self.leave_insert(true);
                 }
             }
             Act::InsertRegister => self.reg_pending = true,
@@ -2034,9 +2430,29 @@ impl App {
             .unwrap_or_default()
     }
 
-    fn send_prompt(&mut self, text: String, queue: bool) -> Vec<Action> {
+    pub(crate) fn reply_sent(&mut self) {
+        if self.mode.is_typing() {
+            self.leave_insert(false);
+        }
+        self.reply_target = None;
+        self.follow_reply();
+    }
+
+    pub(crate) fn follow_reply(&mut self) {
         self.follow = true;
-        if queue {
+        self.twin.at_end = true;
+        self.transcript.selected_child = None;
+    }
+
+    fn send_prompt(&mut self, text: String, queue: bool) -> Vec<Action> {
+        self.follow_reply();
+        if self.thread_overview() {
+            return vec![Action::User(UserAction::NewThread(text))];
+        }
+        if !queue && let Some(question) = self.composer_question() {
+            return vec![Action::User(UserAction::AnswerQuestion { id: question.id.clone(), answer: text })];
+        }
+        if queue || (self.running && self.thread_id.is_some() && self.reply_target.is_none()) {
             self.pending.push(Pending {
                 kind: PendingKind::FollowUp,
                 text: text.clone(),
@@ -2168,6 +2584,14 @@ impl App {
                 let Some(choice) = p.selected_choice() else {
                     return Vec::new();
                 };
+                if matches!(p.choices, commands::Choices::ThreadsWithQuestions | commands::Choices::RunningThreads) {
+                    let choices = p.choices;
+                    let id = choice.value.clone();
+                    self.close_picker();
+                    self.switch_thread_view(Some(id), false);
+                    self.thread_picker_after_load = Some(choices);
+                    return Vec::new();
+                }
                 let line = format!("{} {}", p.command, choice.value);
                 self.close_picker();
                 // Exactly what typing the command with this value would do (for an approval

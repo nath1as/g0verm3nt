@@ -159,10 +159,15 @@ pub trait TurnObserver: Send + Sync {
     fn call_planned(&self, _e: &CallPlan<'_>) {}
     fn assistant_message(&self, _e: &AssistantMessage) {}
     fn tool_finished(&self, _e: &ToolEvent) {}
+    /// Redacted detail for the in-memory worker inspector, separate from persisted metrics.
+    fn worker_run_id(&self) -> Option<String> { None }
+    fn worker_command(&self, _command: Option<&str>) {}
+    fn worker_result(&self, _finding: &str, _changed_files: &[String]) {}
+    fn worker_finished(&self, _outcome: &str, _result: &str) {}
     fn overflow_recovered(&self) {}
     /// The observer for a subagent loop run under this one (its calls and tool calls are
     /// recorded with role `subagent`), or `None` to leave subagents unobserved.
-    fn for_subagent(&self) -> Option<std::sync::Arc<dyn TurnObserver>> {
+    fn for_subagent(&self, _id: &str, _role: &str, _task: &str, _origin: Option<&str>) -> Option<std::sync::Arc<dyn TurnObserver>> {
         None
     }
 }

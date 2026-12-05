@@ -74,7 +74,7 @@ fn fmt_ms(ms: u64) -> String {
     }
 }
 
-fn fmt_usd(v: f64) -> String {
+pub(crate) fn fmt_usd(v: f64) -> String {
     if v != 0.0 && v.abs() < 0.0001 {
         format!("${v:.6}")
     } else {
@@ -400,7 +400,7 @@ fn savings_block(r: &AgathoReport, w: usize, theme: &Theme) -> Vec<Line<'static>
     let mut basis = format!("  based on {}", plural(s.calls, "call", "calls"));
     if s.small_sample {
         basis.push_str(&format!(
-            "; fewer than {MIN_CONFIDENT_CALLS}, treat as indicative"
+            "; fewer than {MIN_CONFIDENT_CALLS} replayed parent calls, treat as indicative"
         ));
     }
     let basis_style = if s.small_sample {

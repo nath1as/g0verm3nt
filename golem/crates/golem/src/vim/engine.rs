@@ -847,6 +847,18 @@ impl Vim {
         !self.pending.is_empty() || self.await_search.is_some()
     }
 
+    /// Consume a bare count for a host navigation key. Operators and key prefixes stay pending.
+    pub(crate) fn take_navigation_count(&mut self) -> Option<usize> {
+        if self.await_search.is_some() {
+            return None;
+        }
+        let count = self.pending.iter().try_fold(0, |n: usize, k| {
+            digit(k).map(|d| (n * 10 + d).min(MAX_COUNT))
+        })?;
+        self.pending.clear();
+        Some(count.max(1))
+    }
+
     pub fn cancel_pending(&mut self) {
         self.pending.clear();
         self.await_search = None;

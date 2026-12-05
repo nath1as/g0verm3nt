@@ -773,6 +773,7 @@ mod tests {
             clean_requested: false,
             tier2_exchanges: vec![
                 StreamExchange {
+                    node: None,
                     seq: 1,
                     source: InputSource::InteractiveUser,
                     user_text: "First question".into(),
@@ -791,6 +792,7 @@ mod tests {
                     timestamp_ms: 90_000,
                 },
                 StreamExchange {
+                    node: None,
                     seq: 2,
                     source: InputSource::InteractiveUser,
                     user_text: "Second question".into(),
@@ -958,6 +960,7 @@ mod tests {
             focus_switched: false,
             clean_requested: false,
             tier2_exchanges: vec![StreamExchange {
+                node: None,
                 seq: 1,
                 source: InputSource::InteractiveUser,
                 user_text: "read src/lib.rs".into(),

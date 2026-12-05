@@ -44,7 +44,7 @@ Numbers and names only. **No prompt text, reply text, file content, path or comm
 
 ## 3. The shadow baseline (estimated)
 
-For every real call the daemon also advances a simulated **ordinary harness** doing the same work, and prices it. It reuses the linear-transcript model and `PrefixCacheSimulator` from `bench.rs`, fed with the real session instead of a synthetic one.
+For every replayable parent call the daemon also advances a simulated **ordinary harness** doing the same work, and prices it. It reuses the linear-transcript model and `PrefixCacheSimulator` from `bench.rs`, fed with the real session instead of a synthetic one.
 
 The simulated harness:
 - sends the full tool list and system text on every call;
@@ -57,10 +57,14 @@ The simulated harness:
 Token counts for the baseline come from its characters and the calibration ratio. Two baselines are kept: `linear_cached` (the fair comparison, and the one the headline uses) and `linear_uncached` (an upper bound, shown small).
 
 ```text
-estimated savings = 1 − actual billed cost ÷ linear_cached cost      (same for tokens)
+actual = replayed parent usage + measured worker usage + routing and side calls
+comparison = linear_cached parent replay + measured worker usage
+estimated savings = 1 − actual ÷ comparison     (computed for cost and prompt tokens)
 ```
 
-Shown always with: the window, the number of calls and turns behind it, the list of assumptions above, and a warning when there are fewer than 50 calls. A consistency test ties this code to the benchmark: feeding a benchmark scenario through the live recorder must give the benchmark's own linear numbers.
+Workers are held at their measured usage in both totals. Measuring the effect of delegation itself requires running the same tasks directly and with workers.
+
+Shown always with: the window, the number of calls and turns behind it, the list of assumptions above, and a warning when there are fewer than 50 replayed parent calls. A consistency test ties this code to the benchmark: feeding a benchmark scenario through the live recorder must give the benchmark's own linear numbers.
 
 What the estimate cannot tell us: whether an ordinary harness would have taken the same steps. It prices the same steps under a different context policy. That is why section 6 exists.
 

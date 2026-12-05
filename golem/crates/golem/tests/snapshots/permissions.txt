@@ -24,7 +24,7 @@
   │                                                                                              │
   │                                                                                              │
   │                                                                                              │
-  │                                                                                              │
-  │                                                                                              │
   ╰ m mode · a add · e edit · dd delete · u undo · l log · j/k select · q close ─────────────────╯
+ Total tokens  10k in · 250 out · $0.0011 metered · 63% cached
+ NORMAL   syn:small:text  ~/Code/proj                                                       ● local
  j/k move · w/b words · v visual · y yank · / search · : command · i insert · g? help

@@ -226,7 +226,7 @@ pub fn render_agatho(r: &AgathoReport) -> String {
     }
     out.push_str(&format!("  based on {} call(s)", s.calls));
     if s.small_sample {
-        out.push_str("; fewer than 50, treat as indicative");
+        out.push_str("; fewer than 50 replayed parent calls, treat as indicative");
     }
     out.push('\n');
     if !s.assumptions.is_empty() {

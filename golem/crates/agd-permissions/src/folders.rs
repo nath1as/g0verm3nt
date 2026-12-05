@@ -296,7 +296,7 @@ pub fn render_opened(
     sorted.sort_by(|a, b| a.path.cmp(&b.path));
     sorted.dedup_by(|a, b| a.path == b.path);
     let mut out = format!(
-        "[folders]\nCommands see only these folders (workspace first); open another with folder_open:\n- {} (workspace)",
+        "[folders]\nOpened folders (workspace first); open another with folder_open:\n- {} (workspace)",
         short(workspace)
     );
     for f in sorted.into_iter().take(max) {

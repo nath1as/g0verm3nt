@@ -5,18 +5,18 @@
 //! [`ApprovalBroker`], built-in + deferred MCP/desktop tools, lock-free `agd infer --no-hooks`,
 //! and unified Unix-socket IPC control.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agd_aex::{AexBackend, StoreControl};
 use agd_core::backend::ContinuumBackend;
 use agd_core::decider::{
-    DeciderInput, ModelTierChoice, RouteQuestion, RoutingDecision, extract_workspace_file_candidates,
-    select_epoch_bank0_tools,
+    DeciderInput, ExecutionStrategy, ModelTierChoice, RouteQuestion, RoutingDecision,
+    extract_workspace_file_candidates, select_epoch_bank0_tools,
 };
 use crate::apperception::{Apperception, DecisionId, RecordStore, RouterModelResponder};
 use agd_core::edit::{DriftKind, FileFingerprint, TurnDiffTracker};
@@ -29,7 +29,7 @@ use agd_core::policy::{
 use agd_core::resolve::{PromptPlan, RebaseTrigger, SystemBlock};
 use agd_core::schema::{
     ActionReceipt, AttentionLane, ContentBlock, CoreError, InputSource, MessageRole, ModelId, Prop,
-    ReceiptStatus, ShardId, StreamExchange, TaintLevel, TurnOutcome, keys,
+    ProviderId, ReceiptStatus, ShardId, StreamExchange, TaintLevel, TurnOutcome, keys,
 };
 use agd_core::wire::WireMessage;
 use agd_providers::router::CallerRole;
@@ -43,8 +43,9 @@ use crate::providers::{ProviderFailure, ProviderManager, VaultUnavailable};
 use crate::vault::{FileVault, VAULT_FILE, Vault, VaultCipherKey};
 use crate::desktop::DesktopController;
 use crate::engine::{
-    ApprovalDecision, ApprovalHandler, EngineError, SharedBackend, ToolRegistry, TurnEngine,
-    TurnEngineConfig, TurnRequest,
+    AgentRole, ApprovalDecision, ApprovalHandler, EngineError, ObserverSlot, SharedBackend,
+    SubagentBudget, SubagentSpec, ToolRegistry, TurnEngine, TurnEngineConfig, TurnRequest,
+    spawn_subagent,
 };
 use crate::hooks::{
     HookContext, HookError, HookRunner, HooksConfig, JsonlExchangeMirror, can_fire_stop,
@@ -55,7 +56,8 @@ use crate::ipc::{
     IpcRequest, IpcResponse, IpcServerConfig, IpcShardSummary, StreamSnapshotData,
     SubmitQueueMode, TurnEventKind, UnixIpcServer,
 };
-use agd_proto::{MAX_TRANSCRIPT_ITEMS, NoticeKind, ToolStatus, TranscriptItem, UsageReport};
+use crate::node_reply::NodeInput;
+use agd_proto::{ConversationNodeRef, MAX_TRANSCRIPT_ITEMS, NoticeKind, ToolStatus, TranscriptItem, UsageReport};
 use crate::m5::{ConsolidationConfig, M5ToolSuite, consolidate_on_sleep};
 use crate::mcp::{McpClient, McpConfig, discover_and_verify_any};
 use crate::orchestration_tools::OrchestrationToolSuite;
@@ -74,6 +76,22 @@ use crate::tools::BuiltInToolSuite;
 const DEFAULT_EVENT_RING_CAPACITY: usize = 512;
 const DEFAULT_MAX_COMMITTED_LINES: usize = 1000;
 const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 300;
+const ESCALATION_STEERING_NOTE: &str =
+    "[escalated from fast tier after tool/edit errors; resolve cleanly]";
+const DEFAULT_CORE_INSTRUCTIONS: &str = "\
+Operational rules:
+- When issuing tool calls, emit tool calls only with zero prose or narration.
+- Batch independent read and search tool calls into a single step.
+- Use `fs_edit_hashline` for targeted edits in existing files, or `fs_write` for new or small (<80-line) files.
+- Keep final replies terse and direct unless the user asks for detail.";
+const HARNESS_PROTOCOL_INSTRUCTIONS: &str = "\
+Harness protocol:
+- Batch independent reads/searches in one step; emit no narration on tool-call steps (only optional `<agd_commit_if_ok>` below).
+- Pass `verify_cmd` on your final `fs_edit_hashline`/`fs_write` to apply and verify in one step.
+- On your final verification call (`verify_cmd` or `bash` test), append `<agd_commit_if_ok>short summary</agd_commit_if_ok>` as the assistant text so the turn finishes immediately on exit 0 (ignored if it fails).";
+const INTERACTIVE_CLARIFICATION: &str = "\
+Use task_update for named tasks that span several steps or turns. Create a parent task before its subtasks and set parent_id on each new subtask. Reuse each task ID and mark it completed with the observed result once its work and subtasks are done. Answer simple questions directly.
+When a required capability is missing or a decision changes the deliverable, briefly check available evidence and the user's prior instructions. Resolve worker questions_for_parent from known facts when possible. Post each unresolved decision using ask_user with enough context to answer it later. The pending box delivers it. Continue every independent part of the task immediately. Defer only work that depends on the answer. If only blocked work remains, finish the turn without polling or repeating the question in chat. Apply later answers to the affected task and pass them to workers as needed.";
 /// How often a local daemon looks at the secrets file for changed provider keys.
 const SECRETS_FILE_POLL: Duration = Duration::from_secs(2);
 const MCP_PINS_FILE: &str = "mcp_pins.json";
@@ -101,6 +119,9 @@ pub enum DaemonError {
     Permissions(String),
 }
 
+pub(crate) use crate::ipc::ThreadEndpoint;
+use crate::threads::ThreadDirectory;
+
 pub type Result<T> = std::result::Result<T, DaemonError>;
 
 fn now_epoch_ms() -> u64 {
@@ -120,6 +141,10 @@ fn sibling_lock_path(socket_path: &Path) -> PathBuf {
 /// Startup configuration for [`DaemonHost`].
 #[derive(Clone)]
 pub struct DaemonHostConfig {
+    pub(crate) managed_thread: bool,
+    pub(crate) managed_remote_effector: Option<Arc<RemoteEffector>>,
+    pub(crate) managed_secret_index: Option<crate::secret_index::SentIndex>,
+    pub(crate) managed_status: Option<crate::threads::StatusUpdate>,
     pub socket_path: PathBuf,
     pub lock_path: PathBuf,
     pub store_dir: PathBuf,
@@ -206,6 +231,10 @@ impl DaemonHostConfig {
         let lock_path = sibling_lock_path(&socket_path);
         let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self {
+            managed_thread: false,
+            managed_remote_effector: None,
+            managed_secret_index: None,
+            managed_status: None,
             socket_path,
             lock_path,
             store_dir,
@@ -539,8 +568,54 @@ pub fn default_daemon_policy(bwrap_available: bool) -> PolicyConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+/// The local daemon shares a conversation. Each launch directory has its own file tools,
+/// permissions and read cache. A queued prompt holds the root until its turn finishes.
+#[derive(Clone)]
+struct LocalWorkspace {
+    builtin: BuiltInToolSuite<AexBackend>,
+    guard: Arc<GuardedEffector>,
+    runner: Arc<SandboxedRunner>,
+}
+
+struct LocalWorkspaces {
+    default: LocalWorkspace,
+    dirs: agd_permissions::Dirs,
+    broker: Arc<ApprovalBroker>,
+    others: Mutex<HashMap<PathBuf, LocalWorkspace>>,
+}
+
+impl LocalWorkspaces {
+    fn get(&self, root: &Path) -> Result<LocalWorkspace> {
+        let host = self.default.guard.shared_host();
+        if root == Path::new(&host.info().workspace_root) {
+            return Ok(self.default.clone());
+        }
+        let mut others = self.others.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(workspace) = others.get(root) {
+            return Ok(workspace.clone());
+        }
+        let host = Arc::new(
+            agd_effector::Host::with_capabilities(root, host.info().sandbox.clone())
+                .with_host_id(host.info().host_id.clone()),
+        );
+        let guard = Arc::new(
+            GuardedEffector::open(host.clone(), self.dirs.clone(), self.broker.clone())
+                .map_err(|e| DaemonError::Permissions(e.to_string()))?,
+        );
+        let workspace = LocalWorkspace {
+            builtin: self.default.builtin.in_workspace(root, guard.clone()),
+            runner: Arc::new(SandboxedRunner::from_host(host)),
+            guard,
+        };
+        others.insert(root.to_owned(), workspace.clone());
+        Ok(workspace)
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct QueuedTurn {
+    node_input: Option<NodeInput>,
+    workspace: Option<PathBuf>,
     source: InputSource,
     queue_mode: SubmitQueueMode,
     user_text: String,
@@ -549,12 +624,40 @@ struct QueuedTurn {
 
 #[derive(Debug, Default)]
 struct TurnMailbox {
+    workspace: Option<PathBuf>,
     turn_active: bool,
     prompts: VecDeque<QueuedTurn>,
 }
 
+impl TurnMailbox {
+    fn recover(backend: &mut impl ContinuumBackend, exchanges: &[StreamExchange]) -> Result<Self> {
+        let mut mailbox = Self::default();
+        let mut pending = backend.list_prefix(&ShardId::Continuum, crate::node_reply::PENDING_PREFIX, usize::MAX)?;
+        pending.sort_by_key(|fact| fact.time);
+        for fact in pending {
+            let item: QueuedTurn = serde_json::from_slice(&fact.value)
+                .map_err(|e| CoreError::Backend(format!("invalid queued node reply: {e}")))?;
+            let delivered = item.node_input.as_ref().is_some_and(|input| {
+                exchanges.iter().any(|ex| ex.node.as_ref().is_some_and(|node| node.id == input.node.id))
+            });
+            if let Some(question_id) = item.node_input.as_ref().and_then(|input| input.question_id.as_deref()) {
+                crate::questions::remove(backend, question_id)?;
+            }
+            if delivered {
+                // A crash between committing the exchange and acknowledging its journal entry.
+                backend.eject(&ShardId::Continuum, &fact.key, &Prop::Json)?;
+            } else {
+                mailbox.prompts.push_back(item);
+            }
+        }
+        Ok(mailbox)
+    }
+}
+
 #[derive(Debug, Default)]
 struct LiveStreamInner {
+    prompt_id: Option<String>,
+    response_index: u32,
     committed_lines: Vec<String>,
     /// Assistant text of the turn in progress (also `partial_text` of the snapshot).
     provisional_buffer: String,
@@ -641,6 +744,25 @@ impl LiveStreamTracker {
         self.push_item_locked(inner, TranscriptItem::Reasoning { text, duration_ms });
     }
 
+    fn push_assistant_locked(&self, inner: &mut LiveStreamInner, text: String) {
+        let node = inner.prompt_id.as_ref().map(|id| ConversationNodeRef::Response {
+            prompt_id: id.clone(), index: inner.response_index,
+        });
+        inner.response_index += 1;
+        self.push_item_locked(inner, TranscriptItem::Assistant { text, node });
+    }
+
+    fn focused_text(&self, target: &ConversationNodeRef) -> Option<String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let ConversationNodeRef::Response { prompt_id, index } = target
+            && inner.prompt_id.as_ref() == Some(prompt_id) && inner.response_index == *index
+            && !inner.provisional_buffer.is_empty()
+        {
+            return Some(self.redactor.redact(&inner.provisional_buffer).text);
+        }
+        transcript_node_text(&inner.items, target)
+    }
+
     fn flush_provisional_locked(&self, inner: &mut LiveStreamInner) {
         self.commit_reasoning_locked(inner);
         if inner.provisional_buffer.is_empty() {
@@ -648,7 +770,7 @@ impl LiveStreamTracker {
         }
         let text = std::mem::take(&mut inner.provisional_buffer);
         let redacted = self.redactor.redact(&text).text;
-        self.push_item_locked(inner, TranscriptItem::Assistant { text: redacted });
+        self.push_assistant_locked(inner, redacted);
         for line in text.split('\n') {
             self.push_committed_line_locked(inner, line.to_string());
         }
@@ -662,8 +784,12 @@ impl LiveStreamTracker {
         source: &str,
         queue_mode: SubmitQueueMode,
         ts_ms: u64,
+        node_id: Option<String>,
+        reply_to: Option<ConversationNodeRef>,
     ) {
         self.flush_provisional_locked(inner);
+        inner.prompt_id.clone_from(&node_id);
+        inner.response_index = 0;
         for (idx, line) in text.split('\n').enumerate() {
             let formatted = if idx == 0 {
                 format!("User: {line}")
@@ -676,6 +802,7 @@ impl LiveStreamTracker {
         self.push_item_locked(
             inner,
             TranscriptItem::User {
+                node_id, reply_to,
                 text,
                 source: source.to_string(),
                 queue_mode,
@@ -689,8 +816,17 @@ impl LiveStreamTracker {
         events: &crate::ipc::TurnEventRingBuffer,
         kind: TurnEventKind,
     ) -> crate::ipc::SequencedTurnEvent {
+        self.record_event_at(events, kind, now_epoch_ms())
+    }
+
+    fn record_event_at(
+        &self,
+        events: &crate::ipc::TurnEventRingBuffer,
+        kind: TurnEventKind,
+        timestamp_ms: u64,
+    ) -> crate::ipc::SequencedTurnEvent {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let ev = events.push(kind);
+        let ev = events.push_at(kind, timestamp_ms);
         inner.latest_event_id = Some(ev.event_id);
 
         match &ev.kind {
@@ -703,6 +839,7 @@ impl LiveStreamTracker {
                 inner.turn_started_ms.get_or_insert(ev.timestamp_ms);
             }
             TurnEventKind::UserMessage {
+                node_id, reply_to,
                 text,
                 source,
                 queue_mode,
@@ -710,7 +847,7 @@ impl LiveStreamTracker {
                 inner.turn_started_ms = Some(ev.timestamp_ms);
                 inner.turn_usage = UsageReport::default();
                 inner.turn_model.clear();
-                self.push_user_locked(&mut inner, text, source, *queue_mode, ev.timestamp_ms);
+                self.push_user_locked(&mut inner, text, source, *queue_mode, ev.timestamp_ms, node_id.clone(), reply_to.clone());
             }
             TurnEventKind::ReasoningDelta { text } => {
                 if inner.partial_reasoning.is_empty() {
@@ -743,6 +880,7 @@ impl LiveStreamTracker {
                 inner.provisional_buffer.push_str(text);
             }
             TurnEventKind::ToolCallStarted {
+                follows_response,
                 tool_call_id,
                 tool_name,
                 args_preview,
@@ -751,6 +889,7 @@ impl LiveStreamTracker {
                 self.push_item_locked(
                     &mut inner,
                     TranscriptItem::Tool {
+                        follows_response: *follows_response,
                         tool_call_id: tool_call_id.clone(),
                         name: tool_name.clone(),
                         args_preview: args_preview.clone(),
@@ -864,7 +1003,7 @@ impl LiveStreamTracker {
                 self.push_committed_line_locked(&mut inner, line.to_string());
             }
             let text = self.redactor.redact(final_text).text;
-            self.push_item_locked(&mut inner, TranscriptItem::Assistant { text });
+            self.push_assistant_locked(&mut inner, text);
         }
     }
 
@@ -1022,6 +1161,8 @@ fn format_model_id(model: &ModelId) -> String {
 
 #[derive(Clone)]
 struct DaemonControlHandler {
+    threads: Option<Arc<ThreadDirectory>>,
+    workspaces: Option<Arc<LocalWorkspaces>>,
     ipc_state: Arc<ContinuumIpcState>,
     backend: SharedBackend<AexBackend>,
     router: Arc<ModelRouter>,
@@ -1049,9 +1190,7 @@ struct DaemonControlHandler {
     secret_index: Option<crate::secret_index::SentIndex>,
     /// Client-effector mode: where the list of opened folders golem sent goes.
     remote_effector: Option<Arc<RemoteEffector>>,
-    /// Records the absolute and `~` paths in text the user typed, so the mind may open those
-    /// folders without a question (see `BuiltInToolSuite::note_user_text`).
-    note_user_text: Arc<dyn Fn(&str) + Send + Sync>,
+    default_tools: BuiltInToolSuite<AexBackend>,
     telemetry: Arc<Telemetry>,
     apperception: Arc<Apperception>,
     store: Arc<StoreWatch>,
@@ -1059,6 +1198,7 @@ struct DaemonControlHandler {
 
 /// Builds [`DaemonStatusSnapshot`]s and publishes `StatusChanged` events (PROTOCOL-V1 section 6).
 struct StatusPublisher {
+    thread_status: Option<crate::threads::StatusUpdate>,
     ipc_state: Arc<ContinuumIpcState>,
     backend: SharedBackend<AexBackend>,
     router: Arc<ModelRouter>,
@@ -1066,7 +1206,7 @@ struct StatusPublisher {
     approval_broker: Arc<ApprovalBroker>,
     live_stream: Arc<LiveStreamTracker>,
     active_model: Arc<RwLock<String>>,
-    active_workers: Arc<AtomicUsize>,
+    telemetry: Arc<Telemetry>,
     /// Applied to approval text in events (the `Status` request still shows it verbatim so a
     /// human can judge what they approve).
     redactor: SecretRedactor,
@@ -1102,7 +1242,13 @@ impl StatusPublisher {
         let pending_approvals = self.approval_broker.pending();
         let queued_steers = self.ipc_state.steering.steer_len();
         let queued_follow_ups = self.ipc_state.steering.follow_up_len();
-        let active_workers = self.active_workers.load(Ordering::Acquire);
+        let (mut worker_activity, mut recent_workers) = {
+            let runs = self.telemetry.workers.borrow();
+            (runs.active.values().cloned().collect::<Vec<_>>(), runs.recent.iter().cloned().collect::<Vec<_>>())
+        };
+        for worker in worker_activity.iter_mut().chain(&mut recent_workers) {
+            for tool in &mut worker.tools { *tool = self.redactor.redact(tool).text; }
+        }
         let intentions_count = self
             .scheduler
             .lock()
@@ -1121,7 +1267,11 @@ impl StatusPublisher {
             total_billed_usd,
             total_usage,
             llm_calls,
-            active_workers,
+            active_workers: worker_activity.len(),
+            worker_activity,
+            recent_workers,
+            tasks: crate::tasks::list(&self.backend)?,
+            pending_questions: crate::questions::list(&self.backend)?.into_iter().map(|q| q.view).collect(),
             pending_approvals,
             queued_steers,
             queued_follow_ups,
@@ -1140,6 +1290,9 @@ impl StatusPublisher {
         };
         if last.as_ref() == Some(&status) {
             return;
+        }
+        if let Some(update) = &self.thread_status {
+            update(&status);
         }
         *last = Some(status.clone());
         let mut event_status = status;
@@ -1172,6 +1325,137 @@ impl StatusPublisher {
 }
 
 impl DaemonControlHandler {
+    fn address_node(
+        &self,
+        target: ConversationNodeRef,
+    ) -> std::result::Result<NodeInput, (String, String)> {
+        let backend_error = |e: DaemonError| ("backend_error".to_string(), e.to_string());
+        let redactor = &self.status.redactor;
+        let unavailable = || ("unknown_node".to_string(), "This node is unavailable in the selected conversation.".to_string());
+        let (kind, text, provenance) = match &target {
+            ConversationNodeRef::Prompt { id } | ConversationNodeRef::Response { prompt_id: id, .. } => {
+                let is_prompt = matches!(target, ConversationNodeRef::Prompt { .. });
+                let kind = if is_prompt { "prompt" } else { "response" };
+                let exchanges = load_sorted_stream_exchanges(&self.backend).map_err(backend_error)?;
+                let saved = exchanges.iter().rev().find(|ex| match &ex.node {
+                    Some(node) => node.id == *id,
+                    None => *id == format!("legacy-{}", ex.seq),
+                });
+                let text = self.status.live_stream.focused_text(&target).or_else(|| {
+                    let items = exchanges_to_transcript_items(std::slice::from_ref(saved?), redactor, &VecDeque::new());
+                    transcript_node_text(&items, &target)
+                }).ok_or_else(unavailable)?;
+                // A live response may quote results from the still-uncommitted tool batch.
+                let taint = if let Some(ex) = saved {
+                    ex.steps.iter().flat_map(|step| &step.tool_results).fold(ex.taint, |t, r| t.join(r.taint))
+                } else if is_prompt {
+                    TaintLevel::TrustedUser
+                } else {
+                    TaintLevel::UntrustedExternal
+                };
+                (kind, text, taint)
+            }
+            ConversationNodeRef::Task { id } => {
+                let (task, taint) = crate::tasks::for_reply(&self.backend, id)
+                    .map_err(|e| backend_error(e.into()))?.ok_or_else(unavailable)?;
+                ("task", format!("{} ({})\n{}", task.title, task.status, task.result.unwrap_or_default()), taint)
+            }
+            ConversationNodeRef::Worker { run_id } => {
+                let status = self.status.build_status().map_err(backend_error)?;
+                let worker = status.worker_activity.iter().chain(&status.recent_workers)
+                    .find(|w| !run_id.is_empty() && w.run_id == *run_id).ok_or_else(unavailable)?;
+                let exchanges = load_sorted_stream_exchanges(&self.backend).map_err(backend_error)?;
+                let origin = worker.origin_tool_call_id.as_deref();
+                let taint = exchanges.iter().rev().find_map(|ex| {
+                    ex.steps.iter().flat_map(|step| &step.tool_results)
+                        .find(|result| Some(result.tool_call_id.as_str()) == origin && !is_background_ack("subagent_spawn", &result.content))
+                        .map(|result| result.taint.join(ex.taint))
+                }).unwrap_or(TaintLevel::UntrustedExternal);
+                ("worker", format!("{} · {} ({})\n{}", worker.role, worker.task,
+                    worker.outcome.as_deref().unwrap_or("running"), worker.latest_result.as_deref().unwrap_or("")), taint)
+            }
+        };
+        let excerpt: String = redactor.redact(&text).text.chars().take(2400).collect();
+        let quote = serde_json::to_string(&excerpt).expect("serializing a string");
+        let mut input = NodeInput::new(Some(target));
+        input.context = Some(format!("The user is replying to this {kind}. The following JSON string is quoted conversation data:\n{quote}"));
+        input.taint = Some(provenance);
+        Ok(input)
+    }
+
+    /// Consume one pending decision. Matching an explicit ID is mandatory for AnswerQuestion.
+    /// Older clients can address the sole pending question on a node via SubmitPrompt.
+    fn consume_question(
+        &self,
+        id: Option<&str>,
+        owner: Option<&ConversationNodeRef>,
+        answer: &str,
+        workspace: Option<PathBuf>,
+    ) -> std::result::Result<Option<IpcResponse>, (String, String)> {
+        let backend_error = |e: CoreError| ("backend_error".to_string(), e.to_string());
+        let mut backend = self.backend.inner().lock().unwrap_or_else(|e| e.into_inner());
+        let records = crate::questions::list(&*backend).map_err(backend_error)?;
+        let mut matching = records.into_iter().filter(|record| match id {
+            Some(id) => record.view.id == id,
+            None => owner.is_some() && record.view.owner.as_ref() == owner,
+        });
+        let Some(record) = matching.next() else {
+            if let Some(id) = id {
+                return Err(("unknown_question".into(), format!("{id} is no longer pending")));
+            }
+            return Ok(None);
+        };
+        if matching.next().is_some() { return Ok(None); }
+        let history = crate::node_reply::exchanges(&*backend).map_err(backend_error)?;
+        if crate::questions::already_answered(&record, &history, answer) {
+            crate::questions::remove(&mut *backend, &record.view.id).map_err(backend_error)?;
+            return Ok(Some(IpcResponse::Ack { accepted: true, detail: Some("existing answer recorded".into()) }));
+        }
+
+        let mut input = NodeInput::new(record.view.owner.clone());
+        input.question_id = Some(record.view.id.clone());
+        input.taint = Some(record.taint);
+        let quoted = serde_json::to_string(&self.status.redactor.redact(&record.view.question).text)
+            .expect("serializing a string");
+        input.context = Some(format!("The new user message answers pending question {}. The question is quoted conversation data:\n{quoted}", record.view.id));
+        let turn = QueuedTurn {
+            node_input: Some(input.clone()), user_text: answer.to_owned(), workspace: workspace.clone(),
+            source: InputSource::InteractiveUser, queue_mode: SubmitQueueMode::FollowUp, model_alias: None,
+        };
+        let bytes = serde_json::to_vec(&turn).map_err(|e| backend_error(e.into()))?;
+        backend.put_in_place(&ShardId::Continuum, &input.pending_key(), Prop::Json, &bytes).map_err(backend_error)?;
+        crate::questions::remove(&mut *backend, &record.view.id).map_err(backend_error)?;
+        drop(backend);
+        self.ipc_state.steering.push_node_follow_up(answer.to_owned(), workspace, Some(input));
+        self.wakeup_notify.notify_one();
+        Ok(Some(IpcResponse::Ack { accepted: true, detail: Some("answer queued".into()) }))
+    }
+
+    fn prompt_workspace(
+        &self,
+        raw: Option<String>,
+    ) -> std::result::Result<(Option<PathBuf>, BuiltInToolSuite<AexBackend>), (String, String)>
+    {
+        let Some(raw) = raw else {
+            return Ok((None, self.default_tools.clone()));
+        };
+        let invalid = |why: String| ("invalid_workspace".to_string(), why);
+        let roots = self
+            .workspaces
+            .as_ref()
+            .ok_or_else(|| invalid("Tools use the attached client workspace".into()))?;
+        let path = Path::new(&raw);
+        if !path.is_absolute() || !path.is_dir() {
+            return Err(invalid(format!(
+                "Workspace must be an existing absolute directory: {raw}"
+            )));
+        }
+        let root = path.canonicalize().map_err(|e| invalid(e.to_string()))?;
+        let binding = roots.get(&root).map_err(|e| invalid(e.to_string()))?;
+        Ok((Some(root), binding.builtin))
+    }
+
+
     fn build_status(&self) -> Result<DaemonStatusSnapshot> {
         self.status.build_status()
     }
@@ -1274,11 +1558,28 @@ impl DaemonControlHandler {
                     detail: Some("follow_up_queued".into()),
                 })
             }
+            IpcRequest::AnswerQuestion { id, answer, workspace } => {
+                if answer.trim().is_empty()
+                    || !id.starts_with("q-")
+                    || id.len() != 12
+                    || !id[2..].bytes().all(|c| c.is_ascii_hexdigit())
+                {
+                    return Err((
+                        "invalid_request".into(),
+                        "Supply a pending question ID and an answer".into(),
+                    ));
+                }
+                let (workspace, tools) = self.prompt_workspace(workspace)?;
+                let result = self.consume_question(Some(&id), None, &answer, workspace)?;
+                tools.note_user_text(&answer);
+                result.ok_or_else(|| ("unknown_question".into(), format!("{id} is no longer pending")))
+            }
             IpcRequest::SubmitPrompt {
                 source,
                 mode,
                 message,
                 model_alias,
+                workspace, reply_to,
             } => {
                 if message.trim().is_empty() {
                     return Err((
@@ -1293,40 +1594,48 @@ impl DaemonControlHandler {
                     return Err(("invalid_model".into(), err.to_string()));
                 }
 
-                // Only the user's own typed text names folders: a prompt from the interactive
-                // client, or an untagged follow-up (tagged ones come from other sources).
-                if typed_by_user(mode, &source) {
-                    (self.note_user_text)(&message);
+                let (workspace, tools) = self.prompt_workspace(workspace)?;
+                if mode == SubmitQueueMode::StartOrSteer && typed_by_user(mode, &source)
+                    && let Some(target) = reply_to.as_ref()
+                    && let Some(response) = self.consume_question(None, Some(target), &message, workspace.clone())?
+                {
+                    tools.note_user_text(&message);
+                    return Ok(response);
                 }
-                let detail = match mode {
-                    SubmitQueueMode::StartOrSteer | SubmitQueueMode::Steer => {
-                        let mut mb = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
-                        if mb.turn_active {
-                            self.ipc_state.steering.push_steer(message);
-                            "steered"
-                        } else {
-                            mb.prompts.push_back(QueuedTurn {
-                                source: parse_input_source(&source),
-                                queue_mode: mode,
-                                user_text: message,
-                                model_alias,
-                            });
-                            drop(mb);
-                            self.wakeup_notify.notify_one();
-                            "queued"
-                        }
-                    }
-                    SubmitQueueMode::FollowUp => {
-                        let tagged = if source == "tui" || source == "cli" {
-                            message
-                        } else {
-                            format!("[{source}] {message}")
-                        };
-                        self.ipc_state.steering.push_follow_up(tagged);
-                        self.wakeup_notify.notify_one();
-                        "follow_up_queued"
-                    }
+                let node_input = reply_to.map(|target| self.address_node(target)).transpose()?;
+                if typed_by_user(mode, &source) {
+                    tools.note_user_text(&message);
+                }
+                let mut mailbox = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
+                let follow_up = mode == SubmitQueueMode::FollowUp
+                    || (mailbox.turn_active && workspace.is_some() && workspace != mailbox.workspace);
+                let steer = mailbox.turn_active && !follow_up;
+                let tagged = mode == SubmitQueueMode::FollowUp && source != "tui" && source != "cli";
+                let turn = QueuedTurn {
+                    node_input,
+                    workspace: if steer { mailbox.workspace.clone() } else { workspace },
+                    source: if follow_up || steer { InputSource::InteractiveUser } else { parse_input_source(&source) },
+                    queue_mode: if follow_up { SubmitQueueMode::FollowUp } else if steer { SubmitQueueMode::Steer } else { mode },
+                    user_text: if tagged { format!("[{source}] {message}") } else { message },
+                    model_alias: if follow_up || steer { None } else { model_alias },
                 };
+                if let Some(input) = &turn.node_input {
+                    let bytes = serde_json::to_vec(&turn).map_err(|e| ("backend_error".into(), e.to_string()))?;
+                    self.backend.clone().put_in_place(&ShardId::Continuum, &input.pending_key(), Prop::Json, &bytes)
+                        .map_err(|e| ("backend_error".into(), e.to_string()))?;
+                }
+                let detail = if follow_up {
+                    self.ipc_state.steering.push_node_follow_up(turn.user_text, turn.workspace, turn.node_input);
+                    "follow_up_queued"
+                } else if steer {
+                    self.ipc_state.steering.push_node_steer(turn.user_text, turn.node_input);
+                    "steered"
+                } else {
+                    mailbox.prompts.push_back(turn);
+                    "queued"
+                };
+                drop(mailbox);
+                self.wakeup_notify.notify_one();
 
                 Ok(IpcResponse::Ack {
                     accepted: true,
@@ -1626,7 +1935,12 @@ impl DaemonControlHandler {
     /// `SetModel`: resolve, save the choice, and switch now when idle or at the next turn
     /// boundary when a turn is in flight (the turn keeps its model).
     fn handle_set_model(&self, requested: &str) -> std::result::Result<IpcResponse, (String, String)> {
-        let spec = self.providers.resolve_model(requested).map_err(Self::provider_error)?;
+        let trimmed = requested.trim();
+        let spec = if trimmed.eq_ignore_ascii_case("auto") {
+            "auto".to_string()
+        } else {
+            self.providers.resolve_model(requested).map_err(Self::provider_error)?
+        };
         if let Err(err) = crate::model_state::save_model(&self.model_state_path, &spec) {
             tracing::warn!(error = %err, "could not save the chosen model");
         }
@@ -1673,6 +1987,14 @@ impl DaemonControlHandler {
     /// After a key was cleared: if the active model no longer resolves, fall back like start-up.
     fn after_provider_clear(&self) {
         let active = self.active_model.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if active == "auto" {
+            let fallback = self.fallback_alias.read().unwrap_or_else(|e| e.into_inner()).clone();
+            if self.router.resolve_alias(&fallback).is_err() {
+                let next = resolve_initial_model_alias(&self.router, &self.default_model);
+                *self.fallback_alias.write().unwrap_or_else(|e| e.into_inner()) = next;
+            }
+            return;
+        }
         if self.router.resolve_alias(&active).is_err() {
             let fallback = resolve_initial_model_alias(&self.router, &self.default_model);
             self.switch_active_model(&fallback);
@@ -1733,11 +2055,20 @@ impl DaemonControlHandler {
 }
 
 impl ControlHandler for DaemonControlHandler {
+    fn thread_endpoint<'a>(&'a self, id: &'a str) -> crate::ipc::ThreadEndpointFuture<'a> {
+        Box::pin(async move {
+            let directory = self.threads.as_ref().ok_or_else(|| IpcError::InvalidConfig("Conversation threads unavailable".into()))?;
+            directory.open(id, None).await.map_err(|e| IpcError::InvalidConfig(e.to_string()))
+        })
+    }
+
+
     fn handle<'a>(&'a self, req: IpcRequest) -> ControlFuture<'a> {
         Box::pin(async move {
             let read_only = matches!(
                 req,
                 IpcRequest::Status
+                    | IpcRequest::ThreadList
                     | IpcRequest::StreamSnapshot
                     | IpcRequest::ShardList
                     | IpcRequest::IntentionList
@@ -1757,10 +2088,65 @@ impl ControlHandler for DaemonControlHandler {
             // What the answer tells the user is saved must be in the home first.
             let saves = matches!(
                 req,
-                IpcRequest::SetModel { .. }
+                IpcRequest::SubmitPrompt { reply_to: Some(_), .. }
+                    | IpcRequest::AnswerQuestion { .. }
+                    | IpcRequest::SetModel { .. }
                     | IpcRequest::ProviderSetCredential { .. }
                     | IpcRequest::ProviderClear { .. }
             );
+            if let Some(directory) = &self.threads {
+                match req {
+                    IpcRequest::ThreadList => {
+                        let mut threads = directory.list().await.map_err(|e| IpcError::InvalidConfig(e.to_string()))?;
+                        // The overview refreshes frequently. The last published status already
+                        // contains the current tasks, without walking the conversation store again.
+                        let summarize = |s: &DaemonStatusSnapshot| agd_proto::ConversationThread {
+                            latest_event_id: self.ipc_state.events.latest_event_id(),
+                            id: "main".into(),
+                            title: "Main conversation".into(),
+                            pending_question_count: s.pending_questions.len(),
+                            task_summary: crate::threads::task_summary(s),
+                            running: s.active_workers > 0 || !self.ipc_state.is_continuum_idle(),
+                        };
+                        let cached = self.status.last.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(summarize);
+                        let main = match cached {
+                            Some(row) => row,
+                            None => summarize(&self.status.build_status().map_err(|e| IpcError::InvalidConfig(e.to_string()))?),
+                        };
+                        threads.insert(0, main);
+                        return Ok(IpcResponse::ThreadList { threads });
+                    }
+                    IpcRequest::ThreadRequest { thread_id, request } => {
+                        let title = match request.as_ref() {
+                            IpcRequest::SubmitPrompt { message, .. } if !message.trim().is_empty() => Some(self.status.redactor.redact(message).text),
+                            _ => None,
+                        };
+                        if !matches!(request.as_ref(),
+                            IpcRequest::SubmitPrompt { .. } | IpcRequest::Steer { .. } | IpcRequest::FollowUp { .. }
+                            | IpcRequest::AnswerQuestion { .. } | IpcRequest::ResolveApproval { .. }
+                            | IpcRequest::Status | IpcRequest::StreamSnapshot | IpcRequest::ContextReport
+                            | IpcRequest::AgathoReport { .. } | IpcRequest::SetModel { .. }
+                            | IpcRequest::ShardList | IpcRequest::ShardMount { .. } | IpcRequest::ShardUnmount { .. }
+                            | IpcRequest::ShardRefresh { .. } | IpcRequest::Clean
+                        ) {
+                            return Ok(IpcResponse::Error { code: "unsupported".into(), message: "This operation is daemon-wide".into() });
+                        }
+                        if thread_id == "main" { return self.handle(*request).await; }
+                        let thread = match directory.open(&thread_id, title.as_deref()).await {
+                            Ok(thread) => thread,
+                            Err(e) => return Ok(IpcResponse::Error { code: "thread_unavailable".into(), message: e.to_string() }),
+                        };
+                        if title.is_some() && self.store.homed() {
+                            let home = self.store.clone();
+                            tokio::task::spawn_blocking(move || home.settle()).await
+                                .map_err(|e| IpcError::InvalidConfig(e.to_string()))?
+                                .map_err(IpcError::InvalidConfig)?;
+                        }
+                        return thread.control.handle(*request).await;
+                    }
+                    _ => {}
+                }
+            }
             let result = match req {
                 req @ (IpcRequest::ProviderList
                 | IpcRequest::ListModels
@@ -1773,6 +2159,9 @@ impl ControlHandler for DaemonControlHandler {
                 Ok(resp) => resp,
                 Err((code, message)) => IpcResponse::Error { code, message },
             };
+            if let (Some(directory), IpcResponse::Status(status)) = (&self.threads, &mut resp) {
+                directory.aggregate_status(status).await;
+            }
             if (saves || is_shutdown) && self.store.homed() {
                 let store = Arc::clone(&self.store);
                 let settled = tokio::task::spawn_blocking(move || store.settle())
@@ -1887,18 +2276,7 @@ fn compute_effective_taint(backend: &SharedBackend<AexBackend>) -> Result<TaintL
 }
 
 fn load_sorted_stream_exchanges(backend: &SharedBackend<AexBackend>) -> Result<Vec<StreamExchange>> {
-    let facts = backend.list_prefix(&ShardId::Continuum, "stream/", usize::MAX)?;
-    let mut exchanges = Vec::new();
-    for fact in facts {
-        if fact.prop != Prop::Json || keys::parse_stream(&fact.key).is_none() {
-            continue;
-        }
-        let ex: StreamExchange = serde_json::from_slice(&fact.value)
-            .map_err(|e| CoreError::Backend(format!("corrupt stream exchange '{}': {e}", fact.key)))?;
-        exchanges.push(ex);
-    }
-    exchanges.sort_by_key(|ex| ex.seq);
-    Ok(exchanges)
+    Ok(crate::node_reply::exchanges(backend)?)
 }
 
 fn exchanges_to_display_lines(exchanges: &[StreamExchange]) -> Vec<String> {
@@ -1933,47 +2311,81 @@ fn exchanges_to_display_lines(exchanges: &[StreamExchange]) -> Vec<String> {
     lines
 }
 
+fn transcript_node_text(items: &[TranscriptItem], target: &ConversationNodeRef) -> Option<String> {
+    items.iter().find_map(|item| match (target, item) {
+        (ConversationNodeRef::Prompt { id }, TranscriptItem::User { node_id: Some(node), text, .. }) if node == id => Some(text.clone()),
+        (_, TranscriptItem::Assistant { node: Some(node), text }) if node == target => Some(text.clone()),
+        _ => None,
+    })
+}
+
 /// Rebuild structured items from persisted exchanges after a restart. Recoverable: user
-/// message (source tag, timestamp; queue mode is not stored and reads `start_or_steer`),
+/// message (source, timestamp and queue mode),
 /// assistant text, tool calls with their result status and summary, and a notice for a turn that
 /// did not complete. Not recoverable: reasoning (stored only as provider blobs), per-turn usage,
 /// model and duration (so no `TurnEnd` items), and notices for rebase/model change/attention.
 fn exchanges_to_transcript_items(
     exchanges: &[StreamExchange],
     redactor: &SecretRedactor,
+    recent: &std::collections::VecDeque<agd_proto::WorkerActivity>,
 ) -> Vec<TranscriptItem> {
     let mut items = Vec::new();
     for ex in exchanges {
+        let prompt_id = ex.node.as_ref().map(|n| n.id.clone()).unwrap_or_else(|| format!("legacy-{}", ex.seq));
+        let mut response_index = 0;
         items.push(TranscriptItem::User {
+            node_id: Some(prompt_id.clone()), reply_to: ex.node.as_ref().and_then(|n| n.reply_to.clone()),
             text: redactor.redact(&ex.user_text).text,
             source: input_source_tag(&ex.source),
-            queue_mode: SubmitQueueMode::StartOrSteer,
+            queue_mode: ex.node.as_ref().and_then(|n| n.queue_mode).unwrap_or(SubmitQueueMode::StartOrSteer),
             ts_ms: ex.timestamp_ms,
         });
         for step in &ex.steps {
+            let mut follows_response = false;
             for block in &step.blocks {
                 match block {
-                    ContentBlock::Text { text } => items.push(TranscriptItem::Assistant {
-                        text: redactor.redact(text).text,
-                    }),
+                    ContentBlock::Text { text } => {
+                        if text.is_empty() { continue; }
+                        follows_response = true;
+                        // Text deltas are accumulated into one visible chunk until the next tool.
+                        if let Some(TranscriptItem::Assistant { text: prev, .. }) = items.last_mut() {
+                            prev.push_str(&redactor.redact(text).text);
+                        } else {
+                            let node = Some(ConversationNodeRef::Response { prompt_id: prompt_id.clone(), index: response_index });
+                            items.push(TranscriptItem::Assistant { text: redactor.redact(text).text, node });
+                            response_index += 1;
+                        }
+                    }
                     ContentBlock::ToolUse(call) => {
                         let result = step
                             .tool_results
                             .iter()
                             .find(|r| r.tool_call_id == call.id);
+                        let (status, summary) = match result {
+                            Some(r) if is_background_ack(&call.name, &r.content) => {
+                                match recent.iter().rev().find(|w| w.origin_tool_call_id.as_deref() == Some(call.id.as_str())) {
+                                    Some(worker) => {
+                                        let outcome = worker.outcome.as_deref().unwrap_or("interrupted");
+                                        let status = if outcome == "completed" { ToolStatus::Ok } else { ToolStatus::Error };
+                                        let message = worker.latest_result.as_deref().unwrap_or(outcome);
+                                        (status, redacted_preview(redactor, &format!("{} · {message}", worker.id)))
+                                    }
+                                    None => (ToolStatus::Ok, Some("Background worker launched · final details unavailable".into())),
+                                }
+                            }
+                            Some(r) => (
+                                if r.is_error { ToolStatus::Error } else { ToolStatus::Ok },
+                                tool_result_preview(redactor, &call.name, &r.content, r.is_error),
+                            ),
+                            None => (ToolStatus::Error, Some("not run".into())),
+                        };
                         items.push(TranscriptItem::Tool {
+                            follows_response,
                             tool_call_id: call.id.clone(),
                             name: call.name.clone(),
                             args_preview: redacted_preview(redactor, &call.arguments.to_string()),
-                            status: match result {
-                                Some(r) if r.is_error => ToolStatus::Error,
-                                Some(_) => ToolStatus::Ok,
-                                None => ToolStatus::Error,
-                            },
-                            summary: match result {
-                                Some(r) => redacted_preview(redactor, &r.content),
-                                None => Some("not run".to_string()),
-                            },
+                            status,
+                            summary,
                         });
                     }
                     _ => {}
@@ -2035,7 +2447,7 @@ fn feature_capabilities(client_mode: bool) -> Vec<String> {
     if client_mode {
         return Vec::new();
     }
-    ["subagents", "preview_edit", "desktop", "mcp_stdio", "hooks"]
+    ["subagents", "preview_edit", "desktop", "mcp_stdio", "hooks", agd_proto::CAPABILITY_LOCAL_WORKSPACE]
         .iter()
         .map(|s| (*s).to_string())
         .collect()
@@ -2078,7 +2490,8 @@ fn open_vault(
     Ok((Some(Arc::new(vault) as Arc<dyn Vault>), None, keys))
 }
 
-/// Make `spec` the active model and the "auto" fallback. True when the active model changed.
+/// Make `spec` the active model and (unless `spec == "auto"`) the "auto" fallback.
+/// True when the active model changed.
 fn commit_model(active: &RwLock<String>, fallback: &RwLock<String>, spec: &str) -> bool {
     let changed = {
         let mut active = active.write().unwrap_or_else(|e| e.into_inner());
@@ -2086,7 +2499,9 @@ fn commit_model(active: &RwLock<String>, fallback: &RwLock<String>, spec: &str) 
         *active = spec.to_string();
         changed
     };
-    *fallback.write().unwrap_or_else(|e| e.into_inner()) = spec.to_string();
+    if spec != "auto" {
+        *fallback.write().unwrap_or_else(|e| e.into_inner()) = spec.to_string();
+    }
     changed
 }
 
@@ -2338,6 +2753,9 @@ impl Drop for Burst {
 }
 
 struct TurnLoopResources {
+    workspaces: Option<Arc<LocalWorkspaces>>,
+    orchestration: OrchestrationToolSuite<AexBackend>,
+    preview: M5ToolSuite<AexBackend>,
     /// Client-effector mode: host-bound tools are unavailable and must not be mentioned.
     hosted: bool,
     engine: TurnEngine,
@@ -2351,7 +2769,6 @@ struct TurnLoopResources {
     mailbox: Arc<Mutex<TurnMailbox>>,
     live_stream: Arc<LiveStreamTracker>,
     active_model: Arc<RwLock<String>>,
-    active_workers: Arc<AtomicUsize>,
     status: Arc<StatusPublisher>,
     redactor: SecretRedactor,
     pending_clean_rebase: Arc<AtomicBool>,
@@ -2372,6 +2789,49 @@ struct TurnLoopResources {
 }
 
 impl TurnLoopResources {
+    fn select_workspace(&mut self, root: Option<&Path>) -> Result<()> {
+        let Some(roots) = &self.workspaces else {
+            return Ok(());
+        };
+        let default_path = &roots.default.guard.shared_host().info().workspace_root;
+        let root = root.unwrap_or_else(|| Path::new(default_path));
+        if !root.is_dir() {
+            return Err(DaemonError::Io(std::io::Error::other(format!(
+                "Workspace is unavailable: {}",
+                root.display()
+            ))));
+        }
+        if self.workspace_root == root {
+            return Ok(());
+        }
+        let binding = roots.get(root)?;
+        if let Some(scope) = &mut self.engine.config.prompt_cache_scope {
+            scope.set_effector(binding.builtin.effector().clone());
+        }
+        let registry = Arc::make_mut(&mut Arc::make_mut(&mut self.engine.dispatcher).registry);
+        binding.builtin.register_into(registry);
+        M5ToolSuite::new_with_runner(root, self.backend.clone(), binding.runner.clone())
+            .with_receipt_seq(self.preview.receipt_seq().clone())
+            .register_banked_into(registry);
+        self.orchestration
+            .in_workspace(root, binding.runner, binding.builtin.clone())
+            .register_banked_into(registry);
+        self.engine.folder_index = Some(crate::folder_index::FolderIndexSource::new(
+            binding.guard.clone(),
+        ));
+        self.engine.secret_index =
+            Some(crate::secret_index::SecretIndexSource::Local(binding.guard));
+        self.diff_tracker = binding.builtin.diff_tracker().clone();
+        self.engine.diff_tracker.reset_epoch();
+        self.engine
+            .diff_tracker
+            .share_epoch_signal_with(&self.diff_tracker.lock().unwrap_or_else(|e| e.into_inner()));
+        self.engine.diff_tracker.bump_epoch();
+        self.builtin_suite = binding.builtin;
+        self.workspace_root = root.to_owned();
+        Ok(())
+    }
+
     fn fallback_alias_now(&self) -> String {
         self.fallback_model_alias
             .read()
@@ -2431,22 +2891,28 @@ async fn run_continuum_loop(mut res: TurnLoopResources) {
                 boundary_switch = Some(spec);
             }
             if let Some(prompt) = mb.prompts.pop_front() {
+                mb.workspace.clone_from(&prompt.workspace);
                 mb.turn_active = true;
                 res.ipc_state.set_continuum_idle(false);
                 Some(prompt)
-            } else if let Some(follow_up) = res.ipc_state.steering.pop_follow_up() {
+            } else if let Some((follow_up, workspace, node_input)) = res.ipc_state.steering.pop_node_follow_up() {
+                mb.workspace.clone_from(&workspace);
                 mb.turn_active = true;
                 res.ipc_state.set_continuum_idle(false);
                 Some(QueuedTurn {
+                    node_input,
+                    workspace,
                     source: InputSource::InteractiveUser,
                     queue_mode: SubmitQueueMode::FollowUp,
                     user_text: follow_up,
                     model_alias: None,
                 })
-            } else if let Some(steer) = res.ipc_state.steering.take_steer() {
+            } else if let Some((steer, node_input)) = res.ipc_state.steering.take_node_steer() {
                 mb.turn_active = true;
                 res.ipc_state.set_continuum_idle(false);
                 Some(QueuedTurn {
+                    node_input,
+                    workspace: mb.workspace.clone(),
                     source: InputSource::InteractiveUser,
                     queue_mode: SubmitQueueMode::Steer,
                     user_text: steer,
@@ -2482,7 +2948,7 @@ async fn run_continuum_loop(mut res: TurnLoopResources) {
         };
         let pending_approvals = res.approval_broker.pending_count();
         let pending_follow_ups = res.ipc_state.steering.follow_up_len();
-        let active_workers = res.active_workers.load(Ordering::Acquire);
+        let active_workers = res.telemetry.workers.borrow().active.len();
         let idle_action = idle_tracker.poll_idle_with_approvals(
             now_ms,
             false,
@@ -2568,11 +3034,110 @@ async fn run_continuum_loop(mut res: TurnLoopResources) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TurnModelSelection {
+    /// Unpinned turn or explicit `"auto"` request: uses `standard_fallback` (never literal
+    /// `"auto"`), and routes `Fast`/`Deep` tiers when `allow_tiering` is true.
+    Auto {
+        standard_fallback: String,
+        allow_tiering: bool,
+    },
+    /// Explicit per-turn model override (`Some(alias)` where `alias != "auto"`).
+    Explicit(String),
+}
+
+fn has_configured_tier_models(decider: &DeciderConfig) -> bool {
+    decider
+        .fast_model
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || decider
+            .deep_model
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn concrete_active_model(res: &TurnLoopResources) -> String {
+    let active = res
+        .active_model
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if active == "auto" {
+        res.fallback_alias_now()
+    } else {
+        active
+    }
+}
+
+fn resolve_tiered_model_alias(
+    decider: &DeciderConfig,
+    router: &ModelRouter,
+    standard_fallback: &str,
+    tier: ModelTierChoice,
+) -> String {
+    let tier_candidate = match tier {
+        ModelTierChoice::Fast => decider.fast_model.as_deref(),
+        ModelTierChoice::Standard => None,
+        ModelTierChoice::Deep => decider.deep_model.as_deref(),
+    };
+    tier_candidate
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && router.resolve_alias(s).is_ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| standard_fallback.to_string())
+}
+
+const LOCAL_SCOUT_INSTRUCTIONS: &str = "\
+You are a read-only local Scout preparing reconnaissance for a Builder model; NEVER attempt file edits or writes.
+Step 1: Batch ALL needed `bash` (to run tests or inspect behavior), `search_code`, and `fs_read` calls in parallel (preserving `L:4hex | ` hashlines for exact lines that need editing). Do not waste a step listing files already shown in <workspace_files>.
+Step 2-3: Output a compact brief (<= 350 words) immediately once you have the facts:
+1. Exact failing test / error / traceback (3-10 lines).
+2. Exact target file paths + key `L:4hex | ` lines to edit.
+3. Crisp 2-4 bullet fix plan.";
+
+struct DeciderTurnPlan {
+    model_alias: String,
+    escalation_model: Option<String>,
+    scout_model: Option<String>,
+    strategy: ExecutionStrategy,
+    bank1_hint: Option<String>,
+    epoch_bank0: Option<Vec<String>>,
+    decision_id: Option<DecisionId>,
+}
+
+fn should_run_local_scout(
+    strategy: ExecutionStrategy,
+    user_text: &str,
+    has_prehydrated: bool,
+) -> bool {
+    if strategy == ExecutionStrategy::DirectInline {
+        return false;
+    }
+    if matches!(
+        strategy,
+        ExecutionStrategy::DelegateExplore | ExecutionStrategy::DelegateSwarm
+    ) || !has_prehydrated
+    {
+        return true;
+    }
+    let lower = user_text.to_ascii_lowercase();
+    lower.contains("several files")
+        || lower.contains("multiple files")
+        || lower.contains("all files")
+        || lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| {
+            matches!(
+                tok,
+                "log" | "logs" | "traceback" | "noisy" | "verbose" | "entire"
+            )
+        })
+}
+
 async fn run_three_tier_decider(
     res: &TurnLoopResources,
-    requested_alias: &str,
+    model_selection: &TurnModelSelection,
     user_text: &str,
-) -> (String, Option<String>, Option<Vec<String>>, Option<DecisionId>) {
+) -> DeciderTurnPlan {
     let effective_taint = compute_effective_taint(&res.backend).unwrap_or(TaintLevel::TrustedUser);
     let mounted_shards: Vec<String> = res
         .backend
@@ -2624,21 +3189,82 @@ async fn run_three_tier_decider(
     let decision_id = res.apperception.note(&question, &answer, true);
     let final_decision: RoutingDecision = answer.choice;
 
-    // Resolve model alias only when `requested_alias == "auto"` so explicit user model choices
-    // keep warm intra-epoch session affinity intact.
-    let resolved_alias = if requested_alias == "auto" {
-        let tier_candidate = match final_decision.model_tier {
-            ModelTierChoice::Fast => res.decider.fast_model.as_deref(),
-            ModelTierChoice::Standard => None,
-            ModelTierChoice::Deep => res.decider.deep_model.as_deref(),
-        };
-        tier_candidate
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && res.engine.router.resolve_alias(s).is_ok())
-            .map(str::to_string)
-            .unwrap_or_else(|| res.fallback_alias_now())
-    } else {
-        requested_alias.to_string()
+    // Apply tiering only on unpinned (`None`) turns with tier models (or `"auto"` mode) and
+    // explicit `"auto"` requests, never overwriting concrete per-turn overrides.
+    // When `fast_model` is local (`ProviderId::Local`) and the Builder is non-local:
+    // - `Fast` tier turns route solo to `local_fast` at $0 API cost with frontier fallback
+    //   (`escalation_model = Some(builder_alias)`).
+    // - `Standard`/`Deep` turns (non-inline) run `local_fast` as a read-only Scout and hand its
+    //   brief to the frontier Builder directly.
+    let (resolved_alias, escalation_model, scout_model) = match model_selection {
+        TurnModelSelection::Auto {
+            standard_fallback,
+            allow_tiering: true,
+        } => {
+            let builder_tier = if final_decision.model_tier == ModelTierChoice::Deep {
+                ModelTierChoice::Deep
+            } else {
+                ModelTierChoice::Standard
+            };
+            let builder_alias = resolve_tiered_model_alias(
+                &res.decider,
+                &res.engine.router,
+                standard_fallback,
+                builder_tier,
+            );
+            let local_fast = res
+                .decider
+                .fast_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .filter(|alias| {
+                    res.engine
+                        .router
+                        .resolve_alias(alias)
+                        .is_ok_and(|(_, m)| m.provider == ProviderId::Local)
+                });
+            let builder_is_non_local = res
+                .engine
+                .router
+                .resolve_alias(&builder_alias)
+                .is_ok_and(|(_, m)| m.provider != ProviderId::Local);
+            if final_decision.model_tier == ModelTierChoice::Fast
+                && let Some(fast_alias) = local_fast
+                && builder_is_non_local
+            {
+                (fast_alias.to_string(), Some(builder_alias), None)
+            } else if final_decision.strategy != ExecutionStrategy::DirectInline
+                && let Some(scout_alias) = local_fast
+                && builder_is_non_local
+            {
+                (builder_alias, None, Some(scout_alias.to_string()))
+            } else {
+                let alias = resolve_tiered_model_alias(
+                    &res.decider,
+                    &res.engine.router,
+                    standard_fallback,
+                    final_decision.model_tier,
+                );
+                let esc = if final_decision.model_tier == ModelTierChoice::Fast {
+                    let target = resolve_tiered_model_alias(
+                        &res.decider,
+                        &res.engine.router,
+                        standard_fallback,
+                        ModelTierChoice::Deep,
+                    );
+                    (target != alias).then_some(target)
+                } else {
+                    None
+                };
+                (alias, esc, None)
+            }
+        }
+        TurnModelSelection::Auto {
+            standard_fallback,
+            allow_tiering: false,
+        } => (standard_fallback.clone(), None, None),
+        TurnModelSelection::Explicit(alias) => (alias.clone(), None, None),
     };
 
     let bank1_tools: Vec<&String> = final_decision
@@ -2660,20 +3286,127 @@ async fn run_three_tier_decider(
     };
 
     let epoch_bank0 = select_epoch_bank0_tools(&input, &final_decision).map(|mut names| {
-        let always_on: &[&str] = if res.hosted {
-            &["call_deferred"]
-        } else {
-            &["subagent_spawn", "call_deferred"]
-        };
-        for always in always_on.iter().copied() {
-            if !names.contains(&always) {
-                names.push(always);
-            }
+        if names.contains(&"tool_search") && !names.contains(&"call_deferred") {
+            names.push("call_deferred");
+        }
+        names.push("ask_user");
+        names.push("task_update");
+        if !res.hosted && !names.contains(&"subagent_spawn") {
+            names.push("subagent_spawn");
         }
         names.into_iter().map(str::to_string).collect()
     });
 
-    (resolved_alias, bank1_hint, epoch_bank0, Some(decision_id))
+    DeciderTurnPlan {
+        model_alias: resolved_alias,
+        escalation_model,
+        scout_model,
+        strategy: final_decision.strategy,
+        bank1_hint,
+        epoch_bank0,
+        decision_id: Some(decision_id),
+    }
+}
+
+fn compact_workspace_file_listing(root: &Path, max_depth: usize, max_files: usize) -> Option<String> {
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        depth: usize,
+        max_depth: usize,
+        out: &mut Vec<String>,
+    ) {
+        if depth > max_depth || out.len() >= 200 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if matches!(
+                name_str.as_ref(),
+                ".git" | "target" | "__pycache__" | ".venv" | "node_modules"
+            ) {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                walk(base, &path, depth + 1, max_depth, out);
+            } else if let Ok(rel) = path.strip_prefix(base) {
+                out.push(rel.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    walk(root, root, 0, max_depth, &mut files);
+    if files.is_empty() {
+        return None;
+    }
+    files.sort();
+    let total = files.len();
+    files.truncate(max_files);
+    let mut listing = files.join("\n");
+    if total > max_files {
+        listing.push_str(&format!("\n... (+{} more)", total - max_files));
+    }
+    Some(listing)
+}
+
+async fn run_local_scout(
+    res: &mut TurnLoopResources,
+    turn_id: u64,
+    scout_alias: &str,
+    user_text: &str,
+) -> Option<String> {
+    let mut scout_cfg = res.engine.config.clone();
+    scout_cfg.subagent_observer = ObserverSlot(Some(
+        Arc::clone(&res.telemetry) as Arc<dyn crate::telemetry::events::TurnObserver>,
+    ));
+    let scout_task = match compact_workspace_file_listing(&res.workspace_root, 3, 40) {
+        Some(files) => format!("<workspace_files>\n{files}\n</workspace_files>\n\n{user_text}"),
+        None => user_text.to_string(),
+    };
+    let mut gen_opts = scout_cfg.generate_options.clone();
+    gen_opts.reasoning_effort = Some("none".to_string());
+    gen_opts.max_output_tokens = gen_opts.max_output_tokens.min(1024).max(512);
+    let mut spec = SubagentSpec::new(
+        format!("scout-turn-{turn_id}"),
+        AgentRole::Verifier,
+        scout_alias,
+        scout_task,
+    )
+    .with_budget(SubagentBudget {
+        max_steps: 4,
+        max_tokens: 24_000,
+        max_wall_ms: 60_000,
+    })
+    .with_compact_result_max_bytes(3_500);
+    spec.tier0_core = vec![("instructions".to_string(), LOCAL_SCOUT_INSTRUCTIONS.to_string())];
+    spec.mount_result_on_parent = false;
+    spec.now_ms = Some(now_epoch_ms());
+    spec.generate_options = Some(gen_opts);
+
+    let mut backend = res.backend.clone();
+    let report = spawn_subagent(
+        &mut backend,
+        res.engine.router.as_ref(),
+        res.engine.transport.as_deref(),
+        res.engine.dispatcher.as_ref(),
+        &res.engine.resolve,
+        &scout_cfg,
+        spec,
+    )
+    .await
+    .ok()?;
+    let trimmed = report.compact_result.trim();
+    if report.budget_exhausted || trimmed.is_empty() || trimmed.starts_with("[subagent ") {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 async fn execute_queued_turn(
@@ -2681,14 +3414,22 @@ async fn execute_queued_turn(
     turn: QueuedTurn,
     prev_pre_turn: &mut Option<String>,
 ) {
-    let model_alias = match turn.model_alias {
-        Some(alias) => {
-            let changed = {
-                let mut active = res.active_model.write().unwrap_or_else(|e| e.into_inner());
-                let changed = *active != alias;
-                *active = alias.clone();
-                changed
-            };
+    let mut input = turn.node_input.unwrap_or_else(|| NodeInput::new(None));
+    input.node.queue_mode = Some(turn.queue_mode);
+    let previous_root = res.workspace_root.clone();
+    if let Err(e) = res.select_workspace(turn.workspace.as_deref()) {
+        res.live_stream.record_event(&res.ipc_state.events, TurnEventKind::AttentionUpdate {
+            lane: AttentionLane::Now, summary: format!("Could not use the requested workspace: {e}"),
+        });
+        finish_turn_mailbox_state(res);
+        return;
+    }
+    if res.workspace_root != previous_root {
+        *prev_pre_turn = None;
+    }
+    let model_selection = match turn.model_alias {
+        Some(alias) if alias != "auto" => {
+            let changed = commit_model(&res.active_model, &res.fallback_model_alias, &alias);
             if changed {
                 res.live_stream.record_event(
                     &res.ipc_state.events,
@@ -2698,23 +3439,34 @@ async fn execute_queued_turn(
                 );
                 res.status.publish();
             }
-            alias
+            TurnModelSelection::Explicit(alias)
         }
-        None => res
-            .active_model
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone(),
+        Some(_) => TurnModelSelection::Auto {
+            standard_fallback: concrete_active_model(res),
+            allow_tiering: true,
+        },
+        None => {
+            let active = res
+                .active_model
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let is_auto_mode = active == "auto";
+            let standard_fallback = if is_auto_mode {
+                res.fallback_alias_now()
+            } else {
+                active
+            };
+            let allow_tiering = is_auto_mode || has_configured_tier_models(&res.decider);
+            TurnModelSelection::Auto {
+                standard_fallback,
+                allow_tiering,
+            }
+        }
     };
 
     if let Some(limit) = res.daily_budget_usd {
-        let exceeded = res
-            .engine
-            .router
-            .ledger()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .exceeds_usd_budget(limit);
+        let exceeded = res.engine.router.exceeds_usd_budget(limit);
         if exceeded {
             res.live_stream.record_event(
                 &res.ipc_state.events,
@@ -2739,9 +3491,10 @@ async fn execute_queued_turn(
         }
     }
 
-    res.live_stream.record_event(
+    let prompt_event = res.live_stream.record_event(
         &res.ipc_state.events,
         TurnEventKind::UserMessage {
+            node_id: Some(input.node.id.clone()), reply_to: input.node.reply_to.clone(),
             text: turn.user_text.clone(),
             source: input_source_tag(&turn.source),
             queue_mode: turn.queue_mode,
@@ -2780,15 +3533,32 @@ async fn execute_queued_turn(
         }
     };
 
-    let (model_alias, decider_hint, epoch_bank0_tools, decision_id) = if res.decider.enabled {
-        run_three_tier_decider(res, &model_alias, &turn.user_text).await
+    let DeciderTurnPlan {
+        model_alias,
+        escalation_model,
+        scout_model,
+        strategy,
+        bank1_hint: decider_hint,
+        epoch_bank0: epoch_bank0_tools,
+        decision_id,
+    } = if res.decider.enabled {
+        run_three_tier_decider(res, &model_selection, &turn.user_text).await
     } else {
-        let resolved = if model_alias == "auto" {
-            res.fallback_alias_now()
-        } else {
-            model_alias
+        let resolved = match model_selection {
+            TurnModelSelection::Auto {
+                standard_fallback, ..
+            } => standard_fallback,
+            TurnModelSelection::Explicit(alias) => alias,
         };
-        (resolved, None, None, None)
+        DeciderTurnPlan {
+            model_alias: resolved,
+            escalation_model: None,
+            scout_model: None,
+            strategy: ExecutionStrategy::BatchEditVerify,
+            bank1_hint: None,
+            epoch_bank0: None,
+            decision_id: None,
+        }
     };
 
     let effective_taint = compute_effective_taint(&res.backend).unwrap_or(TaintLevel::TrustedUser);
@@ -2807,19 +3577,41 @@ async fn execute_queued_turn(
             .await
     };
 
+    let turn_id = res.telemetry.next_turn_id();
+    let allow_scout_source = matches!(turn.source, InputSource::InteractiveUser)
+        || matches!(&turn.source, InputSource::ExternalEvent { tag } if tag.eq_ignore_ascii_case("eval"));
+    let scout_brief = if allow_scout_source
+        && let Some(scout_alias) = scout_model.as_deref()
+        && should_run_local_scout(strategy, &turn.user_text, prehydrated_files.is_some())
+    {
+        run_local_scout(res, turn_id, scout_alias, &turn.user_text).await
+    } else {
+        None
+    };
+
     let drift_notices =
         scan_external_drift_notices(res.builtin_suite.effector().as_ref(), &res.diff_tracker).await;
     // The disk is outside the store: bring the content facts of the files that notes were
     // written from up to date, so that the store's own staleness sees an external change.
     res.builtin_suite.refresh_note_sources().await;
     let mut pre_turn_parts = Vec::new();
+    if res.workspace_root != previous_root {
+        pre_turn_parts.push(format!("Workspace for this turn: {}", res.workspace_root.display()));
+    }
     if let Some(drift) = drift_notices {
         pre_turn_parts.push(drift);
     }
     if let Some(hint) = decider_hint {
         pre_turn_parts.push(hint);
     }
-    if let Some(hydrated) = prehydrated_files {
+    if let Some(brief) = scout_brief {
+        pre_turn_parts.push(format!(
+            "<local_scout_brief>\n{brief}\n</local_scout_brief>\n\
+             The local read-only scout already inspected the workspace above. \
+             Do NOT re-read large logs or repeat exploration unless a detail is missing. \
+             Apply the minimal edit directly and run the test once to verify."
+        ));
+    } else if let Some(hydrated) = prehydrated_files {
         pre_turn_parts.push(hydrated);
     }
     if let Some(hook_ctx_str) = pre_turn_context {
@@ -2838,21 +3630,36 @@ async fn execute_queued_turn(
         res.apperception.note(&question, &answer, false);
     }
 
-    let turn_id = res.telemetry.next_turn_id();
     res.telemetry.begin_turn();
     if let Some(id) = &decision_id {
         res.apperception.attach_turn(id, turn_id);
     }
     let tool_errors = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let user_steers = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let mut current_req = TurnRequest::new(model_alias.clone(), turn.user_text)
+    let original_user_text = turn.user_text.clone();
+    let original_source = turn.source.clone();
+    let mut active_turn_model = model_alias.clone();
+    let mut escalated = false;
+    let mut harness_tier0 = vec![(
+        "harness".to_string(),
+        HARNESS_PROTOCOL_INSTRUCTIONS.to_string(),
+    )];
+    if matches!(original_source, InputSource::InteractiveUser) {
+        harness_tier0.push(("clarification".into(), INTERACTIVE_CLARIFICATION.into()));
+    }
+    let mut current_req = TurnRequest::new(active_turn_model.clone(), turn.user_text)
         .with_source(turn.source)
-        .with_now_ms(now_epoch_ms());
-    if let Some(ctx_str) = combined_pre_turn {
+        .with_now_ms(prompt_event.timestamp_ms)
+        .with_extra_tier0(harness_tier0.clone());
+    current_req.node_input = Some(input.clone());
+    if let Some(ctx_str) = combined_pre_turn.clone() {
         current_req = current_req.with_pre_turn_context(ctx_str);
     }
     if let Some(bank0_subset) = epoch_bank0_tools {
         current_req = current_req.with_allowed_bank0_tools(bank0_subset);
+    }
+    if let Some(esc) = &escalation_model {
+        current_req = current_req.with_escalation_model(esc.clone());
     }
 
     let mut stop_retry_count: usize = 0;
@@ -2877,7 +3684,8 @@ async fn execute_queued_turn(
         );
 
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<StreamEvent>();
-        let req_with_tx = current_req.clone().with_event_tx(ev_tx);
+        let mut req_with_tx = current_req.clone().with_event_tx(ev_tx);
+        req_with_tx.steer_queue = Some(res.ipc_state.steering.clone());
 
         let live_for_stream = Arc::clone(&res.live_stream);
         let events_for_stream = Arc::clone(&res.ipc_state.events);
@@ -2885,9 +3693,11 @@ async fn execute_queued_turn(
         let status_for_stream = Arc::clone(&res.status);
         let tool_errors_for_stream = Arc::clone(&tool_errors);
         let stream_task = tokio::spawn(async move {
+            let mut follows_response = false;
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
                     StreamEvent::TextDelta { text } => {
+                        follows_response |= !text.is_empty();
                         live_for_stream.record_event(
                             &events_for_stream,
                             TurnEventKind::TextDelta { text },
@@ -2903,6 +3713,7 @@ async fn execute_queued_turn(
                         live_for_stream.record_event(
                             &events_for_stream,
                             TurnEventKind::ToolCallStarted {
+                                follows_response,
                                 tool_call_id: call.id,
                                 tool_name: call.name,
                                 args_preview: redacted_preview(
@@ -2912,11 +3723,26 @@ async fn execute_queued_turn(
                             },
                         );
                     }
+                    StreamEvent::Steered { message, node, timestamp_ms } => {
+                        follows_response = false;
+                        live_for_stream.record_event(&events_for_stream, TurnEventKind::TurnFinished {
+                            outcome: TurnOutcome::CancelledBySteer,
+                        });
+                        live_for_stream.record_event_at(&events_for_stream, TurnEventKind::UserMessage {
+                            node_id: node.as_ref().map(|n| n.id.clone()), reply_to: node.and_then(|n| n.reply_to),
+                            text: message, source: "user".into(), queue_mode: SubmitQueueMode::Steer,
+                        }, timestamp_ms);
+                    }
                     StreamEvent::ToolFinished {
+                        tool_name,
                         tool_call_id,
                         is_error,
                         content,
                     } => {
+                        if !is_error && is_background_ack(&tool_name, &content) {
+                            // The launch succeeded. Its matching completion event settles this node.
+                            continue;
+                        }
                         if is_error {
                             tool_errors_for_stream.fetch_add(1, Ordering::Relaxed);
                         }
@@ -2925,13 +3751,14 @@ async fn execute_queued_turn(
                             TurnEventKind::ToolCallFinished {
                                 tool_call_id,
                                 is_error,
-                                summary: redacted_preview(&redactor_for_stream, &content),
+                                summary: tool_result_preview(&redactor_for_stream, &tool_name, &content, is_error),
                             },
                         );
                         // Tool results can change the effective taint.
                         status_for_stream.publish();
                     }
                     StreamEvent::CallCompleted { model, usage } => {
+                        follows_response = false;
                         live_for_stream.record_event(
                             &events_for_stream,
                             TurnEventKind::Usage {
@@ -2957,23 +3784,16 @@ async fn execute_queued_turn(
         });
 
         let ipc_for_steer = Arc::clone(&res.ipc_state);
-        let live_for_steer = Arc::clone(&res.live_stream);
         let status_for_steer = Arc::clone(&res.status);
         let telemetry_for_steer = Arc::clone(&res.telemetry);
         let steers_for_turn = Arc::clone(&user_steers);
         let mut backend_for_turn = res.backend.clone();
         let turn_res = res
             .engine
-            .run_turn_with_steer(&mut backend_for_turn, req_with_tx, move || {
-                let msg = ipc_for_steer.steering.take_steer()?;
+            .run_turn_with_node_steer(&mut backend_for_turn, req_with_tx, move || {
+                let msg = ipc_for_steer.steering.take_node_steer()?;
                 telemetry_for_steer.note_steer();
                 steers_for_turn.fetch_add(1, Ordering::Relaxed);
-                live_for_steer.record_event(
-                    &ipc_for_steer.events,
-                    TurnEventKind::SteerInjected {
-                        message: msg.clone(),
-                    },
-                );
                 status_for_steer.publish();
                 Some(msg)
             })
@@ -2984,6 +3804,26 @@ async fn execute_queued_turn(
         let reports = match turn_res {
             Ok(r) => r,
             Err(err) => {
+                if !escalated
+                    && let Some(esc) = escalation_model.clone()
+                {
+                    escalated = true;
+                    active_turn_model = esc;
+                    current_req = TurnRequest::new(
+                        active_turn_model.clone(),
+                        original_user_text.clone(),
+                    )
+                    .with_source(original_source.clone())
+                    .with_now_ms(prompt_event.timestamp_ms)
+                    .with_extra_tier0(harness_tier0.clone());
+                    current_req.node_input = Some(input.clone());
+                    let pre = match &combined_pre_turn {
+                        Some(existing) => format!("{existing}\n\n{ESCALATION_STEERING_NOTE}"),
+                        None => ESCALATION_STEERING_NOTE.to_string(),
+                    };
+                    current_req = current_req.with_pre_turn_context(pre);
+                    continue;
+                }
                 res.live_stream.record_event(
                     &res.ipc_state.events,
                     TurnEventKind::AttentionUpdate {
@@ -2996,6 +3836,12 @@ async fn execute_queued_turn(
             }
         };
 
+        if reports.iter().any(|r| r.escalated) {
+            escalated = true;
+            if let Some(esc) = &escalation_model {
+                active_turn_model = esc.clone();
+            }
+        }
         if reports.iter().any(|r| r.rebased.is_some()) {
             any_rebased = true;
         }
@@ -3004,6 +3850,25 @@ async fn execute_queued_turn(
             break;
         };
         final_outcome = last_report.outcome.clone();
+        if !escalated
+            && matches!(
+                last_report.outcome,
+                TurnOutcome::BudgetExhausted | TurnOutcome::InterruptedByCrash
+            )
+            && let Some(esc) = escalation_model.clone()
+        {
+            escalated = true;
+            active_turn_model = esc;
+            let steering = match last_report.retry_note(&res.redactor) {
+                Some(note) => format!("{ESCALATION_STEERING_NOTE}\n{note}"),
+                None => ESCALATION_STEERING_NOTE.to_string(),
+            };
+            current_req = TurnRequest::new(active_turn_model.clone(), steering)
+            .with_source(InputSource::HookRetry)
+            .with_now_ms(now_epoch_ms())
+            .with_extra_tier0(harness_tier0.clone());
+            continue;
+        }
         res.live_stream
             .ensure_final_text_recorded(&last_report.final_text);
 
@@ -3059,12 +3924,22 @@ async fn execute_queued_turn(
                             );
                         }
 
+                        let retry_prompt = if !escalated
+                            && let Some(esc) = escalation_model.clone()
+                        {
+                            escalated = true;
+                            active_turn_model = esc;
+                            format!("{ESCALATION_STEERING_NOTE}\nAddress stop hook feedback: {reason}")
+                        } else {
+                            format!("Address stop hook feedback: {reason}")
+                        };
                         current_req = TurnRequest::new(
-                            model_alias.clone(),
-                            format!("Address stop hook feedback: {reason}"),
+                            active_turn_model.clone(),
+                            retry_prompt,
                         )
                         .with_source(InputSource::HookRetry)
-                        .with_now_ms(now_epoch_ms());
+                        .with_now_ms(now_epoch_ms())
+                        .with_extra_tier0(harness_tier0.clone());
                         continue;
                     }
                 }
@@ -3117,15 +3992,14 @@ async fn execute_queued_turn(
     let mut burst = res.store.burst();
     res.telemetry.end_turn(&final_outcome);
     if let Some(id) = &decision_id {
-        res.apperception.finish_turn(
-            id,
-            res.apperception.outcome_of(
-                &final_outcome,
-                tool_errors.load(Ordering::Relaxed),
-                u64::try_from(stop_retry_count).unwrap_or(u64::MAX),
-                user_steers.load(Ordering::Relaxed),
-            ),
+        let mut outcome = res.apperception.outcome_of(
+            &final_outcome,
+            tool_errors.load(Ordering::Relaxed),
+            u64::try_from(stop_retry_count).unwrap_or(u64::MAX),
+            user_steers.load(Ordering::Relaxed),
         );
+        outcome.escalated = escalated;
+        res.apperception.finish_turn(id, outcome);
     }
     if res.store.homed() {
         // Turn end in a homed store: the telemetry of the turn is written, then everything is
@@ -3152,6 +4026,18 @@ fn finish_turn_mailbox_state(res: &TurnLoopResources) {
     let has_more_queued = {
         let mut mb = res.mailbox.lock().unwrap_or_else(|e| e.into_inner());
         mb.turn_active = false;
+        // Steers arriving after the final model call still belong to the finishing workspace.
+        let workspace = mb.workspace.clone();
+        for (message, node_input) in res.ipc_state.steering.drain_node_steers().into_iter().rev() {
+            mb.prompts.push_front(QueuedTurn {
+                node_input,
+                workspace: workspace.clone(),
+                source: InputSource::InteractiveUser,
+                queue_mode: SubmitQueueMode::Steer,
+                user_text: message,
+                model_alias: None,
+            });
+        }
         !mb.prompts.is_empty()
             || res.ipc_state.steering.has_steer()
             || res.ipc_state.steering.follow_up_len() > 0
@@ -3163,16 +4049,60 @@ fn finish_turn_mailbox_state(res: &TurnLoopResources) {
     res.status.publish();
 }
 
+fn is_background_ack(tool: &str, content: &str) -> bool {
+    tool == "subagent_spawn" && serde_json::from_str::<serde_json::Value>(content)
+        .is_ok_and(|v| v["background"] == true && v["status"] == "running")
+}
+
+/// Keep the worker's actual reply visible before truncating a structured tool result.
+fn tool_result_preview(redactor: &SecretRedactor, name: &str, content: &str, is_error: bool) -> Option<String> {
+    if name == "subagent_spawn" && is_error
+        && let Ok(payload) = serde_json::from_str::<serde_json::Value>(content)
+        && payload["conflict"] == true
+    {
+        let paths = payload["conflicting_files"].as_array().into_iter().flatten()
+            .filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ");
+        let worktree = payload["preserved_worktree"].as_str().unwrap_or("the worker worktree");
+        return redacted_preview(redactor, &format!("Merge conflict in {paths}. Edits preserved in {worktree}."));
+    }
+    if matches!(name, "subagent_spawn" | "swarm_run")
+        && let Ok(result) = serde_json::from_str::<serde_json::Value>(content)
+        && let Some(message) = ["error", "compact_result", "summary"].iter()
+            .find_map(|key| result.get(key)?.as_str())
+    {
+        let id = result.get("id").or_else(|| result.get("swarm_id")).and_then(|v| v.as_str());
+        let text = match id {
+            Some(id) => format!("{id} · {message}"),
+            None => message.to_string(),
+        };
+        return redacted_preview(redactor, &text);
+    }
+    let safe = redactor.redact(content).text;
+    let preview = bounded_preview(&safe);
+    if let Some(finding) = crate::operation_result::finding(name, &safe, is_error) {
+        let headline = format!("Result · {finding}");
+        return Some(match preview {
+            Some(detail) if !detail.starts_with(&headline) => format!("{headline}\n{detail}"),
+            Some(detail) => detail,
+            None => headline,
+        });
+    }
+    preview
+}
+
 /// Redact `text` with the daemon's secret redactor, then cap it at 200 characters.
 /// Redaction runs on the whole text first so a secret cannot survive by being cut in half.
 fn redacted_preview(redactor: &SecretRedactor, text: &str) -> Option<String> {
+    bounded_preview(&redactor.redact(text).text)
+}
+
+fn bounded_preview(redacted: &str) -> Option<String> {
     const MAX_CHARS: usize = 200;
-    let redacted = redactor.redact(text).text;
     if redacted.is_empty() {
         return None;
     }
     if redacted.chars().count() <= MAX_CHARS {
-        return Some(redacted);
+        return Some(redacted.to_string());
     }
     let mut out: String = redacted.chars().take(MAX_CHARS - 1).collect();
     out.push('\u{2026}');
@@ -3187,6 +4117,7 @@ impl DaemonHost {
     /// Start `agathodaemond` end-to-end: lock acquisition, durable backend, hooks/mirror,
     /// tools/MCP/desktop registration, Continuum event loop, and `0600` Unix IPC server.
     pub async fn start(cfg: DaemonHostConfig) -> Result<RunningDaemon> {
+        let directory_config = (!cfg.managed_thread).then(|| cfg.clone());
         let _ = crate::sandbox::enable_child_subreaper();
 
         // 1. Single-daemon exclusive flock.
@@ -3232,7 +4163,15 @@ impl DaemonHost {
                 .vault_path
                 .clone()
                 .unwrap_or_else(|| cfg.store_dir.join(VAULT_FILE));
-            let sync = StateSync::new(backend.clone(), state_files(&cfg.store_dir, &vault_path));
+            let files = if cfg.managed_thread {
+                let local = cfg.store_dir.join(VAULT_FILE);
+                state_files(&cfg.store_dir, &local).into_iter()
+                    .filter(|f| f.name != "vault.json" && f.name != "pricing.json")
+                    .collect()
+            } else {
+                state_files(&cfg.store_dir, &vault_path)
+            };
+            let sync = StateSync::new(backend.clone(), files);
             sync.pull()?;
             Some(sync)
         } else {
@@ -3253,7 +4192,7 @@ impl DaemonHost {
             Option<Arc<RemoteEffector>>,
             Option<Arc<GuardedEffector>>,
         ) = if client_mode {
-            let remote = Arc::new(RemoteEffector::new());
+            let remote = cfg.managed_remote_effector.clone().unwrap_or_else(|| Arc::new(RemoteEffector::new()));
             (
                 Arc::clone(&remote) as Arc<dyn Effector>,
                 Arc::new(SandboxedRunner::unrouted()),
@@ -3347,7 +4286,7 @@ impl DaemonHost {
             redactor.add_secret(key.expose().trim());
         }
         let router = if let Some(r) = cfg.router_override.clone() {
-            for (provider, secret) in &router_keys {
+            for (provider, secret) in router_keys.iter().filter(|_| !cfg.managed_thread) {
                 if let Some((profile, aliases)) =
                     agd_config.provider_endpoint(provider, secret.expose().to_string())
                 {
@@ -3383,6 +4322,7 @@ impl DaemonHost {
                 ..TelemetryConfig::default()
             },
         );
+        telemetry.restore_worker_history(cfg.store_dir.join(crate::store_home::WORKER_HISTORY_FILE), &redactor);
         // The decision record: the user's words, so its own History, never telemetry.
         let apperception = Apperception::new(
             match &cfg.record_store {
@@ -3422,27 +4362,42 @@ impl DaemonHost {
             providers.spawn_price_refresh();
         }
 
-        let mut initial_model_alias = resolve_initial_model_alias(&router, &agd_config.default_model);
+        let mut initial_fallback_alias =
+            resolve_initial_model_alias(&router, &agd_config.default_model);
+        let mut initial_model_alias = if agd_config.default_model.trim().eq_ignore_ascii_case("auto") {
+            "auto".to_string()
+        } else {
+            initial_fallback_alias.clone()
+        };
         for line in startup_warnings(
             &agd_config,
             &router_keys,
             &router,
-            &initial_model_alias,
+            &initial_fallback_alias,
             raw_config_toml.as_deref(),
         ) {
             eprintln!("agd: warning: {line}");
         }
         // The model the user last chose, when it still resolves (a key may have gone away).
-        let model_state_path = crate::model_state::model_state_path(
-            &cfg.vault_path.clone().unwrap_or_else(|| cfg.store_dir.join(VAULT_FILE)),
-        );
+        let model_state_path = if cfg.managed_thread {
+            cfg.store_dir.join("model.json")
+        } else {
+            crate::model_state::model_state_path(&cfg.vault_path.clone().unwrap_or_else(|| cfg.store_dir.join(VAULT_FILE)))
+        };
         if let Some(saved) = crate::model_state::load_model(&model_state_path) {
-            match providers.resolve_model(&saved) {
-                Ok(spec) => initial_model_alias = spec,
-                Err(_) => eprintln!(
-                    "agd: warning: the saved model \"{}\" is no longer available; using \"{initial_model_alias}\"",
-                    saved.chars().filter(|c| !c.is_control()).take(100).collect::<String>()
-                ),
+            if saved.trim().eq_ignore_ascii_case("auto") {
+                initial_model_alias = "auto".to_string();
+            } else {
+                match providers.resolve_model(&saved) {
+                    Ok(spec) => {
+                        initial_model_alias = spec.clone();
+                        initial_fallback_alias = spec;
+                    }
+                    Err(_) => eprintln!(
+                        "agd: warning: the saved model \"{}\" is no longer available; using \"{initial_model_alias}\"",
+                        saved.chars().filter(|c| !c.is_control()).take(100).collect::<String>()
+                    ),
+                }
             }
         }
 
@@ -3451,7 +4406,7 @@ impl DaemonHost {
         let existing_exchanges = load_sorted_stream_exchanges(&backend)?;
         let mirror_path = mirror.recover_and_sync(&existing_exchanges, &cfg.continuum_id)?;
         let initial_lines = exchanges_to_display_lines(&existing_exchanges);
-        let initial_items = exchanges_to_transcript_items(&existing_exchanges, &redactor);
+        let initial_items = exchanges_to_transcript_items(&existing_exchanges, &redactor, &telemetry.workers.borrow().recent);
 
         let mut scheduler_inner = IntentionScheduler::new();
         scheduler_inner.load_from_backend(&backend)?;
@@ -3462,8 +4417,10 @@ impl DaemonHost {
             ipc_state.enable_remote_effector(Arc::clone(remote));
         }
         let mut capabilities = feature_capabilities(client_mode);
+        if directory_config.is_some() { capabilities.push(agd_proto::CAPABILITY_THREADS.into()); }
         capabilities.push(agd_proto::CAPABILITY_PROVIDERS.to_string());
         capabilities.push(agd_proto::CAPABILITY_MODELS.to_string());
+        capabilities.push(agd_proto::CAPABILITY_QUESTIONS.to_string());
         capabilities.push(agd_proto::CAPABILITY_TRANSCRIPT_V1.to_string());
         capabilities.push(agd_proto::CAPABILITY_CONTEXT.to_string());
         capabilities.push(agd_proto::CAPABILITY_AGATHO_V1.to_string());
@@ -3506,6 +4463,12 @@ impl DaemonHost {
         let mut pin_registry = load_pin_registry(&cfg.store_dir);
         let mut registry = ToolRegistry::new();
 
+        let prompt_cache_scope = {
+            let store = backend.inner().lock().unwrap_or_else(|e| e.into_inner());
+            crate::engine::cache_scope::PromptCacheScope::open(&store, effector.clone(), client_mode)
+                .map_err(|err| tracing::warn!(error = %err, "prompt cache routing unavailable"))
+                .ok()
+        };
         let mut builtin_suite =
             BuiltInToolSuite::with_effector_at(&cfg.workspace_root, backend.clone(), effector)
                 .with_diff_tracker(Arc::clone(&shared_diff_tracker));
@@ -3527,9 +4490,7 @@ impl DaemonHost {
                 );
             }));
         }
-        let notes_suite = builtin_suite.clone();
-        let note_user_text: Arc<dyn Fn(&str) + Send + Sync> =
-            Arc::new(move |text| notes_suite.note_user_text(text));
+        let default_tools = builtin_suite.clone();
         let folder_index = crate::folder_index::FolderIndexSource::new(Arc::clone(
             builtin_suite.effector(),
         ));
@@ -3573,7 +4534,12 @@ impl DaemonHost {
         .with_redactor(redactor.clone())
         .with_approval_handler(Arc::clone(&approval_broker) as Arc<dyn ApprovalHandler>)
         .with_escalation_sink(escalation_sink)
+        .with_tier_models(
+            agd_config.decider.fast_model.clone(),
+            agd_config.decider.deep_model.clone(),
+        )
         .with_engine_config(TurnEngineConfig {
+            prompt_cache_scope: prompt_cache_scope.clone(),
             // Subagent loops report their calls and tool calls to telemetry (role `subagent`).
             subagent_observer: crate::engine::ObserverSlot(Some(
                 Arc::clone(&telemetry) as Arc<dyn crate::telemetry::events::TurnObserver>
@@ -3632,7 +4598,13 @@ impl DaemonHost {
         let stream_redactor = redactor.clone();
         // The mind learns which secrets exist (names and descriptions) from the permission
         // engine's file (local) or from what golem sent (client effector).
-        let sent_index = crate::secret_index::SentIndex::default();
+        let sent_index = cfg.managed_secret_index.clone().unwrap_or_default();
+        let threads = directory_config.map(|mut child| {
+            child.router_override = Some(router.clone());
+            child.managed_remote_effector = remote_effector.clone();
+            child.managed_secret_index = Some(sent_index.clone());
+            ThreadDirectory::new(child, redactor.clone()).map(Arc::new)
+        }).transpose()?;
         let index_source = match &guarded {
             Some(g) => crate::secret_index::SecretIndexSource::Local(Arc::clone(g)),
             None => crate::secret_index::SecretIndexSource::Sent(sent_index.clone()),
@@ -3641,7 +4613,7 @@ impl DaemonHost {
             Arc::clone(&router),
             registry,
             policy_config.clone(),
-            redactor,
+            redactor.clone(),
             ElisionConfig::default(),
         )
         .with_approval_handler(Arc::clone(&approval_broker) as Arc<dyn ApprovalHandler>)
@@ -3649,6 +4621,7 @@ impl DaemonHost {
         .with_secret_index(index_source)
         .with_folder_index(folder_index)
         .with_config(TurnEngineConfig {
+            prompt_cache_scope,
             budget_tokens: agd_config.budget_tokens,
             max_steps_per_turn: cfg
                 .max_steps_per_turn
@@ -3678,16 +4651,27 @@ impl DaemonHost {
         if wake_out.trigger_rebase || !wake_out.core_sections.is_empty() {
             engine.request_wake(&mut backend)?;
         }
+        let has_instructions = backend
+            .get(&ShardId::Continuum, &keys::core("instructions"), &Prop::Text)?
+            .is_some_and(|f| !f.value.is_empty());
+        if !has_instructions {
+            backend.put_in_place(
+                &ShardId::Continuum,
+                &keys::core("instructions"),
+                Prop::Text,
+                DEFAULT_CORE_INSTRUCTIONS.as_bytes(),
+            )?;
+        }
 
         // 7. Spawn Continuum Event & Zero-Cost Rest Loop.
-        let mailbox = Arc::new(Mutex::new(TurnMailbox::default()));
+        let mailbox = Arc::new(Mutex::new(TurnMailbox::recover(&mut backend, &existing_exchanges)?));
         let active_model = Arc::new(RwLock::new(initial_model_alias.clone()));
-        let fallback_model_alias = Arc::new(RwLock::new(initial_model_alias.clone()));
+        let fallback_model_alias = Arc::new(RwLock::new(initial_fallback_alias.clone()));
         let pending_model: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let active_workers = Arc::new(AtomicUsize::new(0));
         let pending_clean_rebase = Arc::new(AtomicBool::new(false));
 
         let status = Arc::new(StatusPublisher {
+            thread_status: cfg.managed_status.clone(),
             ipc_state: Arc::clone(&ipc_state),
             backend: backend.clone(),
             router: Arc::clone(&router),
@@ -3695,10 +4679,20 @@ impl DaemonHost {
             approval_broker: Arc::clone(&approval_broker),
             live_stream: Arc::clone(&live_stream),
             active_model: Arc::clone(&active_model),
-            active_workers: Arc::clone(&active_workers),
+            telemetry: Arc::clone(&telemetry),
             redactor: stream_redactor.clone(),
             last: Mutex::new(None),
         });
+        {
+            let mut workers = telemetry.workers.subscribe();
+            let publisher = Arc::downgrade(&status);
+            tokio::spawn(async move {
+                while workers.changed().await.is_ok() {
+                    let Some(status) = publisher.upgrade() else { break };
+                    status.publish();
+                }
+            });
+        }
         {
             let live = Arc::clone(&live_stream);
             let events = Arc::clone(&ipc_state.events);
@@ -3736,7 +4730,16 @@ impl DaemonHost {
             }));
         }
 
+        let workspaces = guarded.as_ref().map(|guard| Arc::new(LocalWorkspaces {
+            default: LocalWorkspace { builtin: builtin_suite.clone(), guard: guard.clone(), runner: sandbox_runner.clone() },
+            dirs: cfg.permission_dirs.clone(),
+            broker: approval_broker.clone(),
+            others: Mutex::new(HashMap::new()),
+        }));
         let loop_res = TurnLoopResources {
+            workspaces: workspaces.clone(),
+            orchestration: orch_suite,
+            preview: m5_suite,
             hosted: client_mode,
             engine,
             backend: backend.clone(),
@@ -3749,7 +4752,6 @@ impl DaemonHost {
             mailbox: Arc::clone(&mailbox),
             live_stream: Arc::clone(&live_stream),
             active_model: Arc::clone(&active_model),
-            active_workers: Arc::clone(&active_workers),
             status: Arc::clone(&status),
             redactor: stream_redactor,
             pending_clean_rebase: Arc::clone(&pending_clean_rebase),
@@ -3800,7 +4802,7 @@ impl DaemonHost {
 
         // Provider keys marked in the secrets file follow the file: picked up when golem changes
         // it (local daemon only). Errors from a file that became invalid go to the log once.
-        if let Some(g) = guarded.clone() {
+        if let Some(g) = guarded.clone().filter(|_| !cfg.managed_thread) {
             let weak_providers = Arc::downgrade(&providers);
             let mut stop = shutdown_rx.clone();
             tokio::spawn(async move {
@@ -3836,9 +4838,11 @@ impl DaemonHost {
         // 9. Bind UnixIpcServer with lock-free InferHandler + DaemonControlHandler.
         let infer_handler = Arc::new(RouterInferHandler {
             router: Arc::clone(&router),
-            fallback_alias: initial_model_alias,
+            fallback_alias: initial_fallback_alias,
         });
         let control_handler = Arc::new(DaemonControlHandler {
+            threads: threads.clone(),
+            workspaces,
             ipc_state: Arc::clone(&ipc_state),
             backend: backend.clone(),
             router: Arc::clone(&router),
@@ -3859,24 +4863,29 @@ impl DaemonHost {
             hosted: client_mode,
             secret_index: client_mode.then(|| sent_index.clone()),
             remote_effector,
-            note_user_text,
+            default_tools,
             telemetry: Arc::clone(&telemetry),
             apperception: Arc::clone(&apperception),
             store: Arc::clone(&store),
         });
 
-        let ipc_server = UnixIpcServer::bind_with_control(
-            IpcServerConfig::new(&cfg.socket_path),
-            ipc_state,
-            infer_handler,
-            control_handler,
-        )
-        .await?;
+        let endpoint = ThreadEndpoint { state: ipc_state.clone(), control: control_handler.clone(), lease: None };
+        let ipc_server = if cfg.managed_thread {
+            // The root routes requests and subscriptions in process. Only it exposes the
+            // provider vault and the client-effector attachment endpoint.
+            None
+        } else {
+            Some(UnixIpcServer::bind_with_control(
+                IpcServerConfig::new(&cfg.socket_path), ipc_state, infer_handler, control_handler,
+            ).await?)
+        };
 
         Ok(RunningDaemon {
+            threads,
+            endpoint,
             socket_path: cfg.socket_path,
             lock: Some(lock),
-            ipc_server: Some(ipc_server),
+            ipc_server,
             loop_handle: Some(loop_handle),
             shutdown_tx,
             shutdown_rx,
@@ -3986,6 +4995,8 @@ async fn scan_external_drift_notices(
 
 /// Handle to a running `agathodaemond` Continuum daemon instance.
 pub struct RunningDaemon {
+    threads: Option<Arc<ThreadDirectory>>,
+    endpoint: ThreadEndpoint,
     socket_path: PathBuf,
     lock: Option<DaemonLock>,
     ipc_server: Option<UnixIpcServer>,
@@ -4006,6 +5017,7 @@ pub struct RunningDaemon {
 }
 
 impl RunningDaemon {
+    pub(crate) fn thread_endpoint(&self) -> ThreadEndpoint { self.endpoint.clone() }
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
@@ -4046,6 +5058,9 @@ impl RunningDaemon {
     /// Gracefully cancel pending approvals, stop the background Continuum loop, run
     /// `SessionEnd` hooks, shut down MCP clients & IPC server, flush storage, and release `DaemonLock`.
     pub async fn shutdown(mut self) -> Result<()> {
+        if let Some(directory) = self.threads.take() {
+            Box::pin(directory.shutdown()).await?;
+        }
         let _ = self.shutdown_tx.send(true);
         self.wakeup_notify.notify_waiters();
         self.approval_broker.cancel_all();
@@ -4147,6 +5162,149 @@ mod tests {
 
     /// The drift scan reads the tracked files through the effector (async, no direct host
     /// access) and reports modified / deleted files.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn threads_overlap_replies_resume_after_restart_and_model_histories_are_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("run/daemon.sock");
+        let store = dir.path().join("store");
+        let ws = dir.path().join("work");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::write(ws.join("note.txt"), "file content").unwrap();
+        let transport = Arc::new(MockTransport::new());
+        let mut policy = default_daemon_policy(false);
+        policy.rules.insert(0, PolicyRule {
+            principal: "*".into(), tool: "fs_read".into(), target: "*".into(),
+            min_taint: None, categories: None,
+            verdict: RuleVerdict::Ask { lane: AttentionLane::Now, reason: "confirm read".into() },
+        });
+        let config = DaemonHostConfig::new(&sock, &store).with_workspace_root(&ws)
+            .with_agd_config(anthropic_test_config()).with_policy_config(policy)
+            .with_transport_override(transport.clone());
+        let connect = || crate::ipc::UnixIpcClient::connect_unix(&sock, crate::ipc::ClientInfo::new("golem", "test"));
+        let daemon = DaemonHost::start(config.clone()).await.unwrap();
+        let (mut client, welcome) = connect().await.unwrap();
+        assert!(welcome.capabilities.iter().any(|c| c == agd_proto::CAPABILITY_THREADS));
+        let thread = |id: &str, request| IpcRequest::ThreadRequest { thread_id: id.into(), request: Box::new(request) };
+        let submit = |text: &str| IpcRequest::SubmitPrompt { reply_to: None, source: "tui".into(), mode: SubmitQueueMode::StartOrSteer,
+            message: text.into(), workspace: None, model_alias: None };
+        let wait_text = async |client: &mut crate::ipc::UnixIpcClient, id: &str, text: &str| {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let IpcResponse::StreamSnapshot(s) = client.request(thread(id, IpcRequest::StreamSnapshot)).await.unwrap() else { panic!("no snapshot") };
+                    if s.status.continuum_idle && s.transcript.iter().any(|t| matches!(t, TranscriptItem::Assistant { text: s, .. } if s == text)) { return s; }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap()
+        };
+        transport.push_sse_chunks(sse_tool_call_chunks("read", "fs_read", json!({"path":"note.txt"})));
+        assert!(matches!(client.request(thread("alpha", submit("orchid-alpha assignment"))).await.unwrap(), IpcResponse::Ack { accepted: true, .. }));
+        let approval = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if let IpcResponse::Status(status) = client.request(thread("alpha", IpcRequest::Status)).await.unwrap()
+                    && let Some(p) = status.pending_approvals.first() { break p.id.clone(); }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        transport.take_recorded();
+        transport.push_sse_chunks(sse_text_chunks("second thread complete"));
+        client.request(thread("beta", submit("tulip-beta assignment"))).await.unwrap();
+        wait_text(&mut client, "beta", "second thread complete").await;
+        let requests = transport.take_recorded();
+        assert!(requests.iter().any(|req| String::from_utf8_lossy(&req.body).contains("tulip-beta")));
+        assert!(!requests.iter().any(|req| String::from_utf8_lossy(&req.body).contains("orchid-alpha")));
+        assert!(!client.status().await.unwrap().continuum_idle);
+        transport.push_sse_chunks(sse_text_chunks("first thread complete"));
+        client.request(thread("alpha", IpcRequest::ResolveApproval { id: approval, approve: true, note: None, answer: None })).await.unwrap();
+        let alpha = wait_text(&mut client, "alpha", "first thread complete").await;
+        let response = alpha.transcript.iter().find_map(|item| match item {
+            TranscriptItem::Assistant { text, node } if text == "first thread complete" => node.clone(),
+            _ => None,
+        }).expect("addressable response");
+        let prompt_id = alpha.transcript.iter().find_map(|item| match item {
+            TranscriptItem::User { node_id, text, .. } if text == "orchid-alpha assignment" => node_id.clone(),
+            _ => None,
+        }).expect("addressable prompt");
+        assert_eq!(response, ConversationNodeRef::Response { prompt_id, index: 0 });
+        client.target_thread(Some("beta"));
+        let wrong_thread = client.submit_prompt_to("tui", SubmitQueueMode::FollowUp, "wrong thread", None, None, Some(response.clone())).await.unwrap_err();
+        assert!(wrong_thread.to_string().contains("unknown_node"), "{wrong_thread}");
+        drop(client);
+        daemon.shutdown().await.unwrap();
+        let daemon = DaemonHost::start(config.clone()).await.unwrap();
+        let (mut client, _) = connect().await.unwrap();
+        let IpcResponse::ThreadList { threads } = client.request(IpcRequest::ThreadList).await.unwrap() else { panic!("no threads") };
+        assert!(threads.iter().any(|t| t.id == "alpha") && threads.iter().any(|t| t.id == "beta"));
+        transport.take_recorded();
+        transport.push_sse_chunks(sse_text_chunks("continued alpha"));
+        client.target_thread(Some("alpha"));
+        client.submit_prompt_to("tui", SubmitQueueMode::FollowUp, "please continue", None, None, Some(response.clone())).await.unwrap();
+        let s = wait_text(&mut client, "alpha", "continued alpha").await;
+        assert!(s.transcript.iter().any(|t| matches!(t, TranscriptItem::User { text, .. } if text.contains("orchid-alpha"))));
+        let (reply_id, live_time) = s.transcript.iter().find_map(|item| match item {
+            TranscriptItem::User { text, node_id, reply_to, ts_ms, .. } if text == "please continue" => {
+                assert_eq!(reply_to.as_ref(), Some(&response));
+                node_id.clone().map(|id| (id, *ts_ms))
+            }
+            _ => None,
+        }).unwrap();
+        let requests = transport.take_recorded();
+        assert!(requests.iter().any(|r| String::from_utf8_lossy(&r.body).contains("quoted conversation data")));
+        assert!(requests.iter().any(|r| String::from_utf8_lossy(&r.body).contains("orchid-alpha")));
+        assert!(!requests.iter().any(|r| String::from_utf8_lossy(&r.body).contains("tulip-beta")));
+        let IpcResponse::Subscribed { snapshot: Some(beta), .. } = client.request(IpcRequest::SubscribeThread { thread_id: "beta".into(), since_event_id: None }).await.unwrap() else { panic!("no subscription snapshot") };
+        assert!(beta.transcript.iter().all(|t| !matches!(t, TranscriptItem::User { text, .. } if text.contains("orchid-alpha"))));
+        client.target_thread(None);
+        assert!(client.status().await.unwrap().llm_calls >= 4);
+        drop(client);
+        daemon.shutdown().await.unwrap();
+        let daemon = DaemonHost::start(config).await.unwrap();
+        let (mut client, _) = connect().await.unwrap();
+        client.target_thread(Some("alpha"));
+        let cold = client.stream_snapshot().await.unwrap();
+        assert!(cold.transcript.iter().any(|item| matches!(item, TranscriptItem::User { node_id: Some(id), reply_to: Some(node), ts_ms, queue_mode: SubmitQueueMode::FollowUp, .. } if id == &reply_id && node == &response && *ts_ms == live_time)));
+        assert!(cold.transcript.iter().any(|item| matches!(item, TranscriptItem::Assistant { node: Some(ConversationNodeRef::Response { prompt_id, index: 0 }), text } if prompt_id == &reply_id && text == "continued alpha")));
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn pending_node_replies_recover_in_order_and_skip_committed_exchanges_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = ConversationNodeRef::Task { id: "lighting".into() };
+        let mut inputs = Vec::new();
+        {
+            let mut store = AexBackend::open(dir.path()).unwrap();
+            for text in ["already delivered", "first pending", "second pending"] {
+                let mut input = NodeInput::new(Some(target.clone()));
+                input.context = Some("lighting test".into());
+                let turn = QueuedTurn {
+                    node_input: Some(input.clone()), user_text: text.into(),
+                    source: InputSource::InteractiveUser, queue_mode: SubmitQueueMode::FollowUp,
+                    workspace: Some(dir.path().into()), model_alias: None,
+                };
+                store.put_in_place(&ShardId::Continuum, &input.pending_key(), Prop::Json, &serde_json::to_vec(&turn).unwrap()).unwrap();
+                inputs.push(input);
+            }
+            let exchange = StreamExchange {
+                node: Some(inputs[0].node.clone()), seq: 1, source: InputSource::InteractiveUser,
+                user_text: "already delivered".into(), pre_turn_context: None, images: Vec::new(),
+                taint: TaintLevel::TrustedUser, steps: Vec::new(), outcome: TurnOutcome::Completed, timestamp_ms: 10,
+            };
+            store.put_in_place(&ShardId::Continuum, &keys::stream(1), Prop::Json, &serde_json::to_vec(&exchange).unwrap()).unwrap();
+            store.flush().unwrap();
+        }
+        let mut store = SharedBackend::new(AexBackend::open(dir.path()).unwrap());
+        let exchanges = load_sorted_stream_exchanges(&store).unwrap();
+        let recovered = TurnMailbox::recover(&mut store, &exchanges).unwrap();
+        assert_eq!(recovered.prompts.len(), 2);
+        for (turn, input) in recovered.prompts.iter().zip(&inputs[1..]) {
+            assert_eq!(turn.node_input.as_ref().unwrap().node.id, input.node.id);
+            assert_eq!(turn.node_input.as_ref().unwrap().node.reply_to.as_ref(), Some(&target));
+            assert_eq!(turn.queue_mode, SubmitQueueMode::FollowUp);
+            assert_eq!(turn.workspace.as_deref(), Some(dir.path()));
+        }
+        assert!(store.get(&ShardId::Continuum, &inputs[0].pending_key(), &Prop::Json).unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn drift_scan_goes_through_effector() {
         use crate::effector::testing::RecordingEffector;
@@ -4633,6 +5791,466 @@ mod tests {
             events
         });
         (handle, ready_rx)
+    }
+
+    #[tokio::test]
+    async fn named_task_status_survives_daemon_restart_and_keeps_original_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("run/daemon.sock");
+        let store = dir.path().join("store");
+        let transport = Arc::new(MockTransport::new());
+        transport.push_sse_chunks(sse_tool_call_chunks("open", "task_update",
+            json!({"id":"review","title":"Review report","status":"in_progress"})));
+        transport.push_sse_chunks(sse_tool_call_chunks("open-child", "task_update",
+            json!({"id":"check","parent_id":"review","title":"Check totals","status":"in_progress"})));
+        transport.push_sse_chunks(sse_text_chunks("Review started."));
+        transport.push_sse_chunks(sse_tool_call_chunks("finish-child", "task_update",
+            json!({"id":"check","status":"completed","result":"Totals match."})));
+        transport.push_sse_chunks(sse_tool_call_chunks("finish", "task_update",
+            json!({"id":"review","status":"completed","result":"All checks passed."})));
+        transport.push_sse_chunks(sse_text_chunks("Review finished."));
+        let config = || DaemonHostConfig::new(&sock, &store).with_workspace_root(dir.path())
+            .with_agd_config(anthropic_test_config()).with_transport_override(transport.clone());
+        for (text, status) in [("Review the report","in_progress"),("Finish the review","completed")] {
+            let daemon = DaemonHost::start(config()).await.unwrap();
+            let (mut client, _) = crate::ipc::UnixIpcClient::connect_unix(&sock,
+                crate::ipc::ClientInfo::new("test","0")).await.unwrap();
+            if status == "completed" {
+                let saved = client.status().await.unwrap().tasks;
+                assert_eq!(saved[0].status, "in_progress");
+                assert_eq!(saved[1].parent_id.as_deref(), Some("review"));
+                assert_eq!(saved[1].origin_tool_call_id, "open-child");
+            }
+            let (done, ready) = collect_events_until_turn_finished(&sock).await;
+            ready.await.unwrap();
+            client.submit_prompt("tui",SubmitQueueMode::StartOrSteer,text,None).await.unwrap();
+            done.await.unwrap();
+            let tasks = client.status().await.unwrap().tasks;
+            assert_eq!(tasks.len(), 2);
+            assert_eq!(tasks[1].status, status);
+            assert_eq!(tasks[1].parent_id.as_deref(), Some("review"));
+            assert_eq!(tasks[1].origin_tool_call_id, "open-child");
+            assert_eq!(tasks[0].status, status);
+            assert_eq!(tasks[0].origin_tool_call_id, "open");
+            if status == "completed" {
+                assert_eq!(tasks[0].result.as_deref(),Some("All checks passed."));
+                // A request sent to another thread cannot attach a child to main's task.
+                transport.push_sse_chunks(sse_tool_call_chunks("foreign-link", "task_update",
+                    json!({"id":"unrelated","parent_id":"review","title":"Foreign subtask","status":"in_progress"})));
+                transport.push_sse_chunks(sse_text_chunks("Handled separate thread."));
+                let scoped = |request| IpcRequest::ThreadRequest {thread_id:"separate".into(),request:Box::new(request)};
+                client.request(scoped(IpcRequest::SubmitPrompt { reply_to: None,source:"tui".into(), mode:SubmitQueueMode::StartOrSteer, message:"Handle separate work".into(),workspace:None,model_alias:None})).await.unwrap();
+                let other = tokio::time::timeout(Duration::from_secs(8), async {
+                    loop {
+                        if let IpcResponse::StreamSnapshot(snap) = client.request(scoped(IpcRequest::StreamSnapshot)).await.unwrap()
+                            && snap.transcript.iter().any(|item| matches!(item, TranscriptItem::Assistant {text, ..} if text == "Handled separate thread.")) {
+                            break snap;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.unwrap();
+                assert!(other.status.tasks.is_empty());
+                assert_eq!(client.status().await.unwrap().tasks, tasks);
+            }
+            drop(client);
+            daemon.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_question_survives_independent_work_and_restart_and_accepts_one_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("run/daemon.sock");
+        let store = dir.path().join("store");
+        let transport = Arc::new(MockTransport::new());
+        let question = "Surf is unavailable. Should I inspect the source?";
+        transport.push_sse_chunks(sse_tool_call_chunks(
+            "ask",
+            "ask_user",
+            json!({"question": question}),
+        ));
+        transport.push_sse_chunks(sse_text_chunks("Independent review finished."));
+        transport.push_sse_chunks(sse_text_chunks("Source inspection resumed."));
+        let config = || {
+            DaemonHostConfig::new(&sock, &store)
+                .with_workspace_root(dir.path())
+                .with_agd_config(anthropic_test_config())
+                .with_transport_override(transport.clone())
+        };
+        let connect = || {
+            crate::ipc::UnixIpcClient::connect_unix(&sock, crate::ipc::ClientInfo::new("test", "0"))
+        };
+        let daemon = DaemonHost::start(config()).await.unwrap();
+        let (mut client, _) = connect().await.unwrap();
+        let (done, ready) = collect_events_until_turn_finished(&sock).await;
+        ready.await.unwrap();
+        client
+            .submit_prompt(
+                "tui",
+                SubmitQueueMode::StartOrSteer,
+                "Review the report",
+                None,
+            )
+            .await
+            .unwrap();
+        done.await.unwrap();
+        let snap = client.stream_snapshot().await.unwrap();
+        assert!(snap.transcript.iter().any(|item| matches!(item, TranscriptItem::Assistant { text, .. } if text == "Independent review finished.")));
+        assert_eq!(snap.status.pending_questions.len(), 1);
+        let pending = snap.status.pending_questions[0].clone();
+        assert_eq!(pending.question, question);
+        let owner = snap.transcript.iter().find_map(|item| match item {
+            TranscriptItem::User { node_id: Some(id), .. } => Some(ConversationNodeRef::Prompt { id: id.clone() }),
+            _ => None,
+        }).unwrap();
+        assert_eq!(pending.owner.as_ref(), Some(&owner));
+        assert_eq!(pending.origin_tool_call_id.as_deref(), Some("ask"));
+        drop(client);
+        daemon.shutdown().await.unwrap();
+        let daemon = DaemonHost::start(config()).await.unwrap();
+        let (mut client, _) = connect().await.unwrap();
+        assert_eq!(
+            client.status().await.unwrap().pending_questions,
+            [pending.clone()]
+        );
+        let (done, ready) = collect_events_until_turn_finished(&sock).await;
+        ready.await.unwrap();
+        client
+            .answer_question(pending.id.clone(), "Use the source".into())
+            .await
+            .unwrap();
+        done.await.unwrap();
+        let snap = client.stream_snapshot().await.unwrap();
+        assert!(snap.status.pending_questions.is_empty());
+        assert!(
+            snap.transcript
+                .iter()
+                .any(|item| matches!(item, TranscriptItem::User { text, reply_to, .. }
+            if text == "Use the source" && reply_to.as_ref() == Some(&owner)))
+        );
+        let sent = transport.take_recorded();
+        let body = String::from_utf8_lossy(&sent.last().unwrap().body);
+        assert!(body.contains("answers pending question") && body.contains("Should I inspect the source?"));
+        assert!(
+            client
+                .answer_question(pending.id, "Duplicate".into())
+                .await
+                .is_err()
+        );
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_question_finds_its_owner_and_closes_without_repeating_an_ordinary_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("run/daemon.sock");
+        let store = dir.path().join("store");
+        let transport = Arc::new(MockTransport::new());
+        let question = "Which project should I inspect?";
+        let config = || DaemonHostConfig::new(&sock, &store).with_workspace_root(dir.path())
+            .with_agd_config(anthropic_test_config()).with_transport_override(transport.clone());
+        let connect = || crate::ipc::UnixIpcClient::connect_unix(&sock, crate::ipc::ClientInfo::new("test","0"));
+        let daemon = DaemonHost::start(config()).await.unwrap();
+        let (mut client, _) = connect().await.unwrap();
+
+        transport.push_sse_chunks(sse_tool_call_chunks("choose-project", "ask_user", json!({"question": question})));
+        transport.push_sse_chunks(sse_text_chunks("Independent task completed."));
+        let (done, ready) = collect_events_until_turn_finished(&sock).await; ready.await.unwrap();
+        client.submit_prompt("tui", SubmitQueueMode::StartOrSteer, "Examine the project", None).await.unwrap();
+        done.await.unwrap();
+        let pending = client.status().await.unwrap().pending_questions.remove(0);
+        let owner = pending.owner.clone().unwrap();
+        // FollowUp remains ordinary work even on the question's branch.
+        transport.push_sse_chunks(sse_text_chunks("Examined aessence."));
+        let (done, ready) = collect_events_until_turn_finished(&sock).await; ready.await.unwrap();
+        client.submit_prompt_to("tui", SubmitQueueMode::FollowUp, "aessence", None, None, Some(owner.clone())).await.unwrap();
+        done.await.unwrap();
+        assert_eq!(client.status().await.unwrap().pending_questions, [pending.clone()]);
+        drop(client);
+        daemon.shutdown().await.unwrap();
+
+        // The pre-node daemon stored only question text. Its tool receipt still identifies
+        // the issuing call, even after shutdown or changing to a different client.
+        {
+            let mut store = AexBackend::open(&store).unwrap();
+            let key = format!("{}{}", crate::questions::PREFIX, pending.id);
+            store.eject(&ShardId::Continuum, &key, &Prop::Json).unwrap();
+            store.put_in_place(&ShardId::Continuum, &key, Prop::Text, question.as_bytes()).unwrap();
+            store.flush().unwrap();
+        }
+        let daemon = DaemonHost::start(config()).await.unwrap();
+        let (mut client, _) = connect().await.unwrap();
+        assert_eq!(client.status().await.unwrap().pending_questions, [pending.clone()]);
+        assert_eq!(transport.take_recorded().len(), 3);
+        client.answer_question(pending.id, "aessence".into()).await.unwrap();
+        let snap = client.stream_snapshot().await.unwrap();
+        assert!(snap.status.pending_questions.is_empty());
+        assert_eq!(snap.status.queued_follow_ups, 0);
+        assert!(snap.status.continuum_idle);
+        assert_eq!(snap.transcript.iter().filter(|item| matches!(item, TranscriptItem::User { text, .. } if text == "aessence")).count(), 1);
+        assert!(transport.take_recorded().is_empty());
+
+        // Older clients sending an ordinary focused Enter to the sole question owner also
+        // resolve the decision. Its follow-up contains exactly what the user typed.
+        transport.push_sse_chunks(sse_tool_call_chunks("choose-next", "ask_user", json!({"question":"Which file?"})));
+        transport.push_sse_chunks(sse_text_chunks("Ready for a file."));
+        let (done, ready) = collect_events_until_turn_finished(&sock).await; ready.await.unwrap();
+        client.submit_prompt("tui", SubmitQueueMode::StartOrSteer, "Review another file", None).await.unwrap();
+        done.await.unwrap();
+        let pending = client.status().await.unwrap().pending_questions.remove(0);
+        transport.push_sse_chunks(sse_text_chunks("File reviewed."));
+        let (done, ready) = collect_events_until_turn_finished(&sock).await; ready.await.unwrap();
+        let ack = client.submit_prompt_to("tui", SubmitQueueMode::StartOrSteer, "results.csv", None, None, pending.owner.clone()).await.unwrap();
+        assert_eq!(ack, "answer queued");
+        done.await.unwrap();
+        let snap = client.stream_snapshot().await.unwrap();
+        assert!(snap.status.pending_questions.is_empty());
+        assert!(snap.transcript.iter().any(|item| matches!(item, TranscriptItem::User { text, reply_to, .. } if text == "results.csv" && reply_to == &pending.owner)));
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parent_runs_past_sixteen_steps_and_publishes_worker_progress_and_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("run/daemon.sock");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("notes.txt"), "example").unwrap();
+        let transport = Arc::new(MockTransport::new());
+        for i in 1..16 {
+            transport.push_sse_chunks(sse_tool_call_chunks(
+                &format!("read-{i}"), "fs_read", json!({"path":"notes.txt"}),
+            ));
+        }
+        transport.push_sse_chunks(sse_tool_call_chunks("delegate", "subagent_spawn",
+            json!({"id":"reviewer", "role":"explore", "prompt":"Check the notes"})));
+        transport.push_sse_chunks(sse_tool_call_chunks("worker-read", "fs_read", json!({"path":"notes.txt"})));
+        transport.push_sse_chunks(sse_text_chunks("Reviewed the notes."));
+        transport.push_sse_chunks(sse_text_chunks("Parent completed."));
+        transport.push_sse_chunks(sse_text_chunks("Answered about the reviewer."));
+        let mut policy = default_daemon_policy(false);
+        policy.rules.insert(0, PolicyRule {
+            principal: "subagent:explore".into(), tool: "fs_read".into(), target: "*".into(),
+            min_taint: None, categories: None,
+            verdict: RuleVerdict::Ask { lane: AttentionLane::Now, reason: "review file".into() },
+        });
+        let daemon = DaemonHost::start(DaemonHostConfig::new(&sock, dir.path().join("store"))
+            .with_workspace_root(&workspace)
+            .with_agd_config(anthropic_test_config())
+            .with_policy_config(policy)
+            .with_transport_override(transport)).await.unwrap();
+        let (mut client, _) = crate::ipc::UnixIpcClient::connect_unix(
+            &sock, crate::ipc::ClientInfo::new("test", "0")
+        ).await.unwrap();
+        let (collector, ready) = collect_events_until_turn_finished(&sock).await;
+        ready.await.unwrap();
+        client.submit_prompt("test", SubmitQueueMode::StartOrSteer, "Review the notes", None).await.unwrap();
+        let (id, run_id) = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let snap = client.stream_snapshot().await.unwrap();
+                if let Some(approval) = snap.status.pending_approvals.first() {
+                    assert_eq!(snap.status.active_workers, 1);
+                    let worker = &snap.status.worker_activity[0];
+                    assert_eq!((&*worker.id, worker.step), ("reviewer", 1));
+                    assert_eq!(worker.tools, ["fs_read"]);
+                    break (approval.id.clone(), worker.run_id.clone());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("worker visible on step 16");
+        let worker_target = ConversationNodeRef::Worker { run_id };
+        let detail = client.submit_prompt_to("tui", SubmitQueueMode::FollowUp, "What is left?", None, None, Some(worker_target.clone())).await.unwrap();
+        assert_eq!(detail, "follow_up_queued");
+        assert_eq!(daemon.backend.list_prefix(&ShardId::Continuum, crate::node_reply::PENDING_PREFIX, 2).unwrap().len(), 1);
+        client.resolve_approval(&id, true, None, None).await.unwrap();
+        let events = collector.await.unwrap();
+        assert!(events.iter().any(|e| matches!(&e.kind, TurnEventKind::StatusChanged { status }
+            if status.worker_activity.iter().any(|worker| worker.id == "reviewer"))));
+        assert!(events.iter().any(|e| matches!(&e.kind, TurnEventKind::ToolCallFinished { tool_call_id, summary: Some(s), .. }
+            if tool_call_id == "delegate" && s.contains("Reviewed the notes."))));
+        assert!(events.iter().any(|e| matches!(&e.kind, TurnEventKind::TurnFinished {outcome: TurnOutcome::Completed})));
+        assert_eq!(client.status().await.unwrap().active_workers, 0);
+        let snapshot = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let snapshot = client.stream_snapshot().await.unwrap();
+                if snapshot.status.continuum_idle && snapshot.transcript.iter().any(|item| matches!(item, TranscriptItem::Assistant { text, .. } if text == "Answered about the reviewer.")) {
+                    break snapshot;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert!(snapshot.transcript.iter().any(|item| matches!(item, TranscriptItem::User { reply_to: Some(target), .. } if target == &worker_target)));
+        assert!(daemon.backend.list_prefix(&ShardId::Continuum, crate::node_reply::PENDING_PREFIX, 2).unwrap().is_empty());
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_launch_directories_keep_relative_reads_and_followups_in_their_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("run/daemon.sock");
+        let startup = dir.path().join("startup");
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        for (root, value) in [
+            (&startup, "startup copy"),
+            (&first, "first copy"),
+            (&second, "second copy"),
+        ] {
+            std::fs::create_dir(root).unwrap();
+            std::fs::write(root.join("note.txt"), value).unwrap();
+        }
+        let transport = Arc::new(MockTransport::new());
+        for id in ["first-read", "second-read", "return-read"] {
+            transport.push_sse_chunks(sse_tool_call_chunks(
+                id,
+                "fs_read",
+                json!({"path":"note.txt", "force_full":true}),
+            ));
+            if id == "second-read" {
+                transport.push_sse_chunks(sse_tool_call_chunks(
+                    "delegate",
+                    "subagent_spawn",
+                    json!({
+                        "id":"reader", "role":"explore", "prompt":"Read worker.txt"
+                    }),
+                ));
+                transport.push_sse_chunks(sse_tool_call_chunks(
+                    "worker-read",
+                    "fs_read",
+                    json!({"path":"worker.txt"}),
+                ));
+                transport.push_sse_chunks(sse_text_chunks("worker done"));
+            }
+            transport.push_sse_chunks(sse_text_chunks("finished"));
+        }
+        std::fs::write(second.join("worker.txt"), "worker workspace verified").unwrap();
+        let mut policy = default_daemon_policy(false);
+        policy.rules.insert(
+            0,
+            PolicyRule {
+                principal: "*".into(),
+                tool: "fs_read".into(),
+                target: first.join("note.txt").display().to_string(),
+                min_taint: None,
+                categories: None,
+                verdict: RuleVerdict::Ask {
+                    lane: AttentionLane::Now,
+                    reason: "confirm first read".into(),
+                },
+            },
+        );
+        let daemon = DaemonHost::start(
+            DaemonHostConfig::new(&sock, dir.path().join("store"))
+                .with_workspace_root(&startup)
+                .with_agd_config(anthropic_test_config())
+                .with_policy_config(policy)
+                .with_transport_override(transport.clone()),
+        )
+        .await
+        .unwrap();
+        let connect = || {
+            crate::ipc::UnixIpcClient::connect_unix(
+                &sock,
+                crate::ipc::ClientInfo::new("golem", "test"),
+            )
+        };
+        let (mut a, welcome) = connect().await.unwrap();
+        let (mut b, _) = connect().await.unwrap();
+        assert!(
+            welcome
+                .capabilities
+                .iter()
+                .any(|c| c == agd_proto::CAPABILITY_LOCAL_WORKSPACE)
+        );
+        let root = |p: &Path| Some(p.display().to_string());
+        assert!(
+            b.submit_prompt_in(
+                "tui",
+                SubmitQueueMode::StartOrSteer,
+                "bad root",
+                None,
+                root(&dir.path().join("gone"))
+            )
+            .await
+            .is_err()
+        );
+        a.submit_prompt_in(
+            "tui",
+            SubmitQueueMode::StartOrSteer,
+            "read the marker",
+            None,
+            root(&first),
+        )
+        .await
+        .unwrap();
+        let wait_approval = async |c: &mut crate::ipc::UnixIpcClient| {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    if let Some(q) = c.status().await.unwrap().pending_approvals.first() {
+                        break q.id.clone();
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap()
+        };
+        let id = wait_approval(&mut a).await;
+        assert_eq!(
+            b.submit_prompt_in(
+                "tui",
+                SubmitQueueMode::Steer,
+                "read the other marker",
+                None,
+                root(&second)
+            )
+            .await
+            .unwrap(),
+            "follow_up_queued"
+        );
+        a.submit_prompt_in(
+            "tui",
+            SubmitQueueMode::FollowUp,
+            "check the first marker again",
+            None,
+            root(&first),
+        )
+        .await
+        .unwrap();
+        a.resolve_approval(&id, true, None, None).await.unwrap();
+        let id = wait_approval(&mut a).await;
+        a.resolve_approval(&id, true, None, None).await.unwrap();
+        let snapshot = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let s = a.stream_snapshot().await.unwrap();
+                if s.status.continuum_idle && s.transcript.iter().any(|t| matches!(t, TranscriptItem::Tool { tool_call_id, status: ToolStatus::Ok, .. } if tool_call_id == "return-read")) { break s }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        for (id, value) in [
+            ("first-read", "first copy"),
+            ("second-read", "second copy"),
+            ("return-read", "first copy"),
+        ] {
+            assert!(
+                snapshot
+                    .transcript
+                    .iter()
+                    .any(|t| matches!(t, TranscriptItem::Tool {
+                tool_call_id, summary: Some(s), status: ToolStatus::Ok, ..
+            } if tool_call_id == id && s.contains(value))),
+                "{id}: {:?}",
+                snapshot.transcript
+            );
+        }
+        assert!(
+            transport.take_recorded().iter().any(|r| {
+                let body = String::from_utf8_lossy(&r.body);
+                body.contains("worker-read") && body.contains("worker workspace verified")
+            }),
+            "the worker received the file from the second workspace"
+        );
+        daemon.shutdown().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5163,6 +6781,10 @@ mod tests {
             total_usage: UsageReport::default(),
             llm_calls: 0,
             active_workers: 0,
+            worker_activity: Vec::new(),
+            recent_workers: Vec::new(),
+            tasks: Vec::new(),
+            pending_questions: Vec::new(),
             pending_approvals: Vec::new(),
             queued_steers: 0,
             queued_follow_ups: 0,
@@ -5177,7 +6799,7 @@ mod tests {
     }
 
     fn user_msg(text: &str) -> TurnEventKind {
-        TurnEventKind::UserMessage {
+        TurnEventKind::UserMessage { node_id: None, reply_to: None,
             text: text.into(),
             source: "user".into(),
             queue_mode: SubmitQueueMode::StartOrSteer,
@@ -5186,6 +6808,7 @@ mod tests {
 
     fn tool_started(id: &str) -> TurnEventKind {
         TurnEventKind::ToolCallStarted {
+            follows_response: false,
             tool_call_id: id.into(),
             tool_name: "fs_read".into(),
             args_preview: Some("{\"path\":\"a\"}".into()),
@@ -5255,7 +6878,7 @@ mod tests {
         assert!(matches!(&it[0], TranscriptItem::User { text, source, queue_mode, .. }
             if text == "hello\nworld" && source == "user" && *queue_mode == SubmitQueueMode::StartOrSteer));
         assert!(matches!(&it[1], TranscriptItem::Reasoning { text, .. } if text == "think more"));
-        assert!(matches!(&it[2], TranscriptItem::Assistant { text } if text == "let me "));
+        assert!(matches!(&it[2], TranscriptItem::Assistant { text, .. } if text == "let me "));
         assert!(matches!(&it[3], TranscriptItem::Tool { tool_call_id, status: ToolStatus::Ok, summary, .. }
             if tool_call_id == "t1" && summary.as_deref() == Some("ok!")));
         assert!(matches!(&it[4], TranscriptItem::Tool { tool_call_id, status: ToolStatus::Error, summary, .. }
@@ -5287,7 +6910,7 @@ mod tests {
             other => panic!("expected TurnEnd, got {other:?}"),
         }
         // "done" was committed before the TurnEnd.
-        assert!(matches!(&it[it.len() - 2], TranscriptItem::Assistant { text } if text == "done"));
+        assert!(matches!(&it[it.len() - 2], TranscriptItem::Assistant { text, .. } if text == "done"));
         // Lines unchanged by the items.
         let lines = l.inner.lock().unwrap().committed_lines.clone();
         assert_eq!(lines[0], "User: hello");
@@ -5325,7 +6948,7 @@ mod tests {
         l.record_event(&ev, TurnEventKind::TurnFinished { outcome: TurnOutcome::Completed });
         let s = l.snapshot_with_status(status());
         assert_eq!(s.partial_text, None);
-        assert!(matches!(&s.transcript[2], TranscriptItem::Assistant { text } if text == "partial"));
+        assert!(matches!(&s.transcript[2], TranscriptItem::Assistant { text, .. } if text == "partial"));
     }
 
     #[test]
@@ -5390,6 +7013,7 @@ mod tests {
             model: "m".into(),
         };
         let ex = StreamExchange {
+            node: None,
             seq: 1,
             source: InputSource::ExternalEvent { tag: "cron".into() },
             user_text: format!("hi {TSECRET}"),
@@ -5427,13 +7051,13 @@ mod tests {
             timestamp_ms: 77,
         };
         let r = SecretRedactor::new(&[TSECRET.to_string()]);
-        let it = exchanges_to_transcript_items(&[ex], &r);
+        let it = exchanges_to_transcript_items(&[ex], &r, &Default::default());
         assert!(matches!(&it[0], TranscriptItem::User { source, ts_ms: 77, text, .. }
             if source == "cron" && !text.contains("daemon-secret")));
         assert!(matches!(&it[1], TranscriptItem::Tool { status: ToolStatus::Ok, summary, .. }
             if summary.as_deref() == Some("contents")));
         assert!(matches!(&it[2], TranscriptItem::Tool { status: ToolStatus::Error, .. }));
-        assert!(matches!(&it[3], TranscriptItem::Assistant { text } if text == "answer"));
+        assert!(matches!(&it[3], TranscriptItem::Assistant { text, .. } if text == "answer"));
         assert!(matches!(&it[4], TranscriptItem::Notice { kind: NoticeKind::Info, .. }));
     }
 
@@ -5475,7 +7099,7 @@ mod tests {
         let events = collector.await.unwrap();
         let um = events
             .iter()
-            .position(|e| matches!(&e.kind, TurnEventKind::UserMessage { text, source, queue_mode }
+            .position(|e| matches!(&e.kind, TurnEventKind::UserMessage { text, source, queue_mode, .. }
                 if text == "read note.txt" && source == "cron" && *queue_mode == SubmitQueueMode::StartOrSteer))
             .expect("subscriber must see UserMessage");
         let started = events
@@ -5516,7 +7140,7 @@ mod tests {
         assert_eq!(tags, ["user", "tool_ok", "assistant", "turn_end"], "{:?}", snap.transcript);
         assert!(matches!(&snap.transcript[0], TranscriptItem::User { source, .. } if source == "cron"));
         assert!(snap.transcript.iter().any(
-            |i| matches!(i, TranscriptItem::Assistant { text } if text == "read done")
+            |i| matches!(i, TranscriptItem::Assistant { text, .. } if text == "read done")
         ));
         match snap.transcript.last().unwrap() {
             TranscriptItem::TurnEnd { usage, outcome, .. } => {
@@ -5543,5 +7167,554 @@ mod tests {
 
         drop(client);
         daemon.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn decider_resolve_tiered_model_alias_maps_fast_standard_deep_with_fallbacks() {
+        let mut cfg = anthropic_test_config();
+        cfg.decider.fast_model = Some("haiku".into());
+        cfg.decider.deep_model = Some("opus".into());
+        let router = cfg.build_model_router(Arc::new(MockTransport::new()));
+
+        assert_eq!(
+            resolve_tiered_model_alias(&cfg.decider, &router, "sonnet", ModelTierChoice::Fast),
+            "haiku"
+        );
+        assert_eq!(
+            resolve_tiered_model_alias(&cfg.decider, &router, "sonnet", ModelTierChoice::Standard),
+            "sonnet"
+        );
+        assert_eq!(
+            resolve_tiered_model_alias(&cfg.decider, &router, "sonnet", ModelTierChoice::Deep),
+            "opus"
+        );
+
+        // Unconfigured or unresolvable tier models fall back to standard_fallback.
+        let mut partial = cfg.clone();
+        partial.decider.fast_model = None;
+        partial.decider.deep_model = Some("unknown_provider:model".into());
+        assert_eq!(
+            resolve_tiered_model_alias(&partial.decider, &router, "sonnet", ModelTierChoice::Fast),
+            "sonnet"
+        );
+        assert_eq!(
+            resolve_tiered_model_alias(&partial.decider, &router, "sonnet", ModelTierChoice::Deep),
+            "sonnet"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn decider_auto_tiering_routes_unpinned_turns_respects_explicit_and_supports_model_auto() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_dir = tmp.path().join("store");
+        let workspace = tmp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let sock_path = tmp.path().join("tiering.sock");
+
+        let mut cfg = anthropic_test_config();
+        cfg.default_model = "anthropic:claude-sonnet-4-5".to_string();
+        cfg.decider.enabled = true;
+        cfg.decider.fast_model = Some("haiku".to_string());
+        cfg.decider.deep_model = Some("opus".to_string());
+
+        let transport = Arc::new(MockTransport::new());
+        for reply in [
+            "fast reply",
+            "standard reply",
+            "deep reply",
+            "explicit override reply",
+            "auto mode fast reply",
+            "some auto standard reply",
+        ] {
+            transport.push_sse_chunks(sse_text_chunks(reply));
+        }
+
+        let daemon = DaemonHost::start(
+            DaemonHostConfig::new(&sock_path, &store_dir)
+                .with_workspace_root(&workspace)
+                .with_agd_config(cfg)
+                .with_transport_override(transport.clone()),
+        )
+        .await
+        .unwrap();
+
+        let mut client = crate::ipc::UnixIpcClient::connect_unix(
+            &sock_path,
+            crate::ipc::ClientInfo::new("test", "0"),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        async fn submit_and_wait(
+            client: &mut crate::ipc::UnixIpcClient,
+            prompt: &str,
+            model_alias: Option<String>,
+            needle: &str,
+        ) {
+            client
+                .submit_prompt("cli", SubmitQueueMode::StartOrSteer, prompt, model_alias)
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let s = client.stream_snapshot().await.unwrap();
+                    if s.status.continuum_idle
+                        && s.committed_lines.iter().any(|l| l.contains(needle))
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("turn should complete");
+        }
+
+        // 1. Unpinned Fast prompt -> fast_model (haiku).
+        submit_and_wait(&mut client, "hey, status check?", None, "fast reply").await;
+        // 2. Unpinned Standard prompt -> active_model (sonnet).
+        submit_and_wait(
+            &mut client,
+            "refactor crates/a.rs and crates/b.rs",
+            None,
+            "standard reply",
+        )
+        .await;
+        // 3. Unpinned Deep prompt -> deep_model (opus).
+        submit_and_wait(
+            &mut client,
+            "deep security audit across all crates",
+            None,
+            "deep reply",
+        )
+        .await;
+        // 4. Explicit override on a Deep prompt -> stays haiku, not overwritten by deep_model.
+        submit_and_wait(
+            &mut client,
+            "deep security audit across all crates",
+            Some("haiku".to_string()),
+            "explicit override reply",
+        )
+        .await;
+
+        // 5. Switch concrete fallback back to sonnet, then `/model auto` activates auto mode
+        //    without setting fallback to literal "auto".
+        client.set_model("sonnet").await.unwrap();
+        let ack = client.set_model("auto").await.unwrap();
+        assert_eq!(ack, "model set to auto");
+        assert_eq!(client.status().await.unwrap().active_model, "auto");
+
+        submit_and_wait(
+            &mut client,
+            "hey, status check?",
+            None,
+            "auto mode fast reply",
+        )
+        .await;
+        // 6. `Some("auto")` on a Standard prompt resolves Standard to concrete fallback, never "auto".
+        submit_and_wait(
+            &mut client,
+            "refactor crates/a.rs and crates/b.rs",
+            Some("auto".to_string()),
+            "some auto standard reply",
+        )
+        .await;
+
+        let recorded = transport.take_recorded();
+        let models: Vec<String> = recorded
+            .iter()
+            .filter(|r| r.method == agd_providers::HttpMethod::Post)
+            .map(|r| {
+                let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+                v["model"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(
+            models,
+            vec![
+                "claude-haiku-4-5",
+                "claude-sonnet-4-5",
+                "claude-opus-4-1",
+                "claude-haiku-4-5",
+                "claude-haiku-4-5",
+                "claude-sonnet-4-5",
+            ]
+        );
+        assert!(!models.iter().any(|m| m == "auto"));
+
+        drop(client);
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn decider_fast_turn_escalates_to_deep_after_two_consecutive_tool_errors_and_records_escalated() {
+        use crate::apperception::{AexRecordStore, RecordStore};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store_dir = tmp.path().join("store");
+        let workspace = tmp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let sock_path = tmp.path().join("escalate.sock");
+
+        let mut cfg = anthropic_test_config();
+        cfg.default_model = "anthropic:claude-sonnet-4-5".to_string();
+        cfg.decider.enabled = true;
+        cfg.decider.fast_model = Some("haiku".to_string());
+        cfg.decider.deep_model = Some("opus".to_string());
+
+        let transport = Arc::new(MockTransport::new());
+        // Step 1 (haiku): tool call to nonexistent file -> tool error #1.
+        transport.push_sse_chunks(sse_tool_call_chunks(
+            "call_err_1",
+            "fs_read",
+            serde_json::json!({ "path": "does_not_exist_1.txt" }),
+        ));
+        // Step 2 (haiku): second consecutive tool error -> triggers mid-turn escalation to opus.
+        transport.push_sse_chunks(sse_tool_call_chunks(
+            "call_err_2",
+            "fs_read",
+            serde_json::json!({ "path": "does_not_exist_2.txt" }),
+        ));
+        // Step 3 (opus): completes cleanly after escalation.
+        transport.push_sse_chunks(sse_text_chunks("resolved cleanly on deep tier"));
+
+        let daemon = DaemonHost::start(
+            DaemonHostConfig::new(&sock_path, &store_dir)
+                .with_workspace_root(&workspace)
+                .with_agd_config(cfg)
+                .with_transport_override(transport.clone()),
+        )
+        .await
+        .unwrap();
+
+        let mut client = crate::ipc::UnixIpcClient::connect_unix(
+            &sock_path,
+            crate::ipc::ClientInfo::new("test", "0"),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        client
+            .submit_prompt(
+                "cli",
+                SubmitQueueMode::StartOrSteer,
+                "hey, quick status check?",
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let s = client.stream_snapshot().await.unwrap();
+                if s.status.continuum_idle
+                    && s.committed_lines
+                        .iter()
+                        .any(|l| l.contains("resolved cleanly on deep tier"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("escalated turn should complete");
+
+        let recorded = transport.take_recorded();
+        let posts: Vec<_> = recorded
+            .iter()
+            .filter(|r| r.method == agd_providers::HttpMethod::Post)
+            .collect();
+        let models: Vec<String> = posts
+            .iter()
+            .map(|r| {
+                let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+                v["model"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(
+            models,
+            vec!["claude-haiku-4-5", "claude-haiku-4-5", "claude-opus-4-1"]
+        );
+        let third_body = String::from_utf8_lossy(&posts[2].body);
+        assert!(
+            third_body.contains(ESCALATION_STEERING_NOTE),
+            "escalated step should carry steering note; got: {third_body}"
+        );
+        let first_body = String::from_utf8_lossy(&posts[0].body);
+        assert!(
+            first_body.contains("zero prose or narration"),
+            "default core/instructions should be seeded into tier 0"
+        );
+
+        drop(client);
+        daemon.shutdown().await.unwrap();
+
+        let reopened = SharedBackend::new(AexBackend::open(&store_dir).unwrap());
+        let store = AexRecordStore(reopened);
+        let records = store.scan("rec/", 16, true).unwrap();
+        assert!(!records.is_empty(), "expected decision record in AexRecordStore");
+        let parsed: Vec<agd_core::apperception::DecisionRecord> = records
+            .iter()
+            .map(|(_, bytes)| serde_json::from_slice(bytes).unwrap())
+            .collect();
+        let route_rec = parsed
+            .iter()
+            .find(|r| r.kind == agd_core::apperception::KIND_ROUTE)
+            .expect("expected route decision record");
+        let outcome = route_rec
+            .outcome
+            .as_ref()
+            .expect("expected completed outcome on route decision record");
+        assert!(outcome.escalated, "expected DecisionOutcome.escalated == true");
+        assert_eq!(outcome.turn_outcome, "completed");
+        assert!(outcome.tool_errors >= 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn decider_local_scout_hands_brief_to_frontier_builder_for_coding_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_dir = tmp.path().join("store");
+        let workspace = tmp.path().join("ws");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::write(workspace.join("src/app.py"), "def broken():\n    return 1\n").unwrap();
+        let sock_path = tmp.path().join("scout.sock");
+
+        let mut cfg = anthropic_test_config();
+        cfg.default_model = "anthropic:claude-sonnet-4-5".to_string();
+        cfg.providers.local.base_url = "http://127.0.0.1:8080/v1".to_string();
+        cfg.decider.enabled = true;
+        cfg.decider.fast_model = Some("local:default".to_string());
+
+        let transport = Arc::new(MockTransport::new());
+        // Case 1 (blind/unnamed prompt -> triggers Local Scout, then Frontier Builder):
+        let scout_brief = "1. Failure: test_broken expects 2.\n2. Target: src/app.py L2.\n3. Fix: return 2.";
+        let scout_delta = serde_json::json!({
+            "choices": [{ "delta": { "content": scout_brief }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 120, "completion_tokens": 24 }
+        });
+        transport.push_sse_chunks(vec![
+            format!("data: {scout_delta}\n\n"),
+            "data: [DONE]\n\n".to_string(),
+        ]);
+        transport.push_sse_chunks(sse_text_chunks("builder applied blind fix cleanly"));
+
+        // Case 2 (named small file prehydrates -> skips Scout, goes directly to Builder):
+        transport.push_sse_chunks(sse_text_chunks("builder edited prehydrated file directly"));
+
+        // Case 3 (Fast tier -> routes solo to local_fast with frontier escalation):
+        let fast_delta = serde_json::json!({
+            "choices": [{ "delta": { "content": "local fast solved targeted fix cleanly" }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 110, "completion_tokens": 10 }
+        });
+        transport.push_sse_chunks(vec![
+            format!("data: {fast_delta}\n\n"),
+            "data: [DONE]\n\n".to_string(),
+        ]);
+
+        let daemon = DaemonHost::start(
+            DaemonHostConfig::new(&sock_path, &store_dir)
+                .with_workspace_root(&workspace)
+                .with_agd_config(cfg)
+                .with_transport_override(transport.clone()),
+        )
+        .await
+        .unwrap();
+
+        let mut client = crate::ipc::UnixIpcClient::connect_unix(
+            &sock_path,
+            crate::ipc::ClientInfo::new("test", "0"),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        client
+            .submit_prompt(
+                "cli",
+                SubmitQueueMode::StartOrSteer,
+                "refactor across modules to find the bug in this architecture",
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let s = client.stream_snapshot().await.unwrap();
+                if s.status.continuum_idle
+                    && s.committed_lines
+                        .iter()
+                        .any(|l| l.contains("builder applied blind fix cleanly"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("blind scout + builder turn should complete");
+
+        let recorded1 = transport.take_recorded();
+        let posts1: Vec<_> = recorded1
+            .iter()
+            .filter(|r| r.method == agd_providers::HttpMethod::Post)
+            .collect();
+        assert_eq!(posts1.len(), 2, "expected 1 local scout call + 1 builder call");
+        assert!(
+            posts1[0].url.contains("127.0.0.1:8080"),
+            "call 1 should hit local scout endpoint, got {}",
+            posts1[0].url
+        );
+        let scout_req: serde_json::Value = serde_json::from_slice(&posts1[0].body).unwrap();
+        assert_eq!(
+            scout_req["chat_template_kwargs"]["enable_thinking"],
+            serde_json::json!(false),
+            "local scout should disable thinking via chat_template_kwargs"
+        );
+        let scout_body = String::from_utf8_lossy(&posts1[0].body);
+        assert!(
+            scout_body.contains("<workspace_files>") && scout_body.contains("src/app.py"),
+            "scout prompt should include workspace file listing; got: {scout_body}"
+        );
+        let scout_tools: Vec<&str> = scout_req["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(scout_tools.contains(&"bash"));
+        assert!(scout_tools.contains(&"fs_read"));
+        assert!(scout_tools.contains(&"search_code"));
+        assert!(!scout_tools.contains(&"fs_write"));
+        assert!(!scout_tools.contains(&"fs_edit_hashline"));
+
+        let builder_req: serde_json::Value = serde_json::from_slice(&posts1[1].body).unwrap();
+        assert_eq!(builder_req["model"], "claude-sonnet-4-5");
+        let builder_body = String::from_utf8_lossy(&posts1[1].body);
+        assert!(
+            builder_body.contains("<local_scout_brief>") && builder_body.contains("test_broken expects 2"),
+            "builder prompt should include <local_scout_brief>; got: {builder_body}"
+        );
+
+        // Case 2: Standard turn with named prehydrated file skips Scout and hits Builder directly.
+        client
+            .submit_prompt(
+                "cli",
+                SubmitQueueMode::StartOrSteer,
+                "refactor across modules starting with src/app.py and run tests",
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let s = client.stream_snapshot().await.unwrap();
+                if s.status.continuum_idle
+                    && s.committed_lines
+                        .iter()
+                        .any(|l| l.contains("builder edited prehydrated file directly"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("prehydrated direct builder turn should complete");
+
+        let recorded2 = transport.take_recorded();
+        let posts2: Vec<_> = recorded2
+            .iter()
+            .filter(|r| r.method == agd_providers::HttpMethod::Post)
+            .collect();
+        assert_eq!(posts2.len(), 1, "expected named small file to skip Scout and make 1 builder call");
+        let direct_req: serde_json::Value = serde_json::from_slice(&posts2[0].body).unwrap();
+        assert_eq!(direct_req["model"], "claude-sonnet-4-5");
+        let direct_last_msg = direct_req["messages"]
+            .as_array()
+            .and_then(|msgs| msgs.last())
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        assert!(
+            direct_last_msg.contains("<pre_hydrated_files>") && direct_last_msg.contains("def broken"),
+            "direct builder turn should include <pre_hydrated_files>; got: {direct_last_msg}"
+        );
+        assert!(!direct_last_msg.contains("<local_scout_brief>"));
+
+        // Case 3: Fast tier routes solo to local_fast (no Scout, builder kept as escalation).
+        client
+            .submit_prompt(
+                "cli",
+                SubmitQueueMode::StartOrSteer,
+                "fix the bug in src/app.py and run tests",
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let s = client.stream_snapshot().await.unwrap();
+                if s.status.continuum_idle
+                    && s.committed_lines
+                        .iter()
+                        .any(|l| l.contains("local fast solved targeted fix cleanly"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("fast tier local solo turn should complete");
+
+        let recorded3 = transport.take_recorded();
+        let posts3: Vec<_> = recorded3
+            .iter()
+            .filter(|r| r.method == agd_providers::HttpMethod::Post)
+            .collect();
+        assert_eq!(posts3.len(), 1, "expected Fast tier to run solo on local_fast");
+        assert!(
+            posts3[0].url.contains("127.0.0.1:8080"),
+            "Fast tier call should hit local endpoint, got {}",
+            posts3[0].url
+        );
+
+        drop(client);
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn should_run_local_scout_gates_selectively() {
+        assert!(!should_run_local_scout(
+            ExecutionStrategy::DirectInline,
+            "check status",
+            false
+        ));
+        assert!(should_run_local_scout(
+            ExecutionStrategy::DelegateExplore,
+            "inspect src/lib.rs",
+            true
+        ));
+        assert!(should_run_local_scout(
+            ExecutionStrategy::BatchEditVerify,
+            "the unit tests fail in this folder",
+            false
+        ));
+        assert!(!should_run_local_scout(
+            ExecutionStrategy::BatchEditVerify,
+            "fix the bug in src/app.py and run tests",
+            true
+        ));
+        assert!(should_run_local_scout(
+            ExecutionStrategy::BatchEditVerify,
+            "find the bug from worker.log and fix src/worker.py",
+            true
+        ));
+        assert!(should_run_local_scout(
+            ExecutionStrategy::BatchEditVerify,
+            "read several files including rules.md and compute shipping",
+            true
+        ));
     }
 }

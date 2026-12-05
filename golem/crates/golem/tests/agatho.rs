@@ -390,10 +390,11 @@ fn an_empty_report_renders_without_dividing_by_zero() {
             "COST",
             "$0.0000",
             "no estimate for this window",
-            "0 of 0",
         ] {
             assert!(s.contains(needle), "{w}x{h} missing {needle:?}:\n{s}");
         }
+        r.keys("jjj");
+        assert!(r.screen(w, h).contains("0 of 0"));
         assert!(!s.contains("NaN") && !s.contains("inf"), "{s}");
     }
 }
@@ -409,7 +410,7 @@ fn a_small_sample_with_a_more_figure_is_worded_and_warned() {
             "$0.0230",
             "$0.0180)",
             "est. the same",
-            "based on 12 calls; fewer than 50, treat as indicative",
+            "based on 12 calls; fewer than 50 replayed parent calls",
         ] {
             assert!(s.contains(needle), "{w}x{h} missing {needle:?}:\n{s}");
         }
@@ -579,7 +580,7 @@ fn context_runs_from_insert_and_command_mode_and_shows_as_a_transcript_block() {
 
 #[test]
 fn removed_shard_commands_are_unknown_everywhere() {
-    for name in ["mount", "unmount", "refresh", "shards"] {
+    for name in ["mount", "unmount", "shards"] {
         let mut r = Rig::insert();
         let acts = run(&mut r, &format!("{name} x"), false);
         assert!(acts.is_empty(), "{name}");
@@ -602,7 +603,7 @@ fn removed_shard_commands_are_unknown_everywhere() {
     let mut r = Rig::insert();
     r.keys("/");
     let menu: Vec<String> = r.app.menu_entries().into_iter().map(|e| e.label).collect();
-    for name in ["/mount", "/unmount", "/refresh", "/shards"] {
+    for name in ["/mount", "/unmount", "/shards"] {
         assert!(!help.contains(name), "{name} in help");
         assert!(!overlay.contains(name), "{name} in the help overlay");
         assert!(!menu.contains(&name.to_string()), "{name} in the menu");

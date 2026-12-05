@@ -8,9 +8,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum UserAction {
+    NewThread(String),
+    PreviewThread(String),
     StartTurn(String),
     Steer(String),
     FollowUp(String),
+    AnswerQuestion { id: String, answer: String },
     /// `/forget-untrusted` (and its alias `/clean`).
     Clean,
     ApproveNow {
@@ -129,6 +132,8 @@ pub enum UserAction {
         secret: Secret,
     },
     Quit,
+    /// Replace the running frontend with the installed binary.
+    Refresh,
 }
 
 /// What a masked entry is for.

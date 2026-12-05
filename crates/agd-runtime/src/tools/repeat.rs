@@ -74,6 +74,19 @@ pub(crate) struct Run {
 }
 
 impl Run {
+    pub(crate) fn test_count_change(&self, next: &Self) -> Option<String> {
+        let counts = |run: &Self| {
+            let a = crate::operation_result::test_counts(&run.stdout);
+            let b = crate::operation_result::test_counts(&run.stderr);
+            match (a, b) {
+                (Some((p, f)), Some((q, g))) => Some((p.saturating_add(q), f.saturating_add(g))),
+                _ => a.or(b),
+            }
+        };
+        let (old, new) = (counts(self)?, counts(next)?);
+        (old != new).then(|| format!("Test counts · {} → {} passed, {} → {} failed", old.0, new.0, old.1, new.1))
+    }
+
     fn bytes(&self) -> usize {
         self.stdout.len() + self.stderr.len()
     }

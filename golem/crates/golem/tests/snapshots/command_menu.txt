@@ -21,10 +21,10 @@
 
 
 
-
  ▸ /model  Set active model for turns
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ > /mo                                                                                            │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
- INSERT   syn:small:text  ~/Code/proj                                  63% cached  $0.0011  ● local
+ Total tokens  10k in · 250 out · $0.0011 metered · 63% cached
+ INSERT   syn:small:text  ~/Code/proj                                                       ● local
  tab next · enter select · esc close menu

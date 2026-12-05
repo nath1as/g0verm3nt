@@ -164,7 +164,7 @@ pub struct SavingFigure {
     pub unit: String,
 }
 
-/// What the shadow ordinary harness would have cost for the same calls (estimated).
+/// Parent-only replay before adding measured worker usage to the comparison.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct BaselineSection {
     pub linear_cached_usd: f64,
@@ -183,13 +183,13 @@ pub struct SavingsSection {
     pub baseline: Option<BaselineSection>,
     /// Billed cost of the mind's calls (the ones the baseline prices).
     pub actual_mind_usd: f64,
-    /// Calls and cost left out of both sides (subagents, deciders, headless inference).
+    /// Calls and cost outside the comparison (e.g. headless calls and unpaired parent calls).
     pub excluded_calls: u64,
     pub excluded_usd: f64,
-    /// Sample size: the mind's calls and the turns behind the estimate.
+    /// Calls included on the actual side, and turns in the window.
     pub calls: u64,
     pub turns: u64,
-    /// True below [`MIN_CONFIDENT_CALLS`] calls.
+    /// True below [`MIN_CONFIDENT_CALLS`] replayed parent calls.
     pub small_sample: bool,
     pub assumptions: Vec<String>,
 }

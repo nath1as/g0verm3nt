@@ -175,6 +175,10 @@ impl WorktreeManager {
         Self::default()
     }
 
+    pub(crate) fn workspace_gate(&self) -> Arc<Mutex<()>> {
+        self.merge_lock.clone()
+    }
+
     /// Creates a detached git worktree initialized with the parent's exact dirty state:
     /// `HEAD` + `git diff --binary HEAD` (staged + unstaged + binary) + untracked non-ignored
     /// files excluding `.env`, `.env.*`, `*.pem`, `*.key`, and [`is_credential_path`].
@@ -185,6 +189,9 @@ impl WorktreeManager {
         worker_id: &str,
     ) -> Result<DirtyWorktree> {
         validate_worker_id(worker_id)?;
+        // A sibling merge must not change the parent between taking the snapshot and
+        // copying its dirty files into this worker's worktree.
+        let _guard = self.merge_lock.lock().await;
         let repo_root = git_repo_root(repo_dir).await?;
         let base_head = run_git_stdout(&repo_root, &["rev-parse", "HEAD"])
             .await?

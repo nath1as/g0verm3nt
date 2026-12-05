@@ -900,6 +900,7 @@ fn run_linear_transcript(scenario: &WorkloadScenario) -> ScenarioMetrics {
 
         // Append new user prompt as a fresh exchange.
         h.exchanges.push(StreamExchange {
+            node: None,
             seq,
             source: InputSource::InteractiveUser,
             user_text: step.user_prompt.clone(),
@@ -1029,6 +1030,7 @@ fn maybe_compact_linear(
         )
     );
     let summary_exchange = StreamExchange {
+        node: None,
         seq: 0,
         source: InputSource::InteractiveUser,
         user_text: summary_text,
@@ -1093,6 +1095,7 @@ fn run_linear_subagent(
             format!("[subagent:{} turn {}] continue task", sub.id, t + 1)
         };
         sub_exchanges.push(StreamExchange {
+            node: None,
             seq,
             source: InputSource::InteractiveUser,
             user_text,
@@ -1331,6 +1334,7 @@ fn run_naive_present(scenario: &WorkloadScenario) -> ScenarioMetrics {
         eject_stale_tool_outputs(&mut exchanges, NAIVE_TOOL_RETENTION_TURNS);
 
         exchanges.push(StreamExchange {
+            node: None,
             seq,
             source: InputSource::InteractiveUser,
             user_text: step.user_prompt.clone(),
@@ -1540,6 +1544,7 @@ fn run_naive_subagent(
         eject_stale_tool_outputs(&mut sub_exchanges, 1);
 
         sub_exchanges.push(StreamExchange {
+            node: None,
             seq,
             source: InputSource::InteractiveUser,
             user_text: if t == 0 {
@@ -1834,6 +1839,7 @@ fn run_cache_aware_present(scenario: &WorkloadScenario) -> ScenarioMetrics {
         }
 
         input.tier2_exchanges.push(StreamExchange {
+            node: None,
             seq,
             source: InputSource::InteractiveUser,
             user_text: step.user_prompt.clone(),
@@ -2077,6 +2083,7 @@ fn run_cache_aware_subagent(
     for t in 0..sub.turns {
         sub_input.now_ms += 500;
         sub_input.tier2_exchanges.push(StreamExchange {
+            node: None,
             seq: (t + 1) as u64,
             source: InputSource::InteractiveUser,
             user_text: if t == 0 {
@@ -2246,6 +2253,7 @@ fn apply_cache_aware_rebase(
             })
             .unwrap_or_else(|| "Completed.".to_string());
         compacted.push(StreamExchange {
+            node: None,
             seq: ex.seq,
             source: ex.source,
             user_text: ex.user_text,
@@ -3062,6 +3070,7 @@ mod tests {
         let mut exchanges = Vec::new();
         for seq in 1..=4u64 {
             exchanges.push(StreamExchange {
+                node: None,
                 seq,
                 source: InputSource::InteractiveUser,
                 user_text: format!("question {seq}"),

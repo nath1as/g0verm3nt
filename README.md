@@ -32,6 +32,31 @@ cargo run -p agd-cli -- infer --no-hooks --model sonnet "Summarize git diff"
 cargo run -p agd-cli -- status
 ```
 
+## Using a local Codex sign-in with Golem
+
+On the machine running the personal daemon, `codex login status` should report a ChatGPT login.
+Set the model and the installed CLI path in `~/.config/agathodaemon/config.toml`:
+
+```toml
+default_model = "codex:gpt-6.2-astra"
+
+[providers.codex]
+executable = "/absolute/path/to/codex"  # output of command -v codex
+```
+
+Restart the daemon, open `golem`, and enter `/model codex:gpt-6.2-astra` if you have a
+previously saved model selection. Use a model available to your Codex account. Each inference
+runs an ephemeral, read-only `codex exec` through the local CLI's sign-in. Golem supplies its
+conversation and tool definitions, executes requested tools through its permission engine, and
+displays the reply when the CLI finishes. Token usage counts toward the signed-in account.
+This adapter supports text and Golem tool calls on a local daemon.
+
+When switching an existing installation, also check `[decider]`. Explore and verifier workers
+use `fast_model`, and coder and plan workers use `deep_model`. For a Codex-only setup, set
+both to the same `codex:<model>` as the default. Omit `router_model` to route by rules
+without a classifier call. An explicit `local:default` still requires a running local model
+server.
+
 ## Running with Synthetic
 
 ```bash

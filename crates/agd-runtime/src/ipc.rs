@@ -203,12 +203,13 @@ impl Drop for DaemonLock {
 #[derive(Debug, Default)]
 pub struct SteeringQueue {
     inner: Mutex<SteeringInner>,
+    arrived: tokio::sync::Notify,
 }
 
 #[derive(Debug, Default)]
 struct SteeringInner {
-    steer: VecDeque<String>,
-    follow_up: VecDeque<String>,
+    steer: VecDeque<(String, Option<crate::node_reply::NodeInput>)>,
+    follow_up: VecDeque<(String, Option<PathBuf>, Option<crate::node_reply::NodeInput>)>,
 }
 
 impl SteeringQueue {
@@ -218,30 +219,65 @@ impl SteeringQueue {
 
     /// Queue an immediate `steer` message (checked between tool calls).
     pub fn push_steer(&self, message: impl Into<String>) {
+        self.push_node_steer(message.into(), None);
+    }
+
+    pub(crate) fn push_node_steer(&self, message: String, node: Option<crate::node_reply::NodeInput>) {
         let mut guard = self.inner.lock().expect("steering mutex poisoned");
-        guard.steer.push_back(message.into());
+        guard.steer.push_back((message, node));
+        self.arrived.notify_one();
+    }
+
+    pub(crate) async fn wait_for_steer(&self) {
+        while !self.has_steer() {
+            self.arrived.notified().await;
+        }
     }
 
     /// Queue a deferred `followUp` message (checked only after the active turn loop completes).
     pub fn push_follow_up(&self, message: impl Into<String>) {
+        self.push_follow_up_in(message.into(), None);
+    }
+
+    pub(crate) fn push_follow_up_in(&self, message: String, workspace: Option<PathBuf>) {
+        self.push_node_follow_up(message, workspace, None);
+    }
+
+    pub(crate) fn push_node_follow_up(&self, message: String, workspace: Option<PathBuf>, node: Option<crate::node_reply::NodeInput>) {
         let mut guard = self.inner.lock().expect("steering mutex poisoned");
-        guard.follow_up.push_back(message.into());
+        guard.follow_up.push_back((message, workspace, node));
     }
 
     /// Pop the next `steer` message between tool calls without disturbing `followUp`.
     pub fn take_steer(&self) -> Option<String> {
+        self.take_node_steer().map(|(text, _)| text)
+    }
+
+    pub(crate) fn take_node_steer(&self) -> Option<(String, Option<crate::node_reply::NodeInput>)> {
         let mut guard = self.inner.lock().expect("steering mutex poisoned");
         guard.steer.pop_front()
     }
 
     /// Drain all currently queued `steer` messages in FIFO order.
     pub fn drain_steers(&self) -> Vec<String> {
+        self.drain_node_steers().into_iter().map(|(text, _)| text).collect()
+    }
+
+    pub(crate) fn drain_node_steers(&self) -> Vec<(String, Option<crate::node_reply::NodeInput>)> {
         let mut guard = self.inner.lock().expect("steering mutex poisoned");
         guard.steer.drain(..).collect()
     }
 
     /// Pop the next `followUp` message after the active turn loop completes.
     pub fn pop_follow_up(&self) -> Option<String> {
+        self.pop_follow_up_in().map(|(message, _)| message)
+    }
+
+    pub(crate) fn pop_follow_up_in(&self) -> Option<(String, Option<PathBuf>)> {
+        self.pop_node_follow_up().map(|(text, workspace, _)| (text, workspace))
+    }
+
+    pub(crate) fn pop_node_follow_up(&self) -> Option<(String, Option<PathBuf>, Option<crate::node_reply::NodeInput>)> {
         let mut guard = self.inner.lock().expect("steering mutex poisoned");
         guard.follow_up.pop_front()
     }
@@ -296,19 +332,27 @@ impl TurnEventRingBuffer {
         self.broadcast.subscribe()
     }
 
+    pub(crate) fn subscriber_count(&self) -> usize {
+        self.broadcast.receiver_count()
+    }
+
     pub fn capacity(&self) -> usize {
         self.capacity
     }
 
     /// Append `kind` with a fresh monotonic `event_id`, evicting the oldest event if full.
     pub fn push(&self, kind: TurnEventKind) -> SequencedTurnEvent {
+        self.push_at(kind, now_epoch_ms())
+    }
+
+    pub(crate) fn push_at(&self, kind: TurnEventKind, timestamp_ms: u64) -> SequencedTurnEvent {
         let mut guard = self.inner.lock().expect("ring buffer mutex poisoned");
         let event_id = guard.next_event_id;
         guard.next_event_id = guard.next_event_id.saturating_add(1);
 
         let item = SequencedTurnEvent {
             event_id,
-            timestamp_ms: now_epoch_ms(),
+            timestamp_ms,
             kind,
         };
 
@@ -390,7 +434,20 @@ pub type ControlFuture<'a> = Pin<Box<dyn Future<Output = Result<IpcResponse>> + 
 /// Implementations MUST NOT acquire `turn_mutex` while a Continuum turn is active.
 pub trait ControlHandler: Send + Sync {
     fn handle<'a>(&'a self, req: IpcRequest) -> ControlFuture<'a>;
+
+    fn thread_endpoint<'a>(&'a self, _id: &'a str) -> ThreadEndpointFuture<'a> {
+        Box::pin(async { Err(IpcError::InvalidConfig("Conversation threads unavailable".into())) })
+    }
 }
+
+#[derive(Clone)]
+pub struct ThreadEndpoint {
+    pub(crate) lease: Option<Arc<()>>,
+    pub(crate) state: Arc<ContinuumIpcState>,
+    pub(crate) control: Arc<dyn ControlHandler>,
+}
+
+pub type ThreadEndpointFuture<'a> = Pin<Box<dyn Future<Output = Result<ThreadEndpoint>> + Send + 'a>>;
 
 /// Shared Continuum IPC state accessed without ever acquiring `turn_mutex`.
 #[derive(Debug)]
@@ -965,6 +1022,7 @@ async fn handle_subscribe(
 ) {
     if let Some(old) = forwarder.take() {
         old.abort();
+        let _ = old.await;
     }
     let rx = state.subscribe();
     let replay = state.events.replay_since(since_event_id);
@@ -1060,6 +1118,18 @@ async fn serve_peer_connection(
                 id,
                 body: IpcRequest::Hello { .. },
             } => error_res(id, "already_connected", "hello was already exchanged"),
+            Frame::Req { id, body: IpcRequest::SubscribeThread { thread_id, since_event_id } } => {
+                match &control_handler {
+                    Some(handler) => match handler.thread_endpoint(&thread_id).await {
+                        Ok(thread) => {
+                            handle_subscribe(since_event_id, id, &thread.state, Some(thread.control.as_ref()), &out, &mut forwarder).await;
+                            continue;
+                        }
+                        Err(e) => error_res(id, "thread_unavailable", e.to_string()),
+                    },
+                    None => error_res(id, "unsupported", "Conversation threads unavailable"),
+                }
+            }
             Frame::Req {
                 id,
                 body: IpcRequest::Subscribe { since_event_id },
@@ -1620,6 +1690,10 @@ mod tests {
             total_usage: UsageReport::default(),
             llm_calls: 0,
             active_workers: 0,
+            worker_activity: Vec::new(),
+            recent_workers: Vec::new(),
+            tasks: Vec::new(),
+            pending_questions: Vec::new(),
             pending_approvals: vec![],
             queued_steers: 0,
             queued_follow_ups: 0,
@@ -1976,6 +2050,7 @@ mod tests {
 
         // Emit more events while detached (exceeding capacity=3 to test gap detection too).
         let e3 = state.events.push(TurnEventKind::ToolCallStarted {
+            follows_response: false,
             tool_call_id: "tc1".into(),
             tool_name: "bash".into(),
             args_preview: None,
@@ -2095,6 +2170,10 @@ mod tests {
                         total_usage: UsageReport::default(),
                         llm_calls: 0,
                         active_workers: 2,
+                        worker_activity: Vec::new(),
+                        recent_workers: Vec::new(),
+                        tasks: Vec::new(),
+                        pending_questions: Vec::new(),
                         pending_approvals: vec![PendingApproval::new(
                             "apr-000001",
                             agd_core::policy::ActionCategory::DesktopInput,
@@ -2138,6 +2217,10 @@ mod tests {
                             total_usage: UsageReport::default(),
                             llm_calls: 0,
                             active_workers: 0,
+                            worker_activity: Vec::new(),
+                            recent_workers: Vec::new(),
+                            tasks: Vec::new(),
+                            pending_questions: Vec::new(),
                             pending_approvals: Vec::new(),
                             queued_steers: 0,
                             queued_follow_ups: 0,

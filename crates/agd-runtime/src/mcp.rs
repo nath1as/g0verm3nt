@@ -672,6 +672,7 @@ fn parse_call_tool_result(result: &Value) -> Result<RawToolOutput> {
         notices: Vec::new(),
         baseline_full: None,
         model_text: None,
+        changed_files: Vec::new(),
     })
 }
 

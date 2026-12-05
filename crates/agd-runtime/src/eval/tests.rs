@@ -608,6 +608,7 @@ fn without_notes_the_previous_conclusion_is_reversed_and_without_either_nothing_
         let mut b = AexBackend::open(&store).unwrap();
         let model = ModelId::new(ProviderId::Anthropic, "m");
         let ex = StreamExchange {
+            node: None,
             seq: 1,
             source: InputSource::InteractiveUser,
             user_text: "task".into(),
@@ -841,5 +842,154 @@ async fn eval_self_test_passes() {
     let text = String::from_utf8_lossy(&out);
     assert!(res.is_ok(), "{res:?}\n{text}");
     assert!(text.contains("self-test passed"));
+}
+
+#[test]
+fn make_env_does_not_demand_api_key_for_local_while_demanding_key_for_synthetic() {
+    let root = tempfile::tempdir().unwrap();
+
+    // Pure local tiering succeeds without any API key env var.
+    let mut local_only = options(root.path());
+    local_only.model = Some("local:default".into());
+    local_only.fast_model = Some("local:qwen3-8b".into());
+    local_only.router_model = Some("local:default".into());
+    local_only.key_env = Some("AGD_EVAL_TEST_KEY_THAT_IS_NOT_SET".into());
+    let local_env = make_env(&local_only, None).expect("local models require no API key");
+    assert_eq!(local_env.model, "local:default");
+    assert_eq!(local_env.agd_config.decider.fast_model.as_deref(), Some("local:qwen3-8b"));
+    assert_eq!(local_env.agd_config.decider.router_model.as_deref(), Some("local:default"));
+    assert!(local_env.agd_config.decider.enabled);
+
+    // Cross-provider: synthetic frontier + local fast still demands the synthetic key (not local).
+    let mut syn_plus_local = options(root.path());
+    syn_plus_local.model = Some("synthetic:syn:large:text".into());
+    syn_plus_local.fast_model = Some("local:default".into());
+    syn_plus_local.router_model = Some("local:default".into());
+    syn_plus_local.key_env = Some("AGD_EVAL_TEST_KEY_THAT_IS_NOT_SET".into());
+    let err = make_env(&syn_plus_local, None)
+        .err()
+        .expect("synthetic model requires API key")
+        .to_string();
+    assert!(err.contains("provider `synthetic`"), "{err}");
+    assert!(err.contains("AGD_EVAL_TEST_KEY_THAT_IS_NOT_SET"), "{err}");
+
+    // Cross-provider: local frontier + synthetic fast demands the synthetic key.
+    let mut local_plus_syn = options(root.path());
+    local_plus_syn.model = Some("local:default".into());
+    local_plus_syn.fast_model = Some("synthetic:syn:small:text".into());
+    local_plus_syn.key_env = Some("AGD_EVAL_TEST_KEY_THAT_IS_NOT_SET".into());
+    let err2 = make_env(&local_plus_syn, None)
+        .err()
+        .expect("synthetic fast_model requires API key")
+        .to_string();
+    assert!(err2.contains("provider `synthetic`"), "{err2}");
+
+    // Invalid tier model spec fails cleanly.
+    let mut bad_tier = options(root.path());
+    bad_tier.fast_model = Some("bogus_provider:m".into());
+    assert!(make_env(&bad_tier, Some(Arc::new(MockTransport::new()))).is_err());
+}
+
+#[test]
+fn daemon_config_propagates_decider_models_and_enabled_flag_and_resolves_cross_provider_aliases() {
+    let root = tempfile::tempdir().unwrap();
+    let ts = tasks(root.path());
+    let one = ts.iter().find(|t| t.name == "one").unwrap();
+    let rd = RunDir::new().unwrap();
+
+    let mut o = options(root.path());
+    o.model = Some("synthetic:syn:large:text".into());
+    o.fast_model = Some("local:default".into());
+    o.deep_model = Some("anthropic:claude-opus-4-1".into());
+    o.router_model = Some("local:qwen3-8b".into());
+    o.no_tiering = false;
+    let env = make_env(&o, Some(Arc::new(MockTransport::new()))).unwrap();
+
+    let cfg = runner::daemon_config(&env, &rd, one, 100);
+    let agd = cfg.agd_config.as_ref().expect("agd_config present");
+    assert!(agd.decider.enabled);
+    assert_eq!(agd.decider.fast_model.as_deref(), Some("local:default"));
+    assert_eq!(agd.decider.deep_model.as_deref(), Some("anthropic:claude-opus-4-1"));
+    assert_eq!(agd.decider.router_model.as_deref(), Some("local:qwen3-8b"));
+
+    // All cross-provider endpoints & aliases resolve on the router built from agd_config.
+    let router = agd.build_model_router(Arc::new(MockTransport::new()));
+    assert_eq!(
+        router.resolve_alias("synthetic:syn:large:text").unwrap().1,
+        ModelId::new(ProviderId::Synthetic, "syn:large:text")
+    );
+    assert_eq!(
+        router.resolve_alias("local:default").unwrap().1,
+        ModelId::new(ProviderId::Local, "default")
+    );
+    assert_eq!(
+        router.resolve_alias("anthropic:claude-opus-4-1").unwrap().1,
+        ModelId::new(ProviderId::Anthropic, "claude-opus-4-1")
+    );
+    assert_eq!(
+        router.resolve_alias("local:qwen3-8b").unwrap().1,
+        ModelId::new(ProviderId::Local, "qwen3-8b")
+    );
+
+    // `--no-tiering` disables decider routing while still preserving model fields.
+    o.no_tiering = true;
+    let env_off = make_env(&o, Some(Arc::new(MockTransport::new()))).unwrap();
+    let cfg_off = runner::daemon_config(&env_off, &rd, one, 100);
+    let agd_off = cfg_off.agd_config.as_ref().expect("agd_config present");
+    assert!(!agd_off.decider.enabled);
+    assert_eq!(agd_off.decider.fast_model.as_deref(), Some("local:default"));
+    assert_eq!(agd_off.decider.deep_model.as_deref(), Some("anthropic:claude-opus-4-1"));
+    assert_eq!(agd_off.decider.router_model.as_deref(), Some("local:qwen3-8b"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn arm_a_routes_to_fast_model_while_arm_b_stays_single_frontier_model() {
+    let root = tempfile::tempdir().unwrap();
+    let ts = tasks(root.path());
+    let one = ts.iter().find(|t| t.name == "one").unwrap();
+    let spend = Spend::new(100.0);
+
+    // Tiering enabled: Arm A should route the short task `one` to `fast_model`, while Arm B
+    // remains on the single frontier `model`.
+    let t_a = reference_solver(&ts);
+    let t_b = reference_solver(&ts);
+    let mut o_tiered = options(root.path());
+    o_tiered.model = Some("synthetic:syn:large:text".into());
+    o_tiered.fast_model = Some("synthetic:syn:small:text".into());
+
+    let env_a = make_env(&o_tiered, Some(Arc::new(t_a.clone()) as Arc<dyn HttpTransport>)).unwrap();
+    let env_b = make_env(&o_tiered, Some(Arc::new(t_b.clone()) as Arc<dyn HttpTransport>)).unwrap();
+    let a = runner::run_arm_a(&env_a, &[one], 0, "a@100", 100, MemoryMode::Fresh, &spend)
+        .await
+        .remove(0);
+    let b = runner::run_arm_b(&env_b, one, 0, &spend).await;
+    assert!(a.solved && b.solved, "a={} b={}", a.detail, b.detail);
+    let a_models: Vec<String> = t_a
+        .requests()
+        .iter()
+        .filter_map(|r| r.body["model"].as_str().map(String::from))
+        .collect();
+    let b_models: Vec<String> = t_b
+        .requests()
+        .iter()
+        .filter_map(|r| r.body["model"].as_str().map(String::from))
+        .collect();
+    assert!(!a_models.is_empty() && a_models.iter().all(|m| m == "syn:small:text"), "Arm A models: {a_models:?}");
+    assert!(!b_models.is_empty() && b_models.iter().all(|m| m == "syn:large:text"), "Arm B models: {b_models:?}");
+
+    // `--no-tiering`: Arm A stays on the frontier `model`.
+    let t_a_off = reference_solver(&ts);
+    o_tiered.no_tiering = true;
+    let env_off = make_env(&o_tiered, Some(Arc::new(t_a_off.clone()) as Arc<dyn HttpTransport>)).unwrap();
+    let a_off = runner::run_arm_a(&env_off, &[one], 0, "a@100", 100, MemoryMode::Fresh, &spend)
+        .await
+        .remove(0);
+    assert!(a_off.solved, "a_off={}", a_off.detail);
+    let a_off_models: Vec<String> = t_a_off
+        .requests()
+        .iter()
+        .filter_map(|r| r.body["model"].as_str().map(String::from))
+        .collect();
+    assert!(!a_off_models.is_empty() && a_off_models.iter().all(|m| m == "syn:large:text"), "Arm A no-tiering models: {a_off_models:?}");
 }
 

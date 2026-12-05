@@ -13,6 +13,51 @@ Build and test (from this directory):
 
 ## Using golem
 
+Start `golem` in the directory you want to work in, or use `golem --workspace DIR`.
+With the local daemon, each prompt carries that directory. File tools, shell commands
+and workers use it for relative paths and apply its permission settings. When another
+terminal submits from a different directory during a turn, its message runs as a
+follow-up in its own directory.
+
+In Normal mode, type `:refresh` and press Enter to load the installed Golem binary
+and reconnect with the same launch arguments. The daemon keeps the conversation.
+You can also enter `/refresh` at the prompt. Unsent drafts and view state are local
+to the frontend and reset on refresh.
+
+The footer shows the daemon’s cumulative input and output tokens across turns,
+including subagents. Input includes cache reads and writes. The counts update
+with daemon status reports. When space permits, the footer also shows the
+metered dollar total for priced calls and the share of input served from cache.
+
+During a turn, the activity line shows the current action and its target. Between calls it keeps the latest result visible, such as a tool search that found no match.
+
+The opening view lists conversation threads. Enter opens a thread for reading. Space expands it in place. Press `i` or Insert to open the thread and append a reply. Its
+inset reply box appends your input to that same task. Press `o` on a node to reply
+and Enter to send. Golem returns to Normal mode and follows the answer. Reopening restores the unsent draft.
+Press Esc to return to the thread list. Use `a` there to start a new conversation.
+Drafts stay with their threads. The status line names the open thread.
+Use the header tabs with Alt+1 for Threads, Alt+2 for Questions, and Alt+3 for Workers. F2 jumps to the pending question or opens a picker when there are several. Page Up pauses response scrolling. Page Down resumes it at the bottom.
+
+Outside the focused view, active processes appear below the input box. Each subagent shows its role, ID, model step,
+current activity and assignment. Press F3 to select a running or recently finished worker.
+Use j/k or the arrow keys to select its row and Enter to inspect its task, latest result,
+file edits reported by file tools, recent steps and input/output tokens. The details update while the worker runs.
+Esc returns to the list, and a second Esc returns to your draft.
+
+When a worker needs a decision, it sends its question to the parent. The parent uses
+your earlier instructions when they settle the question. Otherwise it posts a pending question above the input and continues independent work.
+Press F2 to answer. If several questions are open, choose one first. You can also use
+`/answer`. Your draft stays in the input, and unanswered questions survive a restart.
+
+The first prompt is the root of a thread. Replies and model responses appear in chronological order at the same indentation under the first prompt. Each has its own border. Pending questions and task details stay with the node that raised them.
+The header keeps thread tokens, running commands, active agents and tasks in progress visible while the conversation scrolls. The opening prompt stays pinned below the header. A worker’s task and result also stay attached to the response that launched it. Older nodes fade to gray. The two previous conversation cards stay readable, and active work appears green.
+
+In Normal mode, Space expands or collapses the selected branch. `j` and `k` visit
+visible nodes in order, including expanded children. `3j` advances three nodes.
+Use `gj` and `gk` or the arrow keys to move by rendered line. Enter inspects a node,
+and `o` opens its thread’s reply box. Visual mode shows individual tool calls,
+arguments and output previews. Browsing and folding use local daemon data.
+
 ### Local
 
 Run `golem` while `agathodaemond` is running. It uses the default Unix socket

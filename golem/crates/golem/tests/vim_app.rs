@@ -200,7 +200,7 @@ fn insert_keys_in_the_transcript_go_to_the_prompt_in_insert_mode() {
 #[test]
 fn p_in_the_transcript_pastes_into_the_prompt() {
     let mut r = conversation(3);
-    r.keys("kk");
+    r.keys("2gk");
     // Yank a word from the transcript, then put it into the prompt.
     r.keys("0wwyw");
     assert!(r.app.input.is_empty());
@@ -219,7 +219,7 @@ fn p_in_the_transcript_pastes_into_the_prompt() {
     assert_eq!(r.app.input.text().len(), first.len() * 3);
     // A named register works too, and linewise text lands on its own line.
     let mut r = conversation(3);
-    r.keys("kk\"ayy");
+    r.keys("2gk\"ayy");
     r.keys("\"ap");
     assert!(
         r.app.input.text().starts_with('\n'),
@@ -304,13 +304,13 @@ fn yanks_join_soft_wrapped_rows_and_leave_out_gutter_glyphs() {
     );
     // Rows: 0 prompt, 1 blank, 2.. the answer. `yip` on a row of it: the whole paragraph, joined
     // with single spaces, no bullet, no line breaks.
-    r.keys("gg}j");
+    r.keys("gg2gj");
     assert_eq!(r.keys("yip"), copy(&paragraph));
     // yy on a middle row yanks the whole logical line.
-    r.keys("jyy");
+    r.keys("gjyy");
     assert_eq!(r.app.vim.regs.get(None).unwrap().text, paragraph);
     // A characterwise yank across the wrap point joins without a break.
-    r.keys("gg}j0");
+    r.keys("gg2gj0");
     let acts = r.keys("v$jy");
     let Action::Copy(t) = &acts[0] else {
         panic!("{acts:?}")
@@ -344,7 +344,7 @@ fn yip_on_a_fenced_code_block_gives_the_code_exactly() {
     let acts = r.keys("yip");
     assert_eq!(acts, copy("fn main() {\n    println!(\"hi\");\n}"));
     // The language label is decoration; a linewise visual selection of the block agrees.
-    r.keys("kkVjjjy");
+    r.keys("2gkVjjjy");
     let t = r.app.vim.regs.get(None).unwrap().text.clone();
     assert!(!t.contains('│') && !t.contains("rust"), "{t:?}");
 }
@@ -415,7 +415,7 @@ fn moving_the_cursor_up_stops_following_and_g_resumes() {
     }
     let s = r.screen(80, 24);
     assert_eq!(r.app.top, top, "the view stays put");
-    assert!(s.contains("new line"));
+    assert!(s.contains("new output"));
     r.keys("G");
     assert!(r.app.follow && r.app.twin.at_end);
     assert!(r.screen(80, 24).contains("fresh 3"));
@@ -469,7 +469,7 @@ fn ctrl_g_and_percent_and_screen_motions_in_the_transcript() {
     assert!(msg(&r).starts_with("line 1 of "), "{}", msg(&r));
     assert!(msg(&r).ends_with("%)"), "{}", msg(&r));
     r.keys("50%");
-    let total = r.app.geom.total;
+    let total = r.app.transcript_grid().0.rows.len();
     let row = r.app.twin.anchor();
     let _ = row;
     r.press(ctrl('g'));
@@ -481,7 +481,7 @@ fn ctrl_g_and_percent_and_screen_motions_in_the_transcript() {
     // H, M, L in the view.
     r.keys("G");
     r.screen(80, 24);
-    let top = r.app.top;
+    let top = r.app.transcript_grid().1.text_row(r.app.top);
     r.keys("H");
     r.press(ctrl('g'));
     assert!(
@@ -868,15 +868,15 @@ fn the_cursor_and_the_selection_are_drawn_in_the_transcript_window() {
     // the first word.
     r.keys("gg");
     let (cur, rev) = cursor_and_reversed(&mut r, 100, 30);
-    assert_eq!(cur, (1, 0), "gg: the first non-blank, the prompt's `>`");
+    assert_eq!(cur, (1, 1), "gg: the first non-blank, the prompt's `>`");
     assert!(rev.is_empty());
     r.keys("w");
     let (cur, _) = cursor_and_reversed(&mut r, 100, 30);
-    assert_eq!(cur, (3, 0), "w: the word `fix`");
+    assert_eq!(cur, (3, 1), "w: the word `fix`");
     r.keys("vee");
     let (cur, rev) = cursor_and_reversed(&mut r, 100, 30);
-    assert_eq!(cur, (9, 0), "the cursor on the end of `the`");
-    assert_eq!(rev, (3..=9).map(|x| (x, 0)).collect::<Vec<_>>(), "fix the");
+    assert_eq!(cur, (9, 1), "the cursor on the end of `the`");
+    assert_eq!(rev, (3..=9).map(|x| (x, 1)).collect::<Vec<_>>(), "fix the");
     // Linewise: the whole row.
     r.esc();
     r.keys("V");
@@ -886,14 +886,14 @@ fn the_cursor_and_the_selection_are_drawn_in_the_transcript_window() {
         "> fix the failing test".chars().count() + 1,
         "the whole row (margin included)"
     );
-    assert!(rev.iter().all(|(_, y)| *y == 0));
+    assert!(rev.iter().all(|(_, y)| *y == 1));
     // Block: the first three columns of the row.
     r.esc();
     r.keys("gg0");
     r.press(ctrl('v'));
     r.keys("ll");
     let (_, rev) = cursor_and_reversed(&mut r, 100, 30);
-    assert_eq!(rev, vec![(0, 0), (1, 0), (2, 0)]);
+    assert_eq!(rev, vec![(0, 1), (1, 1), (2, 1)]);
     // Leaving VISUAL clears it.
     r.esc();
     let (_, rev) = cursor_and_reversed(&mut r, 100, 30);
@@ -907,20 +907,22 @@ fn the_cursor_and_the_selection_are_drawn_in_the_prompt_window() {
     r.press(ctrl('j'));
     r.keys("delta epsilon");
     r.esc();
-    // Prompt rows: y = 30 - 4 and 30 - 3; text starts at column 1 + 3.
+    let screen = r.screen(100, 30);
+    let first = screen.lines().position(|row| row.contains("alpha beta gamma")).unwrap() as u16;
+    let second = first + 1;
     r.keys("k0w");
     let (cur, rev) = cursor_and_reversed(&mut r, 100, 30);
-    assert_eq!(cur, (1 + 3 + 6, 25), "on `beta`");
+    assert_eq!(cur, (1 + 3 + 6, first), "on `beta`");
     assert!(rev.is_empty());
     r.keys("ve");
     let (cur, rev) = cursor_and_reversed(&mut r, 100, 30);
-    assert_eq!(cur, (1 + 3 + 9, 25));
-    assert_eq!(rev, (10..=13).map(|x| (x, 25)).collect::<Vec<_>>(), "beta");
+    assert_eq!(cur, (1 + 3 + 9, first));
+    assert_eq!(rev, (10..=13).map(|x| (x, first)).collect::<Vec<_>>(), "beta");
     // Selection across the two lines.
     r.keys("j");
     let (_, rev) = cursor_and_reversed(&mut r, 100, 30);
     assert!(
-        rev.iter().any(|(_, y)| *y == 25) && rev.iter().any(|(_, y)| *y == 26),
+        rev.iter().any(|(_, y)| *y == first) && rev.iter().any(|(_, y)| *y == second),
         "{rev:?}"
     );
     // Linewise.
@@ -928,7 +930,7 @@ fn the_cursor_and_the_selection_are_drawn_in_the_prompt_window() {
     r.keys("V");
     let (_, rev) = cursor_and_reversed(&mut r, 100, 30);
     assert_eq!(
-        rev.iter().filter(|(_, y)| *y == 26).count(),
+        rev.iter().filter(|(_, y)| *y == second).count(),
         "delta epsilon".len()
     );
     // Block on the prompt.

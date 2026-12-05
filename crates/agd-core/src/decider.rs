@@ -88,14 +88,31 @@ impl StaticDecider {
         let has_deep_kw = contains_word(&lower, "deep")
             || contains_word(&lower, "prove")
             || contains_word(&lower, "redesign")
-            || lower.contains("security audit");
+            || lower.contains("security audit")
+            || lower.contains("root cause")
+            || lower.contains("race condition")
+            || contains_word(&lower, "deadlock")
+            || contains_word(&lower, "diagnose");
+        let has_refactor_kw = contains_word(&lower, "refactor")
+            || contains_word(&lower, "refactoring")
+            || contains_word(&lower, "restructure")
+            || lower.contains("multi-file")
+            || lower.contains("across multiple files")
+            || lower.contains("across files")
+            || lower.contains("across modules")
+            || lower.contains("across crates");
         let has_bugfix_kw = contains_word(&lower, "fix")
             || contains_word(&lower, "bugfix")
             || contains_word(&lower, "test")
             || contains_word(&lower, "tests")
             || contains_word(&lower, "bug")
             || contains_word(&lower, "bugs")
-            || contains_word(&lower, "failing");
+            || contains_word(&lower, "failing")
+            || contains_word(&lower, "clippy")
+            || lower.contains("test-run");
+        let is_clear_readonly_lookup = is_readonly_lookup_prompt(&lower)
+            && file_refs.len() <= 1
+            && trimmed.chars().count() < 240;
 
         let (model_tier, strategy, confidence_bps, needs_tier2_probe, rationale) = if has_swarm {
             (
@@ -134,6 +151,24 @@ impl StaticDecider {
                 false,
                 "deep reasoning / design / audit keyword detected".to_string(),
             )
+        } else if has_refactor_kw {
+            let large_or_cross_crate = file_refs.len() > 2
+                || lower.contains("across crates")
+                || lower.contains("across modules")
+                || lower.contains("multi-file")
+                || spans_multiple_crates(&file_refs);
+            let tier = if large_or_cross_crate {
+                ModelTierChoice::Standard
+            } else {
+                ModelTierChoice::Fast
+            };
+            (
+                tier,
+                ExecutionStrategy::BatchEditVerify,
+                8_500,
+                false,
+                format!("refactor / multi-file change ({} file refs)", file_refs.len()),
+            )
         } else if has_bugfix_kw {
             let tier = if file_refs.len() > 2 {
                 ModelTierChoice::Standard
@@ -154,6 +189,14 @@ impl StaticDecider {
                 9_000,
                 false,
                 "short direct greeting/status/recall".to_string(),
+            )
+        } else if is_clear_readonly_lookup {
+            (
+                ModelTierChoice::Fast,
+                ExecutionStrategy::DirectInline,
+                8_500,
+                false,
+                "clear read-only/lookup request".to_string(),
             )
         } else {
             (
@@ -203,7 +246,7 @@ impl Tier2ClassifierPrompt {
             "{\"tier\":\"fast|standard|deep\",\"strategy\":\"inline|batch|explore|swarm\",",
             "\"mounts\":[],\"tools\":[],\"conf\":8500}\n",
             "Rules:\n",
-            "- tier: fast (trivial/single-file), standard (multi-file/general), deep (architecture/proof/security audit)\n",
+            "- tier: fast (routine coding, function implementation, test/log debugging, or 1-3 file changes — escalation covers hard failures), standard (large multi-module work), deep (architecture/proofs/security audit)\n",
             "- strategy: inline (direct answer), batch (edit+verify), explore (broad read/audit), swarm (explicit multi-worker)\n",
             "- mounts: up to 2 unmounted non-external shard slugs from recall_candidates with high relevance\n",
             "- tools: subset of [\"preview_edit\",\"swarm_run\",\"intention_set\",\"intention_list\",\"intention_cancel\"]\n",
@@ -708,10 +751,20 @@ pub fn select_epoch_bank0_tools(
         "fs_write",
         "search_code",
         "bash",
-        "shard_write",
-        "shard_recall",
         "tool_search",
     ];
+    let needs_memory_tools = !input.mounted_shards.is_empty()
+        || !input.recall_candidates.is_empty()
+        || lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| {
+            matches!(
+                tok,
+                "shard" | "recall" | "remember" | "memory" | "note" | "notes"
+            )
+        });
+    if needs_memory_tools {
+        tools.push("shard_write");
+        tools.push("shard_recall");
+    }
     if matches!(
         decision.strategy,
         ExecutionStrategy::DelegateExplore | ExecutionStrategy::DelegateSwarm
@@ -721,6 +774,23 @@ pub fn select_epoch_bank0_tools(
     }
 
     Some(tools)
+}
+
+fn spans_multiple_crates(file_refs: &[String]) -> bool {
+    let mut first_crate: Option<&str> = None;
+    for path in file_refs {
+        if let Some(rest) = path.strip_prefix("crates/") {
+            let crate_name = rest.split('/').next().unwrap_or(rest);
+            if !crate_name.is_empty() {
+                match first_crate {
+                    None => first_crate = Some(crate_name),
+                    Some(prev) if prev != crate_name => return true,
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_path_like_token(tok: &str) -> bool {
@@ -745,6 +815,55 @@ fn is_path_like_token(tok: &str) -> bool {
         }
     }
     false
+}
+
+fn is_readonly_lookup_prompt(lower_text: &str) -> bool {
+    const READONLY_PREFIXES: &[&str] = &[
+        "read ",
+        "show ",
+        "list ",
+        "find ",
+        "grep ",
+        "rg ",
+        "search ",
+        "cat ",
+        "print ",
+        "inspect ",
+        "lookup ",
+        "look up ",
+        "summarize ",
+        "explain ",
+        "what is ",
+        "where is ",
+        "which ",
+        "check ",
+    ];
+    const NON_READONLY_WORDS: &[&str] = &[
+        "edit",
+        "modify",
+        "change",
+        "update",
+        "implement",
+        "add",
+        "remove",
+        "delete",
+        "write",
+        "create",
+        "rename",
+        "replace",
+        "migrate",
+        "design",
+        "compare",
+        "tradeoff",
+        "tradeoffs",
+        "interact",
+    ];
+    READONLY_PREFIXES
+        .iter()
+        .any(|prefix| lower_text.starts_with(prefix))
+        && !NON_READONLY_WORDS
+            .iter()
+            .any(|word| contains_word(lower_text, word))
 }
 
 fn contains_word(lower_text: &str, word: &str) -> bool {
@@ -854,6 +973,44 @@ mod tests {
         ));
         assert_eq!(ambiguous.confidence_bps, 5_000);
         assert!(ambiguous.needs_tier2_probe);
+    }
+
+    #[test]
+    fn tier1_readonly_lookup_test_run_refactor_and_deep_debugging() {
+        let lookup = StaticDecider::evaluate(&base_input(
+            "read crates/agd-runtime/src/config.rs and summarize every environment variable override supported for the decider configuration",
+        ));
+        assert_eq!(lookup.model_tier, ModelTierChoice::Fast);
+        assert_eq!(lookup.strategy, ExecutionStrategy::DirectInline);
+        assert!(lookup.confidence_bps >= 5_500);
+        assert!(!lookup.needs_tier2_probe);
+
+        let test_run = StaticDecider::evaluate(&base_input(
+            "run cargo test --offline -p agd-core decider",
+        ));
+        assert_eq!(test_run.model_tier, ModelTierChoice::Fast);
+        assert_eq!(test_run.strategy, ExecutionStrategy::BatchEditVerify);
+        assert!(test_run.confidence_bps >= 5_500);
+
+        let refactor_local = StaticDecider::evaluate(&base_input(
+            "refactor parse_duration out of cli.py into durations.py",
+        ));
+        assert_eq!(refactor_local.model_tier, ModelTierChoice::Fast);
+        assert_eq!(refactor_local.strategy, ExecutionStrategy::BatchEditVerify);
+        assert!(!refactor_local.needs_tier2_probe);
+
+        let refactor = StaticDecider::evaluate(&base_input(
+            "refactor crates/agd-core/src/decider.rs and crates/agd-runtime/src/daemon.rs to share tier resolution",
+        ));
+        assert_eq!(refactor.model_tier, ModelTierChoice::Standard);
+        assert_eq!(refactor.strategy, ExecutionStrategy::BatchEditVerify);
+        assert!(!refactor.needs_tier2_probe);
+
+        let deep_debug = StaticDecider::evaluate(&base_input(
+            "diagnose the root cause of the deadlock in crates/agd-runtime/src/daemon.rs",
+        ));
+        assert_eq!(deep_debug.model_tier, ModelTierChoice::Deep);
+        assert!(!deep_debug.needs_tier2_probe);
     }
 
     #[test]
@@ -1029,11 +1186,33 @@ mod tests {
                 "fs_write",
                 "search_code",
                 "bash",
-                "shard_write",
-                "shard_recall",
                 "tool_search",
             ]
         );
+
+        let mut mounted_input = coding_input.clone();
+        mounted_input.mounted_shards.push("project:foo".to_string());
+        let with_memory = select_epoch_bank0_tools(&mounted_input, &batch_decision)
+            .expect("mounted shards should include shard tools");
+        assert_eq!(
+            with_memory,
+            vec![
+                "fs_read",
+                "fs_edit_hashline",
+                "fs_write",
+                "search_code",
+                "bash",
+                "tool_search",
+                "shard_write",
+                "shard_recall",
+            ]
+        );
+
+        let memory_kw_input = base_input("remember this note in project memory");
+        let with_memory_kw = select_epoch_bank0_tools(&memory_kw_input, &batch_decision)
+            .expect("memory keyword should include shard tools");
+        assert!(with_memory_kw.contains(&"shard_write"));
+        assert!(with_memory_kw.contains(&"shard_recall"));
 
         let mut explore_decision = batch_decision.clone();
         explore_decision.strategy = ExecutionStrategy::DelegateExplore;

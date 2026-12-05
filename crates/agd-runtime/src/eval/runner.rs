@@ -468,7 +468,11 @@ async fn a_drive(env: &Env, rd: &RunDir, task: &Task, rec: &mut RunRecord, spend
         }
     };
     let start = Instant::now();
-    if let Err(e) = client.submit_prompt("eval", SubmitQueueMode::StartOrSteer, task.prompt.clone(), None).await {
+    let model_alias = (env.agd_config.decider.enabled
+        && (env.agd_config.decider.fast_model.is_some()
+            || env.agd_config.decider.deep_model.is_some()))
+    .then(|| "auto".to_string());
+    if let Err(e) = client.submit_prompt("eval", SubmitQueueMode::StartOrSteer, task.prompt.clone(), model_alias).await {
         rec.detail = format!("submit: {e}");
         return Outcome::Error;
     }
@@ -481,8 +485,11 @@ async fn a_drive(env: &Env, rd: &RunDir, task: &Task, rec: &mut RunRecord, spend
         loop {
             match client.next_event().await {
                 Ok(Some(agd_client::ServerMessage::Event(ev))) => match ev.kind {
-                    TurnEventKind::Usage { usage, .. } => {
-                        let cost = usage.cost_usd(&env.pricing);
+                    TurnEventKind::Usage { model, usage } => {
+                        let pricing = crate::config::parse_model_spec(&model)
+                            .map(|m| price_of(&m).0)
+                            .unwrap_or(env.pricing);
+                        let cost = usage.cost_usd(&pricing);
                         run_cost += cost;
                         rec.per_call.push(CallUsage { tokens: Tokens::from_usage(&usage), cost_usd: cost, kind: "step".into() });
                         if run_cost >= run_cap {

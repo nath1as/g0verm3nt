@@ -34,12 +34,19 @@ impl FolderIndexSource {
     /// The text for the prompt; `None` while no host is attached.
     pub fn render(&self) -> Option<String> {
         let host = self.0.host()?;
-        Some(render_opened(
+        let mut text = render_opened(
             &self.0.opened_folders(),
             &host.workspace_root,
             &host.home,
             MAX_FOLDERS,
-        ))
+        );
+        if let Some(mode) = self.0.workspace_mode() {
+            text.push_str(&format!("\nGolem workspace permission mode: {mode}."));
+            if mode == "dangerzone" {
+                text.push_str(" Use absolute paths directly. Resolve relative paths from the workspace. If a file is missing, list its parent to check the name.");
+            }
+        }
+        Some(text)
     }
 }
 

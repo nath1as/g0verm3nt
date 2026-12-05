@@ -380,6 +380,10 @@ impl ProviderManager {
             if self.router.resolve_alias(&spec).is_ok() {
                 return Ok(spec);
             }
+            if parsed.provider == ProviderId::Codex {
+                return Err(ProviderFailure::new("provider_not_configured",
+                    "configure providers.codex.executable on a local daemon"));
+            }
             if self.router.endpoint(&provider).is_none() {
                 return Err(ProviderFailure::new(
                     "provider_not_configured",
@@ -472,6 +476,19 @@ impl ProviderManager {
                     note: (note_first && i == 0).then(|| CATALOGUE_UNAVAILABLE_NOTE.to_string()),
                 });
             }
+        }
+        if let Some(spec) = default_spec.as_ref().filter(|s| s.starts_with("codex:")) {
+            out.push(ModelInfo {
+                spec: spec.clone(),
+                provider: "codex".into(),
+                is_default: true,
+                available: self.router.endpoint("codex").is_some(),
+                aliases: Vec::new(),
+                note: Some("Local Codex CLI".into()),
+                context_length: None,
+                input_per_mtok_usd: None,
+                output_per_mtok_usd: None,
+            });
         }
         // The local endpoint is always registered.
         out.push(ModelInfo {

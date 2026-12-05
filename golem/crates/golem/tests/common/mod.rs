@@ -62,6 +62,7 @@ impl Rig {
             "intentions".into(),
             "providers".into(),
             "transcript.v1".into(),
+            "questions.v1".into(),
         ]);
         app.conn = ConnInfo {
             target: "local socket ~/.run/agathodaemon/daemon.sock".into(),
@@ -126,9 +127,13 @@ pub fn status(idle: bool) -> DaemonStatusSnapshot {
         effective_taint: TaintLevel::TrustedUser,
         kv_cache_hit_pct: 63.0,
         total_billed_usd: 0.0011,
-        total_usage: UsageReport::default(),
+        total_usage: usage(3700, 6300, 250),
         llm_calls: 1,
         active_workers: 0,
+        worker_activity: Vec::new(),
+        recent_workers: Vec::new(),
+        tasks: Vec::new(),
+        pending_questions: Vec::new(),
         pending_approvals: vec![],
         queued_steers: 0,
         queued_follow_ups: 0,
@@ -154,6 +159,8 @@ pub fn pending_approval(id: &str, target: &str) -> PendingApproval {
 
 pub fn user_message(text: &str) -> TurnEventKind {
     TurnEventKind::UserMessage {
+        node_id: None,
+        reply_to: None,
         text: text.into(),
         source: "user".into(),
         queue_mode: SubmitQueueMode::StartOrSteer,
@@ -187,6 +194,7 @@ pub fn reasoning(t: &str) -> TurnEventKind {
 
 pub fn tool_start(id: &str, name: &str, args: &str) -> TurnEventKind {
     TurnEventKind::ToolCallStarted {
+        follows_response: false,
         tool_call_id: id.into(),
         tool_name: name.into(),
         args_preview: Some(args.into()),

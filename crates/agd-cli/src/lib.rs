@@ -4,6 +4,7 @@
 //! CLI command surface, IPC wire client, daemon launcher, and differential 3-lane terminal UI for `agd`.
 
 pub mod agatho;
+pub mod apperception;
 pub mod eval;
 pub mod store;
 
@@ -110,8 +111,7 @@ pub enum Command {
     Context(ContextArgs),
     /// Measured and estimated cost, cache, quality and latency figures (`/agatho`).
     Agatho(AgathoArgs),
-    /// The decision record of the small decider: export it or count it.
-    #[command(hide = true)]
+    /// The decision record of the small decider: inspect stats or export JSONL.
     Apperception(ApperceptionArgs),
     /// Gracefully shut down the running `agathodaemond` daemon.
     Shutdown(ShutdownArgs),
@@ -453,6 +453,12 @@ pub struct ApperceptionExportArgs {
     /// One JSON object per line (the only format; accepted for clarity).
     #[arg(long)]
     pub jsonl: bool,
+    /// Path to the durable Continuum store directory (reads `<DIR>/aex` directly).
+    #[arg(long, value_name = "DIR")]
+    pub store: Option<PathBuf>,
+    /// Write JSONL records to FILE instead of stdout.
+    #[arg(long, value_name = "FILE")]
+    pub out: Option<PathBuf>,
     /// Path to the `agathodaemond` Unix domain socket.
     #[arg(long, value_name = "PATH")]
     pub socket: Option<PathBuf>,
@@ -460,6 +466,12 @@ pub struct ApperceptionExportArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct ApperceptionStatsArgs {
+    /// Path to the durable Continuum store directory (reads `<DIR>/aex` directly).
+    #[arg(long, value_name = "DIR")]
+    pub store: Option<PathBuf>,
+    /// Emit structured JSON summary.
+    #[arg(long)]
+    pub json: bool,
     /// Path to the `agathodaemond` Unix domain socket.
     #[arg(long, value_name = "PATH")]
     pub socket: Option<PathBuf>,
@@ -1151,39 +1163,156 @@ async fn run_agatho(args: AgathoArgs) -> Result<()> {
     }
 }
 
+async fn fetch_apperception_via_ipc(
+    socket: &Path,
+    question: Option<String>,
+    since_days: Option<u64>,
+    want_stats: bool,
+) -> Result<(Vec<String>, bool, Option<bool>)> {
+    let mut client = connect_client(socket).await?;
+    let recording = if want_stats {
+        match client
+            .request(IpcRequest::ApperceptionStats)
+            .await
+            .map_err(map_ipc_error)?
+        {
+            IpcResponse::ApperceptionStats { recording, .. } => Some(recording),
+            IpcResponse::Error { code, message } => {
+                return Err(CliError::DaemonReturned(format!("{code}: {message}")));
+            }
+            other => {
+                return Err(CliError::DaemonProtocol(format!(
+                    "unexpected response to apperception stats: {other:?}"
+                )));
+            }
+        }
+    } else {
+        None
+    };
+    match client
+        .request(IpcRequest::ApperceptionExport {
+            question,
+            since_days,
+        })
+        .await
+        .map_err(map_ipc_error)?
+    {
+        IpcResponse::ApperceptionExport { lines, truncated } => Ok((lines, truncated, recording)),
+        IpcResponse::Error { code, message } => {
+            Err(CliError::DaemonReturned(format!("{code}: {message}")))
+        }
+        other => Err(CliError::DaemonProtocol(format!(
+            "unexpected response to apperception export: {other:?}"
+        ))),
+    }
+}
+
 async fn run_apperception(args: ApperceptionArgs) -> Result<()> {
     use std::io::Write as _;
-    let (socket, request) = match args.action {
-        ApperceptionCommand::Export(a) => (
-            a.socket,
-            IpcRequest::ApperceptionExport { question: a.kind, since_days: a.since },
-        ),
-        ApperceptionCommand::Stats(a) => (a.socket, IpcRequest::ApperceptionStats),
-    };
-    let mut client = connect_client(&socket.unwrap_or_else(default_socket_path)).await?;
-    match client.request(request).await.map_err(map_ipc_error)? {
-        IpcResponse::ApperceptionExport { lines, truncated } => {
-            let mut out = io::stdout().lock();
-            for line in &lines {
-                writeln!(out, "{line}")?;
+    match args.action {
+        ApperceptionCommand::Export(a) => {
+            if a.store.is_some() && a.socket.is_some() {
+                return Err(CliError::InvalidArgument(
+                    "cannot pass both `--store` and `--socket`".to_string(),
+                ));
+            }
+            let (lines, truncated) = if let Some(store_dir) = &a.store {
+                let records = apperception::load_records_from_store(
+                    store_dir,
+                    a.kind.as_deref(),
+                    a.since,
+                    current_epoch_ms(),
+                )?;
+                (apperception::records_to_lines(&records)?, false)
+            } else {
+                let sock = a.socket.clone().unwrap_or_else(default_socket_path);
+                match fetch_apperception_via_ipc(&sock, a.kind.clone(), a.since, false).await {
+                    Ok((lines, truncated, _)) => (lines, truncated),
+                    Err(err @ CliError::DaemonUnavailable { .. }) if a.socket.is_none() => {
+                        let default_store = default_store_dir();
+                        if default_store.join("aex").join("STORE").exists() {
+                            let records = apperception::load_records_from_store(
+                                &default_store,
+                                a.kind.as_deref(),
+                                a.since,
+                                current_epoch_ms(),
+                            )?;
+                            (apperception::records_to_lines(&records)?, false)
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            if let Some(out_path) = &a.out {
+                apperception::write_jsonl_file(out_path, &lines)?;
+                println!(
+                    "exported {} records to {}",
+                    lines.len(),
+                    out_path.display()
+                );
+            } else {
+                let mut out = io::stdout().lock();
+                for line in &lines {
+                    writeln!(out, "{line}")?;
+                }
             }
             if truncated {
                 eprintln!("note: the export was cut; use --since or --kind to narrow it");
             }
             Ok(())
         }
-        IpcResponse::ApperceptionStats { kinds, recording } => {
-            println!("recording: {}", if recording { "on" } else { "off" });
-            if kinds.is_empty() {
-                println!("no decisions recorded");
+        ApperceptionCommand::Stats(a) => {
+            if a.store.is_some() && a.socket.is_some() {
+                return Err(CliError::InvalidArgument(
+                    "cannot pass both `--store` and `--socket`".to_string(),
+                ));
             }
-            for (kind, count, with_outcome) in kinds {
-                println!("{kind}: {count} recorded, {with_outcome} with an outcome");
+            let (records, recording, truncated) = if let Some(store_dir) = &a.store {
+                let records = apperception::load_records_from_store(
+                    store_dir,
+                    None,
+                    None,
+                    current_epoch_ms(),
+                )?;
+                (records, None, false)
+            } else {
+                let sock = a.socket.clone().unwrap_or_else(default_socket_path);
+                match fetch_apperception_via_ipc(&sock, None, None, true).await {
+                    Ok((lines, truncated, recording)) => {
+                        let records = apperception::parse_export_lines(&lines)?;
+                        (records, recording, truncated)
+                    }
+                    Err(err @ CliError::DaemonUnavailable { .. }) if a.socket.is_none() => {
+                        let default_store = default_store_dir();
+                        if default_store.join("aex").join("STORE").exists() {
+                            let records = apperception::load_records_from_store(
+                                &default_store,
+                                None,
+                                None,
+                                current_epoch_ms(),
+                            )?;
+                            (records, None, false)
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            let summary = apperception::ApperceptionSummary::from_records(
+                &records,
+                recording,
+                truncated,
+            );
+            if a.json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                print!("{}", summary.render_text());
             }
             Ok(())
         }
-        IpcResponse::Error { code, message } => Err(CliError::DaemonReturned(format!("{code}: {message}"))),
-        other => Err(CliError::DaemonProtocol(format!("unexpected response to apperception: {other:?}"))),
     }
 }
 
@@ -1559,14 +1688,54 @@ mod tests {
                     kind: Some("route".into()),
                     since: Some(30),
                     jsonl: true,
+                    store: None,
+                    out: None,
                     socket: None,
                 })
             })
         );
-        assert!(matches!(
-            Cli::try_parse_from(["agd", "apperception", "stats"]).unwrap().command,
-            Command::Apperception(ApperceptionArgs { action: ApperceptionCommand::Stats(_) })
-        ));
+        let export_file = Cli::try_parse_from([
+            "agd",
+            "apperception",
+            "export",
+            "--store",
+            "/tmp/agd-store",
+            "--out",
+            "/tmp/out.jsonl",
+        ])
+        .expect("valid apperception export --store --out");
+        assert_eq!(
+            export_file.command,
+            Command::Apperception(ApperceptionArgs {
+                action: ApperceptionCommand::Export(ApperceptionExportArgs {
+                    kind: None,
+                    since: None,
+                    jsonl: false,
+                    store: Some(PathBuf::from("/tmp/agd-store")),
+                    out: Some(PathBuf::from("/tmp/out.jsonl")),
+                    socket: None,
+                })
+            })
+        );
+        assert_eq!(
+            Cli::try_parse_from([
+                "agd",
+                "apperception",
+                "stats",
+                "--store",
+                "/tmp/agd-store",
+                "--json",
+            ])
+            .unwrap()
+            .command,
+            Command::Apperception(ApperceptionArgs {
+                action: ApperceptionCommand::Stats(ApperceptionStatsArgs {
+                    store: Some(PathBuf::from("/tmp/agd-store")),
+                    json: true,
+                    socket: None,
+                })
+            })
+        );
         let context = Cli::try_parse_from(["agd", "context", "--json"]).expect("valid context");
         assert_eq!(context.command, Command::Context(ContextArgs { json: true, socket: None }));
 

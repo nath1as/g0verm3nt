@@ -1,12 +1,10 @@
- > publish the crate
-
- ● The tests pass, so I will publish now.
-
- ⠴ bash(cargo publish)
-
-
-
-
+╭─ Prompt ─────────────────────────────────────────────────────────────────────────────────────────╮
+│> publish the crate                                                                               │
+├──────────────────────────────────────────────────────────────────────────────────────────────────╯
+│
+╰─┬─ Golem ────────────────────────────────────────────────────────────────────────────────────────╮
+  │● The tests pass, so I will publish now.                                                        │
+  ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
 
 
 
@@ -22,9 +20,11 @@
 │ will add: allow exec "make" sandbox=confined · in ~/proj (a again applies, any other key         │
 │ cancels)                                                                                         │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
- ⠴ Waiting for approval… 3s
+ ⠴ Waiting for approval · run command 3s
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ > type a message, / for commands                                                                 │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
- NORMAL   syn:small:text  1 approval  ~/Code/proj                      63% cached  $0.0011  ● local
+ ⠴ Running command · cargo publish
+ Total tokens  10k in · 250 out · $0.0011 metered · 63% cached
+ NORMAL   syn:small:text  1 approval  ~/Code/proj                                           ● local
  y yes once · a always here · A always everywhere · n no · N never · esc leave

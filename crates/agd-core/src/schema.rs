@@ -26,7 +26,7 @@ pub enum CoreError {
 
 pub type Result<T> = std::result::Result<T, CoreError>;
 
-pub use agd_proto::{AttentionLane, ShardId, TaintLevel, TurnOutcome};
+pub use agd_proto::{AttentionLane, PromptNode, ShardId, TaintLevel, TurnOutcome};
 
 /// Property names separating raw inputs from derived artifacts so cuts never self-close
 /// and `aexistence` `standing` remains exact.
@@ -119,6 +119,7 @@ pub mod keys {
 pub enum ProviderId {
     Anthropic,
     OpenAi,
+    Codex,
     Gemini,
     Synthetic,
     Local,
@@ -320,6 +321,8 @@ pub struct AssistantStep {
 /// One exchange persisted in `continuum` `stream/<u64_be>`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StreamExchange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<PromptNode>,
     pub seq: u64,
     pub source: InputSource,
     pub user_text: String,

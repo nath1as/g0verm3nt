@@ -32,6 +32,18 @@ pub struct EvalArgs {
     /// Model (`provider:model`); default the daemon's default model (`AGD_MODEL` or the built-in).
     #[arg(long)]
     pub model: Option<String>,
+    /// Fast model (`provider:model`) for Arm A tiered routing on simple/bounded turns.
+    #[arg(long, value_name = "MODEL")]
+    pub fast_model: Option<String>,
+    /// Deep model (`provider:model`) for Arm A tiered routing on complex/high-risk turns.
+    #[arg(long, value_name = "MODEL")]
+    pub deep_model: Option<String>,
+    /// Classifier model (`provider:model`) for Arm A tier-2 routing when rules are unsure.
+    #[arg(long, value_name = "MODEL")]
+    pub router_model: Option<String>,
+    /// Disable tiered model routing on Arm A (always use `--model`).
+    #[arg(long)]
+    pub no_tiering: bool,
     /// Spending cap in US dollars: the invocation stops cleanly when it is reached.
     #[arg(long, default_value_t = eval::DEFAULT_MAX_USD)]
     pub max_usd: f64,
@@ -96,6 +108,10 @@ pub async fn run_eval(args: EvalArgs) -> Result<()> {
     opts.budgets = plan::parse_budgets(&args.budgets).map_err(invalid)?;
     opts.repeats = args.repeats;
     opts.model = args.model;
+    opts.fast_model = args.fast_model;
+    opts.deep_model = args.deep_model;
+    opts.router_model = args.router_model;
+    opts.no_tiering = args.no_tiering;
     opts.max_usd = args.max_usd;
     opts.margin_pts = args.margin_pts;
     opts.dry_run = args.dry_run;
@@ -122,4 +138,45 @@ pub async fn run_eval(args: EvalArgs) -> Result<()> {
     };
     let mut io = EvalIo { out: &mut stdout, confirm: &mut confirm };
     eval::run(&opts, None, &mut io).await.map(|_| ()).map_err(invalid)
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::EvalArgs;
+
+    #[derive(Debug, Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        eval: EvalArgs,
+    }
+
+    #[test]
+    fn eval_args_parse_tiering_flags() {
+        let parsed = TestCli::try_parse_from([
+            "eval",
+            "--model",
+            "synthetic:syn:large:text",
+            "--fast-model",
+            "local:default",
+            "--deep-model",
+            "anthropic:claude-opus-4-1",
+            "--router-model",
+            "local:qwen3-8b",
+            "--no-tiering",
+        ])
+        .expect("tiering flags should parse");
+        assert_eq!(parsed.eval.model.as_deref(), Some("synthetic:syn:large:text"));
+        assert_eq!(parsed.eval.fast_model.as_deref(), Some("local:default"));
+        assert_eq!(parsed.eval.deep_model.as_deref(), Some("anthropic:claude-opus-4-1"));
+        assert_eq!(parsed.eval.router_model.as_deref(), Some("local:qwen3-8b"));
+        assert!(parsed.eval.no_tiering);
+
+        let defaults = TestCli::try_parse_from(["eval"]).expect("default args should parse");
+        assert_eq!(defaults.eval.fast_model, None);
+        assert_eq!(defaults.eval.deep_model, None);
+        assert_eq!(defaults.eval.router_model, None);
+        assert!(!defaults.eval.no_tiering);
+    }
 }

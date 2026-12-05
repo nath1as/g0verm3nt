@@ -232,11 +232,18 @@ impl Default for LocalProviderConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProvidersConfig {
+    /// Local, signed-in Codex CLI executable (opt in on a personal daemon).
+    pub codex: Option<CodexProviderConfig>,
     pub anthropic: AnthropicProviderConfig,
     pub openai: OpenAiProviderConfig,
     pub gemini: GeminiProviderConfig,
     pub synthetic: SyntheticProviderConfig,
     pub local: LocalProviderConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexProviderConfig {
+    pub executable: PathBuf,
 }
 
 /// Adaptive model-routing decider configuration (`[decider]` in `config.toml`).
@@ -513,8 +520,8 @@ impl Default for AgdConfig {
 }
 
 impl AgdConfig {
-    /// Parse an [`AgdConfig`] from a TOML string and apply `AGD_MODEL` / `AGD_LOCAL_URL`
-    /// environment overrides if set.
+    /// Parse an [`AgdConfig`] from a TOML string and apply `AGD_MODEL`, `AGD_LOCAL_URL`,
+    /// `AGD_FAST_MODEL`, `AGD_DEEP_MODEL`, and `AGD_ROUTER_MODEL` environment overrides if set.
     pub fn from_toml_str(s: &str) -> Result<Self, ConfigError> {
         let mut cfg: Self = toml::from_str(s)?;
         cfg.apply_env_overrides();
@@ -540,19 +547,37 @@ impl AgdConfig {
         }
     }
 
-    /// Apply `AGD_MODEL` and `AGD_LOCAL_URL` environment overrides when non-empty.
+    /// Apply `AGD_MODEL`, `AGD_LOCAL_URL`, `AGD_FAST_MODEL`, `AGD_DEEP_MODEL`, and
+    /// `AGD_ROUTER_MODEL` environment overrides when non-empty.
     pub fn apply_env_overrides(&mut self) {
-        if let Ok(model) = std::env::var("AGD_MODEL") {
-            let trimmed = model.trim();
-            if !trimmed.is_empty() {
-                self.default_model = trimmed.to_string();
-            }
+        self.apply_env_overrides_with(|key| std::env::var(key).ok());
+    }
+
+    pub(crate) fn apply_env_overrides_with<F>(&mut self, mut get_env: F)
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let non_empty = |val: Option<String>| -> Option<String> {
+            val.and_then(|s| {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            })
+        };
+
+        if let Some(model) = non_empty(get_env("AGD_MODEL")) {
+            self.default_model = model;
         }
-        if let Ok(local_url) = std::env::var("AGD_LOCAL_URL") {
-            let trimmed = local_url.trim();
-            if !trimmed.is_empty() {
-                self.providers.local.base_url = trimmed.to_string();
-            }
+        if let Some(local_url) = non_empty(get_env("AGD_LOCAL_URL")) {
+            self.providers.local.base_url = local_url;
+        }
+        if let Some(fast_model) = non_empty(get_env("AGD_FAST_MODEL")) {
+            self.decider.fast_model = Some(fast_model);
+        }
+        if let Some(deep_model) = non_empty(get_env("AGD_DEEP_MODEL")) {
+            self.decider.deep_model = Some(deep_model);
+        }
+        if let Some(router_model) = non_empty(get_env("AGD_ROUTER_MODEL")) {
+            self.decider.router_model = Some(router_model);
         }
     }
 
@@ -626,6 +651,21 @@ impl AgdConfig {
                 for (alias, model) in aliases {
                     router.register_alias(alias, provider, model);
                 }
+            }
+        }
+
+        if self.effector == EffectorMode::Local && let Some(cli) = &self.providers.codex {
+            router.register_endpoint(EndpointProfile::new(
+                "codex",
+                ProviderId::Codex,
+                Arc::new(agd_providers::codex::CodexCli(cli.executable.clone())),
+                LocalSlotPolicy::UnboundedPool,
+            ));
+            if let Some(model) = parse_model_spec(&self.default_model)
+                && model.provider == ProviderId::Codex
+            {
+                router.register_alias(self.default_model.clone(), "codex", model.clone());
+                router.register_alias("default", "codex", model);
             }
         }
 
@@ -875,7 +915,7 @@ impl AgdConfig {
     }
 }
 
-const KNOWN_PROVIDER_SECTIONS: [&str; 5] = ["anthropic", "openai", "gemini", "synthetic", "local"];
+const KNOWN_PROVIDER_SECTIONS: [&str; 6] = ["codex", "anthropic", "openai", "gemini", "synthetic", "local"];
 
 /// Warnings for `[providers.<name>]` tables in raw config TOML that this build does not know.
 pub fn unknown_provider_section_warnings(raw_toml: &str) -> Vec<String> {
@@ -1045,6 +1085,7 @@ pub fn canonical_spec(model: &ModelId) -> String {
     let provider = match model.provider {
         ProviderId::Anthropic => ENDPOINT_ANTHROPIC,
         ProviderId::OpenAi => ENDPOINT_OPENAI,
+        ProviderId::Codex => "codex",
         ProviderId::Gemini => ENDPOINT_GEMINI,
         ProviderId::Synthetic => ENDPOINT_SYNTHETIC,
         ProviderId::Local | ProviderId::Agy => ENDPOINT_LOCAL,
@@ -1059,7 +1100,7 @@ fn provider_endpoint_id(provider: ProviderId) -> Option<&'static str> {
         ProviderId::OpenAi => Some(ENDPOINT_OPENAI),
         ProviderId::Gemini => Some(ENDPOINT_GEMINI),
         ProviderId::Synthetic => Some(ENDPOINT_SYNTHETIC),
-        ProviderId::Local | ProviderId::Agy => None,
+        ProviderId::Codex | ProviderId::Local | ProviderId::Agy => None,
     }
 }
 
@@ -1089,6 +1130,7 @@ pub fn parse_model_spec(spec: &str) -> Option<ModelId> {
         let provider = match provider_raw.trim().to_ascii_lowercase().as_str() {
             "anthropic" => ProviderId::Anthropic,
             "openai" => ProviderId::OpenAi,
+            "codex" => ProviderId::Codex,
             "gemini" => ProviderId::Gemini,
             "synthetic" | "syn" => ProviderId::Synthetic,
             "local" => ProviderId::Local,
@@ -1172,6 +1214,22 @@ mod tests {
             bp2_active: false,
             bp3_message_index: None,
         }
+    }
+
+    #[test]
+    fn codex_uses_the_cli_only_on_an_opted_in_local_daemon() {
+        let mut cfg = AgdConfig::from_toml_str(
+            r#"default_model = "codex:example"
+[providers.codex]
+executable = "/usr/bin/codex""#,
+        ).unwrap();
+        let router = cfg.build_live_model_router();
+        let (_, model) = router.resolve_alias("default").unwrap();
+        assert_eq!(model.provider, ProviderId::Codex);
+        assert_eq!(canonical_spec(&model), "codex:example");
+        cfg.effector = EffectorMode::Client;
+        assert!(cfg.build_live_model_router().resolve_alias("codex:example").is_err());
+        assert!(AgdConfig::default().build_live_model_router().endpoint("codex").is_none());
     }
 
     #[test]
@@ -1602,6 +1660,46 @@ deep_model = "anthropic:claude-opus-4-1"
             parsed.decider.deep_model.as_deref(),
             Some("anthropic:claude-opus-4-1")
         );
+    }
+
+    #[test]
+    fn decider_env_overrides_apply_non_empty_and_ignore_empty() {
+        let mut cfg = AgdConfig::from_toml_str(
+            r#"
+[decider]
+router_model = "haiku"
+fast_model = "local:qwen3-8b"
+deep_model = "opus"
+"#,
+        )
+        .unwrap();
+
+        cfg.apply_env_overrides_with(|key| match key {
+            "AGD_FAST_MODEL" => Some("  synthetic:syn:small:text  ".to_string()),
+            "AGD_DEEP_MODEL" => Some("   ".to_string()),
+            "AGD_ROUTER_MODEL" => Some(String::new()),
+            _ => None,
+        });
+        assert_eq!(
+            cfg.decider.fast_model.as_deref(),
+            Some("synthetic:syn:small:text")
+        );
+        assert_eq!(cfg.decider.deep_model.as_deref(), Some("opus"));
+        assert_eq!(cfg.decider.router_model.as_deref(), Some("haiku"));
+
+        let mut fresh = AgdConfig::default();
+        fresh.apply_env_overrides_with(|key| match key {
+            "AGD_FAST_MODEL" => Some("haiku".to_string()),
+            "AGD_DEEP_MODEL" => Some("anthropic:claude-opus-4-1".to_string()),
+            "AGD_ROUTER_MODEL" => Some("local".to_string()),
+            _ => None,
+        });
+        assert_eq!(fresh.decider.fast_model.as_deref(), Some("haiku"));
+        assert_eq!(
+            fresh.decider.deep_model.as_deref(),
+            Some("anthropic:claude-opus-4-1")
+        );
+        assert_eq!(fresh.decider.router_model.as_deref(), Some("local"));
     }
 }
 

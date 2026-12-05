@@ -145,12 +145,22 @@ impl ProviderDialect for ChatCompletionsDialect {
         if let Some(temp) = opts.temperature {
             body.insert("temperature".into(), json!(temp));
         }
-        if let Some(effort) = &opts.reasoning_effort {
+        let suppress_llama_thinking = self.config.enable_llama_cpp_cache_prompt
+            && opts.reasoning_effort.as_deref() == Some("none");
+        if let Some(effort) = &opts.reasoning_effort
+            && !suppress_llama_thinking
+        {
             body.insert("reasoning_effort".into(), json!(effort));
         }
 
         if self.config.enable_llama_cpp_cache_prompt {
             body.insert("cache_prompt".into(), json!(true));
+            if suppress_llama_thinking {
+                body.insert(
+                    "chat_template_kwargs".into(),
+                    json!({ "enable_thinking": false }),
+                );
+            }
             if let Some(slot) = opts.local_slot_id {
                 body.insert("id_slot".into(), json!(slot));
             }
@@ -1072,5 +1082,35 @@ mod tests {
                 check(call, raw, strict, *repairable);
             }
         }
+    }
+
+    #[test]
+    fn llama_cpp_reasoning_effort_none_emits_enable_thinking_false() {
+        let dialect =
+            ChatCompletionsDialect::new(ChatCompletionsConfig::llama_cpp("http://127.0.0.1:8080/v1"));
+        let opts = GenerateOptions {
+            max_output_tokens: 64,
+            temperature: Some(0.0),
+            reasoning_effort: Some("none".to_string()),
+            ..GenerateOptions::default()
+        };
+        let req = dialect
+            .build_request("default", &plan_for_turns(false), &opts)
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], json!(false));
+        assert_eq!(body["cache_prompt"], json!(true));
+
+        let low_opts = GenerateOptions {
+            reasoning_effort: Some("low".to_string()),
+            ..opts
+        };
+        let low_req = dialect
+            .build_request("default", &plan_for_turns(false), &low_opts)
+            .unwrap();
+        let low_body: serde_json::Value = serde_json::from_slice(&low_req.body).unwrap();
+        assert_eq!(low_body["reasoning_effort"], json!("low"));
+        assert!(low_body.get("chat_template_kwargs").is_none());
     }
 }

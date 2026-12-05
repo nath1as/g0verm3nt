@@ -6,6 +6,7 @@
 //! Depends only on `agd-proto` (wire types) and `agd-client` (transport); it contains no
 //! daemon or core logic.
 
+mod activity;
 pub mod agatho;
 pub mod app;
 pub mod cli;
@@ -228,8 +229,13 @@ pub async fn render_once_with<T: Transport>(
     width: u16,
     height: u16,
 ) -> Result<String> {
-    let snapshot = fetch_snapshot(client).await?;
-    let mut app = hydrate_app(&snapshot, capabilities);
+    let mut app = App::new(clock());
+    app.capabilities = capabilities;
+    if app.thread_overview() {
+        refresh_thread_list(client, &mut app).await.map_err(map_client_error)?;
+    } else {
+        app.load_snapshot(&fetch_snapshot(client).await?, clock());
+    }
     app.conn = conn;
     Ok(view::render_plain(
         &mut app,
@@ -261,6 +267,61 @@ fn apply_subscription(app: &mut App, last_seen: &mut Option<u64>, sub: Subscript
             }
             *last_seen = (*last_seen).max(sub.latest_event_id);
         }
+    }
+}
+
+async fn read_thread_preview<T: Transport>(client: &mut Client<T>, id: &str) -> agd_client::Result<StreamSnapshotData> {
+    use agd_proto::{IpcRequest as Request, IpcResponse as Response};
+    match client.request(Request::ThreadRequest { thread_id: id.into(), request: Box::new(Request::StreamSnapshot) }).await? {
+        Response::StreamSnapshot(snap) => Ok(snap),
+        Response::Error { code, message } => Err(ClientError::Remote { code, message }),
+        _ => Err(ClientError::Protocol("expected a thread snapshot".into())),
+    }
+}
+
+async fn refresh_thread_list<T: Transport>(
+    client: &mut Client<T>,
+    app: &mut App,
+) -> agd_client::Result<()> {
+    let threads = client.thread_list().await?;
+    let mut changed = false;
+    for thread in &threads {
+        if let Some(preview) = app.thread_previews.get_mut(&thread.id)
+            && (thread.running || !preview.status.continuum_idle || preview.status.active_workers > 0
+                || thread.latest_event_id.is_some() && thread.latest_event_id != preview.latest_event_id) {
+            let snapshot = read_thread_preview(client, &thread.id).await?;
+            if *preview != snapshot { *preview = snapshot; changed = true; }
+        }
+    }
+    if app.threads != threads {
+        app.update_threads(threads);
+    } else if changed {
+        app.show_thread_nodes();
+    }
+    let status = client.status().await?;
+    app.ambient.total_usage = Some(status.total_usage);
+    app.ambient.kv_pct = status.kv_cache_hit_pct;
+    app.ambient.billed_usd = status.total_billed_usd;
+    app.ambient.model = Some(status.active_model);
+    Ok(())
+}
+
+async fn subscribe_view<T: Transport>(
+    client: &mut Client<T>,
+    app: &mut App,
+    last_seen: &mut Option<u64>,
+) -> agd_client::Result<()> {
+    client.target_thread(app.thread_id.as_deref());
+    if app.thread_overview() {
+        if client.is_subscribed() {
+            client.unsubscribe().await?;
+        }
+        *last_seen = None;
+        refresh_thread_list(client, app).await
+    } else {
+        let sub = client.subscribe(*last_seen).await?;
+        apply_subscription(app, last_seen, sub);
+        Ok(())
     }
 }
 
@@ -528,65 +589,115 @@ async fn dispatch_action<T: Transport>(
             app.agatho_failed(*window, "not connected; reconnecting");
         }
         app.flash_error("[ipc_error] not connected; reconnecting");
+        if let UserAction::NewThread(text) = &action { app.input.set(text); }
         if let UserAction::StartTurn(t) | UserAction::Steer(t) | UserAction::FollowUp(t) = &action {
             app.drop_pending(t);
+            if app.input.is_empty() { app.input.set(t); }
         }
         return false;
     };
-    // The mind learns the secret names before it is next asked anything, and the engine on
-    // this machine learns what the user typed (a path in it lets the agent open that folder
-    // without a question; only text typed here counts, never anything the daemon says).
-    if let UserAction::StartTurn(text) | UserAction::Steer(text) | UserAction::FollowUp(text) =
-        &action
+    let prompt = match &action {
+        UserAction::StartTurn(msg) | UserAction::NewThread(msg) => Some((SubmitQueueMode::StartOrSteer, msg)),
+        UserAction::Steer(msg) => Some((SubmitQueueMode::Steer, msg)),
+        UserAction::FollowUp(msg) => Some((SubmitQueueMode::FollowUp, msg)),
+        _ => None,
+    };
+    let workspace = if (prompt.is_some() || matches!(action, UserAction::AnswerQuestion { .. }))
+        && app.has_capability(agd_proto::CAPABILITY_LOCAL_WORKSPACE)
     {
+        let Some(perms) = local.perms.as_ref() else {
+            if let Some((_, msg)) = prompt {
+                app.drop_pending(msg);
+                if app.input.is_empty() { app.input.set(msg); }
+            }
+            app.flash_error("Cannot submit from this workspace: local permissions failed to load");
+            return false;
+        };
+        Some(perms.host().info().workspace_root.clone())
+    } else {
+        None
+    };
+    if let Some((mode, msg)) = prompt {
+        let new_id = if matches!(action, UserAction::NewThread(_)) {
+            match random_id() {
+                Ok(id) => Some(id),
+                Err(err) => {
+                    app.input.set(msg);
+                    app.flash_error(format!("Cannot create thread: {err}"));
+                    return false;
+                }
+            }
+        } else { None };
         if let Some(perms) = local.perms.as_ref() {
-            perms.note_user_text(text);
+            perms.note_user_text(msg);
         }
         sync_secret_index(Some(&mut *client), local).await;
+        client.target_thread(new_id.as_deref().or(app.thread_id.as_deref()));
+        if mode == SubmitQueueMode::StartOrSteer {
+            app.set_running(true, clock());
+        }
+        let reply_to = if new_id.is_none() {
+            app.reply_target.clone()
+        } else { None };
+        let submitted = client.submit_prompt_to("tui", mode, msg, preferred_model_override.clone(), workspace, reply_to).await;
+        let sent = submitted.is_ok();
+        match submitted {
+            Ok(_) if new_id.is_some() => {
+                app.switch_thread(new_id);
+            }
+            Ok(detail) if detail == "answer queued" || detail == "existing answer recorded" => {
+                app.drop_pending(msg);
+                if let Some(id) = app.composer_question().map(|question| question.id.clone()) {
+                    app.dismiss_question(id);
+                }
+                app.flash(if detail == "existing answer recorded" { "Answer recorded" } else { "Answer queued" });
+            }
+            Ok(detail) if detail == "follow_up_queued" => {
+                if let Some(p) = app.pending.iter_mut().rev().find(|p| p.text == *msg) {
+                    p.kind = crate::app::PendingKind::FollowUp;
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                if mode == SubmitQueueMode::StartOrSteer {
+                    app.set_running(false, clock());
+                }
+                app.drop_pending(msg);
+                if new_id.is_some() {
+                    client.target_thread(app.thread_id.as_deref());
+                }
+                if app.input.is_empty() { app.input.set(msg); }
+                app.flash_error(format!("[ipc_error] {err}"));
+            }
+        }
+        if sent { app.reply_sent(); }
+        return false;
     }
     match action {
-        UserAction::StartTurn(msg) => {
-            app.set_running(true, clock());
-            if let Err(err) = client
-                .submit_prompt(
-                    "tui",
-                    SubmitQueueMode::StartOrSteer,
-                    msg.clone(),
-                    preferred_model_override.clone(),
-                )
-                .await
-            {
-                app.set_running(false, clock());
-                app.drop_pending(&msg);
-                app.flash_error(format!("[ipc_error] {err}"));
+        UserAction::AnswerQuestion { id, answer } => {
+            if let Some(perms) = local.perms.as_ref() {
+                perms.note_user_text(&answer);
             }
-        }
-        UserAction::Steer(msg) => {
-            if let Err(err) = client
-                .submit_prompt(
-                    "tui",
-                    SubmitQueueMode::Steer,
-                    msg.clone(),
-                    preferred_model_override.clone(),
-                )
-                .await
-            {
-                app.drop_pending(&msg);
-                app.flash_error(format!("[ipc_error] {err}"));
-            }
-        }
-        UserAction::FollowUp(msg) => {
-            if let Err(err) = client
-                .submit_prompt(
-                    "tui",
-                    SubmitQueueMode::FollowUp,
-                    msg.clone(),
-                    preferred_model_override.clone(),
-                )
-                .await
-            {
-                app.drop_pending(&msg);
-                app.flash_error(format!("[ipc_error] {err}"));
+            match client.answer_question_in(id.clone(), answer.clone(), workspace).await {
+                Ok(detail) => {
+                    app.dismiss_question(id);
+                    if detail != "existing answer recorded" {
+                        app.reply_sent();
+                    } else if app.mode.is_typing() && app.input.is_empty() {
+                        app.reply_sent();
+                    }
+                    app.flash(if detail == "existing answer recorded" { "Answer recorded" } else { "Answer queued" });
+                }
+                Err(ClientError::Remote { code, .. }) if code == "unknown_question" => {
+                    app.dismiss_question(id);
+                    app.flash("Question already closed");
+                }
+                Err(err) => {
+                    if app.composer_question().is_some_and(|q| q.id == id) && app.input.is_empty() {
+                        app.input.set(&answer);
+                    }
+                    app.flash_error(format!("[ipc_error] {err}"));
+                }
             }
         }
         UserAction::Clean => match client.clean().await {
@@ -719,8 +830,17 @@ async fn dispatch_action<T: Transport>(
             Ok(detail) => app.flash(format!("[model] {detail}")),
             Err(err) => app.flash_error(format!("[model] {}", remote_text(&err))),
         },
+        UserAction::PreviewThread(id) => match read_thread_preview(client, &id).await {
+            Ok(snapshot) => {
+                app.thread_previews.insert(id, snapshot);
+                app.show_thread_nodes();
+                app.twin.cur.off = 0;
+            }
+            Err(err) => app.flash_error(format!("Cannot open thread: {err}")),
+        },
         UserAction::LoadChoices(list) => load_choices(client, app, list).await,
-        UserAction::Quit | UserAction::SwitchModel { .. } => unreachable!("handled above"),
+        UserAction::NewThread(_) | UserAction::StartTurn(_) | UserAction::Steer(_) | UserAction::FollowUp(_)
+        | UserAction::Quit | UserAction::SwitchModel { .. } | UserAction::Refresh => unreachable!("handled by the session loop or above"),
         UserAction::PermOpen
         | UserAction::PermSetMode { .. }
         | UserAction::PermAddRule { .. }
@@ -795,7 +915,13 @@ fn next_wake(app: &App, guard_questions: bool, now: Instant) -> Option<Instant> 
     wake
 }
 
-/// Carry out what an update asked for. Returns `true` to quit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionExit {
+    Quit,
+    Refresh,
+}
+
+/// Carry out the update and report any requested exit from this frontend.
 async fn run_actions<T: Transport>(
     actions: Vec<Action>,
     conn: &mut Option<Client<T>>,
@@ -803,9 +929,10 @@ async fn run_actions<T: Transport>(
     io: &mut dyn LoopIo,
     preferred_model_override: &mut Option<String>,
     local: &mut Local,
-) -> Result<bool> {
+) -> Result<Option<SessionExit>> {
     for action in actions {
         match action {
+            Action::User(UserAction::Refresh) => return Ok(Some(SessionExit::Refresh)),
             Action::User(a) => {
                 if matches!(a, UserAction::LoadChoices(_)) {
                     // The daemon may take a few seconds (a live model catalogue): show the
@@ -813,7 +940,7 @@ async fn run_actions<T: Transport>(
                     io.draw(app)?;
                 }
                 if dispatch_action(conn.as_mut(), app, a, preferred_model_override, local).await {
-                    return Ok(true);
+                    return Ok(Some(SessionExit::Quit));
                 }
             }
             Action::Copy(text) => io.copy(&text)?,
@@ -823,7 +950,7 @@ async fn run_actions<T: Transport>(
             }
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// The interactive loop: a `select!` over terminal events, pushed daemon events, a wake-up
@@ -840,7 +967,7 @@ async fn session_loop<T, C, Fut, E>(
     events: &mut mpsc::UnboundedReceiver<Event>,
     io: &mut dyn LoopIo,
     local: &mut Local,
-) -> Result<Option<Client<T>>>
+) -> Result<(Option<Client<T>>, SessionExit)>
 where
     T: Transport,
     C: FnMut() -> Fut,
@@ -852,6 +979,11 @@ where
     let mut backoff = RECONNECT_MIN;
     let mut reconnect_at = tokio::time::Instant::now();
     let mut preferred_model_override: Option<String> = None;
+    let mut subscribed_thread = app.thread_id.clone();
+    let mut catalog_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(2), Duration::from_secs(2),
+    );
+    catalog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         let mut needs_render = false;
@@ -862,9 +994,16 @@ where
         let wake_at = wake.map(tokio::time::Instant::from_std);
 
         tokio::select! {
+            _ = catalog_tick.tick(), if app.thread_overview() && conn.is_some() => {
+                if let Err(err) = refresh_thread_list(conn.as_mut().unwrap(), app).await {
+                    app.flash_error(format!("Cannot refresh threads: {err}"));
+                    lost = true;
+                }
+                needs_render = true;
+            }
             maybe_event = events.recv() => {
                 let Some(event) = maybe_event else {
-                    break;
+                    return Ok((conn, SessionExit::Quit));
                 };
                 let now = clock();
                 let actions = match event {
@@ -883,14 +1022,16 @@ where
                     }
                     _ => Vec::new(),
                 };
-                if run_actions(actions, &mut conn, app, io, &mut preferred_model_override, local).await? {
-                    break;
+                if let Some(exit) = run_actions(actions, &mut conn, app, io, &mut preferred_model_override, local).await? {
+                    return Ok((conn, exit));
                 }
             }
             msg = recv_server_message(&mut conn) => {
                 match msg {
                     Ok(Some(ServerMessage::Event(ev))) => {
-                        if matches!(ev.kind, TurnEventKind::Gap { .. }) {
+                        if app.thread_overview() {
+                            // Unsubscribe can leave events queued before its acknowledgement.
+                        } else if matches!(ev.kind, TurnEventKind::Gap { .. }) {
                             resubscribe = true;
                         } else {
                             let before = *last_seen;
@@ -972,9 +1113,9 @@ where
                         local.sent_index = None;
                         local.sent_folders = None;
                         sync_secret_index(Some(&mut fresh), local).await;
-                        match fresh.subscribe(*last_seen).await {
-                            Ok(sub) => {
-                                apply_subscription(app, last_seen, sub);
+                        match subscribe_view(&mut fresh, app, last_seen).await {
+                            Ok(()) => {
+                                subscribed_thread = app.thread_id.clone();
                                 app.reconnecting = false;
                                 app.notice = None;
                                 app.note(NoticeKind::Info, "connection restored");
@@ -1006,10 +1147,19 @@ where
             }
         }
 
-        if resubscribe && let Some(client) = conn.as_mut() {
-            match client.subscribe(*last_seen).await {
-                Ok(sub) => {
-                    apply_subscription(app, last_seen, sub);
+        let changed_thread = subscribed_thread != app.thread_id;
+        if changed_thread { *last_seen = None; }
+        if (changed_thread || resubscribe) && let Some(client) = conn.as_mut() {
+            match subscribe_view(client, app, last_seen).await {
+                Ok(()) => {
+                    subscribed_thread = app.thread_id.clone();
+                    needs_render = true;
+                }
+                Err(ClientError::Remote { message, .. }) if changed_thread && app.thread_id.is_some() => {
+                    app.switch_thread(None);
+                    app.flash_error(format!("Cannot open thread: {message}"));
+                    subscribed_thread = None;
+                    lost = subscribe_view(client, app, last_seen).await.is_err();
                     needs_render = true;
                 }
                 Err(_) => lost = true,
@@ -1034,7 +1184,6 @@ where
             io.draw(app)?;
         }
     }
-    Ok(conn)
 }
 
 /// Whether to render one frame and exit instead of running the interactive UI.
@@ -1266,6 +1415,12 @@ async fn attach_effector<T: Transport>(
     }
 }
 
+fn random_id() -> io::Result<String> {
+    let mut bytes = [0_u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// The stable random host id stored in golem's config directory (created on first use).
 pub fn load_or_create_host_id(dir: &Path) -> io::Result<String> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -1276,14 +1431,7 @@ pub fn load_or_create_host_id(dir: &Path) -> io::Result<String> {
             return Ok(id.to_string());
         }
     }
-    let mut bytes = [0_u8; 16];
-    let urandom_ok = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .is_ok();
-    if !urandom_ok {
-        return Err(io::Error::other("cannot read /dev/urandom"));
-    }
-    let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let id = random_id()?;
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -1312,12 +1460,14 @@ where
     Fut: Future<Output = std::result::Result<Client<T>, E>>,
     E: ConnectFailure,
 {
+    // Resolve the installed path while our executable is still linked. After an upgrade,
+    // /proc/self/exe may identify the old inode as "(deleted)".
+    let executable = std::env::current_exe();
     let mut app = App::new(clock());
     app.conn = conn;
     app.set_capabilities(welcome.capabilities.clone());
     let mut last_seen_event_id = None;
-    let subscription = client.subscribe(None).await.map_err(map_client_error)?;
-    apply_subscription(&mut app, &mut last_seen_event_id, subscription);
+    subscribe_view(&mut client, &mut app, &mut last_seen_event_id).await.map_err(map_client_error)?;
     // After the subscription: its snapshot replaces the transcript, and the attach notice must stay.
     let perms = open_perms(args, &welcome, &mut app);
     let link = attach_effector(&mut client, &welcome, perms.as_ref(), &mut app).await;
@@ -1381,8 +1531,16 @@ where
     drop(local);
 
     drop(guard);
-    if let Some(mut client) = result? {
+    let (client, exit) = result?;
+    if let Some(mut client) = client {
         let _ = client.client_detach().await;
+    }
+    if exit == SessionExit::Refresh {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(executable?)
+            .args(std::env::args_os().skip(1))
+            .exec();
+        return Err(err.into());
     }
     Ok(())
 }
@@ -1423,6 +1581,10 @@ mod tests {
                 total_usage: UsageReport::default(),
                 llm_calls: 0,
                 active_workers: 1,
+                worker_activity: Vec::new(),
+                recent_workers: Vec::new(),
+                tasks: Vec::new(),
+                pending_questions: Vec::new(),
                 pending_approvals: vec![PendingApproval {
                     id: "apr-000001".into(),
                     category: ActionCategory::HostShell,
@@ -1453,6 +1615,489 @@ mod tests {
             timestamp_ms: id * 10,
             kind,
         }
+    }
+
+    #[test]
+    fn o_on_a_node_opens_a_reply_and_escape_closes_it_in_one_key_without_losing_the_draft() {
+        use crate::app::Focus;
+        let now = clock();
+        let press = |app: &mut App, key| app.on_key(KeyEvent::new(key, KeyModifiers::NONE), now);
+        let screen = |app: &mut App| view::render_plain(app, 70, 24, &Theme::new(false, true));
+        let mut app = App::new(now);
+        app.set_capabilities(vec![agd_proto::CAPABILITY_THREADS.into()]);
+        app.update_threads(vec![agd_proto::ConversationThread {
+            latest_event_id: None,
+            id: "work".into(), title: "Verify output".into(), running: false, pending_question_count: 0, task_summary: None,
+        }]);
+        screen(&mut app);
+        press(&mut app, KeyCode::Char('o'));
+        assert_eq!(app.thread_id.as_deref(), Some("work"));
+        assert!(app.input.is_empty());
+        app.input.set("draft line one\ndraft line two");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.thread_overview() && app.focus == Focus::Transcript && app.mode == Mode::Normal);
+        assert_eq!(app.transcript.selected, Some(0));
+        assert!(!screen(&mut app).contains("draft line two"));
+        press(&mut app, KeyCode::Char('o'));
+        assert_eq!(app.input.text(), "draft line one\ndraft line two");
+        press(&mut app, KeyCode::Esc);
+        screen(&mut app);
+        press(&mut app, KeyCode::Enter);
+        app.transcript.push(crate::transcript::Item::Daemon(agd_proto::TranscriptItem::Assistant { node: None, text: "Owner response".into() }));
+        screen(&mut app);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.thread_overview() && app.focus == Focus::Transcript && app.mode == Mode::Normal);
+        assert!(!screen(&mut app).contains("draft line two"));
+        press(&mut app, KeyCode::Char('o'));
+        assert_eq!(app.input.text(), "draft line one\ndraft line two");
+    }
+
+    #[tokio::test]
+    async fn answering_dismisses_only_that_question_even_with_an_older_status_in_flight() {
+        let mut app = App::new(clock());
+        let mut status = sample_snapshot().status;
+        status.pending_approvals.clear();
+        status.pending_questions = ["one", "two"].into_iter().map(|id| agd_proto::PendingQuestion {
+            id: id.into(), question: format!("Choose {id}?"), origin_tool_call_id: None, owner: None,
+        }).collect();
+        app.apply_status(&status, clock());
+        app.input.set("draft");
+        let mut transport = MockTransport::new();
+        transport.push_response(IpcResponse::Ack { accepted: true, detail: None });
+        transport.push_response(IpcResponse::Ack { accepted: false, detail: Some("retry".into()) });
+        transport.push_response(IpcResponse::Error { code: "unknown_question".into(), message: "already answered".into() });
+        let mut client = Client::new(transport);
+        for (id, remaining) in [("one", 1), ("two", 1), ("two", 0)] {
+            dispatch_action(Some(&mut client), &mut app,
+                UserAction::AnswerQuestion { id: id.into(), answer: "yes".into() },
+                &mut None, &mut Local::none()).await;
+            assert_eq!(app.ambient.pending_questions.len(), remaining);
+            app.apply_status(&status, clock());
+            assert_eq!(app.ambient.pending_questions.len(), remaining);
+            let screen = view::render_plain(&mut app, 80, 30, &Theme::new(false, true));
+            assert!(!screen.contains("Choose one?"));
+            assert_eq!(screen.contains("Pending question"), remaining != 0);
+            assert_eq!(app.input.text(), "draft");
+        }
+    }
+
+    #[tokio::test]
+    async fn overview_space_reads_one_thread_and_navigation_skips_its_folded_children() {
+        use agd_proto::TranscriptItem;
+        let mut app = App::new(clock());
+        app.set_capabilities(vec![agd_proto::CAPABILITY_THREADS.into()]);
+        let thread = |id: &str| agd_proto::ConversationThread {
+            id: id.into(), title: id.into(), running: false, latest_event_id: None,
+            pending_question_count: 0, task_summary: None,
+        };
+        app.update_threads(vec![thread("alpha"), thread("beta")]);
+        let render = |app: &mut App| view::render_plain(app, 80, 36, &Theme::new(false, true));
+        let key = |app: &mut App, key| app.on_key(KeyEvent::new(key, KeyModifiers::NONE), clock());
+        render(&mut app);
+        for c in "gg".chars() { key(&mut app, KeyCode::Char(c)); }
+        let mut snapshot = sample_snapshot();
+        let alpha = agd_proto::ConversationNodeRef::Response { prompt_id: "alpha-root".into(), index: 0 };
+        let prompt = |id: &str, text: &str, reply_to| TranscriptItem::User {
+            node_id: Some(id.into()), reply_to, text: text.into(), source: "user".into(),
+            queue_mode: SubmitQueueMode::StartOrSteer, ts_ms: 0,
+        };
+        snapshot.transcript = vec![
+            prompt("alpha-root", "Alpha root prompt", None),
+            TranscriptItem::Assistant { node: Some(alpha.clone()), text: "Alpha answer".into() },
+            prompt("sibling", "Separate branch", None),
+            prompt("child", "Reply addressed to Alpha answer", Some(alpha)),
+        ];
+        let mut transport = MockTransport::new();
+        transport.push_response(IpcResponse::StreamSnapshot(snapshot));
+        let mut client = Client::new(transport);
+        let actions = key(&mut app, KeyCode::Char(' '));
+        let [Action::User(action @ UserAction::PreviewThread(id))] = &actions[..] else { panic!("{actions:?}") };
+        assert_eq!(id, "alpha");
+        dispatch_action(Some(&mut client), &mut app, action.clone(), &mut None, &mut Local::none()).await;
+        assert!(matches!(client.transport().requests().as_slice(),
+            [IpcRequest::ThreadRequest { thread_id, request }] if thread_id == "alpha" && matches!(request.as_ref(), IpcRequest::StreamSnapshot)));
+        assert!(app.thread_overview());
+        let visible = render(&mut app);
+        assert_eq!(visible.matches("Alpha root prompt").count(), 1);
+        assert!(visible.contains("├─┬─ Golem ") && visible.contains("Alpha answer") && visible.contains("beta"), "{visible}");
+        key(&mut app, KeyCode::Char('j'));
+        assert!(visible.find("Separate branch").unwrap() < visible.find("Reply addressed to Alpha answer").unwrap());
+        key(&mut app, KeyCode::Char('j'));
+        assert!(matches!(&app.transcript.entries[app.twin.anchor().slot].item,
+            crate::transcript::Item::Daemon(TranscriptItem::User { text, .. }) if text == "Separate branch"));
+        key(&mut app, KeyCode::Char('k'));
+        key(&mut app, KeyCode::Char('o'));
+        assert_eq!(app.thread_id.as_deref(), Some("alpha"));
+        app.input.set("draft on alpha");
+        key(&mut app, KeyCode::Esc);
+        assert!(app.thread_overview());
+        assert_eq!(app.transcript.selected, Some(1));
+        render(&mut app);
+        key(&mut app, KeyCode::Char('k'));
+        assert!(key(&mut app, KeyCode::Char(' ')).is_empty());
+        assert!(!render(&mut app).contains("Alpha answer"));
+        key(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.transcript.selected, app.transcript.thread_slot("beta"));
+        key(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.transcript.selected, app.transcript.thread_slot("alpha"));
+    }
+
+    #[tokio::test]
+    async fn insert_from_a_response_appends_to_the_full_thread_and_pins_its_usage_and_processes() {
+        use agd_proto::{ConversationNodeRef as Node, TranscriptItem as Item};
+        let now = clock();
+        let press = |app: &mut App, key| app.on_key(KeyEvent::new(key, KeyModifiers::NONE), now);
+        let render = |app: &mut App| view::render_plain(app, 96, 28, &Theme::new(false, true));
+        let user = |id: &str, text: &str, parent| Item::User {
+            node_id: Some(id.into()), reply_to: parent, text: text.into(), source: "user".into(),
+            queue_mode: SubmitQueueMode::FollowUp, ts_ms: 10,
+        };
+        let response = |id: &str, text: &str| Item::Assistant {
+            node: Some(Node::Response { prompt_id: id.into(), index: 0 }), text: text.into()
+        };
+        let target = Node::Response { prompt_id: "root".into(), index: 0 };
+        let mut app = App::new(now);
+        app.set_capabilities(vec![agd_proto::CAPABILITY_THREADS.into(), "transcript.v1".into()]);
+        app.switch_thread(Some("alpha".into()));
+        let mut snap = sample_snapshot();
+        snap.status.pending_approvals.clear();
+        snap.transcript = vec![
+            user("root","Check release",None),
+            response("root","Verify packaging"),
+            user("child","Audit artifacts",Some(target.clone())),
+            response("child",&"Nested progress row\n".repeat(32)),
+            user("other","Sibling only", None),
+            response("other","Unrelated answer"),
+            Item::Tool { tool_call_id: "shell".into(), follows_response: true, name: "bash".into(),
+                args_preview: Some(r#"{"command":"python verify_build.py"}"#.into()), status: agd_proto::ToolStatus::Running, summary: None },
+        ];
+        snap.status.tasks.push(agd_proto::TaskActivity {
+            id: "signatures".into(), parent_id: None, title: "Verify signatures".into(),
+            status: "in_progress".into(), result: None, origin_tool_call_id: "missing".into(),
+        });
+        snap.status.worker_activity = vec![agd_proto::WorkerActivity {
+            id: "packager".into(), role: "coder".into(), task: "Inspect archive".into(), step: 2,
+            running_command: Some("python check_tar.py".into()), ..Default::default()
+        }];
+        app.load_snapshot(&snap,now);
+        assert!(app.node_focus.is_some());
+        // Browse the entire conversation, then focus its first assistant response.
+        app.mode = Mode::Normal;
+        app.focus = crate::app::Focus::Transcript;
+        app.node_focus = None;
+        render(&mut app);
+        for c in "ggj".chars() { press(&mut app, KeyCode::Char(c)); }
+        press(&mut app, KeyCode::Insert);
+        assert_eq!(app.node_focus_ref.as_ref(), Some(&Node::Prompt { id: "root".into() }));
+        let frame = render(&mut app);
+        let screen_lines: Vec<_> = frame.lines().collect();
+        let header = screen_lines.iter().position(|l| l.contains("Check release")).unwrap();
+        let meter = screen_lines.iter().position(|l| l.contains("Thread tokens")).unwrap();
+        let script = screen_lines.iter().position(|l| l.contains("verify_build.py")).unwrap();
+        let agent = screen_lines.iter().position(|l| l.contains("Inspect archive")).unwrap();
+        assert!(screen_lines[agent].contains("check_tar.py"));
+        let input = screen_lines.iter().rposition(|l| l.starts_with("├──")).unwrap();
+        assert!(screen_lines[header].starts_with("╭─┤"), "{frame}");
+        assert!(screen_lines[header+1..input].iter().all(|l| l.starts_with('│')), "{frame}");
+        assert!(frame.contains("Thread · Check release"), "{frame}");
+        let task = screen_lines.iter().position(|l| l.contains("In progress · Verify signatures")).unwrap();
+        assert!(meter < script && script < agent && agent < task && task < header, "{frame}");
+        assert_eq!(frame.matches("Thread tokens").count(), 1);
+        assert!(frame.contains("Unrelated answer") && frame.contains("Sibling only"), "{frame}");
+        app.input.set("Please verify signatures");
+        let actions = press(&mut app, KeyCode::Enter);
+        let [Action::User(action @ UserAction::FollowUp(_))] = &actions[..] else { panic!("{actions:?}"); };
+        let mut transport = MockTransport::new();
+        transport.push_response(IpcResponse::Ack { accepted: true, detail: None });
+        let mut client = Client::new(transport);
+        dispatch_action(Some(&mut client), &mut app, action.clone(),
+            &mut None, &mut Local::none()).await;
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.follow && app.thread_id.as_deref() == Some("alpha"));
+        assert!(matches!(client.transport().requests().last(), Some(IpcRequest::ThreadRequest { thread_id, request })
+            if thread_id == "alpha" && matches!(request.as_ref(), IpcRequest::SubmitPrompt { reply_to: None, mode: SubmitQueueMode::FollowUp, .. })));
+        press(&mut app, KeyCode::PageUp);
+        let top = render(&mut app);
+        assert!(top.lines().nth(header).unwrap().contains("Check release") && top.lines().nth(meter).unwrap().contains("Thread tokens"), "{top}");
+        assert!(top.contains("Verify packaging") && top.contains("Audit artifacts"), "{top}");
+        if let Some(Item::Tool { status, .. }) = snap.transcript.last_mut() { *status = agd_proto::ToolStatus::Ok; }
+        snap.status.worker_activity.clear();
+        snap.status.tasks.clear();
+        snap.status.active_workers = 0;
+        snap.status.continuum_idle = true;
+        app.load_snapshot(&snap, now);
+        let done = render(&mut app);
+        assert!(!done.contains("verify_build.py") && !done.contains("Inspect archive") && done.contains("Thread tokens"), "{done}");
+    }
+
+    #[test]
+    fn inline_reply_line_reaches_its_target_and_survives_resize_and_ascii() {
+        use agd_proto::{TranscriptItem as Item, ConversationNodeRef as Node};
+        let now = clock();
+        let mut app = App::new(now);
+        app.set_capabilities(vec![agd_proto::CAPABILITY_THREADS.into(), "transcript.v1".into()]);
+        app.switch_thread(Some("build".into()));
+        let mut snapshot = sample_snapshot();
+        snapshot.status.pending_approvals.clear();
+        snapshot.transcript = vec![
+            Item::User { node_id: Some("root".into()), reply_to: None, text: "Build".into(),
+                source: "user".into(), queue_mode: SubmitQueueMode::StartOrSteer, ts_ms: 0 },
+            Item::Assistant { node: Some(Node::Response { prompt_id: "root".into(), index: 0 }),
+                text: "Inspect archive".into() },
+            Item::Assistant { node: None, text: "Stale progress".into() },
+            Item::Assistant { node: None, text: "Recent observation".into() },
+            Item::Assistant { node: None, text: "Newer observation".into() },
+            Item::Assistant { node: Some(Node::Response { prompt_id: "root".into(), index: 1 }),
+                text: "Latest model response".into() },
+        ];
+        app.load_snapshot(&snapshot, now);
+        let key = |app: &mut App, code| app.on_key(KeyEvent::new(code, KeyModifiers::NONE), now);
+        app.mode = Mode::Normal;
+        app.focus = crate::app::Focus::Transcript;
+        app.node_focus = None;
+        view::render_plain(&mut app, 76, 22, &Theme::new(false, true));
+        for c in "ggjo".chars() { key(&mut app, KeyCode::Char(c)); }
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(76, 40)).unwrap();
+        let colors = |app: &mut App, term: &mut ratatui::Terminal<ratatui::backend::TestBackend>| {
+            term.draw(|frame| view::draw(frame, app, &Theme::new(true, true))).unwrap();
+            let buffer = term.backend().buffer();
+            let fg = |text| {
+                (0..40).find_map(|y| {
+                    let line: String = (0..76).map(|x| buffer[(x, y)].symbol()).collect();
+                    let at = line.find(text)?;
+                    Some(buffer[(line[..at].chars().count() as u16, y)].fg)
+                }).unwrap()
+            };
+            (fg("Inspect archive"), fg("Stale progress"), fg("Recent observation"), fg("Latest model response"), fg("┬─ Golem"))
+        };
+        use ratatui::style::Color;
+        let (target, stale, recent, latest, connector) = colors(&mut app, &mut term);
+        assert_ne!(target, Color::DarkGray);
+        assert_eq!(stale, Color::DarkGray);
+        assert_ne!(recent, Color::DarkGray);
+        assert_ne!(latest, Color::DarkGray);
+        assert_eq!(connector, Color::Gray);
+        for (width, unicode) in [(76, true), (24, false), (12, true)] {
+            let frame = view::render_plain(&mut app, width, 22, &Theme::new(false, unicode));
+            let rows: Vec<_> = frame.lines().collect();
+            let start = rows.iter().position(|l| l.starts_with(if unicode {"╭─"} else {"+-"})).unwrap();
+            let end = rows.iter().position(|l| l.contains("> type")).unwrap() - 1;
+            assert!(start < end && rows[start + 1..end].iter().all(|l| l.starts_with(if unicode {'│'} else {'|'})), "{frame}");
+            if width == 76 {
+                assert!(rows[start].contains("┬─ Golem"), "{frame}");
+                assert!(frame.contains("Thread · Build"), "{frame}");
+            }
+            if !unicode { assert!(rows[end].starts_with("+-"), "{frame}"); }
+        }
+        app.mode = Mode::Normal;
+        app.focus = crate::app::Focus::Transcript;
+        key(&mut app, KeyCode::Insert);
+        let (older, stale, recent, latest, connector) = colors(&mut app, &mut term);
+        assert_eq!(older, Color::DarkGray);
+        assert_eq!(stale, Color::DarkGray);
+        assert_ne!(recent, Color::DarkGray);
+        assert_ne!(latest, Color::DarkGray);
+        assert_eq!(connector, Color::Gray);
+    }
+
+    #[test]
+    fn header_tabs_reveal_older_questions_and_keep_the_overview_draft() {
+        use agd_proto::{ConversationNodeRef as Node, TranscriptItem as Item};
+        use crate::app::Focus;
+        let now = clock();
+        let mut app = App::new(now);
+        app.set_capabilities(vec![agd_proto::CAPABILITY_THREADS.into(), "transcript.v1".into(), "questions.v1".into()]);
+        app.update_threads(vec![agd_proto::ConversationThread {
+            id: "audit".into(), title: "Check report".into(), latest_event_id: None, running: true,
+            pending_question_count: 1, task_summary: None,
+        }]);
+        app.input.set("draft for another task");
+        let press = |app: &mut App, key, mods| app.on_key(KeyEvent::new(key, mods), now);
+        let render = |app: &mut App| view::render_plain(app, 86, 24, &Theme::new(false, true));
+        let overview = render(&mut app);
+        assert!(overview.lines().next().unwrap().contains("Alt+2 Questions 1"));
+        press(&mut app, KeyCode::Char('2'), KeyModifiers::ALT);
+        assert!(render(&mut app).contains("Check report"));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.thread_id.as_deref(), Some("audit"));
+        let target = Node::Response { prompt_id: "root".into(), index: 0 };
+        let mut snap = sample_snapshot();
+        snap.status.pending_approvals.clear();
+        snap.status.pending_questions = vec![agd_proto::PendingQuestion {
+            id: "q-old".into(), question: "Which report should I compare?".into(),
+            origin_tool_call_id: None, owner: Some(target.clone()),
+        }];
+        snap.transcript = vec![
+            Item::User { node_id: Some("root".into()), reply_to: None, text: "Check the report".into(),
+                source: "user".into(), queue_mode: SubmitQueueMode::StartOrSteer, ts_ms: 0 },
+            Item::Assistant { node: Some(target), text: "Found two editions".into() },
+            Item::Assistant { node: None, text: "Later independent work.\n\n".repeat(60) },
+        ];
+        app.load_snapshot(&snap, now);
+        assert_eq!(app.mode, Mode::Command);
+        assert_eq!(app.focus, Focus::Transcript);
+        assert!(!app.follow);
+        let question = render(&mut app);
+        assert_eq!(question.matches("Which report should I compare?").count(), 1, "{question}");
+        assert!(question.contains("Found two editions"), "{question}");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
+        assert!(app.thread_overview());
+        assert_eq!(app.input.text(), "draft for another task");
+        press(&mut app, KeyCode::Char('3'), KeyModifiers::ALT);
+        assert_eq!(app.picker.as_ref().map(|picker| picker.choices), Some(crate::commands::Choices::RunningThreads));
+    }
+
+    #[tokio::test]
+    async fn thread_composers_preserve_drafts_and_target_selection_across_subscriptions() {
+        let mut app = App::new(clock());
+        app.set_capabilities(vec![
+            agd_proto::CAPABILITY_THREADS.into(),
+            "transcript.v1".into(),
+        ]);
+        let primary = agd_proto::ConversationThread {
+            latest_event_id: None,
+            id: "main".into(),
+            title: "Initial conversation".into(),
+            running: false,
+            pending_question_count: 0,
+            task_summary: None,
+        };
+        let audit = agd_proto::ConversationThread {
+            latest_event_id: None,
+            id: "audit".into(),
+            title: "Check report".into(),
+            running: true,
+            pending_question_count: 1,
+            task_summary: Some("Reviewing render output".into()),
+        };
+        app.update_threads(vec![primary, audit]);
+        let render =
+            |app: &mut App, width| view::render_plain(app, width, 24, &Theme::new(false, true));
+        let press =
+            |app: &mut App, key| app.on_key(KeyEvent::new(key, KeyModifiers::NONE), clock());
+        let overview = render(&mut app, 70);
+        assert!(
+            overview.contains("Reviewing render output")
+                && overview.contains("Pending questions · 1")
+                && overview.contains("Tokens across threads")
+                && overview.lines().any(|l| l.starts_with("╭ New thread ")),
+            "{overview}"
+        );
+        app.input.set("draft for a separate task");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.thread_id.as_deref(), Some("audit"));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.focus, crate::app::Focus::Transcript);
+        assert!(app.input.is_empty());
+        for width in [22, 70] {
+            let screen = render(&mut app, width);
+            assert!(
+                screen
+                    .lines()
+                    .any(|l| l.starts_with("├──")) && screen.contains("Thread"),
+                "{screen}"
+            );
+        }
+        app.input.set("draft reply");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.input.text(), "draft for a separate task");
+        render(&mut app, 70);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.input.text(), "draft reply");
+        assert_eq!(app.mode, Mode::Normal);
+        press(&mut app, KeyCode::Char('i'));
+        assert_eq!(app.mode, Mode::Insert);
+
+        let mut snapshot = sample_snapshot();
+        snapshot.partial_text = Some("new thread content".into());
+        snapshot.latest_event_id = Some(2);
+        let mut mock = MockTransport::new();
+        mock.push_frame(agd_proto::Frame::Evt {
+            id: 345,
+            body: ev_at(
+                345,
+                TurnEventKind::TextDelta {
+                    text: "previous thread delta".into(),
+                },
+            ),
+        });
+        mock.push_response(IpcResponse::Subscribed {
+            events: vec![],
+            latest_event_id: Some(2),
+            gap_detected: false,
+            snapshot: Some(snapshot),
+        });
+        mock.push_response(IpcResponse::Ack {
+            accepted: true,
+            detail: None,
+        });
+        let mut client = Client::new(mock);
+        let mut seen = None;
+        subscribe_view(&mut client, &mut app, &mut seen)
+            .await
+            .unwrap();
+        assert_eq!(seen, Some(2));
+        let screen = render(&mut app, 70);
+        assert!(
+            screen.contains("Thread tokens")
+                && screen.contains("new thread content")
+                && !screen.contains("previous thread delta"),
+            "{screen}"
+        );
+        assert_eq!(app.input.text(), "draft reply");
+        dispatch_action(
+            Some(&mut client),
+            &mut app,
+            UserAction::FollowUp("continue check".into()),
+            &mut None,
+            &mut Local::none(),
+        )
+        .await;
+        assert!(matches!(client.transport().requests().as_slice(),
+            [IpcRequest::SubscribeThread { thread_id, .. }, IpcRequest::ThreadRequest { thread_id: target, request }]
+            if thread_id == "audit" && target == "audit" && matches!(request.as_ref(),
+                IpcRequest::SubmitPrompt { mode: SubmitQueueMode::FollowUp, message, .. } if message == "continue check")));
+        client.transport_mut().push_response(IpcResponse::Error {
+            code: "no_samples".into(),
+            message: "no samples".into(),
+        });
+        assert!(
+            client
+                .agatho_report(agd_proto::AgathoWindow::Day)
+                .await
+                .is_err()
+        );
+        assert!(
+            matches!(client.transport().requests().last(), Some(IpcRequest::ThreadRequest { thread_id, request })
+            if thread_id == "audit" && matches!(request.as_ref(), IpcRequest::AgathoReport { .. }))
+        );
+        assert!(client.next_event().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_query_in_the_overview_creates_an_independent_named_thread() {
+        let mut app = App::new(clock());
+        app.set_capabilities(vec![agd_proto::CAPABILITY_THREADS.into()]);
+        let mut mock = MockTransport::new();
+        mock.push_response(IpcResponse::Ack {
+            accepted: true,
+            detail: None,
+        });
+        let mut client = Client::new(mock);
+        dispatch_action(
+            Some(&mut client),
+            &mut app,
+            UserAction::NewThread("new task".into()),
+            &mut None,
+            &mut Local::none(),
+        )
+        .await;
+        let id = app.thread_id.as_deref().unwrap();
+        assert!(
+            matches!(client.transport().requests().as_slice(), [IpcRequest::ThreadRequest { thread_id, request }]
+            if thread_id == id && thread_id != "main" && matches!(request.as_ref(), IpcRequest::SubmitPrompt { message, .. } if message == "new task"))
+        );
     }
 
     #[test]
@@ -1492,7 +2137,7 @@ mod tests {
         assert!(app.transcript.live.text.is_empty());
         assert!(app.transcript.daemon_items().iter().any(|i| matches!(
             i,
-            agd_proto::TranscriptItem::Assistant { text } if text == "partial reply +more"
+            agd_proto::TranscriptItem::Assistant { text, .. } if text == "partial reply +more"
         )));
     }
 
@@ -1500,6 +2145,7 @@ mod tests {
     fn capability_gates_the_structured_transcript() {
         let mut snap = sample_snapshot();
         snap.transcript = vec![agd_proto::TranscriptItem::Assistant {
+            node: None,
             text: "structured".into(),
         }];
         snap.committed_lines = vec!["old line".into()];
@@ -1567,6 +2213,7 @@ mod tests {
         snap.provisional_buffer.clear();
         snap.transcript = (0..200)
             .map(|i| agd_proto::TranscriptItem::Assistant {
+                node: None,
                 text: format!("answer number {i}"),
             })
             .collect();
@@ -1853,7 +2500,7 @@ mod tests {
             "about ten spinner frames in a second: {}",
             io.frames.len()
         );
-        assert!(io.frames.last().unwrap().contains("Thinking"));
+        assert!(io.frames.last().unwrap().contains("Awaiting update"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1986,6 +2633,8 @@ mod tests {
             evt(
                 2,
                 TurnEventKind::UserMessage {
+                    node_id: None,
+                    reply_to: None,
                     text: "fix the test".into(),
                     source: "user".into(),
                     queue_mode: SubmitQueueMode::StartOrSteer,
@@ -2344,6 +2993,7 @@ mod tests {
             &ev_at(
                 1,
                 TurnEventKind::ToolCallStarted {
+                    follows_response: false,
                     tool_call_id: "t1".into(),
                     tool_name: "bash".into(),
                     args_preview: Some("{\"command\":\"ls\"}".into()),
@@ -2375,7 +3025,7 @@ mod tests {
             &ev_at(
                 4,
                 TurnEventKind::RebasePerformed {
-                    trigger: "free_clean".into(),
+                    trigger: "free_model_switch".into(),
                 },
             ),
             now,
@@ -2387,13 +3037,18 @@ mod tests {
         );
         assert!(
             matches!(&items[2], agd_proto::TranscriptItem::Notice { kind: NoticeKind::Rebase, text }
-            if text == "context rebased (free_clean)")
+            if text == "context rebased (free_model_switch)")
         );
         assert_eq!(app.ambient.model.as_deref(), Some("smart"));
         let screen = view::render_plain(&mut app, 100, 30, &Theme::new(false, true));
+        assert!(!screen.contains("bash(ls)"), "{screen}");
+        assert!(!screen.contains("exit 2"), "{screen}");
+        assert!(!screen.contains("context rebased (free_model_switch)"));
+        app.mode = crate::app::Mode::Visual;
+        let screen = view::render_plain(&mut app, 100, 30, &Theme::new(false, true));
         assert!(screen.contains("bash(ls)"), "{screen}");
         assert!(screen.contains("exit 2"));
-        assert!(screen.contains("context rebased (free_clean)"));
+        assert!(screen.contains("context rebased (free_model_switch)"));
     }
 
     // ---- effector client plumbing ----------------------------------------------------
@@ -2577,6 +3232,10 @@ mod tests {
             total_usage: Default::default(),
             llm_calls: 0,
             active_workers: 0,
+            worker_activity: Vec::new(),
+            recent_workers: Vec::new(),
+            tasks: Vec::new(),
+            pending_questions: Vec::new(),
             pending_approvals: vec![PendingApproval {
                 id: "apr-000009".into(),
                 category: agd_proto::ActionCategory::WorktreeEdit,
@@ -3022,6 +3681,7 @@ mod tests {
         snap.provisional_buffer.clear();
         snap.latest_event_id = Some(10);
         snap.transcript = vec![agd_proto::TranscriptItem::Assistant {
+            node: None,
             text: "already there".into(),
         }];
         let mut app = App::new(clock());
@@ -3573,6 +4233,38 @@ mod tests {
         let mut model = None;
         let quit = dispatch_action::<MockTransport>(None, app, action, &mut model, local).await;
         assert!(!quit);
+    }
+
+    #[tokio::test]
+    async fn local_prompt_uses_the_permission_engines_workspace_for_every_queue_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut local, root) = local_with_perms(tmp.path());
+        let mut app = App::new(clock());
+        app.set_capabilities(vec![agd_proto::CAPABILITY_LOCAL_WORKSPACE.into()]);
+        let mut transport = MockTransport::new();
+        for _ in 0..3 {
+            transport.push_response(IpcResponse::Ack {
+                accepted: true,
+                detail: Some("queued".into()),
+            });
+        }
+        let mut client = Client::new(transport);
+        for action in [
+            UserAction::StartTurn("one".into()),
+            UserAction::Steer("two".into()),
+            UserAction::FollowUp("three".into()),
+        ] {
+            dispatch_action(Some(&mut client), &mut app, action, &mut None, &mut local).await;
+        }
+        let requests = client.transport().requests();
+        assert_eq!(requests.len(), 3);
+        for request in requests {
+            assert!(
+                matches!(request, agd_proto::Request::SubmitPrompt { workspace: Some(w), .. }
+                if Path::new(w) == root),
+                "{request:?}"
+            );
+        }
     }
 
     #[tokio::test]

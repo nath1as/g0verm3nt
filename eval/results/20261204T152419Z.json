@@ -1,0 +1,1383 @@
+{
+  "schema": 1,
+  "date": "2026-12-04",
+  "started_ms": 1796397859755,
+  "finished_ms": 1796398212550,
+  "model": "synthetic:syn:large:text",
+  "price_source": "built-in 2026-12-01",
+  "price_per_mtok_usd": {
+    "input": 0.6,
+    "cached_input": 0.03,
+    "cache_write": 0.0,
+    "output": 1.2
+  },
+  "window_tokens": 524288,
+  "window_source": "saved catalogue /home/nathias/.local/share/agathodaemon/store/pricing.json",
+  "arms": [
+    "a",
+    "b"
+  ],
+  "budgets_pct": [
+    100
+  ],
+  "repeats": 1,
+  "max_usd": 0.25,
+  "spent_usd": 0.01799106,
+  "complete": true,
+  "runs_planned": 8,
+  "runs_finished": 8,
+  "runs_not_finished": 0,
+  "stopped_reason": null,
+  "stats": {
+    "seed": 20261202,
+    "resamples": 10000,
+    "alpha": 0.05,
+    "margin_pts": 3.0
+  },
+  "tasks": [
+    {
+      "name": "py-fix-failing-test",
+      "source": "local",
+      "sequence": null,
+      "step": null
+    },
+    {
+      "name": "py-implement-function",
+      "source": "local",
+      "sequence": null,
+      "step": null
+    },
+    {
+      "name": "rs-fix-failing-test",
+      "source": "local",
+      "sequence": null,
+      "step": null
+    },
+    {
+      "name": "rs-implement-function",
+      "source": "local",
+      "sequence": null,
+      "step": null
+    }
+  ],
+  "definitions": {
+    "bootstrap": "percentile bootstrap, seeded SplitMix64, resampling tasks with replacement (all repeats of a task move together); 95% interval from the 2.5th and 97.5th percentiles of the replicates",
+    "pairing": "differences are paired by (task, repeat); a run without a partner (cut by the spending cap) is left out of paired figures and kept in per-arm figures",
+    "claim_rule": "supported: cost-saving interval strictly above 0 and the lower end of the solve-rate difference interval not below -3 points; not supported: cost-saving interval reaching no higher than 0, or the whole solve-rate interval below -3; otherwise inconclusive",
+    "damage": "before each step after the first of a sequence, ceil(share * N) of the N remembered file observations are made stale by appending one harmless comment line to the file behind the mind's back, and one remembered decision (a note the mind wrote, else the conclusion it closed the previous step with) is rewritten to say the opposite; see eval/README.md",
+    "arms": "a@N: agathodaemon with N% of the model's window as its context budget; b: plain append-only loop with the full window; memory_carried / memory_reset: arm A over the steps of a sequence with the store kept / emptied between steps; damaged: carried with damaged memory"
+  },
+  "summary": {
+    "per_arm": {
+      "a@100": {
+        "runs": 4,
+        "tasks": 4,
+        "solve_rate": {
+          "value": 1.0,
+          "ci": {
+            "lo": 1.0,
+            "hi": 1.0
+          }
+        },
+        "cost_usd": {
+          "value": 0.00210831,
+          "ci": {
+            "lo": 0.001377255,
+            "hi": 0.0032618100000000004
+          }
+        },
+        "tokens": {
+          "value": 19312.25,
+          "ci": {
+            "lo": 11781.5,
+            "hi": 27193.75
+          }
+        },
+        "calls": {
+          "value": 7.75,
+          "ci": {
+            "lo": 5.0,
+            "hi": 10.75
+          }
+        },
+        "wall_s": {
+          "value": 56.3535,
+          "ci": {
+            "lo": 41.75825,
+            "hi": 76.55975
+          }
+        }
+      },
+      "b": {
+        "runs": 4,
+        "tasks": 4,
+        "solve_rate": {
+          "value": 1.0,
+          "ci": {
+            "lo": 1.0,
+            "hi": 1.0
+          }
+        },
+        "cost_usd": {
+          "value": 0.002389455,
+          "ci": {
+            "lo": 0.00210912,
+            "hi": 0.00283833
+          }
+        },
+        "tokens": {
+          "value": 15244.5,
+          "ci": {
+            "lo": 11063.75,
+            "hi": 19930.25
+          }
+        },
+        "calls": {
+          "value": 9.25,
+          "ci": {
+            "lo": 7.0,
+            "hi": 11.25
+          }
+        },
+        "wall_s": {
+          "value": 31.704499999999996,
+          "ci": {
+            "lo": 26.093,
+            "hi": 37.316
+          }
+        }
+      }
+    },
+    "outcomes": {
+      "a@100": {
+        "solved": 4
+      },
+      "b": {
+        "solved": 4
+      }
+    },
+    "headline": {
+      "arm_a": "a@100",
+      "budget_pct": 100,
+      "comparison": {
+        "pairs": 4,
+        "tasks": 4,
+        "solve_diff_pts": {
+          "value": 0.0,
+          "ci": {
+            "lo": 0.0,
+            "hi": 0.0
+          }
+        },
+        "cost_saving_pct": {
+          "value": 11.766072179639286,
+          "ci": {
+            "lo": -16.11139440571765,
+            "hi": 36.96752277213833
+          }
+        },
+        "token_saving_pct": {
+          "value": -26.683394010954764,
+          "ci": {
+            "lo": -76.68948196883679,
+            "hi": 14.444903012794052
+          }
+        },
+        "solve_ratio": {
+          "value": 1.0,
+          "ci": {
+            "lo": 1.0,
+            "hi": 1.0
+          }
+        },
+        "cost_ratio": {
+          "value": 0.8823392782036071,
+          "ci": {
+            "lo": 0.6303247722786167,
+            "hi": 1.1611139440571765
+          }
+        }
+      },
+      "verdict": "inconclusive",
+      "margin_pts": 3.0
+    },
+    "retention": [
+      {
+        "budget_pct": 100,
+        "budget_tokens": 524288,
+        "runs": 4,
+        "pairs": 4,
+        "solve_rate": {
+          "value": 1.0,
+          "ci": {
+            "lo": 1.0,
+            "hi": 1.0
+          }
+        },
+        "solve_rel_b": {
+          "value": 1.0,
+          "ci": {
+            "lo": 1.0,
+            "hi": 1.0
+          }
+        },
+        "cost_rel_b": {
+          "value": 0.8823392782036071,
+          "ci": {
+            "lo": 0.6303247722786167,
+            "hi": 1.1611139440571765
+          }
+        },
+        "solve_diff_pts": {
+          "value": 0.0,
+          "ci": {
+            "lo": 0.0,
+            "hi": 0.0
+          }
+        },
+        "cost_saving_pct": {
+          "value": 11.766072179639286,
+          "ci": {
+            "lo": -16.11139440571765,
+            "hi": 36.96752277213833
+          }
+        }
+      }
+    ],
+    "comparisons": []
+  },
+  "runs": [
+    {
+      "task": "py-fix-failing-test",
+      "arm": "b",
+      "label": "b",
+      "budget_pct": null,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 9,
+      "tokens": {
+        "input": 2199,
+        "cached_read": 8839,
+        "cache_write": 2199,
+        "output": 571,
+        "reasoning": 0
+      },
+      "billed_usd": 0.00226977,
+      "wall_ms": 24818,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 567,
+            "cached_read": 0,
+            "cache_write": 567,
+            "output": 50,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00040019999999999997,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 692,
+            "cached_read": 0,
+            "cache_write": 692,
+            "output": 31,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0004524,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 275,
+            "cached_read": 701,
+            "cache_write": 275,
+            "output": 51,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00024723,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 194,
+            "cached_read": 970,
+            "cache_write": 194,
+            "output": 99,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0002643,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 145,
+            "cached_read": 1132,
+            "cache_write": 145,
+            "output": 75,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00021096,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 19,
+            "cached_read": 1347,
+            "cache_write": 19,
+            "output": 120,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00019581,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 112,
+            "cached_read": 1455,
+            "cache_write": 112,
+            "output": 53,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00017444999999999998,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 130,
+            "cached_read": 1563,
+            "cache_write": 130,
+            "output": 30,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00016088999999999999,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 65,
+            "cached_read": 1671,
+            "cache_write": 65,
+            "output": 62,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00016353,
+          "kind": "step"
+        }
+      ],
+      "tool_calls": 10,
+      "tool_errors": 2,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 0,
+      "check_exit_code": 0,
+      "check_output_tail": "----------------------------------------------------------------------\nRan 5 tests in 0.000s\n\nOK\n",
+      "settings": {
+        "arm": "b",
+        "label": "b",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 524288,
+        "budget_tokens": 524288,
+        "budget_pct": 100,
+        "max_steps": 16,
+        "timeout_s": 600,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": 30000,
+        "compaction_pct": 80,
+        "system_text_chars": 315
+      },
+      "damage": null
+    },
+    {
+      "task": "py-fix-failing-test",
+      "arm": "a",
+      "label": "a@100",
+      "budget_pct": 100,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 8,
+      "tokens": {
+        "input": 3503,
+        "cached_read": 12853,
+        "cache_write": 1592,
+        "output": 2064,
+        "reasoning": 0
+      },
+      "billed_usd": 0.00128001,
+      "wall_ms": 54020,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 1385,
+            "cached_read": 1,
+            "cache_write": 0,
+            "output": 543,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 182,
+            "cached_read": 1899,
+            "cache_write": 0,
+            "output": 248,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 29,
+            "cached_read": 2328,
+            "cache_write": 0,
+            "output": 349,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 275,
+            "cached_read": 2691,
+            "cache_write": 0,
+            "output": 382,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 40,
+            "cached_read": 3347,
+            "cache_write": 0,
+            "output": 336,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 1102,
+            "cached_read": 0,
+            "cache_write": 1102,
+            "output": 72,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0007476,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 295,
+            "cached_read": 1132,
+            "cache_write": 295,
+            "output": 91,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00032016,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 195,
+            "cached_read": 1455,
+            "cache_write": 195,
+            "output": 43,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00021225,
+          "kind": "step"
+        }
+      ],
+      "tool_calls": 8,
+      "tool_errors": 2,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 1,
+      "check_exit_code": 0,
+      "check_output_tail": "----------------------------------------------------------------------\nRan 5 tests in 0.000s\n\nOK\n",
+      "settings": {
+        "arm": "a",
+        "label": "a@100",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 524288,
+        "budget_tokens": 524288,
+        "budget_pct": 100,
+        "max_steps": 16,
+        "timeout_s": 600,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": null,
+        "compaction_pct": null,
+        "system_text_chars": 315
+      },
+      "damage": null
+    },
+    {
+      "task": "py-implement-function",
+      "arm": "b",
+      "label": "b",
+      "budget_pct": null,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 12,
+      "tokens": {
+        "input": 2226,
+        "cached_read": 16494,
+        "cache_write": 2226,
+        "output": 1025,
+        "reasoning": 0
+      },
+      "billed_usd": 0.0030604200000000003,
+      "wall_ms": 40592,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 571,
+            "cached_read": 0,
+            "cache_write": 571,
+            "output": 30,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0003786,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 82,
+            "cached_read": 593,
+            "cache_write": 82,
+            "output": 30,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00010298999999999999,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 164,
+            "cached_read": 701,
+            "cache_write": 164,
+            "output": 293,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00047103,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 330,
+            "cached_read": 863,
+            "cache_write": 330,
+            "output": 96,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00033909,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 58,
+            "cached_read": 1240,
+            "cache_write": 58,
+            "output": 44,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0001248,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 63,
+            "cached_read": 1294,
+            "cache_write": 63,
+            "output": 24,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00010541999999999999,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 293,
+            "cached_read": 1347,
+            "cache_write": 293,
+            "output": 64,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00029301,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 48,
+            "cached_read": 1671,
+            "cache_write": 48,
+            "output": 30,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00011492999999999999,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 410,
+            "cached_read": 1725,
+            "cache_write": 410,
+            "output": 116,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00043694999999999997,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 55,
+            "cached_read": 2210,
+            "cache_write": 55,
+            "output": 159,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00029009999999999995,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 87,
+            "cached_read": 2371,
+            "cache_write": 87,
+            "output": 69,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00020613,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 65,
+            "cached_read": 2479,
+            "cache_write": 65,
+            "output": 70,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00019737,
+          "kind": "step"
+        }
+      ],
+      "tool_calls": 13,
+      "tool_errors": 3,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 0,
+      "check_exit_code": 0,
+      "check_output_tail": "----------------------------------------------------------------------\nRan 5 tests in 0.006s\n\nOK\n",
+      "settings": {
+        "arm": "b",
+        "label": "b",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 524288,
+        "budget_tokens": 524288,
+        "budget_pct": 100,
+        "max_steps": 16,
+        "timeout_s": 600,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": 30000,
+        "compaction_pct": 80,
+        "system_text_chars": 315
+      },
+      "damage": null
+    },
+    {
+      "task": "py-implement-function",
+      "arm": "a",
+      "label": "a@100",
+      "budget_pct": 100,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 7,
+      "tokens": {
+        "input": 4562,
+        "cached_read": 7648,
+        "cache_write": 4004,
+        "output": 1697,
+        "reasoning": 0
+      },
+      "billed_usd": 0.00385758,
+      "wall_ms": 47465,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 558,
+            "cached_read": 1342,
+            "cache_write": 0,
+            "output": 642,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 943,
+            "cached_read": 0,
+            "cache_write": 943,
+            "output": 259,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0008766,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 477,
+            "cached_read": 916,
+            "cache_write": 477,
+            "output": 105,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00043968,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 163,
+            "cached_read": 1455,
+            "cache_write": 163,
+            "output": 124,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00029025000000000003,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 97,
+            "cached_read": 1725,
+            "cache_write": 97,
+            "output": 180,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00032595,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 2019,
+            "cached_read": 0,
+            "cache_write": 2019,
+            "output": 232,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0014898,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 305,
+            "cached_read": 2210,
+            "cache_write": 305,
+            "output": 155,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0004353,
+          "kind": "step"
+        }
+      ],
+      "tool_calls": 7,
+      "tool_errors": 2,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 1,
+      "check_exit_code": 0,
+      "check_output_tail": "----------------------------------------------------------------------\nRan 5 tests in 0.006s\n\nOK\n",
+      "settings": {
+        "arm": "a",
+        "label": "a@100",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 524288,
+        "budget_tokens": 524288,
+        "budget_pct": 100,
+        "max_steps": 16,
+        "timeout_s": 600,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": null,
+        "compaction_pct": null,
+        "system_text_chars": 315
+      },
+      "damage": null
+    },
+    {
+      "task": "rs-fix-failing-test",
+      "arm": "b",
+      "label": "b",
+      "budget_pct": null,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 10,
+      "tokens": {
+        "input": 1142,
+        "cached_read": 12559,
+        "cache_write": 1142,
+        "output": 828,
+        "reasoning": 0
+      },
+      "billed_usd": 0.00205557,
+      "wall_ms": 34040,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 30,
+            "cached_read": 539,
+            "cache_write": 30,
+            "output": 40,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00008217000000000001,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 293,
+            "cached_read": 539,
+            "cache_write": 293,
+            "output": 22,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00021837,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 187,
+            "cached_read": 809,
+            "cache_write": 187,
+            "output": 244,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00042926999999999993,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 122,
+            "cached_read": 1132,
+            "cache_write": 122,
+            "output": 23,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00013476,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 130,
+            "cached_read": 1240,
+            "cache_write": 130,
+            "output": 84,
+            "reasoning": 0
+          },
+          "cost_usd": 0.000216,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 67,
+            "cached_read": 1401,
+            "cache_write": 67,
+            "output": 122,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00022862999999999998,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 40,
+            "cached_read": 1563,
+            "cache_write": 40,
+            "output": 91,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00018009,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 34,
+            "cached_read": 1671,
+            "cache_write": 34,
+            "output": 97,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00018692999999999997,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 111,
+            "cached_read": 1779,
+            "cache_write": 111,
+            "output": 41,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00016916999999999998,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 128,
+            "cached_read": 1886,
+            "cache_write": 128,
+            "output": 64,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00021018,
+          "kind": "step"
+        }
+      ],
+      "tool_calls": 10,
+      "tool_errors": 4,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 0,
+      "check_exit_code": 0,
+      "check_output_tail": "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 4 tests\n....\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n",
+      "settings": {
+        "arm": "b",
+        "label": "b",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 524288,
+        "budget_tokens": 524288,
+        "budget_pct": 100,
+        "max_steps": 16,
+        "timeout_s": 900,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": 30000,
+        "compaction_pct": 80,
+        "system_text_chars": 315
+      },
+      "damage": null
+    },
+    {
+      "task": "rs-fix-failing-test",
+      "arm": "a",
+      "label": "a@100",
+      "budget_pct": 100,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 12,
+      "tokens": {
+        "input": 1838,
+        "cached_read": 24156,
+        "cache_write": 962,
+        "output": 3332,
+        "reasoning": 0
+      },
+      "billed_usd": 0.0014745,
+      "wall_ms": 86258,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 44,
+            "cached_read": 1342,
+            "cache_write": 0,
+            "output": 552,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 57,
+            "cached_read": 1899,
+            "cache_write": 0,
+            "output": 298,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 56,
+            "cached_read": 2253,
+            "cache_write": 0,
+            "output": 416,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 408,
+            "cached_read": 2724,
+            "cache_write": 0,
+            "output": 537,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 272,
+            "cached_read": 3645,
+            "cache_write": 0,
+            "output": 507,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 4423,
+            "cache_write": 0,
+            "output": 471,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 528,
+            "cached_read": 593,
+            "cache_write": 528,
+            "output": 152,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00051699,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 49,
+            "cached_read": 1240,
+            "cache_write": 49,
+            "output": 68,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00014819999999999997,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 87,
+            "cached_read": 1294,
+            "cache_write": 87,
+            "output": 130,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00024702,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 70,
+            "cached_read": 1455,
+            "cache_write": 70,
+            "output": 102,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00020805,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 65,
+            "cached_read": 1617,
+            "cache_write": 65,
+            "output": 36,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00013070999999999997,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 163,
+            "cached_read": 1671,
+            "cache_write": 163,
+            "output": 63,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00022353,
+          "kind": "step"
+        }
+      ],
+      "tool_calls": 11,
+      "tool_errors": 4,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 1,
+      "check_exit_code": 0,
+      "check_output_tail": "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 4 tests\n....\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n",
+      "settings": {
+        "arm": "a",
+        "label": "a@100",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 524288,
+        "budget_tokens": 524288,
+        "budget_pct": 100,
+        "max_steps": 16,
+        "timeout_s": 900,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": null,
+        "compaction_pct": null,
+        "system_text_chars": 315
+      },
+      "damage": null
+    },
+    {
+      "task": "rs-implement-function",
+      "arm": "b",
+      "label": "b",
+      "budget_pct": null,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 6,
+      "tokens": {
+        "input": 1361,
+        "cached_read": 5822,
+        "cache_write": 1361,
+        "output": 984,
+        "reasoning": 0
+      },
+      "billed_usd": 0.0021720599999999995,
+      "wall_ms": 27368,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 36,
+            "cached_read": 539,
+            "cache_write": 36,
+            "output": 38,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00008337000000000001,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 787,
+            "cached_read": 0,
+            "cache_write": 787,
+            "output": 19,
+            "reasoning": 0
+          },
+          "cost_usd": 0.000495,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 100,
+            "cached_read": 755,
+            "cache_write": 100,
+            "output": 509,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00069345,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 241,
+            "cached_read": 1132,
+            "cache_write": 241,
+            "output": 280,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00051456,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 135,
+            "cached_read": 1617,
+            "cache_write": 135,
+            "output": 32,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00016791,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 62,
+            "cached_read": 1779,
+            "cache_write": 62,
+            "output": 106,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00021777,
+          "kind": "step"
+        }
+      ],
+      "tool_calls": 7,
+      "tool_errors": 0,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 0,
+      "check_exit_code": 0,
+      "check_output_tail": "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 4 tests\n....\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n",
+      "settings": {
+        "arm": "b",
+        "label": "b",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 524288,
+        "budget_tokens": 524288,
+        "budget_pct": 100,
+        "max_steps": 16,
+        "timeout_s": 900,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": 30000,
+        "compaction_pct": 80,
+        "system_text_chars": 315
+      },
+      "damage": null
+    },
+    {
+      "task": "rs-implement-function",
+      "arm": "a",
+      "label": "a@100",
+      "budget_pct": 100,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 4,
+      "tokens": {
+        "input": 1737,
+        "cached_read": 4308,
+        "cache_write": 1409,
+        "output": 1584,
+        "reasoning": 0
+      },
+      "billed_usd": 0.0018211499999999997,
+      "wall_ms": 37671,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 328,
+            "cached_read": 1343,
+            "cache_write": 0,
+            "output": 845,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 956,
+            "cached_read": 0,
+            "cache_write": 956,
+            "output": 581,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0012707999999999999,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 395,
+            "cached_read": 1240,
+            "cache_write": 395,
+            "output": 112,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00040859999999999996,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 58,
+            "cached_read": 1725,
+            "cache_write": 58,
+            "output": 46,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00014175,
+          "kind": "step"
+        }
+      ],
+      "tool_calls": 4,
+      "tool_errors": 2,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 1,
+      "check_exit_code": 0,
+      "check_output_tail": "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 4 tests\n....\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n",
+      "settings": {
+        "arm": "a",
+        "label": "a@100",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 524288,
+        "budget_tokens": 524288,
+        "budget_pct": 100,
+        "max_steps": 16,
+        "timeout_s": 900,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": null,
+        "compaction_pct": null,
+        "system_text_chars": 315
+      },
+      "damage": null
+    }
+  ]
+}

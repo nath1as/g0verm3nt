@@ -383,8 +383,11 @@ struct RouteTables {
 /// one. The ledger is not part of the tables and survives every swap.
 pub struct ModelRouter {
     transport: Arc<dyn HttpTransport>,
-    tables: RwLock<RouteTables>,
+    tables: Arc<RwLock<RouteTables>>,
     ledger: Arc<Mutex<CostLedger>>,
+    /// The configured spend guard applies to the whole process, including independent conversations.
+    root_ledger: Arc<Mutex<CostLedger>>,
+    thread_spend: Arc<Mutex<f64>>,
     observer: RwLock<Option<Arc<dyn CallObserver>>>,
 }
 
@@ -407,9 +410,36 @@ impl ModelRouter {
     ) -> Self {
         Self {
             transport,
-            tables: RwLock::new(RouteTables::default()),
+            tables: Arc::new(RwLock::new(RouteTables::default())),
+            root_ledger: Arc::clone(&ledger),
+            thread_spend: Arc::new(Mutex::new(0.0)),
             ledger,
             observer: RwLock::new(None),
+        }
+    }
+
+    /// Share the current provider configuration and slot pools, with separate conversation usage.
+    pub fn for_conversation(&self) -> Self {
+        let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner()).with_fresh_usage();
+        Self {
+            transport: Arc::clone(&self.transport),
+            tables: Arc::clone(&self.tables),
+            root_ledger: Arc::clone(&self.root_ledger),
+            thread_spend: Arc::clone(&self.thread_spend),
+            ledger: Arc::new(Mutex::new(ledger)),
+            observer: RwLock::new(None),
+        }
+    }
+
+    pub fn exceeds_usd_budget(&self, limit: f64) -> bool {
+        let spent = *self.thread_spend.lock().unwrap_or_else(|e| e.into_inner());
+        self.root_ledger.lock().unwrap_or_else(|e| e.into_inner()).exceeds_usd_budget(limit - spent)
+    }
+
+    fn record_usage(&self, model: &ModelId, usage: UsageReport) {
+        let cost = self.ledger.lock().unwrap_or_else(|e| e.into_inner()).record(model, usage);
+        if !Arc::ptr_eq(&self.ledger, &self.root_ledger) {
+            *self.thread_spend.lock().unwrap_or_else(|e| e.into_inner()) += cost;
         }
     }
 
@@ -435,9 +465,7 @@ impl ModelRouter {
     pub fn register_endpoint(&mut self, profile: EndpointProfile) {
         let slot_pool = Arc::new(LocalSlotPool::new(profile.id.clone(), profile.slot_policy));
         let id = profile.id.clone();
-        self.tables
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
+        self.write_tables()
             .endpoints
             .insert(id, RegisteredEndpoint { profile, slot_pool });
     }
@@ -455,9 +483,7 @@ impl ModelRouter {
         endpoint_id: impl Into<String>,
         model: ModelId,
     ) {
-        self.tables
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
+        self.write_tables()
             .aliases
             .insert(
                 alias.into(),
@@ -594,7 +620,7 @@ impl ModelRouter {
         est_prompt_tokens: usize,
     ) {
         if let (CallOutcome::Ok, Some(usage)) = (outcome, usage) {
-            self.ledger.lock().unwrap_or_else(|e| e.into_inner()).record(model, usage);
+            self.record_usage(model, usage);
         }
         let observer = self.observer.read().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(observer) = observer else {
@@ -756,10 +782,7 @@ impl ModelRouter {
                 return Err(err);
             }
         };
-        {
-            let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-            ledger.record(&target_model, response.usage);
-        }
+        self.record_usage(&target_model, response.usage);
         notify(CallOutcome::Ok, Some(response.usage));
 
         Ok(response)
@@ -924,6 +947,24 @@ mod tests {
         assert!(router.resolve_alias("default").is_err());
         assert!(router.endpoint("synthetic").is_none());
         assert_eq!(router.ledger().lock().unwrap().call_count(), 2);
+    }
+
+    #[test]
+    fn conversations_share_provider_updates_and_spending_guard_with_independent_usage() {
+        let mut router = ModelRouter::new(Arc::new(MockTransport::new()));
+        router.register_endpoint(synthetic_profile("k-00000000"));
+        let worker = router.for_conversation();
+        let model = ModelId::new(ProviderId::Synthetic, "synthetic-model");
+        router.register_alias("shared", "synthetic", model.clone());
+        assert_eq!(worker.resolve_alias("shared").unwrap().1, model);
+        assert!(Arc::ptr_eq(&router.slot_pool("synthetic").unwrap(), &worker.slot_pool("synthetic").unwrap()));
+        worker.record_usage(&model, UsageReport { input_tokens: 100_000, ..Default::default() });
+        assert!(router.exceeds_usd_budget(0.0));
+        assert!(worker.exceeds_usd_budget(0.0));
+        assert_eq!(worker.ledger().lock().unwrap().call_count(), 1);
+        assert_eq!(router.ledger().lock().unwrap().call_count(), 0);
+        router.remove_provider("synthetic");
+        assert!(worker.resolve_alias("shared").is_err());
     }
 
     #[derive(Default)]

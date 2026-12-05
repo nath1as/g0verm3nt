@@ -149,6 +149,10 @@ impl Theme {
         Style::new().add_modifier(Modifier::DIM)
     }
 
+    pub fn connector(&self) -> Style {
+        self.fg(Color::Gray).remove_modifier(Modifier::DIM)
+    }
+
     pub fn italic(&self) -> Style {
         Style::new().add_modifier(Modifier::ITALIC)
     }
@@ -159,7 +163,7 @@ impl Theme {
     }
 
     pub fn running(&self) -> Style {
-        self.fg(Color::Yellow)
+        self.fg(Color::Green)
     }
 
     pub fn ok(&self) -> Style {

@@ -1,10 +1,8 @@
- > run the tests and fix what fails
-
- ✻ Thought
-
- ● fs_read(Cargo.toml)
-   ⎿ 34 lines
- ⠋ bash(cargo test)
+╭─ Prompt ─────────────────────────────────────────────────────────────────────────────────────────╮
+│> run the tests and fix what fails                                                                │
+├──────────────────────────────────────────────────────────────────────────────────────────────────╯
+│
+╰──✻ Model notes
 
 
 
@@ -21,10 +19,12 @@
 
 
 
- ⠋ Running bash… 12s · ↑ 1.9k ↓ 70
+ ⠋ Running tests · cargo test 12s · ↑ 1.9k ↓ 70
  ⧗ queued: then update the changelog
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ > and                                                                                            │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
- INSERT   syn:small:text  ~/Code/proj                                  63% cached  $0.0011  ● local
+ ⠋ Running tests · cargo test
+ Total tokens  10k in · 250 out · $0.0011 metered · 63% cached
+ INSERT   syn:small:text  ~/Code/proj                                                       ● local
  ? shortcuts · / commands · esc normal mode

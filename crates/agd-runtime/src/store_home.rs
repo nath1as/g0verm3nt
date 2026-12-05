@@ -105,19 +105,23 @@ pub struct StateFile {
     pub path: PathBuf,
 }
 
+pub(crate) const WORKER_HISTORY_FILE: &str = "recent-workers.json";
+
 /// The state files of a daemon whose state directory is `store_dir` (and vault at `vault_path`).
 pub fn state_files(store_dir: &Path, vault_path: &Path) -> Vec<StateFile> {
     vec![
         StateFile { name: "vault.json", path: vault_path.to_path_buf() },
         StateFile { name: "model.json", path: crate::model_state::model_state_path(vault_path) },
         StateFile { name: "pricing.json", path: crate::prices::prices_path(vault_path) },
+        StateFile { name: crate::threads::CATALOG_FILE, path: store_dir.join(crate::threads::CATALOG_FILE) },
+        StateFile { name: WORKER_HISTORY_FILE, path: store_dir.join(WORKER_HISTORY_FILE) },
         StateFile { name: "mcp_pins.json", path: store_dir.join("mcp_pins.json") },
         StateFile { name: "eval/latest.json", path: store_dir.join("eval").join("latest.json") },
     ]
 }
 
 /// Writes `bytes` to `path` atomically with mode `0600`.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

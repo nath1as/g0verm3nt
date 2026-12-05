@@ -25,7 +25,7 @@ use agd_core::apperception::{
 };
 use agd_core::redact::SecretRedactor;
 use agd_core::resolve::{PromptPlan, RebaseTrigger, SystemBlock};
-use agd_core::schema::{ContentBlock, MessageRole, TaintLevel, TurnOutcome};
+use agd_core::schema::{ContentBlock, MessageRole, ProviderId, TaintLevel, TurnOutcome};
 use agd_core::wire::WireMessage;
 use agd_providers::router::{CallOutcome, CallerRole, ModelRouter};
 use agd_providers::types::{GenerateOptions, HttpTransport};
@@ -130,10 +130,14 @@ impl Responder for RouterModelResponder<'_> {
                 bp2_active: false,
                 bp3_message_index: None,
             };
+            let is_local = self
+                .router
+                .resolve_alias(self.alias)
+                .is_ok_and(|(_, model)| model.provider == ProviderId::Local);
             let opts = GenerateOptions {
                 max_output_tokens: 64,
                 temperature: Some(0.0),
-                reasoning_effort: Some("low".to_string()),
+                reasoning_effort: Some(if is_local { "none" } else { "low" }.to_string()),
                 timeout_ms: 15_000,
                 ..GenerateOptions::default()
             };

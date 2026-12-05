@@ -199,6 +199,7 @@ impl PlainLoop {
     pub async fn run(&mut self, user_prompt: &str) -> PlainRun {
         self.seq += 1;
         self.exchanges.push(StreamExchange {
+            node: None,
             seq: self.seq,
             source: InputSource::InteractiveUser,
             user_text: user_prompt.to_string(),

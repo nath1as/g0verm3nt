@@ -165,6 +165,7 @@ pub enum Act {
     // NORMAL (the rest is `Vim`)
     ClearView,
     ToggleFold,
+    ToggleBranch,
     Help,
     Escape,
     // command line
@@ -472,6 +473,7 @@ pub static KEYMAP: &[Binding] = &[
         Vim,
     ),
     b(Normal, &[code(C::Tab)], "Tab", "", ToggleFold),
+    b(Normal, &[k(' ')], "Space", "expand or collapse the selected thread, response or task", ToggleBranch),
     sq(
         Normal,
         &[k('z'), k('o')],
@@ -524,7 +526,7 @@ pub static KEYMAP: &[Binding] = &[
             code(C::Right),
         ],
         "h j k l, arrows",
-        "left, down, up, right; the transcript moves by displayed row (5j)",
+        "move the cursor. In the Normal transcript j/k select nodes (5j). Arrows and gj/gk move by row",
         Vim,
     ),
     b(

@@ -11,6 +11,7 @@
 
 pub mod anthropic;
 pub mod catalogue;
+pub mod codex;
 pub mod chat_completions;
 pub mod gemini;
 pub mod openai_responses;

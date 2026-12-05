@@ -10,7 +10,7 @@
   │ SAVINGS  est. vs an append-only harness with caching                                         │
   │   cost              est. 28% more than an append-only harness ($0.0230 vs $0.0180)           │
   │   cost vs uncached  est. the same ($0.0230 vs $0.0230)                                       │
-  │ based on 12 calls; fewer than 50, treat as indicative                                        │
+  │ based on 12 calls; fewer than 50 replayed parent calls, treat as indicative                  │
   │   assumptions: same steps and outputs · raw tool output capped at 30k chars · compaction at  │
   │   80%                                                                                        │
   │                                                                                              │
@@ -24,7 +24,7 @@
   │ LATENCY                                        VERIFIED                                      │
   │   first token  0.9s median · 2.4s p95            none yet: run agd eval                      │
   │   turn         14s median · 51s p95                                                          │
-  │                                                                                              │
-  │ note: price unknown for syn:small:text, cost uses the default rate                           │
   ╰ w window · r refresh · y copy json · j/k scroll · q close ───────────────────────────────────╯
+ Total tokens  10k in · 250 out · $0.0011 metered · 63% cached
+ INSERT   syn:small:text  ~/Code/proj                                                       ● local
  ? shortcuts · / commands · esc normal mode

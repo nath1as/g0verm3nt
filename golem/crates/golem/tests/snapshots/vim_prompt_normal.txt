@@ -1,31 +1,31 @@
- > fix the failing test in parser
-
- ✻ Thought for 4s
-
- ● I'll read the parser, then run the tests.
-
- ● fs_read(src/parser.rs)
-   ⎿ 212 lines
- ● bash(cargo test parser)
-   ⎿ exit 101 · 1 passed; 2 failed
-
- ● The test fails because parse_span drops the last token.
-
-   │ rust
-   │ let end = tokens.len() - 1;
-   │ Span::new(start, tokens[end].pos)
-
-   Two changes fix it:
-
-   • use tokens.len() as the exclusive bound
-   • add a regression test for a one-token input
-
- ─ 1.9k in · 70 out · 63% cached · 7.9s ──────────────────────────────────────────────────
-
+│> fix the failing test in parser                                                                  │
+├──────────────────────────────────────────────────────────────────────────────────────────────────╯
+│
+├──✻ Model notes · 4s
+│
+├─┬─ Golem ────────────────────────────────────────────────────────────────────────────────────────╮
+│ │● I'll read the parser, then run the tests.                                                     │
+│ ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+│
+├─┬─ Golem ────────────────────────────────────────────────────────────────────────────────────────╮
+│ │● The test fails because parse_span drops the last token.                                       │
+│ │                                                                                                │
+│ │  │ rust                                                                                        │
+│ │  │ let end = tokens.len() - 1;                                                                 │
+│ │  │ Span::new(start, tokens[end].pos)                                                           │
+│ │                                                                                                │
+│ │  Two changes fix it:                                                                           │
+│ │                                                                                                │
+│ │  • use tokens.len() as the exclusive bound                                                     │
+│ │  • add a regression test for a one-token input                                                 │
+│ ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+│
+╰─── 1.9k in · 70 out · 63% cached · 7.9s ─────────────────────────────────────────────────
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ > alpha beta gamma                                                                               │
 │   delta epsilon zeta                                                                             │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
- NORMAL   syn:small:text  ~/Code/proj                            63% cached  $0.0011  ● local  "a2y
+ Total tokens  10k in · 250 out · $0.0011 metered · 63% cached
+ NORMAL   syn:small:text  ~/Code/proj                                                 ● local  "a2y
  j/k move · w/b words · v visual · y yank · / search · : command · i insert · g? help
---- cursor: column 10, row 25
+--- cursor: column 10, row 24

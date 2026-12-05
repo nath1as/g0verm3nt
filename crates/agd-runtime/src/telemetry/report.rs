@@ -18,7 +18,7 @@ use agd_proto::{
 };
 
 use super::agg::{
-    Agg, CallRecord, DecisionAskRecord, DecisionOutcomeRecord, ToolRecord, TurnRecord,
+    Agg, CallRecord, DecisionAskRecord, DecisionOutcomeRecord, ROLE_SUBAGENT, RoleAgg, ToolRecord, TurnRecord,
 };
 use super::baseline;
 use super::store::{MS_PER_DAY, MS_PER_HOUR, hour_day_prefix, hour_start_of_key};
@@ -146,6 +146,29 @@ impl Telemetry {
                 }
             }
         }
+        // Reconstruct pre-upgrade role totals only when every call of that role is retained.
+        let missing: Vec<_> = [ROLE_SUBAGENT, "decider", "side_call"].into_iter()
+            .filter(|role| agg.by_role.get(*role).is_some_and(|r| r.calls_with_token_breakdown < r.calls))
+            .collect();
+        if !missing.is_empty() {
+            let mut raw = std::collections::BTreeMap::<String, RoleAgg>::new();
+            for (_, c) in self.scan_json::<CallRecord>("raw/call/", RAW_TAIL_LIMIT, true) {
+                if agg.first_ms.is_some_and(|start| start <= c.ts_ms)
+                    && agg.last_ms.is_some_and(|end| c.ts_ms <= end)
+                    && missing.contains(&c.role.as_str())
+                {
+                    let r = raw.entry(c.role.clone()).or_default();
+                    r.calls += 1;
+                    r.prompt_tokens += c.prompt_tokens();
+                }
+            }
+            for (role, recovered) in raw {
+                if let Some(r) = agg.by_role.get_mut(&role) && r.calls == recovered.calls {
+                    r.prompt_tokens = recovered.prompt_tokens;
+                    r.calls_with_token_breakdown = recovered.calls;
+                }
+            }
+        }
         agg
     }
 
@@ -250,15 +273,27 @@ impl Telemetry {
             },
         };
 
-        // Savings: the mind's calls that the baseline priced, on both sides.
+        let empty = RoleAgg::default();
+        let workers = a.by_role.get(ROLE_SUBAGENT).unwrap_or(&empty);
+        let routing = a.by_role.get("decider").unwrap_or(&empty);
+        let side = a.by_role.get("side_call").unwrap_or(&empty);
+        if workers.calls > 0 && workers.calls == workers.calls_with_token_breakdown {
+            notes.push(format!(
+                "{} subagent call(s) used {} reported prompt tokens across this window",
+                workers.calls, workers.prompt_tokens
+            ));
+        }
+        let included_calls = a.baseline_calls + workers.calls + routing.calls + side.calls;
+        let actual_cost_usd =
+            a.paired_billed_usd + workers.billed_usd + routing.billed_usd + side.billed_usd;
         let mut savings = SavingsSection {
             assumptions: baseline::assumptions(),
-            calls: a.mind_calls,
+            calls: included_calls,
             turns: a.turns,
-            small_sample: a.mind_calls < MIN_CONFIDENT_CALLS,
+            small_sample: a.baseline_calls < MIN_CONFIDENT_CALLS,
             actual_mind_usd: a.mind_billed_usd,
-            excluded_calls: a.calls - a.mind_calls,
-            excluded_usd: a.billed_usd - a.mind_billed_usd,
+            excluded_calls: a.calls - included_calls,
+            excluded_usd: (a.billed_usd - actual_cost_usd).max(0.0),
             ..SavingsSection::default()
         };
         if a.baseline_calls > 0 {
@@ -280,46 +315,38 @@ impl Telemetry {
                     unit: unit.to_string(),
                 })
             };
-            // The mind's own routing (decider) and side calls are overhead an ordinary harness
-            // does not have: they count against the actual side. Subagent and headless calls
-            // are left out of both sides.
-            let overhead_usd: f64 = ["decider", "side_call"]
-                .iter()
-                .filter_map(|role| a.by_role.get(*role))
-                .map(|r| r.billed_usd)
-                .sum();
-            let actual_cost_usd = a.paired_billed_usd + overhead_usd;
-            if overhead_usd > 0.0 {
-                notes.push(format!(
-                    "savings count ${overhead_usd:.4} of the mind's routing and side calls against it"
-                ));
-            }
+            // The replay models the parent's context. Hold delegated work at its actual
+            // usage on both sides, and charge Golem for its own routing and side calls.
             savings.figures.extend(fig(
                 "cost",
                 actual_cost_usd,
-                a.baseline_cached_usd,
+                a.baseline_cached_usd + workers.billed_usd,
                 "usd",
             ));
-            savings.figures.extend(fig(
-                "input_tokens",
-                a.paired_prompt_tokens as f64,
-                a.baseline_prompt_tokens as f64,
-                "tokens",
-            ));
+            if [workers, routing, side].iter().all(|r| r.calls == r.calls_with_token_breakdown) {
+                savings.figures.extend(fig(
+                    "input_tokens",
+                    (a.paired_prompt_tokens + workers.prompt_tokens + routing.prompt_tokens + side.prompt_tokens) as f64,
+                    (a.baseline_prompt_tokens + workers.prompt_tokens) as f64,
+                    "tokens",
+                ));
+            } else {
+                notes.push("input-token estimate unavailable because historical per-role usage is incomplete".into());
+            }
             savings.figures.extend(fig(
                 "cost_vs_uncached",
                 actual_cost_usd,
-                a.baseline_uncached_usd,
+                a.baseline_uncached_usd + workers.billed_usd,
                 "usd",
             ));
             if savings.small_sample {
                 notes.push(format!(
-                    "estimate based on {} call(s); fewer than {MIN_CONFIDENT_CALLS}, treat as indicative",
-                    a.mind_calls
+                    "estimate based on {} replayed parent call(s); fewer than {MIN_CONFIDENT_CALLS}, treat as indicative",
+                    a.baseline_calls
                 ));
             }
         } else {
-            notes.push("no calls of the mind in this window; no baseline estimate".to_string());
+            notes.push("no parent calls with a replay in this window; no baseline estimate".to_string());
         }
 
         let quality = QualitySection {

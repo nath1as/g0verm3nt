@@ -99,6 +99,10 @@ fn status() -> DaemonStatusSnapshot {
         total_usage: usage(),
         llm_calls: 7,
         active_workers: 2,
+        worker_activity: Vec::new(),
+        recent_workers: Vec::new(),
+        tasks: Vec::new(),
+        pending_questions: Vec::new(),
         pending_approvals: vec![approval()],
         queued_steers: 1,
         queued_follow_ups: 3,
@@ -136,7 +140,8 @@ fn golden_ipc_request() {
         ("ping", IpcRequest::Ping),
         (
             "submit_prompt",
-            IpcRequest::SubmitPrompt {
+            IpcRequest::SubmitPrompt { reply_to: None,
+                workspace: None,
                 source: "tui".into(),
                 mode: SubmitQueueMode::StartOrSteer,
                 message: "do it".into(),
@@ -145,7 +150,8 @@ fn golden_ipc_request() {
         ),
         (
             "submit_prompt_follow_up",
-            IpcRequest::SubmitPrompt {
+            IpcRequest::SubmitPrompt { reply_to: None,
+                workspace: None,
                 source: "cli".into(),
                 mode: SubmitQueueMode::FollowUp,
                 message: "later".into(),
@@ -154,7 +160,8 @@ fn golden_ipc_request() {
         ),
         (
             "submit_prompt_steer",
-            IpcRequest::SubmitPrompt {
+            IpcRequest::SubmitPrompt { reply_to: None,
+                workspace: None,
                 source: "cli".into(),
                 mode: SubmitQueueMode::Steer,
                 message: "now".into(),
@@ -663,7 +670,7 @@ fn golden_turn_event_kind() {
         ("reasoning_delta", TurnEventKind::ReasoningDelta { text: "hmm".into() }),
         (
             "tool_call_started",
-            TurnEventKind::ToolCallStarted { tool_call_id: "tc1".into(), tool_name: "bash".into(), args_preview: None },
+            TurnEventKind::ToolCallStarted { follows_response: false, tool_call_id: "tc1".into(), tool_name: "bash".into(), args_preview: None },
         ),
         (
             "tool_call_finished",
@@ -672,6 +679,7 @@ fn golden_turn_event_kind() {
         (
             "tool_call_started_preview",
             TurnEventKind::ToolCallStarted {
+                follows_response: false,
                 tool_call_id: "tc1".into(),
                 tool_name: "bash".into(),
                 args_preview: Some("{\"command\":\"ls\"}".into()),
@@ -715,7 +723,7 @@ fn golden_turn_event_kind() {
         ),
         (
             "user_message",
-            TurnEventKind::UserMessage {
+            TurnEventKind::UserMessage { node_id: None, reply_to: None,
                 text: "hello".into(),
                 source: "cron".into(),
                 queue_mode: SubmitQueueMode::FollowUp,
@@ -951,18 +959,19 @@ fn golden_transcript_items() {
     let mut cases: Vec<(String, TranscriptItem)> = vec![
         (
             "user".into(),
-            TranscriptItem::User {
+            TranscriptItem::User { node_id: None, reply_to: None,
                 text: "hello".into(),
                 source: "cron".into(),
                 queue_mode: SubmitQueueMode::StartOrSteer,
                 ts_ms: 1_700_000_000_000,
             },
         ),
-        ("assistant".into(), TranscriptItem::Assistant { text: "hi there".into() }),
+        ("assistant".into(), TranscriptItem::Assistant { node: None, text: "hi there".into() }),
         ("reasoning".into(), TranscriptItem::Reasoning { text: "hmm".into(), duration_ms: 4000 }),
         (
             "tool_running".into(),
             TranscriptItem::Tool {
+                follows_response: false,
                 tool_call_id: "tc1".into(),
                 name: "bash".into(),
                 args_preview: Some("{\"command\":\"ls\"}".into()),
@@ -973,6 +982,7 @@ fn golden_transcript_items() {
         (
             "tool_ok".into(),
             TranscriptItem::Tool {
+                follows_response: false,
                 tool_call_id: "tc1".into(),
                 name: "bash".into(),
                 args_preview: None,
@@ -983,6 +993,7 @@ fn golden_transcript_items() {
         (
             "tool_error".into(),
             TranscriptItem::Tool {
+                follows_response: false,
                 tool_call_id: "tc2".into(),
                 name: "bash".into(),
                 args_preview: None,
@@ -1021,13 +1032,13 @@ fn golden_stream_snapshot_with_transcript() {
         status: status(),
         latest_event_id: Some(12),
         transcript: vec![
-            TranscriptItem::User {
+            TranscriptItem::User { node_id: None, reply_to: None,
                 text: "hi".into(),
                 source: "user".into(),
                 queue_mode: SubmitQueueMode::StartOrSteer,
                 ts_ms: 1,
             },
-            TranscriptItem::Assistant { text: "yo".into() },
+            TranscriptItem::Assistant { node: None, text: "yo".into() },
         ],
         partial_text: Some("part".into()),
         partial_reasoning: Some("thinking".into()),

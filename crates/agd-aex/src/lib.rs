@@ -1251,6 +1251,21 @@ impl AexBackend {
         limit: usize,
         newest: bool,
     ) -> Result<Vec<(String, Vec<u8>)>> {
+        let region = if prefix.is_empty() {
+            Region::full()
+        } else {
+            Region::prefix(prefix.as_bytes())
+        };
+        self.aux_read(which, region, limit, newest)
+    }
+
+    fn aux_read(
+        &self,
+        which: AuxHistory,
+        region: Region,
+        limit: usize,
+        newest: bool,
+    ) -> Result<Vec<(String, Vec<u8>)>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -1264,11 +1279,6 @@ impl AexBackend {
         if len == 0 {
             return Ok(Vec::new());
         }
-        let region = if prefix.is_empty() {
-            Region::full()
-        } else {
-            Region::prefix(prefix.as_bytes())
-        };
         let Some(cut) = Cut::single(PropSet::only(&[which.prop()]), region) else {
             return Ok(Vec::new());
         };
@@ -1576,6 +1586,16 @@ impl AexBackend {
     /// be acknowledged.
     pub fn state_put(&self, name: &str, bytes: &[u8]) -> Result<()> {
         self.aux_put(AuxHistory::State, &[(format!("state/{name}"), bytes.to_vec())])
+    }
+
+    /// One daemon-owned state value, without loading unrelated state such as the vault.
+    pub fn state_get(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        let key = format!("state/{name}");
+        Ok(self
+            .aux_read(AuxHistory::State, Region::point(key.as_bytes()), 1, false)?
+            .into_iter()
+            .next()
+            .map(|(_, value)| value))
     }
 
     /// The state files stored by [`Self::state_put`], by name.

@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "aex"
-version = "0.1.0"
+version = "0.13.0"
 dependencies = [
  "aex-core",
  "aex-trace",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "aex-core"
-version = "0.1.0"
+version = "0.13.0"
 dependencies = [
  "blake3",
  "smallvec",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "aex-home-s3"
-version = "0.1.0"
+version = "0.13.0"
 dependencies = [
  "aex-core",
  "aex-trace",
@@ -41,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "aex-trace"
-version = "0.1.0"
+version = "0.13.0"
 dependencies = [
  "aex-core",
  "memmap2",
@@ -147,6 +147,7 @@ dependencies = [
  "futures",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]

@@ -4,6 +4,8 @@
 //! [`draw`] takes `&mut App` only to update what drawing learns (the geometry scrolling keys
 //! use, the wrap caches, the scroll position); it decides nothing about the app's behaviour.
 
+mod connections;
+
 use agd_proto::{TaintLevel, ToolStatus, TranscriptItem};
 use ratatui::Frame;
 use ratatui::Terminal;
@@ -196,6 +198,47 @@ fn taint_word(t: TaintLevel) -> &'static str {
 
 // ---------------------------------------------------------------------------- status line
 
+/// The daemon ledger includes worker calls and survives a frontend refresh.
+fn usage_line(app: &App, width: usize, theme: &Theme) -> Line<'static> {
+    let (label, scope) = if app.thread_overview() {
+        ("Tokens across threads", "All")
+    } else if app.thread_id.is_some() {
+        ("Thread tokens", "Thread")
+    } else {
+        ("Total tokens", "Total")
+    };
+    let Some(usage) = app.ambient.total_usage else {
+        return Line::styled(format!(" {label} pending"), theme.dim());
+    };
+    let input = compact_tokens(usage.total_prompt_tokens());
+    let output = compact_tokens(usage.output_tokens);
+    let mut meter = format!(" {label}  {input} in · {output} out");
+    if text_width(&meter) > width {
+        meter = if app.has_capability(agd_proto::CAPABILITY_THREADS) {
+            format!(" {scope} · {} tok", compact_tokens(usage.total_tokens()))
+        } else {
+            format!(" {} tok", compact_tokens(usage.total_tokens()))
+        };
+    }
+    if app.ambient.billed_usd > 0.0 {
+        let amount = crate::agatho::fmt_usd(app.ambient.billed_usd);
+        let price = format!(" · {amount}");
+        if text_width(&meter) + text_width(&price) <= width {
+            meter.push_str(&price);
+            if text_width(&meter) + " metered".len() <= width {
+                meter.push_str(" metered");
+            }
+        }
+    }
+    if usage.total_prompt_tokens() > 0 {
+        let cache = format!(" · {:.0}% cached", app.ambient.kv_pct);
+        if text_width(&meter) + text_width(&cache) <= width {
+            meter.push_str(&cache);
+        }
+    }
+    Line::styled(meter.replace('·', theme.glyphs.sep), theme.dim())
+}
+
 struct Seg {
     spans: Vec<Span<'static>>,
     /// Higher is dropped first when the line is too narrow.
@@ -239,6 +282,16 @@ fn status_line(app: &App, width: usize, theme: &Theme) -> Line<'static> {
             });
         }
     }
+    if let Some(id) = app.thread_id.as_deref() {
+        let title = app.threads.iter().find(|thread| thread.id == id).map(|thread| thread.title.as_str())
+            .or_else(|| app.transcript.entries.iter().find_map(|entry| match &entry.item {
+                Item::Daemon(TranscriptItem::User { text, .. }) => Some(text.as_str()),
+                _ => None,
+            })).unwrap_or("New conversation");
+        let title = items::scrub(title).replace('\n', " ");
+        let title = items::truncate(&title, (width / 3).clamp(8, 48), theme.glyphs.ellipsis);
+        left.push(Seg { spans: vec![Span::styled(format!("Thread · {title}"), theme.accent())], drop_rank: 0 });
+    }
     left.push(Seg {
         spans: vec![Span::raw(
             app.ambient
@@ -276,21 +329,6 @@ fn status_line(app: &App, width: usize, theme: &Theme) -> Line<'static> {
         });
     }
     let mut right: Vec<Seg> = Vec::new();
-    if app.ambient.kv_pct > 0.0 {
-        right.push(Seg {
-            spans: vec![Span::styled(
-                format!("{:.0}% cached", app.ambient.kv_pct),
-                dim,
-            )],
-            drop_rank: 5,
-        });
-    }
-    if app.ambient.billed_usd > 0.0 {
-        right.push(Seg {
-            spans: vec![Span::styled(format!("${:.4}", app.ambient.billed_usd), dim)],
-            drop_rank: 2,
-        });
-    }
     let g = &theme.glyphs;
     let conn = if app.reconnecting {
         Span::styled(
@@ -409,12 +447,20 @@ fn hint_text(app: &App) -> String {
         ]
         .join(sep);
     }
+    if app.selected_run.is_some() {
+        return "j/k select worker · enter inspect · esc return".into();
+    }
+    if app.thread_overview() && app.mode == Mode::Normal && app.focus == Focus::Transcript {
+        return "j/k nodes · Enter read · i reply · a new thread".into();
+    }
     match app.mode {
         Mode::Insert => {
             if !app.approvals.is_empty() {
                 "approval needed · esc then y / n".to_string()
             } else if app.menu_open() {
                 ["tab next", "enter select", "esc close menu"].join(sep)
+            } else if matches!(app.node_reply, crate::app::NodeReply::Editing | crate::app::NodeReply::FromOverview) {
+                "enter send · esc leave thread".into()
             } else {
                 ["? shortcuts", "/ commands", "esc normal mode"].join(sep)
             }
@@ -454,6 +500,10 @@ fn hint_text(app: &App) -> String {
             }
             if !app.approvals.is_empty() {
                 return "approval needed · ga".to_string();
+            }
+            if app.focus == Focus::Transcript && !app.transcript.entries.is_empty() && app.search.is_none() {
+                let insert = if app.has_capability(agd_proto::CAPABILITY_THREADS) { "i open thread" } else { "i type" };
+                return ["j/k nodes", "space fold", insert, "enter properties"].join(sep);
             }
             if let Some(s) = &app.search {
                 let c = s.cur.map_or(0, |c| c + 1);
@@ -718,28 +768,135 @@ pub(crate) fn pending_start_lines(
     gap: bool,
 ) -> Vec<Line<'static>> {
     let mut out = Vec::new();
+    let mut has_prompt = app
+        .transcript
+        .entries
+        .iter()
+        .any(|e| matches!(e.item, Item::Daemon(TranscriptItem::User { .. })));
     for p in app.pending.iter().filter(|p| p.kind == PendingKind::Start) {
         if gap || !out.is_empty() {
             out.push(Line::default());
         }
-        out.extend(user_lines(
-            &p.text,
-            "user",
-            agd_proto::SubmitQueueMode::StartOrSteer,
-            width,
-            theme,
-        ));
+        let mode = agd_proto::SubmitQueueMode::StartOrSteer;
+        if app.mode.shows_transcript_details() {
+            out.extend(user_lines(&p.text, "user", mode, width, theme));
+        } else {
+            let indent = if has_prompt {
+                2.min(width.saturating_sub(14))
+            } else {
+                0
+            };
+            let label = if has_prompt { "Reply" } else { "Prompt" };
+            let lines =
+                items::labeled_user_lines(&p.text, "user", mode, width - indent, theme, label);
+            out.extend(crate::transcript::indent_lines(lines, indent));
+        }
+        has_prompt = true;
     }
     out
 }
 
-fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> Option<(u16, u16)> {
+/// Keep the ledger and active work below the tabs, outside the scrolling conversation.
+fn draw_thread_status(f: &mut Frame, app: &App, area: Rect, theme: &Theme) -> Rect {
+    if area.height < 2 { return area; }
+    let width = area.width.saturating_sub(1);
+    let mut lines = vec![usage_line(app, width as usize, theme)];
+    if app.selected_run.is_none() {
+        let processes = crate::activity::running_processes(app);
+        let list_height = usize::from((area.height / 3).clamp(1, 3));
+        if processes.is_empty() && app.running {
+            let (activity, _) = crate::activity::current(app);
+            lines.push(Line::styled(format!(" {} {activity}", spinner_frame(app, theme)), theme.running()));
+        } else {
+            for (i, label) in processes.iter().enumerate().take(list_height) {
+                let suffix = if i + 1 == list_height && processes.len() > list_height {
+                    format!(" (+{} more)", processes.len() - list_height)
+                } else { String::new() };
+                let room = usize::from(width).saturating_sub(text_width(&suffix) + 3);
+                lines.push(Line::from(vec![
+                    Span::styled(format!(" {} ", spinner_frame(app, theme)), theme.running()),
+                    Span::styled(items::truncate(&items::scrub(label).replace('\n', " "), room, theme.glyphs.ellipsis), theme.running()),
+                    Span::styled(suffix, theme.dim())
+                ]));
+            }
+        }
+    }
+    let height = (lines.len() as u16).min(area.height.saturating_sub(1));
+    f.render_widget(Paragraph::new(lines), Rect::new(area.x + 1, area.y, width, height));
+    Rect::new(area.x, area.y + height, area.width, area.height - height)
+}
+
+/// Keep the current decision beside its pinned owner while the branch scrolls.
+fn draw_pinned_question(
+    f: &mut Frame,
+    app: &App,
+    slot: usize,
+    child: Option<&crate::transcript::ChildNode>,
+    header: Rect,
+    area: Rect,
+    theme: &Theme,
+) -> Rect {
+    if area.height < 2 {
+        return area;
+    }
+    let questions: Vec<_> = app.transcript.questions_for_node(slot, child).collect();
+    let selected = match &app.transcript.selected_child {
+        Some(crate::transcript::ChildNode::Question(id))
+            if app.transcript.selected == Some(slot) =>
+        {
+            questions.iter().position(|q| q.id == *id).unwrap_or(0)
+        }
+        _ => 0,
+    };
+    let Some(q) = questions.get(selected) else {
+        return area;
+    };
+    let indent = 2.min(area.width.saturating_sub(12));
+    let width = area.width - indent;
+    let text = items::scrub(&q.question);
+    let lines = wrap_plain(&text, usize::from(width.saturating_sub(2).max(1)));
+    let height = (lines.len() as u16)
+        .saturating_add(2)
+        .min((area.height / 3).max(3))
+        .min(area.height - 1);
+    let rect = Rect::new(area.x + indent, area.y, width, height);
+    if height >= 3 && width >= 12 {
+        let title = if questions.len() > 1 {
+            format!(" Question {}/{} ", selected + 1, questions.len())
+        } else {
+            " Pending question ".into()
+        };
+        let block = Block::bordered()
+            .border_set(theme.glyphs.border)
+            .border_style(theme.accent())
+            .title(title)
+            .title_bottom(" F2 answer ");
+        f.render_widget(
+            Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>()).block(block),
+            rect,
+        );
+    } else {
+        let text = items::truncate(
+            &text.replace('\n', " "),
+            usize::from(width.saturating_sub(3)),
+            theme.glyphs.ellipsis,
+        );
+        f.render_widget(
+            Paragraph::new(Span::styled(format!("? {text}"), theme.accent())),
+            rect,
+        );
+    }
+    connections::pinned_question(f, header, rect, theme);
+    Rect::new(area.x, area.y + height, area.width, area.height - height)
+}
+
+fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme, reply_source: &mut Option<(u16, u16)>) -> Option<(u16, u16)> {
     let width = area.width as usize;
     let view_h = area.height as usize;
     if width == 0 || view_h == 0 {
         return None;
     }
-    if app.transcript.is_empty() && app.pending.iter().all(|p| p.kind != PendingKind::Start) {
+    if app.node_focus.is_none() && app.transcript.is_empty() && app.pending.iter().all(|p| p.kind != PendingKind::Start) {
         let lines = welcome_lines(app, theme);
         app.geom.total = lines.len();
         app.geom.view_h = view_h;
@@ -753,22 +910,21 @@ fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> O
         f.render_widget(Paragraph::new(lines), area);
         return cursor;
     }
-    let layout = app.transcript.layout(width, theme);
+    let mut layout = app.transcript.focused_layout(width, theme, app.mode.shows_transcript_details(), app.node_focus.as_ref().filter(|_| !app.focus_main_prompt));
     let extra = pending_start_lines(app, width, theme, layout.total > 0);
     let total = layout.total + extra.len();
     // The bottom view: the last screenful, or the clear point while less than a screenful
     // follows it (a cleared terminal fills from the top).
-    let floor = app
-        .transcript
-        .clear_pos(&layout, width)
-        .unwrap_or(0)
-        .min(total);
+    let floor = if app.node_focus.is_none() { app.transcript.clear_pos(&layout, width).unwrap_or(0).min(total) } else { 0 };
     let max_top = total.saturating_sub(view_h).max(floor);
 
     // The cursor stays in view while the view is not following (a fold, a resize or output
     // above it may have moved it).
-    let crow = app.cursor_row(&layout, total);
-    if !app.follow {
+    layout.frame_rows.extend(extra.iter().enumerate().filter(|(_, l)| items::is_frame_cap(l)).map(|(i, _)| layout.total + i));
+    let text_layout = layout.clone().into_text_layout();
+    let cursor = app.cursor_row(&text_layout, layout.text_row(total));
+    let crow = layout.screen_row(cursor);
+    if !app.follow && app.focus == Focus::Transcript {
         let cur = app.top.min(max_top);
         if crow < cur || crow >= cur + view_h {
             app.top = (crow + 1).saturating_sub(view_h / 2).min(max_top);
@@ -799,10 +955,48 @@ fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> O
         .map(|s| s.query.clone())
         .filter(|q| !q.is_empty());
     let selected = if app.focus == Focus::Transcript {
-        app.transcript.selected
+        let slot = layout
+            .anchor_of(
+                crow,
+                0,
+                app.transcript.entries.len(),
+                app.transcript.dropped,
+            )
+            .slot;
+        Some(slot)
     } else {
         None
     };
+    let target = app.reply_target.as_ref().and_then(|id| app.transcript.resolve_node_ref(id));
+    let composing_reply = app.focus == Focus::Prompt && app.mode.is_typing() && !app.thread_overview();
+    let reply_context = composing_reply.then(|| {
+        target.clone().or_else(|| {
+            let slot = layout.runs.last()?.slot;
+            if slot == app.transcript.entries.len() {
+                // A streaming response already has full contrast.
+                return None;
+            }
+            layout.runs.iter().rev().find_map(|run| {
+                let entry = app.transcript.entries.get(run.slot)?;
+                matches!(entry.item, Item::Daemon(TranscriptItem::User { .. } | TranscriptItem::Assistant { .. }))
+                    .then_some((run.slot, None))
+            })
+        })
+    }).flatten();
+    // Keep two preceding conversation cards readable. Operational rows and extra
+    // lines inside a card do not count as separate conversation turns.
+    let reading_row = if composing_reply || app.follow { layout.total } else { crow };
+    let stale_before = (!app.thread_overview()).then(|| {
+        layout.runs.iter().rev()
+            .filter(|run| run.start <= reading_row)
+            .filter(|run| app.transcript.entries.get(run.slot).is_some_and(|entry| matches!(
+                entry.item, Item::Daemon(TranscriptItem::User { .. } | TranscriptItem::Assistant { .. })
+            )))
+            .nth(2)
+            .map(|run| run.start)
+    }).flatten();
+    let selected_child = layout.child_at(crow);
+    let active_prompt = (app.running && !app.thread_overview()).then(|| app.transcript.active_prompt()).flatten();
     let frame = spinner_frame(app, theme);
     let mut rows: Vec<Line<'static>> = Vec::with_capacity(view_h);
     let mut first_of: Option<usize> = None;
@@ -819,14 +1013,39 @@ fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> O
             {
                 line.spans[1] = Span::styled(format!("{frame} "), theme.running());
             }
-            if selected == Some(i) && !line.spans.is_empty() {
-                line.spans[0] = Span::styled(theme.glyphs.gutter, theme.accent());
+            let child = layout.child_at(top + rows.len());
+            let focused = selected == Some(i) && child == selected_child;
+            let active = child.map_or_else(|| app.transcript.entry_active(i, active_prompt), |node| app.transcript.child_active(i, node));
+            if !layout.show_details && active && !matches!(child, Some(crate::transcript::ChildNode::Question(_))) {
+                for span in &mut line.spans { span.style = span.style.patch(theme.running()); }
+            } else if !layout.show_details && !active && !focused
+                && stale_before.is_some_and(|cutoff| layout.starts[i] < cutoff)
+                && !reply_context.as_ref().is_some_and(|(slot, target)| *slot == i && target.as_ref() == child)
+            {
+                let muted = if theme.color { Style::new().fg(ratatui::style::Color::DarkGray) } else { theme.dim() };
+                for span in &mut line.spans { span.style = span.style.patch(muted); }
             }
             if let Some(q) = &query {
                 line = highlight_line(line, q, theme.highlight());
             }
         } else {
             first_of = None;
+            if !layout.show_details && app.running && layout.live_row(top + rows.len()) {
+                for span in &mut line.spans { span.style = span.style.patch(theme.running()); }
+            }
+        }
+        if selected.is_some()
+            && ((entry == selected && layout.child_at(top + rows.len()) == selected_child)
+                || (entry.is_none()
+                    && selected == Some(app.transcript.entries.len())
+                    && layout.live_row(top + rows.len())))
+        {
+            let selection = if theme.color {
+                Style::new().bg(ratatui::style::Color::DarkGray)
+            } else {
+                theme.bold()
+            };
+            line = line.patch_style(selection);
         }
         rows.push(line);
     }
@@ -846,13 +1065,31 @@ fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> O
     let _ = at;
     // VISUAL selection in the transcript: reverse the selected characters.
     if app.focus == Focus::Transcript && app.twin.win.in_visual() {
-        let (grid, layout) = app.transcript_grid();
-        if let Some(region) = app.twin_selection(&grid, &layout) {
+        let (grid, logical) = app.transcript_grid();
+        if let Some(region) = app.twin_selection(&grid, &logical) {
             for (i, line) in rows.iter_mut().enumerate() {
-                if let Some((from, to)) = cols_on_row(&grid, &region, top + i) {
+                if !items::is_frame_cap(line)
+                    && let Some((from, to)) = cols_on_row(&grid, &region, layout.text_row(top + i))
+                {
                     *line = highlight_cols(std::mem::take(line), from, to, theme.highlight());
                 }
             }
+        }
+    }
+    // Borders and padding are painted after Vim selection so copies contain only content.
+    for line in &mut rows {
+        if line
+            .spans
+            .first()
+            .is_some_and(|s| s.content.trim_start_matches(' ').starts_with(theme.glyphs.border.vertical_left))
+            && line.width() < width
+        {
+            line.spans
+                .push(Span::raw(" ".repeat(width - line.width() - 1)));
+            line.spans.push(Span::styled(
+                theme.glyphs.border.vertical_right,
+                theme.dim(),
+            ));
         }
     }
     // The cursor: a block on its character.
@@ -862,7 +1099,7 @@ fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> O
         && crow < top + view_h
         && let Some(line) = rows.get(crow - top)
     {
-        let col = app.twin.cur.col;
+        let col = layout.screen_col(app.twin.cur, app.transcript.dropped);
         let before: String = items::plain_text(line).chars().take(col).collect();
         let x = text_width(&before).min(width.saturating_sub(1));
         Some((area.x + x as u16, area.y + (crow - top) as u16))
@@ -870,6 +1107,17 @@ fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) -> O
         None
     };
     f.render_widget(Paragraph::new(rows), area);
+    let inline_target = target.filter(|node| Some(node) != app.node_focus.as_ref()).or_else(|| {
+        if app.thread_id.is_some() && app.node_focus.is_none() {
+            let root = app.transcript.entries.iter().position(|e| matches!(e.item, Item::Daemon(TranscriptItem::User { .. })))?;
+            Some((root, None))
+        } else { None }
+    });
+    if (!layout.show_details || inline_target.is_some())
+        && let Some(point) = connections::transcript(f, area, top, &layout, &app.transcript, inline_target, theme)
+    {
+        *reply_source = Some(point);
+    }
     cursor
 }
 
@@ -942,6 +1190,52 @@ fn overlay_content(
                 }
             }
             (" Help ".to_string(), lines)
+        }
+        Some(Overlay::Node(properties)) => {
+            let live = app.transcript.selected_properties();
+            let lines = live.as_ref().unwrap_or(&properties)
+                .iter()
+                .flat_map(|p| wrap_plain(&items::scrub(p), inner_w.max(1)))
+                .map(Line::from)
+                .collect();
+            (" Node properties ".into(), lines)
+        }
+        Some(Overlay::Worker) => {
+            let mut lines = Vec::new();
+            if let Some((_, worker)) = app.selected_worker() {
+                let mut field = |name: &str, value: &str| {
+                    if !lines.is_empty() {
+                        lines.push(Line::default());
+                    }
+                    lines.push(Line::from(Span::styled(name.to_string(), theme.bold())));
+                    for l in items::scrub(value).lines() {
+                        lines.extend(wrap_plain(l, inner_w.max(1)).into_iter().map(Line::from));
+                    }
+                };
+                field("Worker", &format!(
+                    "{} {} · step {} · {}",
+                    worker.role, crate::activity::worker_name(worker), worker.step, crate::activity::worker_phase(worker)
+                ));
+                field("Task", &worker.task);
+                field("Latest result", worker.latest_result.as_deref().unwrap_or("No result reported"));
+                let tokens = worker.usage.map_or_else(|| "No usage reported".into(), |u| {
+                    format!("{} input · {} output · {} cached input",
+                        u.total_prompt_tokens(), u.output_tokens, u.cached_input_tokens)
+                });
+                field("Tokens", &tokens);
+                field("Changed files", &if worker.changed_files.is_empty() {
+                    "No file edits reported".into()
+                } else {
+                    worker.changed_files.join("\n")
+                });
+                if !worker.progress.is_empty() {
+                    let steps = worker.progress.iter()
+                        .map(|p| format!("Step {} · {}", p.step, p.detail))
+                        .collect::<Vec<_>>().join("\n");
+                    field("Recent steps", &steps);
+                }
+            }
+            (" Worker details ".into(), lines)
         }
         Some(Overlay::Inspector(filter)) => {
             let mut lines = Vec::new();
@@ -1033,7 +1327,7 @@ fn draw_overlay(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         100
     };
     let w = area.width.saturating_sub(4).min(max_w);
-    let h = area.height.saturating_sub(2);
+    let h = area.height.saturating_sub(1);
     let rect = Rect::new(area.x + (area.width - w) / 2, area.y + 1, w, h);
     let inner_w = (w as usize).saturating_sub(4);
     let (title, lines) = overlay_content(app, inner_w, area.width as usize, theme);
@@ -1156,6 +1450,8 @@ fn draw_picker(f: &mut Frame, app: &App, area_above: Rect, theme: &Theme) -> Opt
     if max_total < 3 {
         return None;
     }
+    let thread_picker = matches!(picker.choices,
+        crate::commands::Choices::ThreadsWithQuestions | crate::commands::Choices::RunningThreads);
     let (lines, sel_line) = picker.layout();
     let items = picker.items.as_deref().unwrap_or(&[]);
     let content = lines.len().max(1).min(max_total - 2);
@@ -1218,10 +1514,10 @@ fn draw_picker(f: &mut Frame, app: &App, area_above: Rect, theme: &Theme) -> Opt
         let value_w = picker
             .visible()
             .iter()
-            .map(|i| text_width(&items[*i].value))
+            .map(|i| text_width(if thread_picker { &items[*i].description } else { &items[*i].value }))
             .max()
             .unwrap_or(0)
-            .min(width / 2)
+            .min(if thread_picker { width.saturating_sub(6) } else { width / 2 })
             + 2;
         // The right-hand column (price and context size) only where it fits next to the
         // longest value and description; otherwise it goes before any name is cut.
@@ -1257,10 +1553,16 @@ fn draw_picker(f: &mut Frame, app: &App, area_above: Rect, theme: &Theme) -> Opt
                         (false, _) => "   ",
                     };
                     let current = if c.current { theme.glyphs.bullet } else { " " };
-                    let value = items::scrub(&c.value);
-                    let value = format!("{value:<value_w$}");
+                    let label = if thread_picker { &c.description } else { &c.value };
+                    let value = items::scrub(label);
+                    let value = if thread_picker {
+                        items::truncate(&value, value_w, theme.glyphs.ellipsis)
+                    } else {
+                        format!("{value:<value_w$}")
+                    };
                     let (value_style, text) = match &c.disabled {
                         Some(reason) => (theme.dim(), items::scrub(reason)),
+                        None if thread_picker => (if selected { theme.accent().patch(theme.bold()) } else { Style::new() }, String::new()),
                         None if selected => (
                             theme.accent().patch(theme.bold()),
                             items::scrub(&c.description),
@@ -1301,6 +1603,39 @@ fn draw_picker(f: &mut Frame, app: &App, area_above: Rect, theme: &Theme) -> Opt
 
 // ---------------------------------------------------------------------------- the frame
 
+fn draw_tabs(f: &mut Frame, app: &App, area: Rect, theme: &Theme) {
+    use crate::commands::Choices;
+    let picker = app.picker.as_ref().map(|picker| picker.choices);
+    let tab = if app.selected_run.is_some() || picker == Some(Choices::RunningThreads) {
+        2
+    } else if matches!(picker, Some(Choices::PendingQuestions | Choices::ThreadsWithQuestions))
+        || (app.mode == Mode::Command && app.cmdline.text().starts_with("answer "))
+    {
+        1
+    } else {
+        0
+    };
+    let questions: usize = if app.thread_overview() {
+        app.threads.iter().map(|thread| thread.pending_question_count).sum()
+    } else {
+        app.ambient.pending_questions.len()
+    };
+    let workers = app.ambient.worker_activity.len();
+    let mut labels = ["Threads".to_owned(), "Questions".to_owned(), "Workers".to_owned()];
+    if area.width >= 42 {
+        if questions > 0 { labels[1].push_str(&format!(" {questions}")); }
+        if workers > 0 { labels[2].push_str(&format!(" {workers}")); }
+    } else if area.width < 37 {
+        labels = ["Threads".into(), "Ask".into(), "Work".into()];
+    }
+    let spans = labels.into_iter().enumerate().map(|(i, label)| {
+        let shortcut = if area.width >= 57 { format!("Alt+{}", i + 1) } else { (i + 1).to_string() };
+        let style = if i == tab { theme.accent().patch(theme.bold()).patch(theme.highlight()) } else { theme.dim() };
+        Span::styled(format!(" {shortcut} {label} "), style)
+    }).collect::<Vec<_>>();
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
 /// Draw the whole interface.
 pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = f.area();
@@ -1309,6 +1644,14 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme) {
     if area.width == 0 || area.height == 0 {
         return;
     }
+    let area = if app.has_capability(agd_proto::CAPABILITY_THREADS) && area.height >= 8 {
+        draw_tabs(f, app, Rect::new(area.x, area.y, area.width, 1), theme);
+        Rect::new(area.x, area.y + 1, area.width, area.height - 1)
+    } else {
+        area
+    };
+    let status_in_header = app.thread_id.is_some() && area.height >= 8;
+    let area = if status_in_header { draw_thread_status(f, app, area, theme) } else { area };
     let w = area.width as usize;
     let secret = app.secret.is_some();
 
@@ -1317,9 +1660,12 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme) {
     let msg_h = (msg_lines.len() as u16)
         .min(area.height.saturating_sub(1))
         .max(1);
+    let usage_h = u16::from(area.height >= 3 && !status_in_header);
+    let gutter = app.reply_gutter();
     let inner_w = w.saturating_sub(2);
     let iv = input_view(app, inner_w, theme);
-    let input_h = (iv.lines.len() as u16 + 2).min(area.height.saturating_sub(msg_h + 1).max(1));
+    let input_h = (iv.lines.len() as u16 + 2)
+        .min(area.height.saturating_sub(msg_h + 1 + usage_h).max(1));
 
     let queued: Vec<Line<'static>> = app
         .pending
@@ -1342,9 +1688,9 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme) {
             [Line::from(Span::styled(line, theme.dim()))]
         })
         .collect();
-    let fixed = msg_h + 1 + input_h;
+    let fixed = msg_h + 1 + usage_h + input_h;
     let avail = area.height.saturating_sub(fixed);
-    let activity_h = u16::from(app.running && avail >= 3);
+    let activity_h = u16::from(app.running && avail >= 3 && !status_in_header);
     let queued_h = (queued.len() as u16)
         .min(avail.saturating_sub(activity_h + 2))
         .min(4);
@@ -1358,21 +1704,89 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme) {
     });
     let abox_h = if abox_h < 4 { 0 } else { abox_h };
 
+    let answering = (app.mode == Mode::Command).then(|| app.cmdline.text().strip_prefix("answer ")?.split_whitespace().next()).flatten();
+    let panel_questions: Vec<_> = app.ambient.pending_questions.iter().filter(|q| {
+        let attached = app.transcript.question_owner(&q.id).is_some();
+        if let Some(id) = answering {
+            q.id == id && (!attached || avail < 9
+                || app.transcript.selected_child.as_ref() != Some(&crate::transcript::ChildNode::Question(q.id.clone())))
+        } else {
+            !attached
+        }
+    }).collect();
+    let question_count = panel_questions.len();
+    let question_lines: Vec<_> = panel_questions.into_iter()
+        .flat_map(|q| wrap_plain(&items::scrub(&q.question), w.saturating_sub(4).max(1)))
+        .take(if answering.is_some() { avail as usize } else { 4 }).collect();
+    let composing_answer = answering.is_some();
+    let question_h = if question_lines.is_empty() {
+        0
+    } else {
+        (question_lines.len() as u16)
+            .saturating_add(2)
+            .min(avail.saturating_sub(activity_h + queued_h + abox_h))
+    };
+    let (activity, mut processes) = crate::activity::current(app);
+    let worker_index = app.selected_worker().map(|(index, _)| index);
+    if worker_index.is_some() {
+        processes = app.workers().map(crate::activity::worker_row).collect();
+    }
+    if status_in_header && worker_index.is_none() { processes.clear(); }
+    let processes_h = (processes.len().min(u16::MAX as usize) as u16)
+        .min(avail.saturating_sub(activity_h + queued_h + abox_h + question_h + 2))
+        .min((area.height / 3).max(1));
     let chunks = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(abox_h),
         Constraint::Length(activity_h),
         Constraint::Length(queued_h),
+        Constraint::Length(question_h),
         Constraint::Length(input_h),
+        Constraint::Length(processes_h),
+        Constraint::Length(usage_h),
         Constraint::Length(1),
         Constraint::Length(msg_h),
     ])
     .split(area);
-    let (t_area, a_area, act_area, q_area, in_area, st_area, m_area) = (
-        chunks[0], chunks[1], chunks[2], chunks[3], chunks[4], chunks[5], chunks[6],
+    let (t_area, a_area, act_area, q_area, questions_area, in_area, processes_area, usage_area, st_area, m_area) = (
+        chunks[0], chunks[1], chunks[2], chunks[3], chunks[4], chunks[5], chunks[6], chunks[7], chunks[8], chunks[9],
     );
+    let inset = |r: Rect| Rect::new(r.x + gutter, r.y, r.width.saturating_sub(gutter), r.height);
+    let (t_area, a_area, act_area, q_area, questions_area) = (
+        inset(t_area), inset(a_area), inset(act_area), inset(q_area), inset(questions_area)
+    );
+    let mut reply_source = None;
+    let mut pinned_header = None;
 
-    let transcript_cursor = draw_transcript(f, app, t_area, theme);
+    let body = if let Some((slot, child)) = &app.node_focus && t_area.height >= 2 {
+        let (kind, title) = if app.focus_main_prompt {
+            let title = app.threads.iter().find(|t| Some(&t.id) == app.thread_id.as_ref()).map(|t| t.title.clone());
+            ("Thread", title)
+        } else {
+            (app.transcript.focus_kind(*slot, child.as_ref()), app.transcript.focus_title(*slot, child.as_ref()))
+        };
+        let height = if t_area.height >= 6 && w >= 14 { 3 } else { 1 };
+        let rect = Rect::new(t_area.x, t_area.y, t_area.width, height);
+        let text = items::truncate(&items::scrub(title.as_deref().unwrap_or(kind)), w.saturating_sub(2), theme.glyphs.ellipsis);
+        let mut header = Paragraph::new(Span::styled(text, theme.bold()));
+        if height == 3 {
+            header = header.block(Block::bordered().border_set(theme.glyphs.border)
+                .border_style(theme.accent()).title(format!(" {kind} ")));
+        }
+        f.render_widget(header, rect);
+        pinned_header = Some(rect);
+        reply_source = Some((rect.x, rect.y + u16::from(height == 3)));
+        let rest = Rect::new(t_area.x, t_area.y + height, t_area.width, t_area.height - height);
+        if !app.focus_main_prompt {
+            draw_pinned_question(f, app, *slot, child.as_ref(), rect, rest, theme)
+        } else { rest }
+    } else {
+        t_area
+    };
+    let transcript_cursor = draw_transcript(f, app, body, theme, &mut reply_source);
+    if let Some(header) = pinned_header && !app.mode.shows_transcript_details() {
+        connections::bridge_header(f, header, body, theme);
+    }
 
     if let (Some(lines), true) = (abox_lines, abox_h > 0) {
         let block = Block::bordered()
@@ -1409,28 +1823,13 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme) {
     }
 
     if activity_h > 0 {
-        let label = if !app.approvals.is_empty() {
-            "Waiting for approval…".to_string()
-        } else if let Some(name) = app.transcript.running_tool_name() {
-            format!("Running {}…", items::scrub(name))
-        } else if !app.transcript.live.text.is_empty() {
-            "Writing…".to_string()
-        } else {
-            "Thinking…".to_string()
-        }
-        .replace('…', theme.glyphs.ellipsis);
         let secs = app
             .turn_started
             .map_or(0, |t| app.now.saturating_duration_since(t).as_secs());
         let g = &theme.glyphs;
-        let mut spans = vec![
-            Span::raw(" "),
-            Span::styled(format!("{} ", spinner_frame(app, theme)), theme.running()),
-            Span::styled(label, theme.bold()),
-            Span::styled(format!(" {secs}s"), theme.dim()),
-        ];
+        let mut metrics = vec![Span::styled(format!(" {secs}s"), theme.dim())];
         if app.turn_in + app.turn_out > 0 {
-            spans.push(Span::styled(
+            metrics.push(Span::styled(
                 format!(
                     " {} {} {} {} {}",
                     g.sep,
@@ -1447,11 +1846,17 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme) {
             .as_ref()
             .is_some_and(|c| c.iter().any(|c| c == "interrupt"))
         {
-            spans.push(Span::styled(
+            metrics.push(Span::styled(
                 format!(" {} esc to interrupt", g.sep),
                 theme.dim(),
             ));
         }
+        let room = w.saturating_sub(3 + spans_width(&metrics)).max(w.saturating_sub(3).min(24));
+        let mut spans = vec![
+            Span::styled(format!(" {} ", spinner_frame(app, theme)), theme.running()),
+            Span::styled(items::truncate(&activity, room, g.ellipsis), theme.bold().patch(theme.running())),
+        ];
+        spans.extend(metrics);
         f.render_widget(Paragraph::new(Line::from(spans)), act_area);
     }
     if queued_h > 0 {
@@ -1466,6 +1871,35 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme) {
         );
     }
 
+    if question_h > 0 {
+        let title = if composing_answer {
+            " Answering question ".into()
+        } else if question_count == 1 {
+            " Pending question ".to_string()
+        } else {
+            format!(" {question_count} pending questions ")
+        };
+        let block = Block::bordered()
+            .border_set(theme.glyphs.border)
+            .border_style(theme.accent())
+            .title(title)
+            .title_bottom(if composing_answer {
+                " Enter send · Esc cancel "
+            } else {
+                " F2 answer "
+            });
+        f.render_widget(
+            Paragraph::new(
+                question_lines
+                    .into_iter()
+                    .map(Line::from)
+                    .collect::<Vec<_>>(),
+            )
+            .block(block),
+            questions_area,
+        );
+    }
+
     // Input box.
     let mode = app.current_mode();
     let border_style = match mode {
@@ -1476,6 +1910,27 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme) {
         .borders(Borders::ALL)
         .border_set(theme.glyphs.border)
         .border_style(border_style);
+    if app.has_capability(agd_proto::CAPABILITY_THREADS) && !secret && app.confirm.is_none() {
+        let title = if app.composer_question().is_some() {
+            Some(" Answer question ")
+        } else if app.thread_overview() {
+            Some(" New thread ")
+        } else {
+            None
+        };
+        if let Some(title) = title {
+            block = block.title_top(Span::styled(title, theme.accent()));
+        }
+    }
+    if app.composer_question().is_some() && !secret && app.confirm.is_none() {
+        let hint = if in_area.width >= 42 { " Enter answer · Alt+Enter follow-up " } else { " Enter answer " };
+        block = block.title_bottom(Span::styled(hint, theme.accent()));
+    }
+    if app.workers().next().is_some() && !secret && (app.composer_question().is_none() || in_area.width >= 52) {
+        block = block.title_bottom(
+            Line::from(Span::styled(" F3 workers ", theme.dim())).alignment(Alignment::Right),
+        );
+    }
     let unseen = if app.follow {
         0
     } else {
@@ -1484,12 +1939,8 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme) {
     if unseen > 0 {
         block = block.title_top(
             Line::from(Span::styled(
-                format!(
-                    " {} {unseen} new line{} ",
-                    theme.glyphs.down,
-                    if unseen == 1 { "" } else { "s" }
-                ),
-                theme.accent(),
+                format!(" {} new output ", theme.glyphs.down),
+                theme.dim(),
             ))
             .alignment(Alignment::Right),
         );
@@ -1502,16 +1953,43 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme) {
         inner,
     );
 
+    if gutter > 0 && let Some(point) = reply_source {
+        connections::reply(f, area.x, point, in_area, theme);
+    }
+
+    if processes_h > 0 {
+        let mut lines = Vec::new();
+        let height = processes_h as usize;
+        let first = worker_index.unwrap_or(0).saturating_sub(height - 1);
+        for (i, row) in processes.iter().enumerate().skip(first).take(height) {
+            if worker_index.is_none() && i + 1 == height && processes.len() > height && height > 1 {
+                lines.push(Line::from(format!(" +{} more processes", processes.len() - i)));
+                break;
+            }
+            let finished = worker_index.is_some() && i >= app.ambient.worker_activity.len();
+            let prefix = if finished { theme.glyphs.dot_off } else { spinner_frame(app, theme) };
+            let style = if finished { theme.dim() } else { theme.running() };
+            let mut line = Line::styled(format!(" {prefix} {}", items::scrub(row).replace('\n', " ")), style);
+            if worker_index == Some(i) {
+                line = line.style(theme.highlight());
+            }
+            lines.push(line);
+        }
+        f.render_widget(Paragraph::new(lines), processes_area);
+    }
+
+    f.render_widget(Paragraph::new(usage_line(app, w, theme)), usage_area);
     f.render_widget(Paragraph::new(status_line(app, w, theme)), st_area);
     f.render_widget(Paragraph::new(msg_lines), m_area);
 
     // The menu sits on top of the transcript, just above the input box.
-    if app.menu_open() && !secret {
+    if app.menu_open() && !secret && worker_index.is_none() {
         let above = Rect::new(area.x, area.y, area.width, in_area.y.saturating_sub(area.y));
         draw_menu(f, app, above, theme);
     }
     // An overlay first, so a picker opened from it (`/permissions`) sits on top of it.
-    draw_overlay(f, app, area, theme);
+    let above_footer = Rect::new(area.x, area.y, area.width, usage_area.y.saturating_sub(area.y));
+    draw_overlay(f, app, above_footer, theme);
     let mut picker_cursor = None;
     if app.picker.is_some() && !secret {
         let above = Rect::new(area.x, area.y, area.width, in_area.y.saturating_sub(area.y));
@@ -1521,7 +1999,7 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme) {
     // The cursor: in the prompt, or on the `:` / `/` line, or on the picker's filter.
     if let Some(pos) = picker_cursor {
         f.set_cursor_position(pos);
-    } else if app.overlay.is_none() {
+    } else if app.overlay.is_none() && worker_index.is_none() {
         if msg_cursor.is_none()
             && let Some(pos) = transcript_cursor
         {

@@ -33,7 +33,7 @@ pub fn scrub(text: &str) -> String {
         .collect()
 }
 
-fn truncate(text: &str, width: usize, ellipsis: &str) -> String {
+pub(crate) fn truncate(text: &str, width: usize, ellipsis: &str) -> String {
     if text_width(text) <= width {
         return text.to_string();
     }
@@ -122,12 +122,362 @@ fn tag_prefix(text: &str, source: &str) -> (Option<String>, String) {
     }
 }
 
+/// Borders are display decoration. Vim skips the caps and ignores the left gutter.
+pub fn is_frame_cap(line: &Line<'_>) -> bool {
+    rowmark::mark_of(line) == Mark::Skip
+        && line.spans.len() == 1
+        && rowmark::is_gutter(&line.spans[0])
+}
+
+fn framed(
+    label: &str,
+    mut body: Vec<Line<'static>>,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    if width < label.len() + 6 {
+        return body;
+    }
+    let b = theme.glyphs.border;
+    let cap = |text| {
+        rowmark::marked(
+            Line::from(rowmark::gutter(Span::styled(text, theme.dim()))),
+            Mark::Skip,
+        )
+    };
+    let top = format!(
+        "{}{} {label} {}{}",
+        b.top_left,
+        b.horizontal_top,
+        b.horizontal_top.repeat(width - label.len() - 5),
+        b.top_right
+    );
+    let bottom = format!(
+        "{}{}{}",
+        b.bottom_left,
+        b.horizontal_bottom.repeat(width - 2),
+        b.bottom_right
+    );
+    for line in &mut body {
+        let edge = rowmark::gutter(Span::styled(b.vertical_left, theme.dim()));
+        if let Some(first) = line.spans.first_mut() {
+            *first = edge;
+        } else {
+            line.spans.push(edge);
+        }
+    }
+    body.insert(0, cap(top));
+    body.push(cap(bottom));
+    body
+}
+
+/// Attach worker activity inside a response's bottom border. Tool-only delegations
+/// get their own frame so a later response cannot take ownership of them.
+pub(crate) fn task_state(status: &str) -> &str {
+    match status {
+        "completed" => "[x] Completed",
+        "blocked" | "waiting" => "[!] Blocked",
+        "failed" => "[!] Failed",
+        "cancelled" => "[-] Cancelled",
+        "budget exhausted" => "[!] Budget exhausted",
+        "in_progress" => "[>] In progress",
+        other => other,
+    }
+}
+
+pub(crate) fn question_card(
+    text: &str,
+    folded: bool,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let clean = scrub(text);
+    let room = width.saturating_sub(4).max(1);
+    let text = if folded {
+        truncate(&clean.replace('\n', " "), room, theme.glyphs.ellipsis)
+    } else {
+        clean
+    };
+    let rows = crate::markdown::wrap_plain(&text, room)
+        .into_iter()
+        .map(|line| {
+            Line::from(vec![
+                rowmark::gutter(Span::raw(" ")),
+                Span::styled(format!(" {line}"), theme.accent()),
+            ])
+        })
+        .collect();
+    let label = if folded {
+        "Question [+]"
+    } else if width >= 22 {
+        "Pending question"
+    } else {
+        "Question"
+    };
+    let mut lines = framed(label, rows, width, theme);
+    if let Some(cap) = lines.last_mut().filter(|l| is_frame_cap(l)) {
+        let b = theme.glyphs.border;
+        let hint = " F2 answer ";
+        cap.spans[0].content = format!(
+            "{}{}{}{}",
+            b.bottom_left,
+            b.horizontal_bottom
+                .repeat(width.saturating_sub(hint.len() + 2)),
+            hint,
+            b.bottom_right
+        )
+        .into();
+    }
+    lines
+}
+
+pub(crate) fn task_footer(
+    mut body: Vec<Line<'static>>,
+    tasks: &[agd_proto::TaskActivity],
+    workers: &[agd_proto::WorkerActivity],
+    selected: bool,
+    focus: Option<&crate::transcript::ChildNode>,
+    collapsed: &std::collections::HashSet<crate::transcript::ChildNode>,
+    width: usize,
+    theme: &Theme,
+) -> (Vec<Line<'static>>, Vec<crate::transcript::ChildRows>) {
+    use crate::transcript::{ChildNode, ChildRows};
+    let bottom = body
+        .last()
+        .is_some_and(is_frame_cap)
+        .then(|| body.pop().unwrap());
+    let wraps = bottom.is_none() && width >= "Tasks".len() + 6;
+    let edge = if bottom.is_some() {
+        theme.glyphs.border.vertical_left
+    } else {
+        " "
+    };
+    let row = |text: String, depth: usize, style| {
+        let pad = 2 + (depth * 2).min(width.saturating_sub(14));
+        let clean = scrub(&text)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim_end()
+            .to_owned();
+        let short = truncate(&clean, width.saturating_sub(pad + 2), theme.glyphs.ellipsis);
+        Line::from(vec![
+            rowmark::gutter(Span::styled(edge, theme.dim())),
+            Span::styled(format!("{}{short}", " ".repeat(pad)), style),
+        ])
+    };
+    let mut ranges = Vec::new();
+    let mut children = std::collections::HashMap::<&str, Vec<usize>>::new();
+    let ids: std::collections::HashSet<_> = tasks.iter().map(|t| t.id.as_str()).collect();
+    let mut roots = Vec::new();
+    for (i, t) in tasks.iter().enumerate() {
+        if let Some(parent) = t.parent_id.as_deref().filter(|p| ids.contains(*p)) {
+            children.entry(parent).or_default().push(i);
+        } else {
+            roots.push(i);
+        }
+    }
+    if let Some(focus) = focus {
+        roots = match focus {
+            ChildNode::Task(id) => tasks.iter().position(|t| t.id == *id).into_iter().collect(),
+            ChildNode::Worker(_) | ChildNode::Question(_) => Vec::new(),
+        };
+    }
+    let mut stack: Vec<_> = roots.into_iter().rev().map(|i| (i, 0)).collect();
+    while let Some((i, depth)) = stack.pop() {
+        let task = &tasks[i];
+        let key = ChildNode::Task(task.id.clone());
+        let closed = collapsed.contains(&key) && focus != Some(&key);
+        let start = body.len();
+        let marker = if closed { "[+] " } else { "" };
+        if focus != Some(&key) {
+            body.push(row(
+                format!("{marker}{} · {}", task_state(&task.status), task.title),
+                depth,
+                theme.bold(),
+            ));
+        } else {
+            body.push(row(task_state(&task.status).into(), depth, theme.bold()));
+        }
+        if !closed {
+            if let Some(result) = &task.result {
+                body.push(row(result.clone(), depth + 1, theme.dim()));
+            }
+            if let Some(kids) = children.get(task.id.as_str()) {
+                stack.extend(kids.iter().rev().map(|&i| (i, depth + 1)));
+            }
+        }
+        ranges.push(ChildRows {
+            start: start + usize::from(wraps),
+            end: body.len() + usize::from(wraps),
+            node: key,
+        });
+    }
+    for w in workers {
+        let start = body.len();
+        let key = ChildNode::Worker(if w.run_id.is_empty() {
+            w.id.clone()
+        } else {
+            w.run_id.clone()
+        });
+        if focus.is_some_and(|node| *node != key) {
+            continue;
+        }
+        let closed = collapsed.contains(&key) && focus != Some(&key);
+        let marker = if closed { "[+] " } else { "" };
+        let state = task_state(w.outcome.as_deref().unwrap_or("in_progress"));
+        if focus != Some(&key) {
+            body.push(row(
+                format!("{marker}{state} · {}", w.task),
+                0,
+                theme.bold(),
+            ));
+        } else {
+            body.push(row(state.into(), 0, theme.bold()));
+        }
+        if !closed {
+            let name = crate::activity::worker_name(w);
+            let phase = crate::activity::worker_phase(w);
+            let tokens = w.usage.map_or_else(
+                || "tokens pending".to_owned(),
+                |usage| {
+                    format!(
+                        "{} in · {} out",
+                        usage.total_prompt_tokens(),
+                        usage.output_tokens
+                    )
+                },
+            );
+            let result = w
+                .latest_result
+                .as_deref()
+                .map(|r| format!(" · {r}"))
+                .unwrap_or_default();
+            body.push(row(
+                format!("{name} · {phase} · {tokens}{result}"),
+                1,
+                theme.dim(),
+            ));
+            if selected {
+                for p in &w.progress {
+                    body.push(row(
+                        format!("Step {} · {}", p.step, p.detail),
+                        2,
+                        theme.dim(),
+                    ));
+                }
+            }
+        }
+        ranges.push(ChildRows {
+            start: start + usize::from(wraps),
+            end: body.len() + usize::from(wraps),
+            node: key,
+        });
+    }
+    if let Some(bottom) = bottom {
+        body.push(bottom);
+    } else {
+        body = framed("Tasks", body, width, theme);
+    }
+    (body, ranges)
+}
+
+pub(crate) fn operation_finding(summary: &str) -> Option<&str> {
+    summary.lines().next()?.strip_prefix("Result · ")
+}
+
+pub(crate) fn worker_finding(summary: &str) -> String {
+    let text = summary.split_once(" · ").map_or(summary, |(_, text)| text);
+    let snippets: Vec<_> = text
+        .lines()
+        .map(|line| {
+            let line = line.trim();
+            // Swarm summaries prefix each result with the worker's ID, role and outcome.
+            let line = line
+                .strip_prefix("- [")
+                .and_then(|s| s.split_once("] "))
+                .map_or(line, |(_, finding)| finding);
+            line.strip_prefix("Question for parent:")
+                .unwrap_or(line)
+                .trim()
+        })
+        .collect();
+    scrub(&snippets.join(" "))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn worker_snippet(
+    summary: &str,
+    status: ToolStatus,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let text = worker_finding(summary);
+    let text = truncate(&text, width.saturating_sub(4), theme.glyphs.ellipsis);
+    prefixed(
+        vec![Span::styled(
+            format!("{} ", theme.glyphs.result),
+            tool_bullet(status, theme),
+        )],
+        vec![(vec![Span::styled(text, theme.dim())], Mark::Plain)],
+        2,
+    )
+}
+
+pub(crate) fn thread_lines(
+    thread: &agd_proto::ConversationThread,
+    expanded: bool,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let title = scrub(&thread.title).replace('\n', " ");
+    let mut body = wrapped(
+        &[Span::styled(title, theme.bold())],
+        width.saturating_sub(4).max(1),
+    );
+    if let Some(summary) = thread
+        .task_summary
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        body.extend(wrapped(
+            &[Span::raw(scrub(summary).replace('\n', " "))],
+            width.saturating_sub(4).max(1),
+        ));
+    }
+    if thread.pending_question_count > 0 {
+        body.push((
+            vec![Span::styled(
+                format!("Pending questions · {}", thread.pending_question_count),
+                theme.warn(),
+            )],
+            Mark::Plain,
+        ));
+    }
+    let state = if thread.running { "Running thread" } else { "Thread" };
+    let disclosure = if expanded { "[-]" } else { "[+]" };
+    framed(
+        &format!("{state} {disclosure}"),
+        prefixed(vec![Span::raw("  ")], body, 2),
+        width,
+        theme,
+    )
+}
+
 pub fn user_lines(
     text: &str,
     source: &str,
     mode: SubmitQueueMode,
     width: usize,
     theme: &Theme,
+) -> Vec<Line<'static>> {
+    labeled_user_lines(text, source, mode, width, theme, "You")
+}
+
+pub(crate) fn labeled_user_lines(
+    text: &str, source: &str, mode: SubmitQueueMode, width: usize, theme: &Theme, label: &str,
 ) -> Vec<Line<'static>> {
     let text = scrub(text);
     let (tag, rest) = tag_prefix(&text, &scrub(source));
@@ -150,7 +500,7 @@ pub fn user_lines(
         body.extend(wrapped(&spans, avail));
     }
     let first = vec![Span::styled(glyph, theme.bold())];
-    prefixed(first, body, indent)
+    framed(label, prefixed(first, body, indent), width, theme)
 }
 
 pub fn tool_bullet(status: ToolStatus, theme: &Theme) -> Style {
@@ -271,11 +621,11 @@ pub fn reasoning_lines(
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let label = if duration_ms >= 1000 {
-        format!("Thought for {}s", (duration_ms + 500) / 1000)
+        format!("Model notes · {}s", (duration_ms + 500) / 1000)
     } else if duration_ms > 0 {
-        "Thought for <1s".to_string()
+        "Model notes · <1s".to_string()
     } else {
-        "Thought".to_string()
+        "Model notes".to_string()
     };
     let style = theme.dim().patch(theme.italic());
     let head = vec![Span::styled(label, style)];
@@ -310,10 +660,15 @@ pub fn assistant_lines(text: &str, width: usize, theme: &Theme) -> Vec<Line<'sta
             (l.spans, mark)
         })
         .collect();
-    prefixed(
-        vec![Span::raw(format!("{} ", theme.glyphs.bullet))],
-        body,
-        2,
+    framed(
+        "Golem",
+        prefixed(
+            vec![Span::raw(format!("{} ", theme.glyphs.bullet))],
+            body,
+            2,
+        ),
+        width,
+        theme,
     )
 }
 
@@ -372,7 +727,11 @@ pub fn local_lines(
 }
 
 pub fn compact_tokens(n: u64) -> String {
-    if n >= 10_000 {
+    if n >= 1_000_000_000 {
+        format!("{:.1}B", n as f64 / 1e9)
+    } else if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1e6)
+    } else if n >= 10_000 {
         format!("{}k", (n + 500) / 1000)
     } else if n >= 1000 {
         format!("{:.1}k", n as f64 / 1000.0)
@@ -451,7 +810,7 @@ pub fn item_lines(
             queue_mode,
             ..
         } => user_lines(text, source, *queue_mode, width, theme),
-        TranscriptItem::Assistant { text } => assistant_lines(text, width, theme),
+        TranscriptItem::Assistant { text, .. } => assistant_lines(text, width, theme),
         TranscriptItem::Reasoning { text, duration_ms } => {
             reasoning_lines(text, *duration_ms, expanded, width, theme)
         }
@@ -483,10 +842,7 @@ pub fn item_lines(
 /// The streaming tail: reasoning so far (its last three lines) and the partial answer.
 pub fn live_reasoning_lines(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     let style = theme.dim().patch(theme.italic());
-    let head = vec![Span::styled(
-        "Thinking…".replace('…', theme.glyphs.ellipsis),
-        style,
-    )];
+    let head = vec![Span::styled("Model notes", style)];
     let mut lines = prefixed(
         vec![Span::styled(
             format!("{} ", theme.glyphs.reason),

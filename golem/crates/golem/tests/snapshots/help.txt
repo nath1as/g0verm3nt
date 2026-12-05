@@ -24,7 +24,7 @@
   │   Ctrl-O {cmd}             one NORMAL command, then INSERT again                             │
   │   Ctrl-Z                   suspend golem (fg brings it back)                                 │
   │   ?                        help (on an empty input)                                          │
-  │   /                        command menu (as the first character)                             │
-  │   Paste                    inserted as text, newlines included; never sent by the paste      │
   ╰ q close · j/k scroll ────────────────────────────────────────────────────────────────────────╯
+ Total tokens  10k in · 250 out · $0.0011 metered · 63% cached
+ NORMAL   syn:small:text  ~/Code/proj                                                       ● local
  j/k move · w/b words · v visual · y yank · / search · : command · i insert · g? help

@@ -14,8 +14,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use agd_core::schema::{
-    AttentionLane, ContentBlock, HookConfig, HookEvent, HookVerdict, StreamExchange, TaintLevel,
-    TurnOutcome,
+    AttentionLane, ContentBlock, HookConfig, HookEvent, HookVerdict, ModelId, ProviderId,
+    StreamExchange, TaintLevel, TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -1360,7 +1360,22 @@ struct JsonlRecord<'a> {
     seq: u64,
     is_sidechain: bool,
     timestamp_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
     message: JsonlMessage,
+}
+
+fn format_model_id(id: &ModelId) -> String {
+    let provider = match id.provider {
+        ProviderId::Anthropic => "anthropic",
+        ProviderId::OpenAi => "openai",
+        ProviderId::Gemini => "gemini",
+        ProviderId::Synthetic => "synthetic",
+        ProviderId::Local => "local",
+        ProviderId::Codex => "codex",
+        ProviderId::Agy => "agy",
+    };
+    format!("{provider}:{}", id.model)
 }
 
 #[derive(Debug, Serialize)]
@@ -1407,6 +1422,7 @@ fn encode_exchange_jsonl_lines(
         seq: exchange.seq,
         is_sidechain,
         timestamp_ms: exchange.timestamp_ms,
+        model: None,
         message: JsonlMessage {
             role: "user",
             content: user_content,
@@ -1465,6 +1481,7 @@ fn encode_exchange_jsonl_lines(
                 seq: exchange.seq,
                 is_sidechain,
                 timestamp_ms: exchange.timestamp_ms,
+                model: Some(format_model_id(&step.model)),
                 message: JsonlMessage {
                     role: "assistant",
                     content: assistant_content,
@@ -1497,6 +1514,7 @@ fn encode_exchange_jsonl_lines(
                     seq: exchange.seq,
                     is_sidechain,
                     timestamp_ms: exchange.timestamp_ms,
+                    model: None,
                     message: JsonlMessage {
                         role: "user",
                         content: result_content,
@@ -1513,6 +1531,7 @@ fn encode_exchange_jsonl_lines(
             seq: exchange.seq,
             is_sidechain,
             timestamp_ms: exchange.timestamp_ms,
+            model: None,
             message: JsonlMessage {
                 role: "user",
                 content: vec![serde_json::json!({
@@ -1925,6 +1944,7 @@ mod tests {
         assert_eq!(mirror.jsonl_synced_seq(), 0);
 
         let ex1 = StreamExchange {
+            node: None,
             seq: 1,
             source: InputSource::InteractiveUser,
             user_text: "inspect cargo".into(),
@@ -1973,6 +1993,7 @@ mod tests {
         assert_eq!(initial_lines[0]["sessionId"], "cont-abc");
         assert_eq!(initial_lines[0]["isSidechain"], false);
         assert_eq!(initial_lines[1]["type"], "assistant");
+        assert_eq!(initial_lines[1]["model"], "anthropic:claude-sonnet");
         assert_eq!(initial_lines[1]["message"]["content"][1]["type"], "tool_use");
         assert_eq!(initial_lines[1]["message"]["content"][1]["id"], "tc_1");
         assert_eq!(initial_lines[2]["type"], "user");
@@ -1993,6 +2014,7 @@ mod tests {
         assert_eq!(reopened.jsonl_synced_seq(), 1);
 
         let ex2 = StreamExchange {
+            node: None,
             seq: 2,
             source: InputSource::InteractiveUser,
             user_text: "next step".into(),

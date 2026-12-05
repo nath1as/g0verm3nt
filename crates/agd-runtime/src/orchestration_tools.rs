@@ -14,30 +14,29 @@
 //! - [`TOOL_SWARM_RUN`] (`swarm_run`) — coordinate `1..=8` parallel budgeted workers via
 //!   [`SwarmCoordinator`] and serialized per-coder worktree merges.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use agd_core::backend::ContinuumBackend;
 use agd_core::elision::ElisionConfig;
 use agd_core::policy::{ActionCategory, PolicyConfig, Principal, SandboxProfile};
 use agd_core::redact::SecretRedactor;
 use agd_core::resolve::Resolve;
-use agd_core::schema::{Prop, ShardId, TaintLevel, ToolDef, keys};
+use agd_core::schema::{Prop, ShardId, TaintLevel, ToolDef};
 use agd_providers::{HttpTransport, ModelRouter};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, Semaphore};
-use tokio::task::JoinSet;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::engine::{
     AgentRole, ApprovalHandler, CoreToolSpec, DeferredToolSpec, EngineError, EngineFuture,
     RawToolOutput, Result as EngineResult, ShardCut, SharedBackend, SubagentBudget, SubagentReport,
-    SubagentSpec, SwarmBudget, SwarmCoordinator, SwarmReport, SwarmSpec, ToolDispatcher,
+    SubagentSpec, SwarmCoordinator, SwarmSpec, ToolDispatcher,
     ToolExecutionContext, ToolExecutor, ToolPolicyClassifier, ToolRegistry, TurnEngineConfig,
     spawn_subagent,
 };
@@ -55,8 +54,7 @@ pub const TOOL_INTENTION_CANCEL: &str = "intention_cancel";
 pub const TOOL_SUBAGENT_SPAWN: &str = "subagent_spawn";
 pub const TOOL_SWARM_RUN: &str = "swarm_run";
 
-const DEFAULT_SUBAGENT_MAX_TOKENS: u64 = 32_000;
-const DEFAULT_SUBAGENT_MAX_WALL_MS: u64 = 120_000;
+
 const DEFAULT_SWARM_MAX_CONCURRENCY: usize = 4;
 const MAX_SWARM_WORKERS: usize = 8;
 
@@ -192,12 +190,17 @@ pub struct OrchestrationToolSuite<B: ContinuumBackend + Send + 'static> {
     sandbox_runner: Arc<SandboxedRunner>,
     default_sandbox: SandboxProfile,
     default_model: String,
+    fast_model: Option<String>,
+    deep_model: Option<String>,
     worktree_manager: Option<WorktreeManager>,
     worktree_root: Option<PathBuf>,
     escalation_sink: Option<EscalationSink>,
     builtin_tools: Option<Arc<BuiltInToolSuite<B>>>,
     receipt_seq: Arc<AtomicU64>,
     next_id_seq: Arc<AtomicU64>,
+    // Shared by suite clones. Protects worktree path allocation, and serializes direct
+    // writes when a coder cannot be isolated in a Git worktree.
+    coder_setup: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl<B: ContinuumBackend + Send + 'static> Clone for OrchestrationToolSuite<B> {
@@ -218,12 +221,15 @@ impl<B: ContinuumBackend + Send + 'static> Clone for OrchestrationToolSuite<B> {
             sandbox_runner: Arc::clone(&self.sandbox_runner),
             default_sandbox: self.default_sandbox,
             default_model: self.default_model.clone(),
+            fast_model: self.fast_model.clone(),
+            deep_model: self.deep_model.clone(),
             worktree_manager: self.worktree_manager.clone(),
             worktree_root: self.worktree_root.clone(),
             escalation_sink: self.escalation_sink.clone(),
             builtin_tools: self.builtin_tools.clone(),
             receipt_seq: Arc::clone(&self.receipt_seq),
             next_id_seq: Arc::clone(&self.next_id_seq),
+            coder_setup: self.coder_setup.clone(),
         }
     }
 }
@@ -233,6 +239,8 @@ impl<B: ContinuumBackend + Send + 'static> fmt::Debug for OrchestrationToolSuite
         f.debug_struct("OrchestrationToolSuite")
             .field("workspace_root", &self.workspace_root)
             .field("default_model", &self.default_model)
+            .field("fast_model", &self.fast_model)
+            .field("deep_model", &self.deep_model)
             .field("default_sandbox", &self.default_sandbox)
             .field("has_wakeup_notify", &self.wakeup_notify.is_some())
             .field("has_worktree_manager", &self.worktree_manager.is_some())
@@ -288,13 +296,33 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             sandbox_runner,
             default_sandbox: SandboxProfile::WorktreeRwNetDisabled,
             default_model: default_model.into(),
+            fast_model: None,
+            deep_model: None,
             worktree_manager: Some(WorktreeManager::new()),
             worktree_root: None,
             escalation_sink: None,
             builtin_tools: None,
             receipt_seq: Arc::new(AtomicU64::new(1)),
             next_id_seq: Arc::new(AtomicU64::new(1)),
+            coder_setup: Arc::default(),
         }
+    }
+
+    pub(crate) fn in_workspace(
+        &self,
+        root: &Path,
+        runner: Arc<SandboxedRunner>,
+        builtin: BuiltInToolSuite<B>,
+    ) -> Self {
+        let mut suite = self
+            .clone()
+            .with_sandbox_runner(runner)
+            .with_builtin_tools(Arc::new(builtin));
+        if let (Some(scope), Some(builtin)) = (&mut suite.engine_config.prompt_cache_scope, &suite.builtin_tools) {
+            scope.set_effector(builtin.effector().clone());
+        }
+        suite.workspace_root = root.to_path_buf();
+        suite
     }
 
     pub fn with_wakeup_notify(mut self, notify: Arc<Notify>) -> Self {
@@ -382,6 +410,36 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
         self
     }
 
+    pub fn with_tier_models(
+        mut self,
+        fast_model: Option<String>,
+        deep_model: Option<String>,
+    ) -> Self {
+        self.fast_model = fast_model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.deep_model = deep_model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
+    }
+
+    fn resolve_model_for_role(&self, explicit_model: Option<&str>, role: AgentRole) -> String {
+        if let Some(explicit) = explicit_model.map(str::trim).filter(|s| !s.is_empty()) {
+            return explicit.to_string();
+        }
+        let tier_candidate = match role {
+            AgentRole::Explore | AgentRole::Verifier => self.fast_model.as_deref(),
+            AgentRole::Plan | AgentRole::Coder | AgentRole::Desktop => self.deep_model.as_deref(),
+        };
+        if let Some(candidate) = tier_candidate.map(str::trim).filter(|s| !s.is_empty())
+            && self.router.resolve_alias(candidate).is_ok()
+        {
+            return candidate.to_string();
+        }
+        self.default_model.clone()
+    }
+
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
     }
@@ -398,6 +456,8 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
     pub fn core_tool_specs(self: &Arc<Self>) -> Vec<CoreToolSpec> {
         let executor: Arc<dyn ToolExecutor> = Arc::clone(self) as Arc<dyn ToolExecutor>;
         vec![
+            CoreToolSpec::new(crate::tasks::definition(), ActionCategory::Read, Arc::clone(&executor)),
+            CoreToolSpec::new(ask_user_def(), ActionCategory::Read, Arc::clone(&executor)),
             CoreToolSpec::new(
                 shard_write_def(),
                 ActionCategory::WorktreeEdit,
@@ -449,6 +509,12 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
         let shared = Arc::new(self.clone());
         let executor: Arc<dyn ToolExecutor> = shared as Arc<dyn ToolExecutor>;
 
+        registry.register_core_tool(CoreToolSpec::new(
+            ask_user_def(), ActionCategory::Read, Arc::clone(&executor),
+        ));
+        registry.register_core_tool(CoreToolSpec::new(
+            crate::tasks::definition(), ActionCategory::Read, Arc::clone(&executor),
+        ));
         // Bank-0 core tools kept hot in `PromptPlan.tools`.
         registry.register_core_tool(
             CoreToolSpec::new(
@@ -789,6 +855,9 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             Err(msg) => return Ok(RawToolOutput::err(msg)),
         };
 
+        if parsed.repo.is_some() && role != AgentRole::Coder {
+            return Ok(RawToolOutput::err("repo selects the Git worktree for a coder"));
+        }
         let prompt = parsed.prompt.trim();
         if prompt.is_empty() {
             return Ok(RawToolOutput::err(
@@ -811,10 +880,12 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             None => self.next_auto_id("sub"),
         };
 
-        let max_steps = parsed
-            .max_steps
-            .unwrap_or_else(|| SubagentBudget::default_for_role(role).max_steps);
-        if max_steps == 0 || parsed.max_tokens == 0 || parsed.max_wall_ms == 0 {
+        let budget = SubagentBudget {
+            max_steps: parsed.max_steps.unwrap_or(usize::MAX),
+            max_tokens: parsed.max_tokens.unwrap_or(u64::MAX),
+            max_wall_ms: parsed.max_wall_ms.unwrap_or(u64::MAX),
+        };
+        if budget.max_steps == 0 || budget.max_tokens == 0 || budget.max_wall_ms == 0 {
             return Ok(RawToolOutput::err(
                 "subagent_spawn budget fields (max_steps, max_tokens, max_wall_ms) must be > 0",
             ));
@@ -825,13 +896,7 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             Err(msg) => return Ok(RawToolOutput::err(msg)),
         };
 
-        let model_alias = parsed
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.default_model)
-            .to_string();
+        let model_alias = self.resolve_model_for_role(parsed.model.as_deref(), role);
         if let Err(err) = self.router.resolve_alias(&model_alias) {
             return Ok(RawToolOutput::err(format!(
                 "invalid model alias '{model_alias}': {err}"
@@ -839,16 +904,36 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
         }
 
         let mut spec = SubagentSpec::new(id, role, model_alias, prompt)
-            .with_budget(SubagentBudget {
-                max_tokens: parsed.max_tokens,
-                max_wall_ms: parsed.max_wall_ms,
-                max_steps,
-            })
+            .with_budget(budget)
             .with_parent_shard(ShardId::Continuum);
+        spec.origin_tool_call_id = Some(ctx.tool_call_id.clone());
+        spec.inherited_taint = Some(ctx.taint);
         for cut in shard_cuts {
             spec = spec.with_shard_cut(cut);
         }
 
+        if crate::engine::background::busy(&spec.id) {
+            return Ok(RawToolOutput::err(format!("Worker {} is already running.", spec.id)));
+        }
+        let repo = parsed.repo;
+        if parsed.background && crate::engine::background::enabled()
+            && matches!(role, AgentRole::Coder | AgentRole::Explore | AgentRole::Plan)
+            && (role != AgentRole::Coder || (self.worktree_manager.is_some()
+                && (repo.is_some() || git_repo_root(&self.workspace_root).await.is_ok())))
+        {
+            let suite = self.clone();
+            let id = spec.id.clone();
+            let taint = ctx.taint;
+            let gate = if role == AgentRole::Coder { self.worktree_manager.as_ref().map(WorktreeManager::workspace_gate) } else { None };
+            return Ok(crate::engine::background::launch(&id, &ctx.tool_call_id, role, gate,
+                Box::pin(async move { suite.run_worker_spec(spec, repo.as_deref(), taint, true).await })));
+        }
+        self.run_worker_spec(spec, repo.as_deref(), ctx.taint, false).await
+    }
+
+    async fn run_worker_spec(&self, mut spec: SubagentSpec, repo: Option<&str>, taint: TaintLevel,
+        require_isolation: bool) -> EngineResult<RawToolOutput> {
+        let role = spec.role;
         if matches!(
             role,
             AgentRole::Explore | AgentRole::Plan | AgentRole::Verifier
@@ -857,59 +942,46 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             let paths = extract_simple_paths(&spec.task, 3);
             if !paths.is_empty()
                 && let Some(hydrated) = suite
-                    .prehydrate_paths(&paths, &self.policy, &role.principal(), ctx.taint, 8_192)
+                    .prehydrate_paths(&paths, &self.policy, &role.principal(), taint, 8_192)
                     .await
             {
+                spec.display_task = Some(spec.task.clone());
                 spec.task = format!("{hydrated}\n\n{}", spec.task);
             }
         }
 
         if role == AgentRole::Coder {
+            if let Some(path) = repo {
+                let Some(mgr) = &self.worktree_manager else {
+                    return Ok(RawToolOutput::err("Git worktree support is disabled"));
+                };
+                let repo = match self.coder_repo(path).await {
+                    Ok(repo) => repo,
+                    Err(message) => return Ok(RawToolOutput::err(message)),
+                };
+                return self.run_coder_with_worktree(mgr, &repo, spec).await;
+            }
             if let Some(mgr) = &self.worktree_manager
                 && let Ok(repo_root) = git_repo_root(&self.workspace_root).await
             {
                 return self.run_coder_with_worktree(mgr, &repo_root, spec).await;
             }
+            if require_isolation {
+                return Ok(RawToolOutput::err("Background coder requires an isolated Git worktree."));
+            }
 
-            let dispatcher = self.build_child_dispatcher(&self.workspace_root);
-            let mut backend = self.backend.clone();
-            let report = spawn_subagent(
-                &mut backend,
-                self.router.as_ref(),
-                self.transport.as_deref(),
-                dispatcher.as_ref(),
-                &self.resolve,
-                &self.engine_config,
-                spec,
-            )
-            .await?;
-
-            let notice =
-                "coder subagent ran directly against workspace_root (directory is non-git)"
-                    .to_string();
-            let payload = json!({
-                "id": report.id,
-                "role": report.role.as_str(),
-                "agent_shard": report.agent_shard.slug(),
-                "outcome": report.outcome,
-                "budget_exhausted": report.budget_exhausted,
-                "compact_result": report.compact_result,
-                "steps_executed": report.steps_executed,
-                "tokens_used": report.tokens_used,
-                "wall_ms": report.wall_ms,
-                "effective_taint": report.effective_taint,
-                "worktree_mode": "non_git_workspace",
-                "notice": notice,
-            });
-            let text = serde_json::to_string_pretty(&payload)?;
-            return Ok(RawToolOutput::ok(text)
-                .with_taint(report.effective_taint)
-                .with_notice(notice));
         }
 
+        // Two direct coders must never edit the very same non-isolated directory.
+        let _guard = if role == AgentRole::Coder {
+            Some(self.coder_setup.lock().await)
+        } else {
+            None
+        };
         let dispatcher = self.build_child_dispatcher(&self.workspace_root);
         let mut backend = self.backend.clone();
-        let report = spawn_subagent(
+        let worker_id = spec.id.clone();
+        let report = match spawn_subagent(
             &mut backend,
             self.router.as_ref(),
             self.transport.as_deref(),
@@ -917,33 +989,95 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             &self.resolve,
             &self.engine_config,
             spec,
-        )
-        .await?;
+        ).await {
+            Ok(report) => report,
+            Err(err) => return Ok(self.failed_worker_output(&worker_id, &err, None)),
+        };
 
-        let payload = json!({
-            "id": report.id,
-            "role": report.role.as_str(),
-            "agent_shard": report.agent_shard.slug(),
-            "outcome": report.outcome,
-            "budget_exhausted": report.budget_exhausted,
-            "compact_result": report.compact_result,
-            "steps_executed": report.steps_executed,
-            "tokens_used": report.tokens_used,
-            "wall_ms": report.wall_ms,
-            "effective_taint": report.effective_taint,
-            "worktree_mode": "workspace_direct",
-        });
-        let text = serde_json::to_string_pretty(&payload)?;
-        Ok(RawToolOutput::ok(text).with_taint(report.effective_taint))
+        let mut payload = compact_worker_summary_json(&report);
+        let mut notices = Vec::new();
+        if role == AgentRole::Coder {
+            let notice = "coder subagent ran directly against workspace_root without a Git worktree";
+            payload["worktree_mode"] = json!("non_git_workspace");
+            payload["notice"] = json!(notice);
+            notices.push(notice.into());
+        } else {
+            payload["worktree_mode"] = json!("workspace_direct");
+        }
+        let text = worker_result_json(payload, std::slice::from_ref(&report))?;
+        let mut output = RawToolOutput::ok(text).with_taint(report.effective_taint);
+        output.notices = notices;
+        Ok(output)
+    }
+
+    fn failed_worker_output(&self, id: &str, err: &EngineError, worktree: Option<&Path>) -> RawToolOutput {
+        let status = if matches!(err, EngineError::BackgroundCancelled { .. }) { "cancelled" } else { "failed" };
+        let mut payload = json!({"id": id, "status":status, "error": self.redactor.redact(&err.to_string()).text});
+        if let Some(path) = worktree {
+            payload["merged"] = json!(false);
+            payload["preserved_worktree"] = json!(path);
+        }
+        // The worker exited before reporting its final taint.
+        RawToolOutput::err(payload.to_string()).with_taint(TaintLevel::UntrustedExternal)
+    }
+
+    /// External worktrees must belong to a locally opened, writable project.
+    async fn coder_repo(&self, raw: &str) -> std::result::Result<PathBuf, String> {
+        let suite = self.builtin_tools.as_ref().ok_or("no local folder permissions available")?;
+        let effector = suite.effector();
+        if effector.is_remote() {
+            return Err("coder worktrees require a local repository".into());
+        }
+        let path = Path::new(raw);
+        if !path.is_absolute() {
+            return Err("repo must be an absolute path to the Git repository root".into());
+        }
+        let path = tokio::fs::canonicalize(path).await.map_err(|e| format!("invalid repo: {e}"))?;
+        let folders = effector.opened_folders();
+        let startup = tokio::fs::canonicalize(&self.workspace_root).await.ok();
+        let mode = if startup.as_ref() == Some(&path) {
+            effector.workspace_mode()
+        } else {
+            folders.iter().find(|f| Path::new(&f.path) == path).map(|f| f.mode.clone())
+        };
+        if !matches!(mode.as_deref(), Some("auto" | "dangerzone"))
+            || folders.iter().any(|f| f.mode == "readonly" && Path::new(&f.path).starts_with(&path))
+        {
+            return Err("repo must be an opened writable repository. Use folder_open for the project root and respect read-only folders.".into());
+        }
+        if git_repo_root(&path).await.as_ref().ok() != Some(&path) {
+            return Err("repo must name the Git repository root".into());
+        }
+        Ok(path)
+    }
+
+    async fn merge_worker(&self, mgr: &WorktreeManager, wt: &DirtyWorktree, report: &SubagentReport)
+        -> crate::worktree::Result<MergeOutcome> {
+        let merge = mgr.merge_worktree_back(wt).await;
+        if let Some(obs) = &report.merge_observer.0 {
+            match &merge {
+                Ok(MergeOutcome::Clean { .. }) => obs.worker_finished("completed", &report.compact_result),
+                Ok(MergeOutcome::Conflict { conflicting_files, .. }) => {
+                    let note = format!("Merge conflict in {}. Edits preserved in {}.", conflicting_files.join(", "), wt.worktree_dir.display());
+                    obs.worker_finished("blocked", &self.redactor.redact(&note).text);
+                }
+                Err(err) => {
+                    let note = format!("Merge failed: {err}. Edits preserved in {}.", wt.worktree_dir.display());
+                    obs.worker_finished("failed", &self.redactor.redact(&note).text);
+                }
+            }
+        }
+        merge
     }
 
     async fn run_coder_with_worktree(
         &self,
         mgr: &WorktreeManager,
         repo_root: &Path,
-        spec: SubagentSpec,
+        mut spec: SubagentSpec,
     ) -> EngineResult<RawToolOutput> {
         let wt_root = self.resolve_worktree_root(repo_root).await;
+        let guard = self.coder_setup.lock().await;
         let wt_worker_id = self.unique_worktree_worker_id(&wt_root, &spec.id);
         let wt = match mgr
             .spawn_dirty_worktree(repo_root, &wt_root, &wt_worker_id)
@@ -958,11 +1092,20 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             }
         };
 
+        drop(guard);
         let rel_subdir = self.workspace_rel_subdir(repo_root).await;
         let child_ws = worktree_child_workspace(&wt, &rel_subdir);
 
+        spec.display_task = Some(spec.task.clone());
+        spec.task = format!(
+            "Your working directory is an isolated copy of {}. Use repository-relative paths for reads, edits and tests.\n\n{}",
+            repo_root.display(), spec.task
+        );
+        let budget = spec.budget;
         let dispatcher = self.build_child_dispatcher(&child_ws);
         let mut backend = self.backend.clone();
+        spec.awaiting_merge = true;
+        let worker_id = spec.id.clone();
         let report = match spawn_subagent(
             &mut backend,
             self.router.as_ref(),
@@ -976,12 +1119,29 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
         {
             Ok(r) => r,
             Err(err) => {
-                let _ = mgr.cleanup_worktree(&wt).await;
-                return Err(err);
+                return Ok(self.failed_worker_output(&worker_id, &err, Some(&wt.worktree_dir)));
             }
         };
 
-        match mgr.merge_worktree_back(&wt).await {
+        if report.question().is_some() {
+            let mut payload = compact_worker_summary_json(&report);
+            payload["merged"] = json!(false);
+            payload["preserved_worktree"] = json!(wt.worktree_dir);
+            let text = worker_result_json(payload, std::slice::from_ref(&report))?;
+            return Ok(RawToolOutput::ok(text).with_taint(report.effective_taint));
+        }
+        if report.outcome != agd_core::schema::TurnOutcome::Completed {
+            let payload = json!({
+                "id": report.id, "outcome": report.outcome, "compact_result": report.compact_result,
+                "budget_exhausted": report.budget_exhausted, "budget": budget,
+                "steps_executed": report.steps_executed, "tokens_used": report.tokens_used,
+                "wall_ms": report.wall_ms, "merged": false, "preserved_worktree": wt.worktree_dir,
+            });
+            return Ok(RawToolOutput::err(serde_json::to_string(&payload)?)
+                .with_taint(report.effective_taint));
+        }
+
+        match self.merge_worker(mgr, &wt, &report).await {
             Ok(MergeOutcome::Clean { changed_files }) => {
                 let cleanup_err = mgr.cleanup_worktree(&wt).await.err();
                 let mut payload = json!({
@@ -1006,7 +1166,7 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
                     obj.insert("cleanup_warning".to_string(), json!(err.to_string()));
                 }
 
-                let text = serde_json::to_string_pretty(&payload)?;
+                let text = worker_result_json(payload, std::slice::from_ref(&report))?;
                 let mut out = RawToolOutput::ok(text).with_taint(report.effective_taint);
                 if !changed_files.is_empty() {
                     out = out.with_notice(format!(
@@ -1049,7 +1209,7 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
                     "preserved_worktree": preserved,
                     "conflict_details": details,
                 });
-                let text = serde_json::to_string_pretty(&payload)?;
+                let text = worker_result_json(payload, std::slice::from_ref(&report))?;
                 Ok(RawToolOutput::err(text)
                     .with_taint(report.effective_taint)
                     .with_notice(format!(
@@ -1069,7 +1229,7 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
                     "error": format!("3-way merge gate failed: {err}"),
                     "preserved_worktree": preserved,
                 });
-                let text = serde_json::to_string_pretty(&payload)?;
+                let text = worker_result_json(payload, std::slice::from_ref(&report))?;
                 Ok(RawToolOutput::err(text).with_taint(report.effective_taint))
             }
         }
@@ -1129,14 +1289,14 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             None => self.next_auto_id("swarm"),
         };
 
-        let model_alias = parsed
+        let explicit_model = parsed
             .model
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.default_model)
-            .to_string();
-        if let Err(err) = self.router.resolve_alias(&model_alias) {
+            .filter(|s| !s.is_empty());
+        if let Some(model_alias) = explicit_model
+            && let Err(err) = self.router.resolve_alias(model_alias)
+        {
             return Ok(RawToolOutput::err(format!(
                 "invalid model alias '{model_alias}': {err}"
             )));
@@ -1176,13 +1336,16 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
                 Err(msg) => return Ok(RawToolOutput::err(msg)),
             };
 
-            let mut spec = SubagentSpec::new(name, role, model_alias.clone(), prompt).with_budget(
-                SubagentBudget {
-                    max_tokens: DEFAULT_SUBAGENT_MAX_TOKENS,
-                    max_wall_ms: DEFAULT_SUBAGENT_MAX_WALL_MS,
-                    max_steps: SubagentBudget::default_for_role(role).max_steps,
-                },
-            );
+            let worker_model = self.resolve_model_for_role(explicit_model, role);
+            if let Err(err) = self.router.resolve_alias(&worker_model) {
+                return Ok(RawToolOutput::err(format!(
+                    "invalid model alias '{worker_model}': {err}"
+                )));
+            }
+
+            let mut spec = SubagentSpec::new(name, role, worker_model, prompt);
+            spec.origin_tool_call_id = Some(ctx.tool_call_id.clone());
+            spec.inherited_taint = Some(ctx.taint);
             for cut in cuts {
                 spec = spec.with_shard_cut(cut);
             }
@@ -1239,10 +1402,11 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             "budget_exhausted": report.budget_exhausted,
             "effective_taint": effective_taint,
             "worktree_mode": worktree_mode,
+            "worker_failures": report.worker_failures,
             "workers": report.worker_reports.iter().map(compact_worker_summary_json).collect::<Vec<_>>(),
         });
-        let text = serde_json::to_string_pretty(&payload)?;
-        let mut out = RawToolOutput::ok(text).with_taint(effective_taint);
+        let text = worker_result_json(payload, &report.worker_reports)?;
+        let mut out = if report.worker_failures.is_empty() { RawToolOutput::ok(text) } else { RawToolOutput::err(text) }.with_taint(effective_taint);
         if has_coder {
             out = out.with_notice(
                 "coder swarm worker(s) ran directly against workspace_root (directory is non-git)",
@@ -1264,156 +1428,45 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             max_concurrency,
         } = input;
 
-        let swarm_shard = ShardId::Swarm(swarm_id.clone());
-        let swarm_budget = SwarmBudget {
-            max_concurrency,
-            ..SwarmBudget::default()
-        };
         let started = Instant::now();
-
-        let mut backend = self.backend.clone();
-        let redacted_goal = self.redactor.redact(&goal).text;
-        backend.put_in_place(&swarm_shard, "goal", Prop::Text, redacted_goal.as_bytes())?;
-        for worker in &workers {
-            let link_key = format!("workers/{}", worker.id);
-            let agent_slug = ShardId::Agent(worker.id.clone()).slug();
-            backend.put_in_place(&swarm_shard, &link_key, Prop::Link, agent_slug.as_bytes())?;
-        }
-
         let wt_root = self.resolve_worktree_root(repo_root).await;
         let rel_subdir = self.workspace_rel_subdir(repo_root).await;
-        let shared_dispatcher = self.build_child_dispatcher(&self.workspace_root);
-        let shared_coord = Arc::new(self.build_swarm_coordinator(shared_dispatcher));
-
-        let mut coder_worktrees: Vec<Option<DirtyWorktree>> = Vec::with_capacity(workers.len());
-        let mut worker_coords: Vec<Arc<SwarmCoordinator>> = Vec::with_capacity(workers.len());
-
-        for worker in &workers {
-            if worker.role == AgentRole::Coder {
-                let raw_wt_id = format!("{swarm_id}__{}", worker.id);
-                let wt_worker_id = self.unique_worktree_worker_id(&wt_root, &raw_wt_id);
-                let wt = match mgr
-                    .spawn_dirty_worktree(repo_root, &wt_root, &wt_worker_id)
-                    .await
-                {
-                    Ok(w) => w,
-                    Err(err) => {
-                        for existing in coder_worktrees.into_iter().flatten() {
-                            let _ = mgr.cleanup_worktree(&existing).await;
-                        }
-                        return Ok(RawToolOutput::err(format!(
-                            "failed to spawn dirty git worktree for worker '{}': {err}",
-                            worker.id
-                        )));
-                    }
-                };
-                let child_ws = worktree_child_workspace(&wt, &rel_subdir);
-                let disp = self.build_child_dispatcher(&child_ws);
-                worker_coords.push(Arc::new(self.build_swarm_coordinator(disp)));
-                coder_worktrees.push(Some(wt));
-            } else {
-                worker_coords.push(Arc::clone(&shared_coord));
-                coder_worktrees.push(None);
-            }
+        let coordinator = self.build_swarm_coordinator(self.build_child_dispatcher(&self.workspace_root));
+        let mut prepared = HashMap::new();
+        let mut worktrees = Vec::new();
+        for worker in workers.iter().filter(|w| w.role == AgentRole::Coder) {
+            let wt_id = self.unique_worktree_worker_id(&wt_root, &format!("{swarm_id}__{}", worker.id));
+            let result = mgr.spawn_dirty_worktree(repo_root, &wt_root, &wt_id).await
+                .map(|wt| {
+                    let workspace = worktree_child_workspace(&wt, &rel_subdir);
+                    let path = wt.worktree_dir.clone();
+                    worktrees.push((worker.id.clone(), wt));
+                    (self.build_child_dispatcher(&workspace), path)
+                })
+                .map_err(|err| format!("failed to prepare git worktree: {err}"));
+            prepared.insert(worker.id.clone(), result);
         }
 
-        let semaphore = Arc::new(Semaphore::new(max_concurrency.max(1)));
-        let mut join_set: JoinSet<EngineResult<(usize, SubagentReport)>> = JoinSet::new();
-
-        for (idx, mut worker_spec) in workers.into_iter().enumerate() {
-            worker_spec.parent_shard = swarm_shard.clone();
-            worker_spec.mount_result_on_parent = false;
-
-            let sem = Arc::clone(&semaphore);
-            let mut worker_backend = backend.clone();
-            let coord = Arc::clone(&worker_coords[idx]);
-
-            join_set.spawn(async move {
-                let _permit = sem.acquire_owned().await.map_err(|_| {
-                    EngineError::InvalidConfig("swarm concurrency semaphore closed".into())
-                })?;
-                let report = coord.spawn_subagent(&mut worker_backend, worker_spec).await?;
-                Ok((idx, report))
-            });
-        }
-
-        let mut worker_reports = Vec::new();
-        let mut completed_indices = BTreeSet::new();
-        let mut total_tokens_used: u64 = 0;
-        let mut swarm_budget_exhausted = false;
-
-        loop {
-            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let remaining_ms = swarm_budget.max_wall_ms.saturating_sub(elapsed_ms);
-            if remaining_ms == 0 {
-                swarm_budget_exhausted = true;
-                join_set.abort_all();
-                break;
-            }
-
-            let next_res =
-                tokio::time::timeout(Duration::from_millis(remaining_ms), join_set.join_next())
-                    .await;
-            match next_res {
-                Ok(Some(Ok(Ok((idx, report))))) => {
-                    completed_indices.insert(idx);
-                    total_tokens_used = total_tokens_used.saturating_add(report.tokens_used);
-                    if report.budget_exhausted || total_tokens_used > swarm_budget.max_tokens {
-                        swarm_budget_exhausted = true;
-                    }
-                    let board_seq = u64::try_from(worker_reports.len() + 1).unwrap_or(u64::MAX);
-                    let board_key = format!("board/{board_seq:020}");
-                    let board_bytes = serde_json::to_vec(&report)?;
-                    backend.put_in_place(&swarm_shard, &board_key, Prop::Json, &board_bytes)?;
-                    worker_reports.push(report);
-
-                    if total_tokens_used >= swarm_budget.max_tokens {
-                        swarm_budget_exhausted = true;
-                        join_set.abort_all();
-                        break;
-                    }
-                }
-                Ok(Some(Ok(Err(err)))) => {
-                    join_set.abort_all();
-                    for wt in coder_worktrees.into_iter().flatten() {
-                        let _ = mgr.cleanup_worktree(&wt).await;
-                    }
-                    return Err(err);
-                }
-                Ok(Some(Err(join_err))) => {
-                    join_set.abort_all();
-                    for wt in coder_worktrees.into_iter().flatten() {
-                        let _ = mgr.cleanup_worktree(&wt).await;
-                    }
-                    return Err(EngineError::InvalidConfig(format!(
-                        "swarm worker task failed: {join_err}"
-                    )));
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    swarm_budget_exhausted = true;
-                    join_set.abort_all();
-                    break;
-                }
-            }
-        }
-
-        // Sequentially pass each completed Coder worktree through the serialized 3-way merge gate,
-        // and clean up any uncompleted worktrees from aborted workers.
+        let mut spec = SwarmSpec::new(swarm_id, &goal, workers);
+        spec.budget.max_concurrency = max_concurrency;
+        let swarm_report = coordinator.run_prepared_swarm(self.backend.clone(), spec, prepared, started).await?;
         let mut merge_outcomes = Vec::new();
-        let mut any_conflict_or_error = false;
+        let mut any_conflict_or_error = !swarm_report.worker_failures.is_empty();
         let mut notices = Vec::new();
 
-        for (idx, maybe_wt) in coder_worktrees.into_iter().enumerate() {
-            let Some(wt) = maybe_wt else {
-                continue;
-            };
-            if !completed_indices.contains(&idx) {
-                let _ = mgr.cleanup_worktree(&wt).await;
+        for (id, wt) in worktrees {
+            if swarm_report.worker_failures.iter().any(|f| f.id == id) {
+                merge_outcomes.push(json!({"worker": id, "merged": false, "preserved_worktree": wt.worktree_dir}));
                 continue;
             }
 
-            match mgr.merge_worktree_back(&wt).await {
+            let Some(report) = swarm_report.worker_reports.iter().find(|r| r.id == id) else { continue };
+            if report.question().is_some() {
+                merge_outcomes.push(json!({"worker":id,"status":"blocked","merged":false,"preserved_worktree":wt.worktree_dir}));
+                continue;
+            }
+
+            match self.merge_worker(mgr, &wt, report).await {
                 Ok(MergeOutcome::Clean { changed_files }) => {
                     let cleanup_err = mgr.cleanup_worktree(&wt).await.err();
                     if !changed_files.is_empty() {
@@ -1431,7 +1484,7 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
                         ));
                     }
                     merge_outcomes.push(json!({
-                        "worker": wt.worker_id,
+                        "id": id, "worker": wt.worker_id,
                         "merged": true,
                         "changed_files": changed_files,
                         "worktree_cleaned": cleanup_err.is_none(),
@@ -1451,7 +1504,7 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
                         preserved
                     ));
                     merge_outcomes.push(json!({
-                        "worker": wt.worker_id,
+                        "id": id, "worker": wt.worker_id,
                         "merged": false,
                         "conflict": true,
                         "escalate_lane": escalate_lane,
@@ -1468,7 +1521,7 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
                         wt.worker_id, preserved
                     ));
                     merge_outcomes.push(json!({
-                        "worker": wt.worker_id,
+                        "id": id, "worker": wt.worker_id,
                         "merged": false,
                         "error": err.to_string(),
                         "preserved_worktree": preserved,
@@ -1477,43 +1530,17 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             }
         }
 
-        worker_reports.sort_by(|a, b| a.id.cmp(&b.id));
-        let summary_lines: Vec<String> = worker_reports
-            .iter()
-            .map(|r| {
-                format!(
-                    "- [{} ({}) | {:?}] {}",
-                    r.id,
-                    r.role.as_str(),
-                    r.outcome,
-                    r.compact_result
-                )
-            })
-            .collect();
-        let summary = self.redactor.redact(&summary_lines.join("\n")).text;
-        backend.put_in_place(&swarm_shard, "summary", Prop::Summary, summary.as_bytes())?;
-
-        let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let effective_taint = worker_reports
-            .iter()
+        let effective_taint = swarm_report.worker_reports.iter()
             .fold(TaintLevel::TrustedUser, |acc, w| acc.join(w.effective_taint));
 
-        let swarm_report = SwarmReport {
-            swarm_id: swarm_id.clone(),
-            swarm_shard: swarm_shard.clone(),
-            worker_reports,
-            summary: summary.clone(),
-            total_tokens_used,
-            wall_ms,
-            budget_exhausted: swarm_budget_exhausted,
-        };
-        let parent_bytes = serde_json::to_vec(&swarm_report)?;
-        backend.put_in_place(
-            &ShardId::Continuum,
-            &keys::registry(&swarm_shard.slug()),
-            Prop::Summary,
-            &parent_bytes,
-        )?;
+        let worker_summaries: Vec<_> = swarm_report.worker_reports.iter().map(|report| {
+            let mut summary = compact_worker_summary_json(report);
+            if let Some(merge) = merge_outcomes.iter().find(|m| m["id"] == report.id) {
+                if merge["conflict"] == true { summary["status"] = json!("blocked"); }
+                else if merge.get("error").is_some() { summary["status"] = json!("failed"); }
+            }
+            summary
+        }).collect();
 
         let payload = json!({
             "swarm_id": swarm_report.swarm_id,
@@ -1525,10 +1552,11 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             "budget_exhausted": swarm_report.budget_exhausted,
             "effective_taint": effective_taint,
             "worktree_mode": "isolated_git",
-            "workers": swarm_report.worker_reports.iter().map(compact_worker_summary_json).collect::<Vec<_>>(),
+            "worker_failures": swarm_report.worker_failures,
+            "workers": worker_summaries,
             "coder_merges": merge_outcomes,
         });
-        let text = serde_json::to_string_pretty(&payload)?;
+        let text = worker_result_json(payload, &swarm_report.worker_reports)?;
         let mut out = if any_conflict_or_error {
             RawToolOutput::err(text)
         } else {
@@ -1546,8 +1574,12 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
     /// omitting `OrchestrationToolSuite` so subagents remain strictly non-recursive.
     fn build_child_dispatcher(&self, root: &Path) -> Arc<ToolDispatcher> {
         let mut child_registry = ToolRegistry::new();
-        let builtin = BuiltInToolSuite::new(root, self.backend.clone())
-            .with_sandbox_runner(Arc::clone(&self.sandbox_runner))
+        let builtin = if root == self.workspace_root && let Some(suite) = &self.builtin_tools {
+            BuiltInToolSuite::with_effector_at(root, self.backend.clone(), Arc::clone(suite.effector()))
+        } else {
+            BuiltInToolSuite::new(root, self.backend.clone())
+                .with_sandbox_runner(Arc::clone(&self.sandbox_runner))
+        }
             .with_default_sandbox(self.default_sandbox)
             .with_receipt_seq(Arc::clone(&self.receipt_seq));
         builtin.register_into(&mut child_registry);
@@ -1638,6 +1670,30 @@ impl<B: ContinuumBackend + Send + 'static> ToolExecutor for OrchestrationToolSui
     ) -> EngineFuture<'a, EngineResult<RawToolOutput>> {
         Box::pin(async move {
             match tool_name {
+                "task_update" => {
+                    let mut backend = self.backend.inner().lock().unwrap_or_else(|e| e.into_inner());
+                    crate::tasks::update(&mut *backend, &self.redactor, args, ctx)
+                }
+                "ask_user" => {
+                    let question = args["question"].as_str().unwrap_or("").trim();
+                    if question.is_empty() || question.chars().count() > 1000 {
+                        return Ok(RawToolOutput::err(
+                            "Supply a question of 1 to 1000 characters.",
+                        ));
+                    }
+                    let question = self.redactor.redact(question).text;
+                    let record = crate::questions::new(&ctx.tool_call_id, question, ctx.taint, now_epoch_ms());
+                    let id = &record.view.id;
+                    self.backend.clone().put_in_place(
+                        &ShardId::Continuum,
+                        &format!("{}{id}", crate::questions::PREFIX),
+                        Prop::Json,
+                        &serde_json::to_vec(&record)?,
+                    )?;
+                    Ok(RawToolOutput::ok(format!(
+                        "Question {id} is pending. Continue independent work."
+                    )))
+                }
                 TOOL_SHARD_WRITE => self.exec_shard_write(args).await,
                 TOOL_INTENTION_SET => self.exec_intention_set(args).await,
                 TOOL_INTENTION_LIST => self.exec_intention_list().await,
@@ -1703,6 +1759,20 @@ fn intention_set_def() -> ToolDef {
     }
 }
 
+fn ask_user_def() -> ToolDef {
+    ToolDef {
+        name: "ask_user".into(),
+        description:
+            "Post a pending task question to the user and immediately continue independent work."
+                .into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {"question": {"type": "string", "maxLength": 1000}},
+            "required": ["question"]
+        }),
+    }
+}
+
 fn intention_list_def() -> ToolDef {
     ToolDef {
         name: TOOL_INTENTION_LIST.into(),
@@ -1731,18 +1801,20 @@ fn intention_cancel_def() -> ToolDef {
 fn subagent_spawn_def() -> ToolDef {
     ToolDef {
         name: TOOL_SUBAGENT_SPAWN.into(),
-        description: "Spawn an isolated subagent (explore: 3-step batch, plan: 4-step, coder/verifier: 8-step) ONLY when work spans >=3 files or noisy logs (>6k tokens); use fs_read/search_code directly for 1-2 files.".into(),
+        description: "Spawn an isolated worker when the user requests delegation. Issue independent sibling calls together in one tool-call batch; Git coders use separate worktrees and merge one at a time. Use swarm_run for mixed roles or a shared budget. For discretionary delegation, prefer work spanning >=3 files or noisy logs (>6k tokens). For coders implementing work in another opened Git project, pass repo. Omit worker limits unless the user requests a budget.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "id": { "type": "string" },
+                "background": { "type": "boolean", "description": "Set true for independent work so you can continue in the next response. The result arrives automatically. Explore, plan, and isolated Git coders support this." },
+                "repo": { "type": "string", "description": "Coder only. Absolute root of the opened writable Git project to copy and merge into. Defaults to the daemon workspace." },
                 "role": { "type": "string", "enum": ["explore", "plan", "coder", "verifier"] },
                 "prompt": { "type": "string" },
                 "model": { "type": "string" },
-                "mounts": { "type": "array", "items": { "type": "string" } },
+                "mounts": { "type": "array", "description": "Optional memory shard IDs such as topic:design. Omit for filesystem work. Filesystem paths are invalid here.", "items": { "type": "string" } },
                 "max_steps": { "type": "integer", "minimum": 1 },
-                "max_tokens": { "type": "integer", "minimum": 1, "default": 32000 },
-                "max_wall_ms": { "type": "integer", "minimum": 1, "default": 120000 }
+                "max_tokens": { "type": "integer", "minimum": 1 },
+                "max_wall_ms": { "type": "integer", "minimum": 1 }
             },
             "required": ["role", "prompt"]
         }),
@@ -1768,7 +1840,7 @@ fn swarm_run_def() -> ToolDef {
                             "name": { "type": "string" },
                             "role": { "type": "string", "enum": ["explore", "plan", "coder", "verifier"] },
                             "prompt": { "type": "string" },
-                            "mounts": { "type": "array", "items": { "type": "string" } }
+                            "mounts": { "type": "array", "description": "Optional memory shard IDs such as topic:design. Omit for filesystem work. Filesystem paths are invalid here.", "items": { "type": "string" } }
                         },
                         "required": ["name", "role", "prompt"]
                     }
@@ -1791,14 +1863,6 @@ fn default_prop_text() -> String {
 
 fn default_mode_in_place() -> String {
     "in_place".to_string()
-}
-
-fn default_max_tokens() -> u64 {
-    DEFAULT_SUBAGENT_MAX_TOKENS
-}
-
-fn default_max_wall_ms() -> u64 {
-    DEFAULT_SUBAGENT_MAX_WALL_MS
 }
 
 fn default_max_concurrency() -> usize {
@@ -1838,6 +1902,10 @@ struct IntentionCancelArgs {
 #[derive(Debug, Deserialize)]
 struct SubagentSpawnArgs {
     #[serde(default)]
+    background: bool,
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
     id: Option<String>,
     role: String,
     prompt: String,
@@ -1847,10 +1915,10 @@ struct SubagentSpawnArgs {
     mounts: Vec<String>,
     #[serde(default)]
     max_steps: Option<usize>,
-    #[serde(default = "default_max_tokens")]
-    max_tokens: u64,
-    #[serde(default = "default_max_wall_ms")]
-    max_wall_ms: u64,
+    #[serde(default)]
+    max_tokens: Option<u64>,
+    #[serde(default)]
+    max_wall_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2015,6 +2083,24 @@ fn parse_shard_slug(slug: &str) -> Option<ShardId> {
     }
 }
 
+fn parse_shard_and_prefixes(raw: &str) -> Option<(ShardId, Vec<String>)> {
+    let trimmed = raw.trim();
+    let (shard_part, prefixes) = match trimmed.split_once('/') {
+        Some((shard_str, raw_prefixes)) => {
+            let prefixes = raw_prefixes
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            (shard_str.trim(), prefixes)
+        }
+        None => (trimmed, Vec::new()),
+    };
+    let shard = parse_shard_slug(shard_part)?;
+    Some((shard, prefixes))
+}
+
 fn parse_shard_cuts(mounts: &[String]) -> std::result::Result<Vec<ShardCut>, String> {
     let mut cuts = Vec::with_capacity(mounts.len());
     let mut seen_names = HashMap::<String, usize>::new();
@@ -2024,19 +2110,19 @@ fn parse_shard_cuts(mounts: &[String]) -> std::result::Result<Vec<ShardCut>, Str
         if trimmed.is_empty() {
             continue;
         }
-        let (explicit_name, shard) = if let Some((name, rhs)) = trimmed.split_once('=')
-            && let Some(parsed_rhs) = parse_shard_slug(rhs)
+        let (explicit_name, shard, prefixes) = if let Some((name, rhs)) = trimmed.split_once('=')
+            && let Some((parsed_rhs, prefixes)) = parse_shard_and_prefixes(rhs)
         {
             let clean_name = name.trim();
             if clean_name.is_empty() {
                 return Err(format!("empty mount name in '{trimmed}'"));
             }
-            (Some(clean_name.to_string()), parsed_rhs)
-        } else if let Some(parsed) = parse_shard_slug(trimmed) {
-            (None, parsed)
+            (Some(clean_name.to_string()), parsed_rhs, prefixes)
+        } else if let Some((parsed, prefixes)) = parse_shard_and_prefixes(trimmed) {
+            (None, parsed, prefixes)
         } else {
             return Err(format!(
-                "invalid mount shard '{trimmed}'; expected e.g. 'project:<id>', 'topic:<slug>', or 'external:<source>'"
+                "invalid mount shard '{trimmed}'; expected e.g. 'project:<id>', 'topic:<slug>', or 'external:<source>'. Omit mounts for filesystem work. For a coder targeting another project, pass its root in repo."
             ));
         };
 
@@ -2055,7 +2141,11 @@ fn parse_shard_cuts(mounts: &[String]) -> std::result::Result<Vec<ShardCut>, Str
         } else {
             format!("{base_name}_{count}")
         };
-        cuts.push(ShardCut::new(mount_name, shard));
+        let mut cut = ShardCut::new(mount_name, shard);
+        if !prefixes.is_empty() {
+            cut = cut.with_prefixes(prefixes);
+        }
+        cuts.push(cut);
     }
 
     Ok(cuts)
@@ -2073,12 +2163,29 @@ fn parse_orchestration_role(raw: &str) -> std::result::Result<AgentRole, String>
     }
 }
 
+/// Preserve each worker's decision request alongside its ordinary result, including in swarms.
+fn worker_result_json(mut payload: Value, reports: &[SubagentReport]) -> serde_json::Result<String> {
+    let questions: Vec<_> = reports
+        .iter()
+        .filter_map(|report| report.question().map(|question| json!({"worker":report.id,"question":question})))
+        .collect();
+    if !questions.is_empty() {
+        payload["questions_for_parent"] = Value::Array(questions);
+    }
+    if let Some(report) = reports.first().filter(|_| payload.get("swarm_id").is_none()) {
+        payload["status"] = json!(if payload["conflict"] == true { "blocked" }
+            else if payload.get("error").is_some() { "failed" } else { report.status() });
+    }
+    serde_json::to_string_pretty(&payload)
+}
+
 fn compact_worker_summary_json(report: &SubagentReport) -> Value {
     json!({
         "id": report.id,
         "role": report.role.as_str(),
         "agent_shard": report.agent_shard.slug(),
         "outcome": report.outcome,
+        "status": report.status(),
         "budget_exhausted": report.budget_exhausted,
         "compact_result": report.compact_result,
         "steps_executed": report.steps_executed,
@@ -2113,6 +2220,8 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+    use agd_core::schema::keys;
     use super::*;
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
@@ -2842,6 +2951,14 @@ mod tests {
             .unwrap();
 
         let transport = Arc::new(MockTransport::new());
+        // Ten calls consuming over 32k prompt tokens reproduce the former default cutoffs.
+        for i in 0..8 {
+            let mut chunks = sse_tool_calls_response(&[(
+                &format!("c_read_{i}"), "fs_read", json!({"path": "README.md"}),
+            )]);
+            chunks[0] = chunks[0].replace("\"input_tokens\":80", "\"input_tokens\":5200");
+            transport.push_sse_chunks(chunks);
+        }
         transport.push_sse_chunks(sse_tool_calls_response(&[(
             "c_write",
             "fs_write",
@@ -2856,16 +2973,24 @@ mod tests {
         let backend = SharedBackend::new(InMemoryBackend::new());
         let scheduler = Arc::new(Mutex::new(IntentionScheduler::new()));
 
+        let startup = tmp.path().join("startup");
+        tokio::fs::create_dir(&startup).await.unwrap();
+        init_git_repo(&startup).await;
+        let effector = Arc::new(crate::effector::testing::RecordingEffector::new(&[]));
+        let builtins = BuiltInToolSuite::with_effector_at(&startup, backend.clone(), effector.clone());
         let suite = OrchestrationToolSuite::new(
-            &repo,
+            &startup,
             backend.clone(),
             scheduler,
             router,
             "sonnet",
         )
+        .with_builtin_tools(Arc::new(builtins))
         .with_worktree_root(&wt_root)
         .with_sandbox_capabilities(test_caps());
 
+        assert!(suite.coder_repo(repo.to_str().unwrap()).await.is_err());
+        effector.set_opened(&[repo.to_str().unwrap()]);
         let mut registry = ToolRegistry::new();
         suite.register_into(&mut registry);
         let dispatcher = ToolDispatcher::new(
@@ -2894,6 +3019,7 @@ mod tests {
                     name: TOOL_SUBAGENT_SPAWN.into(),
                     arguments: json!({
                         "id": "coder-feat",
+                        "repo": repo,
                         "role": "coder",
                         "prompt": "implement feature in src/feature.rs"
                     }),
@@ -2938,7 +3064,8 @@ mod tests {
 
         // Verify non-recursive tool isolation inside the child subagent request.
         let recorded = transport.take_recorded();
-        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded.len(), 10);
+        assert!(!startup.join("src/feature.rs").exists());
         let req0: Value = serde_json::from_slice(&recorded[0].body).unwrap();
         let child_tools: Vec<&str> = req0["tools"]
             .as_array()
@@ -2952,8 +3079,8 @@ mod tests {
         assert!(!child_tools.contains(&TOOL_INTENTION_SET));
         assert!(!child_tools.contains(&TOOL_SHARD_WRITE));
 
-        let req1_body = String::from_utf8_lossy(&recorded[1].body);
-        assert!(req1_body.contains("created src/feature.rs"));
+        let final_request = String::from_utf8_lossy(&recorded.last().unwrap().body);
+        assert!(final_request.contains("created src/feature.rs"));
     }
 
     struct ConflictTransport {
@@ -2999,6 +3126,24 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Default)]
+    struct WorkerTerminals(Arc<Mutex<Vec<(String, String)>>>);
+
+    impl crate::telemetry::events::TurnObserver for WorkerTerminals {
+        fn for_subagent(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Option<Arc<dyn crate::telemetry::events::TurnObserver>> {
+            Some(Arc::new(self.clone()))
+        }
+        fn worker_finished(&self, status: &str, detail: &str) {
+            self.0.lock().unwrap().push((status.into(), detail.into()));
+        }
+    }
+
+    impl WorkerTerminals {
+        fn config(&self) -> TurnEngineConfig {
+            TurnEngineConfig { subagent_observer: crate::engine::ObserverSlot(Some(Arc::new(self.clone()))), ..Default::default() }
+        }
+    }
+
     #[tokio::test]
     async fn subagent_spawn_coder_conflict_preserves_worktree_and_invokes_escalation_sink() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3029,7 +3174,9 @@ mod tests {
         let escalations = Arc::new(Mutex::new(Vec::<(String, Vec<String>)>::new()));
         let escalations_c = Arc::clone(&escalations);
 
+        let terminals = WorkerTerminals::default();
         let suite = OrchestrationToolSuite::new(&repo, backend, scheduler, router, "sonnet")
+            .with_engine_config(terminals.config())
             .with_worktree_root(&wt_root)
             .with_sandbox_capabilities(test_caps())
             .with_escalation_sink(Arc::new(move |wt_path, files| {
@@ -3059,6 +3206,11 @@ mod tests {
         assert!(res.is_error, "conflict must return is_error=true");
         let report: Value = serde_json::from_str(&res.content).unwrap();
         assert_eq!(report["conflict"], true);
+        assert_eq!(report["status"], "blocked");
+        let labels = terminals.0.lock().unwrap().clone();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].0, "blocked");
+        assert!(labels[0].1.contains("README.md"));
         assert_eq!(report["merged"], false);
         let preserved = report["preserved_worktree"].as_str().unwrap();
         assert!(Path::new(preserved).exists(), "conflicted worktree must be preserved");
@@ -3091,7 +3243,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let transport = Arc::new(MockTransport::new());
         transport.push_sse_chunks([
-            "data: {\"choices\":[{\"delta\":{\"content\":\"explored module boundary cleanly\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Question for parent: Surf is unavailable. Should I inspect the HTML source?\"},\"finish_reason\":\"stop\"}]}\n\n",
             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":10}}\n\ndata: [DONE]\n\n",
         ]);
         transport.push_sse_chunks([
@@ -3119,6 +3271,7 @@ mod tests {
 
         let backend = SharedBackend::new(InMemoryBackend::new());
         let scheduler = Arc::new(Mutex::new(IntentionScheduler::new()));
+        let terminals = WorkerTerminals::default();
         let suite = OrchestrationToolSuite::new(
             tmp.path(),
             backend.clone(),
@@ -3126,6 +3279,7 @@ mod tests {
             router,
             "local",
         )
+        .with_engine_config(terminals.config())
         .with_sandbox_capabilities(test_caps());
 
         let mut registry = ToolRegistry::new();
@@ -3185,6 +3339,27 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("explored module boundary cleanly")
+        );
+
+        let worker = out_json["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|worker| {
+                worker["compact_result"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Question for parent:")
+            })
+            .unwrap();
+        assert_eq!(worker["status"], "blocked");
+        assert!(terminals.0.lock().unwrap().iter().any(|(status, result)| status == "blocked" && result.starts_with("Question for parent:")));
+        assert_eq!(
+            out_json["questions_for_parent"],
+            json!([{
+                "worker": worker["id"],
+                "question": "Surf is unavailable. Should I inspect the HTML source?"
+            }])
         );
 
         // Verify side-slot execution (never slot 0!) and shard persistence.
@@ -3323,6 +3498,240 @@ mod tests {
                 Ok(Box::pin(stream) as BoxByteStream)
             })
         }
+    }
+
+    #[derive(Default)]
+    struct BackgroundTransport {
+        parent_step: AtomicUsize,
+        worker_started: Notify,
+        independent_action: Notify,
+        coder: bool,
+        steer: Option<Arc<crate::ipc::SteeringQueue>>,
+    }
+
+    impl HttpTransport for BackgroundTransport {
+        fn post_stream<'a>(&'a self, req: HttpRequest) -> ProviderFuture<'a, agd_providers::Result<BoxByteStream>> {
+            Box::pin(async move {
+                let body = String::from_utf8_lossy(&req.body);
+                let role = if self.coder { "coder" } else { "explore" };
+                let chunks = if body.contains(&format!("You are an isolated '{role}' subagent")) {
+                    self.worker_started.notify_one();
+                    self.independent_action.notified().await;
+                    sse_text_response("Found the requested setting.")
+                } else {
+                    match self.parent_step.fetch_add(1, Ordering::SeqCst) {
+                        0 => sse_tool_calls_response(&[("launch", "subagent_spawn",
+                            json!({"id":"probe","role":role,"prompt":"inspect settings","background":true}))]),
+                        1 => {
+                            self.worker_started.notified().await;
+                            if let Some(queue) = &self.steer {
+                                queue.push_steer("change direction");
+                                sse_text_response("premature answer")
+                            } else {
+                                sse_tool_calls_response(&[("edit", "fs_write", json!({"path":"independent.txt","content":"parent change"}))])
+                            }
+                        },
+                        2 if !body.contains("Background worker probe finished.") => sse_text_response("premature answer"),
+                        _ => {
+                            assert!(body.contains("Found the requested setting."), "{body}");
+                            sse_text_response("Worker and parent work completed.")
+                        }
+                    }
+                };
+                Ok(Box::pin(futures::stream::iter(chunks.into_iter().map(|s| Ok(bytes::Bytes::from(s))))) as BoxByteStream)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn background_worker_overlaps_next_parent_step_and_delivers_one_result() {
+        use crate::engine::{FnToolExecutor, TurnEngine, TurnRequest};
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path()).await;
+        let transport = Arc::new(BackgroundTransport {coder:true, ..Default::default()});
+        let router = anthropic_router(transport.clone());
+        let mut backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = OrchestrationToolSuite::new(tmp.path(), backend.clone(), Arc::new(Mutex::new(IntentionScheduler::new())), router.clone(), "sonnet");
+        let mut registry = ToolRegistry::new();
+        suite.register_banked_into(&mut registry);
+        let parent_file = tmp.path().join("independent.txt");
+        registry.register_core_tool(CoreToolSpec::new(ToolDef {
+            name: "fs_write".into(), description: "Independent edit".into(), input_schema:json!({"type":"object"}),
+        }, ActionCategory::WorktreeEdit, Arc::new(FnToolExecutor(move |_, args: Value, _| {
+            std::fs::write(&parent_file, args["content"].as_str().unwrap()).unwrap();
+            transport.independent_action.notify_one();
+            async { Ok(RawToolOutput::ok("independent edit completed")) }
+        }))));
+        let mut engine = TurnEngine::new(router, registry, PolicyConfig::default_personal(), SecretRedactor::default(), ElisionConfig::default());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let report = tokio::time::timeout(Duration::from_secs(5), engine.run_turn(&mut backend,
+            TurnRequest::new("sonnet","Work independently").with_event_tx(tx), || None)).await
+            .expect("next parent inference and edit must run while the worker is in flight").unwrap();
+        assert_eq!(report.final_text, "Worker and parent work completed.");
+        assert_eq!(std::fs::read_to_string(tmp.path().join("independent.txt")).unwrap(), "parent change");
+        let notes: Vec<_> = report.exchange.steps.iter().flat_map(|s| &s.post_tool_notices)
+            .filter(|s| s.contains("Background worker probe finished.")).collect();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("Found the requested setting."));
+        let mut launch_events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                agd_providers::types::StreamEvent::ToolFinished {tool_call_id,content,..} if tool_call_id == "launch" => {
+                    launch_events.push(serde_json::from_str::<Value>(&content).unwrap());
+                }
+                agd_providers::types::StreamEvent::TextDelta {text} => assert!(!text.contains("premature")),
+                _ => {}
+            }
+        }
+        assert_eq!(launch_events.len(), 2);
+        assert_eq!(launch_events[0]["status"], "running");
+        assert_eq!(launch_events[1]["compact_result"], "Found the requested setting.");
+    }
+
+    #[tokio::test]
+    async fn steer_wakes_join_and_reaps_the_pending_background_worker() {
+        use crate::engine::{TurnEngine, TurnRequest};
+        let tmp = tempfile::tempdir().unwrap();
+        let queue = Arc::new(crate::ipc::SteeringQueue::new());
+        let transport = Arc::new(BackgroundTransport { steer: Some(queue.clone()), ..Default::default() });
+        let router = anthropic_router(transport);
+        let mut backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = OrchestrationToolSuite::new(tmp.path(), backend.clone(), Arc::new(Mutex::new(IntentionScheduler::new())), router.clone(), "sonnet");
+        let mut registry = ToolRegistry::new();
+        suite.register_banked_into(&mut registry);
+        let mut engine = TurnEngine::new(router, registry, PolicyConfig::default_personal(), SecretRedactor::default(), ElisionConfig::default());
+        let mut request = TurnRequest::new("sonnet","Work independently");
+        request.steer_queue = Some(queue.clone());
+        let report = tokio::time::timeout(Duration::from_secs(5), engine.run_turn(&mut backend,
+            request, || queue.take_steer())).await.expect("steer should wake the join").unwrap();
+        assert_eq!(report.outcome, agd_core::schema::TurnOutcome::CancelledBySteer);
+        assert_eq!(report.pending_steer.as_deref(), Some("change direction"));
+        let notices: Vec<_> = report.exchange.steps.iter().flat_map(|s| &s.post_tool_notices).collect();
+        assert_eq!(notices.iter().filter(|n| n.contains("Background worker probe was cancelled.")).count(), 1);
+    }
+
+    #[derive(Default)]
+    struct FailingCoderTransport {
+        beta_started: Notify,
+        alpha_failed: Notify,
+        resume_beta: Notify,
+    }
+
+    impl HttpTransport for FailingCoderTransport {
+        fn post_stream<'a>(&'a self, req: HttpRequest) -> ProviderFuture<'a, agd_providers::Result<BoxByteStream>> {
+            Box::pin(async move {
+                let body = String::from_utf8_lossy(&req.body);
+                if body.contains("write beta") && !body.contains("created src/beta.rs") {
+                    self.beta_started.notify_one();
+                    self.resume_beta.notified().await;
+                }
+                if body.contains("write alpha") && body.contains("created src/alpha.rs") {
+                    self.beta_started.notified().await;
+                    self.alpha_failed.notify_one();
+                    return Err(agd_providers::ProviderError::Transport("scripted worker failure".into()));
+                }
+                PromptRoutedCoderTransport.post_stream(req).await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_coder_siblings_overlap_and_return_independent_receipts_and_results() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        tokio::fs::create_dir_all(&repo).await.unwrap();
+        init_git_repo(&repo).await;
+        let transport = Arc::new(FailingCoderTransport::default());
+        let mut backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = OrchestrationToolSuite::new(&repo, backend.clone(),
+            Arc::new(Mutex::new(IntentionScheduler::new())), anthropic_router(transport.clone()), "sonnet")
+            .with_worktree_root(tmp.path().join("workers")).with_sandbox_capabilities(test_caps());
+        let mut registry = ToolRegistry::new();
+        suite.register_banked_into(&mut registry);
+        let dispatcher = ToolDispatcher::new(registry, PolicyConfig::default_personal(), SecretRedactor::default(), ElisionConfig::default());
+        let calls = ["alpha", "beta"].map(|id| ToolCall {
+            name: TOOL_SUBAGENT_SPAWN.into(), id: format!("launch-{id}"),
+            arguments: json!({"id": id, "role":"coder","prompt":format!("write {id}")}),
+            malformed: None, repaired: false,
+        });
+        let (mut receipts, mut logs) = (0, 0);
+        let mut no_steer = || None;
+        let run = dispatcher.dispatch_batch(&mut backend, &ShardId::Continuum, &Principal::Continuum,
+            None, TaintLevel::LocalRepo, 1000, &mut receipts, &mut logs, &calls, &mut no_steer);
+        let release = async {
+            transport.alpha_failed.notified().await;
+            transport.resume_beta.notify_one();
+        };
+        let (batch, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(run, release)
+        }).await.expect("alpha must fail while beta's request is in flight");
+        let batch = batch.unwrap();
+        assert_eq!((receipts, logs), (2, 2));
+        for (index, outcome) in batch.outcomes.iter().enumerate() {
+            assert_eq!(outcome.result.tool_call_id, calls[index].id);
+            let receipt = backend.get(&ShardId::Continuum, &keys::receipt(index as u64), &Prop::Json).unwrap().unwrap();
+            let receipt: agd_core::schema::ActionReceipt = serde_json::from_slice(&receipt.value).unwrap();
+            assert_eq!(receipt.tool_call_id, calls[index].id);
+        }
+        assert_eq!(batch.final_taint, TaintLevel::UntrustedExternal);
+        let failure = &batch.outcomes[0].result;
+        assert!(failure.is_error, "{}", failure.content);
+        let payload: Value = serde_json::from_str(&failure.content).unwrap();
+        assert_eq!(payload["id"], "alpha");
+        assert!(payload["error"].as_str().unwrap().contains("scripted worker failure"));
+        assert!(Path::new(payload["preserved_worktree"].as_str().unwrap()).join("src/alpha.rs").is_file());
+        assert!(!repo.join("src/alpha.rs").exists());
+        assert!(!batch.outcomes[1].result.is_error);
+        assert!(repo.join("src/beta.rs").is_file());
+    }
+
+    #[tokio::test]
+    async fn failed_coder_keeps_edits_while_sibling_finishes_and_parent_receives_both() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        tokio::fs::create_dir_all(&repo).await.unwrap();
+        init_git_repo(&repo).await;
+        let transport = Arc::new(FailingCoderTransport::default());
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = OrchestrationToolSuite::new(&repo, backend.clone(),
+            Arc::new(Mutex::new(IntentionScheduler::new())), anthropic_router(transport.clone()), "sonnet")
+            .with_worktree_root(tmp.path().join("workers")).with_sandbox_capabilities(test_caps());
+        let ctx = ToolExecutionContext {
+            principal: Principal::Continuum, taint: TaintLevel::TrustedUser, sandbox: None,
+            tool_call_id: "mixed".into(), approval: None,
+        };
+        let swarm = ShardId::Swarm("mixed".into());
+        let run = suite.execute(TOOL_SWARM_RUN, json!({
+            "swarm_id":"mixed","goal":"two edits","max_concurrency":2,
+            "workers":[{"name":"alpha","role":"coder","prompt":"write alpha"},
+                       {"name":"beta","role":"coder","prompt":"write beta"}]
+        }), &ctx);
+        let release = async {
+            while backend.list_prefix(&swarm, "board/", 1).unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            transport.resume_beta.notify_one();
+        };
+        let (output, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(run, release)
+        }).await.expect("failure must reach the board while beta is still running");
+        let output = output.unwrap();
+        assert!(output.is_error);
+        let payload: Value = serde_json::from_str(&output.content).unwrap();
+        let failure = &payload["worker_failures"][0];
+        assert_eq!(failure["id"], "alpha");
+        assert!(failure["error"].as_str().unwrap().contains("scripted worker failure"));
+        let wt = Path::new(failure["preserved_worktree"].as_str().unwrap());
+        assert!(wt.join("src/alpha.rs").is_file());
+        assert!(!repo.join("src/alpha.rs").exists());
+        assert!(repo.join("src/beta.rs").is_file());
+        assert_eq!(payload["workers"][0]["id"], "beta");
+        let parent = backend.get(&ShardId::Continuum, &keys::registry(&swarm.slug()), &Prop::Summary)
+            .unwrap().unwrap();
+        let report: crate::engine::SwarmReport = serde_json::from_slice(&parent.value).unwrap();
+        assert_eq!(report.worker_failures[0].id, "alpha");
+        assert_eq!(report.worker_reports[0].id, "beta");
+        assert!(report.total_tokens_used > report.worker_reports[0].tokens_used);
     }
 
     #[tokio::test]
@@ -3484,5 +3893,130 @@ mod tests {
             .unwrap();
         assert!(!direct_set.result.is_error, "{}", direct_set.result.content);
         assert_eq!(direct_set.result.taint, TaintLevel::TrustedUser);
+    }
+
+    #[tokio::test]
+    async fn subagent_spawn_selects_role_tier_models_and_honors_explicit_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let transport = Arc::new(MockTransport::new());
+        for _ in 0..5 {
+            transport.push_sse_chunks(sse_text_response("ok"));
+        }
+
+        let llama = Arc::new(ChatCompletionsDialect::new(
+            ChatCompletionsConfig::llama_cpp("http://127.0.0.1:8080"),
+        ));
+        let router = Arc::new(
+            ModelRouter::new(transport.clone())
+                .with_endpoint(EndpointProfile::new(
+                    "llama-multi",
+                    ProviderId::Local,
+                    llama,
+                    LocalSlotPolicy::MultiSlot { n_parallel: 4 },
+                ))
+                .with_alias(
+                    "default-m",
+                    "llama-multi",
+                    ModelId::new(ProviderId::Local, "default-model-id"),
+                )
+                .with_alias(
+                    "fast-m",
+                    "llama-multi",
+                    ModelId::new(ProviderId::Local, "fast-model-id"),
+                )
+                .with_alias(
+                    "deep-m",
+                    "llama-multi",
+                    ModelId::new(ProviderId::Local, "deep-model-id"),
+                ),
+        );
+
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let scheduler = Arc::new(Mutex::new(IntentionScheduler::new()));
+        let suite = OrchestrationToolSuite::new(dir.path(), backend, scheduler, router, "default-m")
+            .without_worktree_manager()
+            .with_sandbox_capabilities(test_caps())
+            .with_tier_models(Some("fast-m".into()), Some("deep-m".into()));
+
+        let ctx = ToolExecutionContext {
+            principal: Principal::Continuum,
+            taint: TaintLevel::TrustedUser,
+            sandbox: None,
+            tool_call_id: "tc-tier".into(),
+            approval: None,
+        };
+
+        for (role, expected_model) in [
+            ("explore", "fast-model-id"),
+            ("verifier", "fast-model-id"),
+            ("plan", "deep-model-id"),
+            ("coder", "deep-model-id"),
+        ] {
+            let res = suite
+                .execute(
+                    TOOL_SUBAGENT_SPAWN,
+                    json!({ "role": role, "prompt": "check" }),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert!(!res.is_error, "role {role} failed: {}", res.content);
+            let req = transport.take_recorded().pop().unwrap();
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["model"], expected_model, "role {role}");
+        }
+
+        // Explicit model override beats role tier selection.
+        let res = suite
+            .execute(
+                TOOL_SUBAGENT_SPAWN,
+                json!({ "role": "explore", "prompt": "check", "model": "deep-m" }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "explicit override failed: {}", res.content);
+        let req = transport.take_recorded().pop().unwrap();
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(body["model"], "deep-model-id");
+
+        // Unresolvable tier alias falls back to default_model cleanly.
+        let suite_fallback = suite.with_tier_models(Some("missing-fast".into()), None);
+        assert_eq!(
+            suite_fallback.resolve_model_for_role(None, AgentRole::Explore),
+            "default-m"
+        );
+        assert_eq!(
+            suite_fallback.resolve_model_for_role(None, AgentRole::Coder),
+            "default-m"
+        );
+    }
+
+    #[test]
+    fn parse_shard_cuts_supports_optional_mount_names_and_key_prefixes() {
+        let cuts = parse_shard_cuts(&[
+            "project:repo-1".into(),
+            "arch=topic:design".into(),
+            "project:repo-2/notes/,docs/".into(),
+            "mem=topic:sprint/tasks/,decisions/".into(),
+        ])
+        .unwrap();
+
+        assert_eq!(cuts.len(), 4);
+        assert_eq!(cuts[0].mount_name, "project_repo-1");
+        assert_eq!(cuts[0].shard, ShardId::Project("repo-1".into()));
+        assert!(cuts[0].key_prefixes.is_empty());
+
+        assert_eq!(cuts[1].mount_name, "arch");
+        assert_eq!(cuts[1].shard, ShardId::Topic("design".into()));
+        assert!(cuts[1].key_prefixes.is_empty());
+
+        assert_eq!(cuts[2].mount_name, "project_repo-2");
+        assert_eq!(cuts[2].shard, ShardId::Project("repo-2".into()));
+        assert_eq!(cuts[2].key_prefixes, vec!["notes/", "docs/"]);
+
+        assert_eq!(cuts[3].mount_name, "mem");
+        assert_eq!(cuts[3].shard, ShardId::Topic("sprint".into()));
+        assert_eq!(cuts[3].key_prefixes, vec!["tasks/", "decisions/"]);
     }
 }

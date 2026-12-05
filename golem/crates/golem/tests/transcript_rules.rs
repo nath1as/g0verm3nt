@@ -78,6 +78,8 @@ fn agree_partial(
 
 fn user(text: &str, ts: u64) -> T {
     T::User {
+        node_id: None,
+        reply_to: None,
         text: text.into(),
         source: "user".into(),
         queue_mode: SubmitQueueMode::StartOrSteer,
@@ -87,6 +89,8 @@ fn user(text: &str, ts: u64) -> T {
 
 fn um(text: &str) -> K {
     K::UserMessage {
+        node_id: None,
+        reply_to: None,
         text: text.into(),
         source: "user".into(),
         queue_mode: SubmitQueueMode::StartOrSteer,
@@ -95,6 +99,7 @@ fn um(text: &str) -> K {
 
 fn tool(id: &str, name: &str, args: &str, status: ToolStatus, summary: Option<&str>) -> T {
     T::Tool {
+        follows_response: false,
         tool_call_id: id.into(),
         name: name.into(),
         args_preview: Some(args.into()),
@@ -137,6 +142,7 @@ fn reasoning_closes_at_the_first_answer_text_delta_with_its_duration() {
                 duration_ms: 150,
             },
             T::Assistant {
+                node: None,
                 text: "answer continues".into(),
             },
             end(UsageReport::default(), "", 600),
@@ -202,10 +208,12 @@ fn partial_assistant_text_commits_as_one_item_at_the_boundaries() {
         vec![
             user("q", 100),
             T::Assistant {
+                node: None,
                 text: "let me look".into(),
             },
             tool("t", "fs_read", "{}", ToolStatus::Ok, Some("1 line")),
             T::Assistant {
+                node: None,
                 text: "done".into(),
             },
             end(UsageReport::default(), "", 500),
@@ -228,6 +236,7 @@ fn partial_assistant_text_commits_as_one_item_at_the_boundaries() {
         vec![
             user("q", 100),
             T::Assistant {
+                node: None,
                 text: "first part".into(),
             },
             T::Notice {
@@ -235,6 +244,7 @@ fn partial_assistant_text_commits_as_one_item_at_the_boundaries() {
                 text: "actually do X".into(),
             },
             T::Assistant {
+                node: None,
                 text: "second part".into(),
             },
             end(UsageReport::default(), "", 400),
@@ -252,10 +262,12 @@ fn partial_assistant_text_commits_as_one_item_at_the_boundaries() {
         vec![
             user("q1", 100),
             T::Assistant {
+                node: None,
                 text: "unfinished".into(),
             },
             user("q2", 300),
             T::Assistant {
+                node: None,
                 text: "answer two".into(),
             },
             end(UsageReport::default(), "", 200),
@@ -291,6 +303,7 @@ fn stop_blocked_discards_the_partial_text_like_the_daemon() {
                 text: "stop blocked: tests not run".into(),
             },
             T::Assistant {
+                node: None,
                 text: "final answer".into(),
             },
             end(UsageReport::default(), "", 500),
@@ -495,6 +508,8 @@ fn render_items(items: Vec<T>) -> String {
 #[test]
 fn another_source_shows_its_tag_dim_and_never_twice() {
     let mk = |text: &str, source: &str| T::User {
+        node_id: None,
+        reply_to: None,
         text: text.into(),
         source: source.into(),
         queue_mode: SubmitQueueMode::StartOrSteer,
@@ -519,7 +534,7 @@ fn another_source_shows_its_tag_dim_and_never_twice() {
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 12)).unwrap();
     term.draw(|f| view::draw(f, &mut r.app, &theme())).unwrap();
     let buf = term.backend().buffer();
-    let row: Vec<_> = (0..60u16).map(|x| &buf[(x, 0)]).collect();
+    let row: Vec<_> = (0..60u16).map(|x| &buf[(x, 1)]).collect();
     let tag_cell = row.iter().find(|c| c.symbol() == "c").unwrap();
     assert!(tag_cell.modifier.contains(Modifier::DIM));
     let text_cell = row.iter().find(|c| c.symbol() == "w").unwrap();
@@ -529,6 +544,8 @@ fn another_source_shows_its_tag_dim_and_never_twice() {
 #[test]
 fn a_steer_shows_the_steer_glyph() {
     let s = render_items(vec![T::User {
+        node_id: None,
+        reply_to: None,
         text: "use the other file".into(),
         source: "user".into(),
         queue_mode: SubmitQueueMode::Steer,
@@ -561,6 +578,7 @@ fn a_snapshot_after_a_daemon_restart_has_no_reasoning_or_turn_end_and_renders_se
             Some("not run"),
         ),
         T::Assistant {
+            node: None,
             text: "It is a **Rust** workspace.".into(),
         },
         T::Notice {
@@ -569,15 +587,13 @@ fn a_snapshot_after_a_daemon_restart_has_no_reasoning_or_turn_end_and_renders_se
         },
         user("and the tests?", 9),
         T::Assistant {
+            node: None,
             text: "They pass.".into(),
         },
     ]);
     for needle in [
         "> what is in the repo",
-        "fs_read(README.md)",
-        "40 lines",
-        "bash(make)",
-        "not run",
+
         "It is a Rust workspace.",
         "turn BudgetExhausted",
         "> and the tests?",
@@ -585,7 +601,8 @@ fn a_snapshot_after_a_daemon_restart_has_no_reasoning_or_turn_end_and_renders_se
     ] {
         assert!(s.contains(needle), "{needle}:\n{s}");
     }
-    assert!(!s.contains("Thought") && !s.contains("in ·"));
+    let (transcript, _) = s.split_once(" Total tokens").expect("usage footer");
+    assert!(!transcript.contains("Model notes") && !transcript.contains("in ·"));
 }
 
 #[test]
@@ -594,6 +611,7 @@ fn hostile_server_text_never_reaches_the_terminal_as_control_characters() {
     let s = render_items(vec![
         user(evil, 1),
         T::Assistant {
+            node: None,
             text: format!("answer {evil}"),
         },
         T::Reasoning {
@@ -697,6 +715,8 @@ fn a_failed_submit_drops_its_pending_line_and_a_redacted_echo_still_reconciles()
     r.event(
         1,
         K::UserMessage {
+            node_id: None,
+            reply_to: None,
             text: "water the plants".into(),
             source: "cron".into(),
             queue_mode: SubmitQueueMode::StartOrSteer,

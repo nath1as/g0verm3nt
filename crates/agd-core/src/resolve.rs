@@ -889,6 +889,7 @@ mod tests {
     fn plan_breakdown_splits_the_estimate_into_tools_tiers_and_tool_results() {
         let mut input = base_input();
         input.tier2_exchanges = vec![StreamExchange {
+            node: None,
             seq: 1,
             source: InputSource::InteractiveUser,
             user_text: "u".repeat(400),
@@ -981,6 +982,7 @@ mod tests {
             });
         }
         StreamExchange {
+            node: None,
             seq,
             source: InputSource::InteractiveUser,
             user_text: user.to_string(),
@@ -1229,6 +1231,7 @@ mod tests {
         let mut input = base_input();
         input.tier1_mounts[0].taint = TaintLevel::TrustedUser;
         input.tier2_exchanges.push(StreamExchange {
+            node: None,
             seq: 1,
             source: InputSource::InteractiveUser,
             user_text: "fetch web".into(),
@@ -1373,6 +1376,7 @@ mod tests {
         is_error: bool,
     ) -> StreamExchange {
         StreamExchange {
+            node: None,
             seq,
             source: InputSource::InteractiveUser,
             user_text: format!("step {seq}"),

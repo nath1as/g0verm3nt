@@ -1803,6 +1803,7 @@ mod tests {
         let model = ModelId::new(ProviderId::Anthropic, "claude-sonnet-4-5");
 
         let ex1 = StreamExchange {
+            node: None,
             seq: 1,
             source: InputSource::InteractiveUser,
             user_text: "Inspect Cargo.toml dependencies".to_string(),
@@ -1831,6 +1832,7 @@ mod tests {
         };
 
         let ex2 = StreamExchange {
+            node: None,
             seq: 2,
             source: InputSource::InteractiveUser,
             user_text: "Run speculative edit on lib.rs".to_string(),

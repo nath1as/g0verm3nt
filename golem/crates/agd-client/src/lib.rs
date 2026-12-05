@@ -200,6 +200,8 @@ pub struct Client<T: Transport> {
     newest_event_id: Option<u64>,
     subscribed: bool,
     handle_server_requests: bool,
+    /// Conversation-local operations use this channel. Host settings and reports stay global.
+    thread_id: Option<String>,
 }
 
 /// Client over a Unix socket.
@@ -240,6 +242,7 @@ impl<T: Transport> Client<T> {
             newest_event_id: None,
             subscribed: false,
             handle_server_requests: false,
+            thread_id: None,
         }
     }
 
@@ -318,11 +321,38 @@ impl<T: Transport> Client<T> {
         self.handle_server_requests = on;
     }
 
+    pub fn target_thread(&mut self, id: Option<&str>) {
+        self.thread_id = id.filter(|id| *id != "main").map(str::to_owned);
+    }
+
+    pub async fn thread_list(&mut self) -> Result<Vec<agd_proto::ConversationThread>> {
+        match self.request(Request::ThreadList).await? {
+            Response::ThreadList { threads } => Ok(threads),
+            Response::Error { code, message } => Err(ClientError::Remote { code, message }),
+            other => Err(ClientError::Protocol(format!(
+                "unexpected ThreadList response: {other:?}"
+            ))),
+        }
+    }
+
     /// Send `req` and wait for its response, buffering any `evt`/`sreq` frames read meanwhile.
     pub async fn request(&mut self, req: Request) -> Result<Response> {
         let id = self.next_id;
         self.next_id += 1;
-        let is_subscribe = matches!(req, Request::Subscribe { .. });
+        let req = match (&self.thread_id, req) {
+            (Some(id), Request::Subscribe { since_event_id }) => Request::SubscribeThread {
+                thread_id: id.clone(), since_event_id,
+            },
+            (Some(id), request @ (Request::Status | Request::StreamSnapshot | Request::AgathoReport { .. }
+                | Request::Steer { .. } | Request::FollowUp { .. } | Request::SetModel { .. }
+                | Request::ShardList | Request::ShardMount { .. } | Request::ShardUnmount { .. }
+                | Request::ShardRefresh { .. }
+                | Request::SubmitPrompt { .. } | Request::AnswerQuestion { .. }
+                | Request::ResolveApproval { .. } | Request::ContextReport | Request::Clean)) =>
+                Request::ThreadRequest { thread_id: id.clone(), request: Box::new(request) },
+            (_, req) => req,
+        };
+        let is_subscribe = matches!(req, Request::Subscribe { .. } | Request::SubscribeThread { .. });
         let is_unsubscribe = matches!(req, Request::Unsubscribe);
         self.transport.send(Frame::Req { id, body: req }).await?;
         loop {
@@ -449,6 +479,7 @@ impl<T: Transport> Client<T> {
             } => {
                 self.pending
                     .retain(|m| !matches!(m, ServerMessage::Event(_)));
+                self.newest_event_id = latest_event_id;
                 Ok(Subscription {
                     events,
                     latest_event_id,
@@ -568,12 +599,38 @@ impl<T: Transport> Client<T> {
         message: impl Into<String>,
         model_alias: Option<String>,
     ) -> Result<String> {
+        self.submit_prompt_in(source, mode, message, model_alias, None)
+            .await
+    }
+
+    pub async fn submit_prompt_in(
+        &mut self,
+        source: impl Into<String>,
+        mode: SubmitQueueMode,
+        message: impl Into<String>,
+        model_alias: Option<String>,
+        workspace: Option<String>,
+    ) -> Result<String> {
+        self.submit_prompt_to(source, mode, message, model_alias, workspace, None).await
+    }
+
+    pub async fn submit_prompt_to(
+        &mut self,
+        source: impl Into<String>,
+        mode: SubmitQueueMode,
+        message: impl Into<String>,
+        model_alias: Option<String>,
+        workspace: Option<String>,
+        reply_to: Option<agd_proto::ConversationNodeRef>,
+    ) -> Result<String> {
         self.request_ack(
             Request::SubmitPrompt {
+                reply_to,
                 source: source.into(),
                 mode,
                 message: message.into(),
                 model_alias,
+                workspace,
             },
             "SubmitPrompt",
         )
@@ -640,6 +697,27 @@ impl<T: Transport> Client<T> {
                 "unexpected response to Status: {other:?}"
             ))),
         }
+    }
+
+    pub async fn answer_question(&mut self, id: String, answer: String) -> Result<String> {
+        self.answer_question_in(id, answer, None).await
+    }
+
+    pub async fn answer_question_in(
+        &mut self,
+        id: String,
+        answer: String,
+        workspace: Option<String>,
+    ) -> Result<String> {
+        self.request_ack(
+            Request::AnswerQuestion {
+                id,
+                answer,
+                workspace,
+            },
+            "AnswerQuestion",
+        )
+        .await
     }
 
     pub async fn resolve_approval(

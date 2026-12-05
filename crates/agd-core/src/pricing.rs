@@ -58,7 +58,7 @@ impl ProviderCacheSpec {
                 cache_write_multiplier: 1.0,
                 cache_read_multiplier: 0.50,
             },
-            ProviderId::Local | ProviderId::Agy => Self {
+            ProviderId::Local | ProviderId::Codex | ProviderId::Agy => Self {
                 min_cache_tokens: 0,
                 cache_ttl_ms: 0,
                 supports_explicit_breakpoints: false,
@@ -125,6 +125,7 @@ impl ProviderCacheSpec {
                     spec.cache_read_multiplier = 0.25;
                 }
             }
+            ProviderId::Codex => {}
             ProviderId::Local | ProviderId::Agy => {
                 if name.contains("-vl")
                     || name.contains("vision")
@@ -257,7 +258,7 @@ impl ModelPricing {
                     (Self::from_spec(0.50, 2.0, &spec), false)
                 }
             }
-            ProviderId::Local | ProviderId::Agy => (
+            ProviderId::Local | ProviderId::Codex | ProviderId::Agy => (
                 Self {
                     input_per_mtok_usd: 0.0,
                     cached_input_per_mtok_usd: 0.0,
@@ -377,6 +378,16 @@ pub struct CostLedger {
 impl CostLedger {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Keep the configured price tables when starting an independent conversation ledger.
+    pub fn with_fresh_usage(&self) -> Self {
+        Self {
+            custom_pricing: self.custom_pricing.clone(),
+            custom_price_source: self.custom_price_source.clone(),
+            builtin_list_prices: self.builtin_list_prices,
+            ..Self::default()
+        }
     }
 
     /// Register a custom [`ModelPricing`] override for `model`.

@@ -73,14 +73,22 @@ macro_rules! win_call {
         if $self.focus == Focus::Transcript {
             let (mut grid, layout) = $self.transcript_grid();
             let n = grid.rows.len();
-            $self.tw_load(&layout, n);
-            let $ctx = $self.transcript_ctx();
+            $self.tw_load(&layout, n, Some(&grid));
+            let $ctx = $self.transcript_ctx(&layout);
             let ev = {
                 let $vim = &mut $self.vim;
                 let $win = &mut $self.twin.win;
                 let $buf = &mut grid;
                 $body
             };
+            let ev = ev
+                .into_iter()
+                .map(|event| match event {
+                    Event::SetTop(0) => Event::SetTop(0),
+                    Event::SetTop(t) => Event::SetTop(layout.screen_row(t)),
+                    other => other,
+                })
+                .collect();
             $self.tw_store(&layout, n);
             let actions = $self.finish_vim(ev, true);
             $self.tw_after(&layout, n);
@@ -138,6 +146,10 @@ fn to_vkey(k: Key) -> Option<VKey> {
 impl App {
     // ---------------------------------------------------------------- the prompt window
 
+    pub(super) fn begin_thread_input(&mut self) {
+        self.vim_key(VKey::Char('i'));
+    }
+
     pub(super) fn sync_prompt_in(&mut self) {
         self.pwin.cur = self.input.pos();
     }
@@ -187,7 +199,7 @@ impl App {
 
     /// Esc in INSERT or REPLACE: to NORMAL in the prompt window (or the transcript window when
     /// there is nothing to edit; or the approval box when one is waiting).
-    pub(super) fn leave_insert(&mut self) -> Vec<Action> {
+    pub(super) fn leave_insert(&mut self, leave_thread: bool) -> Vec<Action> {
         self.sync_prompt_in();
         let ctx = self.prompt_ctx();
         let ev = self
@@ -196,6 +208,15 @@ impl App {
         self.sync_prompt_out();
         self.mode = Mode::Normal;
         self.reg_pending = false;
+        let origin = self.node_reply;
+        if matches!(origin, super::NodeReply::Editing | super::NodeReply::FromOverview) {
+            self.node_reply = super::NodeReply::Collapsed;
+            self.focus = Focus::Transcript;
+            if leave_thread && self.thread_id.is_some() {
+                self.return_to_thread_list();
+            }
+            return self.finish_vim(ev, false);
+        }
         if !self.approvals.is_empty() {
             self.focus_approval();
         } else if self.input.is_empty() {
@@ -206,45 +227,122 @@ impl App {
         self.finish_vim(ev, false)
     }
 
+    pub(super) fn return_to_thread_list(&mut self) {
+        let id = self.thread_id.clone();
+        self.switch_thread_view(None, false);
+        if let Some(slot) = id.as_deref().and_then(|id| self.transcript.thread_slot(id)) {
+            let (offset, line, child) = self.preview_reply_origin.take().unwrap_or_default();
+            let target = slot + offset;
+            let belongs = self.transcript.entries.get(target).is_some_and(|entry| entry.overview_thread == id);
+            let target = if belongs { target } else { slot };
+            self.transcript.selected = Some(target);
+            self.transcript.selected_child = child.filter(|_| belongs);
+            self.twin.cur.slot = target;
+            self.twin.cur.off = if belongs { line } else { 0 };
+            self.twin.at_end = false;
+            self.follow = false;
+        }
+    }
+
     // ---------------------------------------------------------------- the transcript window
 
     /// The rendered rows of the transcript as a text grid (what is drawn, one line per row),
     /// and the layout they came from.
     pub fn transcript_grid(&mut self) -> (RowGrid, Layout) {
-        let width = self.geom.width.max(1);
+        let width = self.transcript_width();
         let theme = self.theme;
         let row_of = |line: &ratatui::text::Line<'static>, item: Option<usize>| Row {
-            text: plain_text(line),
+            text: if line
+                .spans
+                .first()
+                .is_some_and(|s| s.content.trim_start_matches(' ') == theme.glyphs.border.vertical_left)
+            {
+                format!(
+                    "{}{}",
+                    " ".repeat(line.spans[0].content.chars().count()),
+                    line.spans
+                        .iter()
+                        .skip(1)
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                )
+            } else {
+                plain_text(line)
+            },
             gutter: rowmark::gutter_width(line),
             join: rowmark::join_of(line),
             skip: rowmark::mark_of(line) == rowmark::Mark::Skip,
             item,
         };
-        if self.transcript.is_empty() && self.pending.iter().all(|p| p.kind != PendingKind::Start) {
+        if self.node_focus.is_none() && self.transcript.is_empty() && self.pending.iter().all(|p| p.kind != PendingKind::Start) {
             let lines = crate::view::welcome_lines(self, &theme);
             let rows: Vec<Row> = lines.iter().map(|l| row_of(l, None)).collect();
             let layout = Layout {
+                runs: Vec::new(),
+                focus: None,
+                children: Vec::new(),
+                parts: Vec::new(),
+                frame_rows: Vec::new(),
+                show_details: false,
                 starts: Vec::new(),
                 total: rows.len(),
                 live_start: 0,
             };
             return (RowGrid::new(rows), layout);
         }
-        let layout = self.transcript.layout(width, &theme);
+        let (layout, pending) = self.transcript_layout();
         let visible = self
             .transcript
             .visible(&layout, 0, layout.total, width, &theme);
-        let mut rows: Vec<Row> = visible.iter().map(|(l, i)| row_of(l, *i)).collect();
-        for l in crate::view::pending_start_lines(self, width, &theme, layout.total > 0) {
-            rows.push(row_of(&l, None));
-        }
-        (RowGrid::new(rows), layout)
+        let mut rows: Vec<Row> = visible
+            .iter()
+            .filter(|(l, _)| !crate::items::is_frame_cap(l))
+            .map(|(l, i)| row_of(l, *i))
+            .collect();
+        rows.extend(pending.iter().filter(|l| !crate::items::is_frame_cap(l)).map(|l| row_of(l, None)));
+        (RowGrid::new(rows), layout.into_text_layout())
     }
 
-    fn transcript_ctx(&self) -> Ctx {
+    fn transcript_layout(&mut self) -> (Layout, Vec<ratatui::text::Line<'static>>) {
+        let width = self.transcript_width();
+        let mut layout = self.transcript.focused_layout(width, &self.theme, self.mode.shows_transcript_details(), self.node_focus.as_ref().filter(|_| !self.focus_main_prompt));
+        let pending = crate::view::pending_start_lines(self, width, &self.theme, layout.total > 0);
+        for (i, line) in pending.iter().enumerate() {
+            if crate::items::is_frame_cap(line) {
+                layout.frame_rows.push(layout.total + i);
+            }
+        }
+        (layout, pending)
+    }
+
+    pub(super) fn reveal_question(&mut self, id: &str) {
+        let Some((slot, _)) = self.transcript.question_owner(id) else { return };
+        let question = crate::transcript::ChildNode::Question(id.into());
+        self.transcript.unfold_question(slot, &question);
+        let (layout, _) = self.transcript_layout();
+        if let Some(row) = layout.child_start(&question, slot) {
+            let text_row = layout.text_row(row);
+            self.twin.cur = layout.into_text_layout().anchor_of(
+                text_row, 0, self.transcript.entries.len(), self.transcript.dropped,
+            );
+            self.twin.at_end = false;
+            self.follow = false;
+            self.top = row.saturating_sub(self.geom.view_h / 2);
+            self.focus = Focus::Transcript;
+        }
+        self.transcript.selected = Some(slot);
+        self.transcript.selected_child = Some(question);
+    }
+
+    fn transcript_ctx(&self, layout: &Layout) -> Ctx {
+        let top = self.current_top();
+        let start = layout.text_row(top);
         Ctx {
-            view_top: self.current_top(),
-            view_height: self.geom.view_h.max(1),
+            view_top: start,
+            view_height: layout
+                .text_row(top + self.geom.view_h)
+                .saturating_sub(start)
+                .max(1),
             scrolloff: 3,
             host_search: true,
         }
@@ -256,12 +354,20 @@ impl App {
         if self.twin.at_end {
             return last;
         }
-        layout.row_of(
+        let row = layout.row_of(
             self.twin.cur,
             self.transcript.entries.len(),
             self.transcript.dropped,
             total,
-        )
+        );
+        if let Some(child) = &self.transcript.selected_child
+            && let Some(slot) = self.transcript.selected
+            && layout.child_at(row) != Some(child)
+            && let Some(start) = layout.child_start(child, slot)
+        {
+            return start;
+        }
+        row
     }
 
     /// The VISUAL selection in the transcript, as a region of `grid`'s rows.
@@ -273,37 +379,33 @@ impl App {
         let items = self.transcript.entries.len();
         let dropped = self.transcript.dropped;
         let mut w = self.twin.win.clone();
-        w.cur = Pos::new(self.cursor_row(layout, total), self.twin.cur.col);
+        w.cur = Pos::new(self.cursor_row(layout, total), layout.screen_col(self.twin.cur, dropped));
         w.anchor = Pos::new(
             layout.row_of(self.twin.vis, items, dropped, total),
-            self.twin.vis.col,
+            layout.screen_col(self.twin.vis, dropped),
         );
         self.vim.selection(&w, grid)
     }
 
     /// Put the window's positions into `win` as rows of the current layout.
-    fn tw_load(&mut self, layout: &Layout, total: usize) {
+    fn tw_load(&mut self, layout: &Layout, total: usize, grid: Option<&RowGrid>) {
         let items = self.transcript.entries.len();
         let dropped = self.transcript.dropped;
-        let row = |a: Anchor| layout.row_of(a, items, dropped, total);
-        let t = &mut self.twin;
-        let cur_row = if t.at_end {
-            total.saturating_sub(1)
-        } else {
-            row(t.cur)
+        let pos = |a: Anchor, row: usize| {
+            let col = layout.screen_col(a, dropped);
+            // An anchor can land on a shorter line, a gap or an empty pinned body after
+            // rewrapping or switching render modes. Keep Vim positions inside that row.
+            Pos::new(row, grid.map_or(col, |g| col.min(g.line(row).chars().count())))
         };
-        t.win.cur = Pos::new(cur_row, t.cur.col);
-        t.win.anchor = Pos::new(row(t.vis), t.vis.col);
-        t.win.marks = t
-            .marks
-            .iter()
-            .map(|(c, a)| (*c, Pos::new(row(*a), a.col)))
-            .collect();
-        t.win.jumps = t.jumps.iter().map(|a| Pos::new(row(*a), a.col)).collect();
+        let resolve = |a: Anchor| pos(a, layout.row_of(a, items, dropped, total));
+        let cur_row = self.cursor_row(layout, total);
+        let t = &mut self.twin;
+        t.win.cur = pos(t.cur, cur_row);
+        t.win.anchor = resolve(t.vis);
+        t.win.marks = t.marks.iter().map(|(c, a)| (*c, resolve(*a))).collect();
+        t.win.jumps = t.jumps.iter().map(|a| resolve(*a)).collect();
         t.win.jump_idx = t.jump_idx.min(t.win.jumps.len());
-        t.win.last_visual = t
-            .last_vis
-            .map(|(a, b, k)| (Pos::new(row(a), a.col), Pos::new(row(b), b.col), k));
+        t.win.last_visual = t.last_vis.map(|(a, b, k)| (resolve(a), resolve(b), k));
     }
 
     /// Turn the window's row positions back into anchors.
@@ -325,14 +427,17 @@ impl App {
     /// scroll position.
     fn tw_after(&mut self, layout: &Layout, total: usize) {
         let items = self.transcript.entries.len();
+        self.transcript.selected_child = None;
         let row = self.cursor_row(layout, total);
         let slot = layout
             .anchor_of(row, 0, items, self.transcript.dropped)
             .slot;
         self.transcript.selected = (slot < items).then_some(slot);
+        self.transcript.selected_child = layout.child_at(row).cloned();
+        if self.transcript.selected_child.is_some() { self.twin.at_end = false; }
         let last = total.saturating_sub(1);
         let top_now = self.current_top();
-        if row >= last {
+        if row >= last && self.transcript.selected_child.is_none() {
             self.follow = true;
             self.top = self.max_top();
             return;
@@ -341,7 +446,7 @@ impl App {
             self.top = top_now;
         }
         self.follow = false;
-        self.reveal_cursor(row, total);
+        self.reveal_cursor(layout.screen_row(row), layout.screen_row(total));
     }
 
     /// Scroll just enough to keep `row` visible with `scrolloff` lines of context.
@@ -365,6 +470,46 @@ impl App {
 
     // ---------------------------------------------------------------- keys
 
+    fn move_by_node(&mut self, forward: bool, count: usize) {
+        let (layout, pending) = self.transcript_layout();
+        let total = layout.text_row(layout.total + pending.len());
+        let layout = layout.into_text_layout();
+        let row = self.cursor_row(&layout, total);
+        let mut starts: Vec<_> = layout.navigation_starts().collect();
+        starts.extend(layout.children.iter().map(|c| c.start));
+        starts.sort_unstable();
+        starts.dedup();
+        if starts.is_empty() {
+            return;
+        }
+        let index = if row >= layout.total {
+            starts.len()
+        } else {
+            starts.partition_point(|&start| start <= row).saturating_sub(1)
+        };
+        if forward && index == starts.len() {
+            return;
+        }
+        let next = if forward {
+            (index + count).min(starts.len() - 1)
+        } else {
+            index.saturating_sub(count)
+        };
+        if next == index && (forward || row == starts[next]) {
+            return;
+        }
+        self.tw_load(&layout, total, None);
+        let row = if layout.live_row(starts[next]) {
+            layout.follow_row(layout.total)
+        } else {
+            starts[next]
+        };
+        self.twin.win.cur = Pos::new(row, 0);
+        self.twin.win.want = vim::Want::Cell(0);
+        self.tw_store(&layout, total);
+        self.tw_after(&layout, total);
+    }
+
     pub(super) fn normal_key(&mut self, key: Key, armed: bool) -> Vec<Action> {
         if self.focus == Focus::Approval {
             return self.approval_window_key(key, armed);
@@ -372,7 +517,20 @@ impl App {
         let visual = self.mode != Mode::Normal;
         let pending = self.vim.has_pending();
         let plain = key.mods.is_empty();
+        let key = if !visual && !pending && plain && self.focus == Focus::Transcript && key.code == KeyCode::Insert {
+            Key::new(KeyCode::Char('i'))
+        } else {
+            key
+        };
         match key.code {
+            KeyCode::Char(c @ ('j' | 'k'))
+                if plain && !visual && self.focus == Focus::Transcript && !self.transcript.is_empty() =>
+            {
+                if let Some(count) = self.vim.take_navigation_count() {
+                    self.move_by_node(c == 'j', count);
+                    return Vec::new();
+                }
+            }
             KeyCode::Char('c') if key.mods == KeyModifiers::CONTROL => {
                 if pending || visual {
                     self.vim.cancel_pending();
@@ -388,11 +546,140 @@ impl App {
                 self.clear_view();
                 return Vec::new();
             }
+            KeyCode::Enter | KeyCode::Char('o' | ' ' | 'i')
+                if plain && !pending && !visual && self.focus == Focus::Transcript &&
+                    (key.code == KeyCode::Enter || !self.transcript.is_empty()) &&
+                    (key.code != KeyCode::Char('i') || self.has_capability(agd_proto::CAPABILITY_THREADS)) => {
+                let (grid, layout) = self.transcript_grid();
+                let row = self.cursor_row(&layout, grid.rows.len());
+                let slot = layout
+                    .anchor_of(
+                        row,
+                        0,
+                        self.transcript.entries.len(),
+                        self.transcript.dropped,
+                    )
+                    .slot;
+                if matches!(key.code, KeyCode::Enter | KeyCode::Char('o'))
+                    && let Some(child @ crate::transcript::ChildNode::Question(_)) = layout.child_at(row)
+                    && let Some(question) = self.transcript.question_for_node(slot, Some(child))
+                {
+                    let id = question.id.clone();
+                    if self.thread_overview() {
+                        let thread = self.transcript.entries.get(slot).and_then(|entry| match &entry.item {
+                            crate::transcript::Item::Thread(thread) => Some(thread.id.clone()),
+                            _ => entry.overview_thread.clone(),
+                        });
+                        if let Some(thread) = thread {
+                            self.switch_thread(Some(thread));
+                        }
+                    }
+                    self.apply_effect(commands::UiEffect::ComposeAnswer(id));
+                    return Vec::new();
+                }
+                if key.code == KeyCode::Char('i') {
+                    if self.thread_overview() {
+                        let thread = self.transcript.entries.get(slot).and_then(|entry| match &entry.item {
+                            crate::transcript::Item::Thread(thread) => Some(thread.id.clone()),
+                            _ => entry.overview_thread.clone(),
+                        });
+                        if let Some(thread) = thread {
+                            self.switch_thread(Some(thread));
+                            return Vec::new();
+                        }
+                    } else {
+                        let root = self.transcript.entries.iter().position(|entry| matches!(
+                            entry.item, crate::transcript::Item::Daemon(agd_proto::TranscriptItem::User { .. })
+                        ));
+                        self.node_focus = root.map(|slot| (slot, None));
+                        self.node_focus_ref = root.and_then(|slot| self.transcript.node_ref(slot, None));
+                        self.focus_main_prompt = false;
+                        self.reply_target = None;
+                        self.node_reply = super::NodeReply::Editing;
+                        self.follow = true;
+                    }
+                    self.focus = Focus::Prompt;
+                    self.begin_thread_input();
+                    return Vec::new();
+                }
+                if let Some(crate::transcript::Item::Thread(thread)) =
+                    self.transcript.entries.get(slot).map(|entry| &entry.item)
+                {
+                    if key.code == KeyCode::Char(' ') { return self.toggle_thread_preview(thread.id.clone()); }
+                    self.switch_thread_view(Some(thread.id.clone()), key.code == KeyCode::Char('o'));
+                    if key.code == KeyCode::Char('o') { self.node_reply = super::NodeReply::FromOverview; }
+                    return Vec::new();
+                }
+                if key.code == KeyCode::Enter
+                    && let Some(id) = self.transcript.entries.get(slot).and_then(|entry| entry.overview_thread.clone())
+                {
+                    self.switch_thread_view(Some(id), false);
+                    return Vec::new();
+                }
+                if key.code == KeyCode::Char('o')
+                    && let Some(id) = self.transcript.entries.get(slot).and_then(|e| e.overview_thread.clone())
+                {
+                    let root = self.transcript.thread_slot(&id).unwrap_or(slot);
+                    let anchor = layout.anchor_of(row, 0, self.transcript.entries.len(), self.transcript.dropped);
+                    self.preview_reply_origin = Some((slot - root, anchor.off, layout.child_at(row).cloned()));
+                    let target = self.transcript.node_ref(slot, layout.child_at(row));
+                    self.switch_thread(Some(id));
+                    self.reply_target = target;
+                    self.node_reply = super::NodeReply::FromOverview;
+                    return Vec::new();
+                }
+                self.transcript.selected = (slot < self.transcript.entries.len()).then_some(slot);
+                self.transcript.selected_child = layout.child_at(row).cloned();
+                if key.code == KeyCode::Char(' ') {
+                    self.twin.cur = layout.anchor_of(row, 0, self.transcript.entries.len(), self.transcript.dropped);
+                    self.twin.at_end = false;
+                    self.follow = false;
+                    self.transcript.toggle_branch(slot, layout.child_at(row), &layout);
+                    return Vec::new();
+                }
+                if key.code == KeyCode::Char('o') {
+                    self.twin.cur = layout.anchor_of(row, 0, self.transcript.entries.len(), self.transcript.dropped);
+                    self.transcript.selected = (slot < self.transcript.entries.len()).then_some(slot);
+                    self.follow = false;
+                    self.focus = Focus::Prompt;
+                    self.node_reply = super::NodeReply::Editing;
+                    self.reply_target = self.transcript.node_ref(slot, layout.child_at(row));
+                    self.begin_thread_input();
+                    return Vec::new();
+                }
+                let details = self.transcript.selected_properties().or_else(|| {
+                    if layout.live_row(row) {
+                        let live = &self.transcript.live;
+                        let mut lines =
+                            vec!["Current model response".into(), "Status  Streaming".into()];
+                        lines.extend(
+                            [&live.reasoning, &live.text]
+                                .into_iter()
+                                .filter(|text| !text.is_empty())
+                                .map(|text| text.to_string()),
+                        );
+                        Some(lines)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(details) = details {
+                    self.transcript.selected =
+                        (slot < self.transcript.entries.len()).then_some(slot);
+                    self.overlay = Some(Overlay::Node(details));
+                    self.overlay_scroll = 0;
+                }
+                return Vec::new();
+            }
             KeyCode::F(1) => {
                 self.open_help();
                 return Vec::new();
             }
             KeyCode::Esc if !pending && !visual => {
+                if self.thread_id.is_some() && self.search.is_none() {
+                    self.return_to_thread_list();
+                    return Vec::new();
+                }
                 self.search = None;
                 return Vec::new();
             }
@@ -409,6 +696,9 @@ impl App {
                 if plain && self.focus == Focus::Transcript && !pending && !visual =>
             {
                 // The transcript cannot be typed into: the key acts in the prompt window.
+                if self.node_reply == super::NodeReply::Collapsed {
+                    self.node_reply = super::NodeReply::Editing;
+                }
                 self.focus = Focus::Prompt;
             }
             _ => {}
@@ -831,7 +1121,7 @@ impl App {
             self.transcript.selected = Some(unit);
             let (off, col) =
                 self.transcript
-                    .match_pos(unit, nth, &query, self.geom.width.max(1), &self.theme);
+                    .match_pos(unit, nth, &query, self.transcript_width(), &self.theme);
             self.twin.cur = Anchor {
                 slot: unit,
                 off,

@@ -670,6 +670,7 @@ mod tests {
     async fn api_key_sent_via_header_never_url_and_encodes_system_tools_image_thinking() {
         let dialect = GeminiDialect::new(GeminiConfig::new("AIza-secret-key"));
         let plan = base_plan(vec![StreamExchange {
+            node: None,
             seq: 1,
             source: InputSource::InteractiveUser,
             user_text: "Inspect this chart".into(),
@@ -758,6 +759,7 @@ mod tests {
 
         let dialect = GeminiDialect::new(GeminiConfig::new("AIza-test"));
         let plan = base_plan(vec![StreamExchange {
+            node: None,
             seq: 1,
             source: InputSource::InteractiveUser,
             user_text: "Run SELECT 1".into(),
@@ -807,6 +809,7 @@ mod tests {
 
         // Round-trip into a follow-up request with ToolResult -> verifies thoughtSignature & functionResponse.name.
         let follow_plan = base_plan(vec![StreamExchange {
+            node: None,
             seq: 1,
             source: InputSource::InteractiveUser,
             user_text: "Run SELECT 1".into(),
@@ -875,6 +878,7 @@ mod tests {
 
         let dialect = GeminiDialect::new(GeminiConfig::new("AIza-test"));
         let plan = base_plan(vec![StreamExchange {
+            node: None,
             seq: 1,
             source: InputSource::InteractiveUser,
             user_text: "test".into(),
@@ -895,6 +899,7 @@ mod tests {
         assert_eq!(resp.blocks.len(), 2);
 
         let follow_plan = base_plan(vec![StreamExchange {
+            node: None,
             seq: 1,
             source: InputSource::InteractiveUser,
             user_text: "test".into(),

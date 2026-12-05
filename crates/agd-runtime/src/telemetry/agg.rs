@@ -261,6 +261,11 @@ pub struct ToolAgg {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RoleAgg {
     pub calls: u64,
+    /// Older roll-ups have no per-role token breakdown.
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub calls_with_token_breakdown: u64,
     pub billed_usd: f64,
 }
 
@@ -377,6 +382,8 @@ impl Agg {
         }
         let role = self.by_role.entry(c.role.clone()).or_default();
         role.calls += 1;
+        role.prompt_tokens += c.prompt_tokens();
+        role.calls_with_token_breakdown += 1;
         role.billed_usd += c.billed_usd;
         let m = self.by_model.entry(c.model.clone()).or_default();
         m.calls += 1;
@@ -536,6 +543,8 @@ impl Agg {
         for (k, v) in &o.by_role {
             let e = self.by_role.entry(k.clone()).or_default();
             e.calls += v.calls;
+            e.prompt_tokens += v.prompt_tokens;
+            e.calls_with_token_breakdown += v.calls_with_token_breakdown;
             e.billed_usd += v.billed_usd;
         }
         for (k, v) in &o.by_model {

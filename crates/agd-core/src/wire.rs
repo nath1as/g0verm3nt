@@ -398,6 +398,7 @@ mod tests {
 
     fn make_exchange(seq: u64, user_text: &str, steps: Vec<AssistantStep>, outcome: TurnOutcome) -> StreamExchange {
         StreamExchange {
+            node: None,
             seq,
             source: InputSource::InteractiveUser,
             user_text: user_text.to_string(),

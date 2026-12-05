@@ -9,7 +9,6 @@
    i to type a message, / for commands, g? for shortcuts
    esc for NORMAL: Vim motions, / searches, : runs a command
    alt-enter queues a follow-up while a turn is running
-
  ── /model ─────────────────────────────────────────────────────────────────────────────────────────
   anthropic
      anthropic:claude-sonnet-4-5            no key
@@ -26,5 +25,6 @@
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ > type a message, / for commands                                                                 │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
- INSERT   syn:small:text  ~/Code/proj                                  63% cached  $0.0011  ● local
+ Total tokens  10k in · 250 out · $0.0011 metered · 63% cached
+ INSERT   syn:small:text  ~/Code/proj                                                       ● local
  type to filter · up/down choose · enter select · esc cancel

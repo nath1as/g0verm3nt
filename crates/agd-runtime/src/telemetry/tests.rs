@@ -545,12 +545,20 @@ fn savings_figures_are_tagged_estimated_and_carry_assumptions_and_sample_size() 
         r.t.end_turn(&TurnOutcome::Completed);
         r.clock.advance(5_000);
     }
-    // Side calls count in the bill but are left out of both sides of the comparison.
-    r.t.call_finished(&CallObservation { role: CallerRole::SideCallOrSubagent, ..obs(&m, "subagent", usage(10_000, 0, 0, 500), 100, None) });
+    let parent_only = r.t.report(AgathoWindow::Hour).savings;
+    // Include cached and uncached worker input in the actual and comparison totals.
+    r.t.call_finished(&CallObservation { role: CallerRole::SideCallOrSubagent, ..obs(&m, "subagent", usage(8_000, 1_500, 500, 500), 100, None) });
     let rep = r.t.report(AgathoWindow::Hour);
     let s = &rep.savings;
-    assert_eq!((s.calls, s.turns, s.excluded_calls), (3, 3, 1));
-    assert!(s.excluded_usd > 0.0);
+    assert_eq!((s.calls, s.turns, s.excluded_calls), (4, 3, 0));
+    assert!(s.excluded_usd.abs() < 1e-12);
+    let worker_cost = rep.cost.by_role.iter().find(|r| r.role == "subagent").unwrap().billed_usd;
+    for before in &parent_only.figures {
+        let after = s.figures.iter().find(|f| f.name == before.name).unwrap();
+        let delta = if before.unit == "tokens" { 10_000.0 } else { worker_cost };
+        assert!((after.actual - before.actual - delta).abs() < 1e-10);
+        assert!((after.baseline - before.baseline - delta).abs() < 1e-10);
+    }
     assert!(s.small_sample);
     assert!(!s.figures.is_empty());
     assert!(s.figures.iter().all(|f| f.kind == FigureKind::Estimated));
@@ -562,6 +570,43 @@ fn savings_figures_are_tagged_estimated_and_carry_assumptions_and_sample_size() 
     assert!(s.assumptions.iter().any(|a| a.contains("30k")));
     assert!(s.assumptions.iter().any(|a| a.contains("80%")));
     assert!(rep.verified.is_none());
+}
+
+#[test]
+fn legacy_rollups_recover_worker_tokens_only_when_all_role_records_survive() {
+    let r = rig(fixed_cfg());
+    let m = sonnet();
+    r.t.begin_turn();
+    r.t.turn_started(&TurnStart { user: Sized::new(1_000, 1), pre_turn: None });
+    plan(&r.t, &m, &[tool_def()], Sized::new(1_000, 2), None);
+    r.t.call_finished(&obs(&m, "mind", usage(50, 0, 0, 1), 1, None));
+    r.t.call_finished(&obs(&m, "subagent", usage(20, 10, 5, 1), 1, None));
+    r.t.call_finished(&obs(&m, "decider", usage(7, 0, 0, 1), 1, None));
+    r.t.call_finished(&obs(&m, "infer", usage(99, 0, 0, 1), 1, None));
+    r.t.end_turn(&TurnOutcome::Completed);
+    let current = r.t.report(AgathoWindow::Week);
+    let input = current.savings.figures.iter().find(|f| f.name == "input_tokens").unwrap();
+    assert_eq!(input.actual, 92.0);
+    assert_eq!(input.baseline, current.savings.baseline.as_ref().unwrap().linear_cached_prompt_tokens as f64 + 35.0);
+    assert_eq!((current.savings.calls, current.savings.excluded_calls), (3, 1));
+
+    for (key, bytes) in r.store.scan("roll/", usize::MAX, false).unwrap() {
+        let mut old: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for role in old["by_role"].as_object_mut().unwrap().values_mut() {
+            let fields = role.as_object_mut().unwrap();
+            fields.remove("prompt_tokens");
+            fields.remove("calls_with_token_breakdown");
+        }
+        r.store.put(&[(key, serde_json::to_vec(&old).unwrap())]).unwrap();
+    }
+    for window in [AgathoWindow::Day, AgathoWindow::Week, AgathoWindow::All] {
+        assert_eq!(r.t.report(window).savings, current.savings);
+    }
+    r.store.eject_range("raw/call/", "raw/call0").unwrap();
+    let partial = r.t.report(AgathoWindow::All);
+    assert!(!partial.savings.figures.iter().any(|f| f.name == "input_tokens"));
+    assert!(partial.savings.figures.iter().any(|f| f.name == "cost"));
+    assert!(partial.notes.iter().any(|n| n.contains("historical per-role usage is incomplete")));
 }
 
 #[test]
@@ -897,7 +942,7 @@ fn the_report_names_the_price_source_and_the_list_price_note_and_old_records_kee
 }
 
 #[tokio::test]
-async fn subagent_records_carry_role_subagent_their_own_make_up_and_stay_out_of_the_pair() {
+async fn subagent_records_keep_their_own_make_up_and_count_toward_savings() {
     let r = rig(fixed_cfg());
     let m = sonnet();
     let tools = [tool_def()];
@@ -907,7 +952,8 @@ async fn subagent_records_carry_role_subagent_their_own_make_up_and_stay_out_of_
     plan(&r.t, &m, &tools, Sized::new(500, 2), None);
     r.t.call_finished(&obs(&m, "mind", usage(100, 0, 0, 10), 5, None));
 
-    let sub = r.t.for_subagent().expect("telemetry observes subagents");
+    let sub = r.t.for_subagent("worker", "explore", "inspect files", Some("launch")).expect("telemetry observes subagents");
+    let sibling = r.t.for_subagent("worker", "coder", "edit files", Some("launch")).unwrap();
     let make_up = |tools_tokens: usize| agd_core::resolve::PlanBreakdown {
         tools: tools_tokens,
         tier0: 20,
@@ -945,7 +991,7 @@ async fn subagent_records_carry_role_subagent_their_own_make_up_and_stay_out_of_
         }
     };
     let two = {
-        let (t, sub) = (Arc::clone(&r.t), Arc::clone(&sub));
+        let (t, sub) = (Arc::clone(&r.t), Arc::clone(&sibling));
         let m = m.clone();
         async move {
             super::with_subagent_scope(async {
@@ -958,6 +1004,33 @@ async fn subagent_records_carry_role_subagent_their_own_make_up_and_stay_out_of_
         }
     };
     tokio::join!(one, two);
+    sub.worker_command(Some("python audit.py"));
+    assert!(r.t.workers.borrow().active.values().any(|w| w.running_command.as_deref() == Some("python audit.py")));
+    sub.worker_command(None);
+    assert!(r.t.workers.borrow().active.values().all(|w| w.running_command.is_none()));
+    sub.worker_result("Read · a.rs", &[]);
+    sibling.worker_result("Wrote · b.rs", &["b.rs".into()]);
+    sibling.worker_result("Edited · b.rs", &["b.rs".into()]);
+    sibling.worker_finished("failed", "follow-up call failed");
+    {
+        let runs = r.t.workers.borrow();
+        assert_eq!(runs.active.len(), 1);
+        let live = runs.active.values().next().unwrap();
+        let finished = runs.recent.front().unwrap();
+        assert_ne!(live.run_id, finished.run_id);
+        assert_eq!(live.id, finished.id);
+        assert_eq!(live.origin_tool_call_id.as_deref(), Some("launch"));
+        assert_eq!(finished.origin_tool_call_id, live.origin_tool_call_id);
+        assert_eq!(live.usage, Some(usage(50, 0, 0, 5)));
+        assert_eq!(finished.usage, Some(usage(60, 0, 0, 6)));
+        assert_eq!(live.latest_result.as_deref(), Some("Read · a.rs"));
+        assert!(live.changed_files.is_empty());
+        assert_eq!(finished.changed_files, ["b.rs"]);
+        assert_eq!(finished.progress.last().unwrap().detail, "Edited · b.rs");
+        assert_eq!(finished.outcome.as_deref(), Some("failed"));
+    }
+    sub.worker_finished("completed", "review done");
+    assert_eq!(r.t.workers.borrow().recent.len(), 2);
     r.t.end_turn(&TurnOutcome::Completed);
     r.t.flush();
 
@@ -990,14 +1063,78 @@ async fn subagent_records_carry_role_subagent_their_own_make_up_and_stay_out_of_
     let by_role = |role: &str| rep.cost.by_role.iter().find(|x| x.role == role).map(|x| x.calls);
     assert_eq!((by_role("mind"), by_role("subagent")), (Some(1), Some(2)));
     assert_eq!(rep.quality.tools.iter().find(|t| t.tool == "fs_read").map(|t| t.calls), Some(1));
-    // The savings pair counts the mind only; subagents are excluded from both sides and the
-    // mind's turn counters (tool calls of the turn: the mind made none).
-    assert_eq!((rep.savings.calls, rep.savings.excluded_calls), (1, 2));
+    // Both workers count once, independently of the parent turn counters.
+    assert_eq!((rep.savings.calls, rep.savings.excluded_calls), (3, 0));
     let turn: super::agg::TurnRecord =
         serde_json::from_slice(&r.store.scan("raw/turn/", 1, true).unwrap().last().unwrap().1).unwrap();
     assert_eq!((turn.llm_calls, turn.tool_calls), (1, 0));
     // The baseline saw only the mind's conversation: one user message.
     assert_eq!(r.t.baseline.lock().unwrap().transcript_len(), 1);
+}
+
+#[tokio::test]
+async fn live_workers_are_distinct_and_removed_on_cancellation() {
+    let r = rig(fixed_cfg());
+    let first = r.t.for_subagent("alpha", "coder", "edit", None).unwrap();
+    let second = r.t.for_subagent("beta", "explore", "inspect", None).unwrap();
+    first.assistant_message(&AssistantMessage { parts: vec![tool_use("t", "fs_read", 30)] });
+    {
+        let workers = r.t.workers.borrow();
+        assert_eq!(workers.active.len(), 2);
+        let w = workers.active.values().find(|w| w.id == "alpha").unwrap();
+        assert_eq!(w.tools, ["fs_read"]);
+        assert_eq!(w.task, "edit");
+    }
+    let task = tokio::spawn(async move {
+        let _observer = first;
+        std::future::pending::<()>().await;
+    });
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(r.t.workers.borrow().active.len(), 1);
+    drop(second);
+    assert!(r.t.workers.borrow().active.is_empty());
+    assert!(r.t.workers.borrow().recent.iter().all(|w| w.outcome.as_deref() == Some("cancelled")));
+    for i in 0..(super::RECENT_WORKER_LIMIT + 2) {
+        let worker = r.t.for_subagent(&i.to_string(), "explore", "", None).unwrap();
+        worker.worker_finished("completed", "done");
+    }
+    let runs = r.t.workers.borrow();
+    assert_eq!(runs.recent.len(), super::RECENT_WORKER_LIMIT);
+    assert_eq!(runs.recent.front().unwrap().id, "2");
+}
+
+#[test]
+fn completed_worker_history_survives_restart_without_entering_metrics() {
+    use std::os::unix::fs::PermissionsExt;
+    use agd_core::redact::SecretRedactor;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(crate::store_home::WORKER_HISTORY_FILE);
+    let r = rig(fixed_cfg());
+    r.t.restore_worker_history(path.clone(), &SecretRedactor::new(&[]));
+    let first = r.t.for_subagent("worker", "coder", "old assignment", Some("launch")).unwrap();
+    first.worker_result("Edited · a.rs", &["a.rs".into()]);
+    first.worker_finished("failed", "follow-up failed");
+    let last = r.t.for_subagent("worker", "explore", "inspect files", Some("second")).unwrap();
+    last.worker_finished("completed", "review done");
+    let expected = r.t.workers.borrow().recent.clone();
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(r.store.snapshot().values().all(|v| !String::from_utf8_lossy(v).contains("old assignment")));
+
+    let reopened = rig(fixed_cfg());
+    reopened.t.restore_worker_history(path.clone(), &SecretRedactor::new(&[]));
+    assert_eq!(reopened.t.workers.borrow().recent, expected);
+    let next = reopened.t.for_subagent("worker", "coder", "next", None).unwrap();
+    next.worker_finished("completed", "updated");
+    let rows = reopened.t.workers.borrow();
+    assert!(expected.iter().all(|w| w.run_id != rows.recent.back().unwrap().run_id));
+    drop(rows);
+
+    // Reopening applies credentials registered since an earlier session.
+    let redacted = rig(fixed_cfg());
+    redacted.t.restore_worker_history(path, &SecretRedactor::new(&["old assignment".to_owned()]));
+    assert!(!redacted.t.workers.borrow().recent[0].task.contains("old assignment"));
 }
 
 #[test]

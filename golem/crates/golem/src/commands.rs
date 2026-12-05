@@ -24,6 +24,9 @@ pub enum Choices {
     Providers,
     /// Pending approvals, with operation and target (already held).
     PendingApprovals,
+    PendingQuestions,
+    ThreadsWithQuestions,
+    RunningThreads,
     /// Scheduled intentions (`IntentionList`).
     Intentions,
     /// Things `/inspect` can show: approvals (already held).
@@ -63,6 +66,8 @@ impl Choices {
     /// What the message line says when a source held locally has nothing to offer.
     pub fn empty_text(self) -> &'static str {
         match self {
+            Choices::PendingQuestions | Choices::ThreadsWithQuestions => "no pending questions",
+            Choices::RunningThreads => "no active threads",
             Choices::PendingApprovals => "no pending approvals",
             Choices::Inspectables => "nothing to inspect",
             _ => "nothing to choose from",
@@ -74,6 +79,20 @@ impl Choices {
     pub fn items(self, state: &App) -> Vec<Choice> {
         match self {
             Choices::Static(list) => list.iter().map(|(v, d)| Choice::new(*v, *d)).collect(),
+            Choices::PendingQuestions => state
+                .ambient
+                .pending_questions
+                .iter()
+                .map(|q| Choice::new(q.id.clone(), q.question.clone()))
+                .collect(),
+            Choices::ThreadsWithQuestions | Choices::RunningThreads => state.threads.iter()
+                .filter(|thread| if self == Choices::ThreadsWithQuestions {
+                    thread.pending_question_count > 0
+                } else {
+                    thread.running
+                })
+                .map(|thread| Choice::new(thread.id.clone(), thread.title.clone()))
+                .collect(),
             Choices::PendingApprovals => state
                 .approvals
                 .iter()
@@ -152,6 +171,10 @@ const PROVIDER_SUBCOMMANDS: &[(&str, &str)] = &[
     ("list", "list the providers"),
 ];
 
+const TIER_CHOICES: &[(&str, &str)] = &[
+    ("auto", "route turns across fast, standard, and deep tiers automatically"),
+];
+
 /// Purely local effect of a command, applied to the [`App`] after `run` returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiEffect {
@@ -160,6 +183,7 @@ pub enum UiEffect {
     Lines(Vec<String>),
     ToggleInspector,
     CloseInspector,
+    ComposeAnswer(String),
     FilterInspector(String),
     /// Switch the input line to masked secret entry for this provider's API key.
     BeginSecretEntry(String),
@@ -274,6 +298,16 @@ pub static COMMANDS: &[CommandSpec] = &[
         args: &[arg("model", true, Some(Choices::Models))],
         requires: None,
         run: run_model,
+    },
+    CommandSpec {
+        name: "/tier",
+        aliases: &[],
+        hidden_aliases: &[],
+        summary: "Show active model/tiering or enable auto-tiering",
+        usage: "/tier [auto]",
+        args: &[arg("mode", false, Some(Choices::Static(TIER_CHOICES)))],
+        requires: None,
+        run: run_tier,
     },
     CommandSpec {
         name: "/forget-untrusted",
@@ -460,6 +494,29 @@ pub static COMMANDS: &[CommandSpec] = &[
         run: run_help,
     },
     CommandSpec {
+        name: "/answer",
+        aliases: &[],
+        hidden_aliases: &[],
+        summary: "Answer a pending task question",
+        usage: "/answer [question-id] [reply]",
+        args: &[
+            arg("question-id", true, Some(Choices::PendingQuestions)),
+            arg("reply", false, None),
+        ],
+        requires: Some(agd_proto::CAPABILITY_QUESTIONS),
+        run: run_answer,
+    },
+    CommandSpec {
+        name: "/refresh",
+        aliases: &[],
+        hidden_aliases: &[],
+        summary: "Reload the Golem frontend and reconnect",
+        usage: "/refresh",
+        args: &[],
+        requires: None,
+        run: |_, _| Outcome::Request(UserAction::Refresh),
+    },
+    CommandSpec {
         name: "/quit",
         aliases: &["/q", "/wq"],
         hidden_aliases: &[],
@@ -522,6 +579,35 @@ fn run_approve(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
             answer.label()
         )),
     }
+}
+
+fn run_answer(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
+    let (id, answer) = args
+        .rest
+        .split_once(char::is_whitespace)
+        .unwrap_or((args.rest, ""));
+    if id.is_empty() {
+        return Outcome::Picker(PickerSpec {
+            command: "/answer".into(),
+            choices: Choices::PendingQuestions,
+        });
+    }
+    if !ctx
+        .state
+        .ambient
+        .pending_questions
+        .iter()
+        .any(|q| q.id == id)
+    {
+        return Outcome::Error(format!("Question {id} is no longer pending"));
+    }
+    if answer.trim().is_empty() {
+        return Outcome::Local(UiEffect::ComposeAnswer(id.to_string()));
+    }
+    Outcome::Request(UserAction::AnswerQuestion {
+        id: id.into(),
+        answer: answer.trim().into(),
+    })
 }
 
 fn run_deny(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
@@ -813,6 +899,39 @@ fn run_model(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
     // An older daemon: golem keeps the name and sends it with each prompt.
     ctx.state.ambient.model = Some(model.clone());
     Outcome::Request(UserAction::SwitchModel { model })
+}
+
+fn run_tier(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
+    if args.rest.is_empty() {
+        let line = match ctx.state.ambient.model.as_deref() {
+            Some(m) if m.eq_ignore_ascii_case("auto") => {
+                "[tier] auto-tiering active (model: auto)".to_string()
+            }
+            Some(m) => format!(
+                "[tier] auto-tiering inactive (active model: {m}; run /tier auto to enable)"
+            ),
+            None => "[tier] active model unknown (run /tier auto to enable auto-tiering)"
+                .to_string(),
+        };
+        return Outcome::Local(UiEffect::Lines(vec![line]));
+    }
+    if args.rest.eq_ignore_ascii_case("auto") {
+        if ctx
+            .state
+            .capabilities
+            .as_ref()
+            .is_some_and(|c| !c.iter().any(|x| x == CAPABILITY_MODELS))
+        {
+            ctx.state.ambient.model = Some("auto".into());
+            return Outcome::Request(UserAction::SwitchModel {
+                model: "auto".into(),
+            });
+        }
+        return Outcome::Request(UserAction::SetModel {
+            model: "auto".into(),
+        });
+    }
+    Outcome::Error("[tier] usage: /tier [auto]".into())
 }
 
 fn run_forget_untrusted(_ctx: &mut Ctx<'_>, _args: ParsedArgs<'_>) -> Outcome {
@@ -1340,6 +1459,48 @@ mod tests {
         assert_eq!(run(&mut s, "/model"), picker("/model", Choices::Models));
         s.capabilities = None;
 
+        // tier
+        s.ambient.model = None;
+        assert_eq!(
+            run(&mut s, "/tier"),
+            Outcome::Local(UiEffect::Lines(vec![
+                "[tier] active model unknown (run /tier auto to enable auto-tiering)".into()
+            ]))
+        );
+        s.ambient.model = Some("sonnet".into());
+        assert_eq!(
+            run(&mut s, "/tier"),
+            Outcome::Local(UiEffect::Lines(vec![
+                "[tier] auto-tiering inactive (active model: sonnet; run /tier auto to enable)"
+                    .into()
+            ]))
+        );
+        s.ambient.model = Some("auto".into());
+        assert_eq!(
+            run(&mut s, "/tier"),
+            Outcome::Local(UiEffect::Lines(vec![
+                "[tier] auto-tiering active (model: auto)".into()
+            ]))
+        );
+        assert_eq!(
+            run(&mut s, "/tier auto"),
+            req(UserAction::SetModel {
+                model: "auto".into()
+            })
+        );
+        s.capabilities = Some(vec!["models".into()]);
+        assert_eq!(
+            run(&mut s, "/tier AUTO"),
+            req(UserAction::SetModel {
+                model: "auto".into()
+            })
+        );
+        assert_eq!(
+            run(&mut s, "/tier fast"),
+            err("[tier] usage: /tier [auto]")
+        );
+        s.capabilities = None;
+
         // forget-untrusted (and its unlisted alias) / context / status / intentions / quit
         assert_eq!(run(&mut s, "/forget-untrusted"), req(UserAction::Clean));
         assert_eq!(
@@ -1366,6 +1527,7 @@ mod tests {
             run(&mut s, "/intention-cancel a b"),
             err("[intention-cancel] usage: /intention-cancel <id>")
         );
+        assert_eq!(run(&mut s, "/refresh"), req(UserAction::Refresh));
         assert_eq!(run(&mut s, "/quit"), req(UserAction::Quit));
         assert_eq!(run(&mut s, "/q"), req(UserAction::Quit));
 
@@ -1527,6 +1689,8 @@ mod tests {
         let mut s = App::default();
         // unique prefix completes, with a space when the command takes arguments
         assert_eq!(complete(&s, "/mod").as_deref(), Some("/model "));
+        assert_eq!(complete(&s, "/ti").as_deref(), Some("/tier "));
+        assert_eq!(complete(&s, "/tier a").as_deref(), Some("/tier auto"));
         assert_eq!(complete(&s, "/for").as_deref(), Some("/forget-untrusted"));
         assert_eq!(complete(&s, "/fol").as_deref(), Some("/folder "));
         assert_eq!(complete(&s, "/co").as_deref(), Some("/context"));

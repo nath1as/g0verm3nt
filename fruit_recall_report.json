@@ -1,0 +1,40 @@
+{
+  "seed": 41,
+  "episodes": 64,
+  "shots_per_word": 4,
+  "metric": "canonical mask IoU",
+  "scores": {
+    "train_correct": {
+      "mean": 0.9176202539203813,
+      "episode_standard_error": 0.001297536137144335
+    },
+    "train_wrong_cue": {
+      "mean": 0.6607099812862249,
+      "episode_standard_error": 0.0018600219021221132
+    },
+    "train_pooled": {
+      "mean": 0.7781961852347276,
+      "episode_standard_error": 0.0001979809136094498
+    },
+    "train_paired_gain": {
+      "mean": 0.25691027263415644,
+      "episode_standard_error": 0.002241002041470422
+    },
+    "heldout_correct": {
+      "mean": 0.7920650283452895,
+      "episode_standard_error": 0.00205028832846738
+    },
+    "heldout_wrong_cue": {
+      "mean": 0.6648714521745025,
+      "episode_standard_error": 0.0021630905535947806
+    },
+    "heldout_pooled": {
+      "mean": 0.7662971731871828,
+      "episode_standard_error": 0.0006993907501667175
+    },
+    "heldout_paired_gain": {
+      "mean": 0.12719357617078692,
+      "episode_standard_error": 0.002429018636380497
+    }
+  }
+}

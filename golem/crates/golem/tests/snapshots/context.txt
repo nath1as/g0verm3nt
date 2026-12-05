@@ -1,6 +1,8 @@
- > what are you holding right now?
-
- ─ 0.1s ──────────────────────────────────────────────────
+╭─ Prompt ─────────────────────────────────────────────────────────────────────────────────────────╮
+│> what are you holding right now?                                                                 │
+├──────────────────────────────────────────────────────────────────────────────────────────────────╯
+│
+╰─── 0.1s ─────────────────────────────────────────────────
 
  │  context · ~41% of 128k tokens
  │    ████████████░░░░░░░░░░░░░░░░░░
@@ -20,11 +22,9 @@
 
 
 
-
-
-
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ > type a message, / for commands                                                                 │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
- NORMAL   syn:small:text  ~/Code/proj                                  63% cached  $0.0011  ● local
- j/k move · w/b words · v visual · y yank · / search · : command · i insert · g? help
+ Total tokens  10k in · 250 out · $0.0011 metered · 63% cached
+ NORMAL   syn:small:text  ~/Code/proj                                                       ● local
+ j/k nodes · space fold · i type · enter properties

@@ -113,7 +113,9 @@ async fn context(client: &mut UnixIpcClient) -> Response {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_local_daemon_reports_context_and_agatho_and_totals_survive_a_restart() {
     let env = Env::new();
-    std::fs::write(env.ws.join("notes.txt"), "alpha\nbeta\n").unwrap();
+    // The mock provider reports only 80 input tokens for the entire second prompt.
+    // Use enough file content for its proportional share to exceed one token.
+    std::fs::write(env.ws.join("notes.txt"), "alpha beta gamma delta\n".repeat(32)).unwrap();
     let transport = Arc::new(MockTransport::new());
     transport.push_sse_chunks(sse_tool("t1", "fs_read", json!({"path": "notes.txt"})));
     transport.push_sse_chunks(sse_text("read it, all good"));

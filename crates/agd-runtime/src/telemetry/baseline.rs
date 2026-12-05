@@ -86,7 +86,7 @@ pub const ASSUMPTION_COMPACTION: &str = "compaction at 80%";
 pub const ASSUMPTION_CACHE: &str = "provider prompt cache with the real clock and TTL";
 pub const ASSUMPTION_TOKENS: &str = "baseline tokens from characters and the calibrated ratio";
 pub const ASSUMPTION_SUBAGENTS: &str =
-    "routing and side calls count against the mind; subagent and headless calls excluded from both sides";
+    "subagent usage held at measured tokens and cost on both sides, routing and side calls charged to actual usage, headless calls excluded";
 pub const ASSUMPTION_RESTART: &str = "baseline transcript restarts empty when the daemon restarts";
 
 /// All assumptions of the baseline, in display order.
@@ -203,6 +203,7 @@ impl LinearBaseline {
         let seq = self.next_seq;
         self.next_seq += 1;
         self.exchanges_mut().push(StreamExchange {
+            node: None,
             seq,
             source: InputSource::InteractiveUser,
             user_text: filler(user.chars, user.hash),

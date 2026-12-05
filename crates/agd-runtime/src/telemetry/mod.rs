@@ -19,7 +19,7 @@ pub mod events;
 pub mod report;
 pub mod store;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -239,6 +239,15 @@ struct FlushState {
     seq: u64,
 }
 
+/// Inspectable worker state. One watch update moves a finished worker from active to recent.
+#[derive(Default)]
+pub(crate) struct WorkerRuns {
+    pub active: BTreeMap<u64, agd_proto::WorkerActivity>,
+    pub recent: VecDeque<agd_proto::WorkerActivity>,
+}
+
+const RECENT_WORKER_LIMIT: usize = 32;
+
 /// The telemetry recorder. Cheap to share: wrap in an [`Arc`].
 pub struct Telemetry {
     inner: Mutex<Inner>,
@@ -250,20 +259,26 @@ pub struct Telemetry {
     ledger: Arc<Mutex<CostLedger>>,
     errors: Mutex<BTreeMap<&'static str, u64>>,
     dropped: AtomicU64,
+    next_worker: AtomicU64,
+    /// Separate private UI state; telemetry records never contain assignments, results or paths.
+    worker_history_path: Mutex<Option<std::path::PathBuf>>,
+    pub(crate) workers: tokio::sync::watch::Sender<WorkerRuns>,
     /// This recorder as an `Arc`, for the observer handed to subagent loops.
     me: std::sync::Weak<Telemetry>,
 }
 
 tokio::task_local! {
-    /// The prompt make-up of the subagent call about to be made on this task, set by the
-    /// subagent loop's observer and taken by the router's observation of that call.
+    /// Stable worker identity for usage observations on this task, including provider retries.
+    static WORKER_KEY: std::cell::Cell<Option<u64>>;
+    /// Prompt make-up paired with the next provider observation.
     static SUBAGENT_PLAN: std::cell::Cell<Option<MakeUpRecord>>;
 }
 
 /// Run `fut` (one subagent loop) so that its prompt make-up reaches the record of each of its
 /// calls. Concurrent subagents each have their own scope.
 pub async fn with_subagent_scope<F: std::future::Future>(fut: F) -> F::Output {
-    SUBAGENT_PLAN.scope(std::cell::Cell::new(None), fut).await
+    let planned = SUBAGENT_PLAN.scope(std::cell::Cell::new(None), fut);
+    WORKER_KEY.scope(std::cell::Cell::new(None), planned).await
 }
 
 /// Totals read back from the roll-ups at start.
@@ -315,6 +330,9 @@ impl Telemetry {
             ledger,
             errors: Mutex::new(BTreeMap::new()),
             dropped: AtomicU64::new(0),
+            next_worker: AtomicU64::new(0),
+            worker_history_path: Mutex::new(None),
+            workers: tokio::sync::watch::Sender::new(WorkerRuns::default()),
         });
         t.load_state();
         t.prune_if_due();
@@ -341,6 +359,56 @@ impl Telemetry {
 
     pub fn dropped_records(&self) -> u64 {
         self.dropped.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn restore_worker_history(
+        &self,
+        path: std::path::PathBuf,
+        redactor: &agd_core::redact::SecretRedactor,
+    ) {
+        let mut archive = self.worker_history_path.lock().unwrap_or_else(|e| e.into_inner());
+        match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<VecDeque<agd_proto::WorkerActivity>>(&bytes) {
+                Ok(mut recent) => {
+                    recent.retain(|w| !w.run_id.is_empty() && w.outcome.is_some());
+                    recent.drain(..recent.len().saturating_sub(RECENT_WORKER_LIMIT));
+                    for run in &mut recent {
+                        if let Some((_, ordinal)) = run.run_id.rsplit_once('-')
+                            && let Ok(n) = ordinal.parse::<u64>()
+                        {
+                            self.next_worker.fetch_max(n.saturating_add(1), Ordering::Relaxed);
+                        }
+                        let scrub = |text: &mut String| *text = redactor.redact(text).text;
+                        scrub(&mut run.task);
+                        scrub(&mut run.id);
+                        scrub(&mut run.role);
+                        run.outcome.iter_mut().for_each(scrub);
+                        run.tools.iter_mut().for_each(scrub);
+                        run.latest_result.iter_mut().for_each(scrub);
+                        run.origin_tool_call_id.iter_mut().for_each(scrub);
+                        run.changed_files.iter_mut().for_each(scrub);
+                        run.progress.iter_mut().for_each(|p| scrub(&mut p.detail));
+                    }
+                    self.workers.send_modify(|runs| runs.recent = recent);
+                }
+                Err(_) => self.count_error("worker_history_decode"),
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => self.count_error("worker_history_read"),
+        }
+        *archive = Some(path);
+    }
+
+    fn save_worker_history(&self) {
+        // Snapshot only after acquiring the write lock so simultaneous completions cannot
+        // overwrite a more recent snapshot. Release the watch lock before filesystem I/O.
+        let archive = self.worker_history_path.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(path) = archive.as_ref() {
+            let encoded = serde_json::to_vec(&self.workers.borrow().recent);
+            if encoded.map_or(true, |data| crate::store_home::write_private(path, &data).is_err()) {
+                self.count_error("worker_history_write");
+            }
+        }
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -981,6 +1049,7 @@ pub fn model_spec(model: &ModelId) -> String {
         ProviderId::Gemini => "gemini",
         ProviderId::Synthetic => "synthetic",
         ProviderId::Local => "local",
+        ProviderId::Codex => "codex",
         ProviderId::Agy => "agy",
     };
     format!("{prefix}:{}", model.model)
@@ -988,6 +1057,16 @@ pub fn model_spec(model: &ModelId) -> String {
 
 impl CallObserver for Telemetry {
     fn call_finished(&self, obs: &CallObservation) {
+        if obs.label == ROLE_SUBAGENT
+            && let Some(usage) = obs.usage
+            && let Some(key) = WORKER_KEY.try_with(std::cell::Cell::get).ok().flatten()
+        {
+            self.workers.send_modify(|runs| {
+                if let Some(worker) = runs.active.get_mut(&key) {
+                    worker.usage.get_or_insert_with(Default::default).accumulate(&usage);
+                }
+            });
+        }
         self.guarded(|| self.record_call(obs));
     }
 }
@@ -1068,10 +1147,17 @@ impl TurnObserver for Telemetry {
         self.with_turn(|t| t.overflow_recoveries += 1);
     }
 
-    fn for_subagent(&self) -> Option<Arc<dyn TurnObserver>> {
-        self.me
-            .upgrade()
-            .map(|telemetry| Arc::new(SubagentObserver { telemetry }) as Arc<dyn TurnObserver>)
+    fn for_subagent(&self, id: &str, role: &str, task: &str, origin: Option<&str>) -> Option<Arc<dyn TurnObserver>> {
+        let telemetry = self.me.upgrade()?;
+        let key = self.next_worker.fetch_add(1, Ordering::Relaxed);
+        self.workers.send_modify(|workers| {
+            workers.active.insert(key, agd_proto::WorkerActivity {
+                run_id: format!("{:x}-{:x}-{key}", std::process::id(), self.now_ms()),
+                origin_tool_call_id: origin.map(str::to_owned),
+                id: id.into(), role: role.into(), task: task.into(), ..Default::default()
+            });
+        });
+        Some(Arc::new(SubagentObserver { telemetry, key }))
     }
 }
 
@@ -1080,10 +1166,63 @@ impl TurnObserver for Telemetry {
 /// calls do not count into the mind's turn counters.
 struct SubagentObserver {
     telemetry: Arc<Telemetry>,
+    key: u64,
+}
+
+impl SubagentObserver {
+    fn finish(&self, outcome: &str, result: Option<&str>) {
+        let completed = self.telemetry.workers.send_if_modified(|runs| {
+            let Some(mut worker) = runs.active.remove(&self.key) else { return false };
+            worker.outcome = Some(outcome.to_owned());
+            if let Some(result) = result.filter(|s| !s.trim().is_empty()) {
+                worker.latest_result = Some(result.chars().take(2048).collect());
+            }
+            worker.tools.clear();
+            worker.running_command = None;
+            if runs.recent.len() >= RECENT_WORKER_LIMIT {
+                runs.recent.pop_front();
+            }
+            runs.recent.push_back(worker);
+            true
+        });
+        if completed {
+            self.telemetry.save_worker_history();
+        }
+    }
+}
+
+impl Drop for SubagentObserver {
+    fn drop(&mut self) {
+        self.finish("cancelled", None);
+    }
 }
 
 impl TurnObserver for SubagentObserver {
+    fn worker_run_id(&self) -> Option<String> {
+        self.telemetry.workers.borrow().active.get(&self.key).map(|w| w.run_id.clone())
+    }
+
+    fn assistant_message(&self, e: &AssistantMessage) {
+        let tools: Vec<_> = e.parts.iter().filter_map(|part| match part {
+            events::AssistantPart::ToolUse { name, .. } => Some(name.clone()),
+            _ => None,
+        }).collect();
+        if !tools.is_empty() {
+            self.telemetry.workers.send_modify(|workers| {
+                if let Some(worker) = workers.active.get_mut(&self.key) {
+                    worker.tools = tools;
+                }
+            });
+        }
+    }
+
     fn call_planned(&self, e: &CallPlan<'_>) {
+        self.telemetry.workers.send_modify(|workers| {
+            if let Some(worker) = workers.active.get_mut(&self.key) {
+                worker.step += 1;
+                worker.tools.clear();
+            }
+        });
         let make_up = MakeUpRecord {
             tools: e.breakdown.tools as u64,
             tier0: e.breakdown.tier0 as u64,
@@ -1093,7 +1232,38 @@ impl TurnObserver for SubagentObserver {
         };
         self.telemetry.guarded(|| {
             let _ = SUBAGENT_PLAN.try_with(|cell| cell.set(Some(make_up)));
+            let _ = WORKER_KEY.try_with(|cell| cell.set(Some(self.key)));
         });
+    }
+
+    fn worker_command(&self, command: Option<&str>) {
+        self.telemetry.workers.send_modify(|runs| {
+            if let Some(worker) = runs.active.get_mut(&self.key) {
+                worker.running_command = command.map(str::to_owned);
+            }
+        });
+    }
+
+    fn worker_result(&self, finding: &str, changed_files: &[String]) {
+        self.telemetry.workers.send_modify(|runs| {
+            if let Some(worker) = runs.active.get_mut(&self.key) {
+                let detail: String = finding.chars().take(240).collect();
+                worker.latest_result = Some(detail.clone());
+                if worker.progress.len() >= 16 {
+                    worker.progress.remove(0);
+                }
+                worker.progress.push(agd_proto::WorkerProgress { step: worker.step, detail });
+                for path in changed_files {
+                    if !worker.changed_files.contains(path) {
+                        worker.changed_files.push(path.clone());
+                    }
+                }
+            }
+        });
+    }
+
+    fn worker_finished(&self, outcome: &str, result: &str) {
+        self.finish(outcome, Some(result));
     }
 
     fn tool_finished(&self, e: &ToolEvent) {

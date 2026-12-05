@@ -102,10 +102,14 @@ pub enum StreamEvent {
     /// Emitted by the turn engine (never by a provider) after a tool batch ran: one per
     /// call, in call order. `content` is the raw, unredacted tool output.
     ToolFinished {
+        #[serde(default)]
+        tool_name: String,
         tool_call_id: String,
         is_error: bool,
         content: String,
     },
+    /// An applied steer starts a new user exchange after all events for the preceding one.
+    Steered { message: String, node: Option<agd_core::schema::PromptNode>, timestamp_ms: u64 },
     /// Emitted by the turn engine after each completed LLM call (per-call usage).
     CallCompleted { model: ModelId, usage: UsageReport },
     /// Emitted by the turn engine when it performed a context rebase; `trigger` is the

@@ -88,11 +88,15 @@ fn every_transcript_item_kind_renders_at_both_sizes() {
     for (w, h) in SIZES {
         let mut r = Rig::new();
         full_conversation(&mut r);
+        let normal = r.screen(w, 200.min(h * 5));
+        assert!(!normal.contains("context rebased"));
+        assert!(normal.contains("stop blocked: tests are red"));
+        r.keys("v");
         // Tall enough to hold it all: unfold nothing, just look at the whole transcript.
         let s = r.screen(w, 200.min(h * 5));
         for needle in [
             "> fix the failing test",
-            "✻ Thought for",
+            "✻ Model notes",
             "● Looking at it now.",
             "A heading",
             "• one",
@@ -116,6 +120,8 @@ fn every_transcript_item_kind_renders_at_both_sizes() {
         ] {
             assert!(s.contains(needle), "{w}x{h}: missing {needle:?}:\n{s}");
         }
+        r.press(key(KeyCode::Esc));
+        assert!(!r.screen(w, 200.min(h * 5)).contains("context rebased"));
     }
 }
 
@@ -135,7 +141,7 @@ fn rows_are_never_wider_than_the_screen_and_every_line_has_the_left_margin() {
         for line in s.lines().take(h as usize - 6) {
             if let Some(c) = line.chars().next() {
                 assert!(
-                    c == ' ' || c == '▌',
+                    matches!(c, ' ' | '▌' | '│' | '╭' | '╰' | '├'),
                     "transcript line without margin: {line:?}"
                 );
             }
@@ -174,7 +180,7 @@ fn streaming_follows_new_output_and_shows_the_activity_line() {
         r.event(2, K::TurnStarted { exchange_seq: 1 });
         r.app.apply_status(&status(false), r.now);
         let s = r.screen(w, h);
-        assert!(s.contains("Thinking…"), "{s}");
+        assert!(s.contains("Awaiting update"), "{s}");
         for i in 0..60 {
             r.event(10 + i, text(&format!("line {i} of the story\n\n")));
         }
@@ -184,8 +190,8 @@ fn streaming_follows_new_output_and_shows_the_activity_line() {
             s.contains("line 59 of the story"),
             "following the tail:\n{s}"
         );
-        assert!(!s.contains("new line"));
-        assert!(s.contains("Writing…") && s.contains("5s"), "{s}");
+        assert!(!s.contains("new output"));
+        assert!(s.contains("Receiving reply") && s.contains("5s"), "{s}");
         // Scroll up: the view stays and the box says how much is new.
         r.app.on_key(key(KeyCode::Esc), r.now);
         for _ in 0..30 {
@@ -196,14 +202,419 @@ fn streaming_follows_new_output_and_shows_the_activity_line() {
             r.event(200 + i, text(&format!("late line {i}\n\n")));
         }
         let s = r.screen(w, h);
-        assert!(s.contains("↓") && s.contains("new line"), "{w}x{h}:\n{s}");
+        assert!(s.contains("↓") && s.contains("new output"), "{w}x{h}:\n{s}");
         assert!(!s.contains("late line 9"));
         assert_eq!(
             seen.lines().next(),
             s.lines().next(),
             "the first visible line did not move"
         );
+        r.keys("G");
+        r.event(250, text("Newest output after resuming\n\n"));
+        assert!(r.screen(w, h).contains("Newest output after resuming"));
     }
+}
+
+#[test]
+fn running_workers_show_below_the_input_and_leave_when_finished() {
+    let mut r = Rig::new();
+    r.app.mode = golem::app::Mode::Insert;
+    r.event(1, user_message("delegate"));
+    r.event(2, tool_start("spawn", "swarm_run", r#"{"goal":"audit"}"#));
+    let mut busy = status(false);
+    r.app.apply_status(&busy, r.now);
+    assert!(r.screen(80, 24).contains("Delegating swarm · audit"));
+    busy.worker_activity = ["alpha", "beta"].into_iter().map(|id| agd_proto::WorkerActivity {
+        id: id.into(), role: "coder".into(), task: "check files".into(), step: 2,
+        tools: vec!["fs_read".into()],
+        ..Default::default()
+    }).collect();
+    busy.active_workers = 2;
+    r.app.apply_status(&busy, r.now);
+    for mode in [golem::app::Mode::Insert, golem::app::Mode::Normal, golem::app::Mode::Visual] {
+        r.app.mode = mode;
+        let s = r.screen(80, 24);
+        let bottom = s.lines().collect::<Vec<_>>().iter().rposition(|l| l.trim_start().starts_with(['└', '╰'])).unwrap();
+        assert!(s.lines().nth(bottom + 1).unwrap().contains("coder alpha · step 2 · Reading file · check files"), "{s}");
+        assert!(s.lines().nth(bottom + 2).unwrap().contains("coder beta"), "{s}");
+        assert!(!s.contains("Delegating swarm · audit"));
+    }
+    r.event(3, tool_done("spawn", false, "done"));
+    r.app.apply_status(&status(true), r.now);
+    r.app.mode = golem::app::Mode::Normal;
+    let screen = r.screen(80, 24);
+    assert!(!screen.contains("coder alpha"));
+    assert!(screen.contains("⎿ done"));
+    assert!(!screen.contains("returned") && !screen.contains("swarm_run"));
+    r.app.mode = golem::app::Mode::Visual;
+    assert!(r.screen(80, 24).contains("swarm_run"));
+}
+
+#[test]
+fn worker_selection_follows_the_run_through_completion_and_reopens_from_history() {
+    let mut r = Rig::insert();
+    r.keys("draft");
+    let mut status = status(false);
+    for i in 0..10 {
+        status.worker_activity.push(agd_proto::WorkerActivity {
+            run_id: format!("run-{i}"),
+            id: "coder".into(),
+            task: format!("assignment {i}"),
+            ..Default::default()
+        });
+    }
+    r.app.apply_status(&status, r.now);
+    r.code(KeyCode::F(3));
+    for _ in 0..9 {
+        r.code(KeyCode::Down);
+    }
+    let screen = r.screen(65, 20);
+    assert!(screen.contains("assignment 9") && screen.contains("enter inspect"), "{screen}");
+    r.code(KeyCode::Enter);
+    let screen = r.screen(80, 36);
+    assert!(screen.contains("Worker details") && screen.contains("assignment 9") && screen.contains("No usage reported"), "{screen}");
+    let mut done = status.worker_activity.pop().unwrap();
+    done.latest_result = Some("Fixed the renderer".into());
+    done.changed_files = vec!["src/render.rs".into()];
+    done.progress.push(agd_proto::WorkerProgress {
+        step: 2,
+        detail: "Read the viewport".into(),
+    });
+    done.usage = Some(agd_proto::UsageReport {
+        input_tokens: 11,
+        cached_input_tokens: 5,
+        output_tokens: 4,
+        ..Default::default()
+    });
+    done.outcome = Some("completed".into());
+    status.recent_workers.push(done);
+    r.app.apply_status(&status, r.now);
+    let screen = r.screen(80, 36);
+    for field in [
+        "completed", "assignment 9", "Fixed the renderer", "src/render.rs",
+        "16 input · 4 output · 5 cached input", "Step 2 · Read the viewport",
+    ] {
+        assert!(screen.contains(field), "{field}\n{screen}");
+    }
+    r.esc();
+    r.esc();
+    status.worker_activity.clear();
+    status.continuum_idle = true;
+    r.app.apply_status(&status, r.now);
+    let screen = r.screen(80, 24);
+    assert!(screen.contains("F3 workers") && !screen.contains("assignment 9"));
+    r.code(KeyCode::F(3));
+    r.code(KeyCode::Enter);
+    assert!(r.screen(80, 36).contains("Fixed the renderer"));
+    assert_eq!(r.app.input.text(), "draft");
+}
+
+#[test]
+fn normal_transcript_navigation_counts_visible_nodes_and_preserves_line_motions() {
+    let mut r = Rig::new();
+    r.event(1, user_message("first prompt"));
+    r.event(2, text(&"several wrapped lines ".repeat(20)));
+    r.event(3, K::RebasePerformed { trigger: "free_model_switch".into() });
+    r.event(4, user_message("second prompt"));
+    r.event(5, text("live answer"));
+    r.screen(40, 24);
+    r.keys("gg");
+    r.keys("2gj");
+    let answer = r.app.twin.anchor();
+    r.keys("gj");
+    assert_eq!(r.app.twin.anchor().slot, answer.slot);
+    assert!(r.app.twin.anchor().off > answer.off);
+    r.keys("j");
+    r.code(KeyCode::Enter);
+    assert!(r.screen(60, 30).contains("second prompt"));
+    r.esc();
+    r.keys("2k");
+    assert_eq!(r.app.twin.anchor().slot, 0);
+    r.code(KeyCode::Enter);
+    let first = r.screen(60, 30);
+    assert!(first.contains("first prompt") && !first.contains("live answer"));
+    r.esc();
+    r.keys("3j");
+    r.code(KeyCode::Enter);
+    assert!(r.screen(60, 30).contains("Current model response"));
+}
+
+#[test]
+fn addressed_replies_and_streaming_answers_stay_in_chronological_order() {
+    use agd_proto::ConversationNodeRef as Node;
+    let user = |id: &str, text: &str, reply_to| T::User {
+        node_id: Some(id.into()),
+        reply_to,
+        text: text.into(),
+        source: "user".into(),
+        queue_mode: SubmitQueueMode::FollowUp,
+        ts_ms: 0,
+    };
+    let answer = |id: &str, text: &str| T::Assistant {
+        node: Some(Node::Response {
+            prompt_id: id.into(),
+            index: 0,
+        }),
+        text: text.into(),
+    };
+    let mut r = Rig::new();
+    r.app.transcript.load_snapshot(
+        &[
+            user("root", "Root prompt", None),
+            answer("root", "Response A"),
+            user("b", "Sibling B", None),
+            answer("b", "Response B"),
+            user(
+                "c",
+                "Directed question",
+                Some(Node::Response {
+                    prompt_id: "root".into(),
+                    index: 0,
+                }),
+            ),
+        ],
+        Some("Streaming C"),
+        None,
+    );
+    let screen = r.screen(80, 48);
+    let order = |screen: &str, nodes: &[&str]| {
+        let offsets = nodes
+            .iter()
+            .map(|t| {
+                screen
+                    .find(t)
+                    .unwrap_or_else(|| panic!("missing {t}: {screen}"))
+            })
+            .collect::<Vec<_>>();
+        assert!(offsets.windows(2).all(|p| p[0] < p[1]), "{screen}");
+    };
+    order(
+        &screen,
+        &["Response A", "Sibling B", "Response B", "Directed question", "Streaming C"],
+    );
+    r.keys("gg");
+    for slot in [1, 2, 3, 4, 5] {
+        r.keys("j");
+        assert_eq!(r.app.twin.anchor().slot, slot);
+    }
+    for slot in [4, 3, 2, 1] {
+        r.keys("k");
+        assert_eq!(r.app.twin.anchor().slot, slot);
+    }
+    r.keys(" ");
+    let folded = r.screen(80, 48);
+    assert!(folded.contains("Directed question") && folded.contains("Sibling B"));
+    r.keys("j");
+    assert_eq!(r.app.twin.anchor().slot, 2);
+    r.keys("ggv");
+    let raw = r.screen(80, 48);
+    order(
+        &raw,
+        &[
+            "Response A",
+            "Sibling B",
+            "Response B",
+            "Directed question",
+            "Streaming C",
+        ],
+    );
+}
+
+#[test]
+fn space_folds_a_response_task_and_subtask_in_visible_navigation_order() {
+    let mut r = Rig::new();
+    r.event(1, user_message("Review the draft"));
+    r.event(2, text("Opening the draft"));
+    let live = r.screen(86, 38);
+    assert!(live.lines().any(|l| l.starts_with("╭─ Prompt ")));
+    assert!(live.lines().any(|l| l.starts_with("╰─┬─ Golem ")));
+    let linked = |id: &str| K::ToolCallStarted {
+        follows_response: true, tool_call_id: id.into(), tool_name: "task_update".into(), args_preview: None
+    };
+    r.event(3, linked("review"));
+    r.event(4, tool_done("review", false, "ok"));
+    r.event(5, text("Looking at headings"));
+    r.event(6, linked("heads"));
+    r.event(7, tool_done("heads", false, "ok"));
+    let mut busy = status(false);
+    busy.tasks = vec![
+        agd_proto::TaskActivity { parent_id: None, id: "review".into(), origin_tool_call_id: "review".into(),
+            title: "Verify draft".into(), status: "in_progress".into(), result: None },
+        agd_proto::TaskActivity { parent_id: Some("review".into()), id: "heads".into(), origin_tool_call_id: "heads".into(),
+            title: "Check headings".into(), status: "completed".into(), result: Some("Two headings verified".into()) },
+    ];
+    r.app.apply_status(&busy, r.now);
+    r.event(8, K::Usage { model: "test".into(), usage: usage(16, 0, 3) });
+    r.event(9, finished());
+    r.event(10, user_message("Check the appendix"));
+    r.event(11, text("Checking the appendix"));
+    let screen = r.screen(86, 48);
+    for text in ["Verify draft", "Two headings verified", "16 in · 3 out", "├─┬─ Reply ", "╰─┬─ Golem "] {
+        assert!(screen.contains(text), "{text}\n{screen}");
+    }
+    r.keys("ggjjj");
+    r.code(KeyCode::Enter);
+    let Some(golem::app::Overlay::Node(details)) = &r.app.overlay else { panic!("no task properties") };
+    assert!(details.iter().any(|line| line == "Check headings"), "{details:?}");
+    r.esc();
+    r.keys("k ");
+    let screen = r.screen(86, 48);
+    assert!(screen.contains("Verify draft") && !screen.contains("Check headings") && screen.contains("Checking the appendix"), "{screen}");
+    r.keys("j");
+    r.code(KeyCode::Enter);
+    let Some(golem::app::Overlay::Node(details)) = &r.app.overlay else { panic!("no response properties") };
+    assert!(details.iter().any(|s| s.contains("Looking at headings")), "{details:?}");
+    r.esc();
+    r.keys("gg ");
+    let screen = r.screen(86, 48);
+    assert!(screen.contains("Review the draft") && !screen.contains("Verify draft") && !screen.contains("Checking the appendix"), "{screen}");
+    r.keys(" j");
+    r.code(KeyCode::Enter);
+    let Some(golem::app::Overlay::Node(details)) = &r.app.overlay else { panic!("no response properties") };
+    assert!(details.iter().any(|s| s.contains("Opening the draft")), "{details:?}");
+}
+
+#[test]
+fn pending_question_cards_rejoin_their_owner_after_reload_and_disappear_after_answer() {
+    use agd_proto::{ConversationNodeRef as Node, PendingQuestion};
+    let mut r = Rig::new();
+    let mut st = status(true);
+    let response = Node::Response { prompt_id: "root".into(), index: 0 };
+    st.pending_questions = vec![
+        PendingQuestion { id: "q-old".into(), question: "Keep the local copy?".into(), origin_tool_call_id: None, owner: None },
+        PendingQuestion { id: "q-new".into(), question: "Which browser should I use?".into(), origin_tool_call_id: None, owner: Some(response.clone()) },
+        PendingQuestion { id: "q-orphan".into(), question: "Unattached decision?".into(), origin_tool_call_id: None, owner: None },
+    ];
+    let items = vec![
+        T::User { node_id: Some("root".into()), reply_to: None, text: "Inspect the report".into(), source: "user".into(), queue_mode: SubmitQueueMode::StartOrSteer, ts_ms: 0 },
+        T::Assistant { node: Some(response), text: "Located the report".into() },
+        T::Tool { follows_response: false, tool_call_id: "old-call".into(), name: "ask_user".into(), args_preview: None, status: ToolStatus::Ok, summary: Some("Question q-old is pending. Continue independent work.".into()) },
+        T::User { node_id: Some("sibling".into()), reply_to: None, text: "Separate task".into(), source: "user".into(), queue_mode: SubmitQueueMode::FollowUp, ts_ms: 1 },
+    ];
+    let snapshot = agd_proto::StreamSnapshotData { committed_lines: vec![], provisional_buffer: String::new(), status: st.clone(), latest_event_id: Some(4), transcript: items, partial_text: None, partial_reasoning: None };
+    r.app.load_snapshot(&snapshot, r.now);
+    let screen = r.screen(86,45);
+    let labels = ["Inspect the report", "Keep the local copy?", "Located the report", "Which browser should I use?", "Separate task", "Unattached decision?"];
+    let rows = labels.map(|s| { assert_eq!(screen.matches(s).count(),1,"{screen}"); screen.find(s).unwrap() });
+    assert!(rows.windows(2).all(|p| p[0] < p[1]), "{screen}");
+    r.keys("gg ");
+    let folded = r.screen(86,30);
+    assert!(!folded.contains("Keep the local copy?") && !folded.contains("Which browser should I use?") && folded.contains("Unattached decision?"), "{folded}");
+    r.keys(" ");
+    st.pending_questions.retain(|q| q.id == "q-orphan");
+    r.app.apply_status(&st, r.now);
+    let resolved = r.screen(86,30);
+    assert!(resolved.contains("Located the report") && resolved.contains("Unattached decision?") && !resolved.contains("Keep the local copy?") && !resolved.contains("Which browser should I use?"), "{resolved}");
+}
+
+#[test]
+fn an_early_question_status_attaches_when_its_legacy_tool_receipt_arrives() {
+    let mut r = Rig::new();
+    let mut busy = status(false);
+    busy.pending_questions.push(agd_proto::PendingQuestion {
+        id: "q-early".into(),
+        question: "Use local evidence?".into(),
+        origin_tool_call_id: None,
+        owner: None,
+    });
+    r.app.apply_status(&busy,r.now);
+    assert!(r.screen(78,28).contains("Use local evidence?"));
+    r.event(1,user_message("Inspect the output"));
+    r.event(2,text("I found a preview"));
+    r.event(3,K::ToolCallStarted { follows_response:true, tool_call_id:"ask".into(), tool_name:"ask_user".into(), args_preview:None });
+    r.event(4,tool_done("ask",false,"Question q-early is pending. Continue independent work."));
+    r.event(5,user_message("A separate item"));
+    let frame = r.screen(78,38);
+    assert_eq!(frame.matches("Use local evidence?").count(),1,"{frame}");
+    assert!(frame.find("I found a preview").unwrap() < frame.find("Use local evidence?").unwrap());
+    assert!(frame.find("Use local evidence?").unwrap() < frame.find("A separate item").unwrap(), "{frame}");
+}
+
+#[test]
+fn a_focused_question_remains_below_the_meter_while_its_owner_scrolls() {
+    use agd_proto::{ConversationNodeRef as Node, PendingQuestion};
+    let mut r = Rig::new();
+    r.app.set_capabilities(vec![agd_proto::CAPABILITY_THREADS.into(),"transcript.v1".into(),"questions.v1".into()]);
+    r.app.thread_id = Some("alpha".into());
+    let mut st = status(true);
+    let response = Node::Response { prompt_id: "alpha".into(), index: 0 };
+    st.pending_questions = vec![PendingQuestion { id: "q-browser".into(), question: "Choose a browser?".into(), origin_tool_call_id: Some("ask".into()), owner: Some(Node::Prompt { id: "alpha".into() }) }];
+    let snapshot = agd_proto::StreamSnapshotData { committed_lines: vec![], provisional_buffer: String::new(), status: st, latest_event_id: Some(5), partial_text: None, partial_reasoning: None, transcript: vec![
+        T::User { node_id: Some("alpha".into()), reply_to: None, text: "Render the document".into(), source: "user".into(), queue_mode: SubmitQueueMode::StartOrSteer, ts_ms: 0 },
+        T::Assistant { node: Some(response.clone()), text: "Checked available browsers".into() },
+        T::User { node_id: Some("sub".into()), reply_to: Some(response), text: "Browser-independent work".into(), source: "user".into(), queue_mode: SubmitQueueMode::FollowUp, ts_ms: 1 },
+        T::Assistant { node: None, text: "Continuing independent work\n".repeat(40) },
+    ] };
+    r.app.load_snapshot(&snapshot,r.now);
+    r.screen(84,26);
+    r.keys("ggji");
+    let screen = r.screen(84,26);
+    let sticky = |frame: &str| frame.lines().position(|line| line.contains("Choose a browser?")).unwrap();
+    let question_row = sticky(&screen);
+    assert_eq!(screen.matches("Choose a browser?").count(),1,"{screen}");
+    let meter = screen.lines().position(|line| line.contains("Thread tokens")).unwrap();
+    assert!(meter < question_row && question_row < 9, "{screen}");
+    r.code(KeyCode::PageUp);
+    r.code(KeyCode::PageUp);
+    let top = r.screen(84,26);
+    assert!(top.contains("Browser-independent work") && sticky(&top) == question_row, "{top}");
+}
+
+#[test]
+fn a_pending_question_leaves_the_draft_and_running_task_alone() {
+    let mut r = Rig::insert();
+    r.keys("unfinished draft");
+    let mut busy = status(false);
+    busy.pending_questions.push(agd_proto::PendingQuestion {
+        id: "q-1234567890".into(),
+        question: "Should I inspect the HTML source?".into(),
+        origin_tool_call_id: None,
+        owner: None,
+    });
+    r.app.apply_status(&busy, r.now);
+    let screen = r.screen(80, 24);
+    assert!(screen.find("Pending question").unwrap() < screen.find("unfinished draft").unwrap());
+    assert!(r.app.running && r.app.picker.is_none());
+    r.code(KeyCode::F(2));
+    r.keys("Use the source");
+    assert_eq!(
+        r.code(KeyCode::Enter),
+        [golem::app::Action::User(
+            golem::tui::UserAction::AnswerQuestion {
+                id: "q-1234567890".into(),
+                answer: "Use the source".into(),
+            }
+        )]
+    );
+    assert_eq!(r.app.input.text(), "unfinished draft");
+    assert!(r.app.running);
+}
+
+#[test]
+fn an_idle_node_is_gray_and_selection_colors_its_own_frame() {
+    let mut r = Rig::new();
+    r.event(1, user_message("Inspect the report"));
+    r.event(2, text("Found the page title."));
+    r.event(3, finished());
+    r.event(4, user_message("Check the next page"));
+    r.event(5, text("Receiving text"));
+    r.app.apply_status(&status(false), r.now);
+    r.screen(80, 36);
+    r.keys("ggj");
+    let mut term = Terminal::new(TestBackend::new(80, 36)).unwrap();
+    term.draw(|f| view::draw(f, &mut r.app, &Theme::new(true, true))).unwrap();
+    let buf = term.backend().buffer();
+    let top = (0..36).find(|&y| buf[(2, y)].symbol() == "┬" && buf[(5, y)].symbol() == "G").unwrap();
+    let bottom = (top+1..36).find(|&y| matches!(buf[(2,y)].symbol(), "╰" | "├")).unwrap();
+    for y in top..=bottom {
+        for x in 2..80 { assert_eq!(buf[(x,y)].bg, Color::DarkGray, "cell {x},{y}"); }
+    }
+    assert_ne!(buf[(4,1)].fg, Color::DarkGray);
+    let reply = (bottom+1..36).find(|&y| buf[(2,y)].symbol() == "┬" && buf[(5,y)].symbol() == "R").unwrap();
+    assert_eq!(buf[(6,reply+1)].fg, Color::Green);
+    r.code(KeyCode::Enter);
+    let Some(golem::app::Overlay::Node(details)) = &r.app.overlay else { panic!("no properties") };
+    assert!(details.iter().any(|s| s.contains("Found the page title.")), "{details:?}");
 }
 
 #[test]
@@ -211,12 +622,12 @@ fn activity_line_says_what_is_happening() {
     let mut r = Rig::new();
     r.event(1, user_message("q"));
     r.app.apply_status(&status(false), r.now);
-    assert!(r.screen(100, 30).contains("Thinking…"));
+    assert!(r.screen(100, 30).contains("Awaiting update"));
     r.event(2, tool_start("t", "bash", "{}"));
-    assert!(r.screen(100, 30).contains("Running bash…"));
+    assert!(r.screen(100, 30).contains("Running command"));
     r.event(3, tool_done("t", false, "ok"));
     r.event(4, text("typing"));
-    assert!(r.screen(100, 30).contains("Writing…"));
+    assert!(r.screen(100, 30).contains("Receiving reply"));
     r.app.push_approval(Approval {
         id: "a".into(),
         operation: "run command".into(),
@@ -226,7 +637,7 @@ fn activity_line_says_what_is_happening() {
         answers: Vec::new(),
         guard: false,
     });
-    assert!(r.screen(100, 30).contains("Waiting for approval…"));
+    assert!(r.screen(100, 30).contains("Waiting for approval · run command"));
     // Hidden when idle, and `esc to interrupt` only with the capability.
     assert!(!r.screen(100, 30).contains("esc to interrupt"));
     r.app.set_capabilities(vec!["interrupt".into()]);
@@ -240,10 +651,46 @@ fn activity_line_says_what_is_happening() {
     r.app.apply_status(&status(true), r.now);
     let s = r.screen(100, 30);
     assert!(
-        !s.contains("Waiting for approval…")
-            && !s.contains("Writing…")
+        !s.contains("Waiting for approval · run command")
+            && !s.contains("Receiving reply")
             && !s.contains("esc to interrupt")
     );
+}
+
+#[test]
+fn normal_activity_keeps_the_surf_search_outcome_until_the_next_action() {
+    let mut r = Rig::new();
+    r.event(1, user_message("Inspect the report"));
+    r.event(2, tool_start("a", "tool_search", r#"{"query":"Surf"}"#));
+    assert!(r.screen(80, 24).contains("Looking for tools · Surf"));
+    r.event(3, tool_done("a", false, r#"{"query":"Surf","admitted":[],"blocked":[]}"#));
+    assert!(r.screen(80, 24).contains("No matching tools · Surf"));
+
+    r.event(4, tool_start("b", "fs_read", r#"{"path":"/tmp/report.html"}"#));
+    r.event(5, tool_start("c", "bash", r#"{"command":"cargo test"}"#));
+    assert!(r.screen(80, 24).contains("Running tests · cargo test"));
+    r.event(6, tool_done("c", false, "ok"));
+    assert!(r.screen(80, 24).contains("Reading file · report.html"));
+    r.event(7, tool_done("b", false, "ok"));
+    assert!(r.screen(80, 24).contains("Read file · report.html"));
+
+    r.event(8, finished());
+    r.event(9, user_message("Next task"));
+    let screen = r.screen(80, 24);
+    assert!(screen.contains("Awaiting update"));
+    assert!(!screen.contains("Read file · report.html"));
+}
+
+#[test]
+fn activity_uses_only_the_relevant_field_of_a_shortened_preview() {
+    let mut r = Rig::new();
+    r.event(1, user_message("Check the renderer"));
+    r.event(2, tool_start("a", "tool_search", r#"{"query":"Surf renderer…"#));
+    assert!(r.screen(80, 24).contains("Looking for tools · Surf renderer…"));
+    r.event(3, tool_done("a", false, "{}"));
+    r.event(4, tool_start("b", "fs_write", r#"{"content":"body of document…"#));
+    let screen = r.screen(80, 24);
+    assert!(screen.contains("Writing file") && !screen.contains("body of document"));
 }
 
 #[test]
@@ -336,8 +783,6 @@ fn status_line_in_each_mode_and_its_segments() {
         "NORMAL",
         "syn:small:text",
         "~/Code/proj",
-        "63% cached",
-        "$0.0011",
         "● local",
     ] {
         assert!(line.contains(needle), "{needle}: {line}");
@@ -364,6 +809,51 @@ fn status_line_in_each_mode_and_its_segments() {
         "{narrow}"
     );
     assert!(unicode_width::UnicodeWidthStr::width(narrow.as_str()) <= 40);
+}
+
+#[test]
+fn shared_token_meter_survives_tools_workers_idle_and_refresh() {
+    let mut r = Rig::new();
+    let meter = |s: String| s.lines().rev().nth(2).unwrap().to_string();
+    assert!(meter(r.screen(100, 30)).contains("Total tokens pending"));
+    let mut st = status(true);
+    st.total_usage = usage(0, 0, 0);
+    st.total_billed_usd = 0.0;
+    r.app.apply_status(&st, r.now);
+    assert!(meter(r.screen(80, 24)).contains("0 in · 0 out"));
+
+    st = status(false);
+    st.active_workers = 1;
+    st.total_usage.cache_write_tokens = 2000;
+    st.kv_cache_hit_pct = st.total_usage.cache_hit_ratio() * 100.0;
+    st.total_usage.reasoning_tokens = 100;
+    r.app.apply_status(&st, r.now);
+    r.event(1, tool_start("t", "bash", r#"{"command":"cargo test"}"#));
+    let full = meter(r.screen(80, 24));
+    assert!(full.contains("12k in · 250 out · $0.0011 metered · 52% cached"), "{full}");
+
+    // A worker changes the shared ledger without a parent Usage event.
+    st.total_usage.output_tokens += 40;
+    r.app.apply_status(&st, r.now);
+    assert!(meter(r.screen(40, 24)).contains("12k in · 290 out"));
+    assert!(meter(r.screen(20, 24)).contains("12k tok"));
+    r.event(2, tool_done("t", false, "ok"));
+    st.continuum_idle = true;
+    st.active_workers = 0;
+    r.app.apply_status(&st, r.now);
+    let idle = meter(r.screen(80, 24));
+    let mut reopened = Rig::new();
+    reopened.app.load_snapshot(&agd_proto::StreamSnapshotData {
+        committed_lines: vec![],
+        provisional_buffer: String::new(),
+        status: st,
+        latest_event_id: Some(2),
+        transcript: vec![],
+        partial_text: None,
+        partial_reasoning: None,
+    }, reopened.now);
+    reopened.keys("g?");
+    assert_eq!(meter(reopened.screen(80, 24)), idle);
 }
 
 #[test]
@@ -447,7 +937,7 @@ fn the_cursor_sits_in_the_prompt_and_on_the_command_line() {
     let pos = term.backend_mut().get_cursor_position().unwrap();
     assert_eq!(
         (pos.x, pos.y),
-        (1 + 3 + 3, 24 - 4),
+        (1 + 3 + 3, 24 - 5),
         "after the prompt and the text"
     );
     r.esc();
@@ -571,9 +1061,9 @@ fn theme_honours_no_color_and_locale() {
 fn a_2000_item_transcript_renders_responsively_at_120x40() {
     let items: Vec<T> = (0..2_000)
         .map(|i| match i % 5 {
-            0 => T::User { text: format!("question {i} about the parser and its tokens"), source: "user".into(), queue_mode: SubmitQueueMode::StartOrSteer, ts_ms: 0 },
-            1 => T::Assistant { text: format!("Answer {i}: the **parser** drops the last token.\n\n- point one\n- point two\n\n```rust\nlet x = {i};\n```\n\nA closing paragraph that is long enough to need wrapping at the width of the terminal.") },
-            2 => T::Tool { tool_call_id: format!("t{i}"), name: "bash".into(), args_preview: Some("{\"command\":\"cargo test\"}".into()), status: ToolStatus::Ok, summary: Some("exit 0".into()) },
+            0 => T::User { node_id: None, reply_to: None, text: format!("question {i} about the parser and its tokens"), source: "user".into(), queue_mode: SubmitQueueMode::StartOrSteer, ts_ms: 0 },
+            1 => T::Assistant { node: None, text: format!("Answer {i}: the **parser** drops the last token.\n\n- point one\n- point two\n\n```rust\nlet x = {i};\n```\n\nA closing paragraph that is long enough to need wrapping at the width of the terminal.") },
+            2 => T::Tool { follows_response: false, tool_call_id: format!("t{i}"), name: "bash".into(), args_preview: Some("{\"command\":\"cargo test\"}".into()), status: ToolStatus::Ok, summary: Some("exit 0".into()) },
             3 => T::Reasoning { text: "thinking about it for a while".into(), duration_ms: 3000 },
             _ => T::TurnEnd { outcome: TurnOutcome::Completed, usage: usage(10, 90, 5), model: "m".into(), duration_ms: 1200 },
         })
@@ -621,10 +1111,11 @@ fn transcript_rows(screen: &str) -> Vec<String> {
     let rows: Vec<&str> = screen.lines().collect();
     let top = rows
         .iter()
-        .position(|l| l.trim_start().starts_with('┌') || l.trim_start().starts_with('╭'))
+        .rposition(|l| l.trim_start().starts_with('┌') || l.trim_start().starts_with('╭'))
         .expect("input box border");
     rows[..top]
         .iter()
+        .filter(|l| !l.trim_start().starts_with('╭') && !l.trim_start().starts_with('╰') && !l.starts_with("├─"))
         .map(|l| l.trim_end().to_string())
         .collect()
 }
@@ -633,7 +1124,7 @@ fn blank_area(screen: &str) -> bool {
     // The activity line (spinner) sits below the transcript and is not part of it.
     transcript_rows(screen)
         .iter()
-        .all(|l| l.is_empty() || l.contains('…'))
+        .all(|l| l.is_empty() || theme().glyphs.spinner.iter().any(|frame| l.trim_start().starts_with(frame)))
 }
 
 fn cleared_rig() -> Rig {
@@ -662,7 +1153,7 @@ fn ctrl_l_clears_the_view_new_output_starts_at_the_top_and_history_is_still_ther
     assert!(blank_area(&s), "area is blank:\n{s}");
     assert!(s.contains("draft"), "input box intact:\n{s}");
     assert!(s.contains("INSERT"), "status line intact:\n{s}");
-    assert!(!s.contains("new line"), "no unseen indicator:\n{s}");
+    assert!(!s.contains("new output"), "no unseen indicator:\n{s}");
     assert!(!s.contains("Welcome") && !s.contains("welcome"));
 
     // New output starts at the top and grows downward.
@@ -673,7 +1164,7 @@ fn ctrl_l_clears_the_view_new_output_starts_at_the_top_and_history_is_still_ther
     assert!(rows[0].contains("> fresh question"), "{s}");
     assert!(rows.iter().any(|l| l.contains("fresh answer")), "{s}");
     assert!(!s.contains("old answer"), "{s}");
-    assert!(!s.contains("new line"), "{s}");
+    assert!(!s.contains("new output"), "{s}");
 
     // k reveals what was there before; G returns to the cleared view. (Esc with text in the
     // prompt stays in the prompt window: Ctrl-w k goes to the transcript.)
@@ -684,14 +1175,14 @@ fn ctrl_l_clears_the_view_new_output_starts_at_the_top_and_history_is_still_ther
     let s = r.screen(100, 30);
     assert!(s.contains("old answer 3"), "{s}");
     assert!(
-        !s.contains("new line"),
+        !s.contains("new output"),
         "nothing new arrived while scrolled up:\n{s}"
     );
     r.keys("G");
     let s = r.screen(100, 30);
     assert!(!s.contains("old answer"), "{s}");
     assert!(transcript_rows(&s)[0].contains("> fresh question"), "{s}");
-    assert!(!s.contains("new line"));
+    assert!(!s.contains("new output"));
     // gg and then scrolling back down past the clear point also return to it.
     r.keys("gg");
     assert!(r.screen(100, 30).contains("old question 0"));
@@ -796,6 +1287,7 @@ fn a_snapshot_reload_keeps_the_clear_point_while_its_item_exists() {
     // With more items after the point, they show from the top.
     let mut more = items.clone();
     more.push(T::Assistant {
+        node: None,
         text: "later reply".into(),
     });
     r.app.load_snapshot(&snap(more), r.now);

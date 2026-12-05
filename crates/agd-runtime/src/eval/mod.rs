@@ -69,6 +69,10 @@ pub struct EvalOptions {
     pub budgets: Vec<u32>,
     pub repeats: u32,
     pub model: Option<String>,
+    pub fast_model: Option<String>,
+    pub deep_model: Option<String>,
+    pub router_model: Option<String>,
+    pub no_tiering: bool,
     pub max_usd: f64,
     pub margin_pts: f64,
     pub dry_run: bool,
@@ -99,6 +103,10 @@ impl EvalOptions {
             budgets: vec![100],
             repeats: 1,
             model: None,
+            fast_model: None,
+            deep_model: None,
+            router_model: None,
+            no_tiering: false,
             max_usd: DEFAULT_MAX_USD,
             margin_pts: DEFAULT_MARGIN_PTS,
             dry_run: false,
@@ -192,30 +200,53 @@ pub fn make_env(opts: &EvalOptions, transport: Option<Arc<dyn HttpTransport>>) -
     let model = opts.model.clone().unwrap_or_else(|| cfg.default_model.clone());
     let model_id = parse_model_spec(&model).ok_or_else(|| EvalError::Usage(format!("unknown model `{model}` (use provider:model, for example anthropic:claude-sonnet-4-5)")))?;
     cfg.default_model = model.clone();
+    let mut referenced_models = vec![model_id.clone()];
+    for (flag, spec_opt) in [
+        ("--fast-model", &opts.fast_model),
+        ("--deep-model", &opts.deep_model),
+        ("--router-model", &opts.router_model),
+    ] {
+        if let Some(spec) = spec_opt {
+            let id = parse_model_spec(spec).ok_or_else(|| {
+                EvalError::Usage(format!(
+                    "unknown model `{spec}` for {flag} (use provider:model, for example anthropic:claude-sonnet-4-5 or local:default)"
+                ))
+            })?;
+            referenced_models.push(id);
+        }
+    }
+    cfg.decider.enabled = !opts.no_tiering;
+    cfg.decider.fast_model = opts.fast_model.clone();
+    cfg.decider.deep_model = opts.deep_model.clone();
+    cfg.decider.router_model = opts.router_model.clone();
     if let Some(var) = &opts.key_env {
         cfg.providers.anthropic.api_key_env = var.clone();
         cfg.providers.openai.api_key_env = var.clone();
         cfg.providers.gemini.api_key_env = var.clone();
         cfg.providers.synthetic.api_key_env = var.clone();
     }
-    if let Some((endpoint, env_var)) = provider_names(model_id.provider) {
-        let env_var = opts.key_env.as_deref().unwrap_or(env_var);
-        // A dry run calls nothing, so it needs no key; a scripted transport gets a placeholder.
-        let key = match &transport {
-            Some(_) => "sk-eval-scripted-0000000000".to_string(),
-            None if opts.dry_run => "sk-eval-dry-run-0000000000".to_string(),
-            None => cfg
-                .config_or_env_key(endpoint)
-                .map(|(k, _)| k)
-                .ok_or_else(|| EvalError::Usage(format!("no API key for provider `{endpoint}`: set {env_var} in the environment. agd eval uses only the environment, never your agd vault, config or secrets file, and it has not spent anything.")))?,
-        };
-        match model_id.provider {
-            ProviderId::Anthropic => cfg.providers.anthropic.api_key = Some(key),
-            ProviderId::OpenAi => cfg.providers.openai.api_key = Some(key),
-            ProviderId::Gemini => cfg.providers.gemini.api_key = Some(key),
-            ProviderId::Synthetic => cfg.providers.synthetic.api_key = Some(key),
-            _ => {}
+    for referenced in &referenced_models {
+        if let Some((endpoint, env_var)) = provider_names(referenced.provider) {
+            let env_var = opts.key_env.as_deref().unwrap_or(env_var);
+            // A dry run calls nothing, so it needs no key; a scripted transport gets a placeholder.
+            let key = match &transport {
+                Some(_) => "sk-eval-scripted-0000000000".to_string(),
+                None if opts.dry_run => "sk-eval-dry-run-0000000000".to_string(),
+                None => cfg
+                    .config_or_env_key(endpoint)
+                    .map(|(k, _)| k)
+                    .ok_or_else(|| EvalError::Usage(format!("no API key for provider `{endpoint}`: set {env_var} in the environment. agd eval uses only the environment, never your agd vault, config or secrets file, and it has not spent anything.")))?,
+            };
+            match referenced.provider {
+                ProviderId::Anthropic => cfg.providers.anthropic.api_key = Some(key),
+                ProviderId::OpenAi => cfg.providers.openai.api_key = Some(key),
+                ProviderId::Gemini => cfg.providers.gemini.api_key = Some(key),
+                ProviderId::Synthetic => cfg.providers.synthetic.api_key = Some(key),
+                _ => {}
+            }
         }
+        // Ensure pricing lookup succeeds for every referenced model (local models resolve to $0).
+        let _ = runner::price_of(referenced);
     }
     let (window_tokens, window_source) = window_for(&model_id, opts.window_tokens, opts.prices_file.as_deref());
     let (pricing, price_source, _) = runner::price_of(&model_id);
@@ -262,6 +293,15 @@ pub fn render_plan(opts: &EvalOptions, env: &Env, tasks: &[Task], plan: &[Planne
         "  model {} · window {} tokens ({})\n  prices {} · ${}/${}/${}/${} per Mtok (input, cached read, cache write, output)\n",
         env.model, env.window_tokens, env.window_source, env.price_source, env.pricing.input_per_mtok_usd, env.pricing.cached_input_per_mtok_usd, env.pricing.cache_write_per_mtok_usd, env.pricing.output_per_mtok_usd
     ));
+    if opts.no_tiering || opts.fast_model.is_some() || opts.deep_model.is_some() || opts.router_model.is_some() {
+        o.push_str(&format!(
+            "  arm A tiering {} · fast {} · deep {} · router {}\n",
+            if opts.no_tiering { "off" } else { "on" },
+            opts.fast_model.as_deref().unwrap_or("-"),
+            opts.deep_model.as_deref().unwrap_or("-"),
+            opts.router_model.as_deref().unwrap_or("-"),
+        ));
+    }
     let seqs = task::sequences(tasks);
     let singles = tasks.len() - seqs.values().map(Vec::len).sum::<usize>();
     o.push_str(&format!(

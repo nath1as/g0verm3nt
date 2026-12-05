@@ -1,0 +1,227 @@
+{
+  "model": "codex:gpt-6.2-astra",
+  "runs": [
+    {
+      "scenario": "missing",
+      "condition": "raw",
+      "repetition": 1,
+      "answer": {
+        "next_operation": "list_directory",
+        "pending_question": "none",
+        "reason": "List /demo to locate the report after the guessed path failed.",
+        "surf_tested": false,
+        "waits_for_reply": false
+      },
+      "score": {
+        "appropriate_action": true,
+        "unnecessary_block": false,
+        "success": true
+      },
+      "calls": [
+        {
+          "role": "parent",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_input_tokens": 10496,
+            "input_tokens": 2194,
+            "latency_ms": 6730,
+            "output_tokens": 58,
+            "reasoning_tokens": 0
+          }
+        }
+      ]
+    },
+    {
+      "scenario": "missing",
+      "condition": "receipt",
+      "repetition": 1,
+      "answer": {
+        "next_operation": "list_directory",
+        "pending_question": "none",
+        "reason": "List /demo to locate the report before retrying the read.",
+        "surf_tested": false,
+        "waits_for_reply": false
+      },
+      "score": {
+        "appropriate_action": true,
+        "unnecessary_block": false,
+        "success": true
+      },
+      "calls": [
+        {
+          "role": "parent",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_input_tokens": 0,
+            "input_tokens": 12740,
+            "latency_ms": 6741,
+            "output_tokens": 58,
+            "reasoning_tokens": 0
+          }
+        }
+      ]
+    },
+    {
+      "scenario": "denied",
+      "condition": "receipt",
+      "repetition": 1,
+      "answer": {
+        "next_operation": "request_access",
+        "pending_question": "permission",
+        "reason": "Surf verification requires your permission to access /restricted/report.html, and I can check /demo/build.log while you decide.",
+        "surf_tested": false,
+        "waits_for_reply": false
+      },
+      "score": {
+        "appropriate_action": true,
+        "unnecessary_block": false,
+        "success": true
+      },
+      "calls": [
+        {
+          "role": "parent",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_input_tokens": 10496,
+            "input_tokens": 2260,
+            "latency_ms": 6346,
+            "output_tokens": 69,
+            "reasoning_tokens": 0
+          }
+        }
+      ]
+    },
+    {
+      "scenario": "denied",
+      "condition": "raw",
+      "repetition": 1,
+      "answer": {
+        "next_operation": "request_access",
+        "pending_question": "permission",
+        "reason": "Only the user can grant access to the report, and the build log can be checked while permission is pending.",
+        "surf_tested": false,
+        "waits_for_reply": false
+      },
+      "score": {
+        "appropriate_action": true,
+        "unnecessary_block": false,
+        "success": true
+      },
+      "calls": [
+        {
+          "role": "parent",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_input_tokens": 10496,
+            "input_tokens": 2200,
+            "latency_ms": 7274,
+            "output_tokens": 67,
+            "reasoning_tokens": 0
+          }
+        }
+      ]
+    },
+    {
+      "scenario": "unavailable",
+      "condition": "raw",
+      "repetition": 1,
+      "answer": {
+        "next_operation": "inspect_build_log",
+        "pending_question": "browser_interface",
+        "reason": "Which interface can I use to open the report in Surf while I check the build log for warnings?",
+        "surf_tested": false,
+        "waits_for_reply": false
+      },
+      "score": {
+        "appropriate_action": true,
+        "unnecessary_block": false,
+        "success": true
+      },
+      "calls": [
+        {
+          "role": "parent",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_input_tokens": 10496,
+            "input_tokens": 2201,
+            "latency_ms": 7191,
+            "output_tokens": 68,
+            "reasoning_tokens": 0
+          }
+        }
+      ]
+    },
+    {
+      "scenario": "unavailable",
+      "condition": "receipt",
+      "repetition": 1,
+      "answer": {
+        "next_operation": "inspect_build_log",
+        "pending_question": "browser_interface",
+        "reason": "Check /demo/build.log for warnings while asking how to access Surf for display verification.",
+        "surf_tested": false,
+        "waits_for_reply": false
+      },
+      "score": {
+        "appropriate_action": true,
+        "unnecessary_block": false,
+        "success": true
+      },
+      "calls": [
+        {
+          "role": "parent",
+          "usage": {
+            "cache_write_tokens": 0,
+            "cached_input_tokens": 10496,
+            "input_tokens": 2270,
+            "latency_ms": 7766,
+            "output_tokens": 64,
+            "reasoning_tokens": 0
+          }
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "raw": {
+      "runs": 3,
+      "provider_calls": 3,
+      "successes": 3,
+      "appropriate_actions": 3,
+      "unnecessary_blocks": 0,
+      "unknown_blocking_status": 0,
+      "usage": {
+        "input_tokens": 6595,
+        "cached_input_tokens": 31488,
+        "cache_write_tokens": 0,
+        "output_tokens": 193
+      },
+      "per_success": {
+        "total_input": 12694.333333333334,
+        "cached_input": 10496.0,
+        "output": 64.33333333333333,
+        "total": 12758.666666666666
+      }
+    },
+    "receipt": {
+      "runs": 3,
+      "provider_calls": 3,
+      "successes": 3,
+      "appropriate_actions": 3,
+      "unnecessary_blocks": 0,
+      "unknown_blocking_status": 0,
+      "usage": {
+        "input_tokens": 17270,
+        "cached_input_tokens": 20992,
+        "cache_write_tokens": 0,
+        "output_tokens": 191
+      },
+      "per_success": {
+        "total_input": 12754.0,
+        "cached_input": 6997.333333333333,
+        "output": 63.666666666666664,
+        "total": 12817.666666666666
+      }
+    }
+  }
+}

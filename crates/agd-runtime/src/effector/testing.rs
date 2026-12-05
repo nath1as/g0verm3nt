@@ -21,6 +21,7 @@ pub(crate) const HOME: &str = "/home/tester";
 
 pub(crate) struct RecordingEffector {
     host: Mutex<Option<HostInfo>>,
+    mode: Mutex<Option<String>>,
     files: Mutex<Files>,
     requests: Mutex<Vec<EffectRequest>>,
     exec: Mutex<Option<ExecHandler>>,
@@ -64,6 +65,7 @@ impl RecordingEffector {
         }
         Self {
             host: Mutex::new(Some(host_info(WS_ROOT))),
+            mode: Mutex::new(None),
             files: Mutex::new(map),
             requests: Mutex::new(Vec::new()),
             exec: Mutex::new(None),
@@ -93,6 +95,10 @@ impl RecordingEffector {
         f: impl FnMut(&EffectRequest, &mut Files) -> EffectResponse + Send + 'static,
     ) {
         *self.exec.lock().unwrap() = Some(Box::new(f));
+    }
+
+    pub(crate) fn set_workspace_mode(&self, mode: &str) {
+        *self.mode.lock().unwrap() = Some(mode.to_string());
     }
 
     pub(crate) fn set_opened(&self, folders: &[&str]) {
@@ -315,6 +321,10 @@ impl RecordingEffector {
 }
 
 impl Effector for RecordingEffector {
+    fn workspace_mode(&self) -> Option<String> {
+        self.mode.lock().unwrap().clone()
+    }
+
     fn host(&self) -> Option<HostInfo> {
         self.host.lock().unwrap().clone()
     }

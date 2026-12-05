@@ -79,6 +79,92 @@ pub struct IpcShardSummary {
     pub taint: TaintLevel,
 }
 
+/// A finished worker operation, ordered by observation within a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerProgress {
+    pub step: u64,
+    pub detail: String,
+}
+
+/// One execution of an individual worker, including a member of a swarm.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerActivity {
+    /// Redacted command preview for the shell call currently dispatched by this worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_command: Option<String>,
+    /// Distinguishes executions that reuse the same logical worker id.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub run_id: String,
+    /// The subagent_spawn or swarm_run tool call in the parent conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub progress: Vec<WorkerProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_result: Option<String>,
+    /// Paths reported by this worker's file-editing tools.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    pub task: String,
+    pub id: String,
+    pub role: String,
+    pub step: u64,
+    pub tools: Vec<String>,
+}
+
+/// A stable address in one conversation. Response indices count visible assistant chunks
+/// belonging to the prompt, starting at zero.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConversationNodeRef {
+    Prompt { id: String },
+    Response { prompt_id: String, index: u32 },
+    Task { id: String },
+    Worker { run_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptNode {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_mode: Option<SubmitQueueMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<ConversationNodeRef>,
+}
+
+/// Latest state of a named task in one conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskActivity {
+    pub id: String,
+    /// Stable task ID in the same conversation. Older records are root tasks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    pub title: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    pub origin_tool_call_id: String,
+}
+
+/// A task decision that can be answered independently of the active turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingQuestion {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<ConversationNodeRef>,
+    pub id: String,
+    pub question: String,
+}
+
+pub const CAPABILITY_LOCAL_WORKSPACE: &str = "local_workspace.v1";
+
+pub const CAPABILITY_QUESTIONS: &str = "questions.v1";
+
 /// Lock-free status snapshot returned by [`IpcRequest::Status`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStatusSnapshot {
@@ -92,6 +178,15 @@ pub struct DaemonStatusSnapshot {
     #[serde(default)]
     pub llm_calls: u64,
     pub active_workers: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worker_activity: Vec<WorkerActivity>,
+    /// Recent completed runs in completion order, restored from the private daemon state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_workers: Vec<WorkerActivity>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<TaskActivity>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_questions: Vec<PendingQuestion>,
     pub pending_approvals: Vec<PendingApproval>,
     pub queued_steers: usize,
     pub queued_follow_ups: usize,
@@ -154,6 +249,10 @@ pub enum NoticeKind {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TranscriptItem {
     User {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<ConversationNodeRef>,
         text: String,
         /// `user` for the interactive user, else the source tag (for example `cron`).
         source: String,
@@ -161,6 +260,8 @@ pub enum TranscriptItem {
         ts_ms: u64,
     },
     Assistant {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<ConversationNodeRef>,
         text: String,
     },
     Reasoning {
@@ -170,6 +271,9 @@ pub enum TranscriptItem {
     /// Created `running`, updated in place (same position) when the call finishes.
     Tool {
         tool_call_id: String,
+        /// This model response emitted visible text before this call.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        follows_response: bool,
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         args_preview: Option<String>,
@@ -291,10 +395,29 @@ pub struct SecretEntry {
     pub description: String,
 }
 
+pub const CAPABILITY_THREADS: &str = "threads.v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationThread {
+    /// Most recent live event, used to refresh expanded previews even between short turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_event_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_summary: Option<String>,
+    pub id: String,
+    pub title: String,
+    pub running: bool,
+    #[serde(default)]
+    pub pending_question_count: usize,
+}
+
 /// IPC requests framed over the local Unix domain socket.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Request {
+    ThreadList,
+    ThreadRequest { thread_id: String, request: Box<Request> },
+    SubscribeThread { thread_id: String, since_event_id: Option<u64> },
     Infer(InferRequest),
     Steer {
         message: String,
@@ -309,12 +432,22 @@ pub enum Request {
     ClientDetach,
     Ping,
     SubmitPrompt {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<ConversationNodeRef>,
         #[serde(default = "default_submit_source")]
         source: String,
         mode: SubmitQueueMode,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
         #[serde(default)]
         model_alias: Option<String>,
+    },
+    AnswerQuestion {
+        id: String,
+        answer: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
     },
     Clean,
     ShardMount {
@@ -438,6 +571,7 @@ pub enum Request {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Response {
+    ThreadList { threads: Vec<ConversationThread> },
     Infer(InferResponse),
     Ack {
         accepted: bool,
@@ -555,6 +689,9 @@ pub enum TurnEventKind {
     },
     ToolCallStarted {
         tool_call_id: String,
+        /// This model response emitted visible text before this call.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        follows_response: bool,
         tool_name: String,
         /// At most 200 characters of the call arguments, redacted by the daemon.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -608,6 +745,10 @@ pub enum TurnEventKind {
     /// The daemon took a prompt into a turn (also one submitted by another connection or a
     /// schedule). `source` is `user` for the interactive user, else the source tag.
     UserMessage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<ConversationNodeRef>,
         text: String,
         source: String,
         queue_mode: SubmitQueueMode,

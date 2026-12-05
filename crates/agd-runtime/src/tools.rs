@@ -288,15 +288,17 @@ impl ToolPolicyClassifier for BashToolClassifier {
 struct HostCtx {
     root: PathBuf,
     home: String,
+    dangerzone: bool,
     /// The folders open besides the workspace (canonical).
     opened: Vec<PathBuf>,
 }
 
 impl HostCtx {
-    fn from_info(info: &HostInfo, opened: Vec<PathBuf>) -> Self {
+    fn from_info(info: &HostInfo, opened: Vec<PathBuf>, dangerzone: bool) -> Self {
         Self {
             root: normalize_lexical(Path::new(&info.workspace_root)),
             home: info.home.clone(),
+            dangerzone,
             opened,
         }
     }
@@ -328,7 +330,7 @@ impl HostCtx {
     /// The message for a path that was not found: "hidden or missing" outside the opened
     /// folders (where the sandbox hides things), the plain `plain` text elsewhere.
     fn missing(&self, path: &Path, plain: String) -> String {
-        if self.hidden_from_commands(path) {
+        if !self.dangerzone && self.hidden_from_commands(path) {
             format!("'{}': {HIDDEN_OR_MISSING}", path.display())
         } else {
             plain
@@ -440,6 +442,9 @@ pub struct BuiltInToolSuite<B: ContinuumBackend + Send + 'static> {
     /// code; callers that want raw outputs also send `RawToolOutput::content`, never
     /// `model_text`. Off by default.
     plain_outputs: bool,
+    /// Default value for `fs_read`'s optional `hashlines` parameter when omitted (`true` by
+    /// default so edits work out of the box; set `false` for read-only suites to save tokens).
+    default_hashlines: bool,
 }
 
 /// Receives the notices a tool call wants shown to the user.
@@ -469,6 +474,7 @@ impl<B: ContinuumBackend + Send + 'static> Clone for BuiltInToolSuite<B> {
             downgraded: Arc::clone(&self.downgraded),
             command_memory: Arc::clone(&self.command_memory),
             plain_outputs: self.plain_outputs,
+            default_hashlines: self.default_hashlines,
         }
     }
 }
@@ -520,6 +526,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             downgraded: Arc::default(),
             command_memory: Arc::default(),
             plain_outputs: false,
+            default_hashlines: true,
         }
     }
 
@@ -528,6 +535,21 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
     pub fn with_plain_outputs(mut self) -> Self {
         self.plain_outputs = true;
         self
+    }
+
+    /// Set whether `fs_read` includes `L:4hex | ` line hashes when the caller omits `hashlines`
+    /// (defaults to `true`; pass `false` for read-only suites to save output tokens).
+    pub fn with_default_hashlines(mut self, default_hashlines: bool) -> Self {
+        self.default_hashlines = default_hashlines;
+        self
+    }
+
+    /// New workspace-local caches and path classifiers, sharing the daemon's receipt sequence.
+    pub(crate) fn in_workspace(&self, root: &Path, effector: Arc<dyn Effector>) -> Self {
+        let mut suite = Self::with_effector_at(root, self.backend.clone(), effector);
+        suite.notice_sink = self.notice_sink.clone();
+        suite.receipt_seq = Arc::clone(&self.receipt_seq);
+        suite
     }
 
     /// Where the notice about an implicitly opened folder goes.
@@ -745,7 +767,8 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             .into_iter()
             .map(|f| PathBuf::from(f.path))
             .collect();
-        Ok(HostCtx::from_info(&info, opened))
+        let dangerzone = self.effector.workspace_mode().as_deref() == Some("dangerzone");
+        Ok(HostCtx::from_info(&info, opened, dangerzone))
     }
 
     /// Build [`CoreToolSpec`] descriptors for all six built-in tools backed by `self`.
@@ -885,6 +908,10 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 .with_taint(TaintLevel::LocalRepo));
             }
         };
+        if stat.is_dir() {
+            return Ok(RawToolOutput::err(format!("'{}' is a directory. List it to find the file to read.", resolved.display()))
+                .with_taint(TaintLevel::LocalRepo));
+        }
         if !stat.is_file() {
             return Ok(RawToolOutput::err(format!(
                 "path '{}' is not a regular file",
@@ -977,12 +1004,13 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 .unwrap_or_else(|e| e.into_inner());
             (tracker.tracked_paths().is_empty(), tracker.epoch())
         };
+        let use_hashlines = parsed.hashlines.unwrap_or(self.default_hashlines);
         let remembers = reads_are_remembered_for(&ctx.principal) && !self.plain_outputs;
         let cache_key = (
             relpath.clone(),
             parsed.start_line,
             parsed.end_line,
-            parsed.hashlines,
+            use_hashlines,
         );
         let residual_hit = {
             let mut cache = self
@@ -1012,7 +1040,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             && total_lines > AUTO_FOLD_LINE_THRESHOLD;
         let baseline_full = match range_bounds {
             Some((start, end)) if residual_hit || folded => {
-                Some(render_line_slice(&lines, start, end, parsed.hashlines))
+                Some(render_line_slice(&lines, start, end, use_hashlines))
             }
             _ => None,
         };
@@ -1032,9 +1060,9 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                         && !self.plain_outputs
                         && total_lines > AUTO_FOLD_LINE_THRESHOLD =>
                 {
-                    render_auto_fold(&relpath, &lines, parsed.hashlines)
+                    render_auto_fold(&relpath, &lines, use_hashlines)
                 }
-                Some((start, end)) => render_line_slice(&lines, start, end, parsed.hashlines),
+                Some((start, end)) => render_line_slice(&lines, start, end, use_hashlines),
             };
             if remembers {
                 let mut cache = self
@@ -1191,6 +1219,11 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 )));
             }
         };
+        let changed_files = if live_state.as_ref().is_none_or(|(_, bytes)| bytes != parsed.content.as_bytes()) {
+            vec![relpath.clone()]
+        } else {
+            Vec::new()
+        };
         let new_fp =
             FileFingerprint::from_bytes(parsed.content.as_bytes(), mtime_to_u64(written.mtime_ns));
 
@@ -1225,7 +1258,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         let notice =
             format!("fs_write: {verb} {relpath} ({bytes_written} bytes, {lines_written} lines)");
 
-        Ok(edit_output(summary, verify_sent, notice))
+        Ok(edit_output(summary, verify_sent, notice, changed_files))
     }
 
     async fn exec_fs_edit_hashline(
@@ -1399,7 +1432,8 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             "fs_edit_hashline: {edit_count} edit(s) on {relpath} ({old_lines} -> {new_lines} lines)"
         );
 
-        Ok(edit_output(summary, verify_sent, notice))
+        let changed_files = if updated_content != current_content { vec![relpath] } else { Vec::new() };
+        Ok(edit_output(summary, verify_sent, notice, changed_files))
     }
 
     async fn exec_apply_patch(
@@ -1487,8 +1521,14 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         }
 
         let mut changed_relpaths = Vec::with_capacity(validated_targets.len());
+        let mut confirmed_changes = Vec::new();
         for (target_abs, relpath, pre_state) in validated_targets {
             let post_state = read_live_fingerprint(&*self.effector, &target_abs).await.ok();
+            if pre_state.as_ref().map(|(fp, _)| &fp.blake3_hex)
+                != post_state.as_ref().map(|(fp, _)| &fp.blake3_hex)
+            {
+                confirmed_changes.push(relpath.clone());
+            }
             let content_after = match &post_state {
                 Some((fp, _)) => fp.blake3_hex.clone(),
                 None => agd_core::backend::CONTENT_ABSENT.to_string(),
@@ -1546,7 +1586,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             "apply_patch: modified {} file(s): {joined}",
             changed_relpaths.len()
         );
-        Ok(edit_output(summary, verify_sent, notice))
+        Ok(edit_output(summary, verify_sent, notice, confirmed_changes))
     }
 
     async fn exec_search_code(&self, args: Value) -> EngineResult<RawToolOutput> {
@@ -1862,13 +1902,14 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             tail.push(hint.to_string());
         }
         if profile != SandboxProfile::HostFull
+            && (!host.dangerzone || ctx.taint == TaintLevel::UntrustedExternal || stderr.contains("this command ran confined"))
             && names_hidden_path(&parsed.command, &effective_cwd, &host)
         {
             tail.push(HIDDEN_PATHS_NOTE.to_string());
         }
         // A repeat of the same command (same folder, same mode) is answered relative to its
         // previous run when that is still in the model's context.
-        let delta = self.repeat_answer(
+        let (delta, count_change) = self.repeat_answer(
             ctx,
             repeat::CommandKey::new(
                 TOOL_BASH,
@@ -1886,6 +1927,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             &output,
             !parsed.full,
         );
+        if let Some(change) = count_change { head.push(change); }
         let assemble = |middle: &[String]| {
             // The line that explains why the command was not run as asked comes first.
             let mut sections: Vec<String> = ran_confined.iter().cloned().collect();
@@ -1903,6 +1945,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             notices: Vec::new(),
             baseline_full: None,
             model_text: None,
+            changed_files: Vec::new(),
         };
         if let Some(delta) = delta {
             raw_out.model_text = Some(assemble(&[delta]));
@@ -2000,9 +2043,9 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         run: repeat::Run,
         output: &CommandOutput,
         allow_delta: bool,
-    ) -> Option<String> {
+    ) -> (Option<String>, Option<String>) {
         if ctx.principal != Principal::Continuum {
-            return None;
+            return (None, None);
         }
         let clean = !output.timed_out
             && !output.cancelled
@@ -2025,12 +2068,15 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         } else {
             None
         };
+        let count_change = if clean {
+            mem.previous(&key).and_then(|prev| prev.test_count_change(&run))
+        } else { None };
         if clean {
             mem.remember(key, run);
         } else {
             mem.forget(&key);
         }
-        answer
+        (answer, count_change)
     }
 
     async fn run_inline_verify(
@@ -2106,7 +2152,14 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             &[],
             &format!("{effective_sandbox:?}"),
         );
-        let delta = self.repeat_answer(ctx, key, run, &output, true);
+        let (delta, count_change) = self.repeat_answer(ctx, key, run, &output, true);
+        if let Some(change) = &count_change {
+            combined = format!("{change}\n{combined}");
+        }
+        let delta = delta.map(|text| match &count_change {
+            Some(change) => format!("{change}\n{text}"),
+            None => text,
+        });
         let elided = elide_tool_output(&combined, Some(exit_code), &ElisionConfig::default());
         Ok(Some(VerifyRun {
             exit: exit_code,
@@ -2413,11 +2466,8 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             return if s.is_empty() { ".".to_string() } else { s };
         }
 
-        norm_target
-            .to_string_lossy()
-            .replace('\\', "/")
-            .trim_start_matches('/')
-            .to_string()
+        // Follow-up reads and edits must resolve back to this file outside the workspace.
+        norm_target.to_string_lossy().replace('\\', "/")
     }
 
     fn check_tracked_drift(
@@ -2776,8 +2826,9 @@ impl VerifyRun {
 
 /// An edit tool's answer: `summary` is archived in full, `sent` (a verify delta) is what the
 /// model gets when it differs.
-fn edit_output(summary: String, sent: Option<String>, notice: String) -> RawToolOutput {
+fn edit_output(summary: String, sent: Option<String>, notice: String, changed_files: Vec<String>) -> RawToolOutput {
     let mut out = RawToolOutput::ok(summary.clone()).with_notice(notice);
+    out.changed_files = changed_files;
     if let Some(sent) = sent {
         out = out.with_model_text(sent).with_baseline_full(&summary);
     }
@@ -2806,7 +2857,11 @@ fn fs_read_def() -> ToolDef {
                 "path": { "type": "string" },
                 "start_line": { "type": "integer", "minimum": 1 },
                 "end_line": { "type": "integer", "minimum": 1 },
-                "hashlines": { "type": "boolean", "default": true },
+                "hashlines": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Include L:4hex | line hashes required for fs_edit_hashline (optional, default true; pass false for read-only inspection to save tokens)."
+                },
                 "force_full": { "type": "boolean" }
             },
             "required": ["path"]
@@ -2834,7 +2889,7 @@ fn fs_write_def() -> ToolDef {
 fn fs_edit_hashline_def() -> ToolDef {
     ToolDef {
         name: TOOL_FS_EDIT_HASHLINE.into(),
-        description: "Edit lines via compact edits [{\"span\":\"L:hash\"|\"L1:h1..L2:h2\",\"new\":\"...\"}] (or insert_after/legacy fields); echoes updated hunk and runs optional verify_cmd.".into(),
+        description: "Replace line range(s) in a file using numeric line:hash anchors from fs_read (e.g. {\"span\":\"14:4528..18:9abc\",\"new\":\"def foo():\\n    return 2\"}). Use \"new\":\"\" to delete. For new or small (<80-line) files, fs_write is also fine.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -2845,16 +2900,20 @@ fn fs_edit_hashline_def() -> ToolDef {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "span": { "type": "string" },
-                            "new": { "type": ["string", "array", "null"] },
-                            "insert_after": { "type": "string" },
-                            "op": { "type": "string" },
-                            "start_line": { "type": "integer", "minimum": 1 },
-                            "start_hash": { "type": "string" },
-                            "end_line": { "type": "integer", "minimum": 1 },
-                            "end_hash": { "type": "string" },
-                            "replacement": { "type": ["string", "array"] }
-                        }
+                            "span": {
+                                "type": "string",
+                                "description": "Numeric anchor \"14:4528\" or range \"14:4528..18:9abc\" from fs_read."
+                            },
+                            "new": {
+                                "type": "string",
+                                "description": "Replacement text for the span (or text to insert; use \"\" to delete)."
+                            },
+                            "insert_after": {
+                                "type": "string",
+                                "description": "Optional anchor \"14:4528\" to insert \"new\" after instead of replacing \"span\"."
+                            }
+                        },
+                        "required": ["new"]
                     }
                 },
                 "verify_cmd": { "type": "string" }
@@ -2899,7 +2958,7 @@ fn search_code_def() -> ToolDef {
 fn bash_def() -> ToolDef {
     ToolDef {
         name: TOOL_BASH.into(),
-        description: "Run a shell command confined to the workspace: writes only inside it, no network, home hidden. Ask for more with `needs`; the user is asked unless a rule allows it. Commands see only the opened folders (listed in context). Another folder is opened with `folder_open`.".into(),
+        description: "Run a shell command in the workspace or cwd. The host applies its permission mode. Confined commands can access opened folders; request network or unconfined access with `needs`.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -2959,8 +3018,8 @@ struct FsReadArgs {
     start_line: Option<usize>,
     #[serde(default)]
     end_line: Option<usize>,
-    #[serde(default = "default_true")]
-    hashlines: bool,
+    #[serde(default)]
+    hashlines: Option<bool>,
     #[serde(default)]
     force_full: bool,
 }
@@ -3031,21 +3090,28 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for OptionalField<T> {
     }
 }
 
+const HASHLINE_EDIT_EXAMPLE: &str =
+    "(example: {\"span\":\"14:4528..18:9abc\",\"new\":\"replacement text\"})";
+
 fn parse_line_anchor(raw: &str) -> std::result::Result<(usize, String), String> {
     let trimmed = raw.trim();
-    let (line_str, hash_str) = trimmed
-        .split_once(':')
-        .ok_or_else(|| format!("invalid hashline anchor '{trimmed}'; expected 'LINE:HASH'"))?;
-    let line: usize = line_str
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid line number in anchor '{trimmed}'"))?;
+    let (line_str, hash_str) = trimmed.split_once(':').ok_or_else(|| {
+        format!("invalid hashline anchor '{trimmed}'; expected 'LINE:HASH' {HASHLINE_EDIT_EXAMPLE}")
+    })?;
+    let line_digits = line_str.trim().trim_start_matches(['L', 'l']);
+    let line: usize = line_digits.parse().map_err(|_| {
+        format!("invalid line number in anchor '{trimmed}' {HASHLINE_EDIT_EXAMPLE}")
+    })?;
     if line == 0 {
-        return Err(format!("line number in anchor '{trimmed}' must be >= 1"));
+        return Err(format!(
+            "line number in anchor '{trimmed}' must be >= 1 {HASHLINE_EDIT_EXAMPLE}"
+        ));
     }
-    let hash = hash_str.trim();
+    let hash = hash_str.trim().trim_start_matches(['L', 'l']);
     if hash.is_empty() {
-        return Err(format!("missing line hash in anchor '{trimmed}'"));
+        return Err(format!(
+            "missing line hash in anchor '{trimmed}' {HASHLINE_EDIT_EXAMPLE}"
+        ));
     }
     Ok((line, hash.to_string()))
 }
@@ -3157,10 +3223,9 @@ impl EditArgItem {
                     };
                     (sl, sh.clone(), el, eh)
                 } else {
-                    return Err(
-                        "edit requires 'span', 'insert_after', or ('start_line', 'start_hash')"
-                            .to_string(),
-                    );
+                    return Err(format!(
+                        "edit requires 'span', 'insert_after', or ('start_line', 'start_hash') {HASHLINE_EDIT_EXAMPLE}"
+                    ));
                 };
 
                 if is_delete_op {
@@ -3186,9 +3251,9 @@ impl EditArgItem {
                         end_hash,
                         replacement: replacement.to_lines(),
                     }),
-                    OptionalField::Missing => {
-                        Err("edit requires 'new' or 'replacement' (or op='delete')".to_string())
-                    }
+                    OptionalField::Missing => Err(format!(
+                        "edit requires 'new' or 'replacement' (or op='delete') {HASHLINE_EDIT_EXAMPLE}"
+                    )),
                 }
             }
         }
@@ -3403,7 +3468,11 @@ fn render_auto_fold(relpath: &str, lines: &[&str], hashlines: bool) -> String {
         }
         let line_no = idx + 1;
         let truncated: String = trimmed.chars().take(AUTO_FOLD_SYMBOL_MAX_CHARS).collect();
-        symbol_entries.push(format!("L{line_no}:{} | {truncated}", line_hash(line)));
+        if hashlines {
+            symbol_entries.push(format!("L{line_no}:{} | {truncated}", line_hash(line)));
+        } else {
+            symbol_entries.push(format!("L{line_no}: {truncated}"));
+        }
         if symbol_entries.len() >= AUTO_FOLD_MAX_SYMBOLS {
             break;
         }
@@ -4171,6 +4240,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!ok_res.is_error, "patch failed: {}", ok_res.content);
+        assert_eq!(ok_res.changed_files, ["alpha.txt"]);
         assert!(!ok_res.notices.is_empty());
         assert_eq!(
             std::fs::read_to_string(repo.join("alpha.txt")).unwrap(),
@@ -4196,6 +4266,7 @@ mod tests {
             .await
             .unwrap();
         assert!(conflict_res.is_error);
+        assert!(conflict_res.changed_files.is_empty());
         assert!(conflict_res.content.contains("git_apply_failed"));
         assert_eq!(
             std::fs::read_to_string(repo.join("alpha.txt")).unwrap(),
@@ -5226,6 +5297,124 @@ mod tests {
             .await;
         assert!(third.is_some());
     }
+
+    #[tokio::test]
+    async fn fs_read_hashlines_false_omits_hashes_saves_bytes_and_caches_separately() {
+        let mut big_lines: Vec<String> = (1..=200).map(|i| format!("let x{i} = {i};")).collect();
+        big_lines[180] = "pub fn inspect_target() {}".to_string();
+        let big_content = format!("{}\n", big_lines.join("\n"));
+        let (_tmp, suite) = residual_suite(&[
+            ("notes.rs", "fn alpha() {}\nfn beta() {}\nfn gamma() {}\n"),
+            ("large.rs", &big_content),
+        ]);
+        let ctx = continuum_ctx();
+
+        // 1. ReadMemory keys hashlines: false and hashlines: true separately.
+        let plain = suite
+            .execute(
+                TOOL_FS_READ,
+                json!({ "path": "notes.rs", "hashlines": false }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!plain.is_error);
+        assert_eq!(plain.content, "fn alpha() {}\nfn beta() {}\nfn gamma() {}");
+        assert!(!plain.content.contains(" | "));
+
+        // Repeat with hashlines: false hits residual cache.
+        let plain_repeat = suite
+            .execute(
+                TOOL_FS_READ,
+                json!({ "path": "notes.rs", "hashlines": false }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(plain_repeat.content.starts_with("[unchanged_residual]"));
+
+        // Switching to hashlines: true misses the hashlines=false cache entry and emits full hashlines.
+        let hashed = suite
+            .execute(
+                TOOL_FS_READ,
+                json!({ "path": "notes.rs", "hashlines": true }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!hashed.is_error);
+        assert!(hashed.content.starts_with("1:"));
+        assert!(hashed.content.contains(" | fn alpha() {}"));
+        assert!(plain.content.len() < hashed.content.len());
+
+        // Repeat with hashlines: true (omitted -> default true) hits residual cache.
+        let hashed_repeat = suite
+            .execute(TOOL_FS_READ, json!({ "path": "notes.rs" }), &ctx)
+            .await
+            .unwrap();
+        assert!(hashed_repeat.content.starts_with("[unchanged_residual]"));
+
+        // 2. Auto-fold with hashlines: false also omits `4hex | ` prefixes and is smaller than hashlines: true.
+        let folded_plain = suite
+            .execute(
+                TOOL_FS_READ,
+                json!({ "path": "large.rs", "hashlines": false }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let folded_hashed = suite
+            .execute(
+                TOOL_FS_READ,
+                json!({ "path": "large.rs", "hashlines": true }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(folded_plain.content.contains("L181: pub fn inspect_target() {}"));
+        assert!(!folded_plain.content.contains(" | "));
+        assert!(folded_hashed.content.contains(" | pub fn inspect_target() {}"));
+        assert!(folded_plain.content.len() < folded_hashed.content.len());
+
+        // 3. BuiltInToolSuite::with_default_hashlines(false) omits hashlines when omitted, while explicit true overrides.
+        let (_tmp2, default_plain_suite) = residual_suite(&[("notes.rs", "fn alpha() {}\n")]);
+        let default_plain_suite = default_plain_suite.with_default_hashlines(false);
+        let omitted = default_plain_suite
+            .execute(TOOL_FS_READ, json!({ "path": "notes.rs" }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(omitted.content, "fn alpha() {}");
+        let explicit_true = default_plain_suite
+            .execute(
+                TOOL_FS_READ,
+                json!({ "path": "notes.rs", "hashlines": true }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(explicit_true.content.contains(" | fn alpha() {}"));
+
+        // 4. plain_outputs mode (Arm B) returns full lines in both modes without folding or stubs.
+        let (_tmp3, arm_b_suite) = residual_suite(&[("large.rs", &big_content)]);
+        let arm_b_suite = arm_b_suite.with_plain_outputs();
+        let arm_b_plain = arm_b_suite
+            .execute(
+                TOOL_FS_READ,
+                json!({ "path": "large.rs", "hashlines": false }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(arm_b_plain.content.contains("pub fn inspect_target() {}"));
+        assert!(!arm_b_plain.content.contains("[auto_fold_index"));
+        assert!(!arm_b_plain.content.contains(" | "));
+        let arm_b_default = arm_b_suite
+            .execute(TOOL_FS_READ, json!({ "path": "large.rs" }), &ctx)
+            .await
+            .unwrap();
+        assert!(arm_b_default.content.contains("181:"));
+        assert!(arm_b_default.content.contains(" | pub fn inspect_target() {}"));
+    }
 }
 
 /// E1b: every tool runs against a recording effector backed by an in-memory file map. The
@@ -5361,6 +5550,7 @@ mod effector_tests {
             .await
             .unwrap();
         assert!(!out.is_error, "{}", out.content);
+        assert_eq!(out.changed_files, ["notes/out.txt"]);
         assert!(out.content.starts_with("created notes/out.txt (6 bytes, 1 lines)"));
         assert!(out.content.contains("[verify_cmd exit=0]\nverify ok"));
         assert_eq!(rec.file("/ws/notes/out.txt").as_deref(), Some("hello\n"));
@@ -5410,6 +5600,9 @@ mod effector_tests {
             EffectRequest::FsWrite { expect: WriteExpectation::Hash(h), create_dirs: true, .. }
                 if h == &want
         ));
+        let same = suite.execute(TOOL_FS_WRITE, json!({ "path": "notes/out.txt", "content": "second\n" }), &ctx()).await.unwrap();
+        assert!(!same.is_error);
+        assert!(same.changed_files.is_empty());
     }
 
     #[tokio::test]
@@ -5894,6 +6087,71 @@ mod effector_tests {
         assert!(!out.content.contains("hidden or missing"), "{}", out.content);
     }
 
+    #[tokio::test]
+    async fn dangerzone_distinguishes_a_missing_file_from_folder_permissions() {
+        let rec = Arc::new(RecordingEffector::new(&[
+            ("/ws/keep", ""),
+            ("/home/tester/Code/n0ise/latest/PLAN.md", "plan"),
+        ]));
+        rec.set_workspace_mode("dangerzone");
+        rec.set_exec_handler(|_, _| exec_ok("PLAN.md\n"));
+        let (suite, _b) = suite_on(&rec);
+        let path = "~/Code/n0ise/latest";
+        let read = |file: &str| json!({"path": format!("{path}/{file}")});
+        let found = suite
+            .execute(TOOL_FS_READ, read("PLAN.md"), &ctx())
+            .await
+            .unwrap();
+        assert!(
+            !found.is_error && found.content.contains("plan"),
+            "{}",
+            found.content
+        );
+        let directory = suite
+            .execute(TOOL_FS_READ, json!({"path": path}), &ctx())
+            .await
+            .unwrap();
+        assert!(
+            directory.is_error && directory.content.contains("is a directory"),
+            "{}",
+            directory.content
+        );
+        let matches = suite
+            .execute(
+                TOOL_SEARCH_CODE,
+                json!({"path":format!("{path}/PLAN.md"),"pattern":"plan"}),
+                &ctx(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches
+                .content
+                .starts_with("/home/tester/Code/n0ise/latest/PLAN.md:1:"),
+            "{}",
+            matches.content
+        );
+        let missing = suite
+            .execute(TOOL_FS_READ, read("README.md"), &ctx())
+            .await
+            .unwrap();
+        assert!(
+            missing.is_error && missing.content.contains("No such file"),
+            "{}",
+            missing.content
+        );
+        assert!(!missing.content.contains("folder_open"));
+        let listed = suite
+            .execute(TOOL_BASH, json!({"command": format!("ls {path}")}), &ctx())
+            .await
+            .unwrap();
+        assert!(
+            listed.content.contains("PLAN.md") && !listed.content.contains(HIDDEN_PATHS_NOTE),
+            "{}",
+            listed.content
+        );
+    }
+
     #[test]
     fn the_bash_tool_definition_is_small_and_stable() {
         let def = bash_def();
@@ -5901,7 +6159,7 @@ mod effector_tests {
         // It sits in the cached prefix: changing it is a deliberate act (update both numbers).
         assert_eq!(
             text,
-            r#"{"name":"bash","description":"Run a shell command confined to the workspace: writes only inside it, no network, home hidden. Ask for more with `needs`; the user is asked unless a rule allows it. Commands see only the opened folders (listed in context). Another folder is opened with `folder_open`.","input_schema":{"properties":{"command":{"type":"string"},"cwd":{"type":"string"},"full":{"description":"true: the whole output, not a delta against the previous run of this command.","type":"boolean"},"needs":{"description":"network: still confined, network on. unconfined: no sandbox (home and the rest of the machine); not needed for paths in a folder the user mentioned.","enum":["network","unconfined"],"type":"string"},"secrets":{"description":"Names of secrets from the secret index; set as environment variables for this command, never shown.","items":{"type":"string"},"type":"array"},"timeout_ms":{"default":30000,"minimum":1,"type":"integer"}},"required":["command"],"type":"object"}}"#
+            r#"{"name":"bash","description":"Run a shell command in the workspace or cwd. The host applies its permission mode. Confined commands can access opened folders; request network or unconfined access with `needs`.","input_schema":{"properties":{"command":{"type":"string"},"cwd":{"type":"string"},"full":{"description":"true: the whole output, not a delta against the previous run of this command.","type":"boolean"},"needs":{"description":"network: still confined, network on. unconfined: no sandbox (home and the rest of the machine); not needed for paths in a folder the user mentioned.","enum":["network","unconfined"],"type":"string"},"secrets":{"description":"Names of secrets from the secret index; set as environment variables for this command, never shown.","items":{"type":"string"},"type":"array"},"timeout_ms":{"default":30000,"minimum":1,"type":"integer"}},"required":["command"],"type":"object"}}"#
         );
         assert!(text.len() < 1010, "{} bytes", text.len());
     }
@@ -6026,6 +6284,24 @@ mod effector_tests {
 
     fn sent(out: &RawToolOutput) -> &str {
         out.model_text.as_deref().unwrap_or(&out.content)
+    }
+
+    #[tokio::test]
+    async fn rerun_reports_the_change_in_test_counts_without_using_another_commands_baseline() {
+        let failing = "test result: FAILED. 4 passed; 1 failed; 0 ignored";
+        let passing = "test result: ok. 5 passed; 0 failed; 0 ignored";
+        let (suite, _) = suite_running(vec![
+            exec_full(failing, "", 1, false, false, false),
+            exec_full(passing, "", 0, false, false, false),
+            exec_full(passing, "", 0, false, false, false),
+        ]);
+        let args = json!({"command": "cargo test"});
+        let first = run_cmd(&suite, args.clone()).await;
+        assert!(!sent(&first).contains("Test counts ·"));
+        let other = run_cmd(&suite, json!({"command": "cargo test --lib"})).await;
+        assert!(!sent(&other).contains("Test counts ·"));
+        let fixed = run_cmd(&suite, args).await;
+        assert!(sent(&fixed).contains("Test counts · 4 → 5 passed, 1 → 0 failed"));
     }
 
     #[tokio::test]
@@ -6447,5 +6723,92 @@ mod effector_tests {
         // New host: cache and baselines were reset, so the file is rendered in full again.
         let again = read().await.unwrap();
         assert!(again.content.starts_with("1:"), "{}", again.content);
+    }
+
+    #[tokio::test]
+    async fn fs_edit_hashline_schema_and_tolerant_anchors_work_with_legacy_fields() {
+        let def = fs_edit_hashline_def();
+        let items = &def.input_schema["properties"]["edits"]["items"];
+        assert_eq!(items["properties"]["new"]["type"], json!("string"));
+        assert_eq!(items["required"], json!(["new"]));
+        assert!(items["properties"].get("op").is_none());
+        assert!(items["properties"].get("start_line").is_none());
+
+        assert_eq!(parse_line_anchor("14:4528").unwrap(), (14, "4528".into()));
+        assert_eq!(parse_line_anchor("L14:4528").unwrap(), (14, "4528".into()));
+        assert_eq!(parse_line_anchor("L14:L4528").unwrap(), (14, "4528".into()));
+        assert!(
+            parse_line_anchor("bad")
+                .unwrap_err()
+                .contains("14:4528..18:9abc")
+        );
+
+        let rec = Arc::new(RecordingEffector::new(&[("/ws/a.txt", "alpha\nbeta\ngamma\n")]));
+        let (suite, _backend) = suite_on(&rec);
+        let tool_ctx = ctx();
+        let read_out = suite
+            .execute(TOOL_FS_READ, json!({ "path": "a.txt" }), &tool_ctx)
+            .await
+            .unwrap();
+        let second_hash = read_out
+            .content
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split(':')
+            .nth(1)
+            .unwrap()
+            .split('|')
+            .next()
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Tolerant `L2:L<hash>` compact span edit works.
+        let compact_res = suite
+            .execute(
+                TOOL_FS_EDIT_HASHLINE,
+                json!({
+                    "path": "a.txt",
+                    "edits": [{ "span": format!("L2:L{second_hash}"), "new": "BETA" }]
+                }),
+                &tool_ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!compact_res.is_error, "{}", compact_res.content);
+        assert_eq!(rec.file("/ws/a.txt").as_deref(), Some("alpha\nBETA\ngamma\n"));
+
+        // Legacy `start_line` / `start_hash` / `replacement` edit still executes cleanly.
+        let read_out2 = suite
+            .execute(TOOL_FS_READ, json!({ "path": "a.txt" }), &tool_ctx)
+            .await
+            .unwrap();
+        let third_hash = read_out2
+            .content
+            .lines()
+            .nth(2)
+            .unwrap()
+            .split(':')
+            .nth(1)
+            .unwrap()
+            .split('|')
+            .next()
+            .unwrap()
+            .trim()
+            .to_string();
+        let legacy_res = suite
+            .execute(
+                TOOL_FS_EDIT_HASHLINE,
+                json!({
+                    "path": "a.txt",
+                    "edits": [{ "start_line": 3, "start_hash": third_hash, "replacement": "GAMMA" }]
+                }),
+                &tool_ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!legacy_res.is_error, "{}", legacy_res.content);
+        assert_eq!(rec.file("/ws/a.txt").as_deref(), Some("alpha\nBETA\nGAMMA\n"));
     }
 }

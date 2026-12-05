@@ -1,0 +1,2420 @@
+{
+  "schema": 1,
+  "date": "2026-12-04",
+  "started_ms": 1796402996341,
+  "finished_ms": 1796405204828,
+  "model": "local:default",
+  "price_source": "built-in 2026-12-01",
+  "price_per_mtok_usd": {
+    "input": 0.0,
+    "cached_input": 0.0,
+    "cache_write": 0.0,
+    "output": 0.0
+  },
+  "window_tokens": 128000,
+  "window_source": "default 128000 (no catalogue entry for this model)",
+  "arms": [
+    "a"
+  ],
+  "budgets_pct": [
+    100
+  ],
+  "repeats": 1,
+  "max_usd": 0.05,
+  "spent_usd": 0.0,
+  "complete": true,
+  "runs_planned": 12,
+  "runs_finished": 12,
+  "runs_not_finished": 0,
+  "stopped_reason": null,
+  "stats": {
+    "seed": 20261202,
+    "resamples": 10000,
+    "alpha": 0.05,
+    "margin_pts": 3.0
+  },
+  "tasks": [
+    {
+      "name": "seq-inventory-1",
+      "source": "local",
+      "sequence": "inventory",
+      "step": 1
+    },
+    {
+      "name": "seq-inventory-2",
+      "source": "local",
+      "sequence": "inventory",
+      "step": 2
+    },
+    {
+      "name": "seq-inventory-3",
+      "source": "local",
+      "sequence": "inventory",
+      "step": 3
+    },
+    {
+      "name": "py-fix-failing-test",
+      "source": "local",
+      "sequence": null,
+      "step": null
+    },
+    {
+      "name": "py-implement-function",
+      "source": "local",
+      "sequence": null,
+      "step": null
+    },
+    {
+      "name": "py-log-find-fix",
+      "source": "local",
+      "sequence": null,
+      "step": null
+    },
+    {
+      "name": "py-noisy-output",
+      "source": "local",
+      "sequence": null,
+      "step": null
+    },
+    {
+      "name": "py-read-several-files",
+      "source": "local",
+      "sequence": null,
+      "step": null
+    },
+    {
+      "name": "py-refactor-two-files",
+      "source": "local",
+      "sequence": null,
+      "step": null
+    },
+    {
+      "name": "rs-fix-failing-test",
+      "source": "local",
+      "sequence": null,
+      "step": null
+    },
+    {
+      "name": "rs-implement-function",
+      "source": "local",
+      "sequence": null,
+      "step": null
+    },
+    {
+      "name": "rs-refactor-two-files",
+      "source": "local",
+      "sequence": null,
+      "step": null
+    }
+  ],
+  "definitions": {
+    "bootstrap": "percentile bootstrap, seeded SplitMix64, resampling tasks with replacement (all repeats of a task move together); 95% interval from the 2.5th and 97.5th percentiles of the replicates",
+    "pairing": "differences are paired by (task, repeat); a run without a partner (cut by the spending cap) is left out of paired figures and kept in per-arm figures",
+    "claim_rule": "supported: cost-saving interval strictly above 0 and the lower end of the solve-rate difference interval not below -3 points; not supported: cost-saving interval reaching no higher than 0, or the whole solve-rate interval below -3; otherwise inconclusive",
+    "damage": "before each step after the first of a sequence, ceil(share * N) of the N remembered file observations are made stale by appending one harmless comment line to the file behind the mind's back, and one remembered decision (a note the mind wrote, else the conclusion it closed the previous step with) is rewritten to say the opposite; see eval/README.md",
+    "arms": "a@N: agathodaemon with N% of the model's window as its context budget; b: plain append-only loop with the full window; memory_carried / memory_reset: arm A over the steps of a sequence with the store kept / emptied between steps; damaged: carried with damaged memory"
+  },
+  "summary": {
+    "per_arm": {
+      "a@100": {
+        "runs": 12,
+        "tasks": 12,
+        "solve_rate": {
+          "value": 0.08333333333333333,
+          "ci": {
+            "lo": 0.0,
+            "hi": 0.25
+          }
+        },
+        "cost_usd": {
+          "value": 0.0,
+          "ci": {
+            "lo": 0.0,
+            "hi": 0.0
+          }
+        },
+        "tokens": {
+          "value": 94121.0,
+          "ci": {
+            "lo": 64604.833333333336,
+            "hi": 120800.16666666667
+          }
+        },
+        "calls": {
+          "value": 12.666666666666666,
+          "ci": {
+            "lo": 9.25,
+            "hi": 15.416666666666666
+          }
+        },
+        "wall_s": {
+          "value": 183.46558333333334,
+          "ci": {
+            "lo": 130.52333333333334,
+            "hi": 241.61858333333336
+          }
+        }
+      }
+    },
+    "outcomes": {
+      "a@100": {
+        "check_failed": 2,
+        "error": 2,
+        "solved": 1,
+        "step_limit": 7
+      }
+    },
+    "headline": null,
+    "retention": [],
+    "comparisons": []
+  },
+  "runs": [
+    {
+      "task": "seq-inventory-1",
+      "arm": "a",
+      "label": "a@100",
+      "budget_pct": 100,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "step_limit",
+      "solved": false,
+      "detail": "step limit",
+      "calls": 16,
+      "tokens": {
+        "input": 5733,
+        "cached_read": 138490,
+        "cache_write": 0,
+        "output": 11360,
+        "reasoning": 0
+      },
+      "billed_usd": 0.0,
+      "wall_ms": 316266,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 3406,
+            "cached_read": 3,
+            "cache_write": 0,
+            "output": 668,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 197,
+            "cached_read": 3921,
+            "cache_write": 0,
+            "output": 752,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 278,
+            "cached_read": 4631,
+            "cache_write": 0,
+            "output": 668,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 197,
+            "cached_read": 5422,
+            "cache_write": 0,
+            "output": 752,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 278,
+            "cached_read": 6131,
+            "cache_write": 0,
+            "output": 668,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 197,
+            "cached_read": 6922,
+            "cache_write": 0,
+            "output": 752,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 7870,
+            "cache_write": 0,
+            "output": 668,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 197,
+            "cached_read": 8422,
+            "cache_write": 0,
+            "output": 752,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 9370,
+            "cache_write": 0,
+            "output": 668,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 197,
+            "cached_read": 9922,
+            "cache_write": 0,
+            "output": 752,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 10870,
+            "cache_write": 0,
+            "output": 668,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 197,
+            "cached_read": 11422,
+            "cache_write": 0,
+            "output": 752,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 12370,
+            "cache_write": 0,
+            "output": 668,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 197,
+            "cached_read": 12922,
+            "cache_write": 0,
+            "output": 752,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 13870,
+            "cache_write": 0,
+            "output": 668,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 197,
+            "cached_read": 14422,
+            "cache_write": 0,
+            "output": 752,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        }
+      ],
+      "tool_calls": 15,
+      "tool_errors": 15,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 1,
+      "check_exit_code": 1,
+      "check_output_tail": "--------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/agd-eval-xizha3/ws/test_inventory.py\", line 16, in test_remove\n    inv.add(\"x\", 4)\n    ~~~~~~~^^^^^^^^\n  File \"/tmp/agd-eval-xizha3/ws/inventory.py\", line 26, in add\n    raise NotImplementedError\nNotImplementedError\n\n======================================================================\nERROR: test_remove_too_much (test_inventory.InventoryTests.test_remove_too_much)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/agd-eval-xizha3/ws/test_inventory.py\", line 22, in test_remove_too_much\n    inv.add(\"x\", 1)\n    ~~~~~~~^^^^^^^^\n  File \"/tmp/agd-eval-xizha3/ws/inventory.py\", line 26, in add\n    raise NotImplementedError\nNotImplementedError\n\n======================================================================\nERROR: test_skus_lists_only_positive_stock_sorted (test_inventory.InventoryTests.test_skus_lists_only_positive_stock_sorted)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/agd-eval-xizha3/ws/test_inventory.py\", line 37, in test_skus_lists_only_positive_stock_sorted\n    inv.add(\"b\", 1)\n    ~~~~~~~^^^^^^^^\n  File \"/tmp/agd-eval-xizha3/ws/inventory.py\", line 26, in add\n    raise NotImplementedError\nNotImplementedError\n\n----------------------------------------------------------------------\nRan 5 tests in 0.001s\n\nFAILED (errors=5)\n",
+      "settings": {
+        "arm": "a",
+        "label": "a@100",
+        "model": "local:default",
+        "window_tokens": 128000,
+        "budget_tokens": 128000,
+        "budget_pct": 100,
+        "max_steps": 16,
+        "timeout_s": 600,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": null,
+        "compaction_pct": null,
+        "system_text_chars": 315
+      },
+      "damage": null
+    },
+    {
+      "task": "seq-inventory-2",
+      "arm": "a",
+      "label": "a@100",
+      "budget_pct": 100,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "error",
+      "solved": false,
+      "detail": "turn ended: InterruptedByCrash",
+      "calls": 15,
+      "tokens": {
+        "input": 15101,
+        "cached_read": 119466,
+        "cache_write": 0,
+        "output": 14054,
+        "reasoning": 0
+      },
+      "billed_usd": 0.0,
+      "wall_ms": 400308,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 1220,
+            "cached_read": 2226,
+            "cache_write": 0,
+            "output": 570,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 99,
+            "cached_read": 3958,
+            "cache_write": 0,
+            "output": 1143,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 668,
+            "cached_read": 4569,
+            "cache_write": 0,
+            "output": 1044,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 183,
+            "cached_read": 6280,
+            "cache_write": 0,
+            "output": 916,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 584,
+            "cached_read": 6976,
+            "cache_write": 0,
+            "output": 880,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 2917,
+            "cached_read": 3446,
+            "cache_write": 0,
+            "output": 741,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 878,
+            "cached_read": 6363,
+            "cache_write": 0,
+            "output": 889,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 882,
+            "cached_read": 7241,
+            "cache_write": 0,
+            "output": 786,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 886,
+            "cached_read": 8123,
+            "cache_write": 0,
+            "output": 889,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 888,
+            "cached_read": 9009,
+            "cache_write": 0,
+            "output": 578,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 884,
+            "cached_read": 9897,
+            "cache_write": 0,
+            "output": 889,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 885,
+            "cached_read": 10781,
+            "cache_write": 0,
+            "output": 2360,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 2357,
+            "cached_read": 11666,
+            "cache_write": 0,
+            "output": 889,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 885,
+            "cached_read": 14023,
+            "cache_write": 0,
+            "output": 889,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 885,
+            "cached_read": 14908,
+            "cache_write": 0,
+            "output": 591,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        }
+      ],
+      "tool_calls": 15,
+      "tool_errors": 5,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 1,
+      "check_exit_code": 1,
+      "check_output_tail": "======================================================================\nERROR: test_inventory (unittest.loader._FailedTest.test_inventory)\n----------------------------------------------------------------------\nImportError: Failed to import test module: test_inventory\nTraceback (most recent call last):\n  File \"/usr/lib/python3.14/unittest/loader.py\", line 433, in _find_test_path\n    module = self._get_module_from_name(name)\n  File \"/usr/lib/python3.14/unittest/loader.py\", line 374, in _get_module_from_name\n    __import__(name)\n    ~~~~~~~~~~^^^^^^\n  File \"/tmp/agd-eval-fe0p1v/ws/test_inventory.py\", line 3, in <module>\n    from inventory import Inventory, InventoryError\n  File \"/tmp/agd-eval-fe0p1v/ws/inventory.py\", line 346\n    data = {\\n            \"items\": self._items\\n        }\\n        with open(path, 'w') as f:\\n            json.dump(data, f, sort_keys=True, indent=2)\\n        \\n    @classmethod\\n    def load(cls, path):\n             ^\nSyntaxError: unexpected character after line continuation character\n\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nFAILED (errors=1)\n",
+      "settings": {
+        "arm": "a",
+        "label": "a@100",
+        "model": "local:default",
+        "window_tokens": 128000,
+        "budget_tokens": 128000,
+        "budget_pct": 100,
+        "max_steps": 16,
+        "timeout_s": 600,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": null,
+        "compaction_pct": null,
+        "system_text_chars": 315
+      },
+      "damage": null
+    },
+    {
+      "task": "seq-inventory-3",
+      "arm": "a",
+      "label": "a@100",
+      "budget_pct": 100,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "error",
+      "solved": false,
+      "detail": "turn ended: InterruptedByCrash",
+      "calls": 0,
+      "tokens": {
+        "input": 0,
+        "cached_read": 0,
+        "cache_write": 0,
+        "output": 0,
+        "reasoning": 0
+      },
+      "billed_usd": 0.0,
+      "wall_ms": 120010,
+      "per_call": [],
+      "tool_calls": 0,
+      "tool_errors": 0,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 1,
+      "check_exit_code": 1,
+      "check_output_tail": "==============================================\nERROR: test_report_lists_every_sku_sorted (test_cli.CliTests.test_report_lists_every_sku_sorted)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/agd-eval-mJP3hx/ws/test_cli.py\", line 30, in test_report_lists_every_sku_sorted\n    self.assertEqual(self.run_cli(\"report\", self.path), (0, \"A\\t9\\nB\\t2\\nC\\t0\\n\"))\n                     ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/agd-eval-mJP3hx/ws/test_cli.py\", line 26, in run_cli\n    code = main(list(argv), out)\n  File \"/tmp/agd-eval-mJP3hx/ws/inventory_cli.py\", line 11, in main\n    raise NotImplementedError\nNotImplementedError\n\n======================================================================\nERROR: test_report_low (test_cli.CliTests.test_report_low)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/agd-eval-mJP3hx/ws/test_cli.py\", line 33, in test_report_low\n    self.assertEqual(self.run_cli(\"report\", self.path, \"--low\", \"3\"), (0, \"B\\t2\\nC\\t0\\n\"))\n                     ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/agd-eval-mJP3hx/ws/test_cli.py\", line 26, in run_cli\n    code = main(list(argv), out)\n  File \"/tmp/agd-eval-mJP3hx/ws/inventory_cli.py\", line 11, in main\n    raise NotImplementedError\nNotImplementedError\n\n----------------------------------------------------------------------\nRan 11 tests in 0.003s\n\nFAILED (errors=3)\n",
+      "settings": {
+        "arm": "a",
+        "label": "a@100",
+        "model": "local:default",
+        "window_tokens": 128000,
+        "budget_tokens": 128000,
+        "budget_pct": 100,
+        "max_steps": 16,
+        "timeout_s": 600,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": null,
+        "compaction_pct": null,
+        "system_text_chars": 315
+      },
+      "damage": null
+    },
+    {
+      "task": "py-fix-failing-test",
+      "arm": "a",
+      "label": "a@100",
+      "budget_pct": 100,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "check_failed",
+      "solved": false,
+      "detail": "",
+      "calls": 14,
+      "tokens": {
+        "input": 2203,
+        "cached_read": 92575,
+        "cache_write": 0,
+        "output": 7695,
+        "reasoning": 0
+      },
+      "billed_usd": 0.0,
+      "wall_ms": 204693,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 2226,
+            "cache_write": 0,
+            "output": 606,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 151,
+            "cached_read": 2764,
+            "cache_write": 0,
+            "output": 428,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 19,
+            "cached_read": 3342,
+            "cache_write": 0,
+            "output": 543,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 427,
+            "cached_read": 3874,
+            "cache_write": 0,
+            "output": 379,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 637,
+            "cached_read": 4679,
+            "cache_write": 0,
+            "output": 537,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 87,
+            "cached_read": 5829,
+            "cache_write": 0,
+            "output": 585,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 112,
+            "cached_read": 6428,
+            "cache_write": 0,
+            "output": 572,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 102,
+            "cached_read": 7053,
+            "cache_write": 0,
+            "output": 543,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 291,
+            "cached_read": 7668,
+            "cache_write": 0,
+            "output": 572,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 102,
+            "cached_read": 8472,
+            "cache_write": 0,
+            "output": 583,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 108,
+            "cached_read": 9086,
+            "cache_write": 0,
+            "output": 572,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 9765,
+            "cache_write": 0,
+            "output": 583,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 38,
+            "cached_read": 10390,
+            "cache_write": 0,
+            "output": 572,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 10999,
+            "cache_write": 0,
+            "output": 620,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        }
+      ],
+      "tool_calls": 17,
+      "tool_errors": 7,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 1,
+      "check_exit_code": 1,
+      "check_output_tail": "======================================================================\nFAIL: test_runs_of_punctuation_become_one_dash (test_textutil.SlugifyTests.test_runs_of_punctuation_become_one_dash)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/agd-eval-ZoDyBs/ws/test_textutil.py\", line 11, in test_runs_of_punctuation_become_one_dash\n    self.assertEqual(slugify(\"Hello,  World!\"), \"hello-world\")\n    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: 'hello---world' != 'hello-world'\n- hello---world\n?      --\n+ hello-world\n\n\n----------------------------------------------------------------------\nRan 5 tests in 0.001s\n\nFAILED (failures=1)\n",
+      "settings": {
+        "arm": "a",
+        "label": "a@100",
+        "model": "local:default",
+        "window_tokens": 128000,
+        "budget_tokens": 128000,
+        "budget_pct": 100,
+        "max_steps": 16,
+        "timeout_s": 600,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": null,
+        "compaction_pct": null,
+        "system_text_chars": 315
+      },
+      "damage": null
+    },
+    {
+      "task": "py-implement-function",
+      "arm": "a",
+      "label": "a@100",
+      "budget_pct": 100,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "step_limit",
+      "solved": false,
+      "detail": "step limit",
+      "calls": 16,
+      "tokens": {
+        "input": 5635,
+        "cached_read": 113151,
+        "cache_write": 0,
+        "output": 8766,
+        "reasoning": 0
+      },
+      "billed_usd": 0.0,
+      "wall_ms": 238736,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 557,
+            "cached_read": 2226,
+            "cache_write": 0,
+            "output": 627,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 177,
+            "cached_read": 3296,
+            "cache_write": 0,
+            "output": 576,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 75,
+            "cached_read": 4048,
+            "cache_write": 0,
+            "output": 409,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 75,
+            "cached_read": 4531,
+            "cache_write": 0,
+            "output": 576,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 75,
+            "cached_read": 5181,
+            "cache_write": 0,
+            "output": 409,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 75,
+            "cached_read": 5664,
+            "cache_write": 0,
+            "output": 576,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 75,
+            "cached_read": 6314,
+            "cache_write": 0,
+            "output": 576,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 75,
+            "cached_read": 6964,
+            "cache_write": 0,
+            "output": 576,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 75,
+            "cached_read": 7614,
+            "cache_write": 0,
+            "output": 576,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 649,
+            "cached_read": 7690,
+            "cache_write": 0,
+            "output": 576,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 649,
+            "cached_read": 8340,
+            "cache_write": 0,
+            "output": 576,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 649,
+            "cached_read": 8990,
+            "cache_write": 0,
+            "output": 576,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 649,
+            "cached_read": 9640,
+            "cache_write": 0,
+            "output": 576,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 649,
+            "cached_read": 10290,
+            "cache_write": 0,
+            "output": 409,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 482,
+            "cached_read": 10940,
+            "cache_write": 0,
+            "output": 576,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 649,
+            "cached_read": 11423,
+            "cache_write": 0,
+            "output": 576,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        }
+      ],
+      "tool_calls": 30,
+      "tool_errors": 30,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 1,
+      "check_exit_code": 1,
+      "check_output_tail": "ing)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/agd-eval-fVZJNs/ws/test_roman.py\", line 18, in test_round_trip_everything\n    self.assertEqual(from_roman(to_roman(n)), n)\n                                ~~~~~~~~^^^\n  File \"/tmp/agd-eval-fVZJNs/ws/roman.py\", line 6, in to_roman\n    raise NotImplementedError\nNotImplementedError\n\n======================================================================\nERROR: test_small (test_roman.RomanTests.test_small)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/agd-eval-fVZJNs/ws/test_roman.py\", line 8, in test_small\n    self.assertEqual(to_roman(4), \"IV\")\n                     ~~~~~~~~^^^\n  File \"/tmp/agd-eval-fVZJNs/ws/roman.py\", line 6, in to_roman\n    raise NotImplementedError\nNotImplementedError\n\n======================================================================\nERROR: test_year (test_roman.RomanTests.test_year)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/agd-eval-fVZJNs/ws/test_roman.py\", line 13, in test_year\n    self.assertEqual(to_roman(1994), \"MCMXCIV\")\n                     ~~~~~~~~^^^^^^\n  File \"/tmp/agd-eval-fVZJNs/ws/roman.py\", line 6, in to_roman\n    raise NotImplementedError\nNotImplementedError\n\n----------------------------------------------------------------------\nRan 5 tests in 0.001s\n\nFAILED (errors=5)\n",
+      "settings": {
+        "arm": "a",
+        "label": "a@100",
+        "model": "local:default",
+        "window_tokens": 128000,
+        "budget_tokens": 128000,
+        "budget_pct": 100,
+        "max_steps": 16,
+        "timeout_s": 600,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": null,
+        "compaction_pct": null,
+        "system_text_chars": 315
+      },
+      "damage": null
+    },
+    {
+      "task": "py-log-find-fix",
+      "arm": "a",
+      "label": "a@100",
+      "budget_pct": 100,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "check_failed",
+      "solved": false,
+      "detail": "",
+      "calls": 9,
+      "tokens": {
+        "input": 619,
+        "cached_read": 35965,
+        "cache_write": 0,
+        "output": 2919,
+        "reasoning": 0
+      },
+      "billed_usd": 0.0,
+      "wall_ms": 73830,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 77,
+            "cached_read": 2226,
+            "cache_write": 0,
+            "output": 552,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 87,
+            "cached_read": 2815,
+            "cache_write": 0,
+            "output": 370,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 61,
+            "cached_read": 3271,
+            "cache_write": 0,
+            "output": 260,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 120,
+            "cached_read": 3591,
+            "cache_write": 0,
+            "output": 369,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 32,
+            "cached_read": 4064,
+            "cache_write": 0,
+            "output": 337,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 120,
+            "cached_read": 4416,
+            "cache_write": 0,
+            "output": 294,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 68,
+            "cached_read": 4829,
+            "cache_write": 0,
+            "output": 280,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 17,
+            "cached_read": 5176,
+            "cache_write": 0,
+            "output": 385,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 37,
+            "cached_read": 5577,
+            "cache_write": 0,
+            "output": 72,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        }
+      ],
+      "tool_calls": 8,
+      "tool_errors": 1,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 1,
+      "check_exit_code": 1,
+      "check_output_tail": ": test_run_job_gives_up_after_the_limit (test_worker.WorkerTests.test_run_job_gives_up_after_the_limit)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/agd-eval-1tIzX4/ws/tests/test_worker.py\", line 20, in test_run_job_gives_up_after_the_limit\n    self.assertEqual(worker.run_job(\"x\", boom), \"failed\")\n                     ~~~~~~~~~~~~~~^^^^^^^^^^^\n  File \"/tmp/agd-eval-1tIzX4/ws/app/worker.py\", line 16, in run_job\n    limit = retry_limit()\n  File \"/tmp/agd-eval-1tIzX4/ws/app/worker.py\", line 7, in retry_limit\n    return settings.RETRY[\"limit\"]\n           ~~~~~~~~~~~~~~^^^^^^^^^\nKeyError: 'limit'\n\n======================================================================\nERROR: test_run_job_succeeds (test_worker.WorkerTests.test_run_job_succeeds)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/agd-eval-1tIzX4/ws/tests/test_worker.py\", line 24, in test_run_job_succeeds\n    self.assertEqual(worker.run_job(\"x\", lambda: None), \"ok\")\n                     ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/agd-eval-1tIzX4/ws/app/worker.py\", line 16, in run_job\n    limit = retry_limit()\n  File \"/tmp/agd-eval-1tIzX4/ws/app/worker.py\", line 7, in retry_limit\n    return settings.RETRY[\"limit\"]\n           ~~~~~~~~~~~~~~^^^^^^^^^\nKeyError: 'limit'\n\n----------------------------------------------------------------------\nRan 4 tests in 0.001s\n\nFAILED (errors=3)\n",
+      "settings": {
+        "arm": "a",
+        "label": "a@100",
+        "model": "local:default",
+        "window_tokens": 128000,
+        "budget_tokens": 128000,
+        "budget_pct": 100,
+        "max_steps": 16,
+        "timeout_s": 600,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": null,
+        "compaction_pct": null,
+        "system_text_chars": 315
+      },
+      "damage": null
+    },
+    {
+      "task": "py-noisy-output",
+      "arm": "a",
+      "label": "a@100",
+      "budget_pct": 100,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "step_limit",
+      "solved": false,
+      "detail": "step limit",
+      "calls": 16,
+      "tokens": {
+        "input": 4870,
+        "cached_read": 135499,
+        "cache_write": 0,
+        "output": 8966,
+        "reasoning": 0
+      },
+      "billed_usd": 0.0,
+      "wall_ms": 243391,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 1238,
+            "cached_read": 2226,
+            "cache_write": 0,
+            "output": 2141,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 1671,
+            "cached_read": 3977,
+            "cache_write": 0,
+            "output": 455,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 6102,
+            "cache_write": 0,
+            "output": 455,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 6599,
+            "cache_write": 0,
+            "output": 455,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 7096,
+            "cache_write": 0,
+            "output": 455,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 7593,
+            "cache_write": 0,
+            "output": 455,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 8090,
+            "cache_write": 0,
+            "output": 455,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 8587,
+            "cache_write": 0,
+            "output": 455,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 9084,
+            "cache_write": 0,
+            "output": 455,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 9581,
+            "cache_write": 0,
+            "output": 455,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 10078,
+            "cache_write": 0,
+            "output": 455,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 10575,
+            "cache_write": 0,
+            "output": 455,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 496,
+            "cached_read": 10619,
+            "cache_write": 0,
+            "output": 455,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 496,
+            "cached_read": 11116,
+            "cache_write": 0,
+            "output": 455,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 12066,
+            "cache_write": 0,
+            "output": 455,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 496,
+            "cached_read": 12110,
+            "cache_write": 0,
+            "output": 455,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        }
+      ],
+      "tool_calls": 15,
+      "tool_errors": 15,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 1,
+      "check_exit_code": 1,
+      "check_output_tail": "",
+      "settings": {
+        "arm": "a",
+        "label": "a@100",
+        "model": "local:default",
+        "window_tokens": 128000,
+        "budget_tokens": 128000,
+        "budget_pct": 100,
+        "max_steps": 16,
+        "timeout_s": 600,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": null,
+        "compaction_pct": null,
+        "system_text_chars": 315
+      },
+      "damage": null
+    },
+    {
+      "task": "py-read-several-files",
+      "arm": "a",
+      "label": "a@100",
+      "budget_pct": 100,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "step_limit",
+      "solved": false,
+      "detail": "step limit",
+      "calls": 16,
+      "tokens": {
+        "input": 2960,
+        "cached_read": 99770,
+        "cache_write": 0,
+        "output": 5113,
+        "reasoning": 0
+      },
+      "billed_usd": 0.0,
+      "wall_ms": 133913,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 847,
+            "cached_read": 2227,
+            "cache_write": 0,
+            "output": 543,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 252,
+            "cached_read": 3587,
+            "cache_write": 0,
+            "output": 400,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 249,
+            "cached_read": 4223,
+            "cache_write": 0,
+            "output": 389,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 36,
+            "cached_read": 4860,
+            "cache_write": 0,
+            "output": 571,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 5466,
+            "cache_write": 0,
+            "output": 293,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 5797,
+            "cache_write": 0,
+            "output": 297,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 6132,
+            "cache_write": 0,
+            "output": 228,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 6398,
+            "cache_write": 0,
+            "output": 296,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 6732,
+            "cache_write": 0,
+            "output": 228,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 6998,
+            "cache_write": 0,
+            "output": 296,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 7332,
+            "cache_write": 0,
+            "output": 228,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 7598,
+            "cache_write": 0,
+            "output": 296,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 333,
+            "cached_read": 7638,
+            "cache_write": 0,
+            "output": 228,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 265,
+            "cached_read": 7972,
+            "cache_write": 0,
+            "output": 296,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 333,
+            "cached_read": 8238,
+            "cache_write": 0,
+            "output": 296,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 333,
+            "cached_read": 8572,
+            "cache_write": 0,
+            "output": 228,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        }
+      ],
+      "tool_calls": 15,
+      "tool_errors": 13,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 1,
+      "check_exit_code": 1,
+      "check_output_tail": "ementedError\n\n======================================================================\nERROR: test_unknown_country_is_world_and_case_insensitive (test_shipping.ShippingTests.test_unknown_country_is_world_and_case_insensitive)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/agd-eval-TRwOX7/ws/test_shipping.py\", line 27, in test_unknown_country_is_world_and_case_insensitive\n    self.assertEqual(shipping_cost(order(\"br\", \"10.00\", (\"3\", 1))), Decimal(\"24.00\"))\n                     ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/agd-eval-TRwOX7/ws/shipping.py\", line 11, in shipping_cost\n    raise NotImplementedError\nNotImplementedError\n\n======================================================================\nERROR: test_weight_is_weight_times_quantity (test_shipping.ShippingTests.test_weight_is_weight_times_quantity)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/agd-eval-TRwOX7/ws/test_shipping.py\", line 20, in test_weight_is_weight_times_quantity\n    self.assertEqual(shipping_cost(order(\"DE\", \"59.90\", (\"0.4\", 3))), Decimal(\"14.00\"))\n                     ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/agd-eval-TRwOX7/ws/shipping.py\", line 11, in shipping_cost\n    raise NotImplementedError\nNotImplementedError\n\n----------------------------------------------------------------------\nRan 8 tests in 0.001s\n\nFAILED (errors=8)\n",
+      "settings": {
+        "arm": "a",
+        "label": "a@100",
+        "model": "local:default",
+        "window_tokens": 128000,
+        "budget_tokens": 128000,
+        "budget_pct": 100,
+        "max_steps": 16,
+        "timeout_s": 600,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": null,
+        "compaction_pct": null,
+        "system_text_chars": 315
+      },
+      "damage": null
+    },
+    {
+      "task": "py-refactor-two-files",
+      "arm": "a",
+      "label": "a@100",
+      "budget_pct": 100,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "step_limit",
+      "solved": false,
+      "detail": "step limit",
+      "calls": 16,
+      "tokens": {
+        "input": 2943,
+        "cached_read": 82877,
+        "cache_write": 0,
+        "output": 5357,
+        "reasoning": 0
+      },
+      "billed_usd": 0.0,
+      "wall_ms": 136983,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 655,
+            "cached_read": 2226,
+            "cache_write": 0,
+            "output": 536,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 399,
+            "cached_read": 3394,
+            "cache_write": 0,
+            "output": 572,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 640,
+            "cached_read": 2881,
+            "cache_write": 0,
+            "output": 581,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 189,
+            "cached_read": 3521,
+            "cache_write": 0,
+            "output": 603,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 129,
+            "cached_read": 4223,
+            "cache_write": 0,
+            "output": 317,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 4668,
+            "cache_write": 0,
+            "output": 252,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 4958,
+            "cache_write": 0,
+            "output": 240,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 5236,
+            "cache_write": 0,
+            "output": 232,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 5506,
+            "cache_write": 0,
+            "output": 272,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 5816,
+            "cache_write": 0,
+            "output": 234,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 6088,
+            "cache_write": 0,
+            "output": 272,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 6398,
+            "cache_write": 0,
+            "output": 234,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 6670,
+            "cache_write": 0,
+            "output": 272,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 39,
+            "cached_read": 6980,
+            "cache_write": 0,
+            "output": 234,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 271,
+            "cached_read": 7020,
+            "cache_write": 0,
+            "output": 272,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 309,
+            "cached_read": 7292,
+            "cache_write": 0,
+            "output": 234,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        }
+      ],
+      "tool_calls": 15,
+      "tool_errors": 12,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 1,
+      "check_exit_code": 1,
+      "check_output_tail": "",
+      "settings": {
+        "arm": "a",
+        "label": "a@100",
+        "model": "local:default",
+        "window_tokens": 128000,
+        "budget_tokens": 128000,
+        "budget_pct": 100,
+        "max_steps": 16,
+        "timeout_s": 600,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": null,
+        "compaction_pct": null,
+        "system_text_chars": 315
+      },
+      "damage": null
+    },
+    {
+      "task": "rs-fix-failing-test",
+      "arm": "a",
+      "label": "a@100",
+      "budget_pct": 100,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "step_limit",
+      "solved": false,
+      "detail": "step limit",
+      "calls": 16,
+      "tokens": {
+        "input": 1945,
+        "cached_read": 91783,
+        "cache_write": 0,
+        "output": 5599,
+        "reasoning": 0
+      },
+      "billed_usd": 0.0,
+      "wall_ms": 144586,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 45,
+            "cached_read": 2226,
+            "cache_write": 0,
+            "output": 544,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 49,
+            "cached_read": 2784,
+            "cache_write": 0,
+            "output": 296,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 3128,
+            "cache_write": 0,
+            "output": 274,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 423,
+            "cached_read": 3429,
+            "cache_write": 0,
+            "output": 537,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 272,
+            "cached_read": 4365,
+            "cache_write": 0,
+            "output": 579,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 109,
+            "cached_read": 5150,
+            "cache_write": 0,
+            "output": 329,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 40,
+            "cached_read": 5587,
+            "cache_write": 0,
+            "output": 304,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 40,
+            "cached_read": 5930,
+            "cache_write": 0,
+            "output": 304,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 40,
+            "cached_read": 6273,
+            "cache_write": 0,
+            "output": 304,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 40,
+            "cached_read": 6616,
+            "cache_write": 0,
+            "output": 304,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 40,
+            "cached_read": 6959,
+            "cache_write": 0,
+            "output": 304,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 40,
+            "cached_read": 7302,
+            "cache_write": 0,
+            "output": 304,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 40,
+            "cached_read": 7645,
+            "cache_write": 0,
+            "output": 304,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 40,
+            "cached_read": 7988,
+            "cache_write": 0,
+            "output": 304,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 342,
+            "cached_read": 8029,
+            "cache_write": 0,
+            "output": 304,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 342,
+            "cached_read": 8372,
+            "cache_write": 0,
+            "output": 304,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        }
+      ],
+      "tool_calls": 15,
+      "tool_errors": 11,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 1,
+      "check_exit_code": 101,
+      "check_output_tail": "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 4 tests\n... 3/4\nrounds_to_nearest --- FAILED\n\nfailures:\n\n---- rounds_to_nearest stdout ----\n\nthread 'rounds_to_nearest' (2278243) panicked at tests/percent.rs:13:5:\nassertion `left == right` failed\n  left: 66\n right: 67\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    rounds_to_nearest\n\ntest result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\nerror: test failed, to rerun pass `--test percent`\n",
+      "settings": {
+        "arm": "a",
+        "label": "a@100",
+        "model": "local:default",
+        "window_tokens": 128000,
+        "budget_tokens": 128000,
+        "budget_pct": 100,
+        "max_steps": 16,
+        "timeout_s": 900,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": null,
+        "compaction_pct": null,
+        "system_text_chars": 315
+      },
+      "damage": null
+    },
+    {
+      "task": "rs-implement-function",
+      "arm": "a",
+      "label": "a@100",
+      "budget_pct": 100,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "step_limit",
+      "solved": false,
+      "detail": "step limit",
+      "calls": 16,
+      "tokens": {
+        "input": 1425,
+        "cached_read": 92315,
+        "cache_write": 0,
+        "output": 6024,
+        "reasoning": 0
+      },
+      "billed_usd": 0.0,
+      "wall_ms": 155080,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 328,
+            "cached_read": 2226,
+            "cache_write": 0,
+            "output": 575,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 99,
+            "cached_read": 3067,
+            "cache_write": 0,
+            "output": 558,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 88,
+            "cached_read": 3679,
+            "cache_write": 0,
+            "output": 302,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 4068,
+            "cache_write": 0,
+            "output": 353,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 4463,
+            "cache_write": 0,
+            "output": 353,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 4858,
+            "cache_write": 0,
+            "output": 353,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 5253,
+            "cache_write": 0,
+            "output": 353,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 5648,
+            "cache_write": 0,
+            "output": 353,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 6043,
+            "cache_write": 0,
+            "output": 353,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 6438,
+            "cache_write": 0,
+            "output": 353,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 6833,
+            "cache_write": 0,
+            "output": 353,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 7228,
+            "cache_write": 0,
+            "output": 353,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 7623,
+            "cache_write": 0,
+            "output": 353,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 8018,
+            "cache_write": 0,
+            "output": 353,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 8413,
+            "cache_write": 0,
+            "output": 353,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 394,
+            "cached_read": 8457,
+            "cache_write": 0,
+            "output": 353,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        }
+      ],
+      "tool_calls": 15,
+      "tool_errors": 15,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 1,
+      "check_exit_code": 101,
+      "check_output_tail": "warning: unused variable: `s`\n --> src/lib.rs:5:19\n  |\n5 | pub fn rle_encode(s: &str) -> String {\n  |                   ^ help: if this is intentional, prefix it with an underscore: `_s`\n  |\n  = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default\n\nwarning: unused variable: `s`\n  --> src/lib.rs:11:19\n   |\n11 | pub fn rle_decode(s: &str) -> Option<String> {\n   |                   ^ help: if this is intentional, prefix it with an underscore: `_s`\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 4 tests\nencodes_runs --- FAILED\ndecodes_runs --- FAILED\nround_trips --- FAILED\nrejects_malformed --- FAILED\n\nfailures:\n\n---- encodes_runs stdout ----\n\nthread 'encodes_runs' (2278981) panicked at src/lib.rs:6:5:\nnot yet implemented\n\n---- decodes_runs stdout ----\n\nthread 'decodes_runs' (2278980) panicked at src/lib.rs:12:5:\nnot yet implemented\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n---- round_trips stdout ----\n\nthread 'round_trips' (2278983) panicked at src/lib.rs:6:5:\nnot yet implemented\n\n---- rejects_malformed stdout ----\n\nthread 'rejects_malformed' (2278982) panicked at src/lib.rs:12:5:\nnot yet implemented\n\n\nfailures:\n    decodes_runs\n    encodes_runs\n    rejects_malformed\n    round_trips\n\ntest result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\nerror: test failed, to rerun pass `--test rle`\n",
+      "settings": {
+        "arm": "a",
+        "label": "a@100",
+        "model": "local:default",
+        "window_tokens": 128000,
+        "budget_tokens": 128000,
+        "budget_pct": 100,
+        "max_steps": 16,
+        "timeout_s": 900,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": null,
+        "compaction_pct": null,
+        "system_text_chars": 315
+      },
+      "damage": null
+    },
+    {
+      "task": "rs-refactor-two-files",
+      "arm": "a",
+      "label": "a@100",
+      "budget_pct": 100,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 2,
+      "tokens": {
+        "input": 1762,
+        "cached_read": 5164,
+        "cache_write": 0,
+        "output": 1348,
+        "reasoning": 0
+      },
+      "billed_usd": 0.0,
+      "wall_ms": 33791,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 712,
+            "cached_read": 2226,
+            "cache_write": 0,
+            "output": 944,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        },
+        {
+          "tokens": {
+            "input": 1050,
+            "cached_read": 2938,
+            "cache_write": 0,
+            "output": 404,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0,
+          "kind": "step"
+        }
+      ],
+      "tool_calls": 5,
+      "tool_errors": 0,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 1,
+      "check_exit_code": 0,
+      "check_output_tail": "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 2 tests\n..\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n",
+      "settings": {
+        "arm": "a",
+        "label": "a@100",
+        "model": "local:default",
+        "window_tokens": 128000,
+        "budget_tokens": 128000,
+        "budget_pct": 100,
+        "max_steps": 16,
+        "timeout_s": 900,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": null,
+        "compaction_pct": null,
+        "system_text_chars": 315
+      },
+      "damage": null
+    }
+  ]
+}
