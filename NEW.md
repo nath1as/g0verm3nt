@@ -1,4 +1,5 @@
 https://arxiv.org/abs/2612.02442
+https://hatchery.build/blog/the-bitter-lesson-for-agent-memory
 
 Optimize swarms (tpes + https://agent-sciences.org/blog/ams/ )
 
