@@ -3,6 +3,8 @@ https://hatchery.build/blog/the-bitter-lesson-for-agent-memory
 
 Optimize swarms (tpes + https://agent-sciences.org/blog/ams/ )
 
+maybe: https://github.com/ashhart/tensorfold
+
 permissions:
 https://ut-infraai.github.io/2026/12/01/agent-harnesses-need-their-ebpf/
 
