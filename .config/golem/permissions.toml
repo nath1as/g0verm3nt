@@ -1,0 +1,16 @@
+mode = "auto"
+sandbox_read = [
+    "~/Code",
+    "~/.cargo",
+    "~/.rustup",
+]
+
+[folders."/home/nathias"]
+mode = "dangerzone"
+
+[folders."/home/nathias/Code"]
+mode = "dangerzone"
+
+# Allow access to local LLM servers
+[folders."/tmp"]
+mode = "auto"

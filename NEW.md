@@ -5,6 +5,8 @@ Optimize swarms (tpes + https://agent-sciences.org/blog/ams/ )
 
 maybe: https://github.com/ashhart/tensorfold
 
+use: https://github.com/kawre/mochi.nvim
+
 permissions:
 https://ut-infraai.github.io/2026/12/01/agent-harnesses-need-their-ebpf/
 

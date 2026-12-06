@@ -1,0 +1,22 @@
+# Workers use Codex. The turn router uses local rules.
+default_model = "codex:gpt-6.2-astra"
+
+[decider]
+enabled = true
+fast_model = "codex:gpt-6.2-astra"
+deep_model = "codex:gpt-6.2-astra"
+
+[providers.codex]
+executable = "/home/nathias/.local/bin/codex"
+
+[providers.chat-completions]
+base_url = "http://localhost:11434/v1"
+
+[providers.llama-cpp]
+base_url = "http://localhost:8080/v1"
+
+[providers.chat-completions]
+base_url = "http://localhost:11434/v1"
+
+[providers.llama-cpp]
+base_url = "http://localhost:8080/v1"
