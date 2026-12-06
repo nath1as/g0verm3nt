@@ -1,3 +1,5 @@
+https://arxiv.org/abs/2612.02442
+
 Optimize swarms (tpes + https://agent-sciences.org/blog/ams/ )
 
 permissions:
