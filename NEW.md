@@ -1,3 +1,5 @@
+https://www.reddit.com/r/singularity/comments/1yeykir/minimax_casually_drops_a_way_to_replace_expensive/
+
 https://arxiv.org/abs/2612.02442
 https://hatchery.build/blog/the-bitter-lesson-for-agent-memory
 
