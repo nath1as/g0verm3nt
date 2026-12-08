@@ -25,6 +25,10 @@ just give the entropy
 
 full semantic  compression with analitic Abstraction
 
+back:"What does it mean to ask questions? You identify the boundary of what is currently known, and guess at the spaces that lie beyond, which highlights the doors that might lead into them. That process is endless but formalizable, no? Conversely, the human mind is not endless. The AI will look at me and you and model what we know and what we may want to know, and which subset fits into our tiny minds, and how. Perhaps we have a future as consumers of toy mathematics. If we want to play with the big guys, we will have to become AI."
+
+but we have formalized what a question is in Abstraction, can we use it or we can better formalize it if we cant yet (question and concept are the same thing, the form of question equals the form of the concept and the same signification composition structure is true for questions)
+
 
 # plan
 we develop this as a online service for customers
