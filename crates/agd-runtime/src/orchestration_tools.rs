@@ -535,7 +535,9 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             .with_classifier(Arc::new(SubagentToolClassifier)),
         );
 
-        registry.defer_core_tool(TOOL_SHARD_WRITE);
+        for name in [TOOL_SHARD_WRITE, TOOL_SUBAGENT_SPAWN] {
+            registry.defer_core_tool(name);
+        }
         // Bank-1 `"builtin"` deferred tools discovered via `tool_search` or called directly.
         let deferred_specs = [
             DeferredToolSpec::new(

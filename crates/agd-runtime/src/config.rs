@@ -65,7 +65,7 @@ fn default_midturn_keep_recent_steps() -> usize {
 }
 
 fn default_always_on_tools() -> Vec<String> {
-    ["fs_read", "fs_edit_hashline", "fs_write", "search_code", "bash", "subagent_spawn", "tool_search", "call_deferred"]
+    ["fs_read", "fs_edit_hashline", "fs_write", "search_code", "bash"]
         .map(String::from)
         .to_vec()
 }

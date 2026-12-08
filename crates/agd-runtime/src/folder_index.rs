@@ -31,20 +31,31 @@ impl FolderIndexSource {
         Self(effector)
     }
 
-    /// The text for the prompt; `None` while no host is attached.
+    /// The text for the prompt; `None` while no host is attached, and while the workspace is the
+    /// only folder (nothing to disambiguate, and its path differs between otherwise identical
+    /// sessions). A workspace mode other than the default `auto` is still told.
     pub fn render(&self) -> Option<String> {
         let host = self.0.host()?;
-        let mut text = render_opened(
-            &self.0.opened_folders(),
-            &host.workspace_root,
-            &host.home,
-            MAX_FOLDERS,
-        );
-        if let Some(mode) = self.0.workspace_mode() {
-            text.push_str(&format!("\nGolem workspace permission mode: {mode}."));
+        let opened = self.0.opened_folders();
+        let mode = self.0.workspace_mode();
+        let only_workspace = opened.iter().all(|f| f.path == host.workspace_root);
+        let mode_line = |mode: &str| {
+            let mut line = format!("Golem workspace permission mode: {mode}.");
             if mode == "dangerzone" {
-                text.push_str(" Use absolute paths directly. Resolve relative paths from the workspace. If a file is missing, list its parent to check the name.");
+                line.push_str(" Use absolute paths directly. Resolve relative paths from the workspace. If a file is missing, list its parent to check the name.");
             }
+            line
+        };
+        if only_workspace {
+            return mode.filter(|m| m != "auto").map(|m| mode_line(&m));
+        }
+        // `folder_open` is not offered to the model by default; the harness opens folders the
+        // user names itself, so the heading must not send the model looking for it.
+        let mut text = render_opened(&opened, &host.workspace_root, &host.home, MAX_FOLDERS)
+            .replacen(" open another with folder_open:", "", 1);
+        if let Some(mode) = mode {
+            text.push('\n');
+            text.push_str(&mode_line(&mode));
         }
         Some(text)
     }
@@ -106,14 +117,17 @@ mod tests {
     fn the_list_lives_in_tier1_and_opening_a_folder_leaves_tier0_and_the_tools_untouched() {
         let rec = Arc::new(RecordingEffector::new(&[]));
         let source = FolderIndexSource::new(rec.clone());
+        // The workspace alone is not worth a block.
+        assert_eq!(source.render(), None);
+        rec.set_opened(&["/home/tester/Code/a"]);
         let before = source.render().unwrap();
         assert!(before.starts_with("[folders]\n"), "{before}");
         assert!(before.contains("- /ws (workspace)"), "{before}");
-        assert!(before.contains("folder_open"), "{before}");
+        assert!(!before.contains("folder_open"), "{before}");
 
         let resolve = Resolve::default();
         let p0 = resolve.materialize(&input(Some(before.clone()))).unwrap();
-        rec.set_opened(&["/home/tester/Code/b"]);
+        rec.set_opened(&["/home/tester/Code/a", "/home/tester/Code/b"]);
         let after = source.render().unwrap();
         assert!(after.contains("- ~/Code/b"), "{after}");
         let p1 = resolve.materialize(&input(Some(after))).unwrap();
@@ -143,6 +157,20 @@ mod tests {
         .unwrap();
         assert!(both.starts_with("[secrets]"), "{both}");
         assert!(both.contains("\n\n[folders]\n"), "{both}");
+    }
+
+    #[test]
+    fn a_sole_workspace_sends_only_a_non_default_mode() {
+        let rec = Arc::new(RecordingEffector::new(&[]));
+        let source = FolderIndexSource::new(rec.clone());
+        rec.set_workspace_mode("auto");
+        assert_eq!(source.render(), None);
+        rec.set_workspace_mode("dangerzone");
+        let text = source.render().unwrap();
+        assert!(text.starts_with("Golem workspace permission mode: dangerzone."), "{text}");
+        assert!(!text.contains("[folders]") && !text.contains("/ws"), "{text}");
+        rec.set_opened(&["/home/tester/Code/b"]);
+        assert!(source.render().unwrap().contains("[folders]"));
     }
 
     mod erased {

@@ -702,7 +702,7 @@ fn is_clean_workspace_file_candidate(tok: &str) -> bool {
 /// the full 15-tool Bank-0 when shard/mount/eject/MCP/desktop/patch keywords appear.
 pub fn select_epoch_bank0_tools(
     input: &DeciderInput,
-    decision: &RoutingDecision,
+    _decision: &RoutingDecision,
 ) -> Option<Vec<&'static str>> {
     let lower = input.user_text.to_ascii_lowercase();
     let needs_full_bank0 = lower.contains("apply_patch")
@@ -745,34 +745,9 @@ pub fn select_epoch_bank0_tools(
         return None;
     }
 
-    let mut tools = vec![
-        "fs_read",
-        "fs_edit_hashline",
-        "fs_write",
-        "search_code",
-        "bash",
-        "tool_search",
-    ];
-    let needs_memory_tools = !input.mounted_shards.is_empty()
-        || !input.recall_candidates.is_empty()
-        || lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| {
-            matches!(
-                tok,
-                "shard" | "recall" | "remember" | "memory" | "note" | "notes"
-            )
-        });
-    if needs_memory_tools {
-        tools.push("shard_write");
-        tools.push("shard_recall");
-    }
-    if matches!(
-        decision.strategy,
-        ExecutionStrategy::DelegateExplore | ExecutionStrategy::DelegateSwarm
-    ) || lower.contains("subagent")
-    {
-        tools.push("subagent_spawn");
-    }
-
+    // Only the work tools: memory, delegation and discovery are the harness's business, not the
+    // model's (`always_on_tools` in the config turns any of them back on).
+    let tools = vec!["fs_read", "fs_edit_hashline", "fs_write", "search_code", "bash"];
     Some(tools)
 }
 
@@ -1176,54 +1151,22 @@ mod tests {
             needs_tier2_probe: false,
             rationale: "bugfix".to_string(),
         };
+        let work = vec!["fs_read", "fs_edit_hashline", "fs_write", "search_code", "bash"];
         let micro = select_epoch_bank0_tools(&coding_input, &batch_decision)
             .expect("normal coding prompt should use micro bank0");
-        assert_eq!(
-            micro,
-            vec![
-                "fs_read",
-                "fs_edit_hashline",
-                "fs_write",
-                "search_code",
-                "bash",
-                "tool_search",
-            ]
-        );
+        assert_eq!(micro, work);
 
+        // Memory, delegation and discovery are never offered to the model by the selector.
         let mut mounted_input = coding_input.clone();
         mounted_input.mounted_shards.push("project:foo".to_string());
-        let with_memory = select_epoch_bank0_tools(&mounted_input, &batch_decision)
-            .expect("mounted shards should include shard tools");
-        assert_eq!(
-            with_memory,
-            vec![
-                "fs_read",
-                "fs_edit_hashline",
-                "fs_write",
-                "search_code",
-                "bash",
-                "tool_search",
-                "shard_write",
-                "shard_recall",
-            ]
-        );
-
+        assert_eq!(select_epoch_bank0_tools(&mounted_input, &batch_decision).unwrap(), work);
         let memory_kw_input = base_input("remember this note in project memory");
-        let with_memory_kw = select_epoch_bank0_tools(&memory_kw_input, &batch_decision)
-            .expect("memory keyword should include shard tools");
-        assert!(with_memory_kw.contains(&"shard_write"));
-        assert!(with_memory_kw.contains(&"shard_recall"));
-
+        assert_eq!(select_epoch_bank0_tools(&memory_kw_input, &batch_decision).unwrap(), work);
         let mut explore_decision = batch_decision.clone();
         explore_decision.strategy = ExecutionStrategy::DelegateExplore;
-        let with_subagent = select_epoch_bank0_tools(&coding_input, &explore_decision)
-            .expect("explore strategy should include subagent_spawn");
-        assert!(with_subagent.contains(&"subagent_spawn"));
-
+        assert_eq!(select_epoch_bank0_tools(&coding_input, &explore_decision).unwrap(), work);
         let subagent_prompt = base_input("spawn a subagent to check parser.py");
-        let with_kw_subagent = select_epoch_bank0_tools(&subagent_prompt, &batch_decision)
-            .expect("explicit subagent keyword should include subagent_spawn");
-        assert!(with_kw_subagent.contains(&"subagent_spawn"));
+        assert_eq!(select_epoch_bank0_tools(&subagent_prompt, &batch_decision).unwrap(), work);
 
         for kw_prompt in [
             "mount the project shard first",

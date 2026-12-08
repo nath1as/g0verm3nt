@@ -86,9 +86,9 @@ Operational rules:
 - Keep final replies terse and direct unless the user asks for detail.";
 const HARNESS_PROTOCOL_INSTRUCTIONS: &str = "\
 Harness protocol:
-- Batch independent reads/searches in one step; emit no narration on tool-call steps (only optional `<agd_commit_if_ok>` below).
+- Batch independent reads/searches in one step; no narration on tool-call steps.
 - Pass `verify_cmd` on your final `fs_edit_hashline`/`fs_write` to apply and verify in one step.
-- On your final verification call (`verify_cmd` or `bash` test), append `<agd_commit_if_ok>short summary</agd_commit_if_ok>` as the assistant text so the turn finishes immediately on exit 0 (ignored if it fails).";
+- On your final verification call (`verify_cmd` or `bash` test), append `<agd_commit_if_ok>short summary</agd_commit_if_ok>` as the assistant text: the turn then ends on exit 0 (ignored on failure).";
 const INTERACTIVE_CLARIFICATION: &str = "\
 Use task_update for named tasks that span several steps or turns. Create a parent task before its subtasks and set parent_id on each new subtask. Reuse each task ID and mark it completed with the observed result once its work and subtasks are done. Answer simple questions directly.
 When a required capability is missing or a decision changes the deliverable, briefly check available evidence and the user's prior instructions. Resolve worker questions_for_parent from known facts when possible. Post each unresolved decision using ask_user with enough context to answer it later. The pending box delivers it. Continue every independent part of the task immediately. Defer only work that depends on the answer. If only blocked work remains, finish the turn without polling or repeating the question in chat. Apply later answers to the affected task and pass them to workers as needed.";
@@ -3315,7 +3315,8 @@ async fn run_three_tier_decider(
         .iter()
         .filter(|t| !(res.hosted && crate::engine::HOSTED_UNAVAILABLE_TOOLS.contains(&t.as_str())))
         .collect();
-    let bank1_hint = if bank1_tools.is_empty() {
+    // The hint points at `tool_search`; with no such tool sent there is nothing to point at.
+    let bank1_hint = if bank1_tools.is_empty() || !res.always_on_tools.iter().any(|t| t == "tool_search") {
         None
     } else {
         Some(format!(
@@ -3328,14 +3329,16 @@ async fn run_three_tier_decider(
         ))
     };
 
-    let epoch_bank0 = select_epoch_bank0_tools(&input, &final_decision).map(|mut names| {
-        if names.contains(&"tool_search") && !names.contains(&"call_deferred") {
-            names.push("call_deferred");
+    // The selector offers the work tools; anything the config keeps always-on (memory, delegation,
+    // `tool_search`) comes back through `always_on_tools`.
+    let epoch_bank0 = select_epoch_bank0_tools(&input, &final_decision).map(|names| {
+        let mut names: Vec<String> = names.into_iter().map(str::to_string).collect();
+        for extra in &res.always_on_tools {
+            if !names.contains(extra) {
+                names.push(extra.clone());
+            }
         }
-        if !res.hosted && !names.contains(&"subagent_spawn") {
-            names.push("subagent_spawn");
-        }
-        names.into_iter().map(str::to_string).collect()
+        names
     });
 
     DeciderTurnPlan {
@@ -7827,6 +7830,7 @@ mod tests {
             .filter(|r| r.method == agd_providers::HttpMethod::Post)
             .map(|r| serde_json::from_slice(&r.body).unwrap())
             .collect();
+        if let Ok(p) = std::env::var("AGD_DUMP") { std::fs::write(format!("{p}.{source}.{}", prompt.len()), serde_json::to_string_pretty(&bodies).unwrap()).unwrap(); }
         daemon.shutdown().await.unwrap();
         assert!(bodies.len() >= 3, "expected three model calls, saw {}", bodies.len());
         let stable = bodies.iter().all(|b| b["tools"] == bodies[0]["tools"]);
@@ -7843,9 +7847,9 @@ mod tests {
     /// on purpose. Deferred tools are named in `tool_search`'s description instead of sent.
     #[tokio::test]
     async fn always_on_tool_definitions_stay_within_budget_and_do_not_change_during_a_turn() {
-        const EVAL_BUDGET: usize = 3_900;
-        const INTERACTIVE_BUDGET: usize = 4_650;
-        let core = ["bash", "call_deferred", "fs_edit_hashline", "fs_read", "fs_write", "search_code", "subagent_spawn", "tool_search"];
+        const EVAL_BUDGET: usize = 2_500;
+        const INTERACTIVE_BUDGET: usize = 3_250;
+        let core = ["bash", "fs_edit_hashline", "fs_read", "fs_write", "search_code"];
         for (source, prompt, extra, budget) in [
             ("eval", "Fix the bug in a.txt", &[][..], EVAL_BUDGET),
             ("eval", "Remember a note in memory about a.txt", &[][..], EVAL_BUDGET),
@@ -7861,6 +7865,19 @@ mod tests {
             let total: usize = tools.iter().map(|(_, n)| n).sum();
             assert!(total <= budget, "{source}: always-on tools are {total} bytes, budget {budget}: {tools:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn harness_tools_are_not_sent_by_default_but_configurable() {
+        let (tools, _) = first_request_tools("eval", "Fix the bug in a.txt", anthropic_test_config()).await;
+        for gone in ["subagent_spawn", "tool_search", "call_deferred", "shard_write", "shard_recall"] {
+            assert!(!tools.iter().any(|(n, _)| n == gone), "{gone}: {tools:?}");
+        }
+        assert!(crate::engine::TOOL_SEARCH_DESCRIPTION.contains("subagent_spawn"));
+        let mut cfg = anthropic_test_config();
+        cfg.always_on_tools.extend(["subagent_spawn", "tool_search"].map(String::from));
+        let (tools, _) = first_request_tools("eval", "Fix the bug in a.txt", cfg).await;
+        assert!(tools.iter().any(|(n, _)| n == "subagent_spawn") && tools.iter().any(|(n, _)| n == "tool_search"), "{tools:?}");
     }
 
     #[tokio::test]

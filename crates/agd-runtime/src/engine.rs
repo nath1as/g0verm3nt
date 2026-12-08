@@ -1069,7 +1069,7 @@ fn canonical_deferred_tool_id(server_id: &str, name: &str) -> String {
     }
 }
 
-const TOOL_SEARCH_DESCRIPTION: &str = "Find deferred tools by name or keyword; returns schemas. Call by name: shard_write, shard_recall, apply_patch, folder_open, preview_edit, swarm_run, intention_set/list/cancel. MCP/desktop: call_deferred.";
+pub(crate) const TOOL_SEARCH_DESCRIPTION: &str = "Find deferred tools by name or keyword; returns schemas. Call by name: shard_write, shard_recall, apply_patch, folder_open, subagent_spawn, preview_edit, swarm_run, intention_set/list/cancel. MCP/desktop: call_deferred.";
 const TOOL_SEARCH_DESCRIPTION_HOSTED: &str =
     "Find deferred tools by name or keyword; returns schemas. Call by name: shard_write, shard_recall, apply_patch, folder_open, intention_set/list/cancel. MCP tools: use call_deferred.";
 

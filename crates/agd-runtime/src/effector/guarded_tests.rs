@@ -595,7 +595,7 @@ mod other_folders {
         assert!(out.content.contains("ws") && !out.content.contains("nathiasID"), "{}", out.content);
         assert!(out.content.contains(HIDDEN_PATHS_NOTE), "{}", out.content);
         // The instructions say the same, in tier 1's list.
-        let list = crate::folder_index::FolderIndexSource::new(fx.eff.clone()).render().unwrap();
+        let list = crate::folder_index::FolderIndexSource::new(fx.eff.clone()).render().unwrap_or_default();
         assert!(!list.contains("nathiasID"), "{list}");
 
         // The user types B's path; the mind opens it: no question.

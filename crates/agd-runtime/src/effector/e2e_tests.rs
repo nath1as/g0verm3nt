@@ -705,7 +705,7 @@ async fn hosted_profile_hides_host_bound_tools_from_the_model_and_the_welcome() 
         assert!(!body.contains(name), "client-mode request mentions {name}");
     }
     assert!(tool_names(&reqs[0]).iter().any(|n| n == "fs_read"));
-    assert!(tool_names(&reqs[0]).iter().any(|n| n == "tool_search"));
+    assert!(!tool_names(&reqs[0]).iter().any(|n| n == "tool_search"), "harness tools are not sent");
     drop(client);
     let _ = world.shutdown_and_receipts().await;
 
@@ -721,8 +721,9 @@ async fn hosted_profile_hides_host_bound_tools_from_the_model_and_the_welcome() 
     world.run_turn(&mut client, "say hello", "hello").await;
     let reqs = world.requests();
     let names = tool_names(&reqs[0]);
-    assert!(names.iter().any(|n| n == "subagent_spawn"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "subagent_spawn"), "deferred: {names:?}");
     let body = serde_json::to_string(&reqs[0]).unwrap();
+    assert!(body.contains("subagent_spawn"), "named in tool_search");
     assert!(body.contains("preview_edit"));
     drop(client);
     let _ = world.shutdown_and_receipts().await;
