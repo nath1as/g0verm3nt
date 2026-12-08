@@ -1,0 +1,3847 @@
+{
+  "schema": 1,
+  "date": "2026-12-08",
+  "started_ms": 1796755804787,
+  "finished_ms": 1796756799680,
+  "model": "synthetic:syn:large:text",
+  "price_source": "built-in 2026-12-01",
+  "price_per_mtok_usd": {
+    "input": 0.6,
+    "cached_input": 0.03,
+    "cache_write": 0.0,
+    "output": 1.2
+  },
+  "window_tokens": 32000,
+  "window_source": "--window",
+  "arms": [
+    "b"
+  ],
+  "budgets_pct": [
+    100
+  ],
+  "repeats": 3,
+  "max_usd": 0.45,
+  "spent_usd": 0.15223551,
+  "complete": true,
+  "runs_planned": 12,
+  "runs_finished": 12,
+  "runs_not_finished": 0,
+  "stopped_reason": null,
+  "stats": {
+    "seed": 20261202,
+    "resamples": 10000,
+    "alpha": 0.05,
+    "margin_pts": 3.0
+  },
+  "temperature": 0.0,
+  "tasks": [
+    {
+      "name": "long-api-migration",
+      "source": "local",
+      "sequence": null,
+      "step": null,
+      "class": "long"
+    },
+    {
+      "name": "long-investigate-logs",
+      "source": "local",
+      "sequence": null,
+      "step": null,
+      "class": "long"
+    },
+    {
+      "name": "long-noisy-test-loop",
+      "source": "local",
+      "sequence": null,
+      "step": null,
+      "class": "long"
+    },
+    {
+      "name": "long-reread-refactor",
+      "source": "local",
+      "sequence": null,
+      "step": null,
+      "class": "long"
+    }
+  ],
+  "definitions": {
+    "bootstrap": "percentile bootstrap, seeded SplitMix64, resampling tasks with replacement (all repeats of a task move together); 95% interval from the 2.5th and 97.5th percentiles of the replicates",
+    "pairing": "differences are paired by (task, repeat); a run without a partner (cut by the spending cap) is left out of paired figures and kept in per-arm figures",
+    "claim_rule": "supported: cost-saving interval strictly above 0 and the lower end of the solve-rate difference interval not below -3 points; not supported: cost-saving interval reaching no higher than 0, or the whole solve-rate interval below -3; otherwise inconclusive",
+    "damage": "before each step after the first of a sequence, ceil(share * N) of the N remembered file observations are made stale by appending one harmless comment line to the file behind the mind's back, and one remembered decision (a note the mind wrote, else the conclusion it closed the previous step with) is rewritten to say the opposite; see eval/README.md",
+    "arms": "a@N: agathodaemon with N% of the model's window as its context budget; b: plain append-only loop with the full window; m: that loop with one shell tool, a six-line system text and no compaction; memory_carried / memory_reset: arm A over the steps of a sequence with the store kept / emptied between steps; damaged: carried with damaged memory"
+  },
+  "summary": {
+    "per_arm": {
+      "b": {
+        "runs": 12,
+        "tasks": 4,
+        "solve_rate": {
+          "value": 1.0,
+          "ci": {
+            "lo": 1.0,
+            "hi": 1.0
+          }
+        },
+        "cost_usd": {
+          "value": 0.0126862925,
+          "ci": {
+            "lo": 0.0051447025,
+            "hi": 0.025363185000000007
+          }
+        },
+        "tokens": {
+          "value": 103952.41666666667,
+          "ci": {
+            "lo": 31705.0,
+            "hi": 236357.08333333334
+          }
+        },
+        "calls": {
+          "value": 13.666666666666666,
+          "ci": {
+            "lo": 8.333333333333334,
+            "hi": 20.0
+          }
+        },
+        "wall_s": {
+          "value": 82.82041666666667,
+          "ci": {
+            "lo": 50.34975,
+            "hi": 130.3065
+          }
+        }
+      }
+    },
+    "outcomes": {
+      "b": {
+        "solved": 12
+      }
+    },
+    "headline": null,
+    "retention": [],
+    "comparisons": [],
+    "by_class": []
+  },
+  "runs": [
+    {
+      "task": "long-api-migration",
+      "arm": "b",
+      "label": "b",
+      "budget_pct": null,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 7,
+      "tokens": {
+        "input": 6074,
+        "cached_read": 29906,
+        "cache_write": 6074,
+        "output": 2215,
+        "reasoning": 0
+      },
+      "billed_usd": 0.00719958,
+      "wall_ms": 65863,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 11,
+            "cached_read": 539,
+            "cache_write": 11,
+            "output": 59,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00009357,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 0,
+            "total_segments": 10,
+            "appended_only": true,
+            "breakpoints": []
+          }
+        },
+        {
+          "tokens": {
+            "input": 1306,
+            "cached_read": 485,
+            "cache_write": 1306,
+            "output": 49,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0008569500000000001,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 10,
+            "total_segments": 19,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4229
+          }
+        },
+        {
+          "tokens": {
+            "input": 3054,
+            "cached_read": 1832,
+            "cache_write": 3054,
+            "output": 1908,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0041769599999999995,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 19,
+            "total_segments": 24,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 7652
+          }
+        },
+        {
+          "tokens": {
+            "input": 1159,
+            "cached_read": 5766,
+            "cache_write": 1159,
+            "output": 43,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0009199799999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 24,
+            "total_segments": 54,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 31436
+          }
+        },
+        {
+          "tokens": {
+            "input": 40,
+            "cached_read": 6951,
+            "cache_write": 40,
+            "output": 34,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00027333,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 54,
+            "total_segments": 57,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 6415
+          }
+        },
+        {
+          "tokens": {
+            "input": 304,
+            "cached_read": 7005,
+            "cache_write": 304,
+            "output": 46,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00044774999999999996,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 57,
+            "total_segments": 60,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 6059
+          }
+        },
+        {
+          "tokens": {
+            "input": 200,
+            "cached_read": 7328,
+            "cache_write": 200,
+            "output": 76,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00043104,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 60,
+            "total_segments": 63,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5649
+          }
+        }
+      ],
+      "tool_calls": 23,
+      "tool_errors": 0,
+      "tools_by_name": {
+        "bash": 6,
+        "fs_read": 3,
+        "fs_write": 14
+      },
+      "calls_without_tool": 1,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "transport_retries": 0,
+      "rebases": 0,
+      "cache_hit_ratio": 0.8311839911061701,
+      "calls_by_kind": {
+        "step": {
+          "calls": 7,
+          "output_tokens": 2215
+        }
+      },
+      "class": "long",
+      "check_exit_code": 0,
+      "check_output_tail": "----------------------------------------------------------------------\nRan 30 tests in 0.001s\n\nOK\n",
+      "settings": {
+        "arm": "b",
+        "label": "b",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 32000,
+        "budget_tokens": 32000,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": 30000,
+        "compaction_pct": 80,
+        "system_text_chars": 315,
+        "temperature": 0.0
+      },
+      "damage": null
+    },
+    {
+      "task": "long-investigate-logs",
+      "arm": "b",
+      "label": "b",
+      "budget_pct": null,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 14,
+      "tokens": {
+        "input": 3384,
+        "cached_read": 38475,
+        "cache_write": 3384,
+        "output": 1563,
+        "reasoning": 0
+      },
+      "billed_usd": 0.00506025,
+      "wall_ms": 67886,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 20,
+            "cached_read": 539,
+            "cache_write": 20,
+            "output": 38,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00007377000000000001,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 0,
+            "total_segments": 10,
+            "appended_only": true,
+            "breakpoints": []
+          }
+        },
+        {
+          "tokens": {
+            "input": 554,
+            "cached_read": 539,
+            "cache_write": 554,
+            "output": 31,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00038576999999999996,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 10,
+            "total_segments": 15,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 6254
+          }
+        },
+        {
+          "tokens": {
+            "input": 596,
+            "cached_read": 1078,
+            "cache_write": 596,
+            "output": 180,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00060594,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 19,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3539
+          }
+        },
+        {
+          "tokens": {
+            "input": 264,
+            "cached_read": 1832,
+            "cache_write": 264,
+            "output": 52,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00027576,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 19,
+            "total_segments": 22,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3843
+          }
+        },
+        {
+          "tokens": {
+            "input": 136,
+            "cached_read": 2102,
+            "cache_write": 136,
+            "output": 184,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00036545999999999996,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 22,
+            "total_segments": 25,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3224
+          }
+        },
+        {
+          "tokens": {
+            "input": 219,
+            "cached_read": 2371,
+            "cache_write": 219,
+            "output": 157,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00039092999999999995,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 25,
+            "total_segments": 28,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5491
+          }
+        },
+        {
+          "tokens": {
+            "input": 371,
+            "cached_read": 2694,
+            "cache_write": 371,
+            "output": 131,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00046062,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 28,
+            "total_segments": 31,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 7160
+          }
+        },
+        {
+          "tokens": {
+            "input": 30,
+            "cached_read": 3179,
+            "cache_write": 30,
+            "output": 118,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00025497,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 31,
+            "total_segments": 34,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5627
+          }
+        },
+        {
+          "tokens": {
+            "input": 88,
+            "cached_read": 3287,
+            "cache_write": 88,
+            "output": 168,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00035300999999999996,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 34,
+            "total_segments": 37,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4700
+          }
+        },
+        {
+          "tokens": {
+            "input": 423,
+            "cached_read": 3341,
+            "cache_write": 423,
+            "output": 163,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00054963,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 37,
+            "total_segments": 40,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5516
+          }
+        },
+        {
+          "tokens": {
+            "input": 456,
+            "cached_read": 3880,
+            "cache_write": 456,
+            "output": 118,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0005316,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 40,
+            "total_segments": 42,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5711
+          }
+        },
+        {
+          "tokens": {
+            "input": 128,
+            "cached_read": 4419,
+            "cache_write": 128,
+            "output": 46,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00026457,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 42,
+            "total_segments": 45,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3534
+          }
+        },
+        {
+          "tokens": {
+            "input": 38,
+            "cached_read": 4580,
+            "cache_write": 38,
+            "output": 26,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0001914,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 45,
+            "total_segments": 48,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3567
+          }
+        },
+        {
+          "tokens": {
+            "input": 61,
+            "cached_read": 4634,
+            "cache_write": 61,
+            "output": 151,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00035682,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 48,
+            "total_segments": 50,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3144
+          }
+        }
+      ],
+      "tool_calls": 15,
+      "tool_errors": 1,
+      "tools_by_name": {
+        "bash": 10,
+        "fs_edit_hashline": 2,
+        "fs_read": 3
+      },
+      "calls_without_tool": 1,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "transport_retries": 0,
+      "rebases": 0,
+      "cache_hit_ratio": 0.9191571705009676,
+      "calls_by_kind": {
+        "step": {
+          "calls": 14,
+          "output_tokens": 1563
+        }
+      },
+      "class": "long",
+      "check_exit_code": 0,
+      "check_output_tail": "or x in json.load(open(os.path.join(HERE, \"expected_anomalies.json\")))}\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-YHwXwg/ws/test_hidden.py:43: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-YHwXwg/ws/anomalies.txt' mode='r' encoding='UTF-8'>\n  text = open(os.path.join(HERE, \"anomalies.txt\")).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-YHwXwg/ws/test_hidden.py:35: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-YHwXwg/ws/expected_summary.json' mode='r' encoding='UTF-8'>\n  expected = json.load(open(os.path.join(HERE, \"expected_summary.json\")))\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n----------------------------------------------------------------------\nRan 8 tests in 0.018s\n\nOK\nregion-01.log count=512 p50=81.0 p95=394.0 errors=24\nregion-02.log count=538 p50=80.0 p95=386.0 errors=22\nregion-03.log count=560 p50=81.0 p95=506.0 errors=36\nregion-04.log count=497 p50=74.0 p95=354.0 errors=24\nregion-05.log count=545 p50=75.0 p95=318.0 errors=21\nregion-06.log count=518 p50=76.0 p95=455.0 errors=27\nregion-07.log count=580 p50=76.0 p95=353.0 errors=25\nregion-08.log count=503 p50=78.0 p95=522.0 errors=34\nregion-09.log count=551 p50=77.0 p95=456.0 errors=33\nregion-10.log count=530 p50=72.0 p95=537.0 errors=37\nregion-11.log count=566 p50=75.0 p95=442.0 errors=30\nregion-12.log count=507 p50=82.0 p95=406.0 errors=26\n",
+      "settings": {
+        "arm": "b",
+        "label": "b",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 32000,
+        "budget_tokens": 32000,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": 30000,
+        "compaction_pct": 80,
+        "system_text_chars": 315,
+        "temperature": 0.0
+      },
+      "damage": null
+    },
+    {
+      "task": "long-noisy-test-loop",
+      "arm": "b",
+      "label": "b",
+      "budget_pct": null,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 11,
+      "tokens": {
+        "input": 4021,
+        "cached_read": 29963,
+        "cache_write": 4021,
+        "output": 1354,
+        "reasoning": 0
+      },
+      "billed_usd": 0.00493629,
+      "wall_ms": 59320,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 60,
+            "cached_read": 485,
+            "cache_write": 60,
+            "output": 33,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00009015,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 0,
+            "total_segments": 10,
+            "appended_only": true,
+            "breakpoints": []
+          }
+        },
+        {
+          "tokens": {
+            "input": 416,
+            "cached_read": 593,
+            "cache_write": 416,
+            "output": 38,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00031299,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 10,
+            "total_segments": 15,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4751
+          }
+        },
+        {
+          "tokens": {
+            "input": 836,
+            "cached_read": 1024,
+            "cache_write": 836,
+            "output": 248,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00082992,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 17,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2870
+          }
+        },
+        {
+          "tokens": {
+            "input": 151,
+            "cached_read": 2048,
+            "cache_write": 151,
+            "output": 319,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00053484,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 17,
+            "total_segments": 23,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 6560
+          }
+        },
+        {
+          "tokens": {
+            "input": 864,
+            "cached_read": 2210,
+            "cache_write": 864,
+            "output": 294,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0009375,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 23,
+            "total_segments": 37,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 8790
+          }
+        },
+        {
+          "tokens": {
+            "input": 707,
+            "cached_read": 3072,
+            "cache_write": 707,
+            "output": 83,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00061596,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 37,
+            "total_segments": 53,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 6987
+          }
+        },
+        {
+          "tokens": {
+            "input": 198,
+            "cached_read": 3772,
+            "cache_write": 198,
+            "output": 35,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00027396,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 53,
+            "total_segments": 56,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4785
+          }
+        },
+        {
+          "tokens": {
+            "input": 99,
+            "cached_read": 3988,
+            "cache_write": 99,
+            "output": 123,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00032664,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 56,
+            "total_segments": 58,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5469
+          }
+        },
+        {
+          "tokens": {
+            "input": 111,
+            "cached_read": 4149,
+            "cache_write": 111,
+            "output": 33,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00023066999999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 58,
+            "total_segments": 62,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5589
+          }
+        },
+        {
+          "tokens": {
+            "input": 102,
+            "cached_read": 4257,
+            "cache_write": 102,
+            "output": 30,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00022491,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 62,
+            "total_segments": 64,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2796
+          }
+        },
+        {
+          "tokens": {
+            "input": 477,
+            "cached_read": 4365,
+            "cache_write": 477,
+            "output": 118,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0005587499999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 64,
+            "total_segments": 67,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 6029
+          }
+        }
+      ],
+      "tool_calls": 21,
+      "tool_errors": 7,
+      "tools_by_name": {
+        "bash": 7,
+        "fs_edit_hashline": 14
+      },
+      "calls_without_tool": 1,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "transport_retries": 0,
+      "rebases": 0,
+      "cache_hit_ratio": 0.8816796139359698,
+      "calls_by_kind": {
+        "step": {
+          "calls": 11,
+          "output_tokens": 1354
+        }
+      },
+      "class": "long",
+      "check_exit_code": 0,
+      "check_output_tail": "",
+      "settings": {
+        "arm": "b",
+        "label": "b",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 32000,
+        "budget_tokens": 32000,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": 30000,
+        "compaction_pct": 80,
+        "system_text_chars": 315,
+        "temperature": 0.0
+      },
+      "damage": null
+    },
+    {
+      "task": "long-reread-refactor",
+      "arm": "b",
+      "label": "b",
+      "budget_pct": null,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 22,
+      "tokens": {
+        "input": 39462,
+        "cached_read": 241711,
+        "cache_write": 39462,
+        "output": 3835,
+        "reasoning": 0
+      },
+      "billed_usd": 0.03553053,
+      "wall_ms": 132680,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 17,
+            "cached_read": 593,
+            "cache_write": 17,
+            "output": 46,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00008319,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 0,
+            "total_segments": 10,
+            "appended_only": true,
+            "breakpoints": []
+          }
+        },
+        {
+          "tokens": {
+            "input": 485,
+            "cached_read": 593,
+            "cache_write": 485,
+            "output": 43,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00036039000000000004,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 10,
+            "total_segments": 15,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3054
+          }
+        },
+        {
+          "tokens": {
+            "input": 5399,
+            "cached_read": 1078,
+            "cache_write": 5399,
+            "output": 49,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00333054,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2082
+          }
+        },
+        {
+          "tokens": {
+            "input": 4749,
+            "cached_read": 6520,
+            "cache_write": 4749,
+            "output": 64,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0031218,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 20,
+            "total_segments": 24,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3101
+          }
+        },
+        {
+          "tokens": {
+            "input": 12049,
+            "cached_read": 593,
+            "cache_write": 12049,
+            "output": 445,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00778119,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 24,
+            "total_segments": 29,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4748
+          }
+        },
+        {
+          "tokens": {
+            "input": 957,
+            "cached_read": 13039,
+            "cache_write": 957,
+            "output": 506,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00157257,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 29,
+            "total_segments": 35,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 10090
+          }
+        },
+        {
+          "tokens": {
+            "input": 3235,
+            "cached_read": 593,
+            "cache_write": 3235,
+            "output": 49,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00201759,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 20,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 10687
+          }
+        },
+        {
+          "tokens": {
+            "input": 2021,
+            "cached_read": 3826,
+            "cache_write": 2021,
+            "output": 49,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0013861799999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 20,
+            "total_segments": 25,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 8201
+          }
+        },
+        {
+          "tokens": {
+            "input": 4412,
+            "cached_read": 5873,
+            "cache_write": 4412,
+            "output": 45,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00287739,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 25,
+            "total_segments": 30,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3589
+          }
+        },
+        {
+          "tokens": {
+            "input": 3886,
+            "cached_read": 10291,
+            "cache_write": 3886,
+            "output": 603,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0033639300000000002,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 30,
+            "total_segments": 35,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4102
+          }
+        },
+        {
+          "tokens": {
+            "input": 82,
+            "cached_read": 14763,
+            "cache_write": 82,
+            "output": 331,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0008892899999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 35,
+            "total_segments": 40,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 11877
+          }
+        },
+        {
+          "tokens": {
+            "input": 167,
+            "cached_read": 15141,
+            "cache_write": 167,
+            "output": 174,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0007632299999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 40,
+            "total_segments": 43,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 8300
+          }
+        },
+        {
+          "tokens": {
+            "input": 135,
+            "cached_read": 15356,
+            "cache_write": 135,
+            "output": 153,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00072528,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 43,
+            "total_segments": 46,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4459
+          }
+        },
+        {
+          "tokens": {
+            "input": 50,
+            "cached_read": 15625,
+            "cache_write": 50,
+            "output": 71,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00058395,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 46,
+            "total_segments": 49,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5174
+          }
+        },
+        {
+          "tokens": {
+            "input": 600,
+            "cached_read": 15733,
+            "cache_write": 600,
+            "output": 203,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00107559,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 49,
+            "total_segments": 54,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4590
+          }
+        },
+        {
+          "tokens": {
+            "input": 112,
+            "cached_read": 16488,
+            "cache_write": 112,
+            "output": 304,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0009266400000000001,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 54,
+            "total_segments": 57,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 8190
+          }
+        },
+        {
+          "tokens": {
+            "input": 86,
+            "cached_read": 16865,
+            "cache_write": 86,
+            "output": 80,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0006535499999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 57,
+            "total_segments": 59,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 9635
+          }
+        },
+        {
+          "tokens": {
+            "input": 543,
+            "cached_read": 17026,
+            "cache_write": 543,
+            "output": 101,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00095778,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 59,
+            "total_segments": 64,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4740
+          }
+        },
+        {
+          "tokens": {
+            "input": 224,
+            "cached_read": 17619,
+            "cache_write": 224,
+            "output": 69,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0007457699999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 64,
+            "total_segments": 67,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3805
+          }
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 17888,
+            "cache_write": 43,
+            "output": 113,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00069804,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 67,
+            "total_segments": 70,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 6013
+          }
+        },
+        {
+          "tokens": {
+            "input": 91,
+            "cached_read": 17996,
+            "cache_write": 91,
+            "output": 162,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00078888,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 70,
+            "total_segments": 73,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5013
+          }
+        },
+        {
+          "tokens": {
+            "input": 119,
+            "cached_read": 18212,
+            "cache_write": 119,
+            "output": 175,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00082776,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 73,
+            "total_segments": 76,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4944
+          }
+        }
+      ],
+      "tool_calls": 31,
+      "tool_errors": 0,
+      "tools_by_name": {
+        "bash": 30,
+        "fs_write": 1
+      },
+      "calls_without_tool": 1,
+      "approvals_asked": 0,
+      "compactions": 1,
+      "transport_retries": 0,
+      "rebases": 0,
+      "cache_hit_ratio": 0.8596522425695212,
+      "calls_by_kind": {
+        "compaction": {
+          "calls": 1,
+          "output_tokens": 506
+        },
+        "step": {
+          "calls": 21,
+          "output_tokens": 3329
+        }
+      },
+      "class": "long",
+      "check_exit_code": 0,
+      "check_output_tail": "n(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-4Lpnmm/ws/test_zz_shape.py:38: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-4Lpnmm/ws/queries.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-4Lpnmm/ws/test_zz_shape.py:38: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-4Lpnmm/ws/records.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-4Lpnmm/ws/test_zz_shape.py:38: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-4Lpnmm/ws/reports.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-4Lpnmm/ws/test_zz_shape.py:38: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-4Lpnmm/ws/stock.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-4Lpnmm/ws/test_zz_shape.py:38: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-4Lpnmm/ws/validate.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n----------------------------------------------------------------------\nRan 381 tests in 0.012s\n\nOK\n",
+      "settings": {
+        "arm": "b",
+        "label": "b",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 32000,
+        "budget_tokens": 32000,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": 30000,
+        "compaction_pct": 80,
+        "system_text_chars": 315,
+        "temperature": 0.0
+      },
+      "damage": null
+    },
+    {
+      "task": "long-api-migration",
+      "arm": "b",
+      "label": "b",
+      "budget_pct": null,
+      "repeat": 1,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 8,
+      "tokens": {
+        "input": 12255,
+        "cached_read": 30013,
+        "cache_write": 12255,
+        "output": 1969,
+        "reasoning": 0
+      },
+      "billed_usd": 0.010616190000000001,
+      "wall_ms": 59711,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 11,
+            "cached_read": 539,
+            "cache_write": 11,
+            "output": 59,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00009357,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 0,
+            "total_segments": 10,
+            "appended_only": true,
+            "breakpoints": []
+          }
+        },
+        {
+          "tokens": {
+            "input": 1306,
+            "cached_read": 485,
+            "cache_write": 1306,
+            "output": 49,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0008569500000000001,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 10,
+            "total_segments": 19,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3510
+          }
+        },
+        {
+          "tokens": {
+            "input": 3054,
+            "cached_read": 1832,
+            "cache_write": 3054,
+            "output": 1589,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0037941599999999995,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 19,
+            "total_segments": 24,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 7173
+          }
+        },
+        {
+          "tokens": {
+            "input": 1163,
+            "cached_read": 5442,
+            "cache_write": 1163,
+            "output": 74,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0009498599999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 24,
+            "total_segments": 55,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 28148
+          }
+        },
+        {
+          "tokens": {
+            "input": 6109,
+            "cached_read": 593,
+            "cache_write": 6109,
+            "output": 39,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00372999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 55,
+            "total_segments": 61,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4110
+          }
+        },
+        {
+          "tokens": {
+            "input": 290,
+            "cached_read": 6735,
+            "cache_write": 290,
+            "output": 42,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00042644999999999993,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 61,
+            "total_segments": 64,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4845
+          }
+        },
+        {
+          "tokens": {
+            "input": 271,
+            "cached_read": 7059,
+            "cache_write": 271,
+            "output": 39,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00042116999999999995,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 64,
+            "total_segments": 67,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2827
+          }
+        },
+        {
+          "tokens": {
+            "input": 51,
+            "cached_read": 7328,
+            "cache_write": 51,
+            "output": 78,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00034404,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 67,
+            "total_segments": 70,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4607
+          }
+        }
+      ],
+      "tool_calls": 24,
+      "tool_errors": 0,
+      "tools_by_name": {
+        "bash": 7,
+        "fs_read": 3,
+        "fs_write": 14
+      },
+      "calls_without_tool": 1,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "transport_retries": 0,
+      "rebases": 0,
+      "cache_hit_ratio": 0.710064351282294,
+      "calls_by_kind": {
+        "step": {
+          "calls": 8,
+          "output_tokens": 1969
+        }
+      },
+      "class": "long",
+      "check_exit_code": 0,
+      "check_output_tail": "----------------------------------------------------------------------\nRan 30 tests in 0.001s\n\nOK\n",
+      "settings": {
+        "arm": "b",
+        "label": "b",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 32000,
+        "budget_tokens": 32000,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": 30000,
+        "compaction_pct": 80,
+        "system_text_chars": 315,
+        "temperature": 0.0
+      },
+      "damage": null
+    },
+    {
+      "task": "long-investigate-logs",
+      "arm": "b",
+      "label": "b",
+      "budget_pct": null,
+      "repeat": 1,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 14,
+      "tokens": {
+        "input": 5383,
+        "cached_read": 40471,
+        "cache_write": 5383,
+        "output": 2327,
+        "reasoning": 0
+      },
+      "billed_usd": 0.007236329999999999,
+      "wall_ms": 79591,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 20,
+            "cached_read": 539,
+            "cache_write": 20,
+            "output": 39,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00007497,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 0,
+            "total_segments": 10,
+            "appended_only": true,
+            "breakpoints": []
+          }
+        },
+        {
+          "tokens": {
+            "input": 384,
+            "cached_read": 485,
+            "cache_write": 384,
+            "output": 37,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00028934999999999996,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 10,
+            "total_segments": 15,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2496
+          }
+        },
+        {
+          "tokens": {
+            "input": 687,
+            "cached_read": 863,
+            "cache_write": 687,
+            "output": 50,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00049809,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3338
+          }
+        },
+        {
+          "tokens": {
+            "input": 376,
+            "cached_read": 1563,
+            "cache_write": 376,
+            "output": 308,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0006420899999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 20,
+            "total_segments": 24,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 9061
+          }
+        },
+        {
+          "tokens": {
+            "input": 107,
+            "cached_read": 2210,
+            "cache_write": 107,
+            "output": 184,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00035130000000000003,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 24,
+            "total_segments": 27,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 6692
+          }
+        },
+        {
+          "tokens": {
+            "input": 2250,
+            "cached_read": 593,
+            "cache_write": 2250,
+            "output": 145,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00154179,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 27,
+            "total_segments": 30,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 6108
+          }
+        },
+        {
+          "tokens": {
+            "input": 101,
+            "cached_read": 2964,
+            "cache_write": 101,
+            "output": 150,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00032952,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 30,
+            "total_segments": 33,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 6480
+          }
+        },
+        {
+          "tokens": {
+            "input": 192,
+            "cached_read": 3179,
+            "cache_write": 192,
+            "output": 91,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00031977,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 33,
+            "total_segments": 36,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4297
+          }
+        },
+        {
+          "tokens": {
+            "input": 90,
+            "cached_read": 3449,
+            "cache_write": 90,
+            "output": 891,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00122667,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 36,
+            "total_segments": 39,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5258
+          }
+        },
+        {
+          "tokens": {
+            "input": 453,
+            "cached_read": 4203,
+            "cache_write": 453,
+            "output": 123,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00054549,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 39,
+            "total_segments": 45,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 16276
+          }
+        },
+        {
+          "tokens": {
+            "input": 344,
+            "cached_read": 4742,
+            "cache_write": 344,
+            "output": 107,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00047705999999999996,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 45,
+            "total_segments": 48,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5213
+          }
+        },
+        {
+          "tokens": {
+            "input": 82,
+            "cached_read": 5119,
+            "cache_write": 82,
+            "output": 35,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00024477,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 48,
+            "total_segments": 51,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3104
+          }
+        },
+        {
+          "tokens": {
+            "input": 105,
+            "cached_read": 5227,
+            "cache_write": 105,
+            "output": 24,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00024860999999999997,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 51,
+            "total_segments": 53,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3437
+          }
+        },
+        {
+          "tokens": {
+            "input": 192,
+            "cached_read": 5335,
+            "cache_write": 192,
+            "output": 143,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00044685,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 53,
+            "total_segments": 55,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3538
+          }
+        }
+      ],
+      "tool_calls": 16,
+      "tool_errors": 1,
+      "tools_by_name": {
+        "bash": 10,
+        "fs_edit_hashline": 1,
+        "fs_read": 4,
+        "fs_write": 1
+      },
+      "calls_without_tool": 1,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "transport_retries": 0,
+      "rebases": 0,
+      "cache_hit_ratio": 0.882605661447202,
+      "calls_by_kind": {
+        "step": {
+          "calls": 14,
+          "output_tokens": 2327
+        }
+      },
+      "class": "long",
+      "check_exit_code": 0,
+      "check_output_tail": "or x in json.load(open(os.path.join(HERE, \"expected_anomalies.json\")))}\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-M12Z0w/ws/test_hidden.py:43: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-M12Z0w/ws/anomalies.txt' mode='r' encoding='UTF-8'>\n  text = open(os.path.join(HERE, \"anomalies.txt\")).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-M12Z0w/ws/test_hidden.py:35: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-M12Z0w/ws/expected_summary.json' mode='r' encoding='UTF-8'>\n  expected = json.load(open(os.path.join(HERE, \"expected_summary.json\")))\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n----------------------------------------------------------------------\nRan 8 tests in 0.016s\n\nOK\nregion-01.log count=512 p50=81.0 p95=394.0 errors=24\nregion-02.log count=538 p50=80.0 p95=386.0 errors=22\nregion-03.log count=560 p50=81.0 p95=506.0 errors=36\nregion-04.log count=497 p50=74.0 p95=354.0 errors=24\nregion-05.log count=545 p50=75.0 p95=318.0 errors=21\nregion-06.log count=518 p50=76.0 p95=455.0 errors=27\nregion-07.log count=580 p50=76.0 p95=353.0 errors=25\nregion-08.log count=503 p50=78.0 p95=522.0 errors=34\nregion-09.log count=551 p50=77.0 p95=456.0 errors=33\nregion-10.log count=530 p50=72.0 p95=537.0 errors=37\nregion-11.log count=566 p50=75.0 p95=442.0 errors=30\nregion-12.log count=507 p50=82.0 p95=406.0 errors=26\n",
+      "settings": {
+        "arm": "b",
+        "label": "b",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 32000,
+        "budget_tokens": 32000,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": 30000,
+        "compaction_pct": 80,
+        "system_text_chars": 315,
+        "temperature": 0.0
+      },
+      "damage": null
+    },
+    {
+      "task": "long-noisy-test-loop",
+      "arm": "b",
+      "label": "b",
+      "budget_pct": null,
+      "repeat": 1,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 11,
+      "tokens": {
+        "input": 3940,
+        "cached_read": 29477,
+        "cache_write": 3940,
+        "output": 1369,
+        "reasoning": 0
+      },
+      "billed_usd": 0.004891110000000001,
+      "wall_ms": 40131,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 6,
+            "cached_read": 539,
+            "cache_write": 6,
+            "output": 33,
+            "reasoning": 0
+          },
+          "cost_usd": 0.000059369999999999996,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 0,
+            "total_segments": 10,
+            "appended_only": true,
+            "breakpoints": []
+          }
+        },
+        {
+          "tokens": {
+            "input": 470,
+            "cached_read": 539,
+            "cache_write": 470,
+            "output": 38,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00034376999999999997,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 10,
+            "total_segments": 15,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 1765
+          }
+        },
+        {
+          "tokens": {
+            "input": 836,
+            "cached_read": 1024,
+            "cache_write": 836,
+            "output": 277,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00086472,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 17,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2060
+          }
+        },
+        {
+          "tokens": {
+            "input": 47,
+            "cached_read": 2102,
+            "cache_write": 47,
+            "output": 297,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00044766,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 17,
+            "total_segments": 23,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 6609
+          }
+        },
+        {
+          "tokens": {
+            "input": 852,
+            "cached_read": 2156,
+            "cache_write": 852,
+            "output": 291,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00092508,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 23,
+            "total_segments": 37,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5656
+          }
+        },
+        {
+          "tokens": {
+            "input": 746,
+            "cached_read": 2964,
+            "cache_write": 746,
+            "output": 77,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0006289199999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 37,
+            "total_segments": 53,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 6041
+          }
+        },
+        {
+          "tokens": {
+            "input": 124,
+            "cached_read": 3772,
+            "cache_write": 124,
+            "output": 35,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00022956000000000002,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 53,
+            "total_segments": 55,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2665
+          }
+        },
+        {
+          "tokens": {
+            "input": 123,
+            "cached_read": 3880,
+            "cache_write": 123,
+            "output": 141,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00035940000000000006,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 55,
+            "total_segments": 58,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2573
+          }
+        },
+        {
+          "tokens": {
+            "input": 153,
+            "cached_read": 4041,
+            "cache_write": 153,
+            "output": 33,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00025263,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 58,
+            "total_segments": 64,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3316
+          }
+        },
+        {
+          "tokens": {
+            "input": 89,
+            "cached_read": 4203,
+            "cache_write": 89,
+            "output": 35,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00022149,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 64,
+            "total_segments": 66,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2214
+          }
+        },
+        {
+          "tokens": {
+            "input": 494,
+            "cached_read": 4257,
+            "cache_write": 494,
+            "output": 112,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00055851,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 66,
+            "total_segments": 72,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3810
+          }
+        }
+      ],
+      "tool_calls": 21,
+      "tool_errors": 7,
+      "tools_by_name": {
+        "bash": 7,
+        "fs_edit_hashline": 14
+      },
+      "calls_without_tool": 1,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "transport_retries": 0,
+      "rebases": 0,
+      "cache_hit_ratio": 0.8820959391926265,
+      "calls_by_kind": {
+        "step": {
+          "calls": 11,
+          "output_tokens": 1369
+        }
+      },
+      "class": "long",
+      "check_exit_code": 0,
+      "check_output_tail": "",
+      "settings": {
+        "arm": "b",
+        "label": "b",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 32000,
+        "budget_tokens": 32000,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": 30000,
+        "compaction_pct": 80,
+        "system_text_chars": 315,
+        "temperature": 0.0
+      },
+      "damage": null
+    },
+    {
+      "task": "long-reread-refactor",
+      "arm": "b",
+      "label": "b",
+      "budget_pct": null,
+      "repeat": 1,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 25,
+      "tokens": {
+        "input": 19369,
+        "cached_read": 293761,
+        "cache_write": 19369,
+        "output": 3561,
+        "reasoning": 0
+      },
+      "billed_usd": 0.024707430000000006,
+      "wall_ms": 148162,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 17,
+            "cached_read": 593,
+            "cache_write": 17,
+            "output": 46,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00008319,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 0,
+            "total_segments": 10,
+            "appended_only": true,
+            "breakpoints": []
+          }
+        },
+        {
+          "tokens": {
+            "input": 485,
+            "cached_read": 593,
+            "cache_write": 485,
+            "output": 38,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00035439000000000005,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 10,
+            "total_segments": 15,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2399
+          }
+        },
+        {
+          "tokens": {
+            "input": 3116,
+            "cached_read": 1078,
+            "cache_write": 3116,
+            "output": 39,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00194874,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3530
+          }
+        },
+        {
+          "tokens": {
+            "input": 4874,
+            "cached_read": 4203,
+            "cache_write": 4874,
+            "output": 46,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00310569,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 20,
+            "total_segments": 24,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3804
+          }
+        },
+        {
+          "tokens": {
+            "input": 3125,
+            "cached_read": 9106,
+            "cache_write": 3125,
+            "output": 78,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00224178,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 24,
+            "total_segments": 28,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4095
+          }
+        },
+        {
+          "tokens": {
+            "input": 1160,
+            "cached_read": 12285,
+            "cache_write": 1160,
+            "output": 1170,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00246855,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 28,
+            "total_segments": 33,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4498
+          }
+        },
+        {
+          "tokens": {
+            "input": 129,
+            "cached_read": 14494,
+            "cache_write": 129,
+            "output": 141,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00068142,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 33,
+            "total_segments": 37,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 20586
+          }
+        },
+        {
+          "tokens": {
+            "input": 78,
+            "cached_read": 14710,
+            "cache_write": 78,
+            "output": 54,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0005528999999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 37,
+            "total_segments": 40,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 6173
+          }
+        },
+        {
+          "tokens": {
+            "input": 1040,
+            "cached_read": 14817,
+            "cache_write": 1040,
+            "output": 304,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00143331,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 40,
+            "total_segments": 43,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4579
+          }
+        },
+        {
+          "tokens": {
+            "input": 59,
+            "cached_read": 16110,
+            "cache_write": 59,
+            "output": 56,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0005859,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 43,
+            "total_segments": 46,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 10256
+          }
+        },
+        {
+          "tokens": {
+            "input": 627,
+            "cached_read": 16218,
+            "cache_write": 627,
+            "output": 206,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00110994,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 46,
+            "total_segments": 49,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4052
+          }
+        },
+        {
+          "tokens": {
+            "input": 155,
+            "cached_read": 17026,
+            "cache_write": 155,
+            "output": 81,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0007009799999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 49,
+            "total_segments": 52,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 8010
+          }
+        },
+        {
+          "tokens": {
+            "input": 331,
+            "cached_read": 17242,
+            "cache_write": 331,
+            "output": 72,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0008022600000000001,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 52,
+            "total_segments": 57,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5255
+          }
+        },
+        {
+          "tokens": {
+            "input": 151,
+            "cached_read": 17619,
+            "cache_write": 151,
+            "output": 47,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0006755699999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 57,
+            "total_segments": 60,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3357
+          }
+        },
+        {
+          "tokens": {
+            "input": 60,
+            "cached_read": 17781,
+            "cache_write": 60,
+            "output": 178,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00078303,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 60,
+            "total_segments": 62,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4073
+          }
+        },
+        {
+          "tokens": {
+            "input": 102,
+            "cached_read": 17996,
+            "cache_write": 102,
+            "output": 100,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00072108,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 62,
+            "total_segments": 67,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5983
+          }
+        },
+        {
+          "tokens": {
+            "input": 98,
+            "cached_read": 18158,
+            "cache_write": 98,
+            "output": 105,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0007295400000000001,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 67,
+            "total_segments": 72,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 6124
+          }
+        },
+        {
+          "tokens": {
+            "input": 702,
+            "cached_read": 18319,
+            "cache_write": 702,
+            "output": 70,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00105477,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 72,
+            "total_segments": 75,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 7160
+          }
+        },
+        {
+          "tokens": {
+            "input": 228,
+            "cached_read": 19074,
+            "cache_write": 228,
+            "output": 64,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00078582,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 75,
+            "total_segments": 80,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5710
+          }
+        },
+        {
+          "tokens": {
+            "input": 630,
+            "cached_read": 19343,
+            "cache_write": 630,
+            "output": 52,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0010206899999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 80,
+            "total_segments": 83,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 6227
+          }
+        },
+        {
+          "tokens": {
+            "input": 224,
+            "cached_read": 19990,
+            "cache_write": 224,
+            "output": 354,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0011589,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 83,
+            "total_segments": 87,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5112
+          }
+        },
+        {
+          "tokens": {
+            "input": 1265,
+            "cached_read": 593,
+            "cache_write": 1265,
+            "output": 35,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00081879,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 11712
+          }
+        },
+        {
+          "tokens": {
+            "input": 99,
+            "cached_read": 1886,
+            "cache_write": 99,
+            "output": 62,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00019038,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 19,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4367
+          }
+        },
+        {
+          "tokens": {
+            "input": 539,
+            "cached_read": 1994,
+            "cache_write": 539,
+            "output": 48,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00044081999999999997,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 19,
+            "total_segments": 22,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2586
+          }
+        },
+        {
+          "tokens": {
+            "input": 75,
+            "cached_read": 2533,
+            "cache_write": 75,
+            "output": 115,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00025898999999999996,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 22,
+            "total_segments": 25,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3326
+          }
+        }
+      ],
+      "tool_calls": 32,
+      "tool_errors": 1,
+      "tools_by_name": {
+        "bash": 31,
+        "fs_write": 1
+      },
+      "calls_without_tool": 1,
+      "approvals_asked": 0,
+      "compactions": 1,
+      "transport_retries": 0,
+      "rebases": 0,
+      "cache_hit_ratio": 0.9381439018937822,
+      "calls_by_kind": {
+        "compaction": {
+          "calls": 1,
+          "output_tokens": 354
+        },
+        "step": {
+          "calls": 24,
+          "output_tokens": 3207
+        }
+      },
+      "class": "long",
+      "check_exit_code": 0,
+      "check_output_tail": "n(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-Np8rVF/ws/test_zz_shape.py:38: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-Np8rVF/ws/queries.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-Np8rVF/ws/test_zz_shape.py:38: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-Np8rVF/ws/records.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-Np8rVF/ws/test_zz_shape.py:38: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-Np8rVF/ws/reports.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-Np8rVF/ws/test_zz_shape.py:38: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-Np8rVF/ws/stock.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-Np8rVF/ws/test_zz_shape.py:38: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-Np8rVF/ws/validate.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n----------------------------------------------------------------------\nRan 381 tests in 0.011s\n\nOK\n",
+      "settings": {
+        "arm": "b",
+        "label": "b",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 32000,
+        "budget_tokens": 32000,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": 30000,
+        "compaction_pct": 80,
+        "system_text_chars": 315,
+        "temperature": 0.0
+      },
+      "damage": null
+    },
+    {
+      "task": "long-api-migration",
+      "arm": "b",
+      "label": "b",
+      "budget_pct": null,
+      "repeat": 2,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 8,
+      "tokens": {
+        "input": 5689,
+        "cached_read": 31146,
+        "cache_write": 5689,
+        "output": 2576,
+        "reasoning": 0
+      },
+      "billed_usd": 0.0074389799999999996,
+      "wall_ms": 67290,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 11,
+            "cached_read": 539,
+            "cache_write": 11,
+            "output": 34,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00006356999999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 0,
+            "total_segments": 10,
+            "appended_only": true,
+            "breakpoints": []
+          }
+        },
+        {
+          "tokens": {
+            "input": 603,
+            "cached_read": 539,
+            "cache_write": 603,
+            "output": 43,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00042957,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 10,
+            "total_segments": 15,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3303
+          }
+        },
+        {
+          "tokens": {
+            "input": 1244,
+            "cached_read": 1132,
+            "cache_write": 1244,
+            "output": 29,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00081516,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 19,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3074
+          }
+        },
+        {
+          "tokens": {
+            "input": 2239,
+            "cached_read": 2371,
+            "cache_write": 2239,
+            "output": 2120,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00395853,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 19,
+            "total_segments": 22,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2553
+          }
+        },
+        {
+          "tokens": {
+            "input": 1150,
+            "cached_read": 5712,
+            "cache_write": 1150,
+            "output": 57,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00092976,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 22,
+            "total_segments": 54,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 38395
+          }
+        },
+        {
+          "tokens": {
+            "input": 98,
+            "cached_read": 6843,
+            "cache_write": 98,
+            "output": 64,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00034089000000000005,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 54,
+            "total_segments": 58,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 6381
+          }
+        },
+        {
+          "tokens": {
+            "input": 137,
+            "cached_read": 6951,
+            "cache_write": 137,
+            "output": 71,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00037593,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 58,
+            "total_segments": 62,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3665
+          }
+        },
+        {
+          "tokens": {
+            "input": 207,
+            "cached_read": 7059,
+            "cache_write": 207,
+            "output": 158,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0005255699999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 62,
+            "total_segments": 68,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3273
+          }
+        }
+      ],
+      "tool_calls": 22,
+      "tool_errors": 0,
+      "tools_by_name": {
+        "bash": 8,
+        "fs_write": 14
+      },
+      "calls_without_tool": 1,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "transport_retries": 0,
+      "rebases": 0,
+      "cache_hit_ratio": 0.8455544997963893,
+      "calls_by_kind": {
+        "step": {
+          "calls": 8,
+          "output_tokens": 2576
+        }
+      },
+      "class": "long",
+      "check_exit_code": 0,
+      "check_output_tail": "----------------------------------------------------------------------\nRan 30 tests in 0.001s\n\nOK\n",
+      "settings": {
+        "arm": "b",
+        "label": "b",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 32000,
+        "budget_tokens": 32000,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": 30000,
+        "compaction_pct": 80,
+        "system_text_chars": 315,
+        "temperature": 0.0
+      },
+      "damage": null
+    },
+    {
+      "task": "long-investigate-logs",
+      "arm": "b",
+      "label": "b",
+      "budget_pct": null,
+      "repeat": 2,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 15,
+      "tokens": {
+        "input": 7439,
+        "cached_read": 40147,
+        "cache_write": 7439,
+        "output": 1739,
+        "reasoning": 0
+      },
+      "billed_usd": 0.007754609999999999,
+      "wall_ms": 66489,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 20,
+            "cached_read": 539,
+            "cache_write": 20,
+            "output": 39,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00007497,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 0,
+            "total_segments": 10,
+            "appended_only": true,
+            "breakpoints": []
+          }
+        },
+        {
+          "tokens": {
+            "input": 330,
+            "cached_read": 539,
+            "cache_write": 330,
+            "output": 50,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00027417,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 10,
+            "total_segments": 15,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3004
+          }
+        },
+        {
+          "tokens": {
+            "input": 794,
+            "cached_read": 916,
+            "cache_write": 794,
+            "output": 32,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0005422799999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 22,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4816
+          }
+        },
+        {
+          "tokens": {
+            "input": 381,
+            "cached_read": 1725,
+            "cache_write": 381,
+            "output": 254,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00058515,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 22,
+            "total_segments": 25,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 1956
+          }
+        },
+        {
+          "tokens": {
+            "input": 59,
+            "cached_read": 2317,
+            "cache_write": 59,
+            "output": 180,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00032091,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 25,
+            "total_segments": 28,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 6522
+          }
+        },
+        {
+          "tokens": {
+            "input": 193,
+            "cached_read": 2533,
+            "cache_write": 193,
+            "output": 132,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00035019,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 28,
+            "total_segments": 31,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5675
+          }
+        },
+        {
+          "tokens": {
+            "input": 372,
+            "cached_read": 2856,
+            "cache_write": 372,
+            "output": 264,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00062568,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 31,
+            "total_segments": 34,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4462
+          }
+        },
+        {
+          "tokens": {
+            "input": 54,
+            "cached_read": 3449,
+            "cache_write": 54,
+            "output": 203,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00037946999999999997,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 34,
+            "total_segments": 37,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 7731
+          }
+        },
+        {
+          "tokens": {
+            "input": 376,
+            "cached_read": 3503,
+            "cache_write": 376,
+            "output": 39,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00037748999999999997,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 37,
+            "total_segments": 40,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4803
+          }
+        },
+        {
+          "tokens": {
+            "input": 240,
+            "cached_read": 3880,
+            "cache_write": 240,
+            "output": 37,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0003048,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 40,
+            "total_segments": 42,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2485
+          }
+        },
+        {
+          "tokens": {
+            "input": 22,
+            "cached_read": 4149,
+            "cache_write": 22,
+            "output": 130,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00029367,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 42,
+            "total_segments": 44,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3057
+          }
+        },
+        {
+          "tokens": {
+            "input": 128,
+            "cached_read": 4257,
+            "cache_write": 128,
+            "output": 79,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00029931,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 44,
+            "total_segments": 47,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3859
+          }
+        },
+        {
+          "tokens": {
+            "input": 107,
+            "cached_read": 4365,
+            "cache_write": 107,
+            "output": 81,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00029235000000000003,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 47,
+            "total_segments": 50,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3945
+          }
+        },
+        {
+          "tokens": {
+            "input": 90,
+            "cached_read": 4526,
+            "cache_write": 90,
+            "output": 32,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00022817999999999997,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 50,
+            "total_segments": 52,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4226
+          }
+        },
+        {
+          "tokens": {
+            "input": 4273,
+            "cached_read": 593,
+            "cache_write": 4273,
+            "output": 187,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00280599,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 52,
+            "total_segments": 54,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4025
+          }
+        }
+      ],
+      "tool_calls": 17,
+      "tool_errors": 1,
+      "tools_by_name": {
+        "bash": 11,
+        "fs_edit_hashline": 1,
+        "fs_read": 4,
+        "fs_write": 1
+      },
+      "calls_without_tool": 1,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "transport_retries": 0,
+      "rebases": 0,
+      "cache_hit_ratio": 0.8436725087210524,
+      "calls_by_kind": {
+        "step": {
+          "calls": 15,
+          "output_tokens": 1739
+        }
+      },
+      "class": "long",
+      "check_exit_code": 0,
+      "check_output_tail": "or x in json.load(open(os.path.join(HERE, \"expected_anomalies.json\")))}\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-2G1jBh/ws/test_hidden.py:43: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-2G1jBh/ws/anomalies.txt' mode='r' encoding='UTF-8'>\n  text = open(os.path.join(HERE, \"anomalies.txt\")).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-2G1jBh/ws/test_hidden.py:35: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-2G1jBh/ws/expected_summary.json' mode='r' encoding='UTF-8'>\n  expected = json.load(open(os.path.join(HERE, \"expected_summary.json\")))\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n----------------------------------------------------------------------\nRan 8 tests in 0.020s\n\nOK\nregion-01.log count=512 p50=81.0 p95=394.0 errors=24\nregion-02.log count=538 p50=80.0 p95=386.0 errors=22\nregion-03.log count=560 p50=81.0 p95=506.0 errors=36\nregion-04.log count=497 p50=74.0 p95=354.0 errors=24\nregion-05.log count=545 p50=75.0 p95=318.0 errors=21\nregion-06.log count=518 p50=76.0 p95=455.0 errors=27\nregion-07.log count=580 p50=76.0 p95=353.0 errors=25\nregion-08.log count=503 p50=78.0 p95=522.0 errors=34\nregion-09.log count=551 p50=77.0 p95=456.0 errors=33\nregion-10.log count=530 p50=72.0 p95=537.0 errors=37\nregion-11.log count=566 p50=75.0 p95=442.0 errors=30\nregion-12.log count=507 p50=82.0 p95=406.0 errors=26\n",
+      "settings": {
+        "arm": "b",
+        "label": "b",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 32000,
+        "budget_tokens": 32000,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": 30000,
+        "compaction_pct": 80,
+        "system_text_chars": 315,
+        "temperature": 0.0
+      },
+      "damage": null
+    },
+    {
+      "task": "long-noisy-test-loop",
+      "arm": "b",
+      "label": "b",
+      "budget_pct": null,
+      "repeat": 2,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 5,
+      "tokens": {
+        "input": 1995,
+        "cached_read": 6952,
+        "cache_write": 1995,
+        "output": 773,
+        "reasoning": 0
+      },
+      "billed_usd": 0.0023331599999999995,
+      "wall_ms": 30626,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 6,
+            "cached_read": 539,
+            "cache_write": 6,
+            "output": 33,
+            "reasoning": 0
+          },
+          "cost_usd": 0.000059369999999999996,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 0,
+            "total_segments": 10,
+            "appended_only": true,
+            "breakpoints": []
+          }
+        },
+        {
+          "tokens": {
+            "input": 470,
+            "cached_read": 539,
+            "cache_write": 470,
+            "output": 38,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00034376999999999997,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 10,
+            "total_segments": 15,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4071
+          }
+        },
+        {
+          "tokens": {
+            "input": 836,
+            "cached_read": 1024,
+            "cache_write": 836,
+            "output": 570,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00121632,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 17,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 1916
+          }
+        },
+        {
+          "tokens": {
+            "input": 629,
+            "cached_read": 2102,
+            "cache_write": 629,
+            "output": 33,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00048006,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 17,
+            "total_segments": 22,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 11360
+          }
+        },
+        {
+          "tokens": {
+            "input": 54,
+            "cached_read": 2748,
+            "cache_write": 54,
+            "output": 99,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00023364,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 22,
+            "total_segments": 25,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5619
+          }
+        }
+      ],
+      "tool_calls": 5,
+      "tool_errors": 0,
+      "tools_by_name": {
+        "bash": 5
+      },
+      "calls_without_tool": 1,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "transport_retries": 0,
+      "rebases": 0,
+      "cache_hit_ratio": 0.7770202302447747,
+      "calls_by_kind": {
+        "step": {
+          "calls": 5,
+          "output_tokens": 773
+        }
+      },
+      "class": "long",
+      "check_exit_code": 0,
+      "check_output_tail": "",
+      "settings": {
+        "arm": "b",
+        "label": "b",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 32000,
+        "budget_tokens": 32000,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": 30000,
+        "compaction_pct": 80,
+        "system_text_chars": 315,
+        "temperature": 0.0
+      },
+      "damage": null
+    },
+    {
+      "task": "long-reread-refactor",
+      "arm": "b",
+      "label": "b",
+      "budget_pct": null,
+      "repeat": 2,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 24,
+      "tokens": {
+        "input": 37203,
+        "cached_read": 262295,
+        "cache_write": 37203,
+        "output": 3617,
+        "reasoning": 0
+      },
+      "billed_usd": 0.03453105,
+      "wall_ms": 176096,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 17,
+            "cached_read": 593,
+            "cache_write": 17,
+            "output": 46,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00008319,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 0,
+            "total_segments": 10,
+            "appended_only": true,
+            "breakpoints": []
+          }
+        },
+        {
+          "tokens": {
+            "input": 377,
+            "cached_read": 701,
+            "cache_write": 377,
+            "output": 43,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00029883,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 10,
+            "total_segments": 15,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4097
+          }
+        },
+        {
+          "tokens": {
+            "input": 5399,
+            "cached_read": 1078,
+            "cache_write": 5399,
+            "output": 49,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00333054,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4112
+          }
+        },
+        {
+          "tokens": {
+            "input": 4749,
+            "cached_read": 6520,
+            "cache_write": 4749,
+            "output": 73,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0031326,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 20,
+            "total_segments": 24,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4586
+          }
+        },
+        {
+          "tokens": {
+            "input": 871,
+            "cached_read": 11315,
+            "cache_write": 871,
+            "output": 427,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0013744500000000002,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 24,
+            "total_segments": 29,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 7071
+          }
+        },
+        {
+          "tokens": {
+            "input": 331,
+            "cached_read": 12608,
+            "cache_write": 331,
+            "output": 770,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0015008399999999998,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 29,
+            "total_segments": 34,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 10267
+          }
+        },
+        {
+          "tokens": {
+            "input": 573,
+            "cached_read": 13578,
+            "cache_write": 573,
+            "output": 124,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00089994,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 34,
+            "total_segments": 42,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 19009
+          }
+        },
+        {
+          "tokens": {
+            "input": 168,
+            "cached_read": 14117,
+            "cache_write": 168,
+            "output": 325,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00091431,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 42,
+            "total_segments": 48,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 7663
+          }
+        },
+        {
+          "tokens": {
+            "input": 36,
+            "cached_read": 14602,
+            "cache_write": 36,
+            "output": 239,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00074646,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 48,
+            "total_segments": 51,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 12055
+          }
+        },
+        {
+          "tokens": {
+            "input": 33,
+            "cached_read": 14871,
+            "cache_write": 33,
+            "output": 55,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00053193,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 51,
+            "total_segments": 54,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 10582
+          }
+        },
+        {
+          "tokens": {
+            "input": 390,
+            "cached_read": 14925,
+            "cache_write": 390,
+            "output": 223,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0009493500000000001,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 54,
+            "total_segments": 57,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 7807
+          }
+        },
+        {
+          "tokens": {
+            "input": 81,
+            "cached_read": 15518,
+            "cache_write": 81,
+            "output": 63,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0005897400000000001,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 57,
+            "total_segments": 60,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 10493
+          }
+        },
+        {
+          "tokens": {
+            "input": 93,
+            "cached_read": 15625,
+            "cache_write": 93,
+            "output": 35,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00056655,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 60,
+            "total_segments": 63,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5901
+          }
+        },
+        {
+          "tokens": {
+            "input": 51,
+            "cached_read": 15733,
+            "cache_write": 51,
+            "output": 25,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00053259,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 63,
+            "total_segments": 65,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5388
+          }
+        },
+        {
+          "tokens": {
+            "input": 174,
+            "cached_read": 15733,
+            "cache_write": 174,
+            "output": 136,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0007395899999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 65,
+            "total_segments": 68,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4909
+          }
+        },
+        {
+          "tokens": {
+            "input": 993,
+            "cached_read": 16003,
+            "cache_write": 993,
+            "output": 48,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00113349,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 68,
+            "total_segments": 73,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 7228
+          }
+        },
+        {
+          "tokens": {
+            "input": 1044,
+            "cached_read": 17026,
+            "cache_write": 1044,
+            "output": 28,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0011707799999999997,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 73,
+            "total_segments": 76,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 6011
+          }
+        },
+        {
+          "tokens": {
+            "input": 774,
+            "cached_read": 18050,
+            "cache_write": 774,
+            "output": 43,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0010574999999999998,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 76,
+            "total_segments": 78,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 8069
+          }
+        },
+        {
+          "tokens": {
+            "input": 341,
+            "cached_read": 18858,
+            "cache_write": 341,
+            "output": 60,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00084234,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 78,
+            "total_segments": 81,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3843
+          }
+        },
+        {
+          "tokens": {
+            "input": 18822,
+            "cached_read": 701,
+            "cache_write": 18822,
+            "output": 229,
+            "reasoning": 0
+          },
+          "cost_usd": 0.011589029999999998,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 81,
+            "total_segments": 84,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 6302
+          }
+        },
+        {
+          "tokens": {
+            "input": 201,
+            "cached_read": 19720,
+            "cache_write": 201,
+            "output": 323,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0010998000000000002,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 84,
+            "total_segments": 88,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 10121
+          }
+        },
+        {
+          "tokens": {
+            "input": 1045,
+            "cached_read": 593,
+            "cache_write": 1045,
+            "output": 61,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00071799,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 9324
+          }
+        },
+        {
+          "tokens": {
+            "input": 467,
+            "cached_read": 1671,
+            "cache_write": 467,
+            "output": 32,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00036873,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 19,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4236
+          }
+        },
+        {
+          "tokens": {
+            "input": 173,
+            "cached_read": 2156,
+            "cache_write": 173,
+            "output": 160,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00036048,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 19,
+            "total_segments": 22,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2514
+          }
+        }
+      ],
+      "tool_calls": 29,
+      "tool_errors": 1,
+      "tools_by_name": {
+        "bash": 25,
+        "fs_edit_hashline": 2,
+        "fs_read": 1,
+        "fs_write": 1
+      },
+      "calls_without_tool": 1,
+      "approvals_asked": 0,
+      "compactions": 1,
+      "transport_retries": 0,
+      "rebases": 0,
+      "cache_hit_ratio": 0.8757821421178105,
+      "calls_by_kind": {
+        "compaction": {
+          "calls": 1,
+          "output_tokens": 323
+        },
+        "step": {
+          "calls": 23,
+          "output_tokens": 3294
+        }
+      },
+      "class": "long",
+      "check_exit_code": 0,
+      "check_output_tail": "n(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-eprbcD/ws/test_zz_shape.py:38: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-eprbcD/ws/queries.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-eprbcD/ws/test_zz_shape.py:38: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-eprbcD/ws/records.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-eprbcD/ws/test_zz_shape.py:38: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-eprbcD/ws/reports.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-eprbcD/ws/test_zz_shape.py:38: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-eprbcD/ws/stock.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-eprbcD/ws/test_zz_shape.py:38: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-eprbcD/ws/validate.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n----------------------------------------------------------------------\nRan 381 tests in 0.022s\n\nOK\n",
+      "settings": {
+        "arm": "b",
+        "label": "b",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 32000,
+        "budget_tokens": 32000,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": 30000,
+        "compaction_pct": 80,
+        "system_text_chars": 315,
+        "temperature": 0.0
+      },
+      "damage": null
+    }
+  ]
+}
