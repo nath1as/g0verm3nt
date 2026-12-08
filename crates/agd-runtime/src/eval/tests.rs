@@ -1334,6 +1334,8 @@ async fn read_twice_with(root: &Path, disable: &str) -> (usize, usize, usize, bo
     let t = read_twice();
     let mut o = options(root);
     o.a_disable = crate::tools::ToolAblation::parse(disable).unwrap();
+    // The legacy rules fold this 1.9 KB file; a budget-sized elision would send it whole.
+    o.a_elision = "legacy".parse().unwrap();
     let env = make_env(&o, Some(Arc::new(t.clone()) as Arc<dyn HttpTransport>)).unwrap();
     let a = runner::run_arm_a(&env, &[&ts[0]], 0, "a@100", 100, MemoryMode::Fresh, &Spend::new(100.0)).await.remove(0);
     assert_eq!(a.tools_by_name.get("fs_read"), Some(&2), "{} {:?}", a.detail, a.tools_by_name);
@@ -1409,7 +1411,7 @@ async fn a_disable_elision_passes_tool_results_whole_and_cuts_only_at_the_hard_c
     let json_of = |s: &str| { let j = serde_json::to_string(s).unwrap(); j[1..j.len() - 1].to_string() };
     // Default: the 200-line bash output is elided.
     let text = read_then_cat_with(root.path(), "", &out).await;
-    assert!(text.contains(" lines; full output archived in History]"), "{text}");
+    assert!(text.contains(" lines per call] ..."), "{text}");
     assert!(!text.contains(&json_of(&out)));
     // elision + plain: both outputs verbatim, no marker.
     let text = read_then_cat_with(root.path(), "elision,plain", &out).await;
@@ -1440,7 +1442,7 @@ async fn budget_elision_shows_results_whole_on_a_large_window_and_elides_above_t
     assert!(!text.contains("full output archived") && !text.contains("Result ·"), "{text}");
     // The legacy stubs on the same window.
     let text = read_then_cat_opts(root.path(), "fold", "legacy", Some(524_288), &out).await;
-    assert!(text.contains(" lines; full output archived in History]") && !text.contains(&json_of(&out)));
+    assert!(text.contains(" lines per call] ...") && !text.contains(&json_of(&out)));
     assert!(!text.contains("row 0150 of the long file"));
     // A 32000-token window: full_bytes is 8192. A 3 KB exit-0 log is verbatim ...
     let small: String = (1..=60).map(|i| format!("log {i:04} padding padding padding padding\n")).collect();
@@ -1451,7 +1453,7 @@ async fn budget_elision_shows_results_whole_on_a_large_window_and_elides_above_t
     let large: String = (1..=300).map(|i| format!("log line {i:04} with some padding text\n")).collect();
     assert!(large.len() > 8_192);
     let text = read_then_cat_opts(root.path(), "", "budget", Some(32_000), &large).await;
-    assert!(text.contains(" lines; full output archived in History]") && !text.contains(&json_of(&large)), "{text}");
+    assert!(text.contains(" lines per call] ...") && !text.contains(&json_of(&large)), "{text}");
     // `--a-disable elision` still passes everything whole, whatever the mode says.
     let text = read_then_cat_opts(root.path(), "elision", "legacy", Some(32_000), &out).await;
     assert!(text.contains(&json_of(&out)) && !text.contains("full output archived"));

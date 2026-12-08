@@ -308,9 +308,21 @@ pub struct RawToolOutput {
     /// previous run). `content` stays the full output for the stored history; redaction and
     /// deterministic elision apply to this text as they do to `content`.
     pub model_text: Option<String>,
+    /// The model explicitly asked for this content (`fs_read` with `force_full` or a line range,
+    /// `bash` with `full`): the budget/legacy elision leaves it whole up to the hard cap
+    /// ([`agd_core::elision::EXPLICIT_REQUEST_CAP_BYTES`]) and cuts above it with a marker that
+    /// says how to read the rest. Not stored in the exchange, so mid-turn compaction still
+    /// masks the step later. `ElisionMode::Off` ignores it.
+    pub explicit_request: bool,
 }
 
 impl RawToolOutput {
+    /// Mark the content as explicitly requested by the model (see [`Self::explicit_request`]).
+    pub fn with_explicit_request(mut self, explicit: bool) -> Self {
+        self.explicit_request = explicit;
+        self
+    }
+
     /// Send `text` to the model in place of `content` (which is still archived in full).
     pub fn with_model_text(mut self, text: impl Into<String>) -> Self {
         self.model_text = Some(text.into());
@@ -333,6 +345,7 @@ impl RawToolOutput {
             notices: Vec::new(),
             baseline_full: None,
             model_text: None,
+            explicit_request: false,
             changed_files: Vec::new(),
         }
     }
@@ -346,6 +359,7 @@ impl RawToolOutput {
             notices: Vec::new(),
             baseline_full: None,
             model_text: None,
+            explicit_request: false,
             changed_files: Vec::new(),
         }
     }
@@ -1730,12 +1744,16 @@ impl ToolDispatcher {
 
     /// The text for the model: the deterministic trimming of `model_text` when the tool gave
     /// one (a delta answer; the history keeps `redacted_full`), else of the full output.
-    fn elide_for_model(
+    pub(crate) fn elide_for_model(
         &self,
         name: &str,
         raw: &RawToolOutput,
         redacted_full: &str,
     ) -> (agd_core::elision::ElidedOutput, bool) {
+        if raw.explicit_request && !self.elision.off && raw.model_text.is_none() {
+            let cap = agd_core::elision::EXPLICIT_REQUEST_CAP_BYTES;
+            return (agd_core::elision::pass_requested_output(redacted_full, cap), false);
+        }
         let (mut output, delta) = match &raw.model_text {
             Some(text) => {
                 let sent = self.redactor.redact(text).text;
@@ -9269,5 +9287,84 @@ mod tests {
         assert_eq!(events, 0);
         assert!(report.rebased.is_none());
         assert!(!request_bodies(&transport).iter().any(compacted));
+    }
+
+    // ---- explicit requests pass through elision ---------------------------------------------
+
+    fn requested_dispatcher(elision: ElisionConfig) -> ToolDispatcher {
+        ToolDispatcher::new(
+            ToolRegistry::new(),
+            PolicyConfig::default_personal(),
+            SecretRedactor::new(&[]),
+            elision,
+        )
+    }
+
+    fn numbered_text(lines: usize, width: usize) -> String {
+        (1..=lines).map(|i| format!("{i:04} {}\n", "x".repeat(width - 6))).collect()
+    }
+
+    #[test]
+    fn explicit_requests_pass_whole_up_to_the_hard_cap_in_budget_and_legacy_modes() {
+        let text = numbered_text(150, 100); // 15 KB
+        for cfg in [ElisionConfig::budget(8_000, 30_000), ElisionConfig::default()] {
+            let d = requested_dispatcher(cfg);
+            let asked = RawToolOutput::ok(text.clone()).with_explicit_request(true);
+            let (out, delta) = d.elide_for_model("fs_read", &asked, &text);
+            assert!(!delta && !out.was_elided && out.content == text);
+            // The same text not asked for as a whole is elided (the exemption is what changes it).
+            let plain = RawToolOutput::ok(text.clone());
+            assert!(d.elide_for_model("fs_read", &plain, &text).0.was_elided);
+        }
+    }
+
+    #[test]
+    fn explicit_requests_above_the_hard_cap_are_cut_with_an_actionable_marker() {
+        let text = numbered_text(400, 100); // 40 KB
+        let d = requested_dispatcher(ElisionConfig::budget(8_000, 30_000));
+        let asked = RawToolOutput::ok(text.clone()).with_explicit_request(true);
+        let (out, _) = d.elide_for_model("bash", &asked, &text);
+        assert!(out.was_elided && out.content.len() <= agd_core::elision::EXPLICIT_REQUEST_CAP_BYTES);
+        assert!(out.content.starts_with("0001 "));
+        assert!(out.content.contains("fs_read start_line/end_line"), "{}", out.content);
+        assert!(out.content.contains("at most ~300 lines per call"), "{}", out.content);
+        assert!(out.content.contains(&format!("(lines {}-400)", 400 - out.omitted_lines + 1)));
+        assert!(!out.content.contains("archived in History"));
+    }
+
+    #[test]
+    fn off_mode_ignores_the_explicit_request_mark() {
+        let text = numbered_text(150, 100);
+        let d = requested_dispatcher(ElisionConfig::off(1_000));
+        let asked = RawToolOutput::ok(text.clone()).with_explicit_request(true);
+        let (out, _) = d.elide_for_model("fs_read", &asked, &text);
+        assert!(out.content.contains("[output cut at 1000 characters;"), "{}", out.content);
+    }
+
+    #[test]
+    fn mid_turn_compaction_still_masks_an_explicitly_requested_result() {
+        let text = numbered_text(150, 100);
+        let d = requested_dispatcher(ElisionConfig::budget(8_000, 30_000));
+        let asked = RawToolOutput::ok(text.clone()).with_explicit_request(true);
+        let (out, _) = d.elide_for_model("fs_read", &asked, &text);
+        let step = AssistantStep {
+            model: sonnet_model(),
+            blocks: vec![ContentBlock::ToolUse(ToolCall {
+                id: "r1".into(),
+                name: "fs_read".into(),
+                arguments: json!({ "path": "a.rs", "force_full": true }),
+                malformed: None,
+                repaired: false,
+            })],
+            tool_results: vec![ToolResult {
+                tool_call_id: "r1".into(),
+                content: out.content,
+                is_error: false,
+                taint: TaintLevel::LocalRepo,
+            }],
+            post_tool_notices: Vec::new(),
+        };
+        let masked = compact_steps_for_view(&[step], 1, &HashMap::new());
+        assert!(masked[0].tool_results[0].content.starts_with("[compacted mid-turn: fs_read path=a.rs, 15000 bytes"));
     }
 }

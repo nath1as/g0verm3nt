@@ -1049,6 +1049,15 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         let lines: Vec<&str> = content.lines().collect();
         let total_lines = lines.len();
 
+        // A long file read without a range folds, unless the whole file fits what the model may
+        // be sent whole (folding would only cost a second call).
+        let unranged = parsed.start_line.is_none() && parsed.end_line.is_none() && !parsed.force_full;
+        let would_fold = unranged
+            && self.folds_long_reads()
+            && total_lines > AUTO_FOLD_LINE_THRESHOLD
+            && !(self.elision.full_bytes > 0
+                && render_line_slice(&lines, 1, total_lines, parsed.hashlines.unwrap_or(self.default_hashlines)).len()
+                    <= self.elision.full_bytes);
         let (slice_label, range_bounds) = if total_lines == 0 {
             if let Some(start) = parsed.start_line
                 && start > 0
@@ -1085,7 +1094,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
 
             let slice = if parsed.start_line.is_some() || parsed.end_line.is_some() {
                 Some(format!("{start}..={end}"))
-            } else if !parsed.force_full && self.folds_long_reads() && total_lines > AUTO_FOLD_LINE_THRESHOLD {
+            } else if would_fold {
                 Some(format!(
                     "fold:1..={}/{}",
                     AUTO_FOLD_HEAD_LINES.min(total_lines),
@@ -1132,12 +1141,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         // What an ordinary harness would have received for this read: the requested lines in
         // full. Only when the answer given here is a residual stub or a folded view (telemetry
         // only; the model sees `rendered`).
-        let folded = range_bounds.is_some()
-            && parsed.start_line.is_none()
-            && parsed.end_line.is_none()
-            && !parsed.force_full
-            && self.folds_long_reads()
-            && total_lines > AUTO_FOLD_LINE_THRESHOLD;
+        let folded = range_bounds.is_some() && would_fold;
         let baseline_full = match range_bounds {
             Some((start, end)) if residual_hit || folded => {
                 Some(render_line_slice(&lines, start, end, use_hashlines))
@@ -1153,13 +1157,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         } else {
             let body = match range_bounds {
                 None => String::new(),
-                Some(_)
-                    if parsed.start_line.is_none()
-                        && parsed.end_line.is_none()
-                        && !parsed.force_full
-                        && self.folds_long_reads()
-                        && total_lines > AUTO_FOLD_LINE_THRESHOLD =>
-                {
+                Some(_) if would_fold => {
                     render_auto_fold(&relpath, &lines, use_hashlines)
                 }
                 Some((start, end)) => render_line_slice(&lines, start, end, use_hashlines),
@@ -1214,7 +1212,10 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         )?;
         self.record_content(&relpath, &observed.blake3_hex).await;
 
-        let mut out = RawToolOutput::ok(rendered).with_taint(TaintLevel::LocalRepo);
+        let explicit = parsed.force_full || parsed.start_line.is_some() || parsed.end_line.is_some();
+        let mut out = RawToolOutput::ok(rendered)
+            .with_taint(TaintLevel::LocalRepo)
+            .with_explicit_request(explicit);
         if let Some(full) = &baseline_full {
             out = out.with_baseline_full(full);
         }
@@ -2045,6 +2046,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             notices: Vec::new(),
             baseline_full: None,
             model_text: None,
+            explicit_request: parsed.full,
             changed_files: Vec::new(),
         };
         if let Some(delta) = delta {
@@ -2950,7 +2952,7 @@ enum ShellOutcome {
 fn fs_read_def() -> ToolDef {
     ToolDef {
         name: TOOL_FS_READ.into(),
-        description: "Read a UTF-8 file, optionally lines start_line..end_line (1-based). Large reads fold unless force_full.".into(),
+        description: "Read a UTF-8 file, optionally lines start_line..end_line (1-based). Long files fold; range/force_full returns whole.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -4823,6 +4825,74 @@ mod tests {
         assert!(slice.baseline_full.is_none());
     }
 
+    fn lined_file(lines: usize, width: usize) -> String {
+        (1..=lines).map(|i| format!("{i:04} {}\n", "y".repeat(width - 6))).collect()
+    }
+
+    fn requested_dispatcher(elision: ElisionConfig) -> ToolDispatcher {
+        ToolDispatcher::new(
+            crate::engine::ToolRegistry::new(),
+            PolicyConfig::default_personal(),
+            SecretRedactor::new(&[]),
+            elision,
+        )
+    }
+
+    async fn read_for_model(suite_cfg: ElisionConfig, body: &str, args: serde_json::Value) -> (RawToolOutput, String) {
+        let (_tmp, suite) = residual_suite(&[("f.txt", body)]);
+        let suite = suite.with_elision(suite_cfg.clone());
+        let raw = suite.execute(TOOL_FS_READ, args, &continuum_ctx()).await.unwrap();
+        let sent = requested_dispatcher(suite_cfg).elide_for_model(TOOL_FS_READ, &raw, &raw.content).0.content;
+        (raw, sent)
+    }
+
+    #[tokio::test]
+    async fn force_full_and_ranged_reads_arrive_whole_at_a_small_budget() {
+        let small = ElisionConfig::budget(8_000, 30_000);
+        let big = lined_file(150, 100); // 15 KB
+        let (raw, sent) = read_for_model(small.clone(), &big, json!({ "path": "f.txt", "hashlines": false, "force_full": true })).await;
+        assert!(raw.explicit_request && raw.content.len() > 14_000);
+        assert_eq!(sent, raw.content);
+        let mid = lined_file(120, 100); // 12 KB
+        let (raw, sent) = read_for_model(small, &mid, json!({ "path": "f.txt", "hashlines": false, "start_line": 1, "end_line": 120 })).await;
+        assert!(raw.explicit_request && raw.content.len() > 11_000);
+        assert_eq!(sent, raw.content);
+    }
+
+    #[tokio::test]
+    async fn an_unranged_read_is_not_an_explicit_request() {
+        let (raw, _) = read_for_model(ElisionConfig::default(), &lined_file(20, 40), json!({ "path": "f.txt" })).await;
+        assert!(!raw.explicit_request);
+    }
+
+    #[tokio::test]
+    async fn a_read_above_the_hard_cap_is_cut_and_says_how_to_read_the_rest() {
+        let huge = lined_file(400, 100); // 40 KB
+        let (_, sent) = read_for_model(
+            ElisionConfig::budget(8_000, 30_000),
+            &huge,
+            json!({ "path": "f.txt", "hashlines": false, "force_full": true }),
+        )
+        .await;
+        assert!(sent.len() <= 30_000, "{}", sent.len());
+        assert!(sent.contains("fs_read start_line/end_line") && sent.contains("lines per call"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn a_file_that_fits_the_elision_size_is_not_folded_and_a_larger_one_is() {
+        let body = lined_file(300, 34); // 10 KB, 300 lines
+        let args = json!({ "path": "f.txt", "hashlines": false });
+        let roomy = ElisionConfig { max_bytes: 16_000, full_bytes: 16_000, ..ElisionConfig::default() };
+        let (raw, _) = read_for_model(roomy, &body, args.clone()).await;
+        assert!(!raw.content.contains("[auto_fold_index") && raw.baseline_full.is_none());
+        assert_eq!(raw.content.lines().count(), 300);
+        let (raw, _) = read_for_model(ElisionConfig::budget(8_000, 30_000), &body, args.clone()).await;
+        assert!(raw.content.contains("[auto_fold_index"), "8 KiB does not hold 10 KB");
+        // The legacy config (full_bytes 0) folds as before.
+        let (raw, _) = read_for_model(ElisionConfig::default(), &body, args).await;
+        assert!(raw.content.contains("[auto_fold_index"));
+    }
+
     fn residual_suite(files: &[(&str, &str)]) -> (tempfile::TempDir, BuiltInToolSuite<InMemoryBackend>) {
         let tmp = tempfile::tempdir().unwrap();
         for (name, body) in files {
@@ -6515,6 +6585,30 @@ mod effector_tests {
         // Back in the first place, the first run is still the reference.
         let back = run_cmd(&suite, json!({"command": "  cargo test\n"})).await;
         assert!(back.model_text.is_some());
+    }
+
+    #[tokio::test]
+    async fn bash_full_true_is_an_explicit_request_and_passes_the_budget_elision() {
+        let log = log_lines(600, None, ""); // ~12.6 KB
+        assert!(log.len() > 9_000);
+        let (suite, _) = suite_running(vec![
+            exec_full(&log, "", 0, false, false, false),
+            exec_full(&log, "", 0, false, false, false),
+        ]);
+        let cfg = agd_core::elision::ElisionConfig::budget(8_000, 30_000);
+        let d = crate::engine::ToolDispatcher::new(
+            crate::engine::ToolRegistry::new(),
+            PolicyConfig::default_personal(),
+            agd_core::redact::SecretRedactor::new(&[]),
+            cfg,
+        );
+        let forced = run_cmd(&suite, json!({"command": "cargo test", "full": true})).await;
+        assert!(forced.explicit_request);
+        let (out, _) = d.elide_for_model(TOOL_BASH, &forced, &forced.content);
+        assert!(!out.was_elided && out.content == forced.content);
+        let plain = run_cmd(&suite, json!({"command": "cargo test --lib"})).await;
+        assert!(!plain.explicit_request);
+        assert!(d.elide_for_model(TOOL_BASH, &plain, &plain.content).0.was_elided);
     }
 
     #[tokio::test]

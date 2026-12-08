@@ -642,6 +642,7 @@ impl DesktopController {
             notices: Vec::new(),
             baseline_full: None,
             model_text: None,
+            explicit_request: false,
             changed_files: Vec::new(),
         })
     }

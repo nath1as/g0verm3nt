@@ -7,9 +7,12 @@
 
 use serde::{Deserialize, Serialize};
 
-const OMISSION_SUFFIX_TEMPLATE_HEAD: &str = "... [omitted ";
-const OMISSION_SUFFIX_TEMPLATE_TAIL: &str = " lines; full output archived in History] ...";
-const TRUNCATION_MARKER: &str = "\n... [truncated to byte cap; full output archived in History]";
+const TRUNCATION_MARKER: &str =
+    "\n... [truncated at the byte cap; get the rest with fs_read start_line/end_line or sed -n 'A,Bp' in narrower slices]";
+
+/// Largest result that passes whole when the model explicitly asked for it (`fs_read` with
+/// `force_full` or a line range, `bash` with `full`); the same as the harness-wide tool output cap.
+pub const EXPLICIT_REQUEST_CAP_BYTES: usize = 30_000;
 
 /// Configuration controlling proactive deterministic elision of tool outputs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +202,7 @@ pub fn elide_tool_output(raw: &str, exit_code: Option<i32>, cfg: &ElisionConfig)
         };
     }
 
+    let per_call = lines_per_call(if cfg.full_bytes > 0 { cfg.full_bytes } else { cfg.max_bytes }, original_bytes, original_lines);
     let nonzero_exit = matches!(exit_code, Some(code) if code != 0);
     let (eff_head, eff_tail) = if exit_code == Some(0) {
         let has_diag = lines.iter().any(|line| is_diagnostic_line(line, false));
@@ -252,13 +256,13 @@ pub fn elide_tool_output(raw: &str, exit_code: Option<i32>, cfg: &ElisionConfig)
         let mut cursor = head_end;
         for &diag_idx in &diag_indices {
             if diag_idx > cursor {
-                out_parts.push(format_omission_marker(diag_idx - cursor));
+                out_parts.push(format_omission_marker(cursor, diag_idx, per_call));
             }
             out_parts.push(format!("[line {}] {}", diag_idx + 1, lines[diag_idx]));
             cursor = diag_idx + 1;
         }
         if tail_start > cursor {
-            out_parts.push(format_omission_marker(tail_start - cursor));
+            out_parts.push(format_omission_marker(cursor, tail_start, per_call));
         }
     }
 
@@ -275,6 +279,7 @@ pub fn elide_tool_output(raw: &str, exit_code: Option<i32>, cfg: &ElisionConfig)
             &diag_indices,
             tail_start,
             effective_max_bytes,
+            per_call,
         );
         content = capped;
         omitted_lines = capped_omitted;
@@ -289,8 +294,59 @@ pub fn elide_tool_output(raw: &str, exit_code: Option<i32>, cfg: &ElisionConfig)
     }
 }
 
-fn format_omission_marker(count: usize) -> String {
-    format!("{OMISSION_SUFFIX_TEMPLATE_HEAD}{count}{OMISSION_SUFFIX_TEMPLATE_TAIL}")
+/// Marker for the 0-based line indices `from..to`: says which lines are missing and how to get
+/// them in one step (`per_call` is how many lines of this output fit in one result).
+fn format_omission_marker(from: usize, to: usize, per_call: usize) -> String {
+    format!(
+        "... [omitted {} lines (lines {}-{}); read them with fs_read start_line/end_line or sed -n '{},{}p', at most ~{per_call} lines per call] ...",
+        to - from,
+        from + 1,
+        to,
+        from + 1,
+        to
+    )
+}
+
+/// How many lines of an output with this average line size fit in `limit_bytes`.
+fn lines_per_call(limit_bytes: usize, total_bytes: usize, total_lines: usize) -> usize {
+    let avg = (total_bytes / total_lines.max(1)).max(1);
+    (limit_bytes / avg).max(1)
+}
+
+/// Pass `raw` whole when the model explicitly asked for it, up to `cap_bytes`. Longer output is
+/// cut at a line boundary with a marker that says which lines were cut and how to read them.
+pub fn pass_requested_output(raw: &str, cap_bytes: usize) -> ElidedOutput {
+    let original_bytes = raw.len();
+    let lines: Vec<&str> = raw.lines().collect();
+    let original_lines = lines.len();
+    if original_bytes <= cap_bytes {
+        return ElidedOutput { content: raw.to_string(), was_elided: false, original_bytes, original_lines, omitted_lines: 0 };
+    }
+    let per_call = lines_per_call(cap_bytes, original_bytes, original_lines);
+    let mut kept = 0usize;
+    let mut used = 0usize;
+    // Leave room for the marker.
+    let budget = cap_bytes.saturating_sub(200);
+    for line in &lines {
+        if used + line.len() + 1 > budget {
+            break;
+        }
+        used += line.len() + 1;
+        kept += 1;
+    }
+    if kept == 0 {
+        // A single huge line: cut it.
+        let cut = floor_char_boundary(raw, budget);
+        let content = format!(
+            "{}\n... [cut at {cap_bytes} bytes of one long line; narrow the read: fs_read start_line/end_line or a command that prints less]",
+            &raw[..cut]
+        );
+        return ElidedOutput { content, was_elided: true, original_bytes, original_lines, omitted_lines: original_lines };
+    }
+    let mut content = lines[..kept].join("\n");
+    content.push('\n');
+    content.push_str(&format_omission_marker(kept, original_lines, per_call));
+    ElidedOutput { content, was_elided: true, original_bytes, original_lines, omitted_lines: original_lines - kept }
 }
 
 fn is_diagnostic_line(line: &str, nonzero_exit: bool) -> bool {
@@ -324,6 +380,7 @@ fn fit_within_byte_cap(
     diag_indices: &[usize],
     tail_start: usize,
     max_bytes: usize,
+    per_call: usize,
 ) -> (String, usize) {
     let mut parts: Vec<String> = Vec::new();
     if let Some(code) = exit_code {
@@ -387,14 +444,14 @@ fn fit_within_byte_cap(
             continue;
         }
         if idx > cursor {
-            parts.push(format_omission_marker(idx - cursor));
+            parts.push(format_omission_marker(cursor, idx, per_call));
         }
         parts.push(formatted);
         cursor = idx + 1;
         kept_diags += 1;
     }
     if effective_tail_start > cursor {
-        parts.push(format_omission_marker(effective_tail_start - cursor));
+        parts.push(format_omission_marker(cursor, effective_tail_start, per_call));
     }
 
     let kept_tail = tail_slice.len();
@@ -479,7 +536,7 @@ mod tests {
         assert!(big.len() > cfg.full_bytes);
         let out = elide_tool_output(&big, Some(0), &cfg);
         assert!(out.was_elided && out.omitted_lines > 0);
-        assert!(out.content.contains(" lines; full output archived in History]"));
+        assert!(out.content.contains(" lines per call] ..."));
         assert!(out.content.len() <= cfg.max_bytes * 3 / 16);
         // The exit-0 rule keeps proportionally more lines than the legacy 3 + 5.
         let huge: String = (1..=1_000).map(|i| format!("log line {i:04} with some padding text\n")).collect();
@@ -547,7 +604,7 @@ mod tests {
         assert!(out.content.contains("[line 56]  --> src/main.rs:42:5"));
         assert!(out.content.contains("[line 57] warning: unused variable: `x`"));
         assert!(out.content.contains("[line 70] Caused by: type mismatch in closure"));
-        assert!(out.content.contains("full output archived in History"));
+        assert!(out.content.contains("lines per call]"));
         assert!(out.content.contains("crate_001"));
         assert!(out.content.contains("crate_120"));
     }
@@ -676,5 +733,28 @@ mod tests {
         assert!(fail_out.content.contains("[line 225]"));
         assert!(fail_out.content.contains("[line 226]"));
         assert!(fail_out.content.contains("SUMMARY"));
+    }
+
+    #[test]
+    fn omission_markers_name_the_lines_and_how_to_read_them() {
+        let log: String = (1..=300).map(|i| format!("line {i:04} padding padding padding\n")).collect();
+        let out = elide_tool_output(&log, Some(0), &ElisionConfig::default());
+        assert!(out.was_elided);
+        // 8192 bytes at ~35 bytes per line.
+        assert!(out.content.contains("(lines 4-295); read them with fs_read start_line/end_line or sed -n '4,295p', at most ~240 lines per call"), "{}", out.content);
+        assert!(!out.content.contains("archived in History"));
+    }
+
+    #[test]
+    fn requested_output_passes_whole_up_to_the_cap_and_is_cut_after() {
+        let text: String = (1..=100).map(|i| format!("{i:03} {}\n", "z".repeat(94))).collect(); // 10 KB
+        let whole = pass_requested_output(&text, EXPLICIT_REQUEST_CAP_BYTES);
+        assert!(!whole.was_elided && whole.content == text);
+        let cut = pass_requested_output(&text, 4_000);
+        assert!(cut.was_elided && cut.content.len() <= 4_000 && cut.omitted_lines > 0);
+        assert!(cut.content.contains("at most ~40 lines per call"), "{}", cut.content);
+        let one_line = "q".repeat(5_000);
+        let cut = pass_requested_output(&one_line, 1_000);
+        assert!(cut.content.len() <= 1_100 && cut.content.contains("narrow the read"));
     }
 }
