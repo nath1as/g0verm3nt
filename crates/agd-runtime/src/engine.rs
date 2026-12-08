@@ -1751,7 +1751,13 @@ impl ToolDispatcher {
         redacted_full: &str,
     ) -> (agd_core::elision::ElidedOutput, bool) {
         if raw.explicit_request && !self.elision.off && raw.model_text.is_none() {
-            let cap = agd_core::elision::EXPLICIT_REQUEST_CAP_BYTES;
+            // Scale with the budget: a 30 KB pass-through is a third of a 24k-token window and
+            // sets off a read, compact, re-read cycle. Twice the plain limit, at most the hard cap.
+            let hard = agd_core::elision::EXPLICIT_REQUEST_CAP_BYTES;
+            let cap = match self.elision.full_bytes {
+                0 => hard,
+                full => full.saturating_mul(2).min(hard),
+            };
             return (agd_core::elision::pass_requested_output(redacted_full, cap), false);
         }
         let (mut output, delta) = match &raw.model_text {
@@ -9321,7 +9327,12 @@ mod tests {
     #[test]
     fn explicit_requests_above_the_hard_cap_are_cut_with_an_actionable_marker() {
         let text = numbered_text(400, 100); // 40 KB
-        let d = requested_dispatcher(ElisionConfig::budget(8_000, 30_000));
+        // A small budget halves the pass-through: twice the 8 KiB plain limit.
+        let small = requested_dispatcher(ElisionConfig::budget(8_000, 30_000));
+        let asked = RawToolOutput::ok(text.clone()).with_explicit_request(true);
+        let (cut, _) = small.elide_for_model("bash", &asked, &text);
+        assert!(cut.was_elided && cut.content.len() <= 16_384 && cut.content.len() > 12_000);
+        let d = requested_dispatcher(ElisionConfig::budget(524_288, 30_000));
         let asked = RawToolOutput::ok(text.clone()).with_explicit_request(true);
         let (out, _) = d.elide_for_model("bash", &asked, &text);
         assert!(out.was_elided && out.content.len() <= agd_core::elision::EXPLICIT_REQUEST_CAP_BYTES);
