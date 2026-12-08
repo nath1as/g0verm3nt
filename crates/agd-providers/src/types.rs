@@ -39,6 +39,29 @@ pub enum ProviderError {
     Json(#[from] serde_json::Error),
 }
 
+impl ProviderError {
+    /// True for a failure a retry of the identical request can plausibly cure: a curl transport
+    /// failure (DNS, refused or reset connection, timeout) or an overload-class HTTP status.
+    /// Never for auth or request errors, context overflow, or a quota/usage-limit answer.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::HttpStatus { status, body } => {
+                let lower = body.to_ascii_lowercase();
+                !(lower.contains("insufficient_quota") || lower.contains("usage limit"))
+                    && (matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504 | 529)
+                        || lower.contains("overloaded"))
+            }
+            Self::Transport(msg) => msg
+                .strip_prefix("curl exited with exit status: ")
+                .and_then(|rest| rest.split(':').next())
+                .and_then(|code| code.trim().parse::<i32>().ok())
+                // 6 DNS, 7 refused, 28 timeout, 35 TLS connect, 52 empty reply, 55/56 send/recv reset.
+                .is_some_and(|code| matches!(code, 6 | 7 | 28 | 35 | 52 | 55 | 56)),
+            _ => false,
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, ProviderError>;
 
 /// Pinned async stream of raw HTTP response chunks.
@@ -435,6 +458,9 @@ pub struct MockTransport {
     /// Scripted answers for GET requests: `(substring of the URL, answer)`; the first match is
     /// consumed. A GET with no match fails like an unscripted POST.
     get_responses: Arc<Mutex<Vec<ScriptedGet>>>,
+    /// When set, the `message_start` usage of every POST answer reports the request body's
+    /// length divided by this as `input_tokens` (no cache tokens): a provider with that ratio.
+    usage_chars_per_token: Arc<Mutex<Option<f64>>>,
 }
 
 impl MockTransport {
@@ -445,6 +471,12 @@ impl MockTransport {
     pub fn push_sse_chunks(&self, chunks: impl IntoIterator<Item = impl Into<Bytes>>) {
         let vec = chunks.into_iter().map(Into::into).collect();
         self.responses.lock().unwrap().push_back(Ok(vec));
+    }
+
+    /// Make scripted Anthropic answers report usage that implies `cpt` request bytes per token.
+    pub fn with_usage_chars_per_token(self, cpt: f64) -> Self {
+        *self.usage_chars_per_token.lock().unwrap() = Some(cpt);
+        self
     }
 
     pub fn push_error(&self, err: ProviderError) {
@@ -470,6 +502,7 @@ impl HttpTransport for MockTransport {
     fn post_stream<'a>(&'a self, req: HttpRequest) -> ProviderFuture<'a, Result<BoxByteStream>> {
         let method = req.method;
         let url = req.url.clone();
+        let body_len = req.body.len();
         self.recorded.lock().unwrap().push(req);
         let next = if method == HttpMethod::Get {
             let mut gets = self.get_responses.lock().unwrap();
@@ -480,8 +513,23 @@ impl HttpTransport for MockTransport {
         } else {
             self.responses.lock().unwrap().pop_front().unwrap_or_else(|| Err(ProviderError::Transport("no scripted mock response".into())))
         };
+        let usage_cpt = *self.usage_chars_per_token.lock().unwrap();
         Box::pin(async move {
-            let chunks = next?;
+            let mut chunks = next?;
+            if let Some(cpt) = usage_cpt {
+                for chunk in &mut chunks {
+                    let Ok(text) = std::str::from_utf8(chunk) else { continue };
+                    let Some(data) = text.strip_prefix("event: message_start\ndata: ") else { continue };
+                    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(data.trim()) else { continue };
+                    v["message"]["usage"] = serde_json::json!({
+                        "input_tokens": (body_len as f64 / cpt).round() as u64,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation_input_tokens": 0,
+                        "output_tokens": 0,
+                    });
+                    *chunk = Bytes::from(format!("event: message_start\ndata: {v}\n\n"));
+                }
+            }
             let stream = futures::stream::iter(chunks.into_iter().map(Ok));
             Ok(Box::pin(stream) as BoxByteStream)
         })
@@ -696,6 +744,18 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].event.as_deref(), Some("content_block_delta"));
         assert_eq!(frames[0].data, "{\"a\":1}\n{\"b\":2}");
+    }
+
+    #[test]
+    fn transient_classification() {
+        let t = |m: &str| ProviderError::Transport(m.into()).is_transient();
+        assert!(t("curl exited with exit status: 28: curl: (28) Operation timed out"));
+        assert!(t("curl exited with exit status: 7: refused"));
+        assert!(!t("curl exited with exit status: 60: ssl cert"));
+        assert!(!t("Codex CLI timed out"));
+        let h = |status, body: &str| ProviderError::HttpStatus { status, body: body.into() }.is_transient();
+        assert!(h(503, "") && h(429, "slow down") && h(529, "") && h(400, "Overloaded"));
+        assert!(!h(401, "") && !h(400, "bad") && !h(429, "insufficient_quota"));
     }
 
     #[test]

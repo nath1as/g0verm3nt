@@ -187,6 +187,11 @@ pub struct DaemonHostConfig {
     /// LLM calls one turn of the mind may make (`None`: the engine's default). `agd eval` sets it
     /// so both arms run under the same step limit.
     pub max_steps_per_turn: Option<usize>,
+    /// Sampling temperature of the mind's calls (`None`: the provider's default). `agd eval`
+    /// sets it so both arms sample identically.
+    pub temperature: Option<f32>,
+    /// Parts of the harness to switch off (`agd eval --a-disable`; default: none).
+    pub tool_ablation: crate::tools::ToolAblation,
     /// Test hook: an in-memory home standing in for the bucket (no network). Makes the store
     /// homed, with the cache and durability of `[store]`.
     pub store_home: Option<agd_aex::DynHome>,
@@ -260,6 +265,8 @@ impl DaemonHostConfig {
             record_store: None,
             price_refresh: None,
             max_steps_per_turn: None,
+            temperature: None,
+            tool_ablation: Default::default(),
             store_home: None,
             store_retry: Duration::from_millis(STORE_RETRY_MS),
         }
@@ -274,6 +281,18 @@ impl DaemonHostConfig {
     /// Test hook: use `home` as the store's home (see [`Self::store_home`]).
     pub fn with_store_home(mut self, home: agd_aex::DynHome) -> Self {
         self.store_home = Some(home);
+        self
+    }
+
+    /// Sampling temperature of the mind's calls (see [`Self::temperature`]).
+    pub fn with_temperature(mut self, temperature: Option<f32>) -> Self {
+        self.temperature = temperature;
+        self
+    }
+
+    /// Switch off parts of the tool-output shaping (see [`Self::tool_ablation`]).
+    pub fn with_tool_ablation(mut self, a: crate::tools::ToolAblation) -> Self {
+        self.tool_ablation = a;
         self
     }
 
@@ -2786,6 +2805,8 @@ struct TurnLoopResources {
     telemetry: Arc<Telemetry>,
     apperception: Arc<Apperception>,
     store: Arc<StoreWatch>,
+    /// `--a-disable tier0`: the harness adds no tier-0 sections of its own.
+    plain_tier0: bool,
 }
 
 impl TurnLoopResources {
@@ -3632,7 +3653,9 @@ async fn execute_queued_turn(
         "harness".to_string(),
         HARNESS_PROTOCOL_INSTRUCTIONS.to_string(),
     )];
-    if matches!(original_source, InputSource::InteractiveUser) {
+    if res.plain_tier0 {
+        harness_tier0.clear();
+    } else if matches!(original_source, InputSource::InteractiveUser) {
         harness_tier0.push(("clarification".into(), INTERACTIVE_CLARIFICATION.into()));
     }
     let mut current_req = TurnRequest::new(active_turn_model.clone(), turn.user_text)
@@ -4457,9 +4480,18 @@ impl DaemonHost {
                 .map_err(|err| tracing::warn!(error = %err, "prompt cache routing unavailable"))
                 .ok()
         };
+        // Tool results reach the model by the configured mode (`--a-disable elision` is `off`),
+        // sized by the context budget the engine materialises against.
+        let tool_elision = ElisionConfig::for_mode(
+            if cfg.tool_ablation.elision { agd_core::elision::ElisionMode::Off } else { agd_config.elision },
+            agd_config.budget_tokens,
+            crate::telemetry::baseline::TOOL_OUTPUT_CAP_CHARS,
+        );
         let mut builtin_suite =
             BuiltInToolSuite::with_effector_at(&cfg.workspace_root, backend.clone(), effector)
-                .with_diff_tracker(Arc::clone(&shared_diff_tracker));
+                .with_diff_tracker(Arc::clone(&shared_diff_tracker))
+                .with_ablation(cfg.tool_ablation)
+                .with_elision(tool_elision.clone());
         if client_mode {
             builtin_suite = builtin_suite.with_policy_root_from_host();
         }
@@ -4602,7 +4634,7 @@ impl DaemonHost {
             registry,
             policy_config.clone(),
             redactor.clone(),
-            ElisionConfig::default(),
+            tool_elision,
         )
         .with_approval_handler(Arc::clone(&approval_broker) as Arc<dyn ApprovalHandler>)
         .with_observer(Arc::clone(&telemetry) as Arc<dyn crate::telemetry::events::TurnObserver>)
@@ -4610,10 +4642,21 @@ impl DaemonHost {
         .with_folder_index(folder_index)
         .with_config(TurnEngineConfig {
             prompt_cache_scope,
+            only_tools: cfg.tool_ablation.extras.then(|| {
+                Arc::new(default_tools.clone()).core_tool_specs().into_iter().map(|s| s.def.name).collect()
+            }),
             budget_tokens: agd_config.budget_tokens,
+            midturn_keep_recent_steps: agd_config.midturn_keep_recent_steps,
+            transport_retries: agd_config.transport_retries,
+            transport_retry_backoff_ms: agd_config.transport_retry_backoff_ms,
             max_steps_per_turn: cfg
                 .max_steps_per_turn
                 .unwrap_or(TurnEngineConfig::default().max_steps_per_turn),
+            generate_options: GenerateOptions {
+                temperature: cfg.temperature,
+                timeout_ms: agd_config.call_timeout_ms,
+                ..GenerateOptions::default()
+            },
             ..TurnEngineConfig::default()
         });
         // A rebase or an overflow shrink (the engine's tracker) tells the tools (the shared
@@ -4732,6 +4775,7 @@ impl DaemonHost {
             engine,
             backend: backend.clone(),
             builtin_suite,
+            plain_tier0: cfg.tool_ablation.tier0,
             policy_config,
             diff_tracker: shared_diff_tracker,
             ipc_state: Arc::clone(&ipc_state),

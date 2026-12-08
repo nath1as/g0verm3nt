@@ -36,7 +36,7 @@ use agg::{
 };
 use baseline::{BaselineInput, LinearBaseline, TOOL_OUTPUT_CAP_CHARS};
 use events::{
-    ArgsIssue, AssistantMessage, CallPlan, EditResult, Sized, ToolEvent, TurnObserver, TurnStart,
+    ArgsIssue, AssistantMessage, CallPlan, EditResult, MidturnSizes, Sized, ToolEvent, TurnObserver, TurnStart,
 };
 use store::{MS_PER_DAY, MS_PER_HOUR, SCHEMA_SENTINEL, TelemetryStore, day_key, hour_key};
 
@@ -149,6 +149,8 @@ struct PlannedCall {
     model: ModelId,
     make_up: MakeUpRecord,
     rebase: Option<String>,
+    midturn: Option<MidturnSizes>,
+    chars_per_token: f64,
     retried: bool,
     prompt_chars: usize,
     tools: Arc<Vec<agd_core::schema::ToolDef>>,
@@ -166,6 +168,7 @@ struct TurnAcc {
     approvals_asked: u64,
     approvals_denied: u64,
     overflow_recoveries: u64,
+    transport_retries: u64,
     rebases: u64,
     last_call_overflowed: bool,
     elided_calls: HashSet<u64>,
@@ -550,6 +553,7 @@ impl Telemetry {
                     approvals_asked: t.approvals_asked,
                     approvals_denied: t.approvals_denied,
                     overflow_recoveries: t.overflow_recoveries,
+                    transport_retries: t.transport_retries,
                     rebases: t.rebases,
                 }),
             );
@@ -676,6 +680,8 @@ impl Telemetry {
             est_prompt_tokens: obs.est_prompt_tokens as u64,
             make_up: None,
             after_rebase: None,
+            midturn: None,
+            chars_per_token: None,
             retried: false,
             baseline: None,
             uid: 0,
@@ -688,6 +694,8 @@ impl Telemetry {
             if let Some(p) = &planned {
                 record.make_up = Some(p.make_up);
                 record.after_rebase = p.rebase.clone();
+                record.midturn = p.midturn;
+                record.chars_per_token = Some(p.chars_per_token);
                 record.retried = p.retried;
             }
             if matches!(obs.outcome, CallOutcome::Ok) {
@@ -1127,6 +1135,8 @@ impl TurnObserver for Telemetry {
                 model: e.model.clone(),
                 make_up,
                 rebase: e.rebase_trigger.map(str::to_string),
+                midturn: e.midturn,
+                chars_per_token: e.chars_per_token,
                 retried: e.retried,
                 prompt_chars: e.prompt_chars,
                 tools,
@@ -1145,6 +1155,10 @@ impl TurnObserver for Telemetry {
 
     fn overflow_recovered(&self) {
         self.with_turn(|t| t.overflow_recoveries += 1);
+    }
+
+    fn transport_retry(&self, _attempt: usize, _max: usize) {
+        self.with_turn(|t| t.transport_retries += 1);
     }
 
     fn for_subagent(&self, id: &str, role: &str, task: &str, origin: Option<&str>) -> Option<Arc<dyn TurnObserver>> {

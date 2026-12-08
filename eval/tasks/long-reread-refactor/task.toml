@@ -1,0 +1,20 @@
+description = "Change the core record from a tuple to a dataclass across 10 files, several of them 300-500 lines."
+class = "long"
+prompt = '''
+Inventory records are plain tuples `(sku, title, qty, price, cat)` indexed with the constants in `records.py` (or, in some places, with bare numbers). Change the representation to a frozen dataclass in `records.py`:
+
+    @dataclass(frozen=True, order=True)
+    class Record: sku: str; title: str; quantity: int; unit_price: int; category: str
+
+with the fields in that order (so equality, hashing and sorting work as they did for the tuples). Rename the helpers `with_qty` to `with_quantity` and `with_cat` to `with_category` (`with_price` and `total` keep their names), and remove `make_record`, `FIELDS` and the index constants. Then migrate every module (`loader`, `queries`, `pricing`, `reports`, `stock`, `merge`, `export`, `validate`, `cli`) so that records are constructed and read as `Record` objects, with unchanged behaviour: function names, other arguments and the formats of returned dicts and text stay the same. `fixtures.py` builds the test data with `make_record`; update it too. The existing `test_*.py` files compare results by value, so they must keep passing after the change. Do not edit the test files.
+'''
+check = 'python3 -m unittest -q'
+
+[limits]
+max_steps = 80
+timeout_s = 1800
+check_timeout_s = 180
+
+[estimate]
+calls = 45
+tool_tokens_per_call = 3500

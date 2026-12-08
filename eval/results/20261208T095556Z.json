@@ -1,0 +1,940 @@
+{
+  "schema": 1,
+  "date": "2026-12-08",
+  "started_ms": 1796723756664,
+  "finished_ms": 1796724089847,
+  "model": "synthetic:syn:large:text",
+  "price_source": "built-in 2026-12-01",
+  "price_per_mtok_usd": {
+    "input": 0.6,
+    "cached_input": 0.03,
+    "cache_write": 0.0,
+    "output": 1.2
+  },
+  "window_tokens": 524288,
+  "window_source": "saved catalogue /home/nathias/.local/share/agathodaemon/store/pricing.json",
+  "arms": [
+    "a"
+  ],
+  "budgets_pct": [
+    100
+  ],
+  "repeats": 1,
+  "max_usd": 0.1,
+  "spent_usd": 0.06277904999999999,
+  "complete": true,
+  "runs_planned": 2,
+  "runs_finished": 2,
+  "runs_not_finished": 0,
+  "stopped_reason": null,
+  "stats": {
+    "seed": 20261202,
+    "resamples": 10000,
+    "alpha": 0.05,
+    "margin_pts": 3.0
+  },
+  "temperature": 0.0,
+  "a_disabled": [
+    "plain",
+    "elision"
+  ],
+  "tasks": [
+    {
+      "name": "long-api-migration",
+      "source": "local",
+      "sequence": null,
+      "step": null,
+      "class": "long"
+    },
+    {
+      "name": "long-reread-refactor",
+      "source": "local",
+      "sequence": null,
+      "step": null,
+      "class": "long"
+    }
+  ],
+  "definitions": {
+    "bootstrap": "percentile bootstrap, seeded SplitMix64, resampling tasks with replacement (all repeats of a task move together); 95% interval from the 2.5th and 97.5th percentiles of the replicates",
+    "pairing": "differences are paired by (task, repeat); a run without a partner (cut by the spending cap) is left out of paired figures and kept in per-arm figures",
+    "claim_rule": "supported: cost-saving interval strictly above 0 and the lower end of the solve-rate difference interval not below -3 points; not supported: cost-saving interval reaching no higher than 0, or the whole solve-rate interval below -3; otherwise inconclusive",
+    "damage": "before each step after the first of a sequence, ceil(share * N) of the N remembered file observations are made stale by appending one harmless comment line to the file behind the mind's back, and one remembered decision (a note the mind wrote, else the conclusion it closed the previous step with) is rewritten to say the opposite; see eval/README.md",
+    "arms": "a@N: agathodaemon with N% of the model's window as its context budget; b: plain append-only loop with the full window; m: that loop with one shell tool, a six-line system text and no compaction; memory_carried / memory_reset: arm A over the steps of a sequence with the store kept / emptied between steps; damaged: carried with damaged memory"
+  },
+  "summary": {
+    "per_arm": {
+      "a@100": {
+        "runs": 2,
+        "tasks": 2,
+        "solve_rate": {
+          "value": 1.0,
+          "ci": {
+            "lo": 1.0,
+            "hi": 1.0
+          }
+        },
+        "cost_usd": {
+          "value": 0.031389524999999995,
+          "ci": {
+            "lo": 0.0095397,
+            "hi": 0.05323934999999999
+          }
+        },
+        "tokens": {
+          "value": 324492.5,
+          "ci": {
+            "lo": 58619.0,
+            "hi": 590366.0
+          }
+        },
+        "calls": {
+          "value": 18.5,
+          "ci": {
+            "lo": 8.0,
+            "hi": 29.0
+          }
+        },
+        "wall_s": {
+          "value": 166.292,
+          "ci": {
+            "lo": 98.627,
+            "hi": 233.957
+          }
+        }
+      }
+    },
+    "outcomes": {
+      "a@100": {
+        "solved": 2
+      }
+    },
+    "headline": null,
+    "retention": [],
+    "comparisons": [],
+    "by_class": []
+  },
+  "runs": [
+    {
+      "task": "long-api-migration",
+      "arm": "a",
+      "label": "a@100",
+      "budget_pct": 100,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 8,
+      "tokens": {
+        "input": 7719,
+        "cached_read": 48010,
+        "cache_write": 7719,
+        "output": 2890,
+        "reasoning": 0
+      },
+      "billed_usd": 0.0095397,
+      "wall_ms": 98627,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 890,
+            "cached_read": 970,
+            "cache_write": 890,
+            "output": 47,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0006194999999999999,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1595,
+            "tier2_tool_results": 0
+          }
+        },
+        {
+          "tokens": {
+            "input": 1474,
+            "cached_read": 970,
+            "cache_write": 1474,
+            "output": 64,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0009903,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1672,
+            "tier2_tool_results": 742
+          }
+        },
+        {
+          "tokens": {
+            "input": 3613,
+            "cached_read": 2479,
+            "cache_write": 3613,
+            "output": 2334,
+            "reasoning": 0
+          },
+          "cost_usd": 0.005042969999999999,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1773,
+            "tier2_tool_results": 7183
+          }
+        },
+        {
+          "tokens": {
+            "input": 1220,
+            "cached_read": 7436,
+            "cache_write": 1220,
+            "output": 152,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00113748,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 7008,
+            "tier2_tool_results": 7566
+          }
+        },
+        {
+          "tokens": {
+            "input": 89,
+            "cached_read": 8729,
+            "cache_write": 89,
+            "output": 30,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00035127,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 7312,
+            "tier2_tool_results": 7594
+          }
+        },
+        {
+          "tokens": {
+            "input": 296,
+            "cached_read": 8837,
+            "cache_write": 296,
+            "output": 88,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00054831,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 7357,
+            "tier2_tool_results": 8126
+          }
+        },
+        {
+          "tokens": {
+            "input": 112,
+            "cached_read": 9214,
+            "cache_write": 112,
+            "output": 59,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00041442,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 7552,
+            "tier2_tool_results": 8304
+          }
+        },
+        {
+          "tokens": {
+            "input": 25,
+            "cached_read": 9375,
+            "cache_write": 25,
+            "output": 116,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00043545,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 7667,
+            "tier2_tool_results": 8358
+          }
+        }
+      ],
+      "tool_calls": 22,
+      "tool_errors": 0,
+      "tools_by_name": {
+        "bash": 8,
+        "fs_write": 14
+      },
+      "calls_without_tool": 1,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 1,
+      "rebases_by_trigger": {
+        "free_wake": 1
+      },
+      "tiers": {
+        "calls": 8,
+        "tools": 12128,
+        "tier0": 1600,
+        "tier1": 304,
+        "tier2_conversation": 41936,
+        "tier2_tool_results": 47873
+      },
+      "cache_hit_ratio": 0.861490426887258,
+      "calls_by_kind": {
+        "mind": {
+          "calls": 8,
+          "output_tokens": 2890
+        }
+      },
+      "class": "long",
+      "check_exit_code": 0,
+      "check_output_tail": "----------------------------------------------------------------------\nRan 30 tests in 0.001s\n\nOK\n",
+      "settings": {
+        "arm": "a",
+        "label": "a@100",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 524288,
+        "budget_tokens": 524288,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": null,
+        "compaction_pct": null,
+        "system_text_chars": 315,
+        "temperature": 0.0,
+        "a_disabled": [
+          "plain",
+          "elision"
+        ]
+      },
+      "damage": null
+    },
+    {
+      "task": "long-reread-refactor",
+      "arm": "a",
+      "label": "a@100",
+      "budget_pct": 100,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 29,
+      "tokens": {
+        "input": 55721,
+        "cached_read": 531425,
+        "cache_write": 55721,
+        "output": 3220,
+        "reasoning": 0
+      },
+      "billed_usd": 0.05323934999999999,
+      "wall_ms": 233957,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 687,
+            "cached_read": 970,
+            "cache_write": 687,
+            "output": 40,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0004893,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1069,
+            "tier2_tool_results": 0
+          }
+        },
+        {
+          "tokens": {
+            "input": 1198,
+            "cached_read": 970,
+            "cache_write": 1198,
+            "output": 111,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0008811,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1127,
+            "tier2_tool_results": 596
+          }
+        },
+        {
+          "tokens": {
+            "input": 5473,
+            "cached_read": 2156,
+            "cache_write": 5473,
+            "output": 140,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0035164799999999998,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1273,
+            "tier2_tool_results": 10978
+          }
+        },
+        {
+          "tokens": {
+            "input": 4455,
+            "cached_read": 7759,
+            "cache_write": 4455,
+            "output": 54,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0029705699999999996,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1458,
+            "tier2_tool_results": 19394
+          }
+        },
+        {
+          "tokens": {
+            "input": 2019,
+            "cached_read": 12231,
+            "cache_write": 2019,
+            "output": 59,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0016491299999999997,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1552,
+            "tier2_tool_results": 22731
+          }
+        },
+        {
+          "tokens": {
+            "input": 442,
+            "cached_read": 14279,
+            "cache_write": 442,
+            "output": 49,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0007523699999999999,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1660,
+            "tier2_tool_results": 23440
+          }
+        },
+        {
+          "tokens": {
+            "input": 1470,
+            "cached_read": 14763,
+            "cache_write": 1470,
+            "output": 578,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00201849,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1749,
+            "tier2_tool_results": 26195
+          }
+        },
+        {
+          "tokens": {
+            "input": 132,
+            "cached_read": 16757,
+            "cache_write": 132,
+            "output": 56,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0006491099999999999,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 2964,
+            "tier2_tool_results": 26317
+          }
+        },
+        {
+          "tokens": {
+            "input": 133,
+            "cached_read": 16919,
+            "cache_write": 133,
+            "output": 344,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0010001699999999999,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 3041,
+            "tier2_tool_results": 26482
+          }
+        },
+        {
+          "tokens": {
+            "input": 54,
+            "cached_read": 17350,
+            "cache_write": 54,
+            "output": 61,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0006261000000000001,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 3575,
+            "tier2_tool_results": 26506
+          }
+        },
+        {
+          "tokens": {
+            "input": 2912,
+            "cached_read": 17457,
+            "cache_write": 2912,
+            "output": 104,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00239571,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 3700,
+            "tier2_tool_results": 31857
+          }
+        },
+        {
+          "tokens": {
+            "input": 121,
+            "cached_read": 20367,
+            "cache_write": 121,
+            "output": 43,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0007352099999999999,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 3934,
+            "tier2_tool_results": 31884
+          }
+        },
+        {
+          "tokens": {
+            "input": 96,
+            "cached_read": 20475,
+            "cache_write": 96,
+            "output": 60,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00074385,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 4003,
+            "tier2_tool_results": 31944
+          }
+        },
+        {
+          "tokens": {
+            "input": 980,
+            "cached_read": 20582,
+            "cache_write": 980,
+            "output": 125,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00135546,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 4111,
+            "tier2_tool_results": 33777
+          }
+        },
+        {
+          "tokens": {
+            "input": 972,
+            "cached_read": 21660,
+            "cache_write": 972,
+            "output": 317,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0016133999999999999,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 4383,
+            "tier2_tool_results": 35393
+          }
+        },
+        {
+          "tokens": {
+            "input": 646,
+            "cached_read": 22899,
+            "cache_write": 646,
+            "output": 71,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0011597699999999999,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 5017,
+            "tier2_tool_results": 36632
+          }
+        },
+        {
+          "tokens": {
+            "input": 142,
+            "cached_read": 23600,
+            "cache_write": 142,
+            "output": 63,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0008688,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 5139,
+            "tier2_tool_results": 36876
+          }
+        },
+        {
+          "tokens": {
+            "input": 107,
+            "cached_read": 23761,
+            "cache_write": 107,
+            "output": 42,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0008274300000000001,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 5229,
+            "tier2_tool_results": 36988
+          }
+        },
+        {
+          "tokens": {
+            "input": 102,
+            "cached_read": 23869,
+            "cache_write": 102,
+            "output": 51,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0008384699999999999,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 5277,
+            "tier2_tool_results": 37092
+          }
+        },
+        {
+          "tokens": {
+            "input": 108,
+            "cached_read": 23977,
+            "cache_write": 108,
+            "output": 31,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0008213099999999999,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 5356,
+            "tier2_tool_results": 37191
+          }
+        },
+        {
+          "tokens": {
+            "input": 130,
+            "cached_read": 24085,
+            "cache_write": 130,
+            "output": 117,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0009409499999999999,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 5398,
+            "tier2_tool_results": 37506
+          }
+        },
+        {
+          "tokens": {
+            "input": 357,
+            "cached_read": 24300,
+            "cache_write": 357,
+            "output": 64,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0010199999999999999,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 5659,
+            "tier2_tool_results": 38216
+          }
+        },
+        {
+          "tokens": {
+            "input": 494,
+            "cached_read": 24677,
+            "cache_write": 494,
+            "output": 246,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00133191,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 5789,
+            "tier2_tool_results": 39166
+          }
+        },
+        {
+          "tokens": {
+            "input": 63,
+            "cached_read": 25378,
+            "cache_write": 63,
+            "output": 50,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0008591400000000001,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 6373,
+            "tier2_tool_results": 39273
+          }
+        },
+        {
+          "tokens": {
+            "input": 900,
+            "cached_read": 25485,
+            "cache_write": 900,
+            "output": 41,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00135375,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 6470,
+            "tier2_tool_results": 41015
+          }
+        },
+        {
+          "tokens": {
+            "input": 1438,
+            "cached_read": 26401,
+            "cache_write": 1438,
+            "output": 34,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0016956299999999998,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 6539,
+            "tier2_tool_results": 43563
+          }
+        },
+        {
+          "tokens": {
+            "input": 1447,
+            "cached_read": 27856,
+            "cache_write": 1447,
+            "output": 188,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00192948,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 6594,
+            "tier2_tool_results": 46069
+          }
+        },
+        {
+          "tokens": {
+            "input": 29,
+            "cached_read": 29472,
+            "cache_write": 29,
+            "output": 59,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00097236,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 7011,
+            "tier2_tool_results": 46094
+          }
+        },
+        {
+          "tokens": {
+            "input": 28614,
+            "cached_read": 970,
+            "cache_write": 28614,
+            "output": 22,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0172239,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 7129,
+            "tier2_tool_results": 46201
+          }
+        }
+      ],
+      "tool_calls": 35,
+      "tool_errors": 1,
+      "tools_by_name": {
+        "bash": 21,
+        "fs_edit_hashline": 3,
+        "fs_read": 10,
+        "fs_write": 1
+      },
+      "calls_without_tool": 1,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 1,
+      "rebases_by_trigger": {
+        "free_wake": 1
+      },
+      "tiers": {
+        "calls": 29,
+        "tools": 43964,
+        "tier0": 5800,
+        "tier1": 1102,
+        "tier2_conversation": 122579,
+        "tier2_tool_results": 909376
+      },
+      "cache_hit_ratio": 0.9050985615162157,
+      "calls_by_kind": {
+        "mind": {
+          "calls": 29,
+          "output_tokens": 3220
+        }
+      },
+      "class": "long",
+      "check_exit_code": 0,
+      "check_output_tail": "n(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-0hnVnL/ws/test_zz_shape.py:38: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-0hnVnL/ws/queries.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-0hnVnL/ws/test_zz_shape.py:38: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-0hnVnL/ws/records.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-0hnVnL/ws/test_zz_shape.py:38: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-0hnVnL/ws/reports.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-0hnVnL/ws/test_zz_shape.py:38: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-0hnVnL/ws/stock.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-0hnVnL/ws/test_zz_shape.py:38: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-0hnVnL/ws/validate.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n----------------------------------------------------------------------\nRan 381 tests in 0.036s\n\nOK\n",
+      "settings": {
+        "arm": "a",
+        "label": "a@100",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 524288,
+        "budget_tokens": 524288,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": null,
+        "compaction_pct": null,
+        "system_text_chars": 315,
+        "temperature": 0.0,
+        "a_disabled": [
+          "plain",
+          "elision"
+        ]
+      },
+      "damage": null
+    }
+  ]
+}

@@ -19,8 +19,8 @@ use crate::wire::{
 };
 
 const DEFAULT_RECENT_IMAGE_EXCHANGES: usize = 2;
-const MIN_CHARS_PER_TOKEN: f64 = 1.5;
-const MAX_CHARS_PER_TOKEN: f64 = 6.0;
+pub const MIN_CHARS_PER_TOKEN: f64 = 1.5;
+pub const MAX_CHARS_PER_TOKEN: f64 = 8.0;
 
 /// Policy parameters governing KV-cache breakpoint gating and rebase hysteresis.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1356,7 +1356,7 @@ mod tests {
             ContentBlock::Text { text } if text.contains("[unmount_tombstone] unmounted topic:old")
         )));
 
-        // Verify chars_per_token clamps safely to [1.5, 6.0] and BudgetExceeded fires when pinned content overflows.
+        // Verify chars_per_token clamps safely to [1.5, 8.0] and BudgetExceeded fires when pinned content overflows.
         let mut tiny_budget = base_input();
         tiny_budget.tier1_mounts[0].pinned = true;
         tiny_budget.budget_tokens = 10;

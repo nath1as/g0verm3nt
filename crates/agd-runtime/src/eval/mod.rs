@@ -27,6 +27,7 @@ pub mod armb;
 pub mod damage;
 pub mod iso;
 pub mod plan;
+pub mod prefix;
 pub mod report;
 pub mod runner;
 pub mod scripted;
@@ -65,7 +66,17 @@ pub enum EvalError {
 pub struct EvalOptions {
     pub tasks_dir: PathBuf,
     pub only: Vec<String>,
+    /// Run only the tasks of this class (`task.toml`'s `class`).
+    pub class: Option<String>,
+    /// Sampling temperature of both arms (`None`: the provider's default).
+    pub temperature: Option<f32>,
+    /// Arm A: tool-output shaping switched off (`--a-disable`).
+    pub a_disable: crate::tools::ToolAblation,
+    /// Arm A: how tool results are shortened (`--a-elision`); `--a-disable elision` means `off`.
+    pub a_elision: agd_core::elision::ElisionMode,
     pub arms: ArmSet,
+    /// Arm M: append a cost meter line to every tool result.
+    pub minimal_meter: bool,
     pub budgets: Vec<u32>,
     pub repeats: u32,
     pub model: Option<String>,
@@ -99,7 +110,12 @@ impl EvalOptions {
         Self {
             tasks_dir: tasks_dir.into(),
             only: Vec::new(),
-            arms: ArmSet { a: true, b: true, memory: false, damaged: false },
+            class: None,
+            temperature: None,
+            a_disable: Default::default(),
+            a_elision: Default::default(),
+            arms: ArmSet { a: true, b: true, minimal: false, memory: false, damaged: false },
+            minimal_meter: false,
             budgets: vec![100],
             repeats: 1,
             model: None,
@@ -261,6 +277,10 @@ pub fn make_env(opts: &EvalOptions, transport: Option<Arc<dyn HttpTransport>>) -
         price_source,
         seed: opts.seed,
         damage_share: opts.damage_share,
+        temperature: opts.temperature,
+        a_disable: opts.a_disable,
+        a_elision: opts.a_elision,
+        minimal_meter: opts.minimal_meter,
     })
 }
 
@@ -272,6 +292,12 @@ fn load_tasks(opts: &EvalOptions, out: &mut dyn Write) -> Result<Vec<Task>, Eval
             tasks.extend(d.tasks.into_iter().filter(|t| opts.only.is_empty() || opts.only.contains(&t.name)));
         } else {
             let _ = writeln!(out, "SWE-bench tasks not offered; missing: {}", d.missing.join("; "));
+        }
+    }
+    if let Some(class) = &opts.class {
+        tasks.retain(|t| &t.class == class);
+        if tasks.is_empty() {
+            return Err(EvalError::Usage(format!("no tasks of class `{class}`")));
         }
     }
     if tasks.is_empty() {
@@ -293,6 +319,15 @@ pub fn render_plan(opts: &EvalOptions, env: &Env, tasks: &[Task], plan: &[Planne
         "  model {} · window {} tokens ({})\n  prices {} · ${}/${}/${}/${} per Mtok (input, cached read, cache write, output)\n",
         env.model, env.window_tokens, env.window_source, env.price_source, env.pricing.input_per_mtok_usd, env.pricing.cached_input_per_mtok_usd, env.pricing.cache_write_per_mtok_usd, env.pricing.output_per_mtok_usd
     ));
+    if let Some(t) = opts.temperature {
+        o.push_str(&format!("  temperature {t} (both arms)\n"));
+    }
+    if opts.arms.a {
+        o.push_str(&format!("  arm A elision {}\n", env.a_elision_mode().as_str()));
+    }
+    if opts.arms.a && opts.a_disable != Default::default() {
+        o.push_str(&format!("  arm A tool shaping disabled: {}\n", opts.a_disable.names().join(", ")));
+    }
     if opts.no_tiering || opts.fast_model.is_some() || opts.deep_model.is_some() || opts.router_model.is_some() {
         o.push_str(&format!(
             "  arm A tiering {} · fast {} · deep {} · router {}\n",
@@ -353,6 +388,7 @@ pub fn render_plan(opts: &EvalOptions, env: &Env, tasks: &[Task], plan: &[Planne
         format!("a typical task takes its `estimate.calls` hint (default 8) LLM calls, at most its step limit; each call adds its `tool_tokens_per_call` hint (default 700) tokens of tool output and 150 tokens of its own call to the context"),
         format!("the first call sends {} tokens (tool list, system text, prompt) and writes the provider cache; later calls read the previous prompt from the cache and write what is new; {} output tokens per call", plan::BASE_PROMPT_TOKENS, plan::OUTPUT_TOKENS_PER_CALL),
         "arm A is priced like arm B (no saving assumed), with its context capped at its budget; arm B's context is capped at 80% of the window (it compacts there)".to_string(),
+        format!("arm M is priced like arm B with a first call of {} tokens (one tool, a six-line system text) and its context capped at the full window (it never compacts)", plan::MINIMAL_BASE_PROMPT_TOKENS),
         "sequence arms add the earlier steps' tokens as carried memory (not for reset); the damaged arm runs the whole sequence again".to_string(),
         "real runs vary widely around this; --max-usd is the hard limit (checked before every run and after every call)".to_string(),
     ] {
@@ -384,6 +420,11 @@ pub async fn run(opts: &EvalOptions, transport: Option<Arc<dyn HttpTransport>>, 
     }
     if !(opts.max_usd.is_finite() && opts.max_usd > 0.0) {
         return Err(EvalError::Usage("--max-usd must be a positive number".into()));
+    }
+    if let Some(t) = opts.temperature
+        && !(t.is_finite() && t >= 0.0)
+    {
+        return Err(EvalError::Usage("--temperature must be a non-negative number".into()));
     }
     // Fails first when there is no key: nothing is read, built or spent before this.
     let env = make_env(opts, transport.clone())?;
@@ -429,6 +470,10 @@ pub async fn run(opts: &EvalOptions, transport: Option<Arc<dyn HttpTransport>>, 
                 let t = tasks.iter().find(|t| &t.name == task).expect("planned task exists");
                 vec![runner::run_arm_b(&env, t, p.repeat, &spend).await]
             }
+            Unit::M { task } => {
+                let t = tasks.iter().find(|t| &t.name == task).expect("planned task exists");
+                vec![runner::run_arm_m(&env, t, p.repeat, &spend).await]
+            }
             Unit::A { task, budget_pct } => {
                 let t = tasks.iter().find(|t| &t.name == task).expect("planned task exists");
                 runner::run_arm_a(&env, &[t], p.repeat, &p.unit.label(), *budget_pct, MemoryMode::Fresh, &spend).await
@@ -455,7 +500,7 @@ pub async fn run(opts: &EvalOptions, transport: Option<Arc<dyn HttpTransport>>, 
             "  {} {} #{}: {}{}",
             new.first().map_or("", |r| r.label.as_str()),
             match &p.unit {
-                Unit::B { task } | Unit::A { task, .. } => task.clone(),
+                Unit::B { task } | Unit::M { task } | Unit::A { task, .. } => task.clone(),
                 Unit::Sequence { group, .. } => group.clone(),
             },
             p.repeat + 1,
@@ -509,6 +554,9 @@ pub async fn run(opts: &EvalOptions, transport: Option<Arc<dyn HttpTransport>>, 
         runs_not_finished: planned_steps.saturating_sub(finished),
         stopped_reason,
         stats: st,
+        temperature: opts.temperature,
+        a_disabled: if opts.arms.a { opts.a_disable.names() } else { Vec::new() },
+        a_elision: opts.arms.a.then(|| env.a_elision_mode()),
         tasks: tasks
             .iter()
             .map(|t| TaskInfo {
@@ -516,6 +564,7 @@ pub async fn run(opts: &EvalOptions, transport: Option<Arc<dyn HttpTransport>>, 
                 source: format!("{:?}", t.source).to_lowercase(),
                 sequence: t.sequence.as_ref().map(|s| s.group.clone()),
                 step: t.sequence.as_ref().map(|s| s.step),
+                class: t.class.clone(),
             })
             .collect(),
         definitions: report::definitions(opts.margin_pts),

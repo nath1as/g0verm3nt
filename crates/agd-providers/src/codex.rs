@@ -81,9 +81,11 @@ impl ProviderDialect for CodexCli {
     ) -> ProviderFuture<'a, Result<DialectResponse>> {
         Box::pin(async move {
             let started = Instant::now();
-            let workspace = tempfile::tempdir().map_err(transport)?;
-            let schema = workspace.path().join("reply.schema.json");
-            std::fs::write(&schema, SCHEMA).map_err(transport)?;
+            let workspace = stable_workspace().map_err(transport)?;
+            let schema = workspace.join("reply.schema.json");
+            if std::fs::read(&schema).ok().as_deref() != Some(SCHEMA.as_bytes()) {
+                std::fs::write(&schema, SCHEMA).map_err(transport)?;
+            }
             let prompt = encode_prompt(plan)?;
             let mut command = Command::new(&self.0);
             command.env_clear();
@@ -102,7 +104,7 @@ impl ProviderDialect for CodexCli {
                 }
             }
             command
-                .current_dir(workspace.path())
+                .current_dir(&workspace)
                 .args([
                     "exec",
                     "--ephemeral",
@@ -255,6 +257,26 @@ fn decode(output: &[u8], tools: &[ToolDef], latency_ms: u64) -> Result<DialectRe
         usage,
         stop_reason,
     })
+}
+
+/// The directory every Codex call runs in. It is the same on every call: Codex puts the working
+/// directory into the context it sends ahead of the prompt, so a fresh temporary directory per
+/// call changes the request right after Codex's own instructions and nothing behind it can be
+/// read from the prompt cache.
+fn stable_workspace() -> std::io::Result<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("agathodaemon").join("codex-cwd");
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
 }
 
 #[cfg(test)]

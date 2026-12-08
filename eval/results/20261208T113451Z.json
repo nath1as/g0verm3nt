@@ -1,0 +1,4963 @@
+{
+  "schema": 1,
+  "date": "2026-12-08",
+  "started_ms": 1796729691298,
+  "finished_ms": 1796730605666,
+  "model": "synthetic:syn:large:text",
+  "price_source": "built-in 2026-12-01",
+  "price_per_mtok_usd": {
+    "input": 0.6,
+    "cached_input": 0.03,
+    "cache_write": 0.0,
+    "output": 1.2
+  },
+  "window_tokens": 16000,
+  "window_source": "--window",
+  "arms": [
+    "a",
+    "b"
+  ],
+  "budgets_pct": [
+    100
+  ],
+  "repeats": 2,
+  "max_usd": 0.35,
+  "spent_usd": 0.35044739999999996,
+  "complete": false,
+  "runs_planned": 16,
+  "runs_finished": 7,
+  "runs_not_finished": 9,
+  "stopped_reason": "the spending cap of $0.35 was reached",
+  "stats": {
+    "seed": 20261202,
+    "resamples": 10000,
+    "alpha": 0.05,
+    "margin_pts": 3.0
+  },
+  "temperature": 0.0,
+  "a_elision": "budget",
+  "tasks": [
+    {
+      "name": "long-api-migration",
+      "source": "local",
+      "sequence": null,
+      "step": null,
+      "class": "long"
+    },
+    {
+      "name": "long-investigate-logs",
+      "source": "local",
+      "sequence": null,
+      "step": null,
+      "class": "long"
+    },
+    {
+      "name": "long-noisy-test-loop",
+      "source": "local",
+      "sequence": null,
+      "step": null,
+      "class": "long"
+    },
+    {
+      "name": "long-reread-refactor",
+      "source": "local",
+      "sequence": null,
+      "step": null,
+      "class": "long"
+    }
+  ],
+  "definitions": {
+    "bootstrap": "percentile bootstrap, seeded SplitMix64, resampling tasks with replacement (all repeats of a task move together); 95% interval from the 2.5th and 97.5th percentiles of the replicates",
+    "pairing": "differences are paired by (task, repeat); a run without a partner (cut by the spending cap) is left out of paired figures and kept in per-arm figures",
+    "claim_rule": "supported: cost-saving interval strictly above 0 and the lower end of the solve-rate difference interval not below -3 points; not supported: cost-saving interval reaching no higher than 0, or the whole solve-rate interval below -3; otherwise inconclusive",
+    "damage": "before each step after the first of a sequence, ceil(share * N) of the N remembered file observations are made stale by appending one harmless comment line to the file behind the mind's back, and one remembered decision (a note the mind wrote, else the conclusion it closed the previous step with) is rewritten to say the opposite; see eval/README.md",
+    "arms": "a@N: agathodaemon with N% of the model's window as its context budget; b: plain append-only loop with the full window; m: that loop with one shell tool, a six-line system text and no compaction; memory_carried / memory_reset: arm A over the steps of a sequence with the store kept / emptied between steps; damaged: carried with damaged memory"
+  },
+  "summary": {
+    "per_arm": {
+      "a@100": {
+        "runs": 3,
+        "tasks": 3,
+        "solve_rate": {
+          "value": 1.0,
+          "ci": {
+            "lo": 1.0,
+            "hi": 1.0
+          }
+        },
+        "cost_usd": {
+          "value": 0.00753514,
+          "ci": {
+            "lo": 0.00436197,
+            "hi": 0.01140642
+          }
+        },
+        "tokens": {
+          "value": 56418.0,
+          "ci": {
+            "lo": 19020.0,
+            "hi": 93846.0
+          }
+        },
+        "calls": {
+          "value": 10.333333333333334,
+          "ci": {
+            "lo": 5.0,
+            "hi": 14.0
+          }
+        },
+        "wall_s": {
+          "value": 54.874,
+          "ci": {
+            "lo": 26.078999999999997,
+            "hi": 88.48899999999999
+          }
+        }
+      },
+      "b": {
+        "runs": 4,
+        "tasks": 4,
+        "solve_rate": {
+          "value": 0.75,
+          "ci": {
+            "lo": 0.25,
+            "hi": 1.0
+          }
+        },
+        "cost_usd": {
+          "value": 0.0774669075,
+          "ci": {
+            "lo": 0.004866299999999999,
+            "hi": 0.21758074500000002
+          }
+        },
+        "tokens": {
+          "value": 316095.0,
+          "ci": {
+            "lo": 28548.5,
+            "hi": 861658.5
+          }
+        },
+        "calls": {
+          "value": 41.0,
+          "ci": {
+            "lo": 8.0,
+            "hi": 99.75
+          }
+        },
+        "wall_s": {
+          "value": 167.626,
+          "ci": {
+            "lo": 37.57275,
+            "hi": 401.37125000000003
+          }
+        }
+      }
+    },
+    "outcomes": {
+      "a@100": {
+        "cost_cap": 1,
+        "solved": 3
+      },
+      "b": {
+        "solved": 3,
+        "step_limit": 1
+      }
+    },
+    "headline": {
+      "arm_a": "a@100",
+      "budget_pct": 100,
+      "comparison": {
+        "pairs": 3,
+        "tasks": 3,
+        "solve_diff_pts": {
+          "value": 0.0,
+          "ci": {
+            "lo": 0.0,
+            "hi": 0.0
+          }
+        },
+        "cost_saving_pct": {
+          "value": -2.661800029156236,
+          "ci": {
+            "lo": -47.634181508031624,
+            "hi": 7.164570499344425
+          }
+        },
+        "token_saving_pct": {
+          "value": -28.52651722252597,
+          "ci": {
+            "lo": -93.26578524650932,
+            "hi": 16.583330867777157
+          }
+        },
+        "solve_ratio": {
+          "value": 1.0,
+          "ci": {
+            "lo": 1.0,
+            "hi": 1.0
+          }
+        },
+        "cost_ratio": {
+          "value": 1.0266180002915624,
+          "ci": {
+            "lo": 0.9283542950065558,
+            "hi": 1.4763418150803163
+          }
+        }
+      },
+      "verdict": "inconclusive",
+      "margin_pts": 3.0
+    },
+    "retention": [
+      {
+        "budget_pct": 100,
+        "budget_tokens": 16000,
+        "runs": 3,
+        "pairs": 3,
+        "solve_rate": {
+          "value": 1.0,
+          "ci": {
+            "lo": 1.0,
+            "hi": 1.0
+          }
+        },
+        "solve_rel_b": {
+          "value": 1.0,
+          "ci": {
+            "lo": 1.0,
+            "hi": 1.0
+          }
+        },
+        "cost_rel_b": {
+          "value": 1.0266180002915624,
+          "ci": {
+            "lo": 0.9283542950065558,
+            "hi": 1.4763418150803163
+          }
+        },
+        "solve_diff_pts": {
+          "value": 0.0,
+          "ci": {
+            "lo": 0.0,
+            "hi": 0.0
+          }
+        },
+        "cost_saving_pct": {
+          "value": -2.661800029156236,
+          "ci": {
+            "lo": -47.634181508031624,
+            "hi": 7.164570499344425
+          }
+        }
+      }
+    ],
+    "comparisons": [],
+    "by_class": [
+      {
+        "class": "long",
+        "comparison": {
+          "pairs": 3,
+          "tasks": 3,
+          "solve_diff_pts": {
+            "value": 0.0,
+            "ci": {
+              "lo": 0.0,
+              "hi": 0.0
+            }
+          },
+          "cost_saving_pct": {
+            "value": -2.661800029156236,
+            "ci": {
+              "lo": -47.634181508031624,
+              "hi": 7.164570499344425
+            }
+          },
+          "token_saving_pct": {
+            "value": -28.52651722252597,
+            "ci": {
+              "lo": -93.26578524650932,
+              "hi": 16.583330867777157
+            }
+          },
+          "solve_ratio": {
+            "value": 1.0,
+            "ci": {
+              "lo": 1.0,
+              "hi": 1.0
+            }
+          },
+          "cost_ratio": {
+            "value": 1.0266180002915624,
+            "ci": {
+              "lo": 0.9283542950065558,
+              "hi": 1.4763418150803163
+            }
+          }
+        },
+        "ci_shown": true
+      }
+    ]
+  },
+  "runs": [
+    {
+      "task": "long-api-migration",
+      "arm": "b",
+      "label": "b",
+      "budget_pct": null,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 9,
+      "tokens": {
+        "input": 13698,
+        "cached_read": 32277,
+        "cache_write": 13698,
+        "output": 2583,
+        "reasoning": 0
+      },
+      "billed_usd": 0.012286710000000001,
+      "wall_ms": 58943,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 26,
+            "cached_read": 593,
+            "cache_write": 26,
+            "output": 59,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00010419,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 0,
+            "total_segments": 10,
+            "appended_only": true,
+            "breakpoints": []
+          }
+        },
+        {
+          "tokens": {
+            "input": 1266,
+            "cached_read": 593,
+            "cache_write": 1266,
+            "output": 49,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0008361899999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 10,
+            "total_segments": 19,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 1913
+          }
+        },
+        {
+          "tokens": {
+            "input": 3069,
+            "cached_read": 1886,
+            "cache_write": 3069,
+            "output": 1980,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00427398,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 19,
+            "total_segments": 24,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3195
+          }
+        },
+        {
+          "tokens": {
+            "input": 1139,
+            "cached_read": 5927,
+            "cache_write": 1139,
+            "output": 53,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0009248100000000001,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 24,
+            "total_segments": 56,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 33172
+          }
+        },
+        {
+          "tokens": {
+            "input": 29,
+            "cached_read": 7113,
+            "cache_write": 29,
+            "output": 41,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00027999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 56,
+            "total_segments": 59,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2190
+          }
+        },
+        {
+          "tokens": {
+            "input": 300,
+            "cached_read": 7166,
+            "cache_write": 300,
+            "output": 46,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00045017999999999995,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 59,
+            "total_segments": 62,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3187
+          }
+        },
+        {
+          "tokens": {
+            "input": 7127,
+            "cached_read": 647,
+            "cache_write": 7127,
+            "output": 32,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00433401,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 62,
+            "total_segments": 65,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3521
+          }
+        },
+        {
+          "tokens": {
+            "input": 85,
+            "cached_read": 7759,
+            "cache_write": 85,
+            "output": 271,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0006089699999999999,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 65,
+            "total_segments": 69,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3180
+          }
+        },
+        {
+          "tokens": {
+            "input": 657,
+            "cached_read": 593,
+            "cache_write": 657,
+            "output": 52,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00047439,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 6534
+          }
+        }
+      ],
+      "tool_calls": 24,
+      "tool_errors": 0,
+      "tools_by_name": {
+        "bash": 7,
+        "fs_read": 3,
+        "fs_write": 14
+      },
+      "calls_without_tool": 1,
+      "approvals_asked": 0,
+      "compactions": 1,
+      "rebases": 0,
+      "cache_hit_ratio": 0.7020554649265905,
+      "calls_by_kind": {
+        "compaction": {
+          "calls": 1,
+          "output_tokens": 271
+        },
+        "step": {
+          "calls": 8,
+          "output_tokens": 2312
+        }
+      },
+      "class": "long",
+      "check_exit_code": 0,
+      "check_output_tail": "----------------------------------------------------------------------\nRan 30 tests in 0.001s\n\nOK\n",
+      "settings": {
+        "arm": "b",
+        "label": "b",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 16000,
+        "budget_tokens": 16000,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": 30000,
+        "compaction_pct": 80,
+        "system_text_chars": 315,
+        "temperature": 0.0
+      },
+      "damage": null
+    },
+    {
+      "task": "long-api-migration",
+      "arm": "a",
+      "label": "a@100",
+      "budget_pct": 100,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 14,
+      "tokens": {
+        "input": 7389,
+        "cached_read": 82714,
+        "cache_write": 7389,
+        "output": 3743,
+        "reasoning": 0
+      },
+      "billed_usd": 0.01140642,
+      "wall_ms": 88489,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 890,
+            "cached_read": 970,
+            "cache_write": 890,
+            "output": 49,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0006219,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1595,
+            "tier2_tool_results": 0
+          },
+          "prefix": {
+            "stable_segments": 0,
+            "total_segments": 17,
+            "appended_only": true,
+            "breakpoints": []
+          }
+        },
+        {
+          "tokens": {
+            "input": 1475,
+            "cached_read": 970,
+            "cache_write": 1475,
+            "output": 64,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0009908999999999999,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1674,
+            "tier2_tool_results": 742
+          },
+          "prefix": {
+            "stable_segments": 17,
+            "total_segments": 22,
+            "appended_only": true,
+            "breakpoints": [
+              19
+            ],
+            "gap_ms": 3486
+          }
+        },
+        {
+          "tokens": {
+            "input": 136,
+            "cached_read": 2479,
+            "cache_write": 136,
+            "output": 194,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00038877,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1775,
+            "tier2_tool_results": 961
+          },
+          "prefix": {
+            "stable_segments": 22,
+            "total_segments": 27,
+            "appended_only": true,
+            "breakpoints": [
+              24
+            ],
+            "gap_ms": 2160,
+            "lookback_blocks": 5
+          }
+        },
+        {
+          "tokens": {
+            "input": 642,
+            "cached_read": 2587,
+            "cache_write": 642,
+            "output": 187,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00068721,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 2041,
+            "tier2_tool_results": 1863
+          },
+          "prefix": {
+            "stable_segments": 27,
+            "total_segments": 42,
+            "appended_only": true,
+            "breakpoints": [
+              34
+            ],
+            "gap_ms": 3834,
+            "lookback_blocks": 10
+          }
+        },
+        {
+          "tokens": {
+            "input": 424,
+            "cached_read": 3395,
+            "cache_write": 424,
+            "output": 193,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00058785,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 2287,
+            "tier2_tool_results": 2742
+          },
+          "prefix": {
+            "stable_segments": 42,
+            "total_segments": 56,
+            "appended_only": true,
+            "breakpoints": [
+              48
+            ],
+            "gap_ms": 3856,
+            "lookback_blocks": 14
+          }
+        },
+        {
+          "tokens": {
+            "input": 1156,
+            "cached_read": 3988,
+            "cache_write": 1156,
+            "output": 190,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00104124,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 2548,
+            "tier2_tool_results": 4762
+          },
+          "prefix": {
+            "stable_segments": 56,
+            "total_segments": 71,
+            "appended_only": true,
+            "breakpoints": [
+              63
+            ],
+            "gap_ms": 3358,
+            "lookback_blocks": 15
+          }
+        },
+        {
+          "tokens": {
+            "input": 1102,
+            "cached_read": 5281,
+            "cache_write": 1102,
+            "output": 1780,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00295563,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 2805,
+            "tier2_tool_results": 6690
+          },
+          "prefix": {
+            "stable_segments": 71,
+            "total_segments": 85,
+            "appended_only": true,
+            "breakpoints": [
+              77
+            ],
+            "gap_ms": 5215,
+            "lookback_blocks": 14
+          }
+        },
+        {
+          "tokens": {
+            "input": 736,
+            "cached_read": 7544,
+            "cache_write": 736,
+            "output": 527,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00130032,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 6692,
+            "tier2_tool_results": 6883
+          },
+          "prefix": {
+            "stable_segments": 85,
+            "total_segments": 110,
+            "appended_only": true,
+            "breakpoints": [
+              95
+            ],
+            "gap_ms": 29388,
+            "lookback_blocks": 18
+          }
+        },
+        {
+          "tokens": {
+            "input": 137,
+            "cached_read": 8783,
+            "cache_write": 137,
+            "output": 143,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0005172899999999999,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 7853,
+            "tier2_tool_results": 7073
+          },
+          "prefix": {
+            "stable_segments": 110,
+            "total_segments": 131,
+            "appended_only": true,
+            "breakpoints": [
+              116
+            ],
+            "gap_ms": 10562,
+            "lookback_blocks": 21
+          }
+        },
+        {
+          "tokens": {
+            "input": 239,
+            "cached_read": 8891,
+            "cache_write": 239,
+            "output": 40,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00045812999999999995,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 8120,
+            "tier2_tool_results": 7221
+          },
+          "prefix": {
+            "stable_segments": 131,
+            "total_segments": 137,
+            "appended_only": true,
+            "breakpoints": [
+              135
+            ],
+            "gap_ms": 5166,
+            "lookback_blocks": 19
+          }
+        },
+        {
+          "tokens": {
+            "input": 111,
+            "cached_read": 9160,
+            "cache_write": 111,
+            "output": 98,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00045899999999999994,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 8177,
+            "tier2_tool_results": 7467
+          },
+          "prefix": {
+            "stable_segments": 137,
+            "total_segments": 139,
+            "appended_only": true,
+            "breakpoints": [
+              137
+            ],
+            "gap_ms": 3771,
+            "lookback_blocks": 2
+          }
+        },
+        {
+          "tokens": {
+            "input": 161,
+            "cached_read": 9322,
+            "cache_write": 161,
+            "output": 192,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00060666,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 8380,
+            "tier2_tool_results": 7675
+          },
+          "prefix": {
+            "stable_segments": 139,
+            "total_segments": 142,
+            "appended_only": true,
+            "breakpoints": [
+              140
+            ],
+            "gap_ms": 3304,
+            "lookback_blocks": 3
+          }
+        },
+        {
+          "tokens": {
+            "input": 70,
+            "cached_read": 9645,
+            "cache_write": 70,
+            "output": 63,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00040695,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 8752,
+            "tier2_tool_results": 7751
+          },
+          "prefix": {
+            "stable_segments": 142,
+            "total_segments": 145,
+            "appended_only": true,
+            "breakpoints": [
+              143
+            ],
+            "gap_ms": 6747,
+            "lookback_blocks": 3
+          }
+        },
+        {
+          "tokens": {
+            "input": 110,
+            "cached_read": 9699,
+            "cache_write": 110,
+            "output": 23,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00038457,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 8877,
+            "tier2_tool_results": 7827
+          },
+          "prefix": {
+            "stable_segments": 145,
+            "total_segments": 151,
+            "appended_only": true,
+            "breakpoints": [
+              149
+            ],
+            "gap_ms": 4625,
+            "lookback_blocks": 6
+          }
+        }
+      ],
+      "tool_calls": 51,
+      "tool_errors": 0,
+      "tools_by_name": {
+        "bash": 9,
+        "fs_read": 28,
+        "fs_write": 14
+      },
+      "calls_without_tool": 1,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 1,
+      "rebases_by_trigger": {
+        "free_wake": 1
+      },
+      "tiers": {
+        "calls": 14,
+        "tools": 21224,
+        "tier0": 2800,
+        "tier1": 532,
+        "tier2_conversation": 71576,
+        "tier2_tool_results": 69657
+      },
+      "cache_hit_ratio": 0.9179938514810828,
+      "calls_by_kind": {
+        "mind": {
+          "calls": 14,
+          "output_tokens": 3743
+        }
+      },
+      "class": "long",
+      "check_exit_code": 0,
+      "check_output_tail": "----------------------------------------------------------------------\nRan 30 tests in 0.001s\n\nOK\n",
+      "settings": {
+        "arm": "a",
+        "label": "a@100",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 16000,
+        "budget_tokens": 16000,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": null,
+        "compaction_pct": null,
+        "system_text_chars": 315,
+        "temperature": 0.0,
+        "elision": "budget"
+      },
+      "damage": null
+    },
+    {
+      "task": "long-investigate-logs",
+      "arm": "b",
+      "label": "b",
+      "budget_pct": null,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 18,
+      "tokens": {
+        "input": 3791,
+        "cached_read": 61594,
+        "cache_write": 3791,
+        "output": 2213,
+        "reasoning": 0
+      },
+      "billed_usd": 0.006778019999999998,
+      "wall_ms": 68925,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 88,
+            "cached_read": 539,
+            "cache_write": 88,
+            "output": 38,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00011457000000000001,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 0,
+            "total_segments": 10,
+            "appended_only": true,
+            "breakpoints": []
+          }
+        },
+        {
+          "tokens": {
+            "input": 568,
+            "cached_read": 593,
+            "cache_write": 568,
+            "output": 31,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00039579,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 10,
+            "total_segments": 15,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 1909
+          }
+        },
+        {
+          "tokens": {
+            "input": 556,
+            "cached_read": 1186,
+            "cache_write": 556,
+            "output": 134,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00052998,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 19,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2578
+          }
+        },
+        {
+          "tokens": {
+            "input": 406,
+            "cached_read": 1832,
+            "cache_write": 406,
+            "output": 224,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00056736,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 19,
+            "total_segments": 22,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3074
+          }
+        },
+        {
+          "tokens": {
+            "input": 127,
+            "cached_read": 2425,
+            "cache_write": 127,
+            "output": 85,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00025095,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 22,
+            "total_segments": 25,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4655
+          }
+        },
+        {
+          "tokens": {
+            "input": 423,
+            "cached_read": 2587,
+            "cache_write": 423,
+            "output": 139,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00049821,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 25,
+            "total_segments": 28,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2464
+          }
+        },
+        {
+          "tokens": {
+            "input": 182,
+            "cached_read": 3125,
+            "cache_write": 182,
+            "output": 54,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00026775,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 28,
+            "total_segments": 31,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4516
+          }
+        },
+        {
+          "tokens": {
+            "input": 59,
+            "cached_read": 3341,
+            "cache_write": 59,
+            "output": 267,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00045602999999999996,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 31,
+            "total_segments": 34,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2711
+          }
+        },
+        {
+          "tokens": {
+            "input": 51,
+            "cached_read": 3664,
+            "cache_write": 51,
+            "output": 115,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00027852,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 34,
+            "total_segments": 37,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 6794
+          }
+        },
+        {
+          "tokens": {
+            "input": 89,
+            "cached_read": 3826,
+            "cache_write": 89,
+            "output": 376,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0006193799999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 37,
+            "total_segments": 40,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3905
+          }
+        },
+        {
+          "tokens": {
+            "input": 111,
+            "cached_read": 4257,
+            "cache_write": 111,
+            "output": 22,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00022071,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 40,
+            "total_segments": 43,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 7913
+          }
+        },
+        {
+          "tokens": {
+            "input": 43,
+            "cached_read": 4365,
+            "cache_write": 43,
+            "output": 166,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00035594999999999995,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 43,
+            "total_segments": 45,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4934
+          }
+        },
+        {
+          "tokens": {
+            "input": 380,
+            "cached_read": 4365,
+            "cache_write": 380,
+            "output": 68,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00044055,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 45,
+            "total_segments": 48,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4552
+          }
+        },
+        {
+          "tokens": {
+            "input": 79,
+            "cached_read": 4742,
+            "cache_write": 79,
+            "output": 110,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00032166,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 48,
+            "total_segments": 51,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2538
+          }
+        },
+        {
+          "tokens": {
+            "input": 235,
+            "cached_read": 4904,
+            "cache_write": 235,
+            "output": 90,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00039612,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 51,
+            "total_segments": 53,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3231
+          }
+        },
+        {
+          "tokens": {
+            "input": 53,
+            "cached_read": 5227,
+            "cache_write": 53,
+            "output": 35,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00023060999999999996,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 53,
+            "total_segments": 56,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3628
+          }
+        },
+        {
+          "tokens": {
+            "input": 66,
+            "cached_read": 5281,
+            "cache_write": 66,
+            "output": 27,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00023042999999999997,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 56,
+            "total_segments": 58,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2147
+          }
+        },
+        {
+          "tokens": {
+            "input": 275,
+            "cached_read": 5335,
+            "cache_write": 275,
+            "output": 232,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00060345,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 58,
+            "total_segments": 60,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 1619
+          }
+        }
+      ],
+      "tool_calls": 19,
+      "tool_errors": 1,
+      "tools_by_name": {
+        "bash": 14,
+        "fs_edit_hashline": 1,
+        "fs_read": 3,
+        "fs_write": 1
+      },
+      "calls_without_tool": 1,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 0,
+      "cache_hit_ratio": 0.9420203410568173,
+      "calls_by_kind": {
+        "step": {
+          "calls": 18,
+          "output_tokens": 2213
+        }
+      },
+      "class": "long",
+      "check_exit_code": 0,
+      "check_output_tail": "or x in json.load(open(os.path.join(HERE, \"expected_anomalies.json\")))}\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-wVIqNc/ws/test_hidden.py:43: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-wVIqNc/ws/anomalies.txt' mode='r' encoding='UTF-8'>\n  text = open(os.path.join(HERE, \"anomalies.txt\")).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-wVIqNc/ws/test_hidden.py:35: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-wVIqNc/ws/expected_summary.json' mode='r' encoding='UTF-8'>\n  expected = json.load(open(os.path.join(HERE, \"expected_summary.json\")))\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n----------------------------------------------------------------------\nRan 8 tests in 0.021s\n\nOK\nregion-01.log count=512 p50=81.0 p95=394.0 errors=24\nregion-02.log count=538 p50=80.0 p95=386.0 errors=22\nregion-03.log count=560 p50=81.0 p95=506.0 errors=36\nregion-04.log count=497 p50=74.0 p95=354.0 errors=24\nregion-05.log count=545 p50=75.0 p95=318.0 errors=21\nregion-06.log count=518 p50=76.0 p95=455.0 errors=27\nregion-07.log count=580 p50=76.0 p95=353.0 errors=25\nregion-08.log count=503 p50=78.0 p95=522.0 errors=34\nregion-09.log count=551 p50=77.0 p95=456.0 errors=33\nregion-10.log count=530 p50=72.0 p95=537.0 errors=37\nregion-11.log count=566 p50=75.0 p95=442.0 errors=30\nregion-12.log count=507 p50=82.0 p95=406.0 errors=26\n",
+      "settings": {
+        "arm": "b",
+        "label": "b",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 16000,
+        "budget_tokens": 16000,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": 30000,
+        "compaction_pct": 80,
+        "system_text_chars": 315,
+        "temperature": 0.0
+      },
+      "damage": null
+    },
+    {
+      "task": "long-investigate-logs",
+      "arm": "a",
+      "label": "a@100",
+      "budget_pct": 100,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 12,
+      "tokens": {
+        "input": 4815,
+        "cached_read": 49521,
+        "cache_write": 4815,
+        "output": 2052,
+        "reasoning": 0
+      },
+      "billed_usd": 0.00683703,
+      "wall_ms": 50054,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 770,
+            "cached_read": 970,
+            "cache_write": 770,
+            "output": 67,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0005715,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1336,
+            "tier2_tool_results": 0
+          },
+          "prefix": {
+            "stable_segments": 0,
+            "total_segments": 17,
+            "appended_only": true,
+            "breakpoints": []
+          }
+        },
+        {
+          "tokens": {
+            "input": 1433,
+            "cached_read": 970,
+            "cache_write": 1433,
+            "output": 57,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0009573,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1444,
+            "tier2_tool_results": 831
+          },
+          "prefix": {
+            "stable_segments": 17,
+            "total_segments": 22,
+            "appended_only": true,
+            "breakpoints": [
+              19
+            ],
+            "gap_ms": 2030
+          }
+        },
+        {
+          "tokens": {
+            "input": 219,
+            "cached_read": 2425,
+            "cache_write": 219,
+            "output": 359,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00063495,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1535,
+            "tier2_tool_results": 1193
+          },
+          "prefix": {
+            "stable_segments": 22,
+            "total_segments": 27,
+            "appended_only": true,
+            "breakpoints": [
+              24
+            ],
+            "gap_ms": 2003,
+            "lookback_blocks": 5
+          }
+        },
+        {
+          "tokens": {
+            "input": 216,
+            "cached_read": 2964,
+            "cache_write": 216,
+            "output": 244,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00051132,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 2304,
+            "tier2_tool_results": 1453
+          },
+          "prefix": {
+            "stable_segments": 27,
+            "total_segments": 30,
+            "appended_only": true,
+            "breakpoints": [
+              28
+            ],
+            "gap_ms": 7707,
+            "lookback_blocks": 4
+          }
+        },
+        {
+          "tokens": {
+            "input": 838,
+            "cached_read": 3395,
+            "cache_write": 838,
+            "output": 337,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00100905,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 2801,
+            "tier2_tool_results": 2564
+          },
+          "prefix": {
+            "stable_segments": 30,
+            "total_segments": 35,
+            "appended_only": true,
+            "breakpoints": [
+              32
+            ],
+            "gap_ms": 4746,
+            "lookback_blocks": 4
+          }
+        },
+        {
+          "tokens": {
+            "input": 91,
+            "cached_read": 4526,
+            "cache_write": 91,
+            "output": 47,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00024678,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 3518,
+            "tier2_tool_results": 2654
+          },
+          "prefix": {
+            "stable_segments": 35,
+            "total_segments": 38,
+            "appended_only": true,
+            "breakpoints": [
+              36
+            ],
+            "gap_ms": 6344,
+            "lookback_blocks": 4
+          }
+        },
+        {
+          "tokens": {
+            "input": 240,
+            "cached_read": 4634,
+            "cache_write": 240,
+            "output": 107,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00041142,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 3586,
+            "tier2_tool_results": 3001
+          },
+          "prefix": {
+            "stable_segments": 38,
+            "total_segments": 41,
+            "appended_only": true,
+            "breakpoints": [
+              39
+            ],
+            "gap_ms": 1732,
+            "lookback_blocks": 3
+          }
+        },
+        {
+          "tokens": {
+            "input": 554,
+            "cached_read": 4850,
+            "cache_write": 554,
+            "output": 333,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0008775,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 3744,
+            "tier2_tool_results": 3630
+          },
+          "prefix": {
+            "stable_segments": 41,
+            "total_segments": 44,
+            "appended_only": true,
+            "breakpoints": [
+              41
+            ],
+            "gap_ms": 2836,
+            "lookback_blocks": 2
+          }
+        },
+        {
+          "tokens": {
+            "input": 200,
+            "cached_read": 5712,
+            "cache_write": 200,
+            "output": 304,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00065616,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 4513,
+            "tier2_tool_results": 3942
+          },
+          "prefix": {
+            "stable_segments": 44,
+            "total_segments": 49,
+            "appended_only": true,
+            "breakpoints": [
+              46
+            ],
+            "gap_ms": 7424,
+            "lookback_blocks": 5
+          }
+        },
+        {
+          "tokens": {
+            "input": 67,
+            "cached_read": 6197,
+            "cache_write": 67,
+            "output": 74,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00031491,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 5200,
+            "tier2_tool_results": 4033
+          },
+          "prefix": {
+            "stable_segments": 49,
+            "total_segments": 52,
+            "appended_only": true,
+            "breakpoints": [
+              50
+            ],
+            "gap_ms": 6150,
+            "lookback_blocks": 4
+          }
+        },
+        {
+          "tokens": {
+            "input": 171,
+            "cached_read": 6304,
+            "cache_write": 171,
+            "output": 105,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00041772,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 5352,
+            "tier2_tool_results": 4253
+          },
+          "prefix": {
+            "stable_segments": 52,
+            "total_segments": 55,
+            "appended_only": true,
+            "breakpoints": [
+              53
+            ],
+            "gap_ms": 2687,
+            "lookback_blocks": 3
+          }
+        },
+        {
+          "tokens": {
+            "input": 16,
+            "cached_read": 6574,
+            "cache_write": 16,
+            "output": 18,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00022841999999999998,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 5574,
+            "tier2_tool_results": 4276
+          },
+          "prefix": {
+            "stable_segments": 55,
+            "total_segments": 58,
+            "appended_only": true,
+            "breakpoints": [
+              56
+            ],
+            "gap_ms": 3445,
+            "lookback_blocks": 3
+          }
+        }
+      ],
+      "tool_calls": 15,
+      "tool_errors": 0,
+      "tools_by_name": {
+        "bash": 13,
+        "fs_edit_hashline": 1,
+        "fs_read": 1
+      },
+      "calls_without_tool": 1,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 1,
+      "rebases_by_trigger": {
+        "free_wake": 1
+      },
+      "tiers": {
+        "calls": 12,
+        "tools": 18192,
+        "tier0": 2400,
+        "tier1": 456,
+        "tier2_conversation": 40907,
+        "tier2_tool_results": 31830
+      },
+      "cache_hit_ratio": 0.9113847173144877,
+      "calls_by_kind": {
+        "mind": {
+          "calls": 12,
+          "output_tokens": 2052
+        }
+      },
+      "class": "long",
+      "check_exit_code": 0,
+      "check_output_tail": "or x in json.load(open(os.path.join(HERE, \"expected_anomalies.json\")))}\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-lOar4R/ws/test_hidden.py:43: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-lOar4R/ws/anomalies.txt' mode='r' encoding='UTF-8'>\n  text = open(os.path.join(HERE, \"anomalies.txt\")).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n/tmp/agd-eval-lOar4R/ws/test_hidden.py:35: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/agd-eval-lOar4R/ws/expected_summary.json' mode='r' encoding='UTF-8'>\n  expected = json.load(open(os.path.join(HERE, \"expected_summary.json\")))\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n----------------------------------------------------------------------\nRan 8 tests in 0.015s\n\nOK\nregion-01.log count=512 p50=81.0 p95=394.0 errors=24\nregion-02.log count=538 p50=80.0 p95=386.0 errors=22\nregion-03.log count=560 p50=81.0 p95=506.0 errors=36\nregion-04.log count=497 p50=74.0 p95=354.0 errors=24\nregion-05.log count=545 p50=75.0 p95=318.0 errors=21\nregion-06.log count=518 p50=76.0 p95=455.0 errors=27\nregion-07.log count=580 p50=76.0 p95=353.0 errors=25\nregion-08.log count=503 p50=78.0 p95=522.0 errors=34\nregion-09.log count=551 p50=77.0 p95=456.0 errors=33\nregion-10.log count=530 p50=72.0 p95=537.0 errors=37\nregion-11.log count=566 p50=75.0 p95=442.0 errors=30\nregion-12.log count=507 p50=82.0 p95=406.0 errors=26\n",
+      "settings": {
+        "arm": "a",
+        "label": "a@100",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 16000,
+        "budget_tokens": 16000,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": null,
+        "compaction_pct": null,
+        "system_text_chars": 315,
+        "temperature": 0.0,
+        "elision": "budget"
+      },
+      "damage": null
+    },
+    {
+      "task": "long-noisy-test-loop",
+      "arm": "b",
+      "label": "b",
+      "budget_pct": null,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 7,
+      "tokens": {
+        "input": 2494,
+        "cached_read": 12126,
+        "cache_write": 2494,
+        "output": 912,
+        "reasoning": 0
+      },
+      "billed_usd": 0.0029545799999999996,
+      "wall_ms": 27122,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 74,
+            "cached_read": 539,
+            "cache_write": 74,
+            "output": 33,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00010017,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 0,
+            "total_segments": 10,
+            "appended_only": true,
+            "breakpoints": []
+          }
+        },
+        {
+          "tokens": {
+            "input": 484,
+            "cached_read": 593,
+            "cache_write": 484,
+            "output": 38,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00035379000000000004,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 10,
+            "total_segments": 15,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2872
+          }
+        },
+        {
+          "tokens": {
+            "input": 850,
+            "cached_read": 1078,
+            "cache_write": 850,
+            "output": 524,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0011711399999999998,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 17,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3266
+          }
+        },
+        {
+          "tokens": {
+            "input": 360,
+            "cached_read": 2102,
+            "cache_write": 360,
+            "output": 31,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00031626,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 17,
+            "total_segments": 23,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 8716
+          }
+        },
+        {
+          "tokens": {
+            "input": 85,
+            "cached_read": 2479,
+            "cache_write": 85,
+            "output": 125,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00027537,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 23,
+            "total_segments": 25,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2502
+          }
+        },
+        {
+          "tokens": {
+            "input": 167,
+            "cached_read": 2587,
+            "cache_write": 167,
+            "output": 46,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00023300999999999997,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 25,
+            "total_segments": 31,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3246
+          }
+        },
+        {
+          "tokens": {
+            "input": 474,
+            "cached_read": 2748,
+            "cache_write": 474,
+            "output": 115,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00050484,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 31,
+            "total_segments": 37,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2749
+          }
+        }
+      ],
+      "tool_calls": 7,
+      "tool_errors": 0,
+      "tools_by_name": {
+        "bash": 7
+      },
+      "calls_without_tool": 1,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 0,
+      "cache_hit_ratio": 0.8294117647058824,
+      "calls_by_kind": {
+        "step": {
+          "calls": 7,
+          "output_tokens": 912
+        }
+      },
+      "class": "long",
+      "check_exit_code": 0,
+      "check_output_tail": "",
+      "settings": {
+        "arm": "b",
+        "label": "b",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 16000,
+        "budget_tokens": 16000,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": 30000,
+        "compaction_pct": 80,
+        "system_text_chars": 315,
+        "temperature": 0.0
+      },
+      "damage": null
+    },
+    {
+      "task": "long-noisy-test-loop",
+      "arm": "a",
+      "label": "a@100",
+      "budget_pct": 100,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "solved",
+      "solved": true,
+      "detail": "",
+      "calls": 5,
+      "tokens": {
+        "input": 4291,
+        "cached_read": 13579,
+        "cache_write": 4291,
+        "output": 1150,
+        "reasoning": 0
+      },
+      "billed_usd": 0.00436197,
+      "wall_ms": 26079,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 873,
+            "cached_read": 970,
+            "cache_write": 873,
+            "output": 46,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0006081,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1498,
+            "tier2_tool_results": 0
+          },
+          "prefix": {
+            "stable_segments": 0,
+            "total_segments": 17,
+            "appended_only": true,
+            "breakpoints": []
+          }
+        },
+        {
+          "tokens": {
+            "input": 1700,
+            "cached_read": 970,
+            "cache_write": 1700,
+            "output": 639,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0018158999999999998,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1582,
+            "tier2_tool_results": 1278
+          },
+          "prefix": {
+            "stable_segments": 17,
+            "total_segments": 22,
+            "appended_only": true,
+            "breakpoints": [
+              19
+            ],
+            "gap_ms": 1997
+          }
+        },
+        {
+          "tokens": {
+            "input": 975,
+            "cached_read": 2964,
+            "cache_write": 975,
+            "output": 254,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00097872,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 2668,
+            "tier2_tool_results": 2302
+          },
+          "prefix": {
+            "stable_segments": 22,
+            "total_segments": 37,
+            "appended_only": true,
+            "breakpoints": [
+              28
+            ],
+            "gap_ms": 10434,
+            "lookback_blocks": 9
+          }
+        },
+        {
+          "tokens": {
+            "input": 393,
+            "cached_read": 4149,
+            "cache_write": 393,
+            "output": 34,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00040107,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 3086,
+            "tier2_tool_results": 2801
+          },
+          "prefix": {
+            "stable_segments": 37,
+            "total_segments": 50,
+            "appended_only": true,
+            "breakpoints": [
+              41
+            ],
+            "gap_ms": 5457,
+            "lookback_blocks": 13
+          }
+        },
+        {
+          "tokens": {
+            "input": 350,
+            "cached_read": 4526,
+            "cache_write": 350,
+            "output": 177,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0005581799999999999,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 3135,
+            "tier2_tool_results": 3259
+          },
+          "prefix": {
+            "stable_segments": 50,
+            "total_segments": 53,
+            "appended_only": true,
+            "breakpoints": [
+              51
+            ],
+            "gap_ms": 2295,
+            "lookback_blocks": 10
+          }
+        }
+      ],
+      "tool_calls": 13,
+      "tool_errors": 4,
+      "tools_by_name": {
+        "bash": 3,
+        "fs_edit_hashline": 10
+      },
+      "calls_without_tool": 1,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 1,
+      "rebases_by_trigger": {
+        "free_wake": 1
+      },
+      "tiers": {
+        "calls": 5,
+        "tools": 7580,
+        "tier0": 1000,
+        "tier1": 190,
+        "tier2_conversation": 11969,
+        "tier2_tool_results": 9640
+      },
+      "cache_hit_ratio": 0.7598768886401791,
+      "calls_by_kind": {
+        "mind": {
+          "calls": 5,
+          "output_tokens": 1150
+        }
+      },
+      "class": "long",
+      "check_exit_code": 0,
+      "check_output_tail": "",
+      "settings": {
+        "arm": "a",
+        "label": "a@100",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 16000,
+        "budget_tokens": 16000,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": null,
+        "compaction_pct": null,
+        "system_text_chars": 315,
+        "temperature": 0.0,
+        "elision": "budget"
+      },
+      "damage": null
+    },
+    {
+      "task": "long-reread-refactor",
+      "arm": "b",
+      "label": "b",
+      "budget_pct": null,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "step_limit",
+      "solved": false,
+      "detail": "step limit",
+      "calls": 130,
+      "tokens": {
+        "input": 422306,
+        "cached_read": 699144,
+        "cache_write": 422306,
+        "output": 11242,
+        "reasoning": 0
+      },
+      "billed_usd": 0.28784832,
+      "wall_ms": 515514,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 139,
+            "cached_read": 539,
+            "cache_write": 139,
+            "output": 26,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00013077,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 0,
+            "total_segments": 10,
+            "appended_only": true,
+            "breakpoints": []
+          }
+        },
+        {
+          "tokens": {
+            "input": 55,
+            "cached_read": 701,
+            "cache_write": 55,
+            "output": 35,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00009603,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 10,
+            "total_segments": 13,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 1470
+          }
+        },
+        {
+          "tokens": {
+            "input": 3970,
+            "cached_read": 755,
+            "cache_write": 3970,
+            "output": 26,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0024358499999999994,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 13,
+            "total_segments": 15,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2022
+          }
+        },
+        {
+          "tokens": {
+            "input": 70,
+            "cached_read": 4742,
+            "cache_write": 70,
+            "output": 35,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00022625999999999996,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 18,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2057
+          }
+        },
+        {
+          "tokens": {
+            "input": 1636,
+            "cached_read": 4796,
+            "cache_write": 1636,
+            "output": 28,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0011590799999999998,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 18,
+            "total_segments": 21,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2417
+          }
+        },
+        {
+          "tokens": {
+            "input": 1798,
+            "cached_read": 6412,
+            "cache_write": 1798,
+            "output": 18,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00129276,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 21,
+            "total_segments": 24,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3098
+          }
+        },
+        {
+          "tokens": {
+            "input": 1485,
+            "cached_read": 8190,
+            "cache_write": 1485,
+            "output": 18,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0011583000000000001,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 24,
+            "total_segments": 26,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2982
+          }
+        },
+        {
+          "tokens": {
+            "input": 1438,
+            "cached_read": 9645,
+            "cache_write": 1438,
+            "output": 506,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00175935,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 26,
+            "total_segments": 29,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2445
+          }
+        },
+        {
+          "tokens": {
+            "input": 3272,
+            "cached_read": 539,
+            "cache_write": 3272,
+            "output": 35,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0020213699999999998,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 14,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 10435
+          }
+        },
+        {
+          "tokens": {
+            "input": 3266,
+            "cached_read": 3826,
+            "cache_write": 3266,
+            "output": 98,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0021919799999999996,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 14,
+            "total_segments": 17,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2751
+          }
+        },
+        {
+          "tokens": {
+            "input": 4964,
+            "cached_read": 647,
+            "cache_write": 4964,
+            "output": 54,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0030626099999999995,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 14,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 2358
+          }
+        },
+        {
+          "tokens": {
+            "input": 878,
+            "cached_read": 5658,
+            "cache_write": 878,
+            "output": 18,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00071814,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 14,
+            "total_segments": 17,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3708
+          }
+        },
+        {
+          "tokens": {
+            "input": 1510,
+            "cached_read": 6520,
+            "cache_write": 1510,
+            "output": 18,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0011232,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 17,
+            "total_segments": 19,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2161
+          }
+        },
+        {
+          "tokens": {
+            "input": 1771,
+            "cached_read": 8029,
+            "cache_write": 1771,
+            "output": 18,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00132507,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 19,
+            "total_segments": 21,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 1952
+          }
+        },
+        {
+          "tokens": {
+            "input": 1478,
+            "cached_read": 9807,
+            "cache_write": 1478,
+            "output": 104,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00130581,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 21,
+            "total_segments": 24,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 1759
+          }
+        },
+        {
+          "tokens": {
+            "input": 3662,
+            "cached_read": 539,
+            "cache_write": 3662,
+            "output": 28,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0022469699999999996,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 14,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 3402
+          }
+        },
+        {
+          "tokens": {
+            "input": 508,
+            "cached_read": 4203,
+            "cache_write": 508,
+            "output": 28,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00046448999999999997,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 14,
+            "total_segments": 17,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 1987
+          }
+        },
+        {
+          "tokens": {
+            "input": 922,
+            "cached_read": 4688,
+            "cache_write": 922,
+            "output": 18,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00071544,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 17,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3016
+          }
+        },
+        {
+          "tokens": {
+            "input": 1500,
+            "cached_read": 5604,
+            "cache_write": 1500,
+            "output": 21,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0010933199999999998,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 20,
+            "total_segments": 22,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2049
+          }
+        },
+        {
+          "tokens": {
+            "input": 4051,
+            "cached_read": 7113,
+            "cache_write": 4051,
+            "output": 81,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0027411899999999997,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 22,
+            "total_segments": 25,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2624
+          }
+        },
+        {
+          "tokens": {
+            "input": 5858,
+            "cached_read": 647,
+            "cache_write": 5858,
+            "output": 55,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0036002100000000004,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 14,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 4080
+          }
+        },
+        {
+          "tokens": {
+            "input": 544,
+            "cached_read": 6520,
+            "cache_write": 544,
+            "output": 506,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0011292,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 14,
+            "total_segments": 18,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3273
+          }
+        },
+        {
+          "tokens": {
+            "input": 5050,
+            "cached_read": 647,
+            "cache_write": 5050,
+            "output": 37,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00309381,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 15,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 9972
+          }
+        },
+        {
+          "tokens": {
+            "input": 894,
+            "cached_read": 5712,
+            "cache_write": 894,
+            "output": 18,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00072936,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 18,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2333
+          }
+        },
+        {
+          "tokens": {
+            "input": 1526,
+            "cached_read": 6574,
+            "cache_write": 1526,
+            "output": 18,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00113442,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 18,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2760
+          }
+        },
+        {
+          "tokens": {
+            "input": 1786,
+            "cached_read": 8082,
+            "cache_write": 1786,
+            "output": 18,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0013356600000000002,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 20,
+            "total_segments": 22,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2766
+          }
+        },
+        {
+          "tokens": {
+            "input": 1493,
+            "cached_read": 9860,
+            "cache_write": 1493,
+            "output": 506,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0017988000000000001,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 22,
+            "total_segments": 25,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4200
+          }
+        },
+        {
+          "tokens": {
+            "input": 3630,
+            "cached_read": 916,
+            "cache_write": 3630,
+            "output": 39,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0022522799999999997,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 14,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 11937
+          }
+        },
+        {
+          "tokens": {
+            "input": 488,
+            "cached_read": 4580,
+            "cache_write": 488,
+            "output": 31,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0004673999999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 14,
+            "total_segments": 17,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2599
+          }
+        },
+        {
+          "tokens": {
+            "input": 904,
+            "cached_read": 5065,
+            "cache_write": 904,
+            "output": 18,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0007159499999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 17,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3430
+          }
+        },
+        {
+          "tokens": {
+            "input": 1483,
+            "cached_read": 5981,
+            "cache_write": 1483,
+            "output": 21,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00109443,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 20,
+            "total_segments": 22,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2822
+          }
+        },
+        {
+          "tokens": {
+            "input": 4087,
+            "cached_read": 7436,
+            "cache_write": 4087,
+            "output": 506,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0032824800000000004,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 22,
+            "total_segments": 25,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3598
+          }
+        },
+        {
+          "tokens": {
+            "input": 6126,
+            "cached_read": 916,
+            "cache_write": 6126,
+            "output": 102,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00382548,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 14,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 11123
+          }
+        },
+        {
+          "tokens": {
+            "input": 586,
+            "cached_read": 7113,
+            "cache_write": 586,
+            "output": 506,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00117219,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 14,
+            "total_segments": 18,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4262
+          }
+        },
+        {
+          "tokens": {
+            "input": 5874,
+            "cached_read": 539,
+            "cache_write": 5874,
+            "output": 46,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0035957699999999994,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 15,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 9349
+          }
+        },
+        {
+          "tokens": {
+            "input": 154,
+            "cached_read": 6412,
+            "cache_write": 154,
+            "output": 36,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00032796,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 18,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2675
+          }
+        },
+        {
+          "tokens": {
+            "input": 843,
+            "cached_read": 6574,
+            "cache_write": 843,
+            "output": 102,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0008254199999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 18,
+            "total_segments": 21,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2666
+          }
+        },
+        {
+          "tokens": {
+            "input": 58,
+            "cached_read": 7490,
+            "cache_write": 58,
+            "output": 87,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00036389999999999995,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 21,
+            "total_segments": 24,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4714
+          }
+        },
+        {
+          "tokens": {
+            "input": 179,
+            "cached_read": 7597,
+            "cache_write": 179,
+            "output": 155,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00052131,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 24,
+            "total_segments": 27,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2750
+          }
+        },
+        {
+          "tokens": {
+            "input": 882,
+            "cached_read": 7921,
+            "cache_write": 882,
+            "output": 18,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0007884299999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 27,
+            "total_segments": 30,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4823
+          }
+        },
+        {
+          "tokens": {
+            "input": 1486,
+            "cached_read": 8783,
+            "cache_write": 1486,
+            "output": 18,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00117669,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 30,
+            "total_segments": 32,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 1954
+          }
+        },
+        {
+          "tokens": {
+            "input": 1819,
+            "cached_read": 10238,
+            "cache_write": 1819,
+            "output": 506,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0020057399999999998,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 32,
+            "total_segments": 35,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3369
+          }
+        },
+        {
+          "tokens": {
+            "input": 4186,
+            "cached_read": 1294,
+            "cache_write": 4186,
+            "output": 26,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0025816199999999997,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 14,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 10945
+          }
+        },
+        {
+          "tokens": {
+            "input": 492,
+            "cached_read": 5496,
+            "cache_write": 492,
+            "output": 30,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00049608,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 14,
+            "total_segments": 17,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4310
+          }
+        },
+        {
+          "tokens": {
+            "input": 908,
+            "cached_read": 5981,
+            "cache_write": 908,
+            "output": 18,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00074583,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 17,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2286
+          }
+        },
+        {
+          "tokens": {
+            "input": 1486,
+            "cached_read": 6897,
+            "cache_write": 1486,
+            "output": 19,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0011213099999999997,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 20,
+            "total_segments": 22,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2408
+          }
+        },
+        {
+          "tokens": {
+            "input": 2531,
+            "cached_read": 8352,
+            "cache_write": 2531,
+            "output": 74,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0018579599999999999,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 22,
+            "total_segments": 25,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3501
+          }
+        },
+        {
+          "tokens": {
+            "input": 5146,
+            "cached_read": 1078,
+            "cache_write": 5146,
+            "output": 38,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00316554,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 14,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 3983
+          }
+        },
+        {
+          "tokens": {
+            "input": 496,
+            "cached_read": 6250,
+            "cache_write": 496,
+            "output": 44,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0005379,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 14,
+            "total_segments": 17,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3702
+          }
+        },
+        {
+          "tokens": {
+            "input": 925,
+            "cached_read": 6735,
+            "cache_write": 925,
+            "output": 18,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00077865,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 17,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3578
+          }
+        },
+        {
+          "tokens": {
+            "input": 2729,
+            "cached_read": 7651,
+            "cache_write": 2729,
+            "output": 506,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0024741299999999997,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 20,
+            "total_segments": 23,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3073
+          }
+        },
+        {
+          "tokens": {
+            "input": 4120,
+            "cached_read": 2210,
+            "cache_write": 4120,
+            "output": 36,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0025815000000000005,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 15,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 10037
+          }
+        },
+        {
+          "tokens": {
+            "input": 1944,
+            "cached_read": 6358,
+            "cache_write": 1944,
+            "output": 50,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00141714,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 19,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3786
+          }
+        },
+        {
+          "tokens": {
+            "input": 6455,
+            "cached_read": 916,
+            "cache_write": 6455,
+            "output": 43,
+            "reasoning": 0
+          },
+          "cost_usd": 0.003952079999999999,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 15,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 3061
+          }
+        },
+        {
+          "tokens": {
+            "input": 2285,
+            "cached_read": 7382,
+            "cache_write": 2285,
+            "output": 58,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00166206,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 19,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3298
+          }
+        },
+        {
+          "tokens": {
+            "input": 6305,
+            "cached_read": 647,
+            "cache_write": 6305,
+            "output": 30,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00383841,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 2854
+          }
+        },
+        {
+          "tokens": {
+            "input": 3241,
+            "cached_read": 6951,
+            "cache_write": 3241,
+            "output": 56,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00222033,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3285
+          }
+        },
+        {
+          "tokens": {
+            "input": 6499,
+            "cached_read": 1725,
+            "cache_write": 6499,
+            "output": 42,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0040015499999999996,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 3563
+          }
+        },
+        {
+          "tokens": {
+            "input": 3267,
+            "cached_read": 8244,
+            "cache_write": 3267,
+            "output": 59,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0022783200000000003,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2237
+          }
+        },
+        {
+          "tokens": {
+            "input": 6525,
+            "cached_read": 2694,
+            "cache_write": 6525,
+            "output": 26,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00402702,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 3959
+          }
+        },
+        {
+          "tokens": {
+            "input": 2733,
+            "cached_read": 9214,
+            "cache_write": 2733,
+            "output": 67,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00199662,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2829
+          }
+        },
+        {
+          "tokens": {
+            "input": 6017,
+            "cached_read": 2694,
+            "cache_write": 6017,
+            "output": 29,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00372582,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 3569
+          }
+        },
+        {
+          "tokens": {
+            "input": 2371,
+            "cached_read": 8729,
+            "cache_write": 2371,
+            "output": 506,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00229167,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3078
+          }
+        },
+        {
+          "tokens": {
+            "input": 5702,
+            "cached_read": 2210,
+            "cache_write": 5702,
+            "output": 40,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0035354999999999996,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 10746
+          }
+        },
+        {
+          "tokens": {
+            "input": 1862,
+            "cached_read": 7921,
+            "cache_write": 1862,
+            "output": 75,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0014448299999999998,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2258
+          }
+        },
+        {
+          "tokens": {
+            "input": 5604,
+            "cached_read": 1455,
+            "cache_write": 5604,
+            "output": 32,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00344445,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 5423
+          }
+        },
+        {
+          "tokens": {
+            "input": 3243,
+            "cached_read": 7059,
+            "cache_write": 3243,
+            "output": 57,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00222597,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3111
+          }
+        },
+        {
+          "tokens": {
+            "input": 5223,
+            "cached_read": 2694,
+            "cache_write": 5223,
+            "output": 35,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00325662,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 3442
+          }
+        },
+        {
+          "tokens": {
+            "input": 2836,
+            "cached_read": 7921,
+            "cache_write": 2836,
+            "output": 52,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00200163,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3188
+          }
+        },
+        {
+          "tokens": {
+            "input": 6196,
+            "cached_read": 2694,
+            "cache_write": 6196,
+            "output": 39,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00384522,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 3578
+          }
+        },
+        {
+          "tokens": {
+            "input": 2733,
+            "cached_read": 8891,
+            "cache_write": 2733,
+            "output": 52,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00196893,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3381
+          }
+        },
+        {
+          "tokens": {
+            "input": 5583,
+            "cached_read": 2802,
+            "cache_write": 5583,
+            "output": 26,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00346506,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 3464
+          }
+        },
+        {
+          "tokens": {
+            "input": 2707,
+            "cached_read": 8406,
+            "cache_write": 2707,
+            "output": 50,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0019363800000000001,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2073
+          }
+        },
+        {
+          "tokens": {
+            "input": 5475,
+            "cached_read": 2802,
+            "cache_write": 5475,
+            "output": 91,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0034782599999999995,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 5207
+          }
+        },
+        {
+          "tokens": {
+            "input": 3256,
+            "cached_read": 8352,
+            "cache_write": 3256,
+            "output": 62,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0022785600000000002,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3786
+          }
+        },
+        {
+          "tokens": {
+            "input": 6077,
+            "cached_read": 2802,
+            "cache_write": 6077,
+            "output": 33,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0037698599999999994,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 4089
+          }
+        },
+        {
+          "tokens": {
+            "input": 2851,
+            "cached_read": 8891,
+            "cache_write": 2851,
+            "output": 51,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0020385299999999998,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4100
+          }
+        },
+        {
+          "tokens": {
+            "input": 6324,
+            "cached_read": 2694,
+            "cache_write": 6324,
+            "output": 35,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00391722,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 3597
+          }
+        },
+        {
+          "tokens": {
+            "input": 9497,
+            "cached_read": 2802,
+            "cache_write": 9497,
+            "output": 506,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00638946,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 19,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3173
+          }
+        },
+        {
+          "tokens": {
+            "input": 6642,
+            "cached_read": 2802,
+            "cache_write": 6642,
+            "output": 30,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00410526,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 15,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 10835
+          }
+        },
+        {
+          "tokens": {
+            "input": 2404,
+            "cached_read": 9429,
+            "cache_write": 2404,
+            "output": 52,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0017876699999999999,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 19,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3181
+          }
+        },
+        {
+          "tokens": {
+            "input": 6120,
+            "cached_read": 2856,
+            "cache_write": 6120,
+            "output": 26,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0037888799999999992,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 15,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 3788
+          }
+        },
+        {
+          "tokens": {
+            "input": 2705,
+            "cached_read": 8998,
+            "cache_write": 2705,
+            "output": 51,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00195414,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 19,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2110
+          }
+        },
+        {
+          "tokens": {
+            "input": 7780,
+            "cached_read": 647,
+            "cache_write": 7780,
+            "output": 188,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00491301,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 3329
+          }
+        },
+        {
+          "tokens": {
+            "input": 2259,
+            "cached_read": 8567,
+            "cache_write": 2259,
+            "output": 86,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00171561,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5314
+          }
+        },
+        {
+          "tokens": {
+            "input": 5154,
+            "cached_read": 3287,
+            "cache_write": 5154,
+            "output": 35,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0032330099999999997,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 4092
+          }
+        },
+        {
+          "tokens": {
+            "input": 2952,
+            "cached_read": 8460,
+            "cache_write": 2952,
+            "output": 85,
+            "reasoning": 0
+          },
+          "cost_usd": 0.002127,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3278
+          }
+        },
+        {
+          "tokens": {
+            "input": 5995,
+            "cached_read": 2694,
+            "cache_write": 5995,
+            "output": 31,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00371502,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 4513
+          }
+        },
+        {
+          "tokens": {
+            "input": 2526,
+            "cached_read": 8675,
+            "cache_write": 2526,
+            "output": 103,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00189945,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4211
+          }
+        },
+        {
+          "tokens": {
+            "input": 6003,
+            "cached_read": 2802,
+            "cache_write": 6003,
+            "output": 27,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0037182599999999997,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 4382
+          }
+        },
+        {
+          "tokens": {
+            "input": 2626,
+            "cached_read": 8783,
+            "cache_write": 2626,
+            "output": 76,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0019302899999999999,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 19,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2626
+          }
+        },
+        {
+          "tokens": {
+            "input": 7526,
+            "cached_read": 916,
+            "cache_write": 7526,
+            "output": 37,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00458748,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 15,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 4540
+          }
+        },
+        {
+          "tokens": {
+            "input": 1957,
+            "cached_read": 8460,
+            "cache_write": 1957,
+            "output": 54,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0014928,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 19,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5132
+          }
+        },
+        {
+          "tokens": {
+            "input": 5053,
+            "cached_read": 2856,
+            "cache_write": 5053,
+            "output": 30,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0031534799999999997,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 15,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 3372
+          }
+        },
+        {
+          "tokens": {
+            "input": 3229,
+            "cached_read": 7921,
+            "cache_write": 3229,
+            "output": 52,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0022374299999999995,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 19,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4350
+          }
+        },
+        {
+          "tokens": {
+            "input": 5210,
+            "cached_read": 3341,
+            "cache_write": 5210,
+            "output": 40,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00327423,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 3448
+          }
+        },
+        {
+          "tokens": {
+            "input": 4060,
+            "cached_read": 8567,
+            "cache_write": 4060,
+            "output": 67,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00277341,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3170
+          }
+        },
+        {
+          "tokens": {
+            "input": 7317,
+            "cached_read": 3341,
+            "cache_write": 7317,
+            "output": 44,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00454323,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 6131
+          }
+        },
+        {
+          "tokens": {
+            "input": 1512,
+            "cached_read": 10669,
+            "cache_write": 1512,
+            "output": 82,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00132567,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4102
+          }
+        },
+        {
+          "tokens": {
+            "input": 6088,
+            "cached_read": 2856,
+            "cache_write": 6088,
+            "output": 29,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0037732799999999995,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 4603
+          }
+        },
+        {
+          "tokens": {
+            "input": 2731,
+            "cached_read": 8944,
+            "cache_write": 2731,
+            "output": 75,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0019969199999999997,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2982
+          }
+        },
+        {
+          "tokens": {
+            "input": 4261,
+            "cached_read": 3341,
+            "cache_write": 4261,
+            "output": 30,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0026928300000000002,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 4384
+          }
+        },
+        {
+          "tokens": {
+            "input": 1531,
+            "cached_read": 7597,
+            "cache_write": 1531,
+            "output": 506,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00175371,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2880
+          }
+        },
+        {
+          "tokens": {
+            "input": 4713,
+            "cached_read": 3341,
+            "cache_write": 4713,
+            "output": 134,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0030888300000000003,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 10746
+          }
+        },
+        {
+          "tokens": {
+            "input": 1822,
+            "cached_read": 8136,
+            "cache_write": 1822,
+            "output": 53,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00140088,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5124
+          }
+        },
+        {
+          "tokens": {
+            "input": 3892,
+            "cached_read": 3341,
+            "cache_write": 3892,
+            "output": 25,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0024654300000000002,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 3247
+          }
+        },
+        {
+          "tokens": {
+            "input": 1504,
+            "cached_read": 7220,
+            "cache_write": 1504,
+            "output": 57,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0011874,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 1870
+          }
+        },
+        {
+          "tokens": {
+            "input": 3377,
+            "cached_read": 3826,
+            "cache_write": 3377,
+            "output": 22,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00216738,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 2045
+          }
+        },
+        {
+          "tokens": {
+            "input": 2486,
+            "cached_read": 7220,
+            "cache_write": 2486,
+            "output": 87,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0018125999999999997,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 19,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2468
+          }
+        },
+        {
+          "tokens": {
+            "input": 4465,
+            "cached_read": 3341,
+            "cache_write": 4465,
+            "output": 31,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00281643,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 15,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 3474
+          }
+        },
+        {
+          "tokens": {
+            "input": 2178,
+            "cached_read": 7813,
+            "cache_write": 2178,
+            "output": 64,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00161799,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 18,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 1786
+          }
+        },
+        {
+          "tokens": {
+            "input": 5162,
+            "cached_read": 3341,
+            "cache_write": 5162,
+            "output": 27,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0032298300000000004,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 14,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 3537
+          }
+        },
+        {
+          "tokens": {
+            "input": 907,
+            "cached_read": 8513,
+            "cache_write": 907,
+            "output": 51,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00086079,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 14,
+            "total_segments": 18,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3585
+          }
+        },
+        {
+          "tokens": {
+            "input": 3581,
+            "cached_read": 3341,
+            "cache_write": 3581,
+            "output": 18,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0022704300000000004,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 15,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 3070
+          }
+        },
+        {
+          "tokens": {
+            "input": 2744,
+            "cached_read": 6897,
+            "cache_write": 2744,
+            "output": 58,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00192291,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 18,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2939
+          }
+        },
+        {
+          "tokens": {
+            "input": 3635,
+            "cached_read": 3826,
+            "cache_write": 3635,
+            "output": 35,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0023377800000000002,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 15,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 6492
+          }
+        },
+        {
+          "tokens": {
+            "input": 1942,
+            "cached_read": 7490,
+            "cache_write": 1942,
+            "output": 75,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0014799,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 19,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2862
+          }
+        },
+        {
+          "tokens": {
+            "input": 4693,
+            "cached_read": 3826,
+            "cache_write": 4693,
+            "output": 26,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00296178,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 15,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 2556
+          }
+        },
+        {
+          "tokens": {
+            "input": 1802,
+            "cached_read": 8513,
+            "cache_write": 1802,
+            "output": 95,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0014505899999999999,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 19,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3487
+          }
+        },
+        {
+          "tokens": {
+            "input": 4259,
+            "cached_read": 3341,
+            "cache_write": 4259,
+            "output": 80,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00275163,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 3681
+          }
+        },
+        {
+          "tokens": {
+            "input": 2857,
+            "cached_read": 7651,
+            "cache_write": 2857,
+            "output": 56,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00201093,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 8124
+          }
+        },
+        {
+          "tokens": {
+            "input": 5200,
+            "cached_read": 3341,
+            "cache_write": 5200,
+            "output": 30,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00325623,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 4675
+          }
+        },
+        {
+          "tokens": {
+            "input": 3245,
+            "cached_read": 8567,
+            "cache_write": 3245,
+            "output": 506,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00281121,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2563
+          }
+        },
+        {
+          "tokens": {
+            "input": 6612,
+            "cached_read": 3826,
+            "cache_write": 6612,
+            "output": 24,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00411078,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 10340
+          }
+        },
+        {
+          "tokens": {
+            "input": 900,
+            "cached_read": 10453,
+            "cache_write": 900,
+            "output": 51,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00091479,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2462
+          }
+        },
+        {
+          "tokens": {
+            "input": 4192,
+            "cached_read": 4257,
+            "cache_write": 4192,
+            "output": 18,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00266451,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 16,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 3082
+          }
+        },
+        {
+          "tokens": {
+            "input": 2709,
+            "cached_read": 8460,
+            "cache_write": 2709,
+            "output": 111,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0020124,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 16,
+            "total_segments": 19,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3877
+          }
+        },
+        {
+          "tokens": {
+            "input": 3644,
+            "cached_read": 4257,
+            "cache_write": 3644,
+            "output": 27,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00234651,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 15,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 3787
+          }
+        },
+        {
+          "tokens": {
+            "input": 1503,
+            "cached_read": 7921,
+            "cache_write": 1503,
+            "output": 54,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00120423,
+          "kind": "compaction",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 19,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3198
+          }
+        },
+        {
+          "tokens": {
+            "input": 4688,
+            "cached_read": 3826,
+            "cache_write": 4688,
+            "output": 18,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0029491800000000005,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 9,
+            "total_segments": 15,
+            "first_changed": "msg[0].text",
+            "appended_only": false,
+            "breakpoints": [],
+            "gap_ms": 3458
+          }
+        }
+      ],
+      "tool_calls": 80,
+      "tool_errors": 0,
+      "tools_by_name": {
+        "bash": 80
+      },
+      "calls_without_tool": 0,
+      "approvals_asked": 0,
+      "compactions": 50,
+      "rebases": 0,
+      "cache_hit_ratio": 0.6234285969057916,
+      "calls_by_kind": {
+        "compaction": {
+          "calls": 50,
+          "output_tokens": 8207
+        },
+        "step": {
+          "calls": 80,
+          "output_tokens": 3035
+        }
+      },
+      "class": "long",
+      "check_exit_code": 1,
+      "check_output_tail": "ape.test_helpers)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/agd-eval-6EAtTs/ws/test_zz_shape.py\", line 25, in test_helpers\n    r = records.Record(\"A\", \"t\", 3, 10, \"c\")\n        ^^^^^^^^^^^^^^\nAttributeError: module 'records' has no attribute 'Record'\n\n======================================================================\nERROR: test_record_is_a_frozen_ordered_dataclass (test_zz_shape.Shape.test_record_is_a_frozen_ordered_dataclass)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/agd-eval-6EAtTs/ws/test_zz_shape.py\", line 14, in test_record_is_a_frozen_ordered_dataclass\n    R = records.Record\n        ^^^^^^^^^^^^^^\nAttributeError: module 'records' has no attribute 'Record'\n\n======================================================================\nFAIL: test_no_index_access_left (test_zz_shape.Shape.test_no_index_access_left)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/agd-eval-6EAtTs/ws/test_zz_shape.py\", line 39, in test_no_index_access_left\n    self.assertIsNone(pat.search(text), f)\n    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^\nAssertionError: <re.Match object; span=(467, 473), match='r[SKU]'> is not None : /tmp/agd-eval-6EAtTs/ws/cli.py\n\n----------------------------------------------------------------------\nRan 12 tests in 0.003s\n\nFAILED (failures=1, errors=11)\n",
+      "settings": {
+        "arm": "b",
+        "label": "b",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 16000,
+        "budget_tokens": 16000,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": 30000,
+        "compaction_pct": 80,
+        "system_text_chars": 315,
+        "temperature": 0.0
+      },
+      "damage": null
+    },
+    {
+      "task": "long-reread-refactor",
+      "arm": "a",
+      "label": "a@100",
+      "budget_pct": 100,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "cost_cap",
+      "solved": false,
+      "detail": "spending cap",
+      "calls": 14,
+      "tokens": {
+        "input": 18828,
+        "cached_read": 149145,
+        "cache_write": 18828,
+        "output": 1836,
+        "reasoning": 0
+      },
+      "billed_usd": 0.01797435,
+      "wall_ms": 63375,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 687,
+            "cached_read": 970,
+            "cache_write": 687,
+            "output": 40,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0004893,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1069,
+            "tier2_tool_results": 0
+          }
+        },
+        {
+          "tokens": {
+            "input": 498,
+            "cached_read": 1671,
+            "cache_write": 498,
+            "output": 111,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00048212999999999994,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1127,
+            "tier2_tool_results": 596
+          }
+        },
+        {
+          "tokens": {
+            "input": 1948,
+            "cached_read": 2156,
+            "cache_write": 1948,
+            "output": 138,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0013990799999999998,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1273,
+            "tier2_tool_results": 3988
+          }
+        },
+        {
+          "tokens": {
+            "input": 2063,
+            "cached_read": 4203,
+            "cache_write": 2063,
+            "output": 85,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00146589,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1454,
+            "tier2_tool_results": 7823
+          }
+        },
+        {
+          "tokens": {
+            "input": 826,
+            "cached_read": 6250,
+            "cache_write": 826,
+            "output": 159,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0008739,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1566,
+            "tier2_tool_results": 9316
+          }
+        },
+        {
+          "tokens": {
+            "input": 2220,
+            "cached_read": 7113,
+            "cache_write": 2220,
+            "output": 176,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00175659,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1786,
+            "tier2_tool_results": 13457
+          }
+        },
+        {
+          "tokens": {
+            "input": 2604,
+            "cached_read": 9483,
+            "cache_write": 2604,
+            "output": 171,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00205209,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 1984,
+            "tier2_tool_results": 18357
+          }
+        },
+        {
+          "tokens": {
+            "input": 2298,
+            "cached_read": 12231,
+            "cache_write": 2298,
+            "output": 168,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00194733,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 2166,
+            "tier2_tool_results": 22629
+          }
+        },
+        {
+          "tokens": {
+            "input": 1785,
+            "cached_read": 14656,
+            "cache_write": 1785,
+            "output": 273,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0018382799999999999,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 2344,
+            "tier2_tool_results": 25954
+          }
+        },
+        {
+          "tokens": {
+            "input": 1178,
+            "cached_read": 16703,
+            "cache_write": 1178,
+            "output": 125,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0013578899999999998,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 2799,
+            "tier2_tool_results": 27829
+          }
+        },
+        {
+          "tokens": {
+            "input": 67,
+            "cached_read": 17996,
+            "cache_write": 67,
+            "output": 27,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0006124800000000001,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 3063,
+            "tier2_tool_results": 27943
+          }
+        },
+        {
+          "tokens": {
+            "input": 79,
+            "cached_read": 18050,
+            "cache_write": 79,
+            "output": 58,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0006584999999999999,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 3106,
+            "tier2_tool_results": 28036
+          }
+        },
+        {
+          "tokens": {
+            "input": 1361,
+            "cached_read": 18158,
+            "cache_write": 1361,
+            "output": 28,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00139494,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 3206,
+            "tier2_tool_results": 29995
+          }
+        },
+        {
+          "tokens": {
+            "input": 1214,
+            "cached_read": 19505,
+            "cache_write": 1214,
+            "output": 277,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0016459500000000002,
+          "kind": "step",
+          "make_up": {
+            "tools": 1516,
+            "tier0": 200,
+            "tier1": 38,
+            "tier2_conversation": 3243,
+            "tier2_tool_results": 31793
+          }
+        }
+      ],
+      "tool_calls": 34,
+      "tool_errors": 1,
+      "tools_by_name": {
+        "bash": 8,
+        "fs_read": 26
+      },
+      "calls_without_tool": 0,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "rebases": 1,
+      "rebases_by_trigger": {
+        "free_wake": 1
+      },
+      "tiers": {
+        "calls": 14,
+        "tools": 21224,
+        "tier0": 2800,
+        "tier1": 532,
+        "tier2_conversation": 30186,
+        "tier2_tool_results": 247716
+      },
+      "cache_hit_ratio": 0.8879105570538122,
+      "calls_by_kind": {
+        "mind": {
+          "calls": 14,
+          "output_tokens": 1836
+        }
+      },
+      "class": "long",
+      "check_exit_code": 1,
+      "check_output_tail": "ape.test_helpers)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/agd-eval-RkZkqy/ws/test_zz_shape.py\", line 25, in test_helpers\n    r = records.Record(\"A\", \"t\", 3, 10, \"c\")\n        ^^^^^^^^^^^^^^\nAttributeError: module 'records' has no attribute 'Record'\n\n======================================================================\nERROR: test_record_is_a_frozen_ordered_dataclass (test_zz_shape.Shape.test_record_is_a_frozen_ordered_dataclass)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/agd-eval-RkZkqy/ws/test_zz_shape.py\", line 14, in test_record_is_a_frozen_ordered_dataclass\n    R = records.Record\n        ^^^^^^^^^^^^^^\nAttributeError: module 'records' has no attribute 'Record'\n\n======================================================================\nFAIL: test_no_index_access_left (test_zz_shape.Shape.test_no_index_access_left)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/agd-eval-RkZkqy/ws/test_zz_shape.py\", line 39, in test_no_index_access_left\n    self.assertIsNone(pat.search(text), f)\n    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^\nAssertionError: <re.Match object; span=(467, 473), match='r[SKU]'> is not None : /tmp/agd-eval-RkZkqy/ws/cli.py\n\n----------------------------------------------------------------------\nRan 12 tests in 0.002s\n\nFAILED (failures=1, errors=11)\n",
+      "settings": {
+        "arm": "a",
+        "label": "a@100",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 16000,
+        "budget_tokens": 16000,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": null,
+        "compaction_pct": null,
+        "system_text_chars": 315,
+        "temperature": 0.0,
+        "elision": "budget"
+      },
+      "damage": null
+    }
+  ]
+}

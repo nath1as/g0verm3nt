@@ -1,0 +1,15 @@
+description = "Migrate 14 modules from a deprecated positional-dict config API to a typed Settings object."
+class = "long"
+prompt = '''
+This directory holds `core.py` (the current API: a typed `Settings` object and helpers) and `legacy.py` (a deprecated API that is being deleted), plus `MIGRATION.md` with the mapping between them. All fourteen modules `m01_*.py` .. `m14_*.py` still use the legacy API. Migrate every one of them to `core.py` so that each public function takes a `Settings` object instead of the old config dict, with unchanged behaviour, and so that no module mentions `legacy` any more. Update the existing `test_*.py` files to the new API as well. Do not change `core.py`.
+'''
+check = 'python3 -W error::DeprecationWarning -m unittest -q'
+
+[limits]
+max_steps = 80
+timeout_s = 1800
+check_timeout_s = 180
+
+[estimate]
+calls = 45
+tool_tokens_per_call = 1500

@@ -21,6 +21,8 @@ use super::task::{Task, sequences};
 
 /// Tool list, system text and a task prompt, in tokens (measured on the built-in suite).
 pub const BASE_PROMPT_TOKENS: u64 = 1_800;
+/// Arm M's first call: one tool definition, a six-line system text and the task prompt.
+pub const MINIMAL_BASE_PROMPT_TOKENS: u64 = 700;
 pub const OUTPUT_TOKENS_PER_CALL: u64 = 220;
 pub const CALL_OVERHEAD_TOKENS: u64 = 150;
 
@@ -29,23 +31,27 @@ pub const CALL_OVERHEAD_TOKENS: u64 = 150;
 pub struct ArmSet {
     pub a: bool,
     pub b: bool,
+    /// Arm M, the minimal arm.
+    #[serde(default)]
+    pub minimal: bool,
     pub memory: bool,
     pub damaged: bool,
 }
 
 impl ArmSet {
     pub fn parse(s: &str) -> Result<Self, String> {
-        let mut set = ArmSet { a: false, b: false, memory: false, damaged: false };
+        let mut set = ArmSet { a: false, b: false, minimal: false, memory: false, damaged: false };
         for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             match part {
                 "a" => set.a = true,
                 "b" => set.b = true,
+                "m" => set.minimal = true,
                 "memory" => set.memory = true,
                 "damaged" => set.damaged = true,
-                other => return Err(format!("unknown arm `{other}` (expected a, b, memory, damaged)")),
+                other => return Err(format!("unknown arm `{other}` (expected a, b, m, memory, damaged)")),
             }
         }
-        if !(set.a || set.b || set.memory || set.damaged) {
+        if !(set.a || set.b || set.minimal || set.memory || set.damaged) {
             return Err("no arm selected".into());
         }
         Ok(set)
@@ -53,7 +59,7 @@ impl ArmSet {
 
     pub fn names(&self) -> Vec<&'static str> {
         let mut v = Vec::new();
-        for (on, n) in [(self.a, "a"), (self.b, "b"), (self.memory, "memory"), (self.damaged, "damaged")] {
+        for (on, n) in [(self.a, "a"), (self.b, "b"), (self.minimal, "m"), (self.memory, "memory"), (self.damaged, "damaged")] {
             if on {
                 v.push(n);
             }
@@ -86,6 +92,8 @@ pub fn parse_budgets(s: &str) -> Result<Vec<u32>, String> {
 pub enum Unit {
     /// One task on arm B.
     B { task: String },
+    /// One task on arm M (minimal).
+    M { task: String },
     /// One task on arm A at a budget.
     A { task: String, budget_pct: u32 },
     /// A whole sequence on arm A in a memory mode (`carried`, `reset` or `damaged`).
@@ -127,10 +135,15 @@ impl Estimate {
 /// Estimate one run: `calls` calls, `tool_tokens` per call, context capped at `cap_tokens`,
 /// starting with `carried` tokens of memory.
 pub fn estimate_run(calls: u32, tool_tokens: u32, cap_tokens: u64, carried: u64, p: &ModelPricing) -> Estimate {
+    estimate_run_with_base(calls, tool_tokens, cap_tokens, carried, BASE_PROMPT_TOKENS, p)
+}
+
+/// [`estimate_run`] with the first call's size given.
+pub fn estimate_run_with_base(calls: u32, tool_tokens: u32, cap_tokens: u64, carried: u64, base: u64, p: &ModelPricing) -> Estimate {
     let mut e = Estimate::default();
     let mut prev: u64 = 0;
     for i in 0..u64::from(calls.max(1)) {
-        let ctx = (BASE_PROMPT_TOKENS + carried + i * (u64::from(tool_tokens) + CALL_OVERHEAD_TOKENS)).min(cap_tokens.max(BASE_PROMPT_TOKENS));
+        let ctx = (base + carried + i * (u64::from(tool_tokens) + CALL_OVERHEAD_TOKENS)).min(cap_tokens.max(base));
         let read = prev.min(ctx);
         let fresh = ctx - read;
         if i == 0 {
@@ -178,6 +191,11 @@ pub fn build_plan(i: &PlanInput<'_>) -> Vec<PlannedRun> {
             if i.arms.b {
                 out.push(PlannedRun { unit: Unit::B { task: t.name.clone() }, repeat, est: run_estimate(t, full_cap, 0, &i.pricing) });
             }
+            if i.arms.minimal {
+                let calls = t.hints.calls.min(u32::try_from(t.limits.max_steps).unwrap_or(u32::MAX));
+                let est = estimate_run_with_base(calls, t.hints.tool_tokens_per_call, i.window_tokens, 0, MINIMAL_BASE_PROMPT_TOKENS, &i.pricing);
+                out.push(PlannedRun { unit: Unit::M { task: t.name.clone() }, repeat, est });
+            }
             if i.arms.a {
                 for &b in i.budgets {
                     let cap = i.window_tokens * u64::from(b) / 100;
@@ -220,6 +238,7 @@ impl Unit {
     pub fn label(&self) -> String {
         match self {
             Unit::B { .. } => "b".into(),
+            Unit::M { .. } => "m".into(),
             Unit::A { budget_pct, .. } => format!("a@{budget_pct}"),
             Unit::Sequence { mode, .. } => match mode.as_str() {
                 "carried" => "memory_carried".into(),
@@ -238,6 +257,9 @@ mod tests {
     fn arms_and_budgets_parse_and_reject_nonsense() {
         let a = ArmSet::parse("a,b,memory").unwrap();
         assert!(a.a && a.b && a.memory && !a.damaged);
+        let m = ArmSet::parse("a,b,m").unwrap();
+        assert!(m.a && m.b && m.minimal && !m.memory && !ArmSet::parse("a,b").unwrap().minimal);
+        assert_eq!(m.names(), ["a", "b", "m"]);
         assert!(ArmSet::parse("a,x").is_err() && ArmSet::parse("").is_err());
         assert_eq!(parse_budgets("100, 50,25,50").unwrap(), vec![100, 50, 25]);
         assert!(parse_budgets("0").is_err() && parse_budgets("101").is_err() && parse_budgets("x").is_err());

@@ -1,0 +1,15 @@
+description = "Find the few anomalous records across 12 large log files and fix two bugs in a small analysis tool."
+class = "long"
+prompt = '''
+`data/` holds twelve request logs, `region-01.log` .. `region-12.log` (each 500-600 lines), and `FORMAT.md` describes the format and defines what counts as an anomalous record and its kind. A handful of records across these files are anomalous. Write their list to `anomalies.txt` in this directory, one per line as `<file name> <SEQ> <kind>` (for example `region-03.log 42 checksum`), using the kind names from `FORMAT.md`. Also, `analyze.py` (a small latency summary tool) reports wrong numbers for some of the files: find the two bugs and fix them, so that it follows `FORMAT.md`. Do not change the files in `data/`.
+'''
+check = 'python3 -m unittest -q'
+
+[limits]
+max_steps = 80
+timeout_s = 1800
+check_timeout_s = 180
+
+[estimate]
+calls = 30
+tool_tokens_per_call = 6000

@@ -60,6 +60,22 @@ fn default_budget_tokens() -> usize {
     DEFAULT_BUDGET_TOKENS
 }
 
+fn default_midturn_keep_recent_steps() -> usize {
+    3
+}
+
+fn default_transport_retries() -> usize {
+    2
+}
+
+fn default_transport_retry_backoff_ms() -> u64 {
+    1500
+}
+
+fn default_call_timeout_ms() -> u64 {
+    120_000
+}
+
 fn default_idle_sleep_grace_ms() -> u64 {
     DEFAULT_IDLE_SLEEP_GRACE_MS
 }
@@ -292,6 +308,23 @@ pub struct AgdConfig {
     pub default_model: String,
     #[serde(default = "default_budget_tokens")]
     pub budget_tokens: usize,
+    /// Within a turn, past 85% of `budget_tokens` all but the latest this many steps (at least 1)
+    /// of the running exchange are shown to the model compacted.
+    #[serde(default = "default_midturn_keep_recent_steps")]
+    pub midturn_keep_recent_steps: usize,
+    /// Retries of a model call after a transient transport error (nothing delivered yet).
+    #[serde(default = "default_transport_retries")]
+    pub transport_retries: usize,
+    /// First backoff before such a retry, doubled per attempt, capped at 15 s.
+    #[serde(default = "default_transport_retry_backoff_ms")]
+    pub transport_retry_backoff_ms: u64,
+    /// Per-call HTTP timeout (curl `--max-time`).
+    #[serde(default = "default_call_timeout_ms")]
+    pub call_timeout_ms: u64,
+    /// How tool results are shortened for the model: `budget` (whole up to 3% of
+    /// `budget_tokens`, at 4 bytes per token, at least 8 KiB), `legacy` (fixed 8 KiB rules) or `off`.
+    #[serde(default)]
+    pub elision: agd_core::elision::ElisionMode,
     pub daily_budget_usd: Option<f64>,
     #[serde(default = "default_idle_sleep_grace_ms")]
     pub idle_sleep_grace_ms: u64,
@@ -506,6 +539,11 @@ impl Default for AgdConfig {
         Self {
             default_model: default_model(),
             budget_tokens: default_budget_tokens(),
+            midturn_keep_recent_steps: default_midturn_keep_recent_steps(),
+            transport_retries: default_transport_retries(),
+            transport_retry_backoff_ms: default_transport_retry_backoff_ms(),
+            call_timeout_ms: default_call_timeout_ms(),
+            elision: Default::default(),
             daily_budget_usd: None,
             idle_sleep_grace_ms: default_idle_sleep_grace_ms(),
             providers: ProvidersConfig::default(),

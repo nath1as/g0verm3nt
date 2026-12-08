@@ -445,6 +445,62 @@ pub struct BuiltInToolSuite<B: ContinuumBackend + Send + 'static> {
     /// Default value for `fs_read`'s optional `hashlines` parameter when omitted (`true` by
     /// default so edits work out of the box; set `false` for read-only suites to save tokens).
     default_hashlines: bool,
+    /// Ablation switch (`agd eval --a-disable fold`): `false` answers a long file read in full
+    /// instead of folding it. `true` by default.
+    fold_long_reads: bool,
+    /// Ablation switch (`--a-disable residual`): `false` answers a repeated read with the content
+    /// instead of an `[unchanged_residual]` stub. `true` by default.
+    residual_stubs: bool,
+    /// How `verify_cmd` output is shortened (the daemon's mode; `--a-disable elision` is
+    /// [`ElisionConfig::off`]). The legacy rules by default.
+    elision: ElisionConfig,
+}
+
+/// Tool-output shaping to switch off, for ablation runs. All `false` (the default): nothing
+/// changes. `plain` is [`BuiltInToolSuite::with_plain_outputs`] (no fold, no stub); `fold` and
+/// `residual` switch off one of the two; `hashline` makes `fs_read` omit line hashes unless the
+/// caller asks for them (`hashlines: true`), as [`BuiltInToolSuite::with_default_hashlines`] does.
+/// Two more switches change the prompt surface instead: `extras` offers the model only the
+/// built-in core tools (what arm B gets), `tier0` drops the harness's own tier-0 sections so the
+/// system text is the instructions alone. `elision` passes tool results to the model unshortened
+/// apart from a plain cut at [`crate::telemetry::baseline::TOOL_OUTPUT_CAP_CHARS`] (arm B's cap).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToolAblation {
+    pub plain: bool,
+    pub fold: bool,
+    pub residual: bool,
+    pub hashline: bool,
+    pub extras: bool,
+    pub tier0: bool,
+    pub elision: bool,
+}
+
+impl ToolAblation {
+    /// Parse a comma list of `fold`, `residual`, `hashline`, `plain`, `extras`, `tier0`, `elision` (empty: none).
+    pub fn parse(list: &str) -> std::result::Result<Self, String> {
+        let mut a = Self::default();
+        for part in list.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            match part {
+                "plain" => a.plain = true,
+                "fold" => a.fold = true,
+                "residual" => a.residual = true,
+                "hashline" => a.hashline = true,
+                "extras" => a.extras = true,
+                "tier0" => a.tier0 = true,
+                "elision" => a.elision = true,
+                other => return Err(format!("unknown --a-disable value `{other}` (expected fold, residual, hashline, plain, extras, tier0, elision)")),
+            }
+        }
+        Ok(a)
+    }
+
+    /// The switched-off parts by name, in a fixed order.
+    pub fn names(&self) -> Vec<String> {
+        [("fold", self.fold), ("residual", self.residual), ("hashline", self.hashline), ("plain", self.plain), ("extras", self.extras), ("tier0", self.tier0), ("elision", self.elision)]
+            .into_iter()
+            .filter_map(|(n, on)| on.then(|| n.to_string()))
+            .collect()
+    }
 }
 
 /// Receives the notices a tool call wants shown to the user.
@@ -475,6 +531,9 @@ impl<B: ContinuumBackend + Send + 'static> Clone for BuiltInToolSuite<B> {
             command_memory: Arc::clone(&self.command_memory),
             plain_outputs: self.plain_outputs,
             default_hashlines: self.default_hashlines,
+            fold_long_reads: self.fold_long_reads,
+            residual_stubs: self.residual_stubs,
+            elision: self.elision.clone(),
         }
     }
 }
@@ -527,7 +586,40 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             command_memory: Arc::default(),
             plain_outputs: false,
             default_hashlines: true,
+            fold_long_reads: true,
+            residual_stubs: true,
+            elision: ElisionConfig::default(),
         }
+    }
+
+    /// Whether a long file read without a range is folded.
+    fn folds_long_reads(&self) -> bool {
+        !self.plain_outputs && self.fold_long_reads
+    }
+
+    /// Whether reads are remembered per epoch (repeated reads answered with a stub).
+    fn stubs_repeat_reads(&self) -> bool {
+        !self.plain_outputs && self.residual_stubs
+    }
+
+    /// Switch off parts of the tool-output shaping (`agd eval --a-disable`); the default
+    /// [`ToolAblation`] changes nothing.
+    pub fn with_ablation(mut self, a: ToolAblation) -> Self {
+        self.plain_outputs |= a.plain;
+        self.fold_long_reads &= !a.fold;
+        self.residual_stubs &= !a.residual;
+        self.default_hashlines &= !a.hashline;
+        if a.elision {
+            self.elision = ElisionConfig::off(crate::telemetry::baseline::TOOL_OUTPUT_CAP_CHARS);
+        }
+        self
+    }
+
+    /// How `verify_cmd` output is shortened; keep it equal to the engine's (`--a-disable elision`
+    /// set through [`Self::with_ablation`] wins when this is not called).
+    pub fn with_elision(mut self, elision: ElisionConfig) -> Self {
+        self.elision = elision;
+        self
     }
 
     /// Answer reads like an ordinary harness would (see [`Self::plain_outputs`] field docs):
@@ -549,6 +641,11 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         let mut suite = Self::with_effector_at(root, self.backend.clone(), effector);
         suite.notice_sink = self.notice_sink.clone();
         suite.receipt_seq = Arc::clone(&self.receipt_seq);
+        suite.plain_outputs = self.plain_outputs;
+        suite.default_hashlines = self.default_hashlines;
+        suite.fold_long_reads = self.fold_long_reads;
+        suite.residual_stubs = self.residual_stubs;
+        suite.elision = self.elision.clone();
         suite
     }
 
@@ -985,7 +1082,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
 
             let slice = if parsed.start_line.is_some() || parsed.end_line.is_some() {
                 Some(format!("{start}..={end}"))
-            } else if !parsed.force_full && !self.plain_outputs && total_lines > AUTO_FOLD_LINE_THRESHOLD {
+            } else if !parsed.force_full && self.folds_long_reads() && total_lines > AUTO_FOLD_LINE_THRESHOLD {
                 Some(format!(
                     "fold:1..={}/{}",
                     AUTO_FOLD_HEAD_LINES.min(total_lines),
@@ -1005,7 +1102,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             (tracker.tracked_paths().is_empty(), tracker.epoch())
         };
         let use_hashlines = parsed.hashlines.unwrap_or(self.default_hashlines);
-        let remembers = reads_are_remembered_for(&ctx.principal) && !self.plain_outputs;
+        let remembers = reads_are_remembered_for(&ctx.principal) && self.stubs_repeat_reads();
         let cache_key = (
             relpath.clone(),
             parsed.start_line,
@@ -1036,7 +1133,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             && parsed.start_line.is_none()
             && parsed.end_line.is_none()
             && !parsed.force_full
-            && !self.plain_outputs
+            && self.folds_long_reads()
             && total_lines > AUTO_FOLD_LINE_THRESHOLD;
         let baseline_full = match range_bounds {
             Some((start, end)) if residual_hit || folded => {
@@ -1057,7 +1154,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                     if parsed.start_line.is_none()
                         && parsed.end_line.is_none()
                         && !parsed.force_full
-                        && !self.plain_outputs
+                        && self.folds_long_reads()
                         && total_lines > AUTO_FOLD_LINE_THRESHOLD =>
                 {
                     render_auto_fold(&relpath, &lines, use_hashlines)
@@ -1403,7 +1500,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             format_post_edit_hashlines(&updated_content, &converted_edits);
         if let Some((win_start, win_end)) = single_window
             && reads_are_remembered_for(&ctx.principal)
-            && !self.plain_outputs
+            && self.stubs_repeat_reads()
         {
             let epoch = self.context_epoch();
             let mut cache = self
@@ -2160,7 +2257,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             Some(change) => format!("{change}\n{text}"),
             None => text,
         });
-        let elided = elide_tool_output(&combined, Some(exit_code), &ElisionConfig::default());
+        let elided = elide_tool_output(&combined, Some(exit_code), &self.elision);
         Ok(Some(VerifyRun {
             exit: exit_code,
             text: elided.content,
@@ -4501,6 +4598,8 @@ mod tests {
             head_lines: 4,
             tail_lines: 4,
             max_diagnostic_lines: 5,
+            off: false,
+            full_bytes: 0,
         };
         let dispatcher = ToolDispatcher::new(registry, policy, redactor, elision)
             .with_approval_handler(Arc::new(FnApprovalHandler(

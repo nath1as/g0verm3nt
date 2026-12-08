@@ -1,0 +1,15 @@
+description = "Six independent bugs behind a check runner that prints ~25 KB of debug noise on every run and stops at the first failing suite."
+class = "long"
+prompt = '''
+`python3 run_tests.py` checks the small library in this directory (`wrap.py`, `csvline.py`, `versions.py`, `ranges.py`, `human.py`, `dates.py`). It runs the suites in order, prints a very large amount of debug output, and stops running further suites once one suite has failures. The library has several independent bugs. Find and fix all of them in the library modules, so that every suite passes (`python3 run_tests.py` exits 0). The docstrings say what each function is meant to do. Do not change `run_tests.py` or `cases.py`.
+'''
+check = 'python3 run_tests.py > /dev/null'
+
+[limits]
+max_steps = 80
+timeout_s = 1800
+check_timeout_s = 180
+
+[estimate]
+calls = 30
+tool_tokens_per_call = 5000

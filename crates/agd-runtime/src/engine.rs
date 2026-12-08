@@ -30,7 +30,7 @@ use agd_core::backend::{ContinuumBackend, MountRecord, RecallHit, StoredFact};
 use agd_core::edit::TurnDiffTracker;
 use agd_core::elision::{ElisionConfig, elide_tool_output};
 use crate::telemetry::events::{
-    ArgsIssue, AssistantMessage, AssistantPart, CallPlan, EditResult, Sized, ToolEvent, TurnObserver,
+    ArgsIssue, AssistantMessage, AssistantPart, CallPlan, EditResult, MidturnSizes, Sized, ToolEvent, TurnObserver,
     TurnStart, fnv1a64,
 };
 use agd_core::policy::{
@@ -1727,7 +1727,8 @@ impl ToolDispatcher {
             None => (elide_tool_output(redacted_full, raw.exit_code, &self.elision), false),
         };
         // Preserve the first failure or complete test totals even if elision drops that line.
-        if name == "bash" && (output.was_elided || delta)
+        let whole = self.elision.full_bytes > 0 && output.content.len() <= self.elision.full_bytes;
+        if name == "bash" && !self.elision.off && (output.was_elided || (delta && !whole))
             && let Some(finding) = crate::operation_result::finding(name, redacted_full, raw.is_error)
             && crate::operation_result::finding(name, &output.content, raw.is_error).as_ref() != Some(&finding)
         {
@@ -2654,6 +2655,12 @@ struct EpochState {
     last_turn_ms: Option<u64>,
     last_model: Option<ModelId>,
     chars_per_token: f64,
+    /// Model `chars_per_token` was calibrated for (a switch resets it) and whether a real
+    /// observation is in it yet (the first one replaces the default instead of averaging).
+    #[serde(default)]
+    cpt_model: Option<ModelId>,
+    #[serde(default)]
+    cpt_observed: bool,
     next_stream_seq: u64,
     next_receipt_seq: u64,
     next_tool_log_seq: u64,
@@ -2675,6 +2682,8 @@ impl Default for EpochState {
             last_turn_ms: None,
             last_model: None,
             chars_per_token: DEFAULT_CHARS_PER_TOKEN,
+            cpt_model: None,
+            cpt_observed: false,
             next_stream_seq: 1,
             next_receipt_seq: 1,
             next_tool_log_seq: 1,
@@ -2688,6 +2697,39 @@ impl Default for EpochState {
             clean_requested: false,
             epoch_bank0_tools: None,
         }
+    }
+}
+
+/// Prompt tokens a call actually sent: `input + cache read + cache write`, which holds for every
+/// dialect (the parsers subtract OpenAI-style cached subsets from `input`). Some providers
+/// (Synthetic's Anthropic endpoint) report a cache write equal to `input` on a call, which would
+/// count the same tokens twice; such a write is not added (as in `eval::runner::Tokens::total`).
+fn real_prompt_tokens(u: &UsageReport) -> u64 {
+    let mirrored = if u.input_tokens > 0 && u.cache_write_tokens == u.input_tokens { u.cache_write_tokens } else { 0 };
+    u.input_tokens + u.cached_input_tokens + u.cache_write_tokens - mirrored
+}
+
+impl EpochState {
+    /// Fold one call's real usage into the characters-per-token estimate: the ratio of the
+    /// request's characters to its real prompt tokens, averaged 1:1 with the previous value
+    /// (the first observation replaces the default), clamped, and reset by a model switch.
+    /// A provider's fixed overhead (the Codex CLI's own prompt) is not modelled: the ratio
+    /// over-counts small prompts there.
+    fn calibrate_cpt(&mut self, model: &ModelId, chars: usize, real_tokens: u64) {
+        if self.cpt_model.as_ref() != Some(model) {
+            if self.cpt_model.is_some() {
+                self.chars_per_token = DEFAULT_CHARS_PER_TOKEN;
+                self.cpt_observed = false;
+            }
+            self.cpt_model = Some(model.clone());
+        }
+        if chars == 0 || real_tokens == 0 {
+            return;
+        }
+        let observed = (chars as f64 / real_tokens as f64)
+            .clamp(agd_core::resolve::MIN_CHARS_PER_TOKEN, agd_core::resolve::MAX_CHARS_PER_TOKEN);
+        self.chars_per_token = if self.cpt_observed { (self.chars_per_token + observed) / 2.0 } else { observed };
+        self.cpt_observed = true;
     }
 }
 
@@ -2724,9 +2766,17 @@ pub struct TurnEngineConfig {
     pub budget_tokens: usize,
     pub max_steps_per_turn: usize,
     pub max_overflow_retries: usize,
+    /// Retries of a model call that failed with a transient transport error before any of the
+    /// response was delivered (identical request each time).
+    pub transport_retries: usize,
+    /// First backoff before such a retry; doubled per attempt, capped at 15 s.
+    pub transport_retry_backoff_ms: u64,
     pub supports_vision: Option<bool>,
     pub rebase_retain_recent_exchanges: usize,
     pub rebase_compact_tool_bytes: usize,
+    /// Mid-turn compaction of the in-flight exchange keeps this many of its latest steps verbatim
+    /// (at least 1). Older steps are rendered compacted, see [`compact_steps_for_view`].
+    pub midturn_keep_recent_steps: usize,
     pub generate_options: GenerateOptions,
     /// Optional per-store cache routing for dialects that accept a key.
     #[serde(skip)]
@@ -2735,6 +2785,10 @@ pub struct TurnEngineConfig {
     /// calls, with role `subagent`). Not part of the serialised config.
     #[serde(skip)]
     pub subagent_observer: ObserverSlot,
+    /// When set, the model is offered only the frozen tools with these names (`agd eval
+    /// --a-disable extras`). `None`: all of them.
+    #[serde(default)]
+    pub only_tools: Option<Vec<String>>,
 }
 
 /// An optional [`TurnObserver`] inside a config: cloneable, printable, never serialised, and
@@ -2760,12 +2814,16 @@ impl Default for TurnEngineConfig {
             budget_tokens: 128_000,
             max_steps_per_turn: usize::MAX,
             max_overflow_retries: 3,
+            transport_retries: 2,
+            transport_retry_backoff_ms: 1500,
             supports_vision: None,
             rebase_retain_recent_exchanges: 8,
             rebase_compact_tool_bytes: 512,
+            midturn_keep_recent_steps: 3,
             generate_options: GenerateOptions::default(),
             prompt_cache_scope: None,
             subagent_observer: ObserverSlot::default(),
+            only_tools: None,
         }
     }
 }
@@ -2869,6 +2927,8 @@ pub struct TurnReport {
     pub steps_executed: usize,
     pub rebased: Option<RebaseTrigger>,
     pub overflow_retries: usize,
+    #[serde(default)]
+    pub transport_retries: usize,
     pub pending_steer: Option<String>,
     pub effective_taint: TaintLevel,
     pub frozen_tools_count: usize,
@@ -3361,7 +3421,10 @@ async fn execute_turn_loop<B: ContinuumBackend>(
     let (_, mut target_model) = router.resolve_alias(&active_model_alias)?;
     let mut cache_spec = ProviderCacheSpec::for_model(&target_model);
     let mut supports_vision = config.supports_vision.unwrap_or(cache_spec.supports_vision);
-    let base_frozen_tools = dispatcher.frozen_tools_for_role(params.agent_role);
+    let mut base_frozen_tools = dispatcher.frozen_tools_for_role(params.agent_role);
+    if let Some(only) = &config.only_tools {
+        base_frozen_tools.retain(|t| only.contains(&t.name));
+    }
 
     let mut epoch_state = load_epoch_state(backend, &params.owner_shard)?;
     if let Some(allow) = &params.allowed_bank0_tools
@@ -3377,8 +3440,9 @@ async fn execute_turn_loop<B: ContinuumBackend>(
     {
         names.push("task_update".into());
     }
-    let mut frozen_tools =
-        apply_bank0_filter(base_frozen_tools.clone(), epoch_state.epoch_bank0_tools.as_deref());
+    // With `only_tools` the list is fixed: the decider's per-epoch subset does not narrow it.
+    let bank0_for = |s: &EpochState| if config.only_tools.is_some() { None } else { s.epoch_bank0_tools.clone() };
+    let mut frozen_tools = apply_bank0_filter(base_frozen_tools.clone(), bank0_for(&epoch_state).as_deref());
     let mut frozen_tools_count = frozen_tools.len();
     let turn_now_ms = params.now_ms.unwrap_or_else(current_time_ms);
     let seq = epoch_state.next_stream_seq;
@@ -3410,6 +3474,13 @@ async fn execute_turn_loop<B: ContinuumBackend>(
     let mut open_tool_loop_model: Option<ModelId> = None;
     let mut rebased_trigger: Option<RebaseTrigger> = None;
     let mut overflow_retries: usize = 0;
+    let mut transport_retries: usize = 0;
+    // Mid-turn compaction: how the in-flight exchange is rendered (the stored one stays verbatim),
+    // and the prompt size the provider reported for the previous call of this turn.
+    let mut midturn = MidturnView::default();
+    // Real prompt tokens and request characters of the previous call of this turn.
+    let mut last_call: Option<(u64, usize)> = None;
+    let mut midturn_sizes_for_next_call: Option<MidturnSizes> = None;
     let mut total_usage = UsageReport::default();
     let mut total_tokens_used: u64 = 0;
     let mut pending_steer: Option<String> = None;
@@ -3461,7 +3532,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             &params.shard_prefix_filters,
             &params.extra_tier0,
             diff_tracker.as_deref(),
-            &current_exchange,
+            &exchange_view(&current_exchange, &midturn),
             open_tool_loop_model.is_some(),
         )?;
         mat_input.tier1_preface = crate::folder_index::tier1_head(
@@ -3489,10 +3560,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             if let Some(allow) = &params.allowed_bank0_tools {
                 epoch_state.epoch_bank0_tools = Some(allow.clone());
             }
-            frozen_tools = apply_bank0_filter(
-                base_frozen_tools.clone(),
-                epoch_state.epoch_bank0_tools.as_deref(),
-            );
+            frozen_tools = apply_bank0_filter(base_frozen_tools.clone(), bank0_for(&epoch_state).as_deref());
             frozen_tools_count = frozen_tools.len();
             if let Some(tx) = &params.event_tx {
                 let name = serde_json::to_value(&trigger)
@@ -3519,7 +3587,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                 &params.shard_prefix_filters,
                 &params.extra_tier0,
                 diff_tracker.as_deref(),
-                &current_exchange,
+                &exchange_view(&current_exchange, &midturn),
                 false,
             )?;
             mat_input.tier1_preface = crate::folder_index::tier1_head(
@@ -3527,6 +3595,58 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             params.folder_index.as_ref(),
         );
             plan = resolve.materialize(&mat_input)?;
+        }
+
+        // Mid-turn compaction: within one turn nothing else enforces the context budget. Past
+        // 85% of it the older steps of the in-flight exchange are rendered compacted, down to a
+        // low-water mark. The size is what the provider counted for the previous call plus the
+        // calibrated estimate of what changed since; with no such call, the plain estimate.
+        if step_idx > 0 {
+            let cpt = epoch_state.chars_per_token;
+            let size = |p: &agd_core::resolve::PromptPlan| -> usize {
+                match last_call {
+                    Some((real, chars)) => {
+                        (real as f64 + (p.char_count() as f64 - chars as f64) / cpt).max(0.0).ceil() as usize
+                    }
+                    None => p.estimated_tokens,
+                }
+            };
+            let over = |p: &agd_core::resolve::PromptPlan, pct: u128| {
+                (size(p) as u128) * 100 > (config.budget_tokens as u128) * pct
+            };
+            if over(&plan, 85) {
+                let est_before = plan.estimated_tokens as u64;
+                let mut keep = config.midturn_keep_recent_steps.max(1);
+                let mut advanced = false;
+                loop {
+                    let target = current_exchange.steps.len().saturating_sub(keep);
+                    if advance_midturn_marker(&mut midturn, &current_exchange.steps, target) {
+                        advanced = true;
+                        if let Some(last) = mat_input.tier2_exchanges.last_mut() {
+                            *last = exchange_view(&current_exchange, &midturn).into_owned();
+                        }
+                        plan = resolve.materialize(&mat_input)?;
+                    }
+                    if (advanced && !over(&plan, MIDTURN_LOW_WATER_PCT)) || keep == 1 {
+                        break;
+                    }
+                    keep -= 1;
+                }
+                if advanced {
+                    note_midturn_compaction(
+                        params.event_tx.as_ref(),
+                        diff_tracker.as_deref(),
+                        observer.is_some().then_some(&mut rebase_for_next_call),
+                        &mut rebased_trigger,
+                    );
+                    midturn_sizes_for_next_call = Some(MidturnSizes {
+                        est_before,
+                        est_after: plan.estimated_tokens as u64,
+                        prev_real_prompt: last_call.map_or(0, |(real, _)| real),
+                        budget_tokens: config.budget_tokens as u64,
+                    });
+                }
+            }
         }
 
         // Validate wire invariants explicitly with open_tool_loop_model pinning before dispatch.
@@ -3539,6 +3659,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
 
         // Dispatch inference with automatic ContextOverflow (413) shrink-and-retry recovery.
         let mut call_attempt = 0usize;
+        let mut step_transport_retries = 0usize;
         let response = loop {
             if let Some(obs) = &observer {
                 let breakdown = plan.breakdown(mat_input.chars_per_token);
@@ -3549,6 +3670,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                     budget_tokens: config.budget_tokens,
                     chars_per_token: mat_input.chars_per_token,
                     rebase_trigger: rebase_for_next_call.take().as_deref(),
+                    midturn: midturn_sizes_for_next_call.take(),
                     retried: call_attempt > 0,
                     full_tools: &base_frozen_tools,
                     system: Sized::of_parts(plan.system_texts()),
@@ -3568,7 +3690,10 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             let event_redactor = dispatcher.redactor.clone();
             let mut filter = CommitStreamFilter::default();
             let awaiting_workers = workers.pending();
+            // Set once the provider hands over any of the response: from then on no retry.
+            let mut delivered = false;
             let mut on_event = |mut ev: StreamEvent| {
+                delivered = true;
                 let Some(tx) = &event_tx else { return };
                 match &mut ev {
                     StreamEvent::TextDelta { text } => {
@@ -3639,6 +3764,36 @@ async fn execute_turn_loop<B: ContinuumBackend>(
 
             match gen_result {
                 Ok(resp) => break Some(resp),
+                Err(err)
+                    if !delivered
+                        && err.is_transient()
+                        && step_transport_retries < config.transport_retries =>
+                {
+                    let delay_ms = config
+                        .transport_retry_backoff_ms
+                        .saturating_mul(1u64 << step_transport_retries.min(20))
+                        .min(15_000);
+                    step_transport_retries += 1;
+                    transport_retries += 1;
+                    if let Some(obs) = &observer {
+                        obs.transport_retry(step_transport_retries, config.transport_retries);
+                    }
+                    let steer = async {
+                        if let Some(queue) = &params.steer_queue {
+                            queue.wait_for_steer().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    };
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {},
+                        _ = steer => if let Some(message) = poll_steer() {
+                            pending_steer = Some(message);
+                            current_exchange.outcome = TurnOutcome::CancelledBySteer;
+                            break 'turn;
+                        }
+                    }
+                }
                 Err(ProviderError::ContextOverflow {
                     actual_tokens,
                     message,
@@ -3682,12 +3837,48 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                         }
                     };
 
-                    plan = resolve.shrink_for_overflow(
+                    // The in-flight exchange is not something `shrink_for_overflow` can evict:
+                    // compact it first (all but the latest step), then recalibrate as usual.
+                    let compacted = advance_midturn_marker(
+                        &mut midturn,
+                        &current_exchange.steps,
+                        current_exchange.steps.len().saturating_sub(1),
+                    );
+                    if compacted && let Some(last) = mat_input.tier2_exchanges.last_mut() {
+                        *last = exchange_view(&current_exchange, &midturn).into_owned();
+                    }
+                    let est_before = plan.estimated_tokens as u64;
+                    plan = match resolve.shrink_for_overflow(
                         &mut mat_input,
                         reported_actual,
                         plan.estimated_tokens,
-                    )?;
+                    ) {
+                        Ok(plan) => plan,
+                        // Still above the shrunk budget with only the latest step verbatim: the
+                        // retry decides (the provider's count is the authority).
+                        Err(CoreError::BudgetExceeded { .. }) if compacted => {
+                            resolve.materialize(&mat_input)?
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    if compacted {
+                        note_midturn_compaction(
+                            params.event_tx.as_ref(),
+                            diff_tracker.as_deref(),
+                            observer.is_some().then_some(&mut rebase_for_next_call),
+                            &mut rebased_trigger,
+                        );
+                        midturn_sizes_for_next_call = Some(MidturnSizes {
+                            est_before,
+                            est_after: plan.estimated_tokens as u64,
+                            prev_real_prompt: last_call.map_or(0, |(real, _)| real),
+                            budget_tokens: config.budget_tokens as u64,
+                        });
+                    }
+                    // The overflow recalibration feeds the same estimate; it counts as an observation.
                     epoch_state.chars_per_token = mat_input.chars_per_token;
+                    epoch_state.cpt_model = Some(target_model.clone());
+                    epoch_state.cpt_observed = true;
                     epoch_state.tier1_stale_tokens = 0;
                     epoch_state.unmount_tombstones.clear();
                     // Older exchanges may be gone from the context now.
@@ -3736,6 +3927,10 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             used.fetch_add(response.usage.total_tokens(), AtomicOrdering::Relaxed);
         });
         total_usage.accumulate(&response.usage);
+        let real_prompt = real_prompt_tokens(&response.usage);
+        let sent_chars = plan.char_count();
+        epoch_state.calibrate_cpt(&target_model, sent_chars, real_prompt);
+        last_call = (real_prompt > 0).then_some((real_prompt, sent_chars));
         total_tokens_used = total_tokens_used.saturating_add(response.usage.total_tokens());
         if let Some(obs) = &observer {
             let parts = response
@@ -4198,6 +4393,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
         steps_executed,
         rebased: rebased_trigger,
         overflow_retries,
+        transport_retries,
         pending_steer,
         effective_taint: last_effective_taint,
         frozen_tools_count,
@@ -4717,6 +4913,179 @@ fn apply_observation_masking(retained: &mut [StreamExchange], compact_tool_bytes
     }
 }
 
+/// Trigger name of a mid-turn compaction in rebase telemetry.
+const MIDTURN_TRIGGER: &str = "hard_context_margin_midturn";
+/// A mid-turn compaction keeps shrinking the verbatim window until the estimate is at or below
+/// this share of the budget (the trigger is 85%), so the next one is not due on the next step.
+const MIDTURN_LOW_WATER_PCT: u128 = 60;
+/// Tool results and tool-call arguments above these sizes are replaced in a compacted step.
+const MIDTURN_RESULT_BYTES: usize = 512;
+const MIDTURN_ARG_BYTES: usize = 2048;
+
+/// How the in-flight exchange is rendered to the model. The stored exchange stays verbatim.
+#[derive(Debug, Default)]
+struct MidturnView {
+    /// The leading steps of the exchange that are rendered compacted.
+    masked_steps: usize,
+    /// `fs_read` calls (id -> normalised path) whose path a later edit superseded, frozen when
+    /// their step was compacted so that its rendering never changes afterwards.
+    superseded: HashMap<String, String>,
+}
+
+/// The exchange as the model sees it: borrowed while nothing is compacted.
+fn exchange_view<'a>(
+    exchange: &'a StreamExchange,
+    view: &MidturnView,
+) -> std::borrow::Cow<'a, StreamExchange> {
+    if view.masked_steps == 0 {
+        return std::borrow::Cow::Borrowed(exchange);
+    }
+    let mut out = exchange.clone();
+    out.steps = compact_steps_for_view(&exchange.steps, view.masked_steps, &view.superseded);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Advance the marker to `target` steps (never backwards). Freezes which reads of the newly
+/// compacted steps are superseded by an edit anywhere later. Returns whether it moved.
+fn advance_midturn_marker(view: &mut MidturnView, steps: &[AssistantStep], target: usize) -> bool {
+    let target = target.min(steps.len());
+    if target <= view.masked_steps {
+        return false;
+    }
+    let mut edited: BTreeSet<String> = BTreeSet::new();
+    for (idx, step) in steps.iter().enumerate().rev() {
+        for call in step.blocks.iter().rev().filter_map(|b| match b {
+            ContentBlock::ToolUse(call) => Some(call),
+            _ => None,
+        }) {
+            let Some(tr) = step.tool_results.iter().find(|tr| tr.tool_call_id == call.id) else {
+                continue;
+            };
+            if tr.is_error {
+                continue;
+            }
+            if (view.masked_steps..target).contains(&idx)
+                && call.name == "fs_read"
+                && let Some(raw) = call.arguments.get("path").and_then(Value::as_str)
+            {
+                let norm = normalize_rebase_path(raw);
+                if edited.contains(&norm) {
+                    view.superseded.insert(call.id.clone(), norm);
+                }
+            }
+            edited.extend(extract_edit_targets(&call.name, &call.arguments));
+        }
+    }
+    view.masked_steps = target;
+    true
+}
+
+/// Render `steps` with the first `masked` of them compacted: a pure function of those steps and
+/// of `superseded` (frozen at compaction). Every tool_use and its tool_result stay, in order,
+/// with their ids; assistant text and notices stay; a result above 512 bytes becomes a stub that
+/// says what it was (a read superseded by a later edit and a passing `bash` log use the forms of
+/// `rebase_epoch`'s masking); a call argument above 2048 bytes becomes a stub of its size.
+fn compact_steps_for_view(
+    steps: &[AssistantStep],
+    masked: usize,
+    superseded: &HashMap<String, String>,
+) -> Vec<AssistantStep> {
+    let mut out = steps.to_vec();
+    for step in out.iter_mut().take(masked) {
+        let calls: HashMap<String, ToolCall> = step
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolUse(call) => Some((call.id.clone(), call.clone())),
+                _ => None,
+            })
+            .collect();
+        for block in &mut step.blocks {
+            if let ContentBlock::ToolUse(call) = block
+                && let Some(args) = call.arguments.as_object_mut()
+            {
+                for (key, value) in args.iter_mut() {
+                    if let Some(text) = value.as_str()
+                        && text.len() > MIDTURN_ARG_BYTES
+                    {
+                        *value = Value::String(format!(
+                            "[compacted mid-turn: {key} argument, {} bytes]",
+                            text.len()
+                        ));
+                    }
+                }
+            }
+        }
+        for tr in &mut step.tool_results {
+            let call = calls.get(&tr.tool_call_id);
+            if let Some(norm) = superseded.get(&tr.tool_call_id) {
+                tr.content = format!("[superseded_read path={norm}; file modified later in session]");
+                continue;
+            }
+            let bytes = tr.content.len();
+            if bytes <= MIDTURN_RESULT_BYTES {
+                continue;
+            }
+            let arg = |key: &str| {
+                call.and_then(|c| c.arguments.get(key))
+                    .and_then(Value::as_str)
+                    .map(|s| s.chars().take(120).collect::<String>())
+            };
+            tr.content = match call.map(|c| c.name.as_str()) {
+                Some("fs_read") => format!(
+                    "[compacted mid-turn: fs_read path={}, {bytes} bytes; read it again if you need it]",
+                    arg("path").unwrap_or_default()
+                ),
+                Some("bash") => {
+                    let exit = tr
+                        .content
+                        .strip_prefix("[exit_code: ")
+                        .or_else(|| tr.content.strip_prefix("exit_code: "))
+                        .and_then(|rest| rest.split([']', '\n']).next())
+                        .map(str::to_string);
+                    let mut stub = format!(
+                        "[compacted mid-turn: bash \"{}\"{}, {bytes} bytes]",
+                        arg("command").unwrap_or_default(),
+                        exit.map(|e| format!(" exit {e}")).unwrap_or_default()
+                    );
+                    if !tr.is_error && !has_bash_error_markers(&tr.content)
+                        && let Some(line) = tr.content.lines().rev().map(str::trim).find(|l| {
+                            !l.is_empty() && !l.starts_with("[exit_code:") && !l.starts_with("exit_code:")
+                        })
+                    {
+                        stub.push('\n');
+                        stub.extend(line.chars().take(160));
+                    }
+                    stub
+                }
+                Some(name) => format!("[compacted mid-turn: {name}, {bytes} bytes; call it again if you need it]"),
+                None => format!("[compacted mid-turn: tool result, {bytes} bytes]"),
+            };
+        }
+    }
+    out
+}
+
+/// Report one marker advance: tell the tools that earlier results may be out of the model's
+/// context, count it as a rebase (event stream and observer), and mark the turn as rebased.
+fn note_midturn_compaction(
+    event_tx: Option<&mpsc::UnboundedSender<StreamEvent>>,
+    diff_tracker: Option<&TurnDiffTracker>,
+    rebase_for_next_call: Option<&mut Option<String>>,
+    rebased_trigger: &mut Option<RebaseTrigger>,
+) {
+    if let Some(tracker) = diff_tracker {
+        tracker.bump_epoch();
+    }
+    if let Some(tx) = event_tx {
+        let _ = tx.send(StreamEvent::Rebased { trigger: MIDTURN_TRIGGER.into() });
+    }
+    if let Some(slot) = rebase_for_next_call {
+        *slot = Some(MIDTURN_TRIGGER.into());
+    }
+    rebased_trigger.get_or_insert(RebaseTrigger::HardContextMargin);
+}
+
 // ============================================================================
 // Budgeted Non-Recursive Subagent & Swarm Orchestrator
 // ============================================================================
@@ -5223,6 +5592,8 @@ async fn run_subagent<B: ContinuumBackend>(
         head_lines: 20,
         tail_lines: 20,
         max_diagnostic_lines: 20,
+        off: false,
+        full_bytes: 0,
     };
     let compact_result = elide_tool_output(&redacted_summary, None, &compact_cfg).content;
 
@@ -5844,6 +6215,145 @@ mod tests {
         assert!(tool_names.contains(&TOOL_CALL_DEFERRED));
     }
 
+    fn timeout_error() -> ProviderError {
+        ProviderError::Transport(
+            "curl exited with exit status: 28: curl: (28) Operation timed out after 120000 milliseconds with 0 bytes received".into(),
+        )
+    }
+
+    fn retry_engine(transport: &Arc<MockTransport>, retries: usize, backoff_ms: u64) -> TurnEngine {
+        TurnEngine::new(
+            anthropic_router(Arc::clone(transport)),
+            ToolRegistry::new(),
+            PolicyConfig::default_personal(),
+            SecretRedactor::new(&[]),
+            ElisionConfig::default(),
+        )
+        .with_config(TurnEngineConfig {
+            transport_retries: retries,
+            transport_retry_backoff_ms: backoff_ms,
+            ..TurnEngineConfig::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn transient_transport_error_is_retried_with_an_identical_request() {
+        let transport = Arc::new(MockTransport::new());
+        transport.push_error(timeout_error());
+        transport.push_sse_chunks(sse_text_response("Back again."));
+        let mut engine = retry_engine(&transport, 2, 1);
+        let mut backend = InMemoryBackend::new();
+        let report = engine
+            .run_turn(&mut backend, TurnRequest::new("sonnet", "hello").with_now_ms(10_000), || None)
+            .await
+            .unwrap();
+        assert_eq!(report.outcome, TurnOutcome::Completed);
+        assert_eq!(report.transport_retries, 1);
+        assert_eq!(report.final_text, "Back again.");
+        let recorded = transport.take_recorded();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].body, recorded[1].body);
+    }
+
+    #[tokio::test]
+    async fn exhausted_transport_retries_return_the_original_error() {
+        let transport = Arc::new(MockTransport::new());
+        for _ in 0..3 {
+            transport.push_error(timeout_error());
+        }
+        let mut engine = retry_engine(&transport, 2, 1);
+        let mut backend = InMemoryBackend::new();
+        let err = engine
+            .run_turn(&mut backend, TurnRequest::new("sonnet", "hello").with_now_ms(10_000), || None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EngineError::Provider(ProviderError::Transport(ref m)) if m.contains("exit status: 28")), "{err:?}");
+        assert_eq!(transport.take_recorded().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn non_transient_errors_are_not_retried() {
+        for status in [401u16, 400] {
+            let transport = Arc::new(MockTransport::new());
+            transport.push_error(ProviderError::HttpStatus { status, body: "no".into() });
+            transport.push_sse_chunks(sse_text_response("unreachable"));
+            let mut engine = retry_engine(&transport, 2, 1);
+            let mut backend = InMemoryBackend::new();
+            let err = engine
+                .run_turn(&mut backend, TurnRequest::new("sonnet", "hello").with_now_ms(10_000), || None)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, EngineError::Provider(ProviderError::HttpStatus { .. })));
+            assert_eq!(transport.take_recorded().len(), 1, "status {status}");
+        }
+    }
+
+    /// Streams one text delta and then fails with a timeout.
+    struct PartialThenTimeout(std::sync::atomic::AtomicUsize);
+
+    impl HttpTransport for PartialThenTimeout {
+        fn post_stream<'a>(&'a self, _req: HttpRequest) -> agd_providers::types::ProviderFuture<'a, agd_providers::types::Result<agd_providers::types::BoxByteStream>> {
+            self.0.fetch_add(1, AtomicOrdering::SeqCst);
+            Box::pin(async {
+                let mut chunks = sse_text_response("partial");
+                chunks.truncate(chunks.len().saturating_sub(2));
+                let items: Vec<agd_providers::types::Result<bytes::Bytes>> = chunks
+                    .into_iter()
+                    .map(|c| Ok(bytes::Bytes::from(c)))
+                    .chain([Err(timeout_error())])
+                    .collect();
+                Ok(Box::pin(futures::stream::iter(items)) as agd_providers::types::BoxByteStream)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn failure_after_partial_output_is_not_retried() {
+        let transport = Arc::new(PartialThenTimeout(Default::default()));
+        let dialect = Arc::new(AnthropicDialect::new(AnthropicConfig::anthropic("sk-ant-test-key")));
+        let router = Arc::new(
+            ModelRouter::new(Arc::clone(&transport) as Arc<dyn HttpTransport>)
+                .with_endpoint(EndpointProfile::new("anthropic-main", ProviderId::Anthropic, dialect, LocalSlotPolicy::UnboundedPool))
+                .with_alias("sonnet", "anthropic-main", sonnet_model()),
+        );
+        let mut engine = TurnEngine::new(
+            router,
+            ToolRegistry::new(),
+            PolicyConfig::default_personal(),
+            SecretRedactor::new(&[]),
+            ElisionConfig::default(),
+        )
+        .with_config(TurnEngineConfig { transport_retries: 2, transport_retry_backoff_ms: 1, ..TurnEngineConfig::default() });
+        let mut backend = InMemoryBackend::new();
+        let err = engine
+            .run_turn(&mut backend, TurnRequest::new("sonnet", "hello").with_now_ms(10_000), || None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EngineError::Provider(ProviderError::Transport(_))), "{err:?}");
+        assert_eq!(transport.0.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn transport_backoff_aborts_on_steer() {
+        let transport = Arc::new(MockTransport::new());
+        transport.push_error(timeout_error());
+        transport.push_sse_chunks(sse_text_response("unreachable"));
+        let mut engine = retry_engine(&transport, 2, 60_000);
+        let queue = Arc::new(crate::ipc::SteeringQueue::new());
+        let mut req = TurnRequest::new("sonnet", "hello").with_now_ms(10_000);
+        req.steer_queue = Some(Arc::clone(&queue));
+        let mut backend = InMemoryBackend::new();
+        let started = Instant::now();
+        queue.push_steer("stop");
+        let q = Arc::clone(&queue);
+        let report = engine.run_turn(&mut backend, req, move || q.take_steer()).await.unwrap();
+        assert_eq!(report.outcome, TurnOutcome::CancelledBySteer);
+        assert_eq!(report.pending_steer.as_deref(), Some("stop"));
+        assert_eq!(report.transport_retries, 1);
+        assert_eq!(transport.take_recorded().len(), 1);
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
     #[tokio::test]
     async fn automatic_context_overflow_413_shrink_and_retry_recovery() {
         let transport = Arc::new(MockTransport::new());
@@ -6152,6 +6662,8 @@ mod tests {
             head_lines: 4,
             tail_lines: 4,
             max_diagnostic_lines: 5,
+            off: false,
+            full_bytes: 0,
         };
         let mut backend = InMemoryBackend::new();
 
@@ -8351,5 +8863,370 @@ mod tests {
                 .iter()
                 .any(|n| n.contains("[loop_warning:"))
         );
+    }
+
+    // ---- mid-turn compaction -------------------------------------------------------------
+
+    const MIDTURN_BUDGET: usize = 8_000;
+
+    /// 7.4 KB of text that is unique per path.
+    fn midturn_file_text(path: &str) -> String {
+        let mut text = format!("FILE {path}\n");
+        let mut n = 0;
+        while text.len() < 7_400 {
+            text.push_str(&format!("{path} line {n}: the quick brown fox {n} jumps\n"));
+            n += 1;
+        }
+        text
+    }
+
+    fn midturn_engine(transport: &Arc<MockTransport>, budget: usize) -> TurnEngine {
+        let spec = |name: &str| {
+            CoreToolSpec::new(
+                ToolDef {
+                    name: name.into(),
+                    description: format!("{name} a file"),
+                    input_schema: json!({ "type": "object" }),
+                },
+                ActionCategory::Read,
+                Arc::new(FnToolExecutor(move |name: String, args: Value, _ctx| {
+                    let reading = name == "fs_read";
+                    async move {
+                        let path = args.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+                        Ok(RawToolOutput::ok(if reading { midturn_file_text(&path) } else { "ok".to_string() }))
+                    }
+                })),
+            )
+            .with_target_keys(["path"])
+        };
+        let registry = ToolRegistry::new().with_core_tool(spec("fs_read")).with_core_tool(spec("fs_write"));
+        TurnEngine::new(
+            anthropic_router(Arc::clone(transport)),
+            registry,
+            PolicyConfig::default_personal(),
+            SecretRedactor::new(&[]),
+            ElisionConfig::off(1_000_000),
+        )
+        .with_config(TurnEngineConfig { budget_tokens: budget, ..TurnEngineConfig::default() })
+    }
+
+    fn push_calls(transport: &MockTransport, calls: &[(&str, &str)]) {
+        for (id, path) in calls {
+            let name = if id.starts_with('w') { "fs_write" } else { "fs_read" };
+            transport.push_sse_chunks(sse_tool_calls_response(&[(
+                id,
+                name,
+                json!({ "path": path, "content": "x" }),
+            )]));
+        }
+    }
+
+    fn push_reads(transport: &MockTransport, n: usize) {
+        let ids: Vec<(String, String)> = (0..n).map(|i| (format!("r{i}"), format!("src/f{i}.py"))).collect();
+        let refs: Vec<(&str, &str)> = ids.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        push_calls(transport, &refs);
+    }
+
+    fn strip_cache_control(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                m.remove("cache_control");
+                m.values_mut().for_each(strip_cache_control);
+            }
+            Value::Array(a) => a.iter_mut().for_each(strip_cache_control),
+            _ => {}
+        }
+    }
+
+    fn request_bodies(transport: &MockTransport) -> Vec<Value> {
+        transport
+            .take_recorded()
+            .iter()
+            .map(|r| {
+                let mut v: Value = serde_json::from_slice(&r.body).unwrap();
+                strip_cache_control(&mut v);
+                v
+            })
+            .collect()
+    }
+
+    fn compacted(body: &Value) -> bool {
+        body["messages"].to_string().contains("[compacted mid-turn")
+    }
+
+    fn drain_midturn_events(rx: &mut mpsc::UnboundedReceiver<StreamEvent>) -> usize {
+        let mut n = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if let StreamEvent::Rebased { trigger } = ev {
+                assert_eq!(trigger, "hard_context_margin_midturn");
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Every tool_use has its tool_result, with the same ids in the same order, in the next message.
+    fn assert_paired(body: &Value) {
+        let msgs = body["messages"].as_array().unwrap();
+        for (i, m) in msgs.iter().enumerate() {
+            let ids = |m: &Value, kind: &str, key: &str| -> Vec<String> {
+                m["content"]
+                    .as_array()
+                    .map(|a| a.iter().filter(|b| b["type"] == kind).map(|b| b[key].as_str().unwrap().to_string()).collect())
+                    .unwrap_or_default()
+            };
+            let uses = ids(m, "tool_use", "id");
+            if !uses.is_empty() {
+                assert_eq!(uses, ids(&msgs[i + 1], "tool_result", "tool_use_id"));
+            }
+        }
+    }
+
+    async fn run_midturn(
+        engine: &mut TurnEngine,
+        backend: &mut InMemoryBackend,
+    ) -> (TurnReport, usize) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let report = engine
+            .run_turn(backend, TurnRequest::new("sonnet", "go").with_now_ms(10_000).with_event_tx(tx), || None)
+            .await
+            .unwrap();
+        (report, drain_midturn_events(&mut rx))
+    }
+
+    #[tokio::test]
+    async fn midturn_compaction_keeps_requests_within_budget() {
+        let transport = Arc::new(MockTransport::new().with_usage_chars_per_token(4.0));
+        push_reads(&transport, 12);
+        transport.push_sse_chunks(sse_text_response("done"));
+        let mut engine = midturn_engine(&transport, MIDTURN_BUDGET);
+        let mut backend = InMemoryBackend::new();
+        let (report, events) = run_midturn(&mut engine, &mut backend).await;
+
+        assert_eq!(report.outcome, TurnOutcome::Completed);
+        assert_eq!(report.final_text, "done");
+        assert!(report.rebased.is_some());
+        assert!(events >= 1);
+        let bodies = request_bodies(&transport);
+        assert_eq!(bodies.len(), 13);
+        let first = bodies.iter().position(compacted).expect("a compaction happened");
+        assert!(first > 0);
+        for body in &bodies {
+            assert_paired(body);
+        }
+        for body in &bodies[first..] {
+            assert!(body.to_string().len() / 4 <= MIDTURN_BUDGET, "request over budget");
+        }
+        // Without compaction the same turn would have grown far past the budget.
+        assert!(bodies[..first].iter().all(|b| b.to_string().len() / 4 <= MIDTURN_BUDGET * 100 / 85 + 2_000));
+    }
+
+    #[tokio::test]
+    async fn midturn_compaction_is_prefix_stable_between_compactions() {
+        let transport = Arc::new(MockTransport::new().with_usage_chars_per_token(4.0));
+        push_reads(&transport, 12);
+        transport.push_sse_chunks(sse_text_response("done"));
+        let mut engine = midturn_engine(&transport, MIDTURN_BUDGET);
+        let mut backend = InMemoryBackend::new();
+        let (_, events) = run_midturn(&mut engine, &mut backend).await;
+        let bodies = request_bodies(&transport);
+
+        let msgs = |b: &Value| b["messages"].as_array().unwrap().clone();
+        let (mut breaks, mut extensions_after_compaction) = (0, 0);
+        let mut seen_compaction = false;
+        for (i, pair) in bodies.windows(2).enumerate() {
+            assert_eq!(pair[0]["tools"], pair[1]["tools"]);
+            assert_eq!(pair[0]["system"], pair[1]["system"]);
+            let (a, b) = (msgs(&pair[0]), msgs(&pair[1]));
+            if b.len() > a.len() && b[..a.len()] == a[..] {
+                extensions_after_compaction += usize::from(seen_compaction);
+            } else {
+                breaks += 1;
+                if !seen_compaction {
+                    // The first compaction changes the request from the first compacted step on.
+                    assert_eq!(a[..2], b[..2], "user message and first tool_use are unchanged (request {i})");
+                    assert_ne!(a[2], b[2]);
+                    assert!(b[2].to_string().contains("[compacted mid-turn"));
+                }
+                seen_compaction = true;
+            }
+        }
+        assert_eq!(breaks, events);
+        assert!(extensions_after_compaction >= 1, "compaction is not due on every step");
+    }
+
+    #[tokio::test]
+    async fn midturn_compaction_renders_superseded_reads_in_the_masking_form() {
+        let transport = Arc::new(MockTransport::new().with_usage_chars_per_token(4.0));
+        push_calls(
+            &transport,
+            &[("r0", "a.txt"), ("w1", "a.txt"), ("r2", "b.txt"), ("r3", "c.txt"), ("r4", "d.txt"),
+              ("r5", "e.txt"), ("r6", "f.txt"), ("r7", "g.txt")],
+        );
+        transport.push_sse_chunks(sse_text_response("done"));
+        let mut engine = midturn_engine(&transport, MIDTURN_BUDGET);
+        let mut backend = InMemoryBackend::new();
+        let (report, _) = run_midturn(&mut engine, &mut backend).await;
+        assert_eq!(report.final_text, "done");
+        let bodies = request_bodies(&transport);
+        let last = bodies.last().unwrap().to_string();
+        assert!(last.contains("[superseded_read path=a.txt; file modified later in session]"));
+        assert!(!last.contains(&midturn_file_text("a.txt")[..200].replace('\n', "\\n")));
+        assert!(last.contains("[compacted mid-turn: fs_read path=b.txt, "));
+    }
+
+    #[tokio::test]
+    async fn midturn_compaction_persists_the_verbatim_exchange() {
+        let transport = Arc::new(MockTransport::new().with_usage_chars_per_token(4.0));
+        push_reads(&transport, 12);
+        transport.push_sse_chunks(sse_text_response("done"));
+        let mut engine = midturn_engine(&transport, MIDTURN_BUDGET);
+        let mut backend = InMemoryBackend::new();
+        let (report, events) = run_midturn(&mut engine, &mut backend).await;
+        assert!(events >= 1);
+        let stored: StreamExchange = serde_json::from_slice(
+            &backend.get(&ShardId::Continuum, &keys::stream(report.exchange.seq), &Prop::Json).unwrap().unwrap().value,
+        )
+        .unwrap();
+        assert_eq!(stored, report.exchange);
+        assert_eq!(stored.steps.len(), 13);
+        for (i, step) in stored.steps.iter().take(12).enumerate() {
+            assert_eq!(step.tool_results[0].content, midturn_file_text(&format!("src/f{i}.py")));
+        }
+    }
+
+    #[tokio::test]
+    async fn midturn_compaction_recovers_from_provider_overflow() {
+        let transport = Arc::new(MockTransport::new().with_usage_chars_per_token(4.0));
+        push_reads(&transport, 7);
+        transport.push_sse_chunks([
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"request_too_large\",\"message\":\"request too large\"}}\n\n",
+        ]);
+        let ids: Vec<(String, String)> = (7..12).map(|i| (format!("r{i}"), format!("src/f{i}.py"))).collect();
+        let refs: Vec<(&str, &str)> = ids.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        push_calls(&transport, &refs);
+        transport.push_sse_chunks(sse_text_response("done"));
+        let mut engine = midturn_engine(&transport, MIDTURN_BUDGET);
+        let mut backend = InMemoryBackend::new();
+        let (report, events) = run_midturn(&mut engine, &mut backend).await;
+        assert_eq!(report.outcome, TurnOutcome::Completed);
+        assert_eq!(report.final_text, "done");
+        assert_eq!(report.overflow_retries, 1);
+        assert!(events >= 1);
+        assert_eq!(report.exchange.steps.len(), 13);
+        for body in &request_bodies(&transport) {
+            assert_paired(body);
+        }
+    }
+
+    /// Run `reads` fs_read steps against a provider whose usage implies `cpt` request bytes per
+    /// token. Returns, per request, (real prompt tokens the provider reports, compacted?).
+    async fn run_with_provider_ratio(cpt: f64, budget: usize, reads: usize) -> (Vec<(f64, bool)>, usize) {
+        let transport = Arc::new(MockTransport::new().with_usage_chars_per_token(cpt));
+        push_reads(&transport, reads);
+        transport.push_sse_chunks(sse_text_response("done"));
+        let mut engine = midturn_engine(&transport, budget);
+        let mut backend = InMemoryBackend::new();
+        let (report, events) = run_midturn(&mut engine, &mut backend).await;
+        assert_eq!(report.outcome, TurnOutcome::Completed);
+        let recorded = transport.take_recorded();
+        let points = recorded
+            .iter()
+            .map(|r| {
+                let v: Value = serde_json::from_slice(&r.body).unwrap();
+                (r.body.len() as f64 / cpt, compacted(&v))
+            })
+            .collect();
+        (points, events)
+    }
+
+    #[tokio::test]
+    async fn midturn_compaction_triggers_near_85_percent_of_real_tokens_when_default_undercounts() {
+        // 2 bytes per token: the 4.0 default would see half of the real size and compact at 170%.
+        let budget = 40_000;
+        let (points, events) = run_with_provider_ratio(2.0, budget, 16).await;
+        assert!(events >= 1);
+        let first = points.iter().position(|p| p.1).expect("a compaction happened");
+        assert!(first >= 2);
+        let prev = points[first - 1].0;
+        assert!(prev <= budget as f64 * 0.85 * 1.05, "previous request {prev} already over 85%");
+        assert!(prev >= budget as f64 * 0.85 - 5_000.0, "compacted early: previous request {prev}");
+        let peak = points.iter().map(|p| p.0).fold(0.0, f64::max);
+        assert!(peak <= budget as f64, "a request reached {peak} real tokens (budget {budget})");
+    }
+
+    #[tokio::test]
+    async fn midturn_compaction_waits_for_real_tokens_when_default_overcounts() {
+        // 8 bytes per token: the 4.0 default saw twice the real size and compacted at ~42%.
+        let budget = 8_000;
+        let (points, events) = run_with_provider_ratio(8.0, budget, 14).await;
+        assert!(events >= 1);
+        let first = points.iter().position(|p| p.1).expect("a compaction happened");
+        let prev = points[first - 1].0;
+        assert!(prev >= budget as f64 * 0.85 - 1_500.0, "compacted at {prev} real tokens, far below 85%");
+        assert!(prev <= budget as f64 * 0.85 * 1.05, "previous request {prev} already over 85%");
+        assert!(points[..first].iter().all(|p| !p.1));
+    }
+
+    #[test]
+    fn real_prompt_tokens_ignores_a_cache_write_that_mirrors_input() {
+        let u = |input, read, write| UsageReport {
+            input_tokens: input,
+            cached_input_tokens: read,
+            cache_write_tokens: write,
+            ..UsageReport::default()
+        };
+        assert_eq!(real_prompt_tokens(&u(100, 900, 0)), 1_000);
+        assert_eq!(real_prompt_tokens(&u(100, 900, 300)), 1_300);
+        assert_eq!(real_prompt_tokens(&u(100, 900, 100)), 1_000);
+        assert_eq!(real_prompt_tokens(&u(0, 0, 0)), 0);
+    }
+
+    #[test]
+    fn cpt_calibration_first_observation_smoothing_clamp_and_model_switch() {
+        let a = sonnet_model();
+        let b = ModelId { model: "other".into(), ..sonnet_model() };
+        let mut s = EpochState::default();
+        assert_eq!(s.chars_per_token, DEFAULT_CHARS_PER_TOKEN);
+        // The first observation replaces the default.
+        s.calibrate_cpt(&a, 6_000, 2_000);
+        assert!((s.chars_per_token - 3.0).abs() < 1e-9);
+        // Then 1:1 smoothing.
+        s.calibrate_cpt(&a, 5_000, 1_000);
+        assert!((s.chars_per_token - 4.0).abs() < 1e-9);
+        // No usage (or no characters): unchanged.
+        s.calibrate_cpt(&a, 5_000, 0);
+        s.calibrate_cpt(&a, 0, 100);
+        assert!((s.chars_per_token - 4.0).abs() < 1e-9);
+        // Clamped to [1.5, 8.0].
+        let mut hi = EpochState::default();
+        hi.calibrate_cpt(&a, 1_000_000, 10);
+        assert_eq!(hi.chars_per_token, 8.0);
+        let mut lo = EpochState::default();
+        lo.calibrate_cpt(&a, 10, 1_000_000);
+        assert_eq!(lo.chars_per_token, 1.5);
+        // A model switch resets to the default, and the next observation replaces it.
+        s.calibrate_cpt(&b, 0, 0);
+        assert_eq!(s.chars_per_token, DEFAULT_CHARS_PER_TOKEN);
+        s.calibrate_cpt(&b, 2_000, 1_000);
+        assert!((s.chars_per_token - 2.0).abs() < 1e-9);
+        // The mirror guard applies before the ratio: input 100 + mirrored write 100 is 100 tokens.
+        let mut m = EpochState::default();
+        let usage = UsageReport { input_tokens: 100, cache_write_tokens: 100, ..UsageReport::default() };
+        m.calibrate_cpt(&a, 300, real_prompt_tokens(&usage));
+        assert!((m.chars_per_token - 3.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn midturn_compaction_is_off_with_a_large_budget() {
+        let transport = Arc::new(MockTransport::new().with_usage_chars_per_token(4.0));
+        push_reads(&transport, 12);
+        transport.push_sse_chunks(sse_text_response("done"));
+        let mut engine = midturn_engine(&transport, 128_000);
+        let mut backend = InMemoryBackend::new();
+        let (report, events) = run_midturn(&mut engine, &mut backend).await;
+        assert_eq!(events, 0);
+        assert!(report.rebased.is_none());
+        assert!(!request_bodies(&transport).iter().any(compacted));
     }
 }

@@ -110,6 +110,7 @@ pub fn discover(dir: &Path) -> Discovery {
                 limits: TaskLimits { max_steps: 40, timeout_s: 1_800, check_timeout_s: 1_800 },
                 sequence: None,
                 hints: EstimateHints { calls: 30, tool_tokens_per_call: 1_500 },
+                class: super::task::DEFAULT_CLASS.to_string(),
                 source: TaskSource::Swebench,
                 extra: Some(format!("{image}\n{}", row.base_commit)),
             });

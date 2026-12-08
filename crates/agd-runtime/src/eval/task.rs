@@ -97,6 +97,16 @@ struct TaskFile {
     sequence: Option<SequenceInfo>,
     #[serde(default)]
     estimate: EstimateHints,
+    /// Free-form task class (`short`, `long`, ...); `short` when absent.
+    #[serde(default = "default_class")]
+    class: String,
+}
+
+/// The class of a task that names none.
+pub const DEFAULT_CLASS: &str = "short";
+
+fn default_class() -> String {
+    DEFAULT_CLASS.to_string()
 }
 
 /// Where a task came from.
@@ -117,6 +127,8 @@ pub struct Task {
     pub limits: TaskLimits,
     pub sequence: Option<SequenceInfo>,
     pub hints: EstimateHints,
+    /// `task.toml`'s `class`, `short` when absent.
+    pub class: String,
     pub source: TaskSource,
     /// Source-specific extra (the local image id of a SWE-bench testbed).
     pub extra: Option<String>,
@@ -162,6 +174,7 @@ impl Task {
             limits: f.limits,
             sequence: f.sequence,
             hints: f.estimate,
+            class: f.class,
             source: TaskSource::Local,
             extra: None,
         })

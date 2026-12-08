@@ -10,6 +10,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
+use base64::Engine as _;
 use serde_json::{Value, json};
 
 use super::scripted::{Reply, ScriptedRequest, ScriptedTransport};
@@ -68,7 +69,16 @@ pub fn reference_solver(tasks: &[Task]) -> ScriptedTransport {
         if n == 0 {
             return Reply::Tools(vec![(format!("c_{name}_0"), "bash".into(), json!({"command": "ls"}))]);
         }
+        // Arm M offers the shell only: write the file through it.
+        let shell_only = req.tool_names() == ["bash"];
         match files.get(n - 1) {
+            Some((path, content)) if shell_only => {
+                let cmd = format!(
+                    "mkdir -p \"$(dirname '{path}')\" && printf '%s' '{}' | base64 -d > '{path}'",
+                    base64::engine::general_purpose::STANDARD.encode(content)
+                );
+                Reply::Tools(vec![(format!("c_{name}_{n}"), "bash".into(), json!({"command": cmd}))])
+            }
             Some((path, content)) => Reply::Tools(vec![(
                 format!("c_{name}_{n}"),
                 "fs_write".into(),
@@ -140,7 +150,7 @@ pub async fn run(tasks_dir: &Path, out: &mut dyn Write) -> Result<(), String> {
     let _ = writeln!(out, "\n2. pipeline against a scripted model (no provider is called)");
     let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
     let mut opts = EvalOptions::new(tasks_dir, scratch.path().join("store"), scratch.path().join("results"));
-    opts.arms = super::plan::ArmSet { a: true, b: true, memory: true, damaged: true };
+    opts.arms = super::plan::ArmSet { a: true, b: true, minimal: true, memory: true, damaged: true };
     opts.budgets = vec![100];
     opts.repeats = 1;
     opts.yes = true;

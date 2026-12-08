@@ -14,9 +14,3 @@ base_url = "http://localhost:11434/v1"
 
 [providers.llama-cpp]
 base_url = "http://localhost:8080/v1"
-
-[providers.chat-completions]
-base_url = "http://localhost:11434/v1"
-
-[providers.llama-cpp]
-base_url = "http://localhost:8080/v1"

@@ -63,6 +63,17 @@ pub struct TurnStart {
     pub pre_turn: Option<Sized>,
 }
 
+/// Sizes around a mid-turn compaction, reported with the first call that follows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MidturnSizes {
+    /// Estimated prompt tokens (calibrated ratio) before and after the compaction.
+    pub est_before: u64,
+    pub est_after: u64,
+    /// Real prompt tokens the provider counted for the previous call (0: none yet).
+    pub prev_real_prompt: u64,
+    pub budget_tokens: u64,
+}
+
 /// An LLM call of the mind is about to be made (after materialisation and any rebase).
 pub struct CallPlan<'a> {
     pub model: &'a ModelId,
@@ -75,6 +86,8 @@ pub struct CallPlan<'a> {
     pub chars_per_token: f64,
     /// `Some(trigger kind)` on the first call after a rebase.
     pub rebase_trigger: Option<&'a str>,
+    /// Sizes of the mid-turn compaction that preceded this call, if one did.
+    pub midturn: Option<MidturnSizes>,
     /// True when this call repeats one that failed with a context overflow.
     pub retried: bool,
     /// Every tool an ordinary harness would send (the engine's frozen core tools).
@@ -165,6 +178,8 @@ pub trait TurnObserver: Send + Sync {
     fn worker_result(&self, _finding: &str, _changed_files: &[String]) {}
     fn worker_finished(&self, _outcome: &str, _result: &str) {}
     fn overflow_recovered(&self) {}
+    /// A model call failed transiently and is being retried (`attempt` of `max`).
+    fn transport_retry(&self, _attempt: usize, _max: usize) {}
     /// The observer for a subagent loop run under this one (its calls and tool calls are
     /// recorded with role `subagent`), or `None` to leave subagents unobserved.
     fn for_subagent(&self, _id: &str, _role: &str, _task: &str, _origin: Option<&str>) -> Option<std::sync::Arc<dyn TurnObserver>> {

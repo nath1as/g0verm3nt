@@ -19,10 +19,33 @@ pub struct EvalArgs {
     /// Run only this task (repeatable).
     #[arg(long = "task", value_name = "NAME")]
     pub task: Vec<String>,
-    /// Arms: any of `a` (agathodaemon), `b` (plain append-only loop), `memory` (carried against
+    /// Run only the tasks of this class (`class` in task.toml; `short` when absent).
+    #[arg(long, value_name = "CLASS")]
+    pub class: Option<String>,
+    /// Sampling temperature for both arms (default: the provider's own). There is no seed
+    /// option: the provider layer has no seed field.
+    #[arg(long, value_name = "T")]
+    pub temperature: Option<f32>,
+    /// Arm A: tool-output shaping to switch off, a comma list of `fold` (fs_read of a long file
+    /// is whole), `residual` (a repeated read returns content, no stub), `hashline` (fs_read omits
+    /// line hashes unless asked) `plain` (all shaping off, as arm B has it), `extras` (the model sees
+    /// only B's seven core tools) `tier0` (no harness tier-0 sections: the system text is B's) and
+    /// `elision` (tool results go to the model whole, cut only at B's hard cap).
+    #[arg(long, value_name = "LIST", default_value = "")]
+    pub a_disable: String,
+    /// Arm A: how tool results are shortened for the model: `budget` (whole up to 3% of the
+    /// context budget, 8 KiB to 30 KB; the legacy rules above), `legacy` (the fixed 8 KiB rules)
+    /// or `off` (as `--a-disable elision`).
+    #[arg(long, value_name = "MODE", default_value = "budget")]
+    pub a_elision: String,
+    /// Arms: any of `a` (agathodaemon), `b` (plain append-only loop), `m` (minimal: B's loop with
+    /// one shell tool, a six-line system text and no compaction), `memory` (carried against
     /// reset memory on the sequences), `damaged` (carried memory made stale).
     #[arg(long, value_name = "LIST", default_value = "a,b")]
     pub arms: String,
+    /// Arm M: append one line with the cumulative spend and context tokens to every tool result.
+    #[arg(long)]
+    pub minimal_meter: bool,
     /// Context budgets of arm A as percentages of the model's window (arm B is always at 100%).
     #[arg(long, value_name = "LIST", default_value = eval::DEFAULT_BUDGETS)]
     pub budgets: String,
@@ -104,7 +127,12 @@ pub async fn run_eval(args: EvalArgs) -> Result<()> {
     let store = args.store.clone().unwrap_or_else(default_store_dir);
     let mut opts = EvalOptions::new(args.tasks, &store, args.results_dir);
     opts.only = args.task;
+    opts.class = args.class;
+    opts.temperature = args.temperature;
+    opts.a_disable = agd_runtime::tools::ToolAblation::parse(&args.a_disable).map_err(invalid)?;
+    opts.a_elision = args.a_elision.parse().map_err(invalid)?;
     opts.arms = plan::ArmSet::parse(&args.arms).map_err(invalid)?;
+    opts.minimal_meter = args.minimal_meter;
     opts.budgets = plan::parse_budgets(&args.budgets).map_err(invalid)?;
     opts.repeats = args.repeats;
     opts.model = args.model;

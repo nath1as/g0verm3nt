@@ -1758,6 +1758,8 @@ fn run_cache_aware_present(scenario: &WorkloadScenario) -> ScenarioMetrics {
         head_lines: 12,
         tail_lines: 16,
         max_diagnostic_lines: 20,
+        off: false,
+        full_bytes: 0,
     };
     let cpt = sanitize_cpt(scenario.chars_per_token);
 

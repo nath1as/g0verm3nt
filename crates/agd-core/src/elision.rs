@@ -22,6 +22,81 @@ pub struct ElisionConfig {
     pub tail_lines: usize,
     /// Maximum number of middle diagnostic lines to extract and preserve.
     pub max_diagnostic_lines: usize,
+    /// "Off" mode: no head/tail elision and no exit-0 rules; the only limit is a plain cut of
+    /// the head at `max_bytes` characters, with a visible marker (see [`ElisionConfig::off`]).
+    #[serde(default)]
+    pub off: bool,
+    /// Budget-aware mode when non-zero: an output of at most this many bytes passes whole (no
+    /// head/tail, diagnostic or exit-0 rule); above it the rules apply with `max_bytes` as the cap.
+    /// `0`: the legacy rules ([`ElisionMode::Legacy`]).
+    #[serde(default)]
+    pub full_bytes: usize,
+}
+
+/// How tool results are shortened before they reach the model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ElisionMode {
+    /// Whole up to a size that depends on the context budget, the legacy rules above it.
+    #[default]
+    Budget,
+    /// The fixed 8 KiB rules of [`ElisionConfig::default`].
+    Legacy,
+    /// No elision: whole, cut only at the hard cap ([`ElisionConfig::off`]).
+    Off,
+}
+
+impl ElisionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Budget => "budget",
+            Self::Legacy => "legacy",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl std::str::FromStr for ElisionMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim() {
+            "budget" => Ok(Self::Budget),
+            "legacy" => Ok(Self::Legacy),
+            "off" => Ok(Self::Off),
+            other => Err(format!("unknown elision mode `{other}` (expected budget, legacy or off)")),
+        }
+    }
+}
+
+/// Smallest `full_bytes` of the budget mode, the legacy size cap.
+const MIN_FULL_BYTES: usize = 8_192;
+
+impl ElisionConfig {
+    /// `full_bytes` of the budget mode: 3% of `budget_tokens` at 4 bytes per token, at least
+    /// 8192 and at most `hard_cap`.
+    pub fn full_bytes_for_budget(budget_tokens: usize, hard_cap: usize) -> usize {
+        (budget_tokens.saturating_mul(4) * 3 / 100).clamp(MIN_FULL_BYTES, hard_cap.max(MIN_FULL_BYTES))
+    }
+
+    /// Budget-aware elision for a turn materialised against `budget_tokens`.
+    pub fn budget(budget_tokens: usize, hard_cap: usize) -> Self {
+        let full_bytes = Self::full_bytes_for_budget(budget_tokens, hard_cap);
+        Self { max_bytes: full_bytes, full_bytes, ..Self::default() }
+    }
+
+    /// The config of `mode`; `hard_cap` is arm B's cap, `budget_tokens` the context budget.
+    pub fn for_mode(mode: ElisionMode, budget_tokens: usize, hard_cap: usize) -> Self {
+        match mode {
+            ElisionMode::Budget => Self::budget(budget_tokens, hard_cap),
+            ElisionMode::Legacy => Self::default(),
+            ElisionMode::Off => Self::off(hard_cap),
+        }
+    }
+
+    /// No elision: output is passed whole, cut at `cap_chars` characters if longer.
+    pub fn off(cap_chars: usize) -> Self {
+        Self { max_bytes: cap_chars, off: true, ..Self::default() }
+    }
 }
 
 impl Default for ElisionConfig {
@@ -31,6 +106,8 @@ impl Default for ElisionConfig {
             head_lines: 10,
             tail_lines: 15,
             max_diagnostic_lines: 30,
+            off: false,
+            full_bytes: 0,
         }
     }
 }
@@ -84,9 +161,30 @@ pub fn elide_tool_output(raw: &str, exit_code: Option<i32>, cfg: &ElisionConfig)
     let lines: Vec<&str> = raw.lines().collect();
     let original_lines = lines.len();
 
+    if cfg.off {
+        let chars = raw.chars().count();
+        if chars <= cfg.max_bytes {
+            return ElidedOutput { content: raw.to_string(), was_elided: false, original_bytes, original_lines, omitted_lines: 0 };
+        }
+        let head: String = raw.chars().take(cfg.max_bytes).collect();
+        return ElidedOutput {
+            content: format!("{head}\n[output cut at {} characters; {} more omitted]", cfg.max_bytes, chars - cfg.max_bytes),
+            was_elided: true,
+            original_bytes,
+            original_lines,
+            omitted_lines: 0,
+        };
+    }
+
+    if cfg.full_bytes > 0 && original_bytes <= cfg.full_bytes {
+        return ElidedOutput { content: raw.to_string(), was_elided: false, original_bytes, original_lines, omitted_lines: 0 };
+    }
+
+    // The exit-0 cap is 3/16 of the size cap (1536 of 8192), so it scales with `full_bytes`.
+    let exit0_cap = if cfg.full_bytes > 0 { cfg.max_bytes * 3 / 16 } else { 1_536 };
     let is_plain_log = original_lines >= 20 && !looks_like_structured_or_hashline(raw, &lines);
-    let effective_max_bytes = if exit_code == Some(0) && is_plain_log && cfg.max_bytes > 1_536 {
-        1_536
+    let effective_max_bytes = if exit_code == Some(0) && is_plain_log && cfg.max_bytes > exit0_cap {
+        exit0_cap
     } else {
         cfg.max_bytes
     };
@@ -107,7 +205,9 @@ pub fn elide_tool_output(raw: &str, exit_code: Option<i32>, cfg: &ElisionConfig)
         if has_diag {
             (cfg.head_lines, cfg.tail_lines)
         } else {
-            (cfg.head_lines.min(3), cfg.tail_lines.min(5))
+            // 3 + 5 lines at the 8 KiB cap; proportionally more as `full_bytes` grows.
+            let scale = if cfg.full_bytes > 0 { (cfg.max_bytes / MIN_FULL_BYTES).max(1) } else { 1 };
+            (cfg.head_lines.min(3 * scale), cfg.tail_lines.min(5 * scale))
         }
     } else if nonzero_exit {
         let has_diag = lines.iter().any(|line| is_diagnostic_line(line, true));
@@ -340,6 +440,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn off_mode_passes_output_whole_and_cuts_only_at_the_cap() {
+        let log: String = (1..=200).map(|i| format!("line {i:04} padding padding\n")).collect();
+        let cfg = ElisionConfig::off(100_000);
+        let out = elide_tool_output(&log, Some(0), &cfg);
+        assert!(!out.was_elided && out.content == log);
+        let out = elide_tool_output(&log, Some(1), &cfg);
+        assert!(!out.was_elided && out.content == log);
+        let cut = elide_tool_output(&log, Some(0), &ElisionConfig::off(1_000));
+        assert!(cut.was_elided && cut.content.starts_with(&log[..1_000]));
+        assert!(cut.content.contains("[output cut at 1000 characters;") && !cut.content.contains("omitted "));
+        assert!(elide_tool_output(&log, Some(0), &ElisionConfig::default()).was_elided);
+    }
+
+    #[test]
+    fn budget_full_bytes_follows_the_context_budget_between_8k_and_the_hard_cap() {
+        assert_eq!(ElisionConfig::full_bytes_for_budget(524_288, 30_000), 30_000);
+        assert_eq!(ElisionConfig::full_bytes_for_budget(32_000, 30_000), 8_192);
+        assert_eq!(ElisionConfig::full_bytes_for_budget(131_072, 30_000), 15_728);
+        let cfg = ElisionConfig::budget(131_072, 30_000);
+        assert_eq!((cfg.max_bytes, cfg.full_bytes), (15_728, 15_728));
+    }
+
+    #[test]
+    fn budget_mode_passes_everything_at_or_below_full_bytes_and_elides_above_with_the_marker() {
+        let log: String = (1..=300).map(|i| format!("log line {i:04} with some padding text\n")).collect();
+        assert!(log.len() > 8_192 && log.len() < 15_728);
+        let cfg = ElisionConfig::budget(131_072, 30_000);
+        for code in [Some(0), Some(1), None] {
+            let out = elide_tool_output(&log, code, &cfg);
+            assert!(!out.was_elided && out.content == log);
+        }
+        // Exactly at the threshold: whole.
+        let at: String = "x".repeat(cfg.full_bytes);
+        assert!(!elide_tool_output(&at, Some(0), &cfg).was_elided);
+        // One byte above: elided, within the cap, with the omission marker.
+        let big: String = (1..=600).map(|i| format!("log line {i:04} with some padding text\n")).collect();
+        assert!(big.len() > cfg.full_bytes);
+        let out = elide_tool_output(&big, Some(0), &cfg);
+        assert!(out.was_elided && out.omitted_lines > 0);
+        assert!(out.content.contains(" lines; full output archived in History]"));
+        assert!(out.content.len() <= cfg.max_bytes * 3 / 16);
+        // The exit-0 rule keeps proportionally more lines than the legacy 3 + 5.
+        let huge: String = (1..=1_000).map(|i| format!("log line {i:04} with some padding text\n")).collect();
+        let wide = elide_tool_output(&huge, Some(0), &ElisionConfig::budget(524_288, 30_000));
+        let legacy = elide_tool_output(&huge, Some(0), &ElisionConfig::default());
+        assert!(wide.was_elided && wide.omitted_lines < legacy.omitted_lines);
+        // A 32000-token window clamps to the legacy size.
+        let small = ElisionConfig::budget(32_000, 30_000);
+        assert!(!elide_tool_output(&log[..8_192], Some(0), &small).was_elided);
+        assert!(elide_tool_output(&log, Some(0), &small).was_elided);
+    }
+
+    #[test]
+    fn legacy_mode_is_the_default_config_and_cuts_a_200_line_exit_0_log() {
+        let log: String = (1..=200).map(|i| format!("log line {i:04} with some padding text\n")).collect();
+        assert_eq!(ElisionConfig::for_mode(ElisionMode::Legacy, 524_288, 30_000), ElisionConfig::default());
+        let out = elide_tool_output(&log, Some(0), &ElisionConfig::for_mode(ElisionMode::Legacy, 524_288, 30_000));
+        assert!(out.was_elided && out.content.len() <= 1_536);
+        assert_eq!("budget".parse::<ElisionMode>().unwrap(), ElisionMode::default());
+    }
+
+    #[test]
     fn short_output_passes_through_verbatim() {
         let cfg = ElisionConfig::default();
         let raw = "compiling agd-core\nfinished dev target in 0.42s\n";
@@ -371,6 +533,8 @@ mod tests {
             head_lines: 5,
             tail_lines: 5,
             max_diagnostic_lines: 20,
+            off: false,
+            full_bytes: 0,
         };
 
         let out = elide_tool_output(&raw, Some(101), &cfg);
@@ -404,6 +568,8 @@ mod tests {
             head_lines: 5,
             tail_lines: 5,
             max_diagnostic_lines: 10,
+            off: false,
+            full_bytes: 0,
         };
 
         let ok_out = elide_tool_output(&raw, Some(0), &cfg);
@@ -422,6 +588,8 @@ mod tests {
             head_lines: 5,
             tail_lines: 5,
             max_diagnostic_lines: 5,
+            off: false,
+            full_bytes: 0,
         };
         let out = elide_tool_output(&raw, Some(1), &cfg);
         assert!(out.was_elided);
@@ -446,6 +614,8 @@ mod tests {
             head_lines: 0,
             tail_lines: 0,
             max_diagnostic_lines: 0,
+            off: false,
+            full_bytes: 0,
         };
 
         let empty = elide_tool_output("", None, &zero_cfg);

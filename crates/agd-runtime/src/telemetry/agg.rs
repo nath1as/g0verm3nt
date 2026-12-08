@@ -124,6 +124,12 @@ pub struct CallRecord {
     pub make_up: Option<MakeUpRecord>,
     /// Trigger kind when this call followed a rebase.
     pub after_rebase: Option<String>,
+    /// Sizes around the mid-turn compaction that preceded this call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midturn: Option<super::events::MidturnSizes>,
+    /// The engine's calibrated characters-per-token when this call was planned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chars_per_token: Option<f64>,
     pub retried: bool,
     pub baseline: Option<BaselineRecord>,
     /// Joins a queued record to its queued baseline step. Never stored.
@@ -193,6 +199,8 @@ pub struct TurnRecord {
     pub approvals_asked: u64,
     pub approvals_denied: u64,
     pub overflow_recoveries: u64,
+    #[serde(default)]
+    pub transport_retries: u64,
     pub rebases: u64,
 }
 

@@ -97,6 +97,10 @@ impl ToolExecutor for Fixed {
 }
 
 fn plain_loop(transport: &ScriptedTransport, window: usize, out_chars: usize) -> PlainLoop {
+    plain_loop_with(transport, window, out_chars, None)
+}
+
+fn plain_loop_with(transport: &ScriptedTransport, window: usize, out_chars: usize, minimal: Option<super::armb::MinimalConfig>) -> PlainLoop {
     let mut cfg = AgdConfig::default();
     cfg.default_model = MODEL.into();
     cfg.providers.anthropic.api_key = Some("sk-ant-test-0000000000".into());
@@ -115,9 +119,12 @@ fn plain_loop(transport: &ScriptedTransport, window: usize, out_chars: usize) ->
         system_text: "system".into(),
         generate: Default::default(),
         max_overflow_retries: 3,
+        transport_retries: 2,
+        transport_retry_backoff_ms: 1,
         cache_spec: ProviderCacheSpec::for_model(&model),
         pricing: ModelPricing::for_model(&model),
         max_run_usd: 1_000.0,
+        minimal,
     };
     PlainLoop::new(pcfg, Arc::new(router), tools, Arc::new(Fixed(out_chars)))
 }
@@ -993,3 +1000,693 @@ async fn arm_a_routes_to_fast_model_while_arm_b_stays_single_frontier_model() {
     assert!(!a_off_models.is_empty() && a_off_models.iter().all(|m| m == "syn:large:text"), "Arm A no-tiering models: {a_off_models:?}");
 }
 
+
+// ----------------------------------------------------------------------------------------
+// Diagnostics, token counting, sampling and task classes
+// ----------------------------------------------------------------------------------------
+
+fn finished(task: &Task, label: &str, repeat: u32, solved: bool, cost: f64) -> runner::RunRecord {
+    let settings = if label == "b" { runner::settings_b(&env_for_settings(), task) } else { runner::settings_a(&env_for_settings(), task, label, 100, None) };
+    let mut r = runner::RunRecord::skipped(task, &settings, repeat, None, "");
+    r.outcome = if solved { Outcome::Solved } else { Outcome::CheckFailed };
+    r.solved = solved;
+    r.billed_usd = cost;
+    r.calls = 1;
+    r.tokens = runner::Tokens { input: 100, cached_read: 0, cache_write: 0, output: 10, reasoning: 0 };
+    r
+}
+
+fn env_for_settings() -> Env {
+    let root = tempfile::tempdir().unwrap();
+    env_with(root.path(), &lazy_model())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runs_carry_cache_tier_rebase_and_call_kind_diagnostics_on_both_arms() {
+    let root = tempfile::tempdir().unwrap();
+    let ts = tasks(root.path());
+    let one = ts.iter().find(|t| t.name == "one").unwrap();
+    let spend = Spend::new(100.0);
+    let model = reference_solver(&ts);
+    let env = env_with(root.path(), &model);
+    let b = runner::run_arm_b(&env, one, 0, &spend).await;
+    let a = runner::run_arm_a(&env, &[one], 0, "a@100", 100, MemoryMode::Fresh, &spend).await.remove(0);
+    for r in [&a, &b] {
+        assert!(r.solved, "{} {}", r.detail, r.label);
+        let denom = (r.tokens.cached_read + r.tokens.input) as f64;
+        let ratio = r.cache_hit_ratio.expect("cache hit ratio recorded");
+        assert!((ratio - r.tokens.cached_read as f64 / denom).abs() < 1e-12 && (0.0..=1.0).contains(&ratio), "{}: {ratio}", r.label);
+        assert_eq!(r.rebases_by_trigger.values().sum::<u64>(), r.rebases, "{}: rebases by trigger add up", r.label);
+        assert!(!r.calls_by_kind.is_empty());
+        // Output tokens by kind add up to the run's.
+        let out: u64 = r.calls_by_kind.values().map(|k| k.output_tokens).sum();
+        assert_eq!(out, r.tokens.output, "{}: output tokens by kind", r.label);
+        assert_eq!(r.class, "short");
+    }
+    assert_eq!(b.calls_by_kind.values().map(|k| k.calls).sum::<u64>(), b.calls);
+    assert!(b.tiers.is_none(), "arm B has no tiers");
+    let tiers = a.tiers.expect("arm A records the make-up of its prompts");
+    assert_eq!(tiers.calls, a.calls_by_kind["mind"].calls);
+    assert!(tiers.tools + tiers.tier0 > 0 && tiers.tier2_conversation > 0);
+    assert_eq!(a.per_call.iter().filter(|c| c.make_up.is_some()).count() as u64, tiers.calls, "per-call make-up matches the sum");
+    // The report shows a compact summary.
+    let text = super::report::render_text(&one_file(&env, vec![a, b]), None);
+    assert!(text.contains("DIAGNOSTICS") && text.contains("cache hit") && text.contains("tools+tier0"), "{text}");
+}
+
+fn one_file(env: &Env, runs: Vec<runner::RunRecord>) -> super::report::ResultFile {
+    let st = super::report::StatSettings { seed: 1, resamples: 50, alpha: 0.05, margin_pts: 3.0 };
+    let summary = super::report::summarize_runs(&runs, &st, env.window_tokens as u64);
+    super::report::ResultFile {
+        schema: 1,
+        date: "2026-12-08".into(),
+        started_ms: 0,
+        finished_ms: 0,
+        model: env.model.clone(),
+        price_source: String::new(),
+        price_per_mtok_usd: super::report::PriceNote { input: 0.0, cached_input: 0.0, cache_write: 0.0, output: 0.0 },
+        window_tokens: env.window_tokens as u64,
+        window_source: String::new(),
+        arms: vec![],
+        budgets_pct: vec![100],
+        repeats: 1,
+        max_usd: 1.0,
+        spent_usd: 0.0,
+        complete: true,
+        runs_planned: runs.len() as u64,
+        runs_finished: runs.len() as u64,
+        runs_not_finished: 0,
+        stopped_reason: None,
+        stats: st,
+        temperature: env.temperature,
+        a_disabled: vec![],
+        a_elision: None,
+        tasks: vec![],
+        definitions: super::report::definitions(3.0),
+        summary,
+        runs,
+    }
+}
+
+#[test]
+fn a_cache_write_that_mirrors_the_input_is_not_counted_twice() {
+    use runner::Tokens;
+    let mirrored = Tokens { input: 300, cached_read: 1000, cache_write: 300, output: 50, reasoning: 0 };
+    assert_eq!(mirrored.total(), 300 + 1000 + 50);
+    // A genuine cache write (Anthropic: disjoint from input) still counts.
+    let real = Tokens { input: 3, cached_read: 0, cache_write: 5000, output: 50, reasoning: 0 };
+    assert_eq!(real.total(), 3 + 5000 + 50);
+    // A run mixing both kinds of call: the run's totals no longer show the equality, the calls do.
+    let root = tempfile::tempdir().unwrap();
+    let ts = tasks(root.path());
+    let mut r = finished(&ts[0], "b", 0, true, 1.0);
+    let calls = [Tokens { input: 1102, cached_read: 0, cache_write: 1102, output: 72, reasoning: 0 }, Tokens { input: 40, cached_read: 3347, cache_write: 0, output: 336, reasoning: 0 }];
+    r.per_call = calls.iter().map(|t| runner::CallUsage { tokens: *t, cost_usd: 0.0, kind: "step".into(), make_up: None, prefix: None }).collect();
+    r.tokens = Tokens { input: 1142, cached_read: 3347, cache_write: 1102, output: 408, reasoning: 0 };
+    assert_ne!(r.tokens.input, r.tokens.cache_write);
+    assert_eq!(r.token_total(), 1142 + 3347 + 408, "input counted once");
+    // The statistic sees the deduplicated figure.
+    let two = [finished(&ts[0], "a@100", 0, true, 1.0), r];
+    let st = super::report::StatSettings { seed: 1, resamples: 20, alpha: 0.05, margin_pts: 3.0 };
+    let _ = super::report::summarize_runs(&two, &st, 60_000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn current_code_reports_no_cache_write_unless_the_provider_does() {
+    // Both arms, Anthropic wire usage without `cache_creation_input_tokens` > 0: nothing in the
+    // harness copies `input` into `cache_write`. (The Synthetic result files show the mirror on
+    // single calls; it comes from the provider's own usage numbers.)
+    let root = tempfile::tempdir().unwrap();
+    let ts = tasks(root.path());
+    let one = ts.iter().find(|t| t.name == "one").unwrap();
+    let spend = Spend::new(100.0);
+    let env = env_with(root.path(), &reference_solver(&ts));
+    let b = runner::run_arm_b(&env, one, 0, &spend).await;
+    let a = runner::run_arm_a(&env, &[one], 0, "a@100", 100, MemoryMode::Fresh, &spend).await.remove(0);
+    for r in [&a, &b] {
+        assert!(r.tokens.input > 0);
+        assert_eq!(r.tokens.cache_write, 0, "{}", r.label);
+        assert!(r.per_call.iter().all(|c| c.tokens.cache_write == 0));
+        assert_eq!(r.token_total(), r.tokens.input + r.tokens.cached_read + r.tokens.output);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_temperature_flag_reaches_both_arms_and_the_record() {
+    let root = tempfile::tempdir().unwrap();
+    let ts = tasks(root.path());
+    let one = ts.iter().find(|t| t.name == "one").unwrap();
+    let spend = Spend::new(100.0);
+    let temps = |t: &ScriptedTransport| -> Vec<Option<f64>> { t.requests().iter().map(|r| r.body.get("temperature").and_then(Value::as_f64)).collect() };
+    for want in [Some(0.3f32), None] {
+        let (ta, tb) = (reference_solver(&ts), reference_solver(&ts));
+        let mut o = options(root.path());
+        o.temperature = want;
+        let ea = make_env(&o, Some(Arc::new(ta.clone()) as Arc<dyn HttpTransport>)).unwrap();
+        let eb = make_env(&o, Some(Arc::new(tb.clone()) as Arc<dyn HttpTransport>)).unwrap();
+        let b = runner::run_arm_b(&eb, one, 0, &spend).await;
+        let a = runner::run_arm_a(&ea, &[one], 0, "a@100", 100, MemoryMode::Fresh, &spend).await.remove(0);
+        assert!(a.solved && b.solved);
+        for (name, t) in [("a", &ta), ("b", &tb)] {
+            let seen = temps(t);
+            assert!(!seen.is_empty());
+            match want {
+                Some(w) => assert!(seen.iter().all(|s| s.is_some_and(|s| (s - f64::from(w)).abs() < 1e-6)), "arm {name}: {seen:?}"),
+                None => assert!(seen.iter().all(Option::is_none), "arm {name}: default is unchanged: {seen:?}"),
+            }
+        }
+        assert_eq!((a.settings.temperature, b.settings.temperature), (want, want));
+    }
+}
+
+#[test]
+fn task_class_defaults_to_short_and_groups_the_comparison() {
+    let root = tempfile::tempdir().unwrap();
+    let ts = tasks(root.path());
+    assert!(ts.iter().all(|t| t.class == "short"));
+    // An explicit class is read.
+    let d = root.path().join("tasks").join("one");
+    let toml = std::fs::read_to_string(d.join("task.toml")).unwrap();
+    std::fs::write(d.join("task.toml"), format!("class = \"long\"\n{toml}")).unwrap();
+    let ts = load_suite(&root.path().join("tasks"), &[]).unwrap();
+    assert_eq!(ts.iter().find(|t| t.name == "one").unwrap().class, "long");
+    // `--class` keeps only that class.
+    let mut o = EvalOptions::new(root.path().join("tasks"), root.path().join("store"), root.path().join("results"));
+    o.class = Some("long".into());
+    let kept = super::load_tasks(&o, &mut Vec::new()).unwrap();
+    assert_eq!(kept.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["one"]);
+    o.class = Some("nope".into());
+    assert!(super::load_tasks(&o, &mut Vec::new()).is_err());
+
+    // Per-class figures: 4 short tasks (A cheaper), 2 long (A dearer).
+    let mut runs = Vec::new();
+    for i in 0..6 {
+        let mut t = ts[0].clone();
+        t.name = format!("t{i}");
+        t.class = if i < 4 { "short".into() } else { "long".into() };
+        let (ca, cb) = if i < 4 { (0.5, 1.0) } else { (2.0, 1.0) };
+        runs.push(finished(&t, "a@100", 0, true, ca));
+        runs.push(finished(&t, "b", 0, true, cb));
+    }
+    let st = super::report::StatSettings { seed: 1, resamples: 100, alpha: 0.05, margin_pts: 3.0 };
+    let s = super::report::summarize_runs(&runs, &st, 60_000);
+    let cls = |n: &str| s.by_class.iter().find(|c| c.class == n).unwrap();
+    assert_eq!((cls("short").comparison.tasks, cls("long").comparison.tasks), (4, 2));
+    assert!((cls("short").comparison.cost_saving_pct.unwrap().value - 50.0).abs() < 1e-9);
+    assert!((cls("long").comparison.cost_saving_pct.unwrap().value + 100.0).abs() < 1e-9);
+    assert!(cls("short").ci_shown && !cls("long").ci_shown);
+    let overall = s.headline.as_ref().unwrap().comparison.cost_saving_pct.unwrap().value;
+    assert!(overall < 50.0 && overall > -100.0);
+    let file = one_file(&env_for_settings(), runs);
+    let text = super::report::render_text(&file, None);
+    assert!(text.contains("BY TASK CLASS") && text.contains("too few tasks for an interval"), "{text}");
+}
+
+#[test]
+fn result_files_written_before_the_diagnostics_still_load() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../eval/results");
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")) {
+        let f: super::report::ResultFile = serde_json::from_slice(&std::fs::read(e.path()).unwrap()).unwrap_or_else(|err| panic!("{}: {err}", e.path().display()));
+        // Every file must load; only the ones from before the diagnostics must show the defaults.
+        if e.file_name().to_string_lossy().starts_with("20261204") {
+            assert!(f.runs.iter().all(|r| r.class == "short" && r.tiers.is_none()));
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------------------
+// Arm M (minimal)
+// ----------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn arm_m_sends_one_tool_a_short_system_text_and_never_compacts() {
+    let root = tempfile::tempdir().unwrap();
+    let ts = tasks(root.path());
+    let one = ts.iter().find(|t| t.name == "one").unwrap();
+    let spend = Spend::new(100.0);
+    let model = reference_solver(&ts);
+    let mut o = options(root.path());
+    o.temperature = Some(0.3);
+    let env = make_env(&o, Some(Arc::new(model.clone()) as Arc<dyn HttpTransport>)).unwrap();
+    let m = runner::run_arm_m(&env, one, 0, &spend).await;
+    assert!(m.solved, "{:?} {}", m.outcome, m.detail);
+    assert_eq!((m.label.as_str(), m.arm.as_str()), ("m", "m"));
+    assert_eq!(m.compactions, 0);
+    assert!(m.calls_by_kind.keys().all(|k| k == "step") && m.cache_hit_ratio.is_some() && m.class == "short");
+    let reqs = model.requests();
+    assert!(reqs.len() >= 2);
+    for r in &reqs {
+        assert_eq!(r.tool_names(), ["bash"]);
+        let sys = r.body["system"][0]["text"].as_str().unwrap();
+        assert!(sys.lines().count() <= 6 && sys.chars().count() < 400, "{sys}");
+        assert_eq!(r.body["system"][0]["text"], reqs[0].body["system"][0]["text"]);
+        assert!((r.body["temperature"].as_f64().unwrap() - 0.3).abs() < 1e-6, "temperature reaches arm m");
+        assert!(!last_message_text(r).contains(COMPACTION_REQUEST));
+        assert!(!r.text().contains("[meter:"), "no meter by default");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn arm_m_meter_line_is_on_tool_results_only_with_the_flag() {
+    for meter in [false, true] {
+        let t = tool_script(2);
+        let mut lp = plain_loop_with(&t, 60_000, 100, Some(super::armb::MinimalConfig { meter }));
+        let run = lp.run("do the thing").await;
+        assert_eq!(run.outcome, PlainOutcome::Completed);
+        let results: Vec<String> = lp.exchanges()[0].steps.iter().flat_map(|s| s.tool_results.iter().map(|r| r.content.clone())).collect();
+        assert_eq!(results.len(), 2);
+        for r in &results {
+            assert_eq!(r.contains("[meter: $"), meter, "{r}");
+            if meter {
+                assert!(r.lines().count() == 2 && r.contains("context tokens]"), "{r}");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn arm_m_ends_unsolved_instead_of_compacting_when_the_window_is_full() {
+    let t = tool_script(20);
+    let mut lp = plain_loop_with(&t, 3_000, 3_000, Some(super::armb::MinimalConfig::default()));
+    let run = lp.run("do the thing").await;
+    assert_eq!(run.outcome, PlainOutcome::ContextFull);
+    assert_eq!(run.compactions, 0);
+    assert!(t.requests().iter().all(|r| !last_message_text(r).contains(COMPACTION_REQUEST)));
+}
+
+#[test]
+fn the_headline_against_b_is_the_same_with_and_without_arm_m() {
+    let root = tempfile::tempdir().unwrap();
+    let ts = tasks(root.path());
+    let mut base = Vec::new();
+    for i in 0..5 {
+        let mut t = ts[0].clone();
+        t.name = format!("t{i}");
+        base.push(finished(&t, "a@100", 0, true, 0.5 + i as f64 * 0.1));
+        base.push(finished(&t, "b", 0, i != 2, 1.0));
+    }
+    let mut with_m = base.clone();
+    for i in 0..5 {
+        let mut t = ts[0].clone();
+        t.name = format!("t{i}");
+        with_m.push(finished(&t, "m", 0, i != 4, 0.3));
+    }
+    let st = super::report::StatSettings { seed: 1, resamples: 100, alpha: 0.05, margin_pts: 3.0 };
+    let (s0, s1) = (super::report::summarize_runs(&base, &st, 60_000), super::report::summarize_runs(&with_m, &st, 60_000));
+    assert!(s0.headline_m.is_none() && s0.by_class_m.is_empty());
+    assert_eq!(s0.headline, s1.headline);
+    assert_eq!(s0.by_class, s1.by_class);
+    assert_eq!(s0.retention, s1.retention);
+    let hm = s1.headline_m.as_ref().unwrap();
+    assert_eq!(hm.comparison.pairs, 5);
+    assert!(!s1.by_class_m.is_empty());
+    let text = super::report::render_text(&one_file(&env_for_settings(), with_m), None);
+    assert!(text.contains("AGAINST ARM M") && text.contains("B against M: cost per run"), "{text}");
+}
+
+// ----------------------------------------------------------------------------------------
+// Tool names and the arm A ablation switches
+// ----------------------------------------------------------------------------------------
+
+/// A suite with one task whose start folder holds a 210-line file, `big.txt`.
+fn big_file_tasks(root: &Path) -> Vec<Task> {
+    let big: String = (1..=210).map(|i| format!("row {i:04}\n")).collect();
+    let dir = root.join("big-tasks");
+    task_dir(&dir, "big", "Read big.txt (marker-BIG)", "true", &[("big.txt", &big)], &[], None);
+    load_suite(&dir, &[]).unwrap()
+}
+
+/// Reads `big.txt` twice, then finishes; every request after the second answer is the last one.
+fn read_twice() -> ScriptedTransport {
+    ScriptedTransport::new(|req| {
+        let n = req.body["messages"].as_array().map_or(0, |m| m.iter().filter(|m| m["role"] == "assistant").count());
+        match n {
+            0 | 1 => Reply::Tools(vec![(format!("c{}", req.index), "fs_read".into(), json!({"path": "big.txt"}))]),
+            _ => Reply::Text("done".into()),
+        }
+    })
+}
+
+/// What the model was shown on the two reads: (folded views, stubs, full-content hits, hashed lines).
+async fn read_twice_with(root: &Path, disable: &str) -> (usize, usize, usize, bool) {
+    let ts = big_file_tasks(root);
+    let t = read_twice();
+    let mut o = options(root);
+    o.a_disable = crate::tools::ToolAblation::parse(disable).unwrap();
+    let env = make_env(&o, Some(Arc::new(t.clone()) as Arc<dyn HttpTransport>)).unwrap();
+    let a = runner::run_arm_a(&env, &[&ts[0]], 0, "a@100", 100, MemoryMode::Fresh, &Spend::new(100.0)).await.remove(0);
+    assert_eq!(a.tools_by_name.get("fs_read"), Some(&2), "{} {:?}", a.detail, a.tools_by_name);
+    let text = t.requests().last().unwrap().text();
+    (text.matches("auto_fold_index").count(), text.matches("[unchanged_residual]").count(), text.matches("row 0170").count(), text.contains(" | row "))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disable_switches_change_only_their_own_tool_output_of_arm_a() {
+    let root = tempfile::tempdir().unwrap();
+    // Default: the first read is folded, the second a stub, nothing shows row 170.
+    assert_eq!(read_twice_with(root.path(), "").await, (1, 1, 0, true));
+    // plain: both reads are the whole file, no fold, no stub.
+    assert_eq!(read_twice_with(root.path(), "plain").await, (0, 0, 2, true));
+    // fold only: whole file the first time, the repeat is still a stub.
+    assert_eq!(read_twice_with(root.path(), "fold").await, (0, 1, 1, true));
+    // residual only: both reads are folded views, no stub.
+    assert_eq!(read_twice_with(root.path(), "residual").await, (2, 0, 0, true));
+    // hashline only: the fold and the stub stay, but the lines carry no hashes.
+    assert_eq!(read_twice_with(root.path(), "hashline").await, (1, 1, 0, false));
+}
+
+#[test]
+fn a_disable_parses_known_values_and_rejects_unknown_ones() {
+    use crate::tools::ToolAblation;
+    assert_eq!(ToolAblation::parse("").unwrap(), ToolAblation::default());
+    let a = ToolAblation::parse("residual, fold").unwrap();
+    assert_eq!((a.fold, a.residual, a.hashline, a.plain), (true, true, false, false));
+    assert_eq!(a.names(), vec!["fold", "residual"]);
+    assert!(ToolAblation::parse("plain").unwrap().plain);
+    let a = ToolAblation::parse("extras,tier0").unwrap();
+    assert_eq!((a.extras, a.tier0, a.plain), (true, true, false));
+    assert_eq!(a.names(), vec!["extras", "tier0"]);
+    let err = ToolAblation::parse("fold,bogus").unwrap_err();
+    assert!(err.contains("bogus"), "{err}");
+}
+
+/// Arm A's last request after an `fs_read` of a 300-line file and a `bash` `cat` of `out.txt`.
+async fn read_then_cat_with(root: &Path, disable: &str, out: &str) -> String {
+    read_then_cat_opts(root, disable, "legacy", None, out).await
+}
+
+/// As [`read_then_cat_with`], with arm A's elision mode and the window in tokens (default 60000).
+async fn read_then_cat_opts(root: &Path, disable: &str, elision: &str, window: Option<u64>, out: &str) -> String {
+    let big: String = (1..=300).map(|i| format!("row {i:04} of the long file\n")).collect();
+    let dir = root.join("cat-tasks");
+    task_dir(&dir, "cat", "Read big.txt then cat out.txt (marker-CAT)", "true", &[("big.txt", &big), ("out.txt", out)], &[], None);
+    let ts = load_suite(&dir, &[]).unwrap();
+    let t = ScriptedTransport::new(|req| {
+        let n = req.body["messages"].as_array().map_or(0, |m| m.iter().filter(|m| m["role"] == "assistant").count());
+        match n {
+            0 => Reply::Tools(vec![(format!("c{}", req.index), "fs_read".into(), json!({"path": "big.txt"}))]),
+            1 => Reply::Tools(vec![(format!("c{}", req.index), "bash".into(), json!({"command": "cat out.txt"}))]),
+            _ => Reply::Text("done".into()),
+        }
+    });
+    let mut o = options(root);
+    o.a_disable = crate::tools::ToolAblation::parse(disable).unwrap();
+    o.a_elision = elision.parse().unwrap();
+    if window.is_some() {
+        o.window_tokens = window;
+    }
+    let env = make_env(&o, Some(Arc::new(t.clone()) as Arc<dyn HttpTransport>)).unwrap();
+    let a = runner::run_arm_a(&env, &[&ts[0]], 0, "a@100", 100, MemoryMode::Fresh, &Spend::new(100.0)).await.remove(0);
+    assert_eq!((a.tools_by_name.get("fs_read"), a.tools_by_name.get("bash")), (Some(&1), Some(&1)), "{} {:?}", a.detail, a.tools_by_name);
+    t.requests().last().unwrap().text()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disable_elision_passes_tool_results_whole_and_cuts_only_at_the_hard_cap() {
+    let root = tempfile::tempdir().unwrap();
+    let out: String = (1..=200).map(|i| format!("log line {i:04} with some padding text\n")).collect();
+    let json_of = |s: &str| { let j = serde_json::to_string(s).unwrap(); j[1..j.len() - 1].to_string() };
+    // Default: the 200-line bash output is elided.
+    let text = read_then_cat_with(root.path(), "", &out).await;
+    assert!(text.contains(" lines; full output archived in History]"), "{text}");
+    assert!(!text.contains(&json_of(&out)));
+    // elision + plain: both outputs verbatim, no marker.
+    let text = read_then_cat_with(root.path(), "elision,plain", &out).await;
+    assert!(text.contains(&json_of(&out)), "bash output not whole");
+    for i in 1..=300 {
+        assert!(text.contains(&format!("row {i:04} of the long file")), "row {i}");
+    }
+    assert!(!text.contains("omitted") && !text.contains("auto_fold_index"), "{text}");
+    // Over the hard cap: plain cut with a marker.
+    let huge = "x".repeat(35_000);
+    let text = read_then_cat_with(root.path(), "elision,plain", &huge).await;
+    assert!(text.contains("[output cut at 30000 characters;"), "no marker");
+    assert!(!text.contains(&"x".repeat(30_001)) && text.contains(&"x".repeat(29_000)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn budget_elision_shows_results_whole_on_a_large_window_and_elides_above_the_threshold_on_a_small_one() {
+    let root = tempfile::tempdir().unwrap();
+    let json_of = |s: &str| { let j = serde_json::to_string(s).unwrap(); j[1..j.len() - 1].to_string() };
+    let out: String = (1..=200).map(|i| format!("log line {i:04} with some padding text\n")).collect();
+    // Default (budget) on a 524288-token window: full_bytes is 30000; the 300-line read (fold off)
+    // and the 200-line exit-0 bash output arrive verbatim.
+    let text = read_then_cat_opts(root.path(), "fold", "budget", Some(524_288), &out).await;
+    assert!(text.contains(&json_of(&out)), "bash output not whole");
+    for i in 1..=300 {
+        assert!(text.contains(&format!("row {i:04} of the long file")), "row {i}");
+    }
+    assert!(!text.contains("full output archived") && !text.contains("Result ·"), "{text}");
+    // The legacy stubs on the same window.
+    let text = read_then_cat_opts(root.path(), "fold", "legacy", Some(524_288), &out).await;
+    assert!(text.contains(" lines; full output archived in History]") && !text.contains(&json_of(&out)));
+    assert!(!text.contains("row 0150 of the long file"));
+    // A 32000-token window: full_bytes is 8192. A 3 KB exit-0 log is verbatim ...
+    let small: String = (1..=60).map(|i| format!("log {i:04} padding padding padding padding\n")).collect();
+    assert!(small.len() > 1_536 && small.len() < 3_100);
+    let text = read_then_cat_opts(root.path(), "", "budget", Some(32_000), &small).await;
+    assert!(text.contains(&json_of(&small)), "3 KB output not whole");
+    // ... an output above 8192 bytes is elided with the marker.
+    let large: String = (1..=300).map(|i| format!("log line {i:04} with some padding text\n")).collect();
+    assert!(large.len() > 8_192);
+    let text = read_then_cat_opts(root.path(), "", "budget", Some(32_000), &large).await;
+    assert!(text.contains(" lines; full output archived in History]") && !text.contains(&json_of(&large)), "{text}");
+    // `--a-disable elision` still passes everything whole, whatever the mode says.
+    let text = read_then_cat_opts(root.path(), "elision", "legacy", Some(32_000), &out).await;
+    assert!(text.contains(&json_of(&out)) && !text.contains("full output archived"));
+}
+
+#[test]
+fn a_elision_parses_and_a_disable_elision_means_off() {
+    use agd_core::elision::ElisionMode;
+    let root = tempfile::tempdir().unwrap();
+    assert_eq!(options(root.path()).a_elision, ElisionMode::Budget);
+    assert_eq!("legacy".parse::<ElisionMode>().unwrap(), ElisionMode::Legacy);
+    assert!("bogus".parse::<ElisionMode>().is_err());
+    let mut o = options(root.path());
+    o.a_elision = ElisionMode::Legacy;
+    let env = make_env(&o, Some(Arc::new(ScriptedTransport::new(|_| Reply::Text("x".into()))) as Arc<dyn HttpTransport>)).unwrap();
+    assert_eq!(env.a_elision_mode(), ElisionMode::Legacy);
+    assert!(super::render_plan(&o, &env, &[], &[]).contains("arm A elision legacy"));
+    o.a_disable = crate::tools::ToolAblation::parse("elision").unwrap();
+    assert_eq!(make_env(&o, Some(Arc::new(ScriptedTransport::new(|_| Reply::Text("x".into()))) as Arc<dyn HttpTransport>)).unwrap().a_elision_mode(), ElisionMode::Off);
+}
+
+#[test]
+fn a_disable_parses_elision() {
+    use crate::tools::ToolAblation;
+    let a = ToolAblation::parse("elision, plain").unwrap();
+    assert_eq!((a.elision, a.plain, a.fold), (true, true, false));
+    assert_eq!(a.names(), vec!["plain", "elision"]);
+    assert!(ToolAblation::parse("elisions").is_err());
+}
+
+/// The first request of arm A (with `disable`) and of arm B, on the same one-step task.
+async fn first_requests(disable: &str) -> (ScriptedRequest, ScriptedRequest) {
+    let root = tempfile::tempdir().unwrap();
+    let ts = tasks(root.path());
+    let one = ts.iter().find(|t| t.name == "one").unwrap();
+    let (ta, tb) = (reference_solver(&ts), reference_solver(&ts));
+    let mut o = options(root.path());
+    o.a_disable = crate::tools::ToolAblation::parse(disable).unwrap();
+    let ea = make_env(&o, Some(Arc::new(ta.clone()) as Arc<dyn HttpTransport>)).unwrap();
+    let eb = env_with(root.path(), &tb);
+    let spend = Spend::new(100.0);
+    let a = runner::run_arm_a(&ea, &[one], 0, "a@100", 100, MemoryMode::Fresh, &spend).await.remove(0);
+    let b = runner::run_arm_b(&eb, one, 0, &spend).await;
+    assert!(a.solved && b.solved, "{} {}", a.detail, b.detail);
+    assert_eq!(a.settings.a_disabled, o.a_disable.names());
+    (ta.requests()[0].clone(), tb.requests()[0].clone())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disable_extras_offers_arm_a_exactly_the_core_tools_of_arm_b() {
+    let (a, b) = first_requests("extras").await;
+    let mut an = a.tool_names();
+    let mut bn = b.tool_names();
+    an.sort();
+    bn.sort();
+    assert_eq!(an, bn);
+    let (a, _) = first_requests("").await;
+    assert!(a.tool_names().iter().any(|n| n == "shard_write"), "default: arm A keeps its extra tools");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disable_tier0_gives_arm_a_the_system_text_of_arm_b() {
+    let (a, _) = first_requests("tier0").await;
+    assert!(a.text().contains(runner::SYSTEM_TEXT) && !a.text().contains("Harness protocol"), "{}", a.body["system"]);
+    let (a, _) = first_requests("").await;
+    assert!(a.text().contains(runner::SYSTEM_TEXT) && a.text().contains("Harness protocol"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_names_are_counted_on_both_arms_and_old_records_still_load() {
+    let root = tempfile::tempdir().unwrap();
+    let ts = tasks(root.path());
+    let one = ts.iter().find(|t| t.name == "one").unwrap();
+    let script = ScriptedTransport::new(|req| {
+        let n = req.body["messages"].as_array().map_or(0, |m| m.iter().filter(|m| m["role"] == "assistant").count());
+        let call = |name: &str, args: Value| Reply::Tools(vec![(format!("c{}", req.index), name.into(), args)]);
+        match n {
+            0 => call("fs_read", json!({"path": "answer.txt"})),
+            1 | 2 => call("bash", json!({"command": "true"})),
+            _ => Reply::Text("done".into()),
+        }
+    });
+    let env = env_with(root.path(), &script);
+    let spend = Spend::new(100.0);
+    let b = runner::run_arm_b(&env, one, 0, &spend).await;
+    let a = runner::run_arm_a(&env, &[one], 0, "a@100", 100, MemoryMode::Fresh, &spend).await.remove(0);
+    for r in [&a, &b] {
+        let want: std::collections::BTreeMap<String, u64> = [("bash".to_string(), 2), ("fs_read".to_string(), 1)].into();
+        assert_eq!(r.tools_by_name, want, "arm {}: {}", r.arm, r.detail);
+        assert_eq!(r.tools_by_name.values().sum::<u64>(), r.tool_calls);
+        assert_eq!(r.calls_without_tool, 1, "arm {}", r.arm);
+        assert!(a.settings.a_disabled.is_empty());
+    }
+    let text = super::report::render_text(&one_file(&env, vec![a, b.clone()]), None);
+    assert!(text.contains("tools bash 2 · fs_read 1"), "{text}");
+    // A record written before these fields existed still loads.
+    let mut v = serde_json::to_value(&b).unwrap();
+    v.as_object_mut().unwrap().remove("tools_by_name");
+    v.as_object_mut().unwrap().remove("calls_without_tool");
+    let old: runner::RunRecord = serde_json::from_value(v).unwrap();
+    assert!(old.tools_by_name.is_empty() && old.calls_without_tool == 0);
+}
+
+// ----------------------------------------------------------------------------------------
+// Prefix stability of arm A over a long scripted run (diagnosis; see eval/prefix.rs)
+// ----------------------------------------------------------------------------------------
+
+/// The reread-refactor task driven through reads of large files, writes over files read before,
+/// re-reads after the change, passing and failing test runs, a hashline edit and a final answer.
+fn long_script(task: &Task) -> (Vec<(&'static str, Value)>, Arc<std::sync::atomic::AtomicUsize>) {
+    let files = reference_files(task);
+    let refc = |name: &str| files.iter().find(|(p, _)| p == name).map(|(_, c)| c.clone()).unwrap();
+    let read = |p: &str| ("fs_read", json!({"path": p}));
+    let write = |p: &str| ("fs_write", json!({"path": p, "content": refc(p)}));
+    let test = ("bash", json!({"command": "python3 -m unittest -q 2>&1 | tail -3"}));
+    let big = ["queries.py", "reports.py", "pricing.py", "stock.py"];
+    let mut s: Vec<(&'static str, Value)> = vec![("bash", json!({"command": "ls"}))];
+    s.extend(big.iter().map(|p| read(p)));
+    s.push(test.clone());
+    s.push(write("records.py"));
+    s.push(write("queries.py"));
+    s.push(read("queries.py"));
+    s.push(("bash", json!({"command": "python3 -m unittest -q 2>&1 | tail -3; exit 1"})));
+    s.push(write("reports.py"));
+    s.push(read("reports.py"));
+    s.push(read("records.py"));
+    s.push(("fs_read", json!({"path": "cli.py", "hashlines": true})));
+    s.push(("fs_edit_hashline", json!({"path": "cli.py", "edits": [{"span": "L1:L__HASH__", "new": "# edited"}]})));
+    s.push(test.clone());
+    for p in ["pricing.py", "stock.py", "merge.py", "validate.py", "export.py", "loader.py", "cli.py", "fixtures.py"] {
+        s.push(write(p));
+        s.push(read(p));
+        s.push(test.clone());
+    }
+    s.push(read("queries.py"));
+    s.push(test);
+    (s, Arc::new(std::sync::atomic::AtomicUsize::new(0)))
+}
+
+async fn long_run(a_disable: &str, parallel: bool) -> runner::RunRecord {
+    let root = tempfile::tempdir().unwrap();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../eval/tasks/long-reread-refactor");
+    let task = Task::load(&dir).unwrap();
+    let (steps, counter) = long_script(&task);
+    let n_steps = steps.len();
+    assert!(n_steps >= 40, "{n_steps}");
+    // Real models batch calls: with `parallel`, 1 to 4 consecutive calls go into one step (the
+    // hashline edit starts a step of its own, it needs the hashes of the read before).
+    let mut chunks: Vec<Vec<(&'static str, Value)>> = Vec::new();
+    for st in steps {
+        let size = [3, 1, 2, 4, 1, 2][chunks.len() % 6];
+        match chunks.last_mut() {
+            Some(c) if parallel && c.len() < size && st.0 != "fs_edit_hashline" && c[0].0 != "fs_edit_hashline" => c.push(st),
+            _ => chunks.push(vec![st]),
+        }
+    }
+    let script = ScriptedTransport::new(move |req| {
+        if req.tool_names().is_empty() {
+            return Reply::Text("ok".into());
+        }
+        let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match chunks.get(n) {
+            Some(chunk) => Reply::Tools(chunk.iter().enumerate().map(|(k, (name, args))| {
+                let mut args = args.clone();
+                if *name == "fs_edit_hashline" {
+                    // The hash of line 1 from the read before: `1:<hash>|text`.
+                    let t = req.text();
+                    let h = t.split("1:").filter_map(|p| p.split('|').next()).find(|h| (2..=8).contains(&h.len()) && h.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or("zz").to_string();
+                    args = json!({"path": "cli.py", "edits": [{"span": format!("L1:L{h}"), "new": "# edited"}]});
+                }
+                (format!("c{n}_{k}"), (*name).to_string(), args)
+            }).collect()),
+            None => Reply::Text("done".into()),
+        }
+    });
+    let mut env = env_with(root.path(), &script);
+    env.a_disable = crate::tools::ToolAblation::parse(a_disable).unwrap();
+    let spend = Spend::new(1000.0);
+    runner::run_arm_a(&env, &[&task], 0, "a@100", 100, MemoryMode::Fresh, &spend).await.remove(0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn arm_a_prefix_over_a_long_scripted_run() {
+    for (disable, parallel) in [("elision", false), ("", false), ("elision", true), ("", true)] {
+        let r = long_run(disable, parallel).await;
+        let disable = format!("{disable}{}", if parallel { "+parallel" } else { "" });
+        assert!(r.calls >= 40 || parallel, "disable={disable}: {} calls, {:?} {}", r.calls, r.outcome, r.detail);
+        assert_eq!(r.per_call.len() as u64, r.calls);
+        let infos: Vec<_> = r.per_call.iter().map(|c| c.prefix.clone().expect("prefix recorded")).collect();
+        let broken: Vec<_> = infos.iter().enumerate().filter(|(_, p)| !p.appended_only).map(|(i, p)| (i, p.first_changed.clone())).collect();
+        assert!(broken.is_empty(), "disable={disable}: calls that did not append to the previous request: {broken:?}");
+        let widest = infos.iter().filter_map(|p| p.lookback_blocks).max().unwrap_or(0);
+        assert!(widest <= super::prefix::CACHE_LOOKBACK_BLOCKS, "disable={disable}: breakpoints {widest} blocks apart");
+        assert_eq!(r.rebases, 1, "only the free_wake at the start: {:?}", r.rebases_by_trigger);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn arm_a_compacts_mid_turn_on_a_small_window_and_stays_within_it() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("midturn-tasks");
+    let body = |k: usize| -> String { (0..120).map(|i| format!("file {k} row {i:04} some filler text here\n")).collect() };
+    let names: Vec<String> = (0..10).map(|k| format!("f{k}.txt")).collect();
+    let start: Vec<(String, String)> = names.iter().enumerate().map(|(k, n)| (n.clone(), body(k))).collect();
+    let start: Vec<(&str, &str)> = start.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
+    task_dir(&dir, "midturn", "Read every file (marker-MID)", "true", &start, &[], None);
+    write(&dir.join("midturn/task.toml"), "prompt = \"Read every file (marker-MID)\"\ncheck = 'true'\n[limits]\nmax_steps = 30\ntimeout_s = 60\n");
+    let ts = load_suite(&dir, &[]).unwrap();
+
+    let script = ScriptedTransport::new(move |req| {
+        if req.tool_names().is_empty() {
+            return Reply::Text("ok".into());
+        }
+        let n = req.body["messages"].as_array().map_or(0, |m| m.iter().filter(|m| m["role"] == "assistant").count());
+        match names.get(n) {
+            Some(name) => Reply::Tools(vec![(format!("c{n}"), "fs_read".into(), json!({"path": name}))]),
+            None => Reply::Text("done".into()),
+        }
+    });
+    let window = 12_000u64;
+    let mut o = options(root.path());
+    o.window_tokens = Some(window);
+    o.a_disable = crate::tools::ToolAblation::parse("extras,elision").unwrap();
+    let env = make_env(&o, Some(Arc::new(script.clone()) as Arc<dyn HttpTransport>)).unwrap();
+    let a = runner::run_arm_a(&env, &[&ts[0]], 0, "a@100", 100, MemoryMode::Fresh, &Spend::new(100.0)).await.remove(0);
+
+    assert_eq!(a.outcome, Outcome::Solved, "{}", a.detail);
+    let n = a.rebases_by_trigger.get("hard_context_margin_midturn").copied().unwrap_or(0);
+    assert!(n >= 1, "{:?}", a.rebases_by_trigger);
+    assert_eq!(a.compaction_points.len() as u64, n, "one recorded point per compaction");
+    assert!(a.compaction_points.iter().all(|c| c.budget_tokens > 0 && c.prev_real_prompt_tokens > 0), "{:?}", a.compaction_points);
+    assert!(a.calibrated_chars_per_token.is_some_and(|c| (1.5..=8.0).contains(&c)));
+    assert!(super::report::render_diagnostics(std::slice::from_ref(&a)).contains("mid-turn compactions at real prompt tokens / budget"));
+    let reqs = script.requests();
+    let largest = reqs.iter().map(|r| r.body.to_string().len() as u64 / 4).max().unwrap();
+    assert!(largest <= window, "largest request {largest} tokens by estimate, window {window}");
+    assert!(reqs.iter().any(|r| r.text().contains("[compacted mid-turn: fs_read path=")));
+}

@@ -28,6 +28,15 @@
 //! `RawToolOutput::content`, never `model_text`, and the tool suite runs with
 //! `with_plain_outputs()`), no tiers, no rebase, no memory, no decider, no deferred tools.
 //!
+//! # Arm M (minimal)
+//!
+//! The same loop with [`PlainConfig::minimal`] set: one tool, a very short system text, and
+//! nothing managed for the model. No compaction call and no dropping of steps after a provider
+//! overflow: a prompt that would exceed the window ends the run as [`PlainOutcome::ContextFull`].
+//! The output cap, the cache breakpoints, the step limit and the timeouts are B's. Optionally
+//! ([`MinimalConfig::meter`]) every tool result ends with one line of cumulative spend and
+//! context size.
+//!
 //! # Retry policy (same as the mind's engine)
 //!
 //! A provider context overflow is retried up to [`MAX_OVERFLOW_RETRIES`] times after dropping
@@ -71,11 +80,28 @@ pub struct PlainConfig {
     pub system_text: String,
     pub generate: GenerateOptions,
     pub max_overflow_retries: usize,
+    /// Retries of a call that failed transiently (as `TurnEngineConfig::transport_retries`).
+    pub transport_retries: usize,
+    pub transport_retry_backoff_ms: u64,
     pub cache_spec: ProviderCacheSpec,
     /// Prices, to meter the run's own spend against `max_run_usd`.
     pub pricing: ModelPricing,
     /// The run stops cleanly once its own calls cost this much.
     pub max_run_usd: f64,
+    /// `Some`: arm M (see the module docs).
+    pub minimal: Option<MinimalConfig>,
+}
+
+/// Arm M's switches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MinimalConfig {
+    /// Append the cost meter line to every tool result.
+    pub meter: bool,
+}
+
+/// The cost meter line of arm M: cumulative USD spent and the context tokens of the last call.
+pub fn meter_line(spent_usd: f64, context_tokens: u64) -> String {
+    format!("[meter: ${spent_usd:.4} spent, {context_tokens} context tokens]")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +112,8 @@ pub enum PlainOutcome {
     StepLimit,
     /// The run's share of the spending cap was used up.
     CostCap,
+    /// Arm M only: the prompt would not fit the window and nothing is compacted.
+    ContextFull,
     /// A provider error that is not a retried context overflow.
     ProviderError(String),
 }
@@ -94,7 +122,7 @@ impl PlainOutcome {
     pub fn turn_outcome(&self) -> TurnOutcome {
         match self {
             PlainOutcome::Completed => TurnOutcome::Completed,
-            PlainOutcome::StepLimit | PlainOutcome::CostCap => TurnOutcome::BudgetExhausted,
+            PlainOutcome::StepLimit | PlainOutcome::CostCap | PlainOutcome::ContextFull => TurnOutcome::BudgetExhausted,
             PlainOutcome::ProviderError(_) => TurnOutcome::InterruptedByCrash,
         }
     }
@@ -117,8 +145,13 @@ pub struct PlainRun {
     pub steps: usize,
     pub compactions: usize,
     pub overflow_retries: usize,
+    pub transport_retries: usize,
     pub tool_calls: usize,
     pub tool_errors: usize,
+    /// Tool calls by tool name.
+    pub tools_by_name: std::collections::BTreeMap<String, u64>,
+    /// Model calls that asked for no tool (the final answer).
+    pub calls_without_tool: usize,
     /// Tool outputs that were cut at the cap.
     pub capped_outputs: usize,
     pub final_text: String,
@@ -133,6 +166,8 @@ pub struct PlainLoop {
     exchanges: Vec<StreamExchange>,
     cpt: f64,
     seq: u64,
+    /// Calls retried after a transient transport error, over the loop's life.
+    transport_retries: usize,
 }
 
 fn cap_output(content: &str, cap: usize) -> (String, bool) {
@@ -146,7 +181,7 @@ fn cap_output(content: &str, cap: usize) -> (String, bool) {
 
 impl PlainLoop {
     pub fn new(cfg: PlainConfig, router: Arc<ModelRouter>, tools: Vec<ToolDef>, executor: Arc<dyn ToolExecutor>) -> Self {
-        Self { cfg, router, tools, executor, exchanges: Vec::new(), cpt: 4.0, seq: 0 }
+        Self { cfg, router, tools, executor, exchanges: Vec::new(), cpt: 4.0, seq: 0, transport_retries: 0 }
     }
 
     /// The transcript as the next call would send it (tests and diagnostics).
@@ -167,8 +202,21 @@ impl PlainLoop {
     }
 
     async fn call(&mut self, plan: &agd_core::resolve::PromptPlan, opts: &GenerateOptions) -> Result<agd_providers::DialectResponse, ProviderError> {
-        let mut sink = |_ev: agd_providers::StreamEvent| {};
-        let resp = self.router.generate(&self.cfg.alias, CallerRole::Continuum, plan, opts, &mut sink).await?;
+        let mut retries = 0usize;
+        let resp = loop {
+            let mut delivered = false;
+            let mut sink = |_ev: agd_providers::StreamEvent| delivered = true;
+            match self.router.generate(&self.cfg.alias, CallerRole::Continuum, plan, opts, &mut sink).await {
+                Ok(r) => break r,
+                Err(e) if !delivered && e.is_transient() && retries < self.cfg.transport_retries => {
+                    let delay = self.cfg.transport_retry_backoff_ms.saturating_mul(1u64 << retries.min(20)).min(15_000);
+                    retries += 1;
+                    self.transport_retries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        };
         let tokens = resp.usage.total_prompt_tokens();
         if tokens > 0 {
             self.cpt = sanitize_cpt(plan.char_count() as f64 / tokens as f64);
@@ -197,6 +245,12 @@ impl PlainLoop {
     /// Run the task prompt to the end: tool loop until the model answers without a tool, the
     /// step limit, or an error.
     pub async fn run(&mut self, user_prompt: &str) -> PlainRun {
+        let mut run = self.run_inner(user_prompt).await;
+        run.transport_retries = self.transport_retries;
+        run
+    }
+
+    async fn run_inner(&mut self, user_prompt: &str) -> PlainRun {
         self.seq += 1;
         self.exchanges.push(StreamExchange {
             node: None,
@@ -215,8 +269,11 @@ impl PlainLoop {
             steps: 0,
             compactions: 0,
             overflow_retries: 0,
+            transport_retries: 0,
             tool_calls: 0,
             tool_errors: 0,
+            tools_by_name: std::collections::BTreeMap::new(),
+            calls_without_tool: 0,
             capped_outputs: 0,
             final_text: String::new(),
             calls: Vec::new(),
@@ -234,7 +291,11 @@ impl PlainLoop {
             }
             // Compaction at the threshold: a real summarisation call over the whole transcript.
             let mut plan = self.plan(None);
-            if plan.estimated_tokens > self.compaction_threshold() && self.compactable() {
+            if self.cfg.minimal.is_some() && plan.estimated_tokens >= self.cfg.window_tokens {
+                run.outcome = PlainOutcome::ContextFull;
+                return run;
+            }
+            if self.cfg.minimal.is_none() && plan.estimated_tokens > self.compaction_threshold() && self.compactable() {
                 let ask = self.plan(Some(COMPACTION_REQUEST));
                 let mut opts = self.cfg.generate.clone();
                 opts.max_output_tokens = u32::try_from(LINEAR_COMPACTION_OUTPUT_TOKENS).unwrap_or(1_200);
@@ -261,6 +322,10 @@ impl PlainLoop {
             let result = self.call(&plan, &self.cfg.generate.clone()).await;
             let resp = match result {
                 Ok(r) => r,
+                Err(ProviderError::ContextOverflow { .. }) if self.cfg.minimal.is_some() => {
+                    run.outcome = PlainOutcome::ContextFull;
+                    return run;
+                }
                 Err(ProviderError::ContextOverflow { .. }) if overflow_budget > 0 && self.compactable() => {
                     overflow_budget -= 1;
                     run.overflow_retries += 1;
@@ -292,6 +357,7 @@ impl PlainLoop {
                 post_tool_notices: Vec::new(),
             };
             if uses.is_empty() {
+                run.calls_without_tool += 1;
                 run.final_text = text;
                 if let Some(ex) = self.exchanges.last_mut() {
                     ex.steps.push(step);
@@ -303,8 +369,15 @@ impl PlainLoop {
                 };
                 return run;
             }
+            let meter = if self.cfg.minimal.is_some_and(|m| m.meter) {
+                let spent: f64 = run.calls.iter().map(|c| c.usage.cost_usd(&self.cfg.pricing)).sum();
+                Some(meter_line(spent, resp.usage.total_prompt_tokens()))
+            } else {
+                None
+            };
             for call in &uses {
                 run.tool_calls += 1;
+                *run.tools_by_name.entry(call.name.clone()).or_default() += 1;
                 let (content, is_error) = if call.malformed.is_some() {
                     ("the arguments of this tool call were not a JSON object".to_string(), true)
                 } else {
@@ -326,6 +399,10 @@ impl PlainLoop {
                 }
                 let (content, capped) = cap_output(&content, self.cfg.tool_cap_chars);
                 run.capped_outputs += usize::from(capped);
+                let content = match &meter {
+                    Some(m) => format!("{content}\n{m}"),
+                    None => content,
+                };
                 step.tool_results.push(ToolResult { tool_call_id: call.id.clone(), content, is_error, taint: TaintLevel::LocalRepo });
             }
             if let Some(ex) = self.exchanges.last_mut() {
