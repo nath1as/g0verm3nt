@@ -5,9 +5,10 @@ from inventory import Inventory, InventoryError
 
 
 def main(argv, out=None):
-    """`report FILE [--low N]`: one `SKU<TAB>qty` line per SKU, sorted by SKU; with `--low N` only
-    the SKUs below N (zero stock included). Return the exit code (2 on an error, which is printed
-    as `error: ...`)."""
+    """`report FILE [--low N]`: one `SKU<TAB>qty` line per known SKU (zero stock included, see
+    `Inventory.items()`), sorted by SKU; with `--low N` only the SKUs below N, still sorted by SKU.
+    Output goes to `out`. Return the exit code: 0, or 2 on any error (bad usage, bad N, unreadable
+    file), which is printed to `out` as `error: ...` instead of raising. See CONVENTIONS.md."""
     raise NotImplementedError
 
 

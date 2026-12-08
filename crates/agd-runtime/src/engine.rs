@@ -717,6 +717,26 @@ impl ToolRegistry {
         tool_id
     }
 
+    /// Also list the registered core tool `name` as a pinned `"builtin"` deferred tool, so
+    /// `tool_search` returns its schema while an epoch's tool list may leave it out. Calls by
+    /// bare name keep using the core entry.
+    pub fn defer_core_tool(&mut self, name: &str) {
+        let (Some(def), Some(entry)) = (self.core_defs.get(name), self.core_entries.get(name)) else {
+            return;
+        };
+        let spec = DeferredToolSpec {
+            server_id: "builtin".into(),
+            def: def.clone(),
+            category: entry.category,
+            default_taint: TaintLevel::TrustedUser,
+            target_keys: entry.target_keys.clone(),
+            classifier: entry.classifier.clone(),
+            executor: Arc::clone(&entry.executor),
+        };
+        let tool_id = self.register_deferred_tool(spec);
+        let _ = self.pin_deferred_tool(&tool_id);
+    }
+
     /// Builder-style variant of [`Self::register_deferred_tool`].
     pub fn with_deferred_tool(mut self, spec: DeferredToolSpec) -> Self {
         self.register_deferred_tool(spec);
@@ -1035,9 +1055,9 @@ fn canonical_deferred_tool_id(server_id: &str, name: &str) -> String {
     }
 }
 
-const TOOL_SEARCH_DESCRIPTION: &str = "Search pinned Bank-1 (preview_edit, swarm_run, intention_set, intention_list, intention_cancel) & MCP/desktop tools.";
+const TOOL_SEARCH_DESCRIPTION: &str = "Find deferred tools by name or keyword; returns schemas. Call by name: shard_write, shard_recall, apply_patch, folder_open, preview_edit, swarm_run, intention_set/list/cancel. MCP/desktop: call_deferred.";
 const TOOL_SEARCH_DESCRIPTION_HOSTED: &str =
-    "Search pinned Bank-1 (intention_set, intention_list, intention_cancel) & MCP tools.";
+    "Find deferred tools by name or keyword; returns schemas. Call by name: shard_write, shard_recall, apply_patch, folder_open, intention_set/list/cancel. MCP tools: use call_deferred.";
 
 fn builtin_continuum_tool_defs() -> Vec<ToolDef> {
     vec![
@@ -1104,7 +1124,7 @@ fn builtin_continuum_tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: TOOL_CALL_DEFERRED.into(),
-            description: "Invoke deferred tool by tool_id.".into(),
+            description: "Run a deferred tool by tool_id.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1779,6 +1799,23 @@ impl ToolDispatcher {
                 }));
             }
         };
+
+        // A core tool listed for discovery runs exactly as a call by its own name would.
+        if entry.server_id == "builtin" && self.registry.core_entries.contains_key(&entry.def.name) {
+            let direct = ToolCall {
+                id: call.id.clone(),
+                name: entry.def.name.clone(),
+                arguments: inner_args,
+                malformed: None,
+                repaired: false,
+            };
+            return self
+                .dispatch_registered_core(
+                    backend, owner_shard, principal, role, taint, now_ms, receipt_seq,
+                    tool_log_seq, &entry.def.name, &direct,
+                )
+                .await;
+        }
 
         self.dispatch_deferred_entry(
             backend,
@@ -3433,12 +3470,16 @@ async fn execute_turn_loop<B: ContinuumBackend>(
     {
         epoch_state.epoch_bank0_tools = Some(allow.clone());
     }
-    // Existing conversations may have an epoch allowlist from before task history shipped.
-    if params.agent_role.is_none() && base_frozen_tools.iter().any(|t| t.name == "task_update")
+    // An epoch that began on an unattended turn (or before task history shipped) has no
+    // allowlist entry for the tools a user turn is told to use; add them once for a typed turn.
+    if params.agent_role.is_none() && matches!(params.source, InputSource::InteractiveUser)
         && let Some(names) = epoch_state.epoch_bank0_tools.as_mut()
-        && !names.iter().any(|name| name == "task_update")
     {
-        names.push("task_update".into());
+        for tool in ["task_update", "ask_user"] {
+            if base_frozen_tools.iter().any(|t| t.name == tool) && !names.iter().any(|n| n == tool) {
+                names.push(tool.into());
+            }
+        }
     }
     // With `only_tools` the list is fixed: the decider's per-epoch subset does not narrow it.
     let bank0_for = |s: &EpochState| if config.only_tools.is_some() { None } else { s.epoch_bank0_tools.clone() };

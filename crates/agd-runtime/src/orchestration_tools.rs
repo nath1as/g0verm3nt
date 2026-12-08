@@ -535,6 +535,7 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             .with_classifier(Arc::new(SubagentToolClassifier)),
         );
 
+        registry.defer_core_tool(TOOL_SHARD_WRITE);
         // Bank-1 `"builtin"` deferred tools discovered via `tool_search` or called directly.
         let deferred_specs = [
             DeferredToolSpec::new(
@@ -1725,7 +1726,7 @@ struct MixedSwarmInput<'a> {
 fn shard_write_def() -> ToolDef {
     ToolDef {
         name: TOOL_SHARD_WRITE.into(),
-        description: "Write durable memory into project:<id> or topic:<slug> shard.".into(),
+        description: "Write durable memory into a project:<id> or topic:<slug> shard.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -1763,7 +1764,7 @@ fn ask_user_def() -> ToolDef {
     ToolDef {
         name: "ask_user".into(),
         description:
-            "Post a pending task question to the user and immediately continue independent work."
+            "Post a pending question to the user and keep doing independent work."
                 .into(),
         input_schema: json!({
             "type": "object",
@@ -1801,20 +1802,20 @@ fn intention_cancel_def() -> ToolDef {
 fn subagent_spawn_def() -> ToolDef {
     ToolDef {
         name: TOOL_SUBAGENT_SPAWN.into(),
-        description: "Spawn an isolated worker when the user requests delegation. Issue independent sibling calls together in one tool-call batch; Git coders use separate worktrees and merge one at a time. Use swarm_run for mixed roles or a shared budget. For discretionary delegation, prefer work spanning >=3 files or noisy logs (>6k tokens). For coders implementing work in another opened Git project, pass repo. Omit worker limits unless the user requests a budget.".into(),
+        description: "Spawn an isolated worker when asked to delegate, else for work spanning >=3 files or noisy logs (>6k tokens). Batch independent calls. swarm_run: mixed roles or shared budget. Omit limits unless the user sets a budget.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "id": { "type": "string" },
-                "background": { "type": "boolean", "description": "Set true for independent work so you can continue in the next response. The result arrives automatically. Explore, plan, and isolated Git coders support this." },
-                "repo": { "type": "string", "description": "Coder only. Absolute root of the opened writable Git project to copy and merge into. Defaults to the daemon workspace." },
+                "background": { "type": "boolean", "description": "true: keep working; the result arrives automatically (explore, plan, Git coders)." },
+                "repo": { "type": "string", "description": "Coder only: root of another opened writable Git project (default: workspace)." },
                 "role": { "type": "string", "enum": ["explore", "plan", "coder", "verifier"] },
                 "prompt": { "type": "string" },
                 "model": { "type": "string" },
-                "mounts": { "type": "array", "description": "Optional memory shard IDs such as topic:design. Omit for filesystem work. Filesystem paths are invalid here.", "items": { "type": "string" } },
-                "max_steps": { "type": "integer", "minimum": 1 },
-                "max_tokens": { "type": "integer", "minimum": 1 },
-                "max_wall_ms": { "type": "integer", "minimum": 1 }
+                "mounts": { "type": "array", "description": "Memory shard IDs (topic:design), not paths.", "items": { "type": "string" } },
+                "max_steps": { "type": "integer" },
+                "max_tokens": { "type": "integer" },
+                "max_wall_ms": { "type": "integer" }
             },
             "required": ["role", "prompt"]
         }),
@@ -1840,7 +1841,7 @@ fn swarm_run_def() -> ToolDef {
                             "name": { "type": "string" },
                             "role": { "type": "string", "enum": ["explore", "plan", "coder", "verifier"] },
                             "prompt": { "type": "string" },
-                            "mounts": { "type": "array", "description": "Optional memory shard IDs such as topic:design. Omit for filesystem work. Filesystem paths are invalid here.", "items": { "type": "string" } }
+                            "mounts": { "type": "array", "description": "Memory shard IDs (topic:design), not paths.", "items": { "type": "string" } }
                         },
                         "required": ["name", "role", "prompt"]
                     }
@@ -4018,5 +4019,77 @@ mod tests {
         assert_eq!(cuts[3].mount_name, "mem");
         assert_eq!(cuts[3].shard, ShardId::Topic("sprint".into()));
         assert_eq!(cuts[3].key_prefixes, vec!["tasks/", "decisions/"]);
+    }
+
+    /// Tools left out of a main-agent epoch's list are found with `tool_search` (which names
+    /// them) and then run by name or through `call_deferred`, exactly like a hot tool.
+    #[tokio::test]
+    async fn deferred_builtin_tools_are_found_by_tool_search_and_run_by_name_or_call_deferred() {
+        use crate::engine::{TOOL_CALL_DEFERRED, TOOL_SEARCH, TurnEngine, TurnRequest};
+        let dir = tempfile::tempdir().unwrap();
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let transport = Arc::new(MockTransport::new());
+        let scheduler = Arc::new(Mutex::new(IntentionScheduler::new()));
+        let mut registry = ToolRegistry::new();
+        crate::tools::BuiltInToolSuite::new(dir.path(), backend.clone())
+            .with_sandbox_capabilities(test_caps())
+            .register_into(&mut registry);
+        crate::m5::M5ToolSuite::new(dir.path(), backend.clone())
+            .with_sandbox_capabilities(test_caps())
+            .register_banked_into(&mut registry);
+        OrchestrationToolSuite::new(dir.path(), backend, scheduler, anthropic_router(transport.clone()), "sonnet")
+            .with_sandbox_capabilities(test_caps())
+            .register_banked_into(&mut registry);
+
+        let deferred = ["shard_write", "shard_recall", "apply_patch", "folder_open"];
+        let search_text = registry
+            .frozen_tools()
+            .into_iter()
+            .find(|t| t.name == TOOL_SEARCH)
+            .unwrap()
+            .description;
+        for name in deferred {
+            assert!(search_text.contains(name), "tool_search does not name {name}");
+        }
+        assert!(registry.frozen_tools().iter().any(|t| t.name == TOOL_CALL_DEFERRED));
+
+        let calls = [
+            ("shard_write", json!({"shard": "topic:t", "key": "k", "content": "c"}), false),
+            ("shard_recall", json!({"query": "k"}), true),
+            ("apply_patch", json!({"patch": "not a patch"}), true),
+            ("folder_open", json!({"path": "/nonexistent-agd-folder"}), false),
+        ];
+        for (i, (name, args, via_deferred)) in calls.iter().enumerate() {
+            transport.push_sse_chunks(sse_tool_calls_response(&[(&format!("s{i}"), TOOL_SEARCH, json!({"query": name}))]));
+            let call = if *via_deferred {
+                (format!("c{i}"), TOOL_CALL_DEFERRED, json!({"tool_id": name, "args": args}))
+            } else {
+                (format!("c{i}"), *name, args.clone())
+            };
+            transport.push_sse_chunks(sse_tool_calls_response(&[(&call.0, call.1, call.2)]));
+        }
+        transport.push_sse_chunks(sse_text_response("done"));
+
+        let mut engine = TurnEngine::new(
+            anthropic_router(transport.clone()),
+            registry,
+            PolicyConfig::default_personal(),
+            SecretRedactor::default(),
+            ElisionConfig::default(),
+        );
+        let mut backend = InMemoryBackend::new();
+        let report = engine
+            .run_turn(&mut backend, TurnRequest::new("sonnet", "use memory").with_now_ms(10_000), || None)
+            .await
+            .unwrap();
+        assert_eq!(report.steps_executed, 9);
+        for (i, (name, _, _)) in calls.iter().enumerate() {
+            let found = &report.exchange.steps[2 * i].tool_results[0];
+            assert!(found.content.contains(&format!("builtin:{name}")) && found.content.contains("input_schema"), "{name}: {}", found.content);
+            let ran = &report.exchange.steps[2 * i + 1].tool_results[0];
+            assert!(!ran.content.contains("unknown"), "{name}: {}", ran.content);
+        }
+        let bodies: Vec<Value> = transport.take_recorded().iter().map(|r| serde_json::from_slice(&r.body).unwrap()).collect();
+        assert!(bodies.windows(2).all(|w| w[0]["tools"] == w[1]["tools"]));
     }
 }

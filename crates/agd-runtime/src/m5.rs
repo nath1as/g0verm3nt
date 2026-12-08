@@ -250,6 +250,7 @@ impl<B: ContinuumBackend + Send + 'static> M5ToolSuite<B> {
             .with_classifier(Arc::new(ShardRecallClassifier)),
         );
 
+        registry.defer_core_tool(TOOL_SHARD_RECALL);
         registry.register_deferred_tool(
             DeferredToolSpec::new(
                 "builtin",

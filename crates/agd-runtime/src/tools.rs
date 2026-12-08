@@ -953,6 +953,9 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         for spec in shared.core_tool_specs() {
             registry.register_core_tool(spec);
         }
+        for name in [TOOL_APPLY_PATCH, TOOL_FOLDER_OPEN] {
+            registry.defer_core_tool(name);
+        }
     }
 
     async fn exec_fs_read(
@@ -2947,17 +2950,17 @@ enum ShellOutcome {
 fn fs_read_def() -> ToolDef {
     ToolDef {
         name: TOOL_FS_READ.into(),
-        description: "Read a UTF-8 file with optional 1-based line slicing and hashlines (large reads auto-fold unless force_full=true).".into(),
+        description: "Read a UTF-8 file, optionally lines start_line..end_line (1-based). Large reads fold unless force_full.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "path": { "type": "string" },
-                "start_line": { "type": "integer", "minimum": 1 },
-                "end_line": { "type": "integer", "minimum": 1 },
+                "start_line": { "type": "integer" },
+                "end_line": { "type": "integer" },
                 "hashlines": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Include L:4hex | line hashes required for fs_edit_hashline (optional, default true; pass false for read-only inspection to save tokens)."
+                    "description": "Include L:4hex | hashes (for fs_edit_hashline); false saves tokens."
                 },
                 "force_full": { "type": "boolean" }
             },
@@ -2969,7 +2972,7 @@ fn fs_read_def() -> ToolDef {
 fn fs_write_def() -> ToolDef {
     ToolDef {
         name: TOOL_FS_WRITE.into(),
-        description: "Write UTF-8 file relative to workspace; runs optional verify_cmd.".into(),
+        description: "Write a UTF-8 file in the workspace; runs verify_cmd if given.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -2986,28 +2989,27 @@ fn fs_write_def() -> ToolDef {
 fn fs_edit_hashline_def() -> ToolDef {
     ToolDef {
         name: TOOL_FS_EDIT_HASHLINE.into(),
-        description: "Replace line range(s) in a file using numeric line:hash anchors from fs_read (e.g. {\"span\":\"14:4528..18:9abc\",\"new\":\"def foo():\\n    return 2\"}). Use \"new\":\"\" to delete. For new or small (<80-line) files, fs_write is also fine.".into(),
+        description: "Replace line spans, addressed by line:hash anchors from fs_read.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "path": { "type": "string" },
                 "edits": {
                     "type": "array",
-                    "minItems": 1,
                     "items": {
                         "type": "object",
                         "properties": {
                             "span": {
                                 "type": "string",
-                                "description": "Numeric anchor \"14:4528\" or range \"14:4528..18:9abc\" from fs_read."
+                                "description": "Anchor \"14:4528\" or range \"14:4528..18:9abc\"."
                             },
                             "new": {
                                 "type": "string",
-                                "description": "Replacement text for the span (or text to insert; use \"\" to delete)."
+                                "description": "Replacement (or inserted) text; \"\" deletes."
                             },
                             "insert_after": {
                                 "type": "string",
-                                "description": "Optional anchor \"14:4528\" to insert \"new\" after instead of replacing \"span\"."
+                                "description": "Insert \"new\" after this anchor instead of replacing \"span\"."
                             }
                         },
                         "required": ["new"]
@@ -3045,7 +3047,7 @@ fn search_code_def() -> ToolDef {
             "properties": {
                 "pattern": { "type": "string" },
                 "path": { "type": "string" },
-                "max_matches": { "type": "integer", "minimum": 1, "default": 100 }
+                "max_matches": { "type": "integer", "default": 100 }
             },
             "required": ["pattern"]
         }),
@@ -3055,26 +3057,26 @@ fn search_code_def() -> ToolDef {
 fn bash_def() -> ToolDef {
     ToolDef {
         name: TOOL_BASH.into(),
-        description: "Run a shell command in the workspace or cwd. The host applies its permission mode. Confined commands can access opened folders; request network or unconfined access with `needs`.".into(),
+        description: "Run a shell command in the workspace (or cwd). Confined commands can use opened folders; `needs` asks for network or unconfined access.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "command": { "type": "string" },
                 "cwd": { "type": "string" },
-                "timeout_ms": { "type": "integer", "minimum": 1, "default": 30000 },
+                "timeout_ms": { "type": "integer", "default": 30000 },
                 "needs": {
                     "type": "string",
                     "enum": ["network", "unconfined"],
-                    "description": "network: still confined, network on. unconfined: no sandbox (home and the rest of the machine); not needed for paths in a folder the user mentioned."
+                    "description": "network: confined, network on. unconfined: no sandbox; unneeded for a folder the user mentioned."
                 },
                 "secrets": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Names of secrets from the secret index; set as environment variables for this command, never shown."
+                    "description": "Secret-index names, set as env vars, never shown."
                 },
                 "full": {
                     "type": "boolean",
-                    "description": "true: the whole output, not a delta against the previous run of this command."
+                    "description": "true: whole output, not a delta."
                 }
             },
             "required": ["command"]
@@ -3085,7 +3087,7 @@ fn bash_def() -> ToolDef {
 fn folder_open_def() -> ToolDef {
     ToolDef {
         name: TOOL_FOLDER_OPEN.into(),
-        description: "Open another folder to work in (a project the user points at). Commands and file tools then work there; the user is asked unless they named the path.".into(),
+        description: "Open another folder to work in; commands and file tools then work there. The user is asked unless they named the path.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -6258,9 +6260,9 @@ mod effector_tests {
         // It sits in the cached prefix: changing it is a deliberate act (update both numbers).
         assert_eq!(
             text,
-            r#"{"name":"bash","description":"Run a shell command in the workspace or cwd. The host applies its permission mode. Confined commands can access opened folders; request network or unconfined access with `needs`.","input_schema":{"properties":{"command":{"type":"string"},"cwd":{"type":"string"},"full":{"description":"true: the whole output, not a delta against the previous run of this command.","type":"boolean"},"needs":{"description":"network: still confined, network on. unconfined: no sandbox (home and the rest of the machine); not needed for paths in a folder the user mentioned.","enum":["network","unconfined"],"type":"string"},"secrets":{"description":"Names of secrets from the secret index; set as environment variables for this command, never shown.","items":{"type":"string"},"type":"array"},"timeout_ms":{"default":30000,"minimum":1,"type":"integer"}},"required":["command"],"type":"object"}}"#
+            r#"{"name":"bash","description":"Run a shell command in the workspace (or cwd). Confined commands can use opened folders; `needs` asks for network or unconfined access.","input_schema":{"properties":{"command":{"type":"string"},"cwd":{"type":"string"},"full":{"description":"true: whole output, not a delta.","type":"boolean"},"needs":{"description":"network: confined, network on. unconfined: no sandbox; unneeded for a folder the user mentioned.","enum":["network","unconfined"],"type":"string"},"secrets":{"description":"Secret-index names, set as env vars, never shown.","items":{"type":"string"},"type":"array"},"timeout_ms":{"default":30000,"type":"integer"}},"required":["command"],"type":"object"}}"#
         );
-        assert!(text.len() < 1010, "{} bytes", text.len());
+        assert!(text.len() < 740, "{} bytes", text.len());
     }
 
     #[tokio::test]

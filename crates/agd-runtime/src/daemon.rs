@@ -2777,6 +2777,9 @@ struct TurnLoopResources {
     preview: M5ToolSuite<AexBackend>,
     /// Client-effector mode: host-bound tools are unavailable and must not be mentioned.
     hosted: bool,
+    /// `[always_on_tools]` and `[interactive_tools]` from the daemon config.
+    always_on_tools: Vec<String>,
+    interactive_tools: Vec<String>,
     engine: TurnEngine,
     backend: SharedBackend<AexBackend>,
     builtin_suite: BuiltInToolSuite<AexBackend>,
@@ -3106,6 +3109,36 @@ Step 2-3: Output a compact brief (<= 350 words) immediately once you have the fa
 2. Exact target file paths + key `L:4hex | ` lines to edit.
 3. Crisp 2-4 bullet fix plan.";
 
+/// Tools a main-agent epoch sends with every request, or `None` for the whole registry.
+///
+/// The decider's `decided` list is `None` when the user's words call for the full set (mounts,
+/// patches, desktop). Otherwise the epoch gets the configured `always_on` tools, plus the
+/// `interactive` ones when a user typed the turn: `ask_user` and `task_update` need someone to
+/// answer. Everything else stays reachable through `tool_search`.
+fn epoch_tool_names(
+    decided: Option<Vec<String>>,
+    decider_enabled: bool,
+    interactive: bool,
+    registered: &[String],
+    always_on: &[String],
+    interactive_tools: &[String],
+) -> Option<Vec<String>> {
+    if decider_enabled && decided.is_none() {
+        if interactive {
+            return None;
+        }
+        return Some(
+            registered
+                .iter()
+                .filter(|n| !interactive_tools.contains(n))
+                .cloned()
+                .collect(),
+        );
+    }
+    let wanted = |name: &String| always_on.contains(name) || (interactive && interactive_tools.contains(name));
+    Some(registered.iter().filter(|n| wanted(n)).cloned().collect())
+}
+
 struct DeciderTurnPlan {
     model_alias: String,
     escalation_model: Option<String>,
@@ -3299,8 +3332,6 @@ async fn run_three_tier_decider(
         if names.contains(&"tool_search") && !names.contains(&"call_deferred") {
             names.push("call_deferred");
         }
-        names.push("ask_user");
-        names.push("task_update");
         if !res.hosted && !names.contains(&"subagent_spawn") {
             names.push("subagent_spawn");
         }
@@ -3666,7 +3697,15 @@ async fn execute_queued_turn(
     if let Some(ctx_str) = combined_pre_turn.clone() {
         current_req = current_req.with_pre_turn_context(ctx_str);
     }
-    if let Some(bank0_subset) = epoch_bank0_tools {
+    let registered: Vec<String> = res.engine.dispatcher.frozen_tools().into_iter().map(|t| t.name).collect();
+    if let Some(bank0_subset) = epoch_tool_names(
+        epoch_bank0_tools,
+        res.decider.enabled,
+        matches!(original_source, InputSource::InteractiveUser),
+        &registered,
+        &res.always_on_tools,
+        &res.interactive_tools,
+    ) {
         current_req = current_req.with_allowed_bank0_tools(bank0_subset);
     }
     if let Some(esc) = &escalation_model {
@@ -4787,6 +4826,8 @@ impl DaemonHost {
             status: Arc::clone(&status),
             redactor: stream_redactor,
             pending_clean_rebase: Arc::clone(&pending_clean_rebase),
+            always_on_tools: agd_config.always_on_tools.clone(),
+            interactive_tools: agd_config.interactive_tools.clone(),
             decider: agd_config.decider.clone(),
             fallback_model_alias: Arc::clone(&fallback_model_alias),
             pending_model: Arc::clone(&pending_model),
@@ -7752,5 +7793,99 @@ mod tests {
             "read several files including rules.md and compute shipping",
             true
         ));
+    }
+
+    /// First provider request's tool definitions as `(name, serialized bytes)` for a turn
+    /// submitted with `source`, plus whether every request of the turn carried the same list.
+    async fn first_request_tools(source: &str, prompt: &str, cfg: AgdConfig) -> (Vec<(String, usize)>, bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("run/daemon.sock");
+        let store = dir.path().join("store");
+        let transport = Arc::new(MockTransport::new());
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        transport.push_sse_chunks(sse_tool_call_chunks("r1", "fs_read", json!({"path":"a.txt"})));
+        transport.push_sse_chunks(sse_tool_call_chunks("r2", "fs_read", json!({"path":"a.txt"})));
+        transport.push_sse_chunks(sse_text_chunks("done"));
+        let daemon = DaemonHost::start(
+            DaemonHostConfig::new(&sock, &store)
+                .with_workspace_root(dir.path())
+                .with_agd_config(cfg)
+                .with_transport_override(transport.clone()),
+        )
+        .await
+        .unwrap();
+        let (mut client, _) = crate::ipc::UnixIpcClient::connect_unix(&sock, crate::ipc::ClientInfo::new("test", "0"))
+            .await
+            .unwrap();
+        let (done, ready) = collect_events_until_turn_finished(&sock).await;
+        ready.await.unwrap();
+        client.submit_prompt(source, SubmitQueueMode::StartOrSteer, prompt, None).await.unwrap();
+        done.await.unwrap();
+        let bodies: Vec<serde_json::Value> = transport
+            .take_recorded()
+            .iter()
+            .filter(|r| r.method == agd_providers::HttpMethod::Post)
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        daemon.shutdown().await.unwrap();
+        assert!(bodies.len() >= 3, "expected three model calls, saw {}", bodies.len());
+        let stable = bodies.iter().all(|b| b["tools"] == bodies[0]["tools"]);
+        let tools = bodies[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| (t["name"].as_str().unwrap().to_string(), serde_json::to_string(t).unwrap().len()))
+            .collect();
+        (tools, stable)
+    }
+
+    /// The tool list is part of the cached prefix, so its size is pinned: raise a budget only
+    /// on purpose. Deferred tools are named in `tool_search`'s description instead of sent.
+    #[tokio::test]
+    async fn always_on_tool_definitions_stay_within_budget_and_do_not_change_during_a_turn() {
+        const EVAL_BUDGET: usize = 3_900;
+        const INTERACTIVE_BUDGET: usize = 4_650;
+        let core = ["bash", "call_deferred", "fs_edit_hashline", "fs_read", "fs_write", "search_code", "subagent_spawn", "tool_search"];
+        for (source, prompt, extra, budget) in [
+            ("eval", "Fix the bug in a.txt", &[][..], EVAL_BUDGET),
+            ("eval", "Remember a note in memory about a.txt", &[][..], EVAL_BUDGET),
+            ("tui", "Fix the bug in a.txt", &["ask_user", "task_update"][..], INTERACTIVE_BUDGET),
+        ] {
+            let (tools, stable) = first_request_tools(source, prompt, anthropic_test_config()).await;
+            assert!(stable, "{source}: tool list changed within a turn");
+            let mut names: Vec<&str> = tools.iter().map(|(n, _)| n.as_str()).collect();
+            names.sort_unstable();
+            let mut want: Vec<&str> = core.iter().chain(extra).copied().collect();
+            want.sort_unstable();
+            assert_eq!(names, want, "{source}: {prompt}");
+            let total: usize = tools.iter().map(|(_, n)| n).sum();
+            assert!(total <= budget, "{source}: always-on tools are {total} bytes, budget {budget}: {tools:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_always_on_tools_replace_the_default_set() {
+        let mut cfg = anthropic_test_config();
+        cfg.always_on_tools = ["fs_read", "bash", "shard_write"].map(String::from).to_vec();
+        let (tools, stable) = first_request_tools("eval", "Fix the bug in a.txt", cfg).await;
+        assert!(stable);
+        let mut names: Vec<&str> = tools.iter().map(|(n, _)| n.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["bash", "fs_read", "shard_write"]);
+    }
+
+    #[test]
+    fn epoch_tool_names_follow_interactivity_and_the_full_set_keywords() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let registered = s(&["fs_read", "bash", "shard_write", "ask_user", "task_update", "apply_patch"]);
+        let (on, inter) = (s(&["fs_read", "bash"]), s(&["task_update", "ask_user"]));
+        let pick = |decided: Option<Vec<String>>, enabled, interactive| {
+            epoch_tool_names(decided, enabled, interactive, &registered, &on, &inter)
+        };
+        assert_eq!(pick(Some(vec![]), true, false), Some(s(&["fs_read", "bash"])));
+        assert_eq!(pick(Some(vec![]), true, true), Some(s(&["fs_read", "bash", "ask_user", "task_update"])));
+        assert_eq!(pick(None, true, true), None);
+        assert_eq!(pick(None, true, false), Some(s(&["fs_read", "bash", "shard_write", "apply_patch"])));
+        assert_eq!(pick(None, false, false), Some(s(&["fs_read", "bash"])));
     }
 }

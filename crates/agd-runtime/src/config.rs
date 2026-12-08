@@ -64,6 +64,16 @@ fn default_midturn_keep_recent_steps() -> usize {
     3
 }
 
+fn default_always_on_tools() -> Vec<String> {
+    ["fs_read", "fs_edit_hashline", "fs_write", "search_code", "bash", "subagent_spawn", "tool_search", "call_deferred"]
+        .map(String::from)
+        .to_vec()
+}
+
+fn default_interactive_tools() -> Vec<String> {
+    ["task_update", "ask_user"].map(String::from).to_vec()
+}
+
 fn default_transport_retries() -> usize {
     2
 }
@@ -318,6 +328,13 @@ pub struct AgdConfig {
     /// First backoff before such a retry, doubled per attempt, capped at 15 s.
     #[serde(default = "default_transport_retry_backoff_ms")]
     pub transport_retry_backoff_ms: u64,
+    /// Tools sent with every request of a main-agent epoch. Others stay reachable through
+    /// `tool_search` (the engine's frozen list is byte-stable per epoch).
+    #[serde(default = "default_always_on_tools")]
+    pub always_on_tools: Vec<String>,
+    /// Added to `always_on_tools` for turns typed by a user; nobody answers them otherwise.
+    #[serde(default = "default_interactive_tools")]
+    pub interactive_tools: Vec<String>,
     /// Per-call HTTP timeout (curl `--max-time`).
     #[serde(default = "default_call_timeout_ms")]
     pub call_timeout_ms: u64,
@@ -542,6 +559,8 @@ impl Default for AgdConfig {
             midturn_keep_recent_steps: default_midturn_keep_recent_steps(),
             transport_retries: default_transport_retries(),
             transport_retry_backoff_ms: default_transport_retry_backoff_ms(),
+            always_on_tools: default_always_on_tools(),
+            interactive_tools: default_interactive_tools(),
             call_timeout_ms: default_call_timeout_ms(),
             elision: Default::default(),
             daily_budget_usd: None,

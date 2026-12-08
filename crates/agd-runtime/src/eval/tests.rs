@@ -309,7 +309,7 @@ async fn both_arms_offer_the_same_tools_and_run_in_isolated_directories() {
     }
     assert!(shared >= 4, "arm A offers at least read, write, edit and bash directly: {:?}", names(&ta_tools));
     let a_names = names(&ta_tools);
-    assert!(a_names.iter().any(|n| n == "shard_write") && !names(&tb_tools).iter().any(|n| n == "shard_write"), "only arm A has memory tools");
+    assert!(a_names.iter().any(|n| n == "subagent_spawn") && !names(&tb_tools).iter().any(|n| n == "subagent_spawn"), "only arm A has orchestration tools");
     // The tool results both arms saw for the same call are the same kind of text.
     let result_text = |t: &ScriptedTransport| t.requests().last().unwrap().text();
     assert!(result_text(&ta).contains("tool_result") && result_text(&tb).contains("tool_result"));
@@ -1509,7 +1509,7 @@ async fn a_disable_extras_offers_arm_a_exactly_the_core_tools_of_arm_b() {
     bn.sort();
     assert_eq!(an, bn);
     let (a, _) = first_requests("").await;
-    assert!(a.tool_names().iter().any(|n| n == "shard_write"), "default: arm A keeps its extra tools");
+    assert!(a.tool_names().iter().any(|n| n == "subagent_spawn"), "default: arm A keeps its extra tools");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

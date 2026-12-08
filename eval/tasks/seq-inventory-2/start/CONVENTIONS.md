@@ -11,3 +11,5 @@
 
 - Files are JSON of the form `{"items": {"SKU": quantity, ...}}`, written with `sort_keys=True`, `indent=2` and a trailing newline.
 - `Inventory.load(path)` returns a new inventory. A missing file, bad JSON or a bad quantity is an `InventoryError`.
+- Every known SKU is saved, including those with quantity 0, and `load` restores them (a loaded quantity may be 0). A negative or non-`int` quantity in a file is a bad quantity; a malformed structure is an `InventoryError` too.
+- `low_stock(threshold)` lists every known SKU below `threshold`, zero stock included, sorted by quantity and then SKU.

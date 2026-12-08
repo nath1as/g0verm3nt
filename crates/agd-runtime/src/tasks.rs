@@ -24,13 +24,13 @@ struct Record {
 pub(crate) fn definition() -> ToolDef {
     ToolDef {
         name: "task_update".into(),
-        description: "Track a named task across steps or turns. Reuse its id and mark completed with a concise result when finished.".into(),
+        description: "Track a named task across steps or turns; reuse its id, complete it with a concise result.".into(),
         input_schema: json!({"type":"object", "properties":{
-            "id":{"type":"string","description":"Stable short ID for this task in this conversation."},
-            "title":{"type":"string","description":"Task title, required on first update."},
-            "parent_id":{"type":"string","description":"Existing task ID in this conversation. Set on creation for a subtask; omit for a root task or later updates."},
+            "id":{"type":"string","description":"Stable short ID."},
+            "title":{"type":"string","description":"Required on first update."},
+            "parent_id":{"type":"string","description":"Existing task ID; only when creating a subtask."},
             "status":{"type":"string","enum":["in_progress","completed","blocked","failed"]},
-            "result":{"type":"string","description":"What happened, or what is blocking progress."}
+            "result":{"type":"string"}
         }, "required":["id","status"]}),
     }
 }

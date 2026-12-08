@@ -45,6 +45,10 @@ class Inventory:
         """Sorted SKUs with stock above zero."""
         return sorted(s for s, q in self._items.items() if q > 0)
 
+    def items(self):
+        """[(sku, qty)] of every known SKU, zero stock included, sorted by SKU."""
+        return sorted(self._items.items())
+
     def low_stock(self, threshold):
         """[(sku, qty)] of every known SKU with qty below `threshold` (zero stock included),
         sorted by quantity, then SKU."""

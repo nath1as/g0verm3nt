@@ -11,3 +11,12 @@
 
 - Files are JSON of the form `{"items": {"SKU": quantity, ...}}`, written with `sort_keys=True`, `indent=2` and a trailing newline.
 - `Inventory.load(path)` returns a new inventory. A missing file, bad JSON or a bad quantity is an `InventoryError`.
+- Every known SKU is saved, including those with quantity 0, and `load` restores them (a loaded quantity may be 0). A negative or non-`int` quantity in a file is a bad quantity; a malformed structure is an `InventoryError` too.
+- `low_stock(threshold)` lists every known SKU below `threshold`, zero stock included, sorted by quantity and then SKU.
+
+## Command line (added in step 3)
+
+- `inventory_cli.main(argv, out=None)` writes everything to `out` (default `sys.stdout`) and returns the exit code: 0 on success, 2 on any error.
+- Every error, including a usage error (missing or unknown command or arguments) and a non-integer `--low` value, is an `InventoryError` or is handled like one: print `error: <message>` to `out`, return 2, never raise.
+- `report FILE` prints one line `SKU<TAB>quantity` per known SKU, zero stock included (use `Inventory.items()`; `skus()` leaves out zero stock), sorted by SKU, each line ending in a newline.
+- `report FILE --low N` prints the same lines, but only for SKUs with quantity below N, still sorted by SKU (not by quantity).
