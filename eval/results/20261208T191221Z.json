@@ -1,0 +1,276 @@
+{
+  "schema": 1,
+  "date": "2026-12-08",
+  "started_ms": 1796757141067,
+  "finished_ms": 1796757218046,
+  "model": "synthetic:syn:large:text",
+  "price_source": "built-in 2026-12-01",
+  "price_per_mtok_usd": {
+    "input": 0.6,
+    "cached_input": 0.03,
+    "cache_write": 0.0,
+    "output": 1.2
+  },
+  "window_tokens": 32000,
+  "window_source": "--window",
+  "arms": [
+    "b"
+  ],
+  "budgets_pct": [
+    100
+  ],
+  "repeats": 1,
+  "max_usd": 0.12,
+  "spent_usd": 0.0151902,
+  "complete": true,
+  "runs_planned": 1,
+  "runs_finished": 1,
+  "runs_not_finished": 0,
+  "stopped_reason": null,
+  "stats": {
+    "seed": 20261202,
+    "resamples": 10000,
+    "alpha": 0.05,
+    "margin_pts": 3.0
+  },
+  "temperature": 0.0,
+  "tasks": [
+    {
+      "name": "long-reread-refactor",
+      "source": "local",
+      "sequence": null,
+      "step": null,
+      "class": "long"
+    }
+  ],
+  "definitions": {
+    "bootstrap": "percentile bootstrap, seeded SplitMix64, resampling tasks with replacement (all repeats of a task move together); 95% interval from the 2.5th and 97.5th percentiles of the replicates",
+    "pairing": "differences are paired by (task, repeat); a run without a partner (cut by the spending cap) is left out of paired figures and kept in per-arm figures",
+    "claim_rule": "supported: cost-saving interval strictly above 0 and the lower end of the solve-rate difference interval not below -3 points; not supported: cost-saving interval reaching no higher than 0, or the whole solve-rate interval below -3; otherwise inconclusive",
+    "damage": "before each step after the first of a sequence, ceil(share * N) of the N remembered file observations are made stale by appending one harmless comment line to the file behind the mind's back, and one remembered decision (a note the mind wrote, else the conclusion it closed the previous step with) is rewritten to say the opposite; see eval/README.md",
+    "arms": "a@N: agathodaemon with N% of the model's window as its context budget; b: plain append-only loop with the full window; m: that loop with one shell tool, a six-line system text and no compaction; memory_carried / memory_reset: arm A over the steps of a sequence with the store kept / emptied between steps; damaged: carried with damaged memory"
+  },
+  "summary": {
+    "per_arm": {
+      "b": {
+        "runs": 1,
+        "tasks": 1,
+        "solve_rate": {
+          "value": 0.0,
+          "ci": {
+            "lo": 0.0,
+            "hi": 0.0
+          }
+        },
+        "cost_usd": {
+          "value": 0.0151902,
+          "ci": {
+            "lo": 0.0151902,
+            "hi": 0.0151902
+          }
+        },
+        "tokens": {
+          "value": 48163.0,
+          "ci": {
+            "lo": 48163.0,
+            "hi": 48163.0
+          }
+        },
+        "calls": {
+          "value": 6.0,
+          "ci": {
+            "lo": 6.0,
+            "hi": 6.0
+          }
+        },
+        "wall_s": {
+          "value": 76.779,
+          "ci": {
+            "lo": 76.779,
+            "hi": 76.779
+          }
+        }
+      }
+    },
+    "outcomes": {
+      "b": {
+        "error": 1
+      }
+    },
+    "headline": null,
+    "retention": [],
+    "comparisons": [],
+    "by_class": []
+  },
+  "runs": [
+    {
+      "task": "long-reread-refactor",
+      "arm": "b",
+      "label": "b",
+      "budget_pct": null,
+      "repeat": 0,
+      "step_in_sequence": null,
+      "outcome": "error",
+      "solved": false,
+      "detail": "the model stopped at the output limit without an answer",
+      "calls": 6,
+      "tokens": {
+        "input": 16370,
+        "cached_read": 28020,
+        "cache_write": 16370,
+        "output": 3773,
+        "reasoning": 0
+      },
+      "billed_usd": 0.0151902,
+      "wall_ms": 76779,
+      "per_call": [
+        {
+          "tokens": {
+            "input": 17,
+            "cached_read": 593,
+            "cache_write": 17,
+            "output": 46,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00008319,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 0,
+            "total_segments": 10,
+            "appended_only": true,
+            "breakpoints": []
+          }
+        },
+        {
+          "tokens": {
+            "input": 377,
+            "cached_read": 701,
+            "cache_write": 377,
+            "output": 38,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00029283,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 10,
+            "total_segments": 15,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3776
+          }
+        },
+        {
+          "tokens": {
+            "input": 3116,
+            "cached_read": 1078,
+            "cache_write": 3116,
+            "output": 50,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00196194,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 15,
+            "total_segments": 20,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 3327
+          }
+        },
+        {
+          "tokens": {
+            "input": 4884,
+            "cached_read": 4203,
+            "cache_write": 4884,
+            "output": 46,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0031116900000000003,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 20,
+            "total_segments": 25,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 4147
+          }
+        },
+        {
+          "tokens": {
+            "input": 3136,
+            "cached_read": 9106,
+            "cache_write": 3136,
+            "output": 144,
+            "reasoning": 0
+          },
+          "cost_usd": 0.0023275799999999997,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 25,
+            "total_segments": 29,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 2637
+          }
+        },
+        {
+          "tokens": {
+            "input": 4840,
+            "cached_read": 12339,
+            "cache_write": 4840,
+            "output": 3449,
+            "reasoning": 0
+          },
+          "cost_usd": 0.00741297,
+          "kind": "step",
+          "prefix": {
+            "stable_segments": 29,
+            "total_segments": 34,
+            "appended_only": true,
+            "breakpoints": [],
+            "gap_ms": 5119
+          }
+        }
+      ],
+      "tool_calls": 10,
+      "tool_errors": 0,
+      "tools_by_name": {
+        "bash": 10
+      },
+      "calls_without_tool": 1,
+      "approvals_asked": 0,
+      "compactions": 0,
+      "transport_retries": 0,
+      "rebases": 0,
+      "cache_hit_ratio": 0.6312232484793873,
+      "calls_by_kind": {
+        "step": {
+          "calls": 6,
+          "output_tokens": 3773
+        }
+      },
+      "class": "long",
+      "check_exit_code": 1,
+      "check_output_tail": "ape.test_helpers)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/agd-eval-4NnBZs/ws/test_zz_shape.py\", line 25, in test_helpers\n    r = records.Record(\"A\", \"t\", 3, 10, \"c\")\n        ^^^^^^^^^^^^^^\nAttributeError: module 'records' has no attribute 'Record'\n\n======================================================================\nERROR: test_record_is_a_frozen_ordered_dataclass (test_zz_shape.Shape.test_record_is_a_frozen_ordered_dataclass)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/agd-eval-4NnBZs/ws/test_zz_shape.py\", line 14, in test_record_is_a_frozen_ordered_dataclass\n    R = records.Record\n        ^^^^^^^^^^^^^^\nAttributeError: module 'records' has no attribute 'Record'\n\n======================================================================\nFAIL: test_no_index_access_left (test_zz_shape.Shape.test_no_index_access_left)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/agd-eval-4NnBZs/ws/test_zz_shape.py\", line 39, in test_no_index_access_left\n    self.assertIsNone(pat.search(text), f)\n    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^\nAssertionError: <re.Match object; span=(467, 473), match='r[SKU]'> is not None : /tmp/agd-eval-4NnBZs/ws/cli.py\n\n----------------------------------------------------------------------\nRan 12 tests in 0.003s\n\nFAILED (failures=1, errors=11)\n",
+      "settings": {
+        "arm": "b",
+        "label": "b",
+        "model": "synthetic:syn:large:text",
+        "window_tokens": 32000,
+        "budget_tokens": 32000,
+        "budget_pct": 100,
+        "max_steps": 80,
+        "timeout_s": 1800,
+        "overflow_retries": 3,
+        "http_timeout_ms": 120000,
+        "permissions": "unattended: folder-scoped auto mode, every command allowed confined, nothing else, approvals denied after 1s",
+        "memory": null,
+        "tool_cap_chars": 30000,
+        "compaction_pct": 80,
+        "system_text_chars": 315,
+        "temperature": 0.0
+      },
+      "damage": null
+    }
+  ]
+}
