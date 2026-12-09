@@ -1,3 +1,47 @@
+https://www.reddit.com/r/SATNA_PROJECT/comments/1ygr05h/anthropic_put_their_claude_building_blocks_on/
+ Here are 5 repos worth opening tonight:
+
+1. Skills: the same document skills Claude uses
+
+The instructions and scripts behind Claude's Word, PDF, PowerPoint and Excel handling are in the `skills/docx`, `skills/pdf`, `skills/pptx` and `skills/xlsx` folders. Add the repo to Claude Code with `/plugin marketplace add anthropics/skills` and every project starts from the same baseline. The repo has 206k stars.
+
+[ https://github.com/anthropics/skills ]
+
+2. Cookbooks: copy-paste recipes
+
+Notebooks for tool use, vision, RAG, embeddings (via Voyage AI), sub-agents, prompt caching and cost optimization. Pick one recipe and skip weeks of trial and error.
+
+[ https://github.com/anthropics/claude-cookbooks ]
+
+3. Quickstarts: full working apps
+
+Complete projects you can clone and adapt:
+- customer support agent
+- financial data analyst
+- computer use demo
+- browser use demo
+- autonomous coding agent
+
+Swap in your own data and you have a working app.
+
+[ https://github.com/anthropics/claude-quickstarts ]
+
+4. Courses: Anthropic's own prompt engineering tutorial
+
+Runnable notebooks on API fundamentals, prompt engineering, real-world prompting, evals and tool use. The repo is now archived and read-only, but everything is still there to read and run.
+
+[ https://github.com/anthropics/courses ]
+
+5. Claude Code: see how they ship it
+
+Anthropic's terminal coding agent. The repo has plugins, examples, a CLAUDE.md and the changelog, which show how they structure their own agent setup before you build yours.
+
+[ https://github.com/anthropics/claude-code ]
+
+The takeaway: your next Claude project shouldn't start from a blank chat. Start from the setup of the team that built the model.
+
+Which of these are you opening first? I'm curious what everyone's building this weekend. 
+
 https://www.reddit.com/r/singularity/comments/1yeykir/minimax_casually_drops_a_way_to_replace_expensive/
 
 https://arxiv.org/abs/2612.02442
