@@ -1,3 +1,5 @@
+https://x.com/DavidSunok47/status/2123394363124523226
+
 https://www.reddit.com/r/SATNA_PROJECT/comments/1ygr05h/anthropic_put_their_claude_building_blocks_on/
  Here are 5 repos worth opening tonight:
 
