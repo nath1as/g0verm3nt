@@ -5,6 +5,8 @@ https://x.com/HowToPrompt__/status/2132381597676777600
 https://www.reddit.com/r/SATNA_PROJECT/comments/1ygr05h/anthropic_put_their_claude_building_blocks_on/
  Here are 5 repos worth opening tonight:
 
+https://x.com/MishaIvanitskiy/status/2133993871415955903
+
 1. Skills: the same document skills Claude uses
 
 The instructions and scripts behind Claude's Word, PDF, PowerPoint and Excel handling are in the `skills/docx`, `skills/pdf`, `skills/pptx` and `skills/xlsx` folders. Add the repo to Claude Code with `/plugin marketplace add anthropics/skills` and every project starts from the same baseline. The repo has 206k stars.
