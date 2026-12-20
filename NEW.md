@@ -8,6 +8,7 @@ https://www.reddit.com/r/SATNA_PROJECT/comments/1ygr05h/anthropic_put_their_clau
  Here are 5 repos worth opening tonight:
 
 https://x.com/MishaIvanitskiy/status/2133993871415955903
+https://github.com/NVIDIA/NOCA
 
 1. Skills: the same document skills Claude uses
 
