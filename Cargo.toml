@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/agd-aex",
     "crates/agd-core",
+    "crates/agd-gateway",
     "crates/agd-providers",
     "crates/agd-runtime",
     "crates/agd-cli",
@@ -25,6 +26,7 @@ golem = { path = "golem/crates/golem", default-features = false }
 agd-providers = { path = "crates/agd-providers" }
 agd-runtime = { path = "crates/agd-runtime" }
 aho-corasick = "1.1.5"
+base64 = "0.22.1"
 blake3 = "1.8.7"
 bytes = "1.12.2"
 clap = { version = "4.6.9", features = ["derive"] }
@@ -33,9 +35,11 @@ aex-home-s3 = { path = "../aeXistence/aex-home-s3" }
 aessence = { path = "../aessence/crates/aessence" }
 futures = "0.3.34"
 libc = "0.2.191"
+ring = "0.17.14"
 rustix = { version = "1.1.6", features = ["fs"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = "0.10.9"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["net", "rt", "rt-multi-thread", "time", "io-util", "io-std", "sync", "macros", "process", "fs"] }

@@ -134,6 +134,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "agd-gateway"
+version = "0.1.0"
+dependencies = [
+ "aessence",
+ "agd-aex",
+ "agd-core",
+ "agd-proto",
+ "agd-runtime",
+ "base64 0.22.1",
+ "blake3",
+ "clap",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "agd-permissions"
 version = "0.1.0"
 dependencies = [
