@@ -12,7 +12,10 @@ use aessence::dag::ConceptDag;
 use aessence::promises::lambda::compose_synth::{
     discover_composed_seq_fn, discover_interval_span_fn,
 };
-use aessence::promises::lambda::seq_synth::discover_seq_fold_fn;
+use aessence::promises::lambda::seq_synth::{
+    discover_interval_merge_fn, discover_seq_filter_fn, discover_seq_fold_fn,
+};
+use aessence::promises::lambda::str_synth::{discover_str_parse_int_fn, discover_str_transform_fn};
 use aessence::promises::lambda::ssa::{EpistemicVal, eval_epistemic_ssa};
 use agd_core::aessence_engine::{
     AnalyticGuard, ClarificationCandidate, ClarificationOption, compile_cached_aesp_policy,
@@ -395,13 +398,217 @@ fn try_presolve_bounded_int(user_text: &str) -> Option<PresolvedAessence> {
     })
 }
 
+fn parse_slice_i64_str(s: &str) -> Option<Vec<i64>> {
+    let t = s.trim();
+    let inner = t
+        .strip_prefix("&[")
+        .or_else(|| t.strip_prefix('['))?
+        .strip_suffix(']')?
+        .trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    inner.split(',').map(|p| p.trim().parse::<i64>().ok()).collect()
+}
+
+fn parse_interval_slice_str(s: &str) -> Option<Vec<(i64, i64)>> {
+    let t = s.trim();
+    let inner = t
+        .strip_prefix("&[")
+        .or_else(|| t.strip_prefix('['))?
+        .strip_suffix(']')?
+        .trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut rest = inner;
+    while let Some(lp) = rest.find('(') {
+        let after = &rest[lp + 1..];
+        let rp = after.find(')')?;
+        let (a_s, b_s) = after[..rp].split_once(',')?;
+        out.push((a_s.trim().parse::<i64>().ok()?, b_s.trim().parse::<i64>().ok()?));
+        rest = &after[rp + 1..];
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn extract_sig_fn_name(user_text: &str, needle: &str) -> Option<String> {
+    let line = user_text.lines().find(|l| l.contains("pub fn ") && l.contains(needle))?;
+    let start = line.find("pub fn ")? + "pub fn ".len();
+    let rest = &line[start..];
+    let lp = rest.find('(')?;
+    let name = rest[..lp].trim();
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+fn try_presolve_pipeline_or_str(user_text: &str) -> Option<PresolvedAessence> {
+    // 1. &[i64] -> i64
+    if let Some(fn_name) = extract_sig_fn_name(user_text, "&[i64]")
+        && user_text.contains("-> i64")
+    {
+        let mut ins = Vec::new();
+        let mut outs = Vec::new();
+        for line in user_text.lines() {
+            let Some((lhs, rhs)) = line.trim().split_once("->") else { continue };
+            if lhs.contains("pub fn ") || lhs.contains('(') { continue; }
+            if let (Some(v), Ok(o)) = (parse_slice_i64_str(lhs), rhs.trim().parse::<i64>()) {
+                ins.push(v);
+                outs.push(o);
+            }
+        }
+        if ins.len() >= 2
+            && let Some(code) = discover_composed_seq_fn(&fn_name, &ins, &outs)
+                .map(|r| r.rust_fn)
+                .or_else(|| discover_seq_fold_fn(&fn_name, &ins, &outs).map(|r| r.rust_fn))
+        {
+            let block = format!(
+                "<aessence_presolved mode=\"discover_pipeline\" matched=\"{}/{}\">\n{}\n</aessence_presolved>",
+                ins.len(),
+                ins.len(),
+                code.trim_end()
+            );
+            return Some(PresolvedAessence {
+                mode: "discover_pipeline",
+                answer: code,
+                block,
+            });
+        }
+    }
+
+    // 2. &[(i64, i64)] | Vec<(i64, i64)> -> i64
+    let iv_slice = user_text.contains("&[(i64, i64)]");
+    if (iv_slice || user_text.contains("Vec<(i64, i64)>"))
+        && user_text.contains("-> i64")
+        && let Some(fn_name) = extract_sig_fn_name(user_text, "(i64, i64)")
+    {
+        let mut ins = Vec::new();
+        let mut outs = Vec::new();
+        for line in user_text.lines() {
+            let Some((lhs, rhs)) = line.trim().split_once("->") else { continue };
+            if lhs.contains("pub fn ") { continue; }
+            if let (Some(v), Ok(o)) = (parse_interval_slice_str(lhs), rhs.trim().parse::<i64>()) {
+                ins.push(v);
+                outs.push(o);
+            }
+        }
+        if ins.len() >= 2
+            && let Some(res) = discover_interval_span_fn(&fn_name, &ins, &outs)
+        {
+            let code = if iv_slice {
+                res.rust_fn.replace(
+                    &format!("pub fn {fn_name}(mut intervals: Vec<(i64, i64)>) -> i64 {{"),
+                    &format!("pub fn {fn_name}(intervals: &[(i64, i64)]) -> i64 {{\n    let mut intervals = intervals.to_vec();"),
+                )
+            } else {
+                res.rust_fn
+            };
+            let block = format!(
+                "<aessence_presolved mode=\"discover_pipeline\" matched=\"{}/{}\">\n{}\n</aessence_presolved>",
+                res.matched,
+                res.total,
+                code.trim_end()
+            );
+            return Some(PresolvedAessence {
+                mode: "discover_pipeline",
+                answer: code,
+                block,
+            });
+        }
+    }
+
+    // 3. &str -> String
+    if user_text.contains("&str")
+        && user_text.contains("-> String")
+        && let Some(fn_name) = extract_sig_fn_name(user_text, "&str")
+    {
+        let mut ins = Vec::new();
+        let mut outs = Vec::new();
+        for line in user_text.lines() {
+            let Some((lhs, rhs)) = line.trim().split_once("->") else { continue };
+            if lhs.contains("pub fn ") { continue; }
+            if let (Some(i), Some(o)) = (
+                lhs.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"')),
+                rhs.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"')),
+            ) {
+                ins.push(i);
+                outs.push(o);
+            }
+        }
+        if ins.len() >= 2
+            && let Some(res) = discover_str_transform_fn(&fn_name, &ins, &outs)
+        {
+            let block = format!(
+                "<aessence_presolved mode=\"discover_str\" matched=\"{}/{}\">\n{}\n</aessence_presolved>",
+                res.matched,
+                res.total,
+                res.rust_fn.trim_end()
+            );
+            return Some(PresolvedAessence {
+                mode: "discover_str",
+                answer: res.rust_fn,
+                block,
+            });
+        }
+    }
+
+    // 4. &str -> Option<i64>
+    if user_text.contains("&str")
+        && user_text.contains("-> Option<i64>")
+        && let Some(fn_name) = extract_sig_fn_name(user_text, "&str")
+    {
+        let mut ins = Vec::new();
+        let mut outs = Vec::new();
+        for line in user_text.lines() {
+            let Some((lhs, rhs)) = line.trim().split_once("->") else { continue };
+            if lhs.contains("pub fn ") { continue; }
+            let Some(i) = lhs.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+                continue;
+            };
+            let rt = rhs.trim();
+            let o = if rt == "None" {
+                Some(None)
+            } else if let Some(inner) = rt.strip_prefix("Some(").and_then(|s| s.strip_suffix(')')) {
+                inner.trim().parse::<i64>().ok().map(Some)
+            } else {
+                None
+            };
+            if let Some(ov) = o {
+                ins.push(i);
+                outs.push(ov);
+            }
+        }
+        if ins.len() >= 3
+            && let Some(res) = discover_str_parse_int_fn(&fn_name, &ins, &outs)
+        {
+            let block = format!(
+                "<aessence_presolved mode=\"discover_str\" matched=\"{}/{}\">\n{}\n</aessence_presolved>",
+                res.matched,
+                res.total,
+                res.rust_fn.trim_end()
+            );
+            return Some(PresolvedAessence {
+                mode: "discover_str",
+                answer: res.rust_fn,
+                block,
+            });
+        }
+    }
+
+    None
+}
+
 /// Deterministically pre-solve embedded 4-valued Belnap circuits, 2..=4-variable Boolean
-/// truth tables, or bounded integer / `Option<T>` validators in `< 2 ms` so the LLM spends
-/// zero CoT tokens rediscovering exact answers.
+/// truth tables, bounded integer / `Option<T>` validators, or sequence/interval/string
+/// pipeline specs in `< 2 ms` so the LLM spends zero CoT tokens rediscovering exact answers.
 pub fn try_presolve_turn_text(user_text: &str) -> Option<PresolvedAessence> {
     try_presolve_belnap_circuit(user_text)
         .or_else(|| try_presolve_truth_table(user_text))
         .or_else(|| try_presolve_bounded_int(user_text))
+        .or_else(|| try_presolve_pipeline_or_str(user_text))
 }
 
 fn extract_target_rs_path(user_text: &str) -> Option<String> {
@@ -455,6 +662,13 @@ pub fn try_apply_presolved_discover(
             (
                 pre.answer.clone(),
                 format!("exact bounded-integer function `{}`", first.trim_end_matches(" {")),
+            )
+        }
+        "discover_pipeline" | "discover_str" if pre.answer.starts_with("pub fn ") => {
+            let first = pre.answer.lines().next().unwrap_or("pub fn");
+            (
+                pre.answer.clone(),
+                format!("exact synthesized function `{}`", first.trim_end_matches(" {")),
             )
         }
         _ => return None,
@@ -537,7 +751,7 @@ impl AessenceToolSuite {
                     "vars": { "type": "array", "items": { "type": "string" } },
                     "rows": { "type": "array" },
                     "fn_name": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["seq", "interval"] },
+                    "kind": { "type": "string", "enum": ["seq", "interval", "seq_vec", "interval_merge", "str", "str_parse_int", "state_transition"] },
                     "examples": { "type": "array" },
                     "symbol": { "type": "string" },
                     "target_symbol": { "type": "string" },
@@ -818,8 +1032,179 @@ impl AessenceToolSuite {
                     }))
                 }
             }
+            "seq_vec" => {
+                let mut inputs = Vec::with_capacity(examples.len());
+                let mut outputs = Vec::with_capacity(examples.len());
+                for ex in examples {
+                    let in_arr = ex
+                        .get("input")
+                        .and_then(Value::as_array)
+                        .ok_or("seq_vec example requires integer array 'input'")?;
+                    let out_arr = ex
+                        .get("output")
+                        .and_then(Value::as_array)
+                        .ok_or("seq_vec example requires integer array 'output'")?;
+                    inputs.push(
+                        in_arr
+                            .iter()
+                            .map(|v| v.as_i64().ok_or("seq_vec input must be integers"))
+                            .collect::<std::result::Result<Vec<_>, _>>()?,
+                    );
+                    outputs.push(
+                        out_arr
+                            .iter()
+                            .map(|v| v.as_i64().ok_or("seq_vec output must be integers"))
+                            .collect::<std::result::Result<Vec<_>, _>>()?,
+                    );
+                }
+                match discover_seq_filter_fn(fn_name, &inputs, &outputs) {
+                    Some(res) => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "seq_vec",
+                        "exact": res.exact,
+                        "rust_fn": res.rust_fn,
+                        "matched": res.matched,
+                        "total": res.total,
+                    })),
+                    None => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "seq_vec",
+                        "exact": false,
+                        "rust_fn": Value::Null,
+                        "matched": 0,
+                        "total": examples.len(),
+                    })),
+                }
+            }
+            "interval_merge" => {
+                let parse_iv = |arr: &[Value]| -> std::result::Result<Vec<(i64, i64)>, String> {
+                    arr.iter()
+                        .map(|pair| {
+                            let p = pair.as_array().ok_or("interval must be [lo, hi]")?;
+                            if p.len() != 2 {
+                                return Err("interval must have length 2".into());
+                            }
+                            Ok((
+                                p[0].as_i64().ok_or("interval lo must be integer")?,
+                                p[1].as_i64().ok_or("interval hi must be integer")?,
+                            ))
+                        })
+                        .collect()
+                };
+                let mut inputs = Vec::with_capacity(examples.len());
+                let mut outputs = Vec::with_capacity(examples.len());
+                for ex in examples {
+                    let in_arr = ex.get("input").and_then(Value::as_array).ok_or("requires 'input'")?;
+                    let out_arr = ex.get("output").and_then(Value::as_array).ok_or("requires 'output'")?;
+                    inputs.push(parse_iv(in_arr)?);
+                    outputs.push(parse_iv(out_arr)?);
+                }
+                match discover_interval_merge_fn(fn_name, &inputs, &outputs) {
+                    Some(res) => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "interval_merge",
+                        "exact": res.exact,
+                        "rust_fn": res.rust_fn,
+                        "matched": res.matched,
+                        "total": res.total,
+                    })),
+                    None => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "interval_merge",
+                        "exact": false,
+                        "rust_fn": Value::Null,
+                        "matched": 0,
+                        "total": examples.len(),
+                    })),
+                }
+            }
+            "str" => {
+                let mut ins = Vec::with_capacity(examples.len());
+                let mut outs = Vec::with_capacity(examples.len());
+                for ex in examples {
+                    ins.push(ex.get("input").and_then(Value::as_str).ok_or("str requires string 'input'")?);
+                    outs.push(ex.get("output").and_then(Value::as_str).ok_or("str requires string 'output'")?);
+                }
+                match discover_str_transform_fn(fn_name, &ins, &outs) {
+                    Some(res) => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "str",
+                        "exact": res.exact,
+                        "rust_fn": res.rust_fn,
+                        "matched": res.matched,
+                        "total": res.total,
+                    })),
+                    None => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "str",
+                        "exact": false,
+                        "rust_fn": Value::Null,
+                        "matched": 0,
+                        "total": examples.len(),
+                    })),
+                }
+            }
+            "str_parse_int" => {
+                let mut ins = Vec::with_capacity(examples.len());
+                let mut outs = Vec::with_capacity(examples.len());
+                for ex in examples {
+                    ins.push(ex.get("input").and_then(Value::as_str).ok_or("str_parse_int requires string 'input'")?);
+                    let o = match ex.get("output") {
+                        Some(Value::Null) | None => None,
+                        Some(v) => Some(v.as_i64().ok_or("str_parse_int output must be integer or null")?),
+                    };
+                    outs.push(o);
+                }
+                match discover_str_parse_int_fn(fn_name, &ins, &outs) {
+                    Some(res) => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "str_parse_int",
+                        "exact": res.exact,
+                        "rust_fn": res.rust_fn,
+                        "matched": res.matched,
+                        "total": res.total,
+                    })),
+                    None => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "str_parse_int",
+                        "exact": false,
+                        "rust_fn": Value::Null,
+                        "matched": 0,
+                        "total": examples.len(),
+                    })),
+                }
+            }
+            "state_transition" => {
+                use aessence::promises::lambda::arith_synth::{
+                    TransitionWitness, discover_state_transition,
+                };
+                let mut witnesses = Vec::with_capacity(examples.len());
+                for ex in examples {
+                    let s = ex.get("state").and_then(Value::as_i64).ok_or("requires integer 'state'")?;
+                    let e = ex.get("event").and_then(Value::as_i64).ok_or("requires integer 'event'")?;
+                    let n = ex.get("next").and_then(Value::as_i64).ok_or("requires integer 'next'")?;
+                    if e < 0 {
+                        return Err("event action must be non-negative".into());
+                    }
+                    witnesses.push(TransitionWitness {
+                        pre: vec![s],
+                        action: e as usize,
+                        post: n,
+                    });
+                }
+                let res = discover_state_transition(&["state"], &witnesses);
+                Ok(json!({
+                    "mode": "discover_pipeline",
+                    "kind": "state_transition",
+                    "exact": res.exact,
+                    "rust_match": res.rust_match,
+                    "rules": res.rules.len(),
+                    "conflicts": res.conflicts.len(),
+                    "total": examples.len(),
+                }))
+            }
             other => Err(format!(
-                "unknown discover_pipeline kind '{other}' (expected 'seq' or 'interval')"
+                "unknown discover_pipeline kind '{other}' (expected seq | interval | seq_vec | interval_merge | str | str_parse_int | state_transition)"
             )),
         }
     }
@@ -1233,5 +1618,68 @@ mod tests {
         assert!(out_cg.content.contains("\"files_indexed\":3"), "{}", out_cg.content);
         assert!(out_cg.content.contains("\"reachable\":true"), "{}", out_cg.content);
         assert!(out_cg.content.contains("\"middle\""), "{}", out_cg.content);
+    }
+
+    #[tokio::test]
+    async fn presolve_and_discover_pipeline_cover_seq_vec_and_str_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let seq_prompt = "Implement `pub fn sum_valid(xs: &[i64]) -> i64` in `src/pipe.rs` matching:\n\
+[-5, 0, 1, 50, 100, 101] -> 151\n\
+[0, 200, 10] -> 10\n";
+        let pre1 = try_presolve_turn_text(seq_prompt).expect("should presolve seq pipeline");
+        assert_eq!(pre1.mode, "discover_pipeline");
+        let msg1 = try_apply_presolved_discover(dir.path(), seq_prompt, &pre1)
+            .expect("should verify seq pipeline with rustc");
+        assert!(msg1.contains("0 LLM tokens"), "{msg1}");
+
+        let port_prompt = "Implement `pub fn parse_port(s: &str) -> Option<i64>` in `src/port.rs` matching:\n\
+\"0\" -> None\n\
+\"1\" -> Some(1)\n\
+\"8080\" -> Some(8080)\n\
+\"65535\" -> Some(65535)\n\
+\"65536\" -> None\n\
+\"abc\" -> None\n";
+        let pre2 = try_presolve_turn_text(port_prompt).expect("should presolve str parse int");
+        assert_eq!(pre2.mode, "discover_str");
+        let msg2 = try_apply_presolved_discover(dir.path(), port_prompt, &pre2)
+            .expect("should verify str parser with rustc");
+        assert!(msg2.contains("0 LLM tokens"), "{msg2}");
+
+        let suite = AessenceToolSuite::new(None);
+        let c = ctx();
+        let out_str = suite
+            .execute(
+                TOOL_AESSENCE_REASON,
+                json!({
+                    "mode": "discover_pipeline",
+                    "fn_name": "norm",
+                    "kind": "str",
+                    "examples": [
+                        { "input": "  Foo ", "output": "foo" },
+                        { "input": "BAR\t", "output": "bar" }
+                    ]
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(!out_str.is_error && out_str.content.contains("\"exact\":true"), "{}", out_str.content);
+        let out_vec = suite
+            .execute(
+                TOOL_AESSENCE_REASON,
+                json!({
+                    "mode": "discover_pipeline",
+                    "fn_name": "keep_pos",
+                    "kind": "seq_vec",
+                    "examples": [
+                        { "input": [-2, 0, 3, 5], "output": [3, 5] },
+                        { "input": [-1, 1], "output": [1] }
+                    ]
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(!out_vec.is_error && out_vec.content.contains("\"exact\":true"), "{}", out_vec.content);
     }
 }

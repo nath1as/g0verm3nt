@@ -11,13 +11,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use aessence::code_scope::{
-    CodeModel, GuardMutation, extract_interval_io_witnesses, extract_rust_model,
-    extract_seq_io_witnesses, extract_test_io_witnesses, generate_guard_mutations, localize_fault,
+    CodeModel, GuardMutation, extract_interval_io_witnesses, extract_interval_merge_io_witnesses,
+    extract_rust_model, extract_seq_io_witnesses, extract_seq_vec_io_witnesses,
+    extract_str_io_witnesses, extract_test_io_witnesses, generate_guard_mutations, localize_fault,
 };
 use aessence::promises::lambda::compose_synth::{
     discover_composed_seq_fn, discover_interval_span_fn,
 };
-use aessence::promises::lambda::seq_synth::discover_seq_fold_fn;
+use aessence::promises::lambda::seq_synth::{
+    discover_interval_merge_fn, discover_seq_filter_fn, discover_seq_fold_fn,
+};
+use aessence::promises::lambda::str_synth::discover_str_transform_fn;
 
 const MAX_FILES: usize = 128;
 const MAX_FILE_BYTES: u64 = 65_536;
@@ -206,6 +210,70 @@ fn apply_line_mutation(src: &str, m: &GuardMutation) -> Option<String> {
     Some(out)
 }
 
+fn fetch_learned_motif_names(daemon_url: &str) -> Vec<String> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+    let Some(rest) = daemon_url.trim().strip_prefix("http://") else {
+        return Vec::new();
+    };
+    let (host_port, _) = rest.split_once('/').unwrap_or((rest, ""));
+    let Ok(mut stream) = TcpStream::connect(host_port) else {
+        return Vec::new();
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
+    let req = format!("GET /v1/aessence/motifs HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return Vec::new();
+    }
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    let Some((_, json_body)) = resp.split_once("\r\n\r\n") else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json_body.trim()) else {
+        return Vec::new();
+    };
+    v.get("motifs")
+        .and_then(|m| m.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("name").and_then(|n| n.as_str()).map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn post_verified_patch_motif(daemon_url: &str, pattern: &str, replacement: &str, source: &str) {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+    let Some(rest) = daemon_url.trim().strip_prefix("http://") else {
+        return;
+    };
+    let (host_port, _) = rest.split_once('/').unwrap_or((rest, ""));
+    let Ok(mut stream) = TcpStream::connect(host_port) else {
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
+    let body = serde_json::json!({
+        "pattern": pattern.trim(),
+        "replacement": replacement.trim(),
+        "source": source,
+        "taint": "local_repo",
+    })
+    .to_string();
+    let req = format!(
+        "POST /v1/aessence/motifs HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(req.as_bytes());
+    let mut drain = [0u8; 256];
+    let _ = stream.read(&mut drain);
+}
+
 fn query_concept_action(daemon_url: &str, fault_text: &str) -> Option<(String, bool)> {
     use std::io::{Read, Write};
     use std::net::TcpStream;
@@ -282,7 +350,15 @@ fn try_whole_fn_pipeline_repair(
 ) -> Option<SymbolicRepairReceipt> {
     let seq_w = extract_seq_io_witnesses(model);
     let iv_w = extract_interval_io_witnesses(model);
-    if seq_w.is_empty() && iv_w.is_empty() {
+    let str_w = extract_str_io_witnesses(model);
+    let seq_vec_w = extract_seq_vec_io_witnesses(model);
+    let iv_merge_w = extract_interval_merge_io_witnesses(model);
+    if seq_w.is_empty()
+        && iv_w.is_empty()
+        && str_w.is_empty()
+        && seq_vec_w.is_empty()
+        && iv_merge_w.is_empty()
+    {
         return None;
     }
     let mut cur_files = backups.clone();
@@ -334,6 +410,55 @@ fn try_whole_fn_pipeline_repair(
                         "pub fn {short}(intervals: &[(i64, i64)]) -> i64 {{\n    let mut intervals = intervals.to_vec();"
                     );
                     r.rust_fn.replace(&old_sig, &new_sig)
+                })
+            } else {
+                None
+            }
+        } else if sig_line.contains("&str") && sig_line.contains("-> String") {
+            let ws: Vec<_> = str_w
+                .iter()
+                .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == short)
+                .collect();
+            if ws.len() >= 2 {
+                let ins: Vec<&str> = ws.iter().map(|w| w.input.as_str()).collect();
+                let outs: Vec<&str> = ws.iter().map(|w| w.expected.as_str()).collect();
+                discover_str_transform_fn(short, &ins, &outs).map(|r| r.rust_fn)
+            } else {
+                None
+            }
+        } else if sig_line.contains("&[i64]") && sig_line.contains("-> Vec<i64>") {
+            let ws: Vec<_> = seq_vec_w
+                .iter()
+                .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == short)
+                .collect();
+            if ws.len() >= 2 {
+                let ins: Vec<Vec<i64>> = ws.iter().map(|w| w.input.clone()).collect();
+                let outs: Vec<Vec<i64>> = ws.iter().map(|w| w.expected.clone()).collect();
+                discover_seq_filter_fn(short, &ins, &outs).map(|r| r.rust_fn)
+            } else {
+                None
+            }
+        } else if (sig_line.contains("Vec<(i64, i64)>") || sig_line.contains("&[(i64, i64)]"))
+            && sig_line.contains("-> Vec<(i64, i64)>")
+        {
+            let ws: Vec<_> = iv_merge_w
+                .iter()
+                .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == short)
+                .collect();
+            if ws.len() >= 2 {
+                let ins: Vec<Vec<(i64, i64)>> = ws.iter().map(|w| w.input.clone()).collect();
+                let outs: Vec<Vec<(i64, i64)>> = ws.iter().map(|w| w.expected.clone()).collect();
+                let is_slice = sig_line.contains("&[(i64, i64)]");
+                discover_interval_merge_fn(short, &ins, &outs).map(|r| {
+                    if is_slice {
+                        let old_sig = format!("pub fn {short}(mut intervals: Vec<(i64, i64)>) -> Vec<(i64, i64)> {{");
+                        let new_sig = format!(
+                            "pub fn {short}(intervals: &[(i64, i64)]) -> Vec<(i64, i64)> {{\n    let mut intervals = intervals.to_vec();"
+                        );
+                        r.rust_fn.replace(&old_sig, &new_sig)
+                    } else {
+                        r.rust_fn
+                    }
                 })
             } else {
                 None
@@ -463,18 +588,18 @@ pub fn try_symbolic_rust_repair_with_action(
     }
     let witnesses = extract_test_io_witnesses(&model);
 
-    let preferred_action = if let Some(url) = concept_daemon_url {
+    let (preferred_action, learned_motifs) = if let Some(url) = concept_daemon_url {
         let slice_txt = loc.format_compact_slice(4);
         if let Some((act, escalate)) = query_concept_action(url, &slice_txt) {
             if escalate || act == "escalate_to_llm" {
                 return None;
             }
-            Some(act)
+            (Some(act), fetch_learned_motif_names(url))
         } else {
-            None
+            (None, fetch_learned_motif_names(url))
         }
     } else {
-        None
+        (None, Vec::new())
     };
 
     let mut candidates: Vec<GuardMutation> = Vec::new();
@@ -498,8 +623,16 @@ pub fn try_symbolic_rust_repair_with_action(
         };
         candidates.extend(generate_guard_mutations(&site, src, &witnesses));
     }
-    if let Some(ref act) = preferred_action {
-        candidates.sort_by_key(|m| action_priority(act, m.strategy));
+    if preferred_action.is_some() || !learned_motifs.is_empty() {
+        candidates.sort_by_key(|m| {
+            let motif_hit = learned_motifs
+                .iter()
+                .any(|nm| !nm.is_empty() && (nm.contains(m.strategy) || m.replacement.contains(nm.as_str())));
+            let ap = preferred_action
+                .as_deref()
+                .map_or(1, |act| action_priority(act, m.strategy));
+            (u8::from(!motif_hit), ap)
+        });
     }
     candidates.truncate(MAX_ATTEMPTS);
 
@@ -521,6 +654,9 @@ pub fn try_symbolic_rust_repair_with_action(
         attempts += 1;
         let (ok, fails, _) = runner.run();
         if ok {
+            if let Some(url) = concept_daemon_url {
+                post_verified_patch_motif(url, &m.original, &m.replacement, &m.file);
+            }
             let summary = format!(
                 "Repaired {}:{} via `{}` ({attempts} symbolic trial(s), verified by `{}`, 0 LLM tokens).",
                 m.file,
@@ -562,6 +698,11 @@ pub fn try_symbolic_rust_repair_with_action(
         attempts += 1;
         let (ok, _, _) = runner.run();
         if ok {
+            if let Some(url) = concept_daemon_url {
+                for (file, (_, m)) in &best_per_file {
+                    post_verified_patch_motif(url, &m.original, &m.replacement, file);
+                }
+            }
             let summary = format!(
                 "Repaired {} file(s) [{}] ({attempts} symbolic trial(s), verified by `{}`, 0 LLM tokens).",
                 applied_files.len(),
@@ -779,5 +920,95 @@ fn test_covered_span() {
         assert!(receipt.summary.contains("0 LLM tokens"), "{}", receipt.summary);
         assert!(receipt.summary.contains("sum_valid"), "{}", receipt.summary);
         assert!(receipt.summary.contains("covered_span"), "{}", receipt.summary);
+    }
+
+    #[test]
+    fn repairs_str_transform_and_vec_filter_whole_bodies_at_zero_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            r#"pub fn normalize_tag(s: &str) -> String {
+    String::new()
+}
+
+pub fn keep_pos(xs: &[i64]) -> Vec<i64> {
+    Vec::new()
+}
+
+#[test]
+fn test_norm() {
+    assert_eq!(normalize_tag("  Foo "), "foo");
+    assert_eq!(normalize_tag("BAR"), "bar");
+}
+
+#[test]
+fn test_keep_pos() {
+    assert_eq!(keep_pos(&[-2, 0, 3, 5]), vec![3, 5]);
+    assert_eq!(keep_pos(&[-1, 1]), vec![1]);
+}
+"#,
+        )
+        .unwrap();
+        let receipt = try_symbolic_rust_repair(
+            dir.path(),
+            "Fix failing tests test_norm and test_keep_pos",
+        )
+        .expect("should synthesize both string & vec filter bodies at 0 LLM tokens");
+        assert!(receipt.summary.contains("0 LLM tokens"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("normalize_tag"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("keep_pos"), "{}", receipt.summary);
+    }
+
+    #[test]
+    fn verified_symbolic_repair_posts_motif_to_conceptd() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_post = Arc::new(Mutex::new(false));
+        let seen_flag = Arc::clone(&seen_post);
+        let srv = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut st, _)) = listener.accept() else { break };
+                let mut buf = [0u8; 4096];
+                let n = st.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("POST /v1/aessence/action ") {
+                    r#"{"action":"tighten_lower_bound","confidence":0.95,"escalate":false}"#
+                } else if req.starts_with("GET /v1/aessence/motifs ") {
+                    r#"{"count":0,"motifs":[]}"#
+                } else if req.starts_with("POST /v1/aessence/motifs ") {
+                    if req.contains("\"taint\":\"local_repo\"") {
+                        *seen_flag.lock().unwrap() = true;
+                    }
+                    r#"{"recorded":true,"total":1}"#
+                } else {
+                    "{}"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = st.write_all(resp.as_bytes());
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn parse_limit(val: usize) -> Option<usize> {\n    if val <= 1024 {\n        Some(val)\n    } else {\n        None\n    }\n}\n\n#[test]\nfn test_zero() {\n    assert_eq!(parse_limit(0), None);\n}\n\n#[test]\nfn test_ok() {\n    assert_eq!(parse_limit(64), Some(64));\n}\n",
+        )
+        .unwrap();
+        let receipt = try_symbolic_rust_repair_with_action(
+            dir.path(),
+            "Fix failing test_zero",
+            Some(&format!("http://{addr}")),
+        )
+        .expect("should repair parse_limit");
+        assert!(receipt.summary.contains("0 LLM tokens"));
+        srv.join().unwrap();
+        assert!(*seen_post.lock().unwrap(), "expected POST /v1/aessence/motifs with local_repo taint");
     }
 }
