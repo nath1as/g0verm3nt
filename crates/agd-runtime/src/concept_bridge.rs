@@ -14,9 +14,11 @@
 //! 4. **Immutable gate & host authority**: [`route_concept_reply`] keeps escalation,
 //!    clarification, and policy decisions strictly inside `g0verm3nt`.
 
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use agd_core::schema::{
@@ -502,6 +504,156 @@ pub async fn eval_turn_async(
     eval_turn_with_context_async(cfg, user_text, &TurnEvalContext::default(), timeout_ms).await
 }
 
+/// Process-wide HTTP/1.1 Keep-Alive connection pool (avoids `TIME_WAIT` churn on fast loops).
+fn keepalive_pool() -> &'static tokio::sync::Mutex<HashMap<String, TcpStream>> {
+    static POOL: OnceLock<tokio::sync::Mutex<HashMap<String, TcpStream>>> = OnceLock::new();
+    POOL.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+/// Process-wide pending read-observation queue so `fs_read` incurs zero blocking IPC latency.
+fn pending_reads_queue() -> &'static Mutex<HashMap<String, VecDeque<String>>> {
+    static QUEUE: OnceLock<Mutex<HashMap<String, VecDeque<String>>>> = OnceLock::new();
+    QUEUE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record a read file path locally (`0 µs`, zero network wait). Flushed in one batched
+/// Keep-Alive `POST /v1/aessence/incorporate` call right before the next mutating tool check.
+pub fn queue_observed_path(daemon_base_url: &str, path: impl Into<String>) {
+    let key = daemon_base_url.trim().trim_end_matches('/').to_string();
+    let mut map = pending_reads_queue()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let q = map.entry(key).or_default();
+    let p = path.into();
+    if !q.contains(&p) {
+        if q.len() >= 128 {
+            q.pop_front();
+        }
+        q.push_back(p);
+    }
+}
+
+/// Drain and flush all queued `fs_read` observations for `cfg.daemon_base_url` in one batch.
+pub async fn flush_pending_observations_async(
+    cfg: &ConceptBridgeConfig,
+    taint: TaintLevel,
+    timeout_ms: u64,
+) -> Option<bool> {
+    if taint > TaintLevel::LocalRepo {
+        return Some(false);
+    }
+    let key = cfg.daemon_base_url.trim().trim_end_matches('/');
+    let paths: Vec<String> = {
+        let mut map = pending_reads_queue()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(key).map(|q| q.into_iter().collect()).unwrap_or_default()
+    };
+    if paths.is_empty() {
+        return Some(true);
+    }
+    incorporate_observation_async(cfg, "observed", &paths, taint, timeout_ms).await
+}
+
+async fn read_http_response_ka(stream: &mut TcpStream) -> Option<(u16, Vec<u8>, bool)> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 4096];
+    let hdr_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = stream.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.len() > 64 * 1024 {
+            return None;
+        }
+    };
+    let hdr = std::str::from_utf8(&buf[..hdr_end]).ok()?;
+    let status: u16 = hdr
+        .lines()
+        .next()?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
+    let mut content_len: Option<usize> = None;
+    let mut server_close = false;
+    for line in hdr.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            let k = k.trim();
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = v.parse::<usize>().ok();
+            } else if k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close") {
+                server_close = true;
+            }
+        }
+    }
+    let body_start = hdr_end + 4;
+    let mut body = buf[body_start..].to_vec();
+    if let Some(cl) = content_len {
+        while body.len() < cl {
+            let need = (cl - body.len()).min(tmp.len());
+            let n = stream.read(&mut tmp[..need]).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(cl);
+    } else {
+        stream.read_to_end(&mut body).await.ok()?;
+        server_close = true;
+    }
+    Some((status, body, !server_close))
+}
+
+/// Send one HTTP/1.1 Keep-Alive POST reusing a pooled loopback socket, with 1 transparent reconnect.
+async fn http_post_json_ka(
+    host_port: &str,
+    path: &str,
+    body: &str,
+    timeout_ms: u64,
+) -> Option<(u16, Vec<u8>)> {
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+        body.len()
+    );
+    let timeout = Duration::from_millis(timeout_ms.max(50));
+    tokio::time::timeout(timeout, async {
+        for attempt in 0..2 {
+            let cached = if attempt == 0 {
+                keepalive_pool().lock().await.remove(host_port)
+            } else {
+                None
+            };
+            let mut stream = match cached {
+                Some(s) => s,
+                None => TcpStream::connect(host_port).await.ok()?,
+            };
+            if stream.write_all(req.as_bytes()).await.is_ok()
+                && stream.flush().await.is_ok()
+                && let Some((status, resp_body, keep)) = read_http_response_ka(&mut stream).await
+            {
+                if keep {
+                    keepalive_pool()
+                        .lock()
+                        .await
+                        .insert(host_port.to_string(), stream);
+                }
+                return Some((status, resp_body));
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Fail-open async loopback call to `aessence_conceptd` `POST /v1/aessence/eval` with real
 /// workspace facts, drifted file paths, and recent errors for full 8-idea grounding.
 pub async fn eval_turn_with_context_async(
@@ -518,38 +670,13 @@ pub async fn eval_turn_with_context_async(
         "recent_errors": ctx.recent_errors,
     })
     .to_string();
-    let req = format!(
-        "POST {base_path}/v1/aessence/eval HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let timeout = Duration::from_millis(timeout_ms.max(50));
-    let fut = async {
-        let mut stream = TcpStream::connect(&host_port).await.ok()?;
-        stream.write_all(req.as_bytes()).await.ok()?;
-        stream.flush().await.ok()?;
-        let mut raw = Vec::with_capacity(2048);
-        stream.read_to_end(&mut raw).await.ok()?;
-        let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
-        let hdr = std::str::from_utf8(&raw[..split]).ok()?;
-        let status: u16 = hdr
-            .lines()
-            .next()?
-            .split_whitespace()
-            .nth(1)?
-            .parse()
-            .ok()?;
-        if !(200..300).contains(&status) {
-            return None;
-        }
-        serde_json::from_slice::<ConceptEvalResponse>(&raw[split + 4..]).ok()
-    };
-    match tokio::time::timeout(timeout, fut).await {
-        Ok(res) => res,
-        Err(_) => {
-            tracing::debug!(url = %cfg.daemon_base_url, "aessence_conceptd eval timed out");
-            None
-        }
+    let (status, resp) =
+        http_post_json_ka(&host_port, &format!("{base_path}/v1/aessence/eval"), &body, timeout_ms)
+            .await?;
+    if !(200..300).contains(&status) {
+        return None;
     }
+    serde_json::from_slice::<ConceptEvalResponse>(&resp).ok()
 }
 
 /// Fail-open closed-loop call to `aessence_conceptd` `POST /v1/aessence/verify_tool`.
@@ -575,38 +702,17 @@ pub async fn verify_tool_call_async(
         "recent_errors": [],
     })
     .to_string();
-    let req = format!(
-        "POST {base_path}/v1/aessence/verify_tool HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let timeout = Duration::from_millis(timeout_ms.max(50));
-    let fut = async {
-        let mut stream = TcpStream::connect(&host_port).await.ok()?;
-        stream.write_all(req.as_bytes()).await.ok()?;
-        stream.flush().await.ok()?;
-        let mut raw = Vec::with_capacity(2048);
-        stream.read_to_end(&mut raw).await.ok()?;
-        let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
-        let hdr = std::str::from_utf8(&raw[..split]).ok()?;
-        let status: u16 = hdr
-            .lines()
-            .next()?
-            .split_whitespace()
-            .nth(1)?
-            .parse()
-            .ok()?;
-        if !(200..300).contains(&status) {
-            return None;
-        }
-        serde_json::from_slice::<ToolVerifyVerdict>(&raw[split + 4..]).ok()
-    };
-    match tokio::time::timeout(timeout, fut).await {
-        Ok(res) => res,
-        Err(_) => {
-            tracing::debug!(url = %cfg.daemon_base_url, tool = tool_name, "aessence_conceptd verify_tool timed out");
-            None
-        }
+    let (status, resp) = http_post_json_ka(
+        &host_port,
+        &format!("{base_path}/v1/aessence/verify_tool"),
+        &body,
+        timeout_ms,
+    )
+    .await?;
+    if !(200..300).contains(&status) {
+        return None;
     }
+    serde_json::from_slice::<ToolVerifyVerdict>(&resp).ok()
 }
 
 /// Fail-open call to `aessence_conceptd` `POST /v1/aessence/incorporate`.
@@ -634,23 +740,14 @@ pub async fn incorporate_observation_async(
         "taint": taint_str,
     })
     .to_string();
-    let req = format!(
-        "POST {base_path}/v1/aessence/incorporate HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let timeout = Duration::from_millis(timeout_ms.max(50));
-    let fut = async {
-        let mut stream = TcpStream::connect(&host_port).await.ok()?;
-        stream.write_all(req.as_bytes()).await.ok()?;
-        stream.flush().await.ok()?;
-        let mut raw = Vec::with_capacity(512);
-        stream.read_to_end(&mut raw).await.ok()?;
-        let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
-        let hdr = std::str::from_utf8(&raw[..split]).ok()?;
-        let status: u16 = hdr.lines().next()?.split_whitespace().nth(1)?.parse().ok()?;
-        Some((200..300).contains(&status))
-    };
-    tokio::time::timeout(timeout, fut).await.ok().flatten()
+    let (status, _) = http_post_json_ka(
+        &host_port,
+        &format!("{base_path}/v1/aessence/incorporate"),
+        &body,
+        timeout_ms,
+    )
+    .await?;
+    Some((200..300).contains(&status))
 }
 
 /// Fail-open call to `aessence_conceptd` `POST /v1/aessence/slice` (`Session::slice` + `ScopeBasis`).
@@ -660,53 +757,57 @@ pub async fn slice_scope_async(
     command: Option<&str>,
     timeout_ms: u64,
 ) -> Option<ScopeSliceSummary> {
+    preflight_subagent_scopes_async(cfg, target, command, None, timeout_ms).await
+}
+
+/// Static `ScopeBasis` preflight checking whether `available_scopes` suffice before spawning work.
+pub async fn preflight_subagent_scopes_async(
+    cfg: &ConceptBridgeConfig,
+    target: Option<&str>,
+    command: Option<&str>,
+    available_scopes: Option<&[String]>,
+    timeout_ms: u64,
+) -> Option<ScopeSliceSummary> {
     let (host_port, base_path) = parse_http_host_port(&cfg.daemon_base_url)?;
     let body = serde_json::json!({
         "target": target,
         "command": command,
+        "available_scopes": available_scopes,
     })
     .to_string();
-    let req = format!(
-        "POST {base_path}/v1/aessence/slice HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let timeout = Duration::from_millis(timeout_ms.max(50));
-    let fut = async {
-        let mut stream = TcpStream::connect(&host_port).await.ok()?;
-        stream.write_all(req.as_bytes()).await.ok()?;
-        stream.flush().await.ok()?;
-        let mut raw = Vec::with_capacity(2048);
-        stream.read_to_end(&mut raw).await.ok()?;
-        let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
-        let hdr = std::str::from_utf8(&raw[..split]).ok()?;
-        let status: u16 = hdr.lines().next()?.split_whitespace().nth(1)?.parse().ok()?;
-        if !(200..300).contains(&status) {
-            return None;
-        }
-        serde_json::from_slice::<ScopeSliceSummary>(&raw[split + 4..]).ok()
-    };
-    tokio::time::timeout(timeout, fut).await.ok().flatten()
+    let (status, resp) =
+        http_post_json_ka(&host_port, &format!("{base_path}/v1/aessence/slice"), &body, timeout_ms)
+            .await?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    serde_json::from_slice::<ScopeSliceSummary>(&resp).ok()
 }
 
 /// Build a native [`HookEntry`] for `HookEvent::Sleep` invoking `aessence_conceptd sleep`.
 ///
-/// Sets `max_taint: TaintLevel::LocalRepo` so `HookRunner` itself also blocks
-/// `UntrustedExternal` sessions, and `fail_closed: false` so background sleep
-/// consolidation can never brick an interactive session.
+/// Automatically uses `--mirror-dir` when `mirror_path` is a directory (recommended: scans all
+/// rotated `epoch-*.jsonl` files with an incremental byte-offset cursor).
 pub fn sleep_consolidation_hook_entry(
     conceptd_bin: impl AsRef<Path>,
     mirror_path: impl AsRef<Path>,
     state_dir: impl AsRef<Path>,
     daemon_url: impl Into<String>,
 ) -> HookEntry {
+    let mp = mirror_path.as_ref();
+    let flag = if mp.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+        "--mirror"
+    } else {
+        "--mirror-dir"
+    };
     HookEntry {
         name: "aessence_concept_sleep".to_string(),
         event: HookEvent::Sleep,
         command: vec![
             conceptd_bin.as_ref().display().to_string(),
             "sleep".to_string(),
-            "--mirror".to_string(),
-            mirror_path.as_ref().display().to_string(),
+            flag.to_string(),
+            mp.display().to_string(),
             "--state-dir".to_string(),
             state_dir.as_ref().display().to_string(),
             "--daemon-url".to_string(),
@@ -1119,5 +1220,85 @@ mod tests {
         assert!(slice.settled);
         assert_eq!(slice.minimum_entries, 2);
         assert_eq!(slice.placements.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn keepalive_pool_reuses_single_tcp_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            for req_idx in 0..2 {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                assert!(n > 0, "expected request {req_idx} on reused socket");
+                let body = format!(
+                    r#"{{"settled":true,"minimum_entries":{},"static_basis_clauses":1,"placements":[],"scope_gap":null}}"#,
+                    req_idx + 1
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+        });
+        let cfg = ConceptBridgeConfig {
+            daemon_base_url: format!("http://{addr}"),
+            ..Default::default()
+        };
+        let s1 = slice_scope_async(&cfg, Some("a.rs"), None, 1_000)
+            .await
+            .expect("first keep-alive call must succeed");
+        let s2 = slice_scope_async(&cfg, Some("b.rs"), None, 1_000)
+            .await
+            .expect("second keep-alive call must reuse socket");
+        srv.await.unwrap();
+        assert_eq!(s1.minimum_entries, 1);
+        assert_eq!(s2.minimum_entries, 2);
+    }
+
+    #[tokio::test]
+    async fn queued_observations_flush_in_one_batch() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = r#"{"incorporated":true,"kind":"observed","count":3}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+            req
+        });
+        let url = format!("http://{addr}");
+        queue_observed_path(&url, "src/one.rs");
+        queue_observed_path(&url, "src/two.rs");
+        queue_observed_path(&url, "src/three.rs");
+        queue_observed_path(&url, "src/two.rs"); // deduped
+        let cfg = ConceptBridgeConfig {
+            daemon_base_url: url,
+            ..Default::default()
+        };
+        let ok = flush_pending_observations_async(&cfg, TaintLevel::LocalRepo, 1_000)
+            .await
+            .expect("batch flush must succeed");
+        assert!(ok);
+        let req = srv.await.unwrap();
+        assert!(req.contains("POST /v1/aessence/incorporate"));
+        assert!(req.contains("src/one.rs"));
+        assert!(req.contains("src/two.rs"));
+        assert!(req.contains("src/three.rs"));
+        // Second flush is a no-op with zero network connection needed.
+        assert_eq!(
+            flush_pending_observations_async(&cfg, TaintLevel::LocalRepo, 200).await,
+            Some(true)
+        );
     }
 }

@@ -4375,11 +4375,11 @@ impl DaemonHost {
                     .state_dir
                     .clone()
                     .unwrap_or_else(|| cfg.store_dir.join("aessence_conceptd"));
-                let mirror_path = cfg.store_dir.join("mirror").join("epoch-000001.jsonl");
+                let mirror_dir = cfg.store_dir.join("mirror");
                 hooks_config.hooks.push(
                     crate::concept_bridge::sleep_consolidation_hook_entry(
                         &agd_config.concept_bridge.conceptd_bin,
-                        mirror_path,
+                        mirror_dir,
                         state_dir,
                         &agd_config.concept_bridge.daemon_url,
                     ),

@@ -1356,7 +1356,9 @@ impl ToolDispatcher {
         }
         if let Some(gate) = &self.concept_gate
             && crate::concept_bridge::is_mutating_tool(&call.name)
-            && let Some(verdict) = crate::concept_bridge::verify_tool_call_async(
+        {
+            let _ = crate::concept_bridge::flush_pending_observations_async(gate, taint, 400).await;
+            if let Some(verdict) = crate::concept_bridge::verify_tool_call_async(
                 gate,
                 &call.name,
                 &call.arguments,
@@ -1366,20 +1368,21 @@ impl ToolDispatcher {
             )
             .await
             && !verdict.allow
-        {
-            let gap_detail = match &verdict.scope_gap {
-                Some(g) => format!(" [scope_gap={} role={} missing='{}']", g.reason, g.role, g.question),
-                None => String::new(),
-            };
-            return Ok(DispatchedToolOutcome::from_result(ToolResult {
-                tool_call_id: call.id.clone(),
-                content: format!(
-                    "[aessence analytic/8-idea gate blocked {}]{gap_detail} {} (ideas: {:?})",
-                    call.name, verdict.reason, verdict.blocking_ideas
-                ),
-                is_error: true,
-                taint,
-            }));
+            {
+                let gap_detail = match &verdict.scope_gap {
+                    Some(g) => format!(" [scope_gap={} role={} missing='{}']", g.reason, g.role, g.question),
+                    None => String::new(),
+                };
+                return Ok(DispatchedToolOutcome::from_result(ToolResult {
+                    tool_call_id: call.id.clone(),
+                    content: format!(
+                        "[aessence analytic/8-idea gate blocked {}]{gap_detail} {} (ideas: {:?})",
+                        call.name, verdict.reason, verdict.blocking_ideas
+                    ),
+                    is_error: true,
+                    taint,
+                }));
+            }
         }
         let outcome = match call.name.as_str() {
             TOOL_SEARCH => {
@@ -1433,14 +1436,8 @@ impl ToolDispatcher {
                 && crate::concept_bridge::is_read_observation_tool(&call.name)
                 && let Some(path) = crate::concept_bridge::extract_tool_target_path(&call.arguments)
             {
-                let _ = crate::concept_bridge::incorporate_observation_async(
-                    gate,
-                    "observed",
-                    &[path],
-                    taint,
-                    400,
-                )
-                .await;
+                // Zero-latency local queue: flushed in one Keep-Alive batch before next mutation.
+                crate::concept_bridge::queue_observed_path(&gate.daemon_base_url, path);
             } else if matches!(call.name.as_str(), "host_shell" | "bash" | "run_command")
                 && call
                     .arguments
@@ -1449,14 +1446,17 @@ impl ToolDispatcher {
                     .is_some_and(|c| c.contains("cargo test"))
             {
                 let kind = if outcome.result.is_error { "test_fail" } else { "test_pass" };
-                let _ = crate::concept_bridge::incorporate_observation_async(
-                    gate,
-                    kind,
-                    &["workspace".to_string()],
-                    taint,
-                    400,
-                )
-                .await;
+                let gate_bg = gate.clone();
+                tokio::spawn(async move {
+                    let _ = crate::concept_bridge::incorporate_observation_async(
+                        &gate_bg,
+                        kind,
+                        &["workspace".to_string()],
+                        taint,
+                        400,
+                    )
+                    .await;
+                });
             }
         }
         Ok(outcome)
