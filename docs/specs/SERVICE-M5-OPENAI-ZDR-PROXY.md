@@ -66,12 +66,18 @@ Every response emits transparency headers:
 ### TLS + Live SSE Streaming + Mixed Rust/TS/Python Live Benchmark (`2026-12-26`)
 - Upgraded `openai_proxy.rs` and `server.rs` with offline-locked `rustls = "0.23.47"` + `webpki-roots = "1.0.12"` (`https://` upstream forwarding) and true chunk-by-chunk real-time SSE streaming (`ProxyBody::Stream`).
 - `cargo test --offline -p agd-gateway`: **30/30 passed** (`0` clippy warnings); measured real-time loopback SSE TTFT = **`16 ms`** (vs. `250 ms` upstream delay before chunk 2).
-- **Live 9-task mixed Rust/TS/Python benchmark** (`examples/live_polyglot_zdr_bench.rs` against live `Qwen4-35B-A3B` at `http://127.0.0.1:8080`):
-  - **Arm A (Raw Qwen4 direct `:8080`):** `8/9` | `1,048 tok` | `66,812 ms`
-  - **Arm B (`agd-gateway` ZDR + `bwrap_net_disabled`):** **`8/9` | `324 tok` (`69.1%` completion token savings) | `12,382 ms` (`5.40x` speedup)**
-  - `proxy header tokens_saved = 591` (`clamp_sum_live_sse` elided `527` prompt tokens with live SSE TTFT `1,123 ms`; `parse_port_turn0_sse` `0 tok`, TTFT `0.2 ms`).
+- **Live 9-task mixed Rust/TS/Python benchmark** (`examples/live_polyglot_zdr_bench.rs` against live `Qwen4-35B-A3B` at `http://127.0.0.1:8080`, after fixing `TS6133` unused `const`/`let`/`var` locals via `void {ident};` in `polyglot_repair.rs`):
+  - **Arm A (Raw Qwen4 direct `:8080`):** `8/9` (`88.9%`) | `1,048 tok` | `23,759 ms`
+  - **Arm B (`agd-gateway` ZDR + `bwrap_net_disabled`):** **`9/9` (`100.0%`) | `324 tok` (`69.1%` completion token savings) | `11,786 ms` (`2.02x` speedup)**
+  - `proxy header tokens_saved = 591` (`clamp_sum_live_sse` elided `527` prompt tokens with live SSE TTFT **`81 ms`**; `parse_port_turn0_sse` `0 tok`, TTFT **`0.2 ms`**).
   - `canary_on_disk = false` (zero bytes of `CANARY_LIVE_ZDR_8821` written to `data_dir`).
   - Content-free meter: `requests=5 zero_token_hits=2 est_tokens_saved=591`.
-  - *Honest catch:* `[TS] import_unused_0tok` failed cleanly (rolled back by `bwrap_net_disabled`) because `polyglot_repair.rs` prefixes `TS6133` identifiers with `_`, which satisfies `noUnusedParameters` but still triggers `TS6133` for `const unused = 1;` under `noUnusedLocals`.
 
-*Caveat:* External live `https://` TLS handshake was not exercised in the offline test suite (unit-tested URL parsing, `build_tls_client_config()`, `ServerName`, and `https://` SSRF rejection). `web/node_modules` is absent so `pnpm check`/`pnpm test` were not executed.
+### Local Release Build, Web Verification & Staging Smoke (`2026-12-26`)
+- `polyglot_repair` unit tests: **5/5 passed** (`1.21 s`, including `ts_zero_token_repair_fixes_unused_const_local_under_no_unused_locals`).
+- **Release binaries built offline** under `/home/nathias/Storage/g0verm3nt-target/release/`:
+  - `agd-gateway` (`9.5M`), `golem` (`16M`), `agathodaemond` (`34M`), `agd` (`38M`).
+- **`deploy/smoke_staging.sh` against live release `agd-gateway` (`:18090`):** **5/5 PASSED** (`/health`, `/v1/models` ZDR/no-training headers, non-streaming Turn-0 `gcd`, streaming SSE `data: [DONE]`, and `405` read-only shared pool).
+- **Local SvelteKit `web/` build:** `pnpm install --frozen-lockfile` (`4.4 s`), `pnpm check` (**0 errors, 0 warnings**), `pnpm test` (**6/6 files, 71/71 tests passed**), `pnpm build` (**`2.17 s`**, `@sveltejs/adapter-cloudflare`).
+
+*Caveat:* External live `https://` TLS handshake was not exercised in the offline test suite (unit-tested URL parsing, `build_tls_client_config()`, `ServerName`, and `https://` SSRF rejection).

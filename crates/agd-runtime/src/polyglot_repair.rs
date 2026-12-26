@@ -455,6 +455,38 @@ fn char_col_to_byte_offset(line: &str, col_1idx: usize) -> Option<usize> {
     None
 }
 
+fn try_void_unused_local_on_line(line: &str, byte_off: usize, ident: &str) -> Option<String> {
+    let prefix = line[..byte_off].trim_end();
+    let is_local_decl = prefix.ends_with("const")
+        || prefix.ends_with("let")
+        || prefix.ends_with("var");
+    if !is_local_decl {
+        return None;
+    }
+    let kw_len = if prefix.ends_with("const") {
+        5
+    } else {
+        3
+    };
+    let kw_start = prefix.len().checked_sub(kw_len)?;
+    if kw_start > 0 && is_ident_char(prefix.as_bytes()[kw_start - 1]) {
+        return None;
+    }
+    let void_marker = format!("void {ident}");
+    if line.contains(&void_marker) {
+        return None;
+    }
+    let semi_rel = line[byte_off + ident.len()..].find(';')?;
+    let insert_at = byte_off + ident.len() + semi_rel + 1;
+    let mut updated = String::with_capacity(line.len() + void_marker.len() + 2);
+    updated.push_str(&line[..insert_at]);
+    updated.push(' ');
+    updated.push_str(&void_marker);
+    updated.push(';');
+    updated.push_str(&line[insert_at..]);
+    Some(updated)
+}
+
 fn prefix_unused_ts_ident_on_line(line: &str, col_1idx: usize, ident: &str) -> Option<String> {
     if ident.starts_with('_') || line.trim_start().starts_with("import ") {
         return None;
@@ -466,6 +498,9 @@ fn prefix_unused_ts_ident_on_line(line: &str, col_1idx: usize, ident: &str) -> O
         let end = byte_off + ident.len();
         let right_ok = end == line.len() || !is_ident_char(line.as_bytes()[end]);
         if left_ok && right_ok {
+            if let Some(voided) = try_void_unused_local_on_line(line, byte_off, ident) {
+                return Some(voided);
+            }
             let mut updated = String::with_capacity(line.len() + 1);
             updated.push_str(&line[..byte_off]);
             updated.push('_');
@@ -490,6 +525,9 @@ fn prefix_unused_ts_ident_on_line(line: &str, col_1idx: usize, ident: &str) -> O
     }
     if matches.len() == 1 {
         let abs = matches[0];
+        if let Some(voided) = try_void_unused_local_on_line(line, abs, ident) {
+            return Some(voided);
+        }
         let mut updated = String::with_capacity(line.len() + 1);
         updated.push_str(&line[..abs]);
         updated.push('_');
@@ -1453,5 +1491,35 @@ def test_in_open_range():
                 orig_test
             );
         }
+    }
+
+    #[test]
+    fn ts_zero_token_repair_fixes_unused_const_local_under_no_unused_locals() {
+        if !command_exists("tsc", "--version", Path::new(".")) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("tsconfig.json"),
+            r#"{"compilerOptions":{"target":"ES2020","module":"ESNext","lib":["ES2020"],"types":[],"strict":true,"noUnusedLocals":true,"noUnusedParameters":true}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("math.ts"),
+            "export function add(a: number, b: number): number { return a + b; }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("app.ts"),
+            "export function run(x: number): number { const unused = 1; return add(x, 2); }\n",
+        )
+        .unwrap();
+
+        let receipt = try_ts_zero_token_repair(dir.path())
+            .expect("should repair TS2304 import + TS6133 unused const local");
+        assert_eq!(receipt.language, "typescript");
+        let after = fs::read_to_string(dir.path().join("app.ts")).unwrap();
+        assert!(after.contains("import { add } from './math';"), "{after}");
+        assert!(after.contains("void unused;"), "{after}");
     }
 }

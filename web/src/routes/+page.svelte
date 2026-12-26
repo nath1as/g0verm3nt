@@ -57,6 +57,11 @@
 			<td><code>bwrap --unshare-net</code> (<code>bwrap_net_disabled</code>) + BLAKE3 <code>CegarReceipt</code></td>
 		</tr>
 		<tr>
+			<td>Live mixed Rust/TS/Python ZDR bench (9 tasks)</td>
+			<td><strong>9/9</strong> (100%) vs. raw <strong>8/9</strong> (88.9%)</td>
+			<td><strong>69.1%</strong> token savings (324 vs. 1,048), <strong>2.02x</strong> speedup, <code>canary_on_disk=false</code></td>
+		</tr>
+		<tr>
 			<td>Code-JEPA surprise routing</td>
 			<td><strong>282.02x</strong> Violation-of-Expectation surprise separation</td>
 			<td>VICReg anti-collapse</td>
