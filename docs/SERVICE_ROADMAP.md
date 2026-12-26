@@ -1,0 +1,78 @@
+# g0verm3nt Hosted Service Roadmap
+
+*Date: 2026-12-26. Status: Active execution roadmap (Milestone 1 complete & live-verified; Milestone 2 next).*
+*Scope: Product, architecture, engineering milestones, and verification gates. Licensing and open-sourcing are intentionally out of scope for this document.*
+
+## 1. Executive Summary
+
+**g0verm3nt** is a **Verified Coding & Token-Amplification Engine**. It unifies two completed foundations:
+
+1. **Mind / Hands Hosted Architecture** (`docs/GOLEM-HOSTED-PLAN.md`, `docs/INFRASTRUCTURE.md`):
+   - Thin client (`golem`) executes file/shell hands on the user's machine behind local permissions and approvals (`agd-effector`, `agd-permissions`).
+   - Private server mind (`agathodaemond`) owns Continuum memory, `aeXistence` homed R2/S3 storage, elision, routing, and provider calls.
+   - Zero core logic or prompt/synthesis IP ships to the client.
+2. **Aessence Symbolic + CEGAR + GPU Amplification Moat** (Waves 1–13):
+   - Zero-token program synthesis across numeric, sequence, string, ADT, graph, and composed domains.
+   - Deterministic zero-token compiler-error and guard-mutation repair.
+   - `<aessence_fault_slice>` fault localization and surgical `FIND/REPL` CEGAR patch retries.
+   - Reusable `MlpGpuGraphPlan` CUDA MLP inference (`aessence_conceptd`, `B=64 MLP plan_replay: 11.52 ms`, `29.02x` vs CPU) and verified WASM policy/sequence/counter compilation.
+   - Measured live on `Qwen4-35B-A3B` (Wave 13): `17/17` non-truncated tasks (`100%`) at `1,281 tok` (**`70.5%` token savings**) and `52.5 s` (**`7.64x` speedup**) vs. raw `10/18` (`5,370 tok`, `444.0 s`).
+
+## 2. Product Wedges (Launch Order)
+
+| Wedge | Buyer / Surface | Core Promise | Monetization Unit |
+|---|---|---|---|
+| **1. Hosted `golem` Amplified Coding Mind** | Individual devs & small teams (`golem --hosted`, BYOK) | Use your existing API/local model with drastically fewer tokens, verified edits, and durable `aeXistence` memory — mind stays server-side. | Seat + compute tier |
+| **2. Verified CI Green-Keeper & Repair API** | Engineering teams (`POST /v1/jobs/repair`, GitHub webhook) | Failed CI build/test enters isolated sandbox, returns a verified green PR + cryptographic BLAKE3 `CegarReceipt` (0-token first, bounded CEGAR second). | Verified green fix / metered compute |
+| **3. Verified Policy-to-WASM Endpoint** | Platform & agent teams (`POST /v1/policies/compile`) | Spec/examples in → zero-dependency deterministic WASM module (`policy`, `seq`, `counter`) + BLAKE3 receipt out. | Compiled verified artifact / API calls |
+
+## 3. Baseline: Already Built vs. Remaining
+
+| Area | Built Today | Remaining (M1–M4) |
+|---|---|---|
+| Thin client / protocol | `agd-proto`, `agd-client`, `golem`, `agd-effector`, `agd-permissions`, `web/` | Hosted WebSocket gateway & tenant spawner (M3) |
+| Storage | Homed `aeXistence` store (R2/S3 ranged reads, fencing, export/delete) | Wire homed store into `agathodaemond` per-tenant `Continuum` (M3) |
+| Isolation | `bwrap`/Landlock `SandboxedRunner`, dirty-aware git `WorktreeManager` | Headless `--unshare-net` job runner + SSRF egress guard (M3) |
+| Synthesis & GPU | `aessence` synth suite, `aessence-wasm`, `aessence-gpu`, `aessence_conceptd` | Polyglot TS/Python fault-slice & 0-token repair (M2) |
+| CEGAR loop | Compiler compaction, `error_fingerprint`, 0-token rescue, `FIND/REPL`, fault slice | Truncation auto-escalation, `CegarBudget` circuit-breakers, signed `CegarReceipt` (M1) |
+| CI & Metering | `PriceFile`, `router::exceeds_usd_budget`, receipt primitives | GitHub App webhook loop + usage/Stripe metering ledger (M4) |
+
+## 4. Milestone Delivery Plan (M1 → M4)
+
+| Milestone | Spec | Goal | Depends On | Key Exit Criteria / KPIs |
+|---|---|---|---|---|
+| **M1 — Production CEGAR Hardening & Budget Circuit-Breakers** | [SERVICE-M1-CEGAR-HARDENING.md](specs/SERVICE-M1-CEGAR-HARDENING.md) | Eliminate runaway truncation loops and enforce hard per-job cost/time caps with signed receipts. | — | **DONE (2026-12-26):** `StopReason::MaxTokens` propagated; `CegarBudget` + BLAKE3 `CegarReceipt` wired; live Qwen4 18-task bench **`18/18` (`100%`)**, `3,922 tok` (`27.0%` savings), `142.7 s` (`3.27x`), `escalate_mini_json_lookup` fixed via 1 truncation escalation. |
+| **M2 — Multi-Language Code Scope & 0-Token Repair (TS + Python)** | [SERVICE-M2-POLYGLOT-SCOPE.md](specs/SERVICE-M2-POLYGLOT-SCOPE.md) | Expand addressable market beyond Rust to TypeScript/JS and Python repositories. | M1 | `#![forbid(unsafe_code)]` TS/JS & Python extractors emitting `<aessence_fault_slice>`; `tsc`/`vitest`/`jest` and `pytest`/`ruff`/`mypy` compactors + deterministic 0-token repairers; fixture repos green in 0 LLM tokens. |
+| **M3 — Multi-Tenant Hosted Gateway & Sandboxed Job Runner** | [SERVICE-M3-HOSTED-GATEWAY.md](specs/SERVICE-M3-HOSTED-GATEWAY.md) | Ship `agd-gateway` fronting isolated per-tenant `agathodaemond` daemons and headless repair/policy APIs. | M1, M2 | `Continuum` struct (T1) + measured RAM/FD/wake benchmark (T2); Ed25519 auth; WebSocket relay for `golem --hosted`; HTTP API (`repair`, `status`, `compile`, `usage`); zero cross-tenant leakage; `--unshare-net` sandbox + SSRF egress guard (T4). |
+| **M4 — CI Green-Keeper Webhook & Usage Metering** | [SERVICE-M4-CI-GREENKEEPER-BILLING.md](specs/SERVICE-M4-CI-GREENKEEPER-BILLING.md) | Automate end-to-end CI failure → verified PR loop and meter billable value units. | M3 | GitHub `check_suite`/`workflow_run` webhook receiver producing verified green PRs with signed `CegarReceipt` comments; durable usage ledger (`verified_green_fixes`, `zero_token_fixes`, `llm_tokens_used`, `estimated_usd_saved`, `truncation_escapes`); tenant export/delete (T5); private-beta load test. |
+
+## 5. Architecture Overview
+
+```text
+  golem (user machine)         GitHub / CI / API clients
+        │ WSS (agd-proto)              │ HTTPS (Bearer / Webhook)
+        └──────────────┬───────────────┘
+                       ▼
+           ┌───────────────────────┐
+           │      agd-gateway      │  Ed25519 auth, quotas, SSRF guard
+           └───────────┬───────────┘
+                       │ UDS / Job Queue
+       ┌───────────────┴──────────────────┐
+       ▼                                  ▼
+┌─────────────────────┐      ┌──────────────────────────┐
+│ agathodaemond       │      │ Sandboxed Repair Runner  │
+│ (1 per tenant,      │      │ bwrap/Landlock, net=off, │
+│  Continuum on homed │      │ worktree + M1/M2 CEGAR   │
+│  aeXistence R2/S3)  │      │ + BLAKE3 CegarReceipt    │
+└──────────┬──────────┘      └────────────┬─────────────┘
+           │                              │
+           ├──────────────► aessence_conceptd (GPU / WASM)
+           └──────────────► User BYOK or hosted LLM provider
+```
+
+## 6. Operational Guardrails (All Milestones)
+
+- **No silent unverified merges:** Every repair PR or worktree merge requires an oracle pass and a finalized BLAKE3 `CegarReceipt`.
+- **Hard margin protection:** Every job enforces `max_total_tokens`, `max_wall_ms`, `max_attempts`, and `max_truncation_escalations`.
+- **Honest measurement:** Benchmarks record exact measured pass rates, tokens, and wall-clock latency; no synthetic or projected claims in release gates.
+- **Minimal dependencies:** Zero Python, minimal crates.io additions, `#![forbid(unsafe_code)]` preserved in `aessence` and `agd-providers`.

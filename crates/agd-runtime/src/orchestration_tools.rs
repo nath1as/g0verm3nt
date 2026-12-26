@@ -1220,15 +1220,24 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
         };
 
         // Optional worktree CEGAR oracle gate: refuse to merge unless verify_cmd passes!
+        let mut cegar_receipt: Option<crate::cegar::CegarReceipt> = None;
         if let Some(ref cmd) = verify_cmd
             && report.question().is_none()
             && report.outcome == agd_core::schema::TurnOutcome::Completed
         {
             let cfg = crate::cegar::CegarConfig::default();
+            let cegar_started = Instant::now();
+            let mut cegar_total_tokens = report.tokens_used;
+            let mut truncation_escalations = 0usize;
+            let mut zero_token_rescued = false;
+            let mut prev_diag: Option<String> = None;
+            let mut budget_exhausted_reason: Option<String> = None;
+            let mut attempts_run = 0usize;
             let mut last_fp: Option<String> = None;
             let mut passed = false;
             let mut last_diag = String::new();
             for attempt in 1..=cfg.max_attempts {
+                attempts_run = attempt;
                 let run_res = tokio::time::timeout(
                     std::time::Duration::from_secs(120),
                     tokio::process::Command::new("sh")
@@ -1274,6 +1283,7 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
                         .await
                         && recheck.status.success()
                     {
+                        zero_token_rescued = true;
                         passed = true;
                         break;
                     }
@@ -1285,23 +1295,59 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
                 if attempt >= cfg.max_attempts {
                     break;
                 }
+                let elapsed_ms = u64::try_from(cegar_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if let Some(reason) =
+                    crate::cegar::check_cegar_budget(&cfg, cegar_total_tokens, elapsed_ms)
+                {
+                    budget_exhausted_reason = Some(reason);
+                    break;
+                }
                 let mut retry_spec = spec.clone();
                 retry_spec.id = format!("{worker_id}-cegar-{}", attempt + 1);
-                let fault_slice =
-                    crate::cegar::build_cegar_fault_slice_for_workspace(&child_ws, &compact);
-                retry_spec.task = crate::cegar::build_cegar_retry_prompt(
-                    &base_task,
-                    attempt + 1,
-                    repeated,
-                    &compact,
-                );
-                if let Some(slice) = fault_slice {
-                    retry_spec.task.push_str("\n\n");
-                    retry_spec.task.push_str(&slice);
+                let mut escalated_truncation = false;
+                if report.truncated && truncation_escalations < cfg.max_truncation_escalations {
+                    let cur_limit = retry_spec
+                        .generate_options
+                        .as_ref()
+                        .map(|o| o.max_output_tokens)
+                        .filter(|&v| v > 0)
+                        .unwrap_or(1024);
+                    if let Some(new_limit) = crate::cegar::next_max_output_tokens_on_truncation(
+                        cur_limit,
+                        cfg.max_output_tokens_cap,
+                    ) {
+                        let opts = retry_spec.generate_options.get_or_insert_with(Default::default);
+                        opts.max_output_tokens = new_limit;
+                        opts.temperature = Some(cfg.initial_temp);
+                        retry_spec.task = crate::cegar::build_cegar_truncation_retry_prompt(
+                            &base_task,
+                            attempt + 1,
+                            cur_limit,
+                            new_limit,
+                        );
+                        truncation_escalations += 1;
+                        escalated_truncation = true;
+                    }
                 }
-                if let Some(ref mut opts) = retry_spec.generate_options {
-                    opts.temperature = Some(if repeated { cfg.branch_temp } else { cfg.initial_temp });
+                if !escalated_truncation {
+                    let fault_slice =
+                        crate::cegar::build_cegar_fault_slice_for_workspace(&child_ws, &compact);
+                    retry_spec.task = crate::cegar::build_cegar_retry_prompt_with_prev(
+                        &base_task,
+                        attempt + 1,
+                        repeated,
+                        prev_diag.as_deref(),
+                        &compact,
+                    );
+                    if let Some(slice) = fault_slice {
+                        retry_spec.task.push_str("\n\n");
+                        retry_spec.task.push_str(&slice);
+                    }
+                    if let Some(ref mut opts) = retry_spec.generate_options {
+                        opts.temperature = Some(if repeated { cfg.branch_temp } else { cfg.initial_temp });
+                    }
                 }
+                prev_diag = Some(compact);
                 match spawn_subagent(
                     &mut backend,
                     self.router.as_ref(),
@@ -1313,24 +1359,47 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
                 )
                 .await
                 {
-                    Ok(r) => report = r,
+                    Ok(r) => {
+                        cegar_total_tokens = cegar_total_tokens.saturating_add(r.tokens_used);
+                        report = r;
+                    }
                     Err(err) => {
                         return Ok(self.failed_worker_output(&worker_id, &err, Some(&wt.worktree_dir)));
                     }
                 }
             }
+            let wall_ms = u64::try_from(cegar_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let receipt = crate::cegar::CegarReceipt::finalize(
+                report.id.clone(),
+                cmd.clone(),
+                passed,
+                attempts_run,
+                zero_token_rescued,
+                truncation_escalations,
+                cegar_total_tokens,
+                wall_ms,
+                budget_exhausted_reason.clone(),
+                last_fp.clone(),
+            );
             if !passed {
+                let outcome = if budget_exhausted_reason.is_some() {
+                    "budget_exhausted"
+                } else {
+                    "cegar_failed"
+                };
                 let payload = json!({
                     "id": report.id,
-                    "outcome": "cegar_failed",
+                    "outcome": outcome,
                     "verify_cmd": cmd,
                     "merged": false,
                     "preserved_worktree": wt.worktree_dir,
                     "last_diagnostic": last_diag,
+                    "cegar_receipt": receipt,
                 });
                 return Ok(RawToolOutput::err(serde_json::to_string(&payload)?)
                     .with_taint(report.effective_taint));
             }
+            cegar_receipt = Some(receipt);
         }
 
         if report.question().is_some() {
@@ -1370,6 +1439,11 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
                     "changed_files": changed_files,
                     "worktree_cleaned": cleanup_err.is_none(),
                 });
+                if let Some(receipt) = cegar_receipt
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert("cegar_receipt".to_string(), json!(receipt));
+                }
                 if let Some(err) = &cleanup_err
                     && let Some(obj) = payload.as_object_mut()
                 {

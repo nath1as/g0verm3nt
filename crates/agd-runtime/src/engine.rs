@@ -47,7 +47,7 @@ use agd_core::schema::{
 };
 use agd_core::wire::{WireOptions, project_exchanges};
 use agd_providers::router::{CallerRole, ModelRouter};
-use agd_providers::types::{GenerateOptions, HttpTransport, ProviderError, StreamEvent};
+use agd_providers::types::{GenerateOptions, HttpTransport, ProviderError, StopReason, StreamEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -3162,6 +3162,8 @@ pub struct TurnReport {
     pub frozen_tools_count: usize,
     #[serde(default)]
     pub escalated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 impl TurnReport {
@@ -3777,6 +3779,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
     let mut consecutive_failed_same_edit_path: Option<(String, usize)> = None;
     let mut last_step_had_error = false;
     let mut last_effective_taint = TaintLevel::TrustedUser;
+    let mut last_stop_reason_truncated = false;
     let mut final_text = String::new();
     let started = Instant::now();
 
@@ -4225,6 +4228,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             // Wall-time budget exhausted while awaiting provider stream.
             break;
         };
+        last_stop_reason_truncated = response.stop_reason == StopReason::MaxTokens;
 
         if let Some(tx) = &params.event_tx {
             let _ = tx.send(StreamEvent::CallCompleted {
@@ -4735,6 +4739,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
         effective_taint: last_effective_taint,
         frozen_tools_count,
         escalated,
+        truncated: last_stop_reason_truncated,
     })
 }
 
@@ -5755,6 +5760,8 @@ pub struct SubagentReport {
     pub wall_ms: u64,
     pub usage: UsageReport,
     pub effective_taint: TaintLevel,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 impl SubagentReport {
@@ -6013,6 +6020,7 @@ async fn run_subagent<B: ContinuumBackend>(
         wall_ms,
         usage: turn_report.usage,
         effective_taint: turn_report.effective_taint,
+        truncated: turn_report.truncated,
     };
 
     // 4. Persist ONLY the compact final result record back to parent (e.g., `continuum` or `swarm:<id>`).
@@ -9919,5 +9927,74 @@ mod tests {
             .unwrap();
         assert!(drifted.result.is_error);
         assert!(drifted.result.content.contains("grounds_changed"));
+    }
+
+    fn sse_text_with_stop_reason(text: &str, stop_reason: &str) -> Vec<Vec<u8>> {
+        let start = json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_trunc",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "content": [],
+                "usage": { "input_tokens": 12, "output_tokens": 0 }
+            }
+        });
+        let block_start = json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": { "type": "text", "text": "" }
+        });
+        let block_delta = json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": { "type": "text_delta", "text": text }
+        });
+        let block_stop = json!({ "type": "content_block_stop", "index": 0 });
+        let msg_delta = json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": stop_reason, "stop_sequence": null },
+            "usage": { "output_tokens": 64 }
+        });
+        let msg_stop = json!({ "type": "message_stop" });
+        vec![
+            format!("event: message_start\ndata: {start}\n\n").into_bytes(),
+            format!("event: content_block_start\ndata: {block_start}\n\n").into_bytes(),
+            format!("event: content_block_delta\ndata: {block_delta}\n\n").into_bytes(),
+            format!("event: content_block_stop\ndata: {block_stop}\n\n").into_bytes(),
+            format!("event: message_delta\ndata: {msg_delta}\n\n").into_bytes(),
+            format!("event: message_stop\ndata: {msg_stop}\n\n").into_bytes(),
+        ]
+    }
+
+    #[tokio::test]
+    async fn turn_report_propagates_max_tokens_truncation() {
+        let transport = Arc::new(MockTransport::new());
+        transport.push_sse_chunks(sse_text_with_stop_reason("partial draft...", "max_tokens"));
+        transport.push_sse_chunks(sse_text_with_stop_reason("complete answer", "end_turn"));
+
+        let mut engine = midturn_engine(&transport, 16_000);
+        let mut backend = InMemoryBackend::new();
+
+        let r1 = engine
+            .run_turn(
+                &mut backend,
+                TurnRequest::new("sonnet", "write a json parser").with_now_ms(10_000),
+                || None,
+            )
+            .await
+            .unwrap();
+        assert!(r1.truncated, "max_tokens stop_reason must set TurnReport.truncated");
+
+        let r2 = engine
+            .run_turn(
+                &mut backend,
+                TurnRequest::new("sonnet", "finish it").with_now_ms(11_000),
+                || None,
+            )
+            .await
+            .unwrap();
+        assert!(!r2.truncated, "end_turn stop_reason must keep TurnReport.truncated false");
     }
 }

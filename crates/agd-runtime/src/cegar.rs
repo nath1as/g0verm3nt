@@ -14,6 +14,10 @@ pub struct CegarConfig {
     pub initial_temp: f32,
     pub branch_temp: f32,
     pub max_diag_bytes: usize,
+    pub max_total_tokens: u64,
+    pub max_wall_ms: u64,
+    pub max_output_tokens_cap: u32,
+    pub max_truncation_escalations: usize,
 }
 
 impl Default for CegarConfig {
@@ -24,7 +28,136 @@ impl Default for CegarConfig {
             initial_temp: 0.2,
             branch_temp: 0.6,
             max_diag_bytes: 2_048,
+            max_total_tokens: 32_000,
+            max_wall_ms: 180_000,
+            max_output_tokens_cap: 4_096,
+            max_truncation_escalations: 2,
         }
+    }
+}
+
+/// Compute the next `max_output_tokens` ceiling after a `StopReason::MaxTokens` truncation.
+/// Doubles the current limit (minimum step base 512) up to `cap`; returns `None` if already at cap.
+pub fn next_max_output_tokens_on_truncation(current: u32, cap: u32) -> Option<u32> {
+    if current >= cap || cap == 0 {
+        return None;
+    }
+    Some(current.max(512).saturating_mul(2).min(cap))
+}
+
+/// Check per-job CEGAR cost and wall-clock circuit-breakers before launching another retry.
+pub fn check_cegar_budget(cfg: &CegarConfig, total_tokens: u64, elapsed_ms: u64) -> Option<String> {
+    if cfg.max_total_tokens > 0 && total_tokens >= cfg.max_total_tokens {
+        return Some("max_total_tokens_exceeded".to_string());
+    }
+    if cfg.max_wall_ms > 0 && elapsed_ms >= cfg.max_wall_ms {
+        return Some("max_wall_ms_exceeded".to_string());
+    }
+    None
+}
+
+/// Build a clean retry prompt after a `StopReason::MaxTokens` truncation.
+/// Never asks for `FIND/REPL` patches against a syntactically incomplete truncated draft.
+pub fn build_cegar_truncation_retry_prompt(
+    original_task: &str,
+    attempt: usize,
+    prev_limit: u32,
+    new_limit: u32,
+) -> String {
+    format!(
+        "CEGAR attempt {attempt}. Your previous response was truncated at {prev_limit} output tokens \
+         before finishing. Output limit has been raised to {new_limit} tokens. Provide the complete, \
+         concise solution from start to finish without filler or repeating partial drafts.\n\n\
+         Original task:\n{original_task}"
+    )
+}
+
+/// Deterministic, BLAKE3-hashed audit receipt emitted for every oracle-gated CEGAR run.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CegarReceipt {
+    pub worker_id: String,
+    pub verify_cmd: String,
+    pub passed: bool,
+    pub attempts: usize,
+    pub zero_token_rescued: bool,
+    pub truncation_escalations: usize,
+    pub total_tokens: u64,
+    pub wall_ms: u64,
+    pub budget_exhausted_reason: Option<String>,
+    pub last_error_fingerprint: Option<String>,
+    pub receipt_hash: String,
+}
+
+impl CegarReceipt {
+    /// Finalize a receipt by computing the canonical BLAKE3 digest over all fields.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize(
+        worker_id: impl Into<String>,
+        verify_cmd: impl Into<String>,
+        passed: bool,
+        attempts: usize,
+        zero_token_rescued: bool,
+        truncation_escalations: usize,
+        total_tokens: u64,
+        wall_ms: u64,
+        budget_exhausted_reason: Option<String>,
+        last_error_fingerprint: Option<String>,
+    ) -> Self {
+        let mut receipt = Self {
+            worker_id: worker_id.into(),
+            verify_cmd: verify_cmd.into(),
+            passed,
+            attempts,
+            zero_token_rescued,
+            truncation_escalations,
+            total_tokens,
+            wall_ms,
+            budget_exhausted_reason,
+            last_error_fingerprint,
+            receipt_hash: String::new(),
+        };
+        receipt.receipt_hash = receipt.compute_hash();
+        receipt
+    }
+
+    /// Recompute the canonical BLAKE3 hash over every receipt field except `receipt_hash`.
+    pub fn compute_hash(&self) -> String {
+        let mut hasher = blake3::Hasher::new();
+        let mut feed_str = |tag: &str, val: &str| {
+            hasher.update(tag.as_bytes());
+            hasher.update(b":");
+            hasher.update(&(val.len() as u64).to_le_bytes());
+            hasher.update(val.as_bytes());
+            hasher.update(b"\n");
+        };
+        feed_str("worker_id", &self.worker_id);
+        feed_str("verify_cmd", &self.verify_cmd);
+        feed_str("passed", if self.passed { "1" } else { "0" });
+        feed_str("attempts", &self.attempts.to_string());
+        feed_str(
+            "zero_token_rescued",
+            if self.zero_token_rescued { "1" } else { "0" },
+        );
+        feed_str(
+            "truncation_escalations",
+            &self.truncation_escalations.to_string(),
+        );
+        feed_str("total_tokens", &self.total_tokens.to_string());
+        feed_str("wall_ms", &self.wall_ms.to_string());
+        feed_str(
+            "budget_exhausted_reason",
+            self.budget_exhausted_reason.as_deref().unwrap_or(""),
+        );
+        feed_str(
+            "last_error_fingerprint",
+            self.last_error_fingerprint.as_deref().unwrap_or(""),
+        );
+        hasher.finalize().to_hex().to_string()
+    }
+
+    /// Verify that `receipt_hash` matches the canonical field contents.
+    pub fn verify_hash(&self) -> bool {
+        !self.receipt_hash.is_empty() && self.receipt_hash == self.compute_hash()
     }
 }
 
@@ -1429,5 +1562,80 @@ pub fn first_res(xs: &[i64]) -> Result<i64, &'static str> {
         assert!(apply_find_repl_patches(dup_src, "FIND\nlet a = 1;\nREPL\nlet a = 2;\nEND").is_none());
         // Missing FIND returns None.
         assert!(apply_find_repl_patches(src, "FIND\nmissing line\nREPL\nx\nEND").is_none());
+    }
+
+    #[test]
+    fn truncation_escalation_doubles_until_cap() {
+        assert_eq!(next_max_output_tokens_on_truncation(1024, 4096), Some(2048));
+        assert_eq!(next_max_output_tokens_on_truncation(2048, 4096), Some(4096));
+        assert_eq!(next_max_output_tokens_on_truncation(4096, 4096), None);
+        assert_eq!(next_max_output_tokens_on_truncation(5000, 4096), None);
+        assert_eq!(next_max_output_tokens_on_truncation(0, 4096), Some(1024));
+        assert_eq!(next_max_output_tokens_on_truncation(3000, 4096), Some(4096));
+    }
+
+    #[test]
+    fn cegar_budget_trips_on_tokens_and_wall_ms() {
+        let cfg = CegarConfig {
+            max_total_tokens: 4_000,
+            max_wall_ms: 10_000,
+            ..CegarConfig::default()
+        };
+        assert_eq!(check_cegar_budget(&cfg, 3_999, 9_999), None);
+        assert_eq!(
+            check_cegar_budget(&cfg, 4_000, 1_000).as_deref(),
+            Some("max_total_tokens_exceeded")
+        );
+        assert_eq!(
+            check_cegar_budget(&cfg, 1_000, 10_000).as_deref(),
+            Some("max_wall_ms_exceeded")
+        );
+    }
+
+    #[test]
+    fn cegar_truncation_retry_prompt_avoids_find_repl() {
+        let prompt = build_cegar_truncation_retry_prompt("Implement json lookup", 2, 1024, 2048);
+        assert!(prompt.contains("1024") && prompt.contains("2048"));
+        assert!(prompt.contains("truncated"));
+        assert!(prompt.contains("Implement json lookup"));
+        assert!(!prompt.contains("FIND\n"));
+    }
+
+    #[test]
+    fn cegar_receipt_is_deterministic_and_tamper_evident() {
+        let r1 = CegarReceipt::finalize(
+            "worker-1",
+            "cargo test",
+            true,
+            2,
+            false,
+            1,
+            1_850,
+            4_200,
+            None,
+            Some("fp_abc".to_string()),
+        );
+        let r2 = CegarReceipt::finalize(
+            "worker-1",
+            "cargo test",
+            true,
+            2,
+            false,
+            1,
+            1_850,
+            4_200,
+            None,
+            Some("fp_abc".to_string()),
+        );
+        assert_eq!(r1.receipt_hash, r2.receipt_hash);
+        assert_eq!(r1.receipt_hash.len(), 64);
+        assert!(r1.verify_hash());
+
+        let mut tampered = r1.clone();
+        tampered.total_tokens += 1;
+        assert!(!tampered.verify_hash());
+        let mut tampered_flag = r1.clone();
+        tampered_flag.zero_token_rescued = true;
+        assert!(!tampered_flag.verify_hash());
     }
 }
