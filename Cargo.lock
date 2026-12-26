@@ -146,6 +146,7 @@ dependencies = [
  "blake3",
  "clap",
  "ring",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -153,6 +154,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]

@@ -15,7 +15,9 @@
 //!   auto-escalation.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::io::{Read as _, Write as _};
+use std::net::ToSocketAddrs;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aessence::code_scope::{
@@ -39,6 +41,7 @@ use zeroize::Zeroizing;
 
 const DEFAULT_MAX_OUTPUT_TOKENS_CAP: u32 = 4_096;
 const UPSTREAM_TIMEOUT_SECS: u64 = 120;
+const MAX_UPSTREAM_HEADER_BYTES: usize = 64 * 1024;
 const MAX_UPSTREAM_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Explicit data-handling policy enforced by the OpenAI-compatible proxy.
@@ -184,7 +187,7 @@ pub enum ProxyError {
     EgressBlocked(String),
     #[error("upstream openai endpoint not configured")]
     UpstreamNotConfigured,
-    #[error("unsupported upstream scheme (only http:// supported by built-in forwarder)")]
+    #[error("unsupported upstream scheme (only http:// and https:// supported)")]
     UnsupportedScheme,
     #[error("upstream transport error: {0}")]
     Transport(String),
@@ -192,11 +195,17 @@ pub enum ProxyError {
     InvalidResponse,
 }
 
+/// Response body returned by [`handle_chat_completion`], kept strictly in volatile RAM.
+pub enum ProxyBody {
+    Buffered(Zeroizing<Vec<u8>>),
+    Stream(tokio::sync::mpsc::Receiver<Zeroizing<Vec<u8>>>),
+}
+
 /// Result of handling one `POST /v1/chat/completions` request in volatile RAM.
 pub struct ProxyResponse {
     pub status: u16,
-    pub content_type: &'static str,
-    pub body: Zeroizing<Vec<u8>>,
+    pub content_type: String,
+    pub body: ProxyBody,
     pub route: String,
     pub zero_token_hit: bool,
     pub truncation_escalated: bool,
@@ -464,70 +473,264 @@ pub fn build_openai_sse_body(
     out
 }
 
-fn parse_http_url(url: &str) -> Result<(String, u16, String), ProxyError> {
-    let Some(rest) = url.strip_prefix("http://") else {
+/// Parse an upstream OpenAI-compatible URL into `(is_https, host, port, path)`.
+///
+/// Supports default ports `80` (`http://`) and `443` (`https://`), explicit ports, and bracketed
+/// IPv6 literals.
+pub fn parse_upstream_url(url: &str) -> Result<(bool, String, u16, String), ProxyError> {
+    let trimmed = url.trim();
+    let (is_https, rest) = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        (true, &trimmed[8..])
+    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        (false, &trimmed[7..])
+    } else {
         return Err(ProxyError::UnsupportedScheme);
     };
+    let default_port = if is_https { 443 } else { 80 };
     let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/v1/chat/completions"),
     };
+    if authority.is_empty() {
+        return Err(ProxyError::InvalidResponse);
+    }
     let (host, port) = if let Some(after) = authority.strip_prefix('[') {
         let end = after.find(']').ok_or(ProxyError::InvalidResponse)?;
         let h = &after[..end];
+        if h.is_empty() {
+            return Err(ProxyError::InvalidResponse);
+        }
         let tail = &after[end + 1..];
-        let p = if let Some(port_s) = tail.strip_prefix(':') {
+        let p = if tail.is_empty() {
+            default_port
+        } else if let Some(port_s) = tail.strip_prefix(':') {
             port_s.parse::<u16>().map_err(|_| ProxyError::InvalidResponse)?
         } else {
-            80
+            return Err(ProxyError::InvalidResponse);
         };
         (format!("[{h}]"), p)
     } else if let Some((h, port_s)) = authority.rsplit_once(':') {
+        if h.is_empty() {
+            return Err(ProxyError::InvalidResponse);
+        }
         let p = port_s.parse::<u16>().map_err(|_| ProxyError::InvalidResponse)?;
         (h.to_string(), p)
     } else {
-        (authority.to_string(), 80)
+        (authority.to_string(), default_port)
     };
-    Ok((host, port, path.to_string()))
+    Ok((is_https, host, port, path.to_string()))
+}
+
+/// Build a `rustls` TLS client configuration backed by Mozilla `webpki-roots` and `ring`.
+pub fn build_tls_client_config() -> Result<Arc<rustls::ClientConfig>, ProxyError> {
+    let root_store =
+        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ProxyError::Transport(format!("tls config error: {e}")))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkDecodeState {
+    ReadingSizeLine,
+    ReadingData { remaining: usize },
+    ReadingDataCrLf,
+    ReadingTrailers,
+    Done,
+}
+
+struct ChunkedDecoder {
+    buf: Zeroizing<Vec<u8>>,
+    state: ChunkDecodeState,
+}
+
+impl ChunkedDecoder {
+    fn new() -> Self {
+        Self {
+            buf: Zeroizing::new(Vec::new()),
+            state: ChunkDecodeState::ReadingSizeLine,
+        }
+    }
+
+    fn feed(&mut self, input: &[u8]) -> Result<(Zeroizing<Vec<u8>>, bool), ProxyError> {
+        if !input.is_empty() {
+            self.buf.extend_from_slice(input);
+        }
+        let mut out = Zeroizing::new(Vec::new());
+        loop {
+            match self.state {
+                ChunkDecodeState::ReadingSizeLine => {
+                    let Some(rel_end) = self.buf.windows(2).position(|w| w == b"\r\n") else {
+                        break;
+                    };
+                    let size = {
+                        let size_line = std::str::from_utf8(&self.buf[..rel_end])
+                            .map_err(|_| ProxyError::InvalidResponse)?;
+                        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+                        usize::from_str_radix(hex_part, 16)
+                            .map_err(|_| ProxyError::InvalidResponse)?
+                    };
+                    self.buf.drain(..rel_end + 2);
+                    if size == 0 {
+                        self.state = ChunkDecodeState::ReadingTrailers;
+                    } else {
+                        self.state = ChunkDecodeState::ReadingData { remaining: size };
+                    }
+                }
+                ChunkDecodeState::ReadingData { remaining } => {
+                    if self.buf.is_empty() {
+                        break;
+                    }
+                    let take = remaining.min(self.buf.len());
+                    out.extend_from_slice(&self.buf[..take]);
+                    self.buf.drain(..take);
+                    if take == remaining {
+                        self.state = ChunkDecodeState::ReadingDataCrLf;
+                    } else {
+                        self.state = ChunkDecodeState::ReadingData {
+                            remaining: remaining - take,
+                        };
+                        break;
+                    }
+                }
+                ChunkDecodeState::ReadingDataCrLf => {
+                    if self.buf.len() < 2 {
+                        break;
+                    }
+                    if &self.buf[..2] != b"\r\n" {
+                        return Err(ProxyError::InvalidResponse);
+                    }
+                    self.buf.drain(..2);
+                    self.state = ChunkDecodeState::ReadingSizeLine;
+                }
+                ChunkDecodeState::ReadingTrailers => {
+                    let Some(rel_end) = self.buf.windows(2).position(|w| w == b"\r\n") else {
+                        break;
+                    };
+                    self.buf.drain(..rel_end + 2);
+                    if rel_end == 0 {
+                        self.state = ChunkDecodeState::Done;
+                        break;
+                    }
+                }
+                ChunkDecodeState::Done => break,
+            }
+        }
+        Ok((out, self.state == ChunkDecodeState::Done))
+    }
+}
+
+struct ParsedUpstreamHeaders {
+    status: u16,
+    content_type: String,
+    is_chunked: bool,
+    content_length: Option<usize>,
+}
+
+fn parse_response_headers(
+    hdr_bytes: &[u8],
+    default_ct: &str,
+) -> Result<ParsedUpstreamHeaders, ProxyError> {
+    let hdr_str = std::str::from_utf8(hdr_bytes).map_err(|_| ProxyError::InvalidResponse)?;
+    let status = hdr_str
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or(ProxyError::InvalidResponse)?;
+    let mut is_chunked = false;
+    let mut content_type = default_ct.to_string();
+    let mut content_length = None;
+    for line in hdr_str.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vl = v.trim();
+            if kl == "transfer-encoding" && vl.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            } else if kl == "content-type" && !vl.is_empty() {
+                content_type = vl.to_string();
+            } else if kl == "content-length"
+                && let Ok(cl) = vl.parse::<usize>()
+            {
+                content_length = Some(cl);
+            }
+        }
+    }
+    Ok(ParsedUpstreamHeaders {
+        status,
+        content_type,
+        is_chunked,
+        content_length,
+    })
+}
+
+enum StreamFraming {
+    Chunked(ChunkedDecoder),
+    ContentLength { remaining: usize },
+    UntilEof,
+}
+
+impl StreamFraming {
+    fn from_headers(hdrs: &ParsedUpstreamHeaders) -> Self {
+        if hdrs.is_chunked {
+            Self::Chunked(ChunkedDecoder::new())
+        } else if let Some(cl) = hdrs.content_length {
+            Self::ContentLength { remaining: cl }
+        } else {
+            Self::UntilEof
+        }
+    }
+
+    fn is_finished_before_read(&self) -> bool {
+        matches!(
+            self,
+            Self::Chunked(d) if d.state == ChunkDecodeState::Done
+        ) || matches!(self, Self::ContentLength { remaining: 0 })
+    }
+
+    fn process(&mut self, bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, bool), ProxyError> {
+        match self {
+            Self::Chunked(dec) => dec.feed(bytes),
+            Self::ContentLength { remaining } => {
+                let take = (*remaining).min(bytes.len());
+                *remaining -= take;
+                Ok((Zeroizing::new(bytes[..take].to_vec()), *remaining == 0))
+            }
+            Self::UntilEof => Ok((Zeroizing::new(bytes.to_vec()), false)),
+        }
+    }
 }
 
 fn decode_chunked_body(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, ProxyError> {
-    let mut out = Zeroizing::new(Vec::new());
-    let mut pos = 0usize;
-    while pos < raw.len() {
-        let rel_end = raw[pos..]
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or(ProxyError::InvalidResponse)?;
-        let size_line = std::str::from_utf8(&raw[pos..pos + rel_end])
-            .map_err(|_| ProxyError::InvalidResponse)?;
-        let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(hex_part, 16).map_err(|_| ProxyError::InvalidResponse)?;
-        pos += rel_end + 2;
-        if size == 0 {
-            break;
-        }
-        if pos + size > raw.len() {
-            return Err(ProxyError::InvalidResponse);
-        }
-        out.extend_from_slice(&raw[pos..pos + size]);
-        pos += size;
-        if raw.get(pos..pos + 2) == Some(b"\r\n") {
-            pos += 2;
-        }
+    let mut dec = ChunkedDecoder::new();
+    let (out, _) = dec.feed(raw)?;
+    if !matches!(
+        dec.state,
+        ChunkDecodeState::ReadingTrailers | ChunkDecodeState::Done
+    ) {
+        return Err(ProxyError::InvalidResponse);
     }
     Ok(out)
 }
 
-async fn post_upstream_json(
-    endpoint_url: &str,
+fn build_upstream_http_request(
+    is_https: bool,
+    host: &str,
+    port: u16,
+    path: &str,
     api_key: Option<&Zeroizing<String>>,
     payload: &Value,
-) -> Result<(u16, String, Zeroizing<Vec<u8>>), ProxyError> {
-    let (host, port, path) = parse_http_url(endpoint_url)?;
-    let addr = format!("{host}:{port}");
+) -> Result<Zeroizing<Vec<u8>>, ProxyError> {
     let body = Zeroizing::new(serde_json::to_vec(payload).map_err(|_| ProxyError::InvalidResponse)?);
-
+    let host_header = if (is_https && port == 443) || (!is_https && port == 80) {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    };
     let mut req_bytes = Zeroizing::new(Vec::with_capacity(body.len() + 256));
     let auth_line = match api_key {
         Some(k) => format!("Authorization: Bearer {}\r\n", k.as_str()),
@@ -535,13 +738,185 @@ async fn post_upstream_json(
     };
     req_bytes.extend_from_slice(
         format!(
-            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{auth_line}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\n{auth_line}Content-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         )
         .as_bytes(),
     );
     req_bytes.extend_from_slice(&body);
+    Ok(req_bytes)
+}
 
+fn resolve_server_name(host: &str) -> Result<rustls::pki_types::ServerName<'static>, ProxyError> {
+    let host_unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    rustls::pki_types::ServerName::try_from(host_unbracketed.to_string())
+        .map_err(|e| ProxyError::Transport(format!("invalid TLS server name: {e}")))
+}
+
+fn connect_tcp_blocking_timeout(
+    addr: &str,
+    timeout: Duration,
+) -> Result<std::net::TcpStream, ProxyError> {
+    let addrs: Vec<std::net::SocketAddr> = addr
+        .to_socket_addrs()
+        .map_err(|e| ProxyError::Transport(format!("dns resolve failed: {e}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(ProxyError::Transport("dns resolved zero addresses".to_string()));
+    }
+    let mut last_err = None;
+    for sock_addr in addrs {
+        match std::net::TcpStream::connect_timeout(&sock_addr, timeout) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(ProxyError::Transport(format!(
+        "connect failed: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".to_string())
+    )))
+}
+
+fn connect_tls_blocking(
+    host: &str,
+    port: u16,
+    req_bytes: &[u8],
+) -> Result<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>, ProxyError> {
+    let tls_cfg = build_tls_client_config()?;
+    let server_name = resolve_server_name(host)?;
+    let addr = format!("{host}:{port}");
+    let timeout = Duration::from_secs(UPSTREAM_TIMEOUT_SECS);
+    let tcp = connect_tcp_blocking_timeout(&addr, timeout)?;
+    tcp.set_read_timeout(Some(timeout))
+        .map_err(|e| ProxyError::Transport(format!("set_read_timeout failed: {e}")))?;
+    tcp.set_write_timeout(Some(timeout))
+        .map_err(|e| ProxyError::Transport(format!("set_write_timeout failed: {e}")))?;
+    let conn = rustls::ClientConnection::new(tls_cfg, server_name)
+        .map_err(|e| ProxyError::Transport(format!("tls init failed: {e}")))?;
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    tls.write_all(req_bytes)
+        .map_err(|e| ProxyError::Transport(format!("tls write failed: {e}")))?;
+    tls.flush()
+        .map_err(|e| ProxyError::Transport(format!("tls flush failed: {e}")))?;
+    Ok(tls)
+}
+
+async fn read_headers_async(
+    stream: &mut TcpStream,
+    default_ct: &str,
+) -> Result<(ParsedUpstreamHeaders, Zeroizing<Vec<u8>>), ProxyError> {
+    let mut hdr_buf = Zeroizing::new(Vec::with_capacity(1024));
+    let mut buf = Zeroizing::new([0u8; 4096]);
+    let split = loop {
+        if let Some(pos) = hdr_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if hdr_buf.len() >= MAX_UPSTREAM_HEADER_BYTES {
+            return Err(ProxyError::InvalidResponse);
+        }
+        let n = tokio::time::timeout(
+            Duration::from_secs(UPSTREAM_TIMEOUT_SECS),
+            stream.read(&mut buf[..]),
+        )
+        .await
+        .map_err(|_| ProxyError::Transport("read timeout".to_string()))?
+        .map_err(|e| ProxyError::Transport(format!("read failed: {e}")))?;
+        if n == 0 {
+            return Err(ProxyError::InvalidResponse);
+        }
+        hdr_buf.extend_from_slice(&buf[..n]);
+    };
+    let parsed = parse_response_headers(&hdr_buf[..split], default_ct)?;
+    let leftover = Zeroizing::new(hdr_buf[split + 4..].to_vec());
+    Ok((parsed, leftover))
+}
+
+fn read_headers_blocking<R: std::io::Read>(
+    reader: &mut R,
+    default_ct: &str,
+) -> Result<(ParsedUpstreamHeaders, Zeroizing<Vec<u8>>), ProxyError> {
+    let mut hdr_buf = Zeroizing::new(Vec::with_capacity(1024));
+    let mut buf = Zeroizing::new([0u8; 4096]);
+    let split = loop {
+        if let Some(pos) = hdr_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if hdr_buf.len() >= MAX_UPSTREAM_HEADER_BYTES {
+            return Err(ProxyError::InvalidResponse);
+        }
+        let n = reader
+            .read(&mut buf[..])
+            .map_err(|e| ProxyError::Transport(format!("tls read failed: {e}")))?;
+        if n == 0 {
+            return Err(ProxyError::InvalidResponse);
+        }
+        hdr_buf.extend_from_slice(&buf[..n]);
+    };
+    let parsed = parse_response_headers(&hdr_buf[..split], default_ct)?;
+    let leftover = Zeroizing::new(hdr_buf[split + 4..].to_vec());
+    Ok((parsed, leftover))
+}
+
+async fn post_upstream_json(
+    endpoint_url: &str,
+    api_key: Option<&Zeroizing<String>>,
+    payload: &Value,
+) -> Result<(u16, String, Zeroizing<Vec<u8>>), ProxyError> {
+    let (is_https, host, port, path) = parse_upstream_url(endpoint_url)?;
+    let req_bytes = build_upstream_http_request(is_https, &host, port, &path, api_key, payload)?;
+
+    if is_https {
+        return tokio::time::timeout(
+            Duration::from_secs(UPSTREAM_TIMEOUT_SECS),
+            tokio::task::spawn_blocking(move || {
+                let mut tls = connect_tls_blocking(&host, port, &req_bytes)?;
+                let (hdrs, leftover) = read_headers_blocking(&mut tls, "application/json")?;
+                let mut body_raw = leftover;
+                let mut buf = Zeroizing::new([0u8; 8192]);
+                if hdrs.is_chunked || hdrs.content_length.is_none_or(|cl| body_raw.len() < cl) {
+                    loop {
+                        if let Some(cl) = hdrs.content_length
+                            && !hdrs.is_chunked
+                            && body_raw.len() >= cl
+                        {
+                            break;
+                        }
+                        let n = tls
+                            .read(&mut buf[..])
+                            .map_err(|e| ProxyError::Transport(format!("tls read failed: {e}")))?;
+                        if n == 0 {
+                            break;
+                        }
+                        if body_raw.len().saturating_add(n) > MAX_UPSTREAM_RESPONSE_BYTES {
+                            return Err(ProxyError::Transport(
+                                "upstream response too large".to_string(),
+                            ));
+                        }
+                        body_raw.extend_from_slice(&buf[..n]);
+                    }
+                }
+                let body_out = if hdrs.is_chunked {
+                    decode_chunked_body(&body_raw)?
+                } else if let Some(cl) = hdrs.content_length {
+                    let end = cl.min(body_raw.len());
+                    Zeroizing::new(body_raw[..end].to_vec())
+                } else {
+                    body_raw
+                };
+                Ok((hdrs.status, hdrs.content_type, body_out))
+            }),
+        )
+        .await
+        .map_err(|_| ProxyError::Transport("https request timeout".to_string()))?
+        .map_err(|e| ProxyError::Transport(format!("https task join failed: {e}")))?;
+    }
+
+    let addr = format!("{host}:{port}");
     let mut stream = tokio::time::timeout(
         Duration::from_secs(UPSTREAM_TIMEOUT_SECS),
         TcpStream::connect(&addr),
@@ -561,56 +936,193 @@ async fn post_upstream_json(
     .map_err(|_| ProxyError::Transport("write timeout".to_string()))?
     .map_err(|e| ProxyError::Transport(format!("write failed: {e}")))?;
 
-    let mut raw = Zeroizing::new(Vec::new());
+    let (hdrs, leftover) = read_headers_async(&mut stream, "application/json").await?;
+    let mut body_raw = leftover;
     let mut buf = Zeroizing::new([0u8; 8192]);
-    loop {
-        let n = tokio::time::timeout(
+    if hdrs.is_chunked || hdrs.content_length.is_none_or(|cl| body_raw.len() < cl) {
+        loop {
+            if let Some(cl) = hdrs.content_length
+                && !hdrs.is_chunked
+                && body_raw.len() >= cl
+            {
+                break;
+            }
+            let n = tokio::time::timeout(
+                Duration::from_secs(UPSTREAM_TIMEOUT_SECS),
+                stream.read(&mut buf[..]),
+            )
+            .await
+            .map_err(|_| ProxyError::Transport("read timeout".to_string()))?
+            .map_err(|e| ProxyError::Transport(format!("read failed: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            if body_raw.len().saturating_add(n) > MAX_UPSTREAM_RESPONSE_BYTES {
+                return Err(ProxyError::Transport("upstream response too large".to_string()));
+            }
+            body_raw.extend_from_slice(&buf[..n]);
+        }
+    }
+    let body_out = if hdrs.is_chunked {
+        decode_chunked_body(&body_raw)?
+    } else if let Some(cl) = hdrs.content_length {
+        let end = cl.min(body_raw.len());
+        Zeroizing::new(body_raw[..end].to_vec())
+    } else {
+        body_raw
+    };
+    Ok((hdrs.status, hdrs.content_type, body_out))
+}
+
+async fn post_upstream_sse_stream(
+    endpoint_url: &str,
+    api_key: Option<&Zeroizing<String>>,
+    payload: &Value,
+) -> Result<(u16, String, tokio::sync::mpsc::Receiver<Zeroizing<Vec<u8>>>), ProxyError> {
+    let (is_https, host, port, path) = parse_upstream_url(endpoint_url)?;
+    let req_bytes = build_upstream_http_request(is_https, &host, port, &path, api_key, payload)?;
+    let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Zeroizing<Vec<u8>>>(64);
+
+    if is_https {
+        let (head_tx, head_rx) =
+            tokio::sync::oneshot::channel::<Result<(u16, String), ProxyError>>();
+        tokio::task::spawn_blocking(move || {
+            let mut tls = match connect_tls_blocking(&host, port, &req_bytes) {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = head_tx.send(Err(e));
+                    return;
+                }
+            };
+            let (hdrs, leftover) = match read_headers_blocking(&mut tls, "text/event-stream") {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = head_tx.send(Err(e));
+                    return;
+                }
+            };
+            if head_tx
+                .send(Ok((hdrs.status, hdrs.content_type.clone())))
+                .is_err()
+            {
+                return;
+            }
+            let mut framing = StreamFraming::from_headers(&hdrs);
+            if !leftover.is_empty() {
+                match framing.process(&leftover) {
+                    Ok((out, done)) => {
+                        if !out.is_empty() && chunk_tx.blocking_send(out).is_err() {
+                            return;
+                        }
+                        if done {
+                            return;
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
+            if framing.is_finished_before_read() {
+                return;
+            }
+            let mut buf = Zeroizing::new([0u8; 8192]);
+            loop {
+                let n = match tls.read(&mut buf[..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                match framing.process(&buf[..n]) {
+                    Ok((out, done)) => {
+                        if !out.is_empty() && chunk_tx.blocking_send(out).is_err() {
+                            break;
+                        }
+                        if done {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let (status, content_type) = tokio::time::timeout(
             Duration::from_secs(UPSTREAM_TIMEOUT_SECS),
-            stream.read(&mut buf[..]),
+            head_rx,
         )
         .await
-        .map_err(|_| ProxyError::Transport("read timeout".to_string()))?
-        .map_err(|e| ProxyError::Transport(format!("read failed: {e}")))?;
-        if n == 0 {
-            break;
-        }
-        if raw.len().saturating_add(n) > MAX_UPSTREAM_RESPONSE_BYTES {
-            return Err(ProxyError::Transport("upstream response too large".to_string()));
-        }
-        raw.extend_from_slice(&buf[..n]);
+        .map_err(|_| ProxyError::Transport("https stream header timeout".to_string()))?
+        .map_err(|_| ProxyError::Transport("https stream task aborted".to_string()))??;
+
+        return Ok((status, content_type, chunk_rx));
     }
 
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or(ProxyError::InvalidResponse)?;
-    let hdr_str = std::str::from_utf8(&raw[..split]).map_err(|_| ProxyError::InvalidResponse)?;
-    let status = hdr_str
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or(ProxyError::InvalidResponse)?;
-    let mut is_chunked = false;
-    let mut content_type = String::from("application/json");
-    for line in hdr_str.lines().skip(1) {
-        if let Some((k, v)) = line.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
-            let vl = v.trim();
-            if kl == "transfer-encoding" && vl.to_ascii_lowercase().contains("chunked") {
-                is_chunked = true;
-            } else if kl == "content-type" {
-                content_type = vl.to_string();
+    let addr = format!("{host}:{port}");
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(UPSTREAM_TIMEOUT_SECS),
+        TcpStream::connect(&addr),
+    )
+    .await
+    .map_err(|_| ProxyError::Transport("connect timeout".to_string()))?
+    .map_err(|e| ProxyError::Transport(format!("connect failed: {e}")))?;
+
+    tokio::time::timeout(
+        Duration::from_secs(UPSTREAM_TIMEOUT_SECS),
+        async {
+            stream.write_all(&req_bytes).await?;
+            stream.flush().await
+        },
+    )
+    .await
+    .map_err(|_| ProxyError::Transport("write timeout".to_string()))?
+    .map_err(|e| ProxyError::Transport(format!("write failed: {e}")))?;
+
+    let (hdrs, leftover) = read_headers_async(&mut stream, "text/event-stream").await?;
+    let status = hdrs.status;
+    let content_type = hdrs.content_type.clone();
+    let mut framing = StreamFraming::from_headers(&hdrs);
+
+    tokio::spawn(async move {
+        if !leftover.is_empty() {
+            match framing.process(&leftover) {
+                Ok((out, done)) => {
+                    if !out.is_empty() && chunk_tx.send(out).await.is_err() {
+                        return;
+                    }
+                    if done {
+                        return;
+                    }
+                }
+                Err(_) => return,
             }
         }
-    }
-    let body_raw = &raw[split + 4..];
-    let body_out = if is_chunked {
-        decode_chunked_body(body_raw)?
-    } else {
-        Zeroizing::new(body_raw.to_vec())
-    };
-    Ok((status, content_type, body_out))
+        if framing.is_finished_before_read() {
+            return;
+        }
+        let mut buf = Zeroizing::new([0u8; 8192]);
+        loop {
+            let read_res = tokio::time::timeout(
+                Duration::from_secs(UPSTREAM_TIMEOUT_SECS),
+                stream.read(&mut buf[..]),
+            )
+            .await;
+            let n = match read_res {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => n,
+            };
+            match framing.process(&buf[..n]) {
+                Ok((out, done)) => {
+                    if !out.is_empty() && chunk_tx.send(out).await.is_err() {
+                        break;
+                    }
+                    if done {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    Ok((status, content_type, chunk_rx))
 }
 
 /// Full amplified ZDR chat completion pipeline (strictly in volatile RAM).
@@ -649,8 +1161,8 @@ pub async fn handle_chat_completion(
             let sse = build_openai_sse_body(&id, &model, &code, "stop");
             return Ok(ProxyResponse {
                 status: 200,
-                content_type: "text/event-stream",
-                body: sse,
+                content_type: "text/event-stream".to_string(),
+                body: ProxyBody::Buffered(sse),
                 route,
                 zero_token_hit: true,
                 truncation_escalated: false,
@@ -663,8 +1175,8 @@ pub async fn handle_chat_completion(
         let body = Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| ProxyError::InvalidResponse)?);
         return Ok(ProxyResponse {
             status: 200,
-            content_type: "application/json",
-            body,
+            content_type: "application/json".to_string(),
+            body: ProxyBody::Buffered(body),
             route,
             zero_token_hit: true,
             truncation_escalated: false,
@@ -698,14 +1210,29 @@ pub async fn handle_chat_completion(
         }
     }
 
+    if stream {
+        let (status, ct, rx) =
+            post_upstream_sse_stream(endpoint_url, cfg.api_key.as_ref(), &req_json).await?;
+        return Ok(ProxyResponse {
+            status,
+            content_type: ct,
+            body: ProxyBody::Stream(rx),
+            route: "upstream_sse".to_string(),
+            zero_token_hit: false,
+            truncation_escalated: false,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            tokens_saved,
+        });
+    }
+
     let (mut status, mut ct, mut body) =
         post_upstream_json(endpoint_url, cfg.api_key.as_ref(), &req_json).await?;
     let mut route = "upstream".to_string();
     let mut truncation_escalated = false;
     let (mut pt, mut ct_tok) = (0u64, 0u64);
 
-    if !stream
-        && (200..300).contains(&status)
+    if (200..300).contains(&status)
         && let Ok(parsed) = serde_json::from_slice::<Value>(&body)
     {
         pt = parsed
@@ -761,16 +1288,18 @@ pub async fn handle_chat_completion(
         }
     }
 
-    let resp_ct = if stream || ct.to_ascii_lowercase().contains("text/event-stream") {
-        "text/event-stream"
+    let resp_ct = if ct.to_ascii_lowercase().contains("text/event-stream") {
+        "text/event-stream".to_string()
+    } else if !ct.is_empty() {
+        ct
     } else {
-        "application/json"
+        "application/json".to_string()
     };
 
     Ok(ProxyResponse {
         status,
         content_type: resp_ct,
-        body,
+        body: ProxyBody::Buffered(body),
         route,
         zero_token_hit: false,
         truncation_escalated,
@@ -837,5 +1366,68 @@ mod tests {
             "messages": gcd_req["messages"]
         });
         assert!(try_zero_token_chat_intercept(&with_tools).is_none());
+    }
+
+    #[tokio::test]
+    async fn https_url_parsing_and_tls_client_config_build_cleanly() {
+        assert_eq!(
+            parse_upstream_url("http://example.com").unwrap(),
+            (false, "example.com".to_string(), 80, "/v1/chat/completions".to_string())
+        );
+        assert_eq!(
+            parse_upstream_url("https://openrouter.ai/api/v1/chat/completions").unwrap(),
+            (
+                true,
+                "openrouter.ai".to_string(),
+                443,
+                "/api/v1/chat/completions".to_string()
+            )
+        );
+        assert_eq!(
+            parse_upstream_url("https://api.example.com:8443/v1").unwrap(),
+            (true, "api.example.com".to_string(), 8443, "/v1".to_string())
+        );
+        assert_eq!(
+            parse_upstream_url("https://[2001:db8::1]/v1").unwrap(),
+            (true, "[2001:db8::1]".to_string(), 443, "/v1".to_string())
+        );
+        assert_eq!(
+            parse_upstream_url("http://[::1]:8080/v1/chat/completions").unwrap(),
+            (false, "[::1]".to_string(), 8080, "/v1/chat/completions".to_string())
+        );
+        assert!(matches!(
+            parse_upstream_url("ftp://example.com/v1"),
+            Err(ProxyError::UnsupportedScheme)
+        ));
+        assert!(build_tls_client_config().is_ok());
+
+        // Verify ServerName resolution works for DNS names and IPv4/IPv6 addresses.
+        assert!(resolve_server_name("openrouter.ai").is_ok());
+        assert!(resolve_server_name("93.184.216.34").is_ok());
+        assert!(resolve_server_name("[2001:db8::1]").is_ok());
+
+        // Verify SSRF rejection for https:// metadata and loopback targets when allow_loopback == false.
+        let req_bytes = serde_json::to_vec(&json!({
+            "messages": [{ "role": "user", "content": "hello" }]
+        }))
+        .unwrap();
+
+        let meta_cfg = UpstreamOpenAiConfig {
+            endpoint_url: Some("https://169.254.169.254/v1".to_string()),
+            allow_loopback: false,
+            ..UpstreamOpenAiConfig::default()
+        };
+        let err_meta =
+            handle_chat_completion(&req_bytes, &meta_cfg, PrivacyPolicy::strict_zdr()).await;
+        assert!(matches!(err_meta, Err(ProxyError::EgressBlocked(_))));
+
+        let loopback_cfg = UpstreamOpenAiConfig {
+            endpoint_url: Some("https://127.0.0.1:443/v1".to_string()),
+            allow_loopback: false,
+            ..UpstreamOpenAiConfig::default()
+        };
+        let err_loopback =
+            handle_chat_completion(&req_bytes, &loopback_cfg, PrivacyPolicy::strict_zdr()).await;
+        assert!(matches!(err_loopback, Err(ProxyError::EgressBlocked(_))));
     }
 }

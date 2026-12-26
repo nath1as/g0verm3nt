@@ -1,0 +1,56 @@
+[Unit]
+Description=agathodaemon multi-tenant hosted gateway (agd-gateway)
+Documentation=https://github.com/agathodaemon/g0verm3nt
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agd
+Group=agd
+
+RuntimeDirectory=agd
+RuntimeDirectoryMode=0750
+StateDirectory=agd
+StateDirectoryMode=0750
+
+EnvironmentFile=/etc/agd/gateway.env
+
+# Exact agd-gateway CLI flags:
+#   --listen                  --data-dir                --uds-dir
+#   --ed25519-pub-b64         --kid                     --api-keys-file
+#   --conceptd-url            --allow-loopback-conceptd --github-webhook-secret
+#   --shared-pool-dir         --upstream-openai-url     --upstream-api-key-env
+#   --upstream-model          --allow-loopback-upstream
+#
+# Optional flags (enable via `systemctl edit agd-gateway.service` drop-in when configured):
+#   --ed25519-pub-b64 ${AGD_ED25519_PUB_B64} --kid ${AGD_KID}
+#   --upstream-openai-url ${AGD_UPSTREAM_OPENAI_URL}
+#   --github-webhook-secret ${AGD_GITHUB_WEBHOOK_SECRET}
+#   --conceptd-url <URL> --allow-loopback-conceptd --allow-loopback-upstream
+ExecStart=/usr/local/bin/agd-gateway \
+    --listen ${AGD_LISTEN} \
+    --data-dir ${AGD_DATA_DIR} \
+    --uds-dir ${AGD_UDS_DIR} \
+    --shared-pool-dir ${AGD_SHARED_POOL_DIR} \
+    --api-keys-file /etc/agd/api-keys.txt \
+    --upstream-api-key-env AGD_UPSTREAM_API_KEY \
+    --upstream-model ${AGD_UPSTREAM_MODEL}
+
+Restart=on-failure
+RestartSec=3s
+
+# Hardened sandbox settings
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+ProtectHome=yes
+ReadWritePaths=/var/lib/agd /run/agd
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target

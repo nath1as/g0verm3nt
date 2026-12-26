@@ -1,0 +1,50 @@
+# syntax=docker/dockerfile:1
+# Multi-stage build for agd-gateway, agd, and agathodaemond.
+#
+# Build from the parent workspace root containing `g0verm3nt/`, `aeXistence/`,
+# and `aessence/` (referenced via Cargo path dependencies in g0verm3nt/Cargo.toml):
+#   docker build -f g0verm3nt/deploy/Containerfile -t agd-gateway:staging .
+
+FROM rust:1.88-slim AS builder
+
+WORKDIR /workspace
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy workspace crates and local path dependencies
+COPY g0verm3nt ./g0verm3nt
+COPY aeXistence ./aeXistence
+COPY aessence ./aessence
+
+WORKDIR /workspace/g0verm3nt
+
+RUN cargo build --release --locked -p agd-gateway -p agd-cli \
+    && strip target/release/agd-gateway target/release/agd target/release/agathodaemond
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bubblewrap \
+    ca-certificates \
+    curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system agd \
+    && useradd --system --gid agd --home-dir /var/lib/agd --shell /usr/sbin/nologin agd \
+    && install -d -o agd -g agd -m 0750 /var/lib/agd /var/lib/agd/shared /run/agd /etc/agd
+
+COPY --from=builder /workspace/g0verm3nt/target/release/agd-gateway /usr/local/bin/agd-gateway
+COPY --from=builder /workspace/g0verm3nt/target/release/agd /usr/local/bin/agd
+COPY --from=builder /workspace/g0verm3nt/target/release/agathodaemond /usr/local/bin/agathodaemond
+
+USER agd
+WORKDIR /var/lib/agd
+
+EXPOSE 8090
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["curl", "-fsS", "http://127.0.0.1:8090/health"]
+
+ENTRYPOINT ["agd-gateway"]
+CMD ["--listen", "0.0.0.0:8090", "--data-dir", "/var/lib/agd", "--uds-dir", "/run/agd"]

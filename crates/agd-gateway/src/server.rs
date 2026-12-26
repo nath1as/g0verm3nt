@@ -859,14 +859,39 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                     ("X-Agd-Tokens-Saved", saved_str.as_str()),
                     ("X-Agd-Zero-Token-Hit", zero_str),
                 ];
-                write_raw_response_with_headers(
-                    &mut stream,
-                    resp.status,
-                    resp.content_type,
-                    &hdrs,
-                    &resp.body,
-                )
-                .await
+                match resp.body {
+                    crate::openai_proxy::ProxyBody::Buffered(bytes) => {
+                        write_raw_response_with_headers(
+                            &mut stream,
+                            resp.status,
+                            &resp.content_type,
+                            &hdrs,
+                            &bytes,
+                        )
+                        .await
+                    }
+                    crate::openai_proxy::ProxyBody::Stream(mut rx) => {
+                        let reason = status_reason(resp.status);
+                        let mut head = format!(
+                            "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n",
+                            resp.status, resp.content_type
+                        );
+                        for (k, v) in hdrs {
+                            head.push_str(&format!("{k}: {v}\r\n"));
+                        }
+                        head.push_str("\r\n");
+                        stream.write_all(head.as_bytes()).await?;
+                        stream.flush().await?;
+                        while let Some(chunk) = rx.recv().await {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            stream.write_all(&chunk).await?;
+                            stream.flush().await?;
+                        }
+                        Ok(())
+                    }
+                }
             }
             Err(crate::openai_proxy::ProxyError::EgressBlocked(msg)) => {
                 write_error(&mut stream, 403, msg).await
@@ -2713,5 +2738,113 @@ mod tests {
             err,
             Err(crate::openai_proxy::ProxyError::EgressBlocked(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn zdr_openai_proxy_streams_sse_chunks_in_real_time_before_upstream_finishes() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let mock_task = tokio::spawn(async move {
+            let (mut s, _) = upstream_listener.accept().await.unwrap();
+            let req = read_http_request(&mut s).await.unwrap().unwrap();
+            let body_v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body_v["stream"], serde_json::json!(true));
+
+            let chunk1_payload = b"data: {\"id\":\"sse1\",\"choices\":[{\"delta\":{\"content\":\"hello \"}}]}\n\n";
+            let chunk1_frame = format!("{:x}\r\n", chunk1_payload.len());
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            s.write_all(head.as_bytes()).await.unwrap();
+            s.write_all(chunk1_frame.as_bytes()).await.unwrap();
+            s.write_all(chunk1_payload).await.unwrap();
+            s.write_all(b"\r\n").await.unwrap();
+            s.flush().await.unwrap();
+
+            tokio::time::sleep(Duration::from_millis(250)).await;
+
+            let chunk2_payload = b"data: {\"id\":\"sse1\",\"choices\":[{\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let chunk2_frame = format!("{:x}\r\n", chunk2_payload.len());
+            s.write_all(chunk2_frame.as_bytes()).await.unwrap();
+            s.write_all(chunk2_payload).await.unwrap();
+            s.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+            s.flush().await.unwrap();
+        });
+
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-sse", "tenant-sse");
+        let config = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig {
+                endpoint_url: Some(format!("http://{upstream_addr}/v1/chat/completions")),
+                allow_loopback: true,
+                inject_zdr_provider_prefs: true,
+                ..crate::openai_proxy::UpstreamOpenAiConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(config, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        let req_bytes = serde_json::to_vec(&serde_json::json!({
+            "model": "qwen4-35b-a3b",
+            "stream": true,
+            "messages": [
+                { "role": "user", "content": "CANARY_SSE_REALTIME_5512 hello world" }
+            ]
+        }))
+        .unwrap();
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let http_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer key-sse\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            req_bytes.len()
+        );
+        let t0 = std::time::Instant::now();
+        client.write_all(http_req.as_bytes()).await.unwrap();
+        client.write_all(&req_bytes).await.unwrap();
+        client.flush().await.unwrap();
+
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let measured_ttft_ms = loop {
+            let n = client.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF before chunk 1 arrived");
+            raw.extend_from_slice(&tmp[..n]);
+            if let Some(split) = find_header_end(&raw) {
+                let body_so_far = String::from_utf8_lossy(&raw[split + 4..]);
+                if body_so_far.contains("\"content\":\"hello \"") {
+                    break t0.elapsed().as_millis();
+                }
+            }
+        };
+        eprintln!("measured_sse_ttft_ms={measured_ttft_ms}");
+        assert!(
+            measured_ttft_ms < 150,
+            "chunk 1 took {measured_ttft_ms} ms (>= 150 ms), indicating buffering instead of real-time SSE streaming"
+        );
+
+        // Read the remaining stream (chunk 2 + [DONE]).
+        client.read_to_end(&mut raw).await.unwrap();
+        let split = find_header_end(&raw).unwrap();
+        let hdr_str = std::str::from_utf8(&raw[..split]).unwrap();
+        assert!(hdr_str.starts_with("HTTP/1.1 200 OK"), "{hdr_str}");
+        let hdr_lower = hdr_str.to_ascii_lowercase();
+        assert!(hdr_lower.contains("content-type: text/event-stream"), "{hdr_str}");
+        assert!(hdr_lower.contains("cache-control: no-cache"), "{hdr_str}");
+        assert!(hdr_lower.contains("x-agd-route: upstream_sse"), "{hdr_str}");
+        assert!(hdr_lower.contains("x-agd-zdr: enforced"), "{hdr_str}");
+
+        let body_str = String::from_utf8_lossy(&raw[split + 4..]);
+        assert!(body_str.contains("\"content\":\"hello \""), "{body_str}");
+        assert!(body_str.contains("\"content\":\"world\""), "{body_str}");
+        assert!(body_str.contains("data: [DONE]"), "{body_str}");
+        assert!(!dir_contains_bytes(data_dir.path(), b"CANARY_SSE_REALTIME_5512"));
+
+        mock_task.await.unwrap();
+        handle.shutdown().await;
     }
 }

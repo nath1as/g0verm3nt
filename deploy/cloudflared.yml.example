@@ -1,0 +1,21 @@
+# Outbound-only Cloudflare Tunnel configuration for agd-gateway.
+# Requires zero open inbound firewall ports: cloudflared dials Cloudflare edge
+# outbound over HTTPS/QUIC and proxies only to loopback 127.0.0.1:8090.
+#
+# Install to: /etc/cloudflared/config.yml (chmod 0600)
+
+tunnel: 00000000-0000-0000-0000-000000000000
+credentials-file: /etc/cloudflared/00000000-0000-0000-0000-000000000000.json
+
+# Keep origin traffic strictly on host loopback; TLS terminates at Cloudflare edge.
+no-autoupdate: true
+
+ingress:
+  - hostname: api.example.com
+    service: http://127.0.0.1:8090
+    originRequest:
+      noTLSVerify: false
+      connectTimeout: 10s
+      # Preserve ZDR / streaming SSE responses without buffering
+      disableChunkedEncoding: false
+  - service: http_status:404

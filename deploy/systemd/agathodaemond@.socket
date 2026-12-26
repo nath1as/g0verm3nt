@@ -1,0 +1,14 @@
+[Unit]
+Description=agathodaemon per-tenant socket (%i)
+PartOf=agathodaemond@%i.service
+
+[Socket]
+ListenStream=/run/agd/%i.sock
+SocketUser=agd
+SocketGroup=agd
+SocketMode=0660
+DirectoryMode=0750
+Service=agathodaemond@%i.service
+
+[Install]
+WantedBy=sockets.target
