@@ -34,6 +34,8 @@ struct Cli {
     allow_loopback_conceptd: bool,
     #[arg(long)]
     github_webhook_secret: Option<String>,
+    #[arg(long)]
+    shared_pool_dir: Option<PathBuf>,
 }
 
 fn load_api_keys(path: &Path, verifier: &mut TokenVerifier) -> Result<(), String> {
@@ -80,6 +82,7 @@ async fn main() {
         conceptd_url: cli.conceptd_url,
         allow_loopback_conceptd: cli.allow_loopback_conceptd,
         github_webhook_secret: cli.github_webhook_secret.map(|s| s.into_bytes()),
+        shared_pool_dir: cli.shared_pool_dir,
         ..GatewayConfig::default()
     };
 

@@ -33,7 +33,9 @@ mod matching;
 mod notes;
 mod recall;
 mod scan;
+pub mod shared_pool;
 pub use handle::DynHome;
+pub use shared_pool::{SharedPool, SharedPoolCurator, public_history_id};
 
 /// The in-memory and fault-injecting homes, for tests of everything above the adapter (no
 /// network). `Home` is the trait a driver implements.

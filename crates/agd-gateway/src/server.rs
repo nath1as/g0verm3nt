@@ -46,6 +46,7 @@ pub struct GatewayConfig {
     pub allow_loopback_conceptd: bool,
     pub max_ws_connection_duration: Duration,
     pub github_webhook_secret: Option<Vec<u8>>,
+    pub shared_pool_dir: Option<PathBuf>,
 }
 
 impl Default for GatewayConfig {
@@ -59,6 +60,7 @@ impl Default for GatewayConfig {
             allow_loopback_conceptd: false,
             max_ws_connection_duration: Duration::from_secs(MAX_WS_CONNECTION_SECS),
             github_webhook_secret: None,
+            shared_pool_dir: None,
         }
     }
 }
@@ -70,6 +72,7 @@ pub struct GatewayState {
     pub billing: BillingLedger,
     pub webhook_deduper: WebhookDeduper,
     pub github_webhook_secret: Option<Vec<u8>>,
+    pub shared_pool: Option<Arc<agd_aex::SharedPool>>,
     pub uds_dir: PathBuf,
     pub conceptd_url: Option<String>,
     pub allow_loopback_conceptd: bool,
@@ -79,6 +82,11 @@ pub struct GatewayState {
 
 impl GatewayState {
     pub fn new(config: &GatewayConfig, verifier: TokenVerifier) -> Self {
+        let shared_pool = config
+            .shared_pool_dir
+            .as_deref()
+            .and_then(|dir| agd_aex::SharedPool::open_local(dir).ok())
+            .map(Arc::new);
         Self {
             verifier,
             registry: TenantRegistry::new(&config.data_dir, config.default_quota),
@@ -86,6 +94,7 @@ impl GatewayState {
             billing: BillingLedger::new(),
             webhook_deduper: WebhookDeduper::new(),
             github_webhook_secret: config.github_webhook_secret.clone(),
+            shared_pool,
             uds_dir: config.uds_dir.clone(),
             conceptd_url: config.conceptd_url.clone(),
             allow_loopback_conceptd: config.allow_loopback_conceptd,
@@ -775,6 +784,59 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             Ok(receipt) => write_json_response(&mut stream, 200, &receipt).await,
             Err(TenantError::Deleted) => write_error(&mut stream, 403, "tenant_deleted").await,
             Err(err) => write_error(&mut stream, 400, err.to_string()).await,
+        };
+    }
+
+    if let Some(rest) = req.path.strip_prefix("/v1/shared/") {
+        if req.method != "GET" {
+            return write_error(&mut stream, 405, "shared_pool_read_only").await;
+        }
+        let Some((slug, key)) = rest.split_once('/') else {
+            return write_error(&mut stream, 400, "expected /v1/shared/<slug>/<key>").await;
+        };
+        if validate_tenant_id(slug).is_err()
+            || key.is_empty()
+            || key.contains("..")
+            || key.contains('\\')
+            || key.contains('\0')
+        {
+            return write_error(&mut stream, 400, "invalid shared pool slug or key").await;
+        }
+        let Some(pool) = state.shared_pool.as_ref() else {
+            return write_error(&mut stream, 503, "shared pool not configured").await;
+        };
+        let found = match pool.get(slug, key, agd_core::schema::Prop::Json) {
+            Ok(Some(v)) => Ok(Some(v)),
+            Ok(None) => pool.get(slug, key, agd_core::schema::Prop::Text),
+            Err(e) => Err(e),
+        };
+        return match found {
+            Ok(Some(bytes)) => {
+                let hash = blake3::hash(&bytes).to_hex().to_string();
+                let value_utf8 = String::from_utf8_lossy(&bytes).into_owned();
+                #[derive(Serialize)]
+                struct SharedFactResp<'a> {
+                    slug: &'a str,
+                    key: &'a str,
+                    value_utf8: String,
+                    blake3: String,
+                    source: &'static str,
+                }
+                write_json_response(
+                    &mut stream,
+                    200,
+                    &SharedFactResp {
+                        slug,
+                        key,
+                        value_utf8,
+                        blake3: hash,
+                        source: "shared_read_pool",
+                    },
+                )
+                .await
+            }
+            Ok(None) => write_error(&mut stream, 404, "shared fact not found").await,
+            Err(err) => write_error(&mut stream, 500, err.to_string()).await,
         };
     }
 
@@ -2080,6 +2142,134 @@ mod tests {
         println!(
             "[MULTI_TENANT_BURST] jobs=12 tenants=4 passed=12 p50_ms={p50:.2} p95_ms={p95:.2} max_ms={max:.2}"
         );
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shared_read_pool_serves_multiple_tenants_blocks_writes_and_survives_tenant_deletion() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let shared_dir = tempfile::tempdir().unwrap();
+
+        let mut curator = agd_aex::SharedPoolCurator::open_local(shared_dir.path()).unwrap();
+        let motif_bytes = br#"{"rule":"1..=65535"}"#;
+        let jepa_bytes = br#"{"d_lat":6,"version":1}"#;
+        curator
+            .publish(
+                "public_motifs",
+                "port_range",
+                agd_core::schema::Prop::Json,
+                motif_bytes,
+            )
+            .unwrap();
+        curator
+            .publish(
+                "public_jepa",
+                "model/latest",
+                agd_core::schema::Prop::Json,
+                jepa_bytes,
+            )
+            .unwrap();
+        let expected_motif_hash = blake3::hash(motif_bytes).to_hex().to_string();
+        let expected_jepa_hash = blake3::hash(jepa_bytes).to_hex().to_string();
+
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-a", "tenant-a");
+        verifier.add_api_key("key-b", "tenant-b");
+
+        let config = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            shared_pool_dir: Some(shared_dir.path().to_path_buf()),
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(config, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        for key in ["Bearer key-a", "Bearer key-b"] {
+            let (st, body) = http_call(
+                addr,
+                "GET",
+                "/v1/shared/public_motifs/port_range",
+                Some(key),
+                None,
+            )
+            .await;
+            assert_eq!(st, 200);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["source"], "shared_read_pool");
+            assert_eq!(v["blake3"], expected_motif_hash);
+
+            let (st, body) = http_call(
+                addr,
+                "GET",
+                "/v1/shared/public_jepa/model/latest",
+                Some(key),
+                None,
+            )
+            .await;
+            assert_eq!(st, 200);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["source"], "shared_read_pool");
+            assert_eq!(v["blake3"], expected_jepa_hash);
+        }
+
+        // Write attempts by tenants are strictly refused with 405 Method Not Allowed.
+        let (st, _) = http_call(
+            addr,
+            "POST",
+            "/v1/shared/public_motifs/poison",
+            Some("Bearer key-a"),
+            Some(br#"{"evil":true}"#),
+        )
+        .await;
+        assert_eq!(st, 405);
+
+        // Path traversal is refused.
+        let (st, _) = http_call(
+            addr,
+            "GET",
+            "/v1/shared/public_motifs/../secret",
+            Some("Bearer key-a"),
+            None,
+        )
+        .await;
+        assert_eq!(st, 400);
+
+        // Tenant A T5 deletion blocks Tenant A while Tenant B keeps reading the intact shared pool.
+        let (st, _) = http_call(
+            addr,
+            "DELETE",
+            "/v1/tenants/tenant-a",
+            Some("Bearer key-a"),
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+
+        let (st, _) = http_call(
+            addr,
+            "GET",
+            "/v1/shared/public_motifs/port_range",
+            Some("Bearer key-a"),
+            None,
+        )
+        .await;
+        assert_eq!(st, 403);
+
+        let (st, body) = http_call(
+            addr,
+            "GET",
+            "/v1/shared/public_motifs/port_range",
+            Some("Bearer key-b"),
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["blake3"], expected_motif_hash);
 
         handle.shutdown().await;
     }

@@ -85,3 +85,10 @@ Added [code_jepa.rs](../../aessence/crates/aessence-gpu/src/code_jepa.rs) (pure 
 - **V-JEPA Violation-of-Expectation (`2502.11831`):** latent transition surprise `mean_possible = 0.0030` vs `mean_impossible = 0.8548` (**`282.02x` separation**).
 - **V-JEPA 2-AC action-conditioned planner (`2506.09985`):** ranked the true green-reaching repair action **`#1`** across all 3 unseen test states (`compile_error -> ZeroTokenCompile`, `guard_failure -> GuardMutation`, `truncation -> TruncationEscalate`).
 - **Live `agd-runtime` wiring (`crates/agd-runtime/src/jepa_planner.rs` + `orchestration_tools.rs`):** pure-Rust CPU + `serde` world model (`pretrained_default()` debug cold-start `78.97 ms`, `3/3` `jepa_planner` tests, `16/16` `cegar` tests, 0 warnings) wired into the worktree CEGAR gate for action ranking, VoE surprise branching (`> 0.5` → `branch_temp`), online updates, and `"jepa_trace"` telemetry.
+
+## 8. Shared Read-Only `aeXistence` Pool (D7 Hybrid)
+
+Added [shared_pool.rs](../crates/agd-aex/src/shared_pool.rs) (`SharedPool`, `SharedPoolCurator`, `public_history_id`) and wired `--shared-pool-dir` + strictly read-only `GET /v1/shared/<slug>/<key...>` (`405` on all non-GET methods, `403` for deleted tenants) into `agd-gateway`:
+- Every tenant retains a private writable `HomeStore`/`AexBackend` (`tenants/<id>/`).
+- Shared public knowledge (verified motifs, OSS library indices, `CodeJepaWorldModel` snapshots) is exposed strictly through `aeXistence`'s GET-only `ReadStore`/`ReadSet` and composes with private Histories via `aex::Layered`.
+- Verified: `agd-aex` `shared_pool` **2/2 passed** (`0.00 s`, 0 warnings in `shared_pool.rs`; confirms homed multi-tenant isolation, zero curator fencing, live `refresh()`, and pinned `LINK` resolution via `aex::Layered`); `agd-gateway` **23/23 passed** (`1.15 s`, 0 clippy warnings; confirms cross-tenant reads, `405` write block, `400` traversal block, and survival across Tenant A `T5` deletion).
