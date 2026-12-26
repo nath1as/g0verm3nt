@@ -4604,6 +4604,7 @@ mod tests {
             max_diagnostic_lines: 5,
             off: false,
             full_bytes: 0,
+            strip_build_noise: false,
         };
         let dispatcher = ToolDispatcher::new(registry, policy, redactor, elision)
             .with_approval_handler(Arc::new(FnApprovalHandler(

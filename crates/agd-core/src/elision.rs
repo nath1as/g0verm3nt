@@ -34,6 +34,10 @@ pub struct ElisionConfig {
     /// `0`: the legacy rules ([`ElisionMode::Legacy`]).
     #[serde(default)]
     pub full_bytes: usize,
+    /// When `true`, strip repetitive build/download/test progress noise before byte capping
+    /// while preserving diagnostics, file locations, summaries, and exit status.
+    #[serde(default)]
+    pub strip_build_noise: bool,
 }
 
 /// How tool results are shortened before they reach the model.
@@ -100,6 +104,21 @@ impl ElisionConfig {
     pub fn off(cap_chars: usize) -> Self {
         Self { max_bytes: cap_chars, off: true, ..Self::default() }
     }
+
+    /// Compact deterministic elision tuned for local small-context models.
+    /// Strips repetitive build/download/test progress noise before byte capping while
+    /// preserving diagnostics, file locations, summaries, and exit status.
+    pub fn local_compact() -> Self {
+        Self {
+            max_bytes: 3_584,
+            head_lines: 6,
+            tail_lines: 10,
+            max_diagnostic_lines: 18,
+            off: false,
+            full_bytes: 0,
+            strip_build_noise: true,
+        }
+    }
 }
 
 impl Default for ElisionConfig {
@@ -111,6 +130,7 @@ impl Default for ElisionConfig {
             max_diagnostic_lines: 30,
             off: false,
             full_bytes: 0,
+            strip_build_noise: false,
         }
     }
 }
@@ -139,6 +159,64 @@ fn looks_like_structured_or_hashline(raw: &str, lines: &[&str]) -> bool {
     false
 }
 
+fn is_build_progress_noise_line(line: &str) -> bool {
+    if is_diagnostic_line(line, true) {
+        return false;
+    }
+    let t = line.trim_start();
+    if t.contains("test result:") || t.contains("SUMMARY:") || t.starts_with("Finished ") {
+        return false;
+    }
+    if t.starts_with("Compiling ")
+        || t.starts_with("Downloading ")
+        || t.starts_with("Downloaded ")
+        || t.starts_with("Updating ")
+        || t.starts_with("Fetching ")
+        || t.starts_with("Locking ")
+        || t.starts_with("Checking ")
+        || t.starts_with("Fresh ")
+        || t.starts_with("Blocking waiting for file lock")
+        || t.starts_with("Adding ")
+        || t.starts_with("Removing ")
+        || t.starts_with("Resolving ")
+        || t.starts_with("Counting objects:")
+        || t.starts_with("Compressing objects:")
+        || t.starts_with("Receiving objects:")
+        || t.starts_with("Writing objects:")
+        || t.starts_with("Unpacking objects:")
+        || t.starts_with("Preparing to unpack")
+        || t.starts_with("Setting up ")
+        || t.starts_with("Selecting previously unselected")
+    {
+        return true;
+    }
+    t.starts_with("test ") && t.ends_with(" ... ok")
+}
+
+/// Strip repetitive build/download/test progress noise lines while keeping every diagnostic,
+/// file reference, failure marker, and summary line intact. Returns `(filtered, removed_count)`.
+pub fn strip_build_progress_noise(raw: &str) -> (String, usize) {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut removed = 0usize;
+    for line in raw.lines() {
+        if is_build_progress_noise_line(line) {
+            removed += 1;
+        } else {
+            kept.push(line);
+        }
+    }
+    if removed == 0 {
+        return (raw.to_string(), 0);
+    }
+    let mut out = String::with_capacity(raw.len().min(kept.iter().map(|l| l.len() + 1).sum::<usize>() + 64));
+    out.push_str(&format!("[stripped {removed} build/progress noise lines]"));
+    for line in kept {
+        out.push('\n');
+        out.push_str(line);
+    }
+    (out, removed)
+}
+
 /// Result of applying [`elide_tool_output`] to a raw tool output string.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ElidedOutput {
@@ -161,8 +239,8 @@ pub struct ElidedOutput {
 /// 5. Omission markers and a hard UTF-8-safe cap at `cfg.max_bytes`.
 pub fn elide_tool_output(raw: &str, exit_code: Option<i32>, cfg: &ElisionConfig) -> ElidedOutput {
     let original_bytes = raw.len();
-    let lines: Vec<&str> = raw.lines().collect();
-    let original_lines = lines.len();
+    let raw_lines: Vec<&str> = raw.lines().collect();
+    let original_lines = raw_lines.len();
 
     if cfg.off {
         let chars = raw.chars().count();
@@ -179,30 +257,47 @@ pub fn elide_tool_output(raw: &str, exit_code: Option<i32>, cfg: &ElisionConfig)
         };
     }
 
-    if cfg.full_bytes > 0 && original_bytes <= cfg.full_bytes {
-        return ElidedOutput { content: raw.to_string(), was_elided: false, original_bytes, original_lines, omitted_lines: 0 };
+    let (stripped_owned, stripped_count) =
+        if cfg.strip_build_noise && !looks_like_structured_or_hashline(raw, &raw_lines) {
+            strip_build_progress_noise(raw)
+        } else {
+            (String::new(), 0)
+        };
+    let work_raw: &str = if stripped_count > 0 { &stripped_owned } else { raw };
+    let lines: Vec<&str> = if stripped_count > 0 { work_raw.lines().collect() } else { raw_lines };
+    let work_bytes = work_raw.len();
+    let work_lines = lines.len();
+
+    if cfg.full_bytes > 0 && work_bytes <= cfg.full_bytes {
+        return ElidedOutput {
+            content: work_raw.to_string(),
+            was_elided: stripped_count > 0,
+            original_bytes,
+            original_lines,
+            omitted_lines: stripped_count,
+        };
     }
 
     // The exit-0 cap is 3/16 of the size cap (1536 of 8192), so it scales with `full_bytes`.
     let exit0_cap = if cfg.full_bytes > 0 { cfg.max_bytes * 3 / 16 } else { 1_536 };
-    let is_plain_log = original_lines >= 20 && !looks_like_structured_or_hashline(raw, &lines);
+    let is_plain_log = work_lines >= 20 && !looks_like_structured_or_hashline(work_raw, &lines);
     let effective_max_bytes = if exit_code == Some(0) && is_plain_log && cfg.max_bytes > exit0_cap {
         exit0_cap
     } else {
         cfg.max_bytes
     };
 
-    if original_bytes <= effective_max_bytes {
+    if work_bytes <= effective_max_bytes {
         return ElidedOutput {
-            content: raw.to_string(),
-            was_elided: false,
+            content: work_raw.to_string(),
+            was_elided: stripped_count > 0,
             original_bytes,
             original_lines,
-            omitted_lines: 0,
+            omitted_lines: stripped_count,
         };
     }
 
-    let per_call = lines_per_call(if cfg.full_bytes > 0 { cfg.full_bytes } else { cfg.max_bytes }, original_bytes, original_lines);
+    let per_call = lines_per_call(if cfg.full_bytes > 0 { cfg.full_bytes } else { cfg.max_bytes }, work_bytes, work_lines);
     let nonzero_exit = matches!(exit_code, Some(code) if code != 0);
     let (eff_head, eff_tail) = if exit_code == Some(0) {
         let has_diag = lines.iter().any(|line| is_diagnostic_line(line, false));
@@ -224,8 +319,8 @@ pub fn elide_tool_output(raw: &str, exit_code: Option<i32>, cfg: &ElisionConfig)
         (cfg.head_lines, cfg.tail_lines)
     };
 
-    let head_end = eff_head.min(original_lines);
-    let tail_start = original_lines.saturating_sub(eff_tail).max(head_end);
+    let head_end = eff_head.min(work_lines);
+    let tail_start = work_lines.saturating_sub(eff_tail).max(head_end);
 
     let mut diag_indices = Vec::new();
     if cfg.max_diagnostic_lines > 0 && head_end < tail_start {
@@ -239,8 +334,8 @@ pub fn elide_tool_output(raw: &str, exit_code: Option<i32>, cfg: &ElisionConfig)
         }
     }
 
-    let kept_lines = head_end + diag_indices.len() + (original_lines - tail_start);
-    let mut omitted_lines = original_lines.saturating_sub(kept_lines);
+    let kept_lines = head_end + diag_indices.len() + (work_lines - tail_start);
+    let mut omitted_lines = work_lines.saturating_sub(kept_lines) + stripped_count;
 
     let mut out_parts: Vec<String> = Vec::new();
 
@@ -592,6 +687,7 @@ mod tests {
             max_diagnostic_lines: 20,
             off: false,
             full_bytes: 0,
+            strip_build_noise: false,
         };
 
         let out = elide_tool_output(&raw, Some(101), &cfg);
@@ -627,6 +723,7 @@ mod tests {
             max_diagnostic_lines: 10,
             off: false,
             full_bytes: 0,
+            strip_build_noise: false,
         };
 
         let ok_out = elide_tool_output(&raw, Some(0), &cfg);
@@ -647,6 +744,7 @@ mod tests {
             max_diagnostic_lines: 5,
             off: false,
             full_bytes: 0,
+            strip_build_noise: false,
         };
         let out = elide_tool_output(&raw, Some(1), &cfg);
         assert!(out.was_elided);
@@ -673,6 +771,7 @@ mod tests {
             max_diagnostic_lines: 0,
             off: false,
             full_bytes: 0,
+            strip_build_noise: false,
         };
 
         let empty = elide_tool_output("", None, &zero_cfg);
@@ -756,5 +855,40 @@ mod tests {
         let one_line = "q".repeat(5_000);
         let cut = pass_requested_output(&one_line, 1_000);
         assert!(cut.content.len() <= 1_100 && cut.content.contains("narrow the read"));
+    }
+
+    #[test]
+    fn local_compact_strips_cargo_progress_noise_and_preserves_errors() {
+        let mut lines = Vec::new();
+        for i in 1..=140 {
+            lines.push(format!("   Compiling dep_{i:03} v1.2.3 (/registry/src/dep_{i:03})"));
+        }
+        for i in 1..=30 {
+            lines.push(format!("   Downloading crate_{i:02} v0.4.0"));
+        }
+        lines.push("test core::smoke_ok ... ok".to_string());
+        lines.push("error[E0308]: mismatched types".to_string());
+        lines.push(" --> src/lib.rs:42:5".to_string());
+        lines.push("test core::failing_case ... FAILED".to_string());
+        lines.push("test result: FAILED. 1 passed; 1 failed".to_string());
+        let raw = lines.join("\n");
+
+        let cfg = ElisionConfig::local_compact();
+        let out = elide_tool_output(&raw, Some(101), &cfg);
+        assert!(out.was_elided);
+        assert!(
+            out.content.len() * 2 <= raw.len(),
+            "expected >= 50% byte reduction, got {} vs {}",
+            out.content.len(),
+            raw.len()
+        );
+        assert!(out.omitted_lines >= 170);
+        assert!(out.content.contains("[stripped "));
+        assert!(out.content.contains("error[E0308]: mismatched types"));
+        assert!(out.content.contains("--> src/lib.rs:42:5"));
+        assert!(out.content.contains("FAILED"));
+        assert!(out.content.contains("test result: FAILED"));
+        assert!(!out.content.contains("Compiling dep_050"));
+        assert!(!out.content.contains("Downloading crate_15"));
     }
 }

@@ -1760,6 +1760,7 @@ fn run_cache_aware_present(scenario: &WorkloadScenario) -> ScenarioMetrics {
         max_diagnostic_lines: 20,
         off: false,
         full_bytes: 0,
+        strip_build_noise: false,
     };
     let cpt = sanitize_cpt(scenario.chars_per_token);
 

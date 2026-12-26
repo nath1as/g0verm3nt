@@ -2804,6 +2804,7 @@ struct TurnLoopResources {
     mirror: JsonlExchangeMirror,
     continuum_id: String,
     workspace_root: PathBuf,
+    store_dir: PathBuf,
     wakeup_notify: Arc<Notify>,
     shutdown_rx: watch::Receiver<bool>,
     telemetry: Arc<Telemetry>,
@@ -3321,14 +3322,20 @@ async fn run_three_tier_decider(
     let bank1_hint = if bank1_tools.is_empty() {
         None
     } else {
-        Some(format!(
+        let mut hint = format!(
             "[decider_bank1_active: {} directly callable without tool_search]",
             bank1_tools
                 .iter()
                 .map(|s| s.as_str())
                 .collect::<Vec<_>>()
                 .join(", ")
-        ))
+        );
+        if bank1_tools.iter().any(|t| t.as_str() == "aessence_reason") {
+            hint.push_str(
+                "\n<aessence_hint>For multi-step logic, 4-valued truth tables, contradictions, policy checks, or rule discovery, call `aessence_reason` (`eval_ssa`/`discover`/`clarify`/`check_policy`) instead of chain-of-thought guessing.</aessence_hint>",
+            );
+        }
+        Some(hint)
     };
 
     let epoch_bank0 = select_epoch_bank0_tools(&input, &final_decision).map(|mut names| {
@@ -4107,6 +4114,26 @@ async fn execute_queued_turn(
             if let Err(err) = res.mirror.recover_and_sync(&exchanges, &res.continuum_id) {
                 tracing::warn!(error = %err, "failed syncing JSONL exchange mirror");
             }
+            if matches!(final_outcome, TurnOutcome::Completed)
+                && let Some(last) = exchanges.last()
+            {
+                let train_path = res.store_dir.join("verified_train.jsonl");
+                let mut harvest_backend = res.backend.clone();
+                match crate::lessons::harvest_recovered_turn(
+                    &mut harvest_backend,
+                    &ShardId::Continuum,
+                    &train_path,
+                    last,
+                ) {
+                    Ok(true) => {
+                        tracing::info!(seq = last.seq, "harvested verified lesson and training trace");
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed harvesting recovered turn lesson");
+                    }
+                }
+            }
         }
         Err(err) => {
             tracing::warn!(error = %err, "failed loading stream exchanges for mirror sync");
@@ -4615,12 +4642,23 @@ impl DaemonHost {
                 .ok()
         };
         // Tool results reach the model by the configured mode (`--a-disable elision` is `off`),
-        // sized by the context budget the engine materialises against.
-        let tool_elision = ElisionConfig::for_mode(
-            if cfg.tool_ablation.elision { agd_core::elision::ElisionMode::Off } else { agd_config.elision },
-            agd_config.budget_tokens,
-            crate::telemetry::baseline::TOOL_OUTPUT_CAP_CHARS,
-        );
+        // sized by the context budget the engine materialises against. Local models in `budget`
+        // mode default to `local_compact()` so noisy build logs never flood small contexts.
+        let is_local_primary = router
+            .resolve_alias(&initial_model_alias)
+            .is_ok_and(|(_, m)| m.provider == ProviderId::Local);
+        let tool_elision = if !cfg.tool_ablation.elision
+            && agd_config.elision == agd_core::elision::ElisionMode::Budget
+            && is_local_primary
+        {
+            ElisionConfig::local_compact()
+        } else {
+            ElisionConfig::for_mode(
+                if cfg.tool_ablation.elision { agd_core::elision::ElisionMode::Off } else { agd_config.elision },
+                agd_config.budget_tokens,
+                crate::telemetry::baseline::TOOL_OUTPUT_CAP_CHARS,
+            )
+        };
         let mut builtin_suite =
             BuiltInToolSuite::with_effector_at(&cfg.workspace_root, backend.clone(), effector)
                 .with_diff_tracker(Arc::clone(&shared_diff_tracker))
@@ -4716,6 +4754,7 @@ impl DaemonHost {
         if let Some(guard) = &analytic_guard {
             orch_suite = orch_suite.with_analytic_guard(Arc::clone(guard));
         }
+        orch_suite = orch_suite.with_auto_verify_rust(true);
         if let Some(transport) = &cfg.transport_override {
             orch_suite = orch_suite.with_transport(Arc::clone(transport));
         }
@@ -4967,6 +5006,7 @@ impl DaemonHost {
             mirror,
             continuum_id: cfg.continuum_id.clone(),
             workspace_root: cfg.workspace_root.clone(),
+            store_dir: cfg.store_dir.clone(),
             wakeup_notify: Arc::clone(&wakeup_notify),
             shutdown_rx: shutdown_rx.clone(),
             telemetry: Arc::clone(&telemetry),

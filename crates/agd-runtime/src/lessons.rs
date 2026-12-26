@@ -11,7 +11,9 @@ use std::io::Write;
 use std::path::Path;
 
 use agd_core::backend::ContinuumBackend;
-use agd_core::schema::{Prop, Result, ShardId, TaintLevel};
+use agd_core::schema::{
+    ContentBlock, InputSource, Prop, Result, ShardId, StreamExchange, TaintLevel, TurnOutcome,
+};
 use serde::{Deserialize, Serialize};
 
 pub const LESSON_PREFIX: &str = "lessons/";
@@ -148,6 +150,146 @@ pub fn append_verified_training_trace(
     let line = serde_json::to_string(trace)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     writeln!(file, "{line}")?;
+    Ok(true)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+    if trimmed.chars().count() <= max_chars {
+        trimmed
+    } else {
+        trimmed.chars().take(max_chars).collect()
+    }
+}
+
+fn push_candidate_path(out: &mut Vec<String>, seen: &mut HashSet<String>, raw: &str) {
+    let p = raw.trim();
+    if p.is_empty() || p.contains("..") || p.len() > 200 {
+        return;
+    }
+    if seen.insert(p.to_string()) {
+        out.push(p.to_string());
+    }
+}
+
+fn extract_paths_from_args(args: &serde_json::Value, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    for key in ["path", "file", "file_path"] {
+        if let Some(p) = args.get(key).and_then(serde_json::Value::as_str) {
+            push_candidate_path(out, seen, p);
+        }
+    }
+    if let Some(arr) = args.get("files").and_then(serde_json::Value::as_array) {
+        for item in arr {
+            if let Some(p) = item.as_str() {
+                push_candidate_path(out, seen, p);
+            }
+        }
+    }
+}
+
+fn extract_error_signature(content: &str) -> String {
+    let sig_line = content
+        .lines()
+        .find(|l| {
+            l.contains("error[")
+                || l.contains("error:")
+                || l.contains("FAILED")
+                || l.contains("panicked at")
+        })
+        .or_else(|| content.lines().find(|l| !l.trim().is_empty()))
+        .unwrap_or("tool_error");
+    truncate_chars(sig_line, 140)
+}
+
+/// Automatically harvest a drift-checked `aeXistence` derived lesson and a taint-quarantined
+/// `verified_train.jsonl` row from a completed local interactive exchange that either recovered
+/// from a tool error or passed a verification command.
+pub fn harvest_recovered_turn(
+    backend: &mut impl ContinuumBackend,
+    shard: &ShardId,
+    train_jsonl_path: &Path,
+    exchange: &StreamExchange,
+) -> Result<bool> {
+    if !matches!(exchange.outcome, TurnOutcome::Completed)
+        || exchange.taint > TaintLevel::LocalRepo
+        || !matches!(exchange.source, InputSource::InteractiveUser)
+    {
+        return Ok(false);
+    }
+
+    let mut paths = Vec::new();
+    let mut seen_paths = HashSet::new();
+    let mut saw_error = false;
+    let mut first_error_sig: Option<String> = None;
+    let mut saw_later_pass = false;
+    let mut saw_verified_pass = false;
+    let mut last_assistant_text = String::new();
+
+    for step in &exchange.steps {
+        for block in &step.blocks {
+            match block {
+                ContentBlock::ToolUse(call) => {
+                    extract_paths_from_args(&call.arguments, &mut paths, &mut seen_paths);
+                }
+                ContentBlock::Text { text } if !text.trim().is_empty() => {
+                    last_assistant_text = text.clone();
+                }
+                _ => {}
+            }
+        }
+        for res in &step.tool_results {
+            let lower = res.content.to_ascii_lowercase();
+            if res.is_error {
+                saw_error = true;
+                if first_error_sig.is_none() {
+                    first_error_sig = Some(extract_error_signature(&res.content));
+                }
+            } else {
+                let looks_like_test_pass = lower.contains("test result: ok")
+                    || lower.contains("0 failed")
+                    || lower.contains("passed")
+                    || lower.contains("running 0 tests");
+                if looks_like_test_pass {
+                    saw_verified_pass = true;
+                }
+                if saw_error && (looks_like_test_pass || !res.content.trim().is_empty()) {
+                    saw_later_pass = true;
+                }
+            }
+        }
+    }
+
+    let recovered = saw_error && saw_later_pass;
+    if !recovered && !saw_verified_pass {
+        return Ok(false);
+    }
+
+    let error_sig = first_error_sig.unwrap_or_else(|| "verified_pass".to_string());
+    let fix_summary = if last_assistant_text.trim().is_empty() {
+        truncate_chars(&exchange.user_text, 200)
+    } else {
+        truncate_chars(&last_assistant_text, 240)
+    };
+    let lesson = VerifiedLesson {
+        id: format!("auto-{}-{}", exchange.seq, exchange.timestamp_ms),
+        error_signature: error_sig,
+        root_cause: truncate_chars(&exchange.user_text, 160),
+        fix_recipe: fix_summary.clone(),
+        paths: paths.clone(),
+        created_ms: exchange.timestamp_ms,
+    };
+    record_verified_lesson(backend, shard, &lesson)?;
+
+    let trace = VerifiedTrainingTrace {
+        task: truncate_chars(&exchange.user_text, 300),
+        fix_summary,
+        paths,
+        oracle_passed: true,
+        taint: exchange.taint,
+        timestamp_ms: exchange.timestamp_ms,
+    };
+    append_verified_training_trace(train_jsonl_path, &trace)
+        .map_err(|e| agd_core::schema::CoreError::Backend(format!("verified_train write failed: {e}")))?;
     Ok(true)
 }
 
@@ -291,5 +433,88 @@ mod tests {
         assert!(append_verified_training_trace(&path, &good).unwrap());
         let contents = fs::read_to_string(&path).unwrap();
         assert_eq!(contents.lines().count(), 1);
+    }
+
+    #[test]
+    fn harvest_recovered_turn_records_derived_lesson_and_training_trace() {
+        use agd_core::schema::{AssistantStep, ModelId, ProviderId, ToolCall, ToolResult};
+
+        let dir = tempfile::tempdir().unwrap();
+        let train_path = dir.path().join("verified_train.jsonl");
+        let mut backend = DriftMockBackend {
+            inner: InMemoryBackend::new(),
+            stale_keys: Vec::new(),
+        };
+        let model = ModelId::new(ProviderId::Local, "qwen4");
+        let ex = StreamExchange {
+            node: None,
+            seq: 7,
+            source: InputSource::InteractiveUser,
+            user_text: "fix E0308 type mismatch in src/lib.rs".into(),
+            pre_turn_context: None,
+            images: vec![],
+            taint: TaintLevel::LocalRepo,
+            steps: vec![
+                AssistantStep {
+                    model: model.clone(),
+                    blocks: vec![ContentBlock::ToolUse(ToolCall {
+                        id: "c1".into(),
+                        name: "bash".into(),
+                        arguments: serde_json::json!({ "command": "cargo test" }),
+                        malformed: None,
+                        repaired: false,
+                    })],
+                    tool_results: vec![ToolResult {
+                        tool_call_id: "c1".into(),
+                        content: "error[E0308]: mismatched types\n --> src/lib.rs:10:5".into(),
+                        is_error: true,
+                        taint: TaintLevel::LocalRepo,
+                    }],
+                    post_tool_notices: vec![],
+                },
+                AssistantStep {
+                    model,
+                    blocks: vec![
+                        ContentBlock::ToolUse(ToolCall {
+                            id: "c2".into(),
+                            name: "fs_write".into(),
+                            arguments: serde_json::json!({ "path": "src/lib.rs", "content": "pub fn ok() {}" }),
+                            malformed: None,
+                            repaired: false,
+                        }),
+                        ContentBlock::Text {
+                            text: "Converted borrowed &str to String with .to_string(); tests pass.".into(),
+                        },
+                    ],
+                    tool_results: vec![ToolResult {
+                        tool_call_id: "c2".into(),
+                        content: "test result: ok. 4 passed; 0 failed".into(),
+                        is_error: false,
+                        taint: TaintLevel::LocalRepo,
+                    }],
+                    post_tool_notices: vec![],
+                },
+            ],
+            outcome: TurnOutcome::Completed,
+            timestamp_ms: 999,
+        };
+
+        assert!(harvest_recovered_turn(&mut backend, &ShardId::Continuum, &train_path, &ex).unwrap());
+        let fresh = retrieve_fresh_lessons(&backend, &ShardId::Continuum, "E0308 src/lib.rs", 3).unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert!(fresh[0].error_signature.contains("error[E0308]"));
+        assert_eq!(fresh[0].paths, vec!["src/lib.rs".to_string()]);
+        let lines = fs::read_to_string(&train_path).unwrap();
+        assert_eq!(lines.lines().count(), 1);
+        assert!(lines.contains("oracle_passed\":true"));
+
+        // Untrusted external exchange is quarantined.
+        let untrusted = StreamExchange {
+            taint: TaintLevel::UntrustedExternal,
+            seq: 8,
+            ..ex
+        };
+        assert!(!harvest_recovered_turn(&mut backend, &ShardId::Continuum, &train_path, &untrusted).unwrap());
+        assert_eq!(fs::read_to_string(&train_path).unwrap().lines().count(), 1);
     }
 }

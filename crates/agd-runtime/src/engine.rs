@@ -5834,6 +5834,7 @@ async fn run_subagent<B: ContinuumBackend>(
         max_diagnostic_lines: 20,
         off: false,
         full_bytes: 0,
+        strip_build_noise: false,
     };
     let compact_result = elide_tool_output(&redacted_summary, None, &compact_cfg).content;
 
@@ -6904,6 +6905,7 @@ mod tests {
             max_diagnostic_lines: 5,
             off: false,
             full_bytes: 0,
+            strip_build_noise: false,
         };
         let mut backend = InMemoryBackend::new();
 

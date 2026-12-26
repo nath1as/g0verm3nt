@@ -197,6 +197,7 @@ pub struct OrchestrationToolSuite<B: ContinuumBackend + Send + 'static> {
     escalation_sink: Option<EscalationSink>,
     builtin_tools: Option<Arc<BuiltInToolSuite<B>>>,
     analytic_guard: Option<Arc<Mutex<agd_core::aessence_engine::AnalyticGuard>>>,
+    auto_verify_rust: bool,
     receipt_seq: Arc<AtomicU64>,
     next_id_seq: Arc<AtomicU64>,
     // Shared by suite clones. Protects worktree path allocation, and serializes direct
@@ -229,6 +230,7 @@ impl<B: ContinuumBackend + Send + 'static> Clone for OrchestrationToolSuite<B> {
             escalation_sink: self.escalation_sink.clone(),
             builtin_tools: self.builtin_tools.clone(),
             analytic_guard: self.analytic_guard.clone(),
+            auto_verify_rust: self.auto_verify_rust,
             receipt_seq: Arc::clone(&self.receipt_seq),
             next_id_seq: Arc::clone(&self.next_id_seq),
             coder_setup: self.coder_setup.clone(),
@@ -305,6 +307,7 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             escalation_sink: None,
             builtin_tools: None,
             analytic_guard: None,
+            auto_verify_rust: false,
             receipt_seq: Arc::new(AtomicU64::new(1)),
             next_id_seq: Arc::new(AtomicU64::new(1)),
             coder_setup: Arc::default(),
@@ -413,6 +416,13 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
         guard: Arc<Mutex<agd_core::aessence_engine::AnalyticGuard>>,
     ) -> Self {
         self.analytic_guard = Some(guard);
+        self
+    }
+
+    /// Enable automatic `cargo test --no-fail-fast` oracle verification for Rust worktrees
+    /// when `verify_cmd` is omitted (pass `verify_cmd: "none"` to opt out explicitly).
+    pub fn with_auto_verify_rust(mut self, enabled: bool) -> Self {
+        self.auto_verify_rust = enabled;
         self
     }
 
@@ -1171,7 +1181,17 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
         let child_ws = worktree_child_workspace(&wt, &rel_subdir);
 
         let base_task = spec.task.clone();
-        let verify_cmd = spec.verify_cmd.clone();
+        let verify_cmd = match spec.verify_cmd.as_deref().map(str::trim) {
+            Some("none") | Some("off") => None,
+            Some(cmd) if !cmd.is_empty() => Some(cmd.to_string()),
+            _ if self.auto_verify_rust
+                && child_ws.join("Cargo.toml").exists()
+                && child_ws.join("src").is_dir() =>
+            {
+                Some("cargo test --no-fail-fast".to_string())
+            }
+            _ => None,
+        };
         spec.display_task = Some(spec.task.clone());
         spec.task = format!(
             "Your working directory is an isolated copy of {}. Use repository-relative paths for reads, edits and tests.\n\n{}",
