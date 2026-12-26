@@ -133,6 +133,158 @@ pub fn build_cegar_retry_prompt_with_prev(
     )
 }
 
+/// Extract a compact `<aessence_fault_slice>` (<= 4 ranked sites) for a workspace directory
+/// to guide clean-context CEGAR retry turns without shipping full source files.
+pub fn build_cegar_fault_slice_for_workspace(
+    workspace_root: &std::path::Path,
+    diag: &str,
+) -> Option<String> {
+    let mut owned: Vec<(String, String)> = Vec::new();
+    for entry in walkdir::WalkDir::new(workspace_root)
+        .max_depth(4)
+        .into_iter()
+        .filter_entry(|e| {
+            let n = e.file_name().to_string_lossy();
+            n != "target" && n != ".git"
+        })
+        .flatten()
+    {
+        if owned.len() >= 32 {
+            break;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+            continue;
+        }
+        if let Ok(src) = std::fs::read_to_string(path)
+            && src.len() <= 65_536
+        {
+            let rel = path
+                .strip_prefix(workspace_root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            owned.push((rel, src));
+        }
+    }
+    if owned.is_empty() {
+        return None;
+    }
+    let refs: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let model = aessence::code_scope::extract_rust_model(&refs);
+    let loc = aessence::code_scope::localize_fault(&model, &[], diag);
+    if loc.ranked.is_empty() {
+        return None;
+    }
+    Some(loc.format_compact_slice(4))
+}
+
+/// Build a surgical patch-diff CEGAR retry prompt injecting `<oracle_counterexample>` and
+/// optional `<aessence_fault_slice>`, requesting minimal `FIND / REPL / END` hunks instead of
+/// rewriting the entire file.
+pub fn build_cegar_patch_retry_prompt(
+    original_task: &str,
+    attempt: usize,
+    repeated_error: bool,
+    prev_diag: Option<&str>,
+    diag: &str,
+    fault_slice: Option<&str>,
+) -> String {
+    let strategy = if repeated_error {
+        "WARNING: Same error signature repeated (Discontinuity loop). Take a genuinely different fix."
+    } else {
+        "Fix ONLY the root cause shown below."
+    };
+    let rendered = match prev_diag {
+        Some(prev) if !repeated_error => {
+            agd_core::elision::diff_diagnostic_retry(prev, diag).unwrap_or_else(|| diag.to_string())
+        }
+        _ => diag.to_string(),
+    };
+    let slice_block = match fault_slice {
+        Some(s) if !s.trim().is_empty() => format!("\n\n{s}"),
+        _ => String::new(),
+    };
+    format!(
+        "CEGAR patch retry {attempt}. {strategy}\n\
+         Output ONLY minimal patch block(s) in this exact format (no prose, no fences):\n\
+         FIND\n<exact unique snippet from previous draft>\nREPL\n<replacement snippet>\nEND\n\n\
+         <oracle_counterexample>\n{rendered}\n</oracle_counterexample>{slice_block}\n\n\
+         Task:\n{original_task}"
+    )
+}
+
+/// Apply surgical `FIND / REPL / END` patch hunks to `source`. Every `FIND` hunk must match
+/// uniquely (`matches.len() == 1`); returns `None` if zero hunks parse or any hunk is missing
+/// or ambiguous so the caller can safely fall back to full-file replacement.
+pub fn apply_find_repl_patches(source: &str, patch_text: &str) -> Option<String> {
+    let mut t = patch_text.trim();
+    if let Some(after) = t.strip_prefix("```").map(|s| {
+        if let Some(nl) = s.find('\n') {
+            &s[nl + 1..]
+        } else {
+            s
+        }
+    }) {
+        t = after.trim_end_matches("```").trim();
+    }
+    let mut hunks: Vec<(String, String)> = Vec::new();
+    let lines: Vec<&str> = t.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].trim() == "FIND" {
+            i += 1;
+            let mut find_lines = Vec::new();
+            while i < lines.len() && lines[i].trim() != "REPL" {
+                find_lines.push(lines[i].trim_end_matches('\r'));
+                i += 1;
+            }
+            if i >= lines.len() || lines[i].trim() != "REPL" {
+                return None;
+            }
+            i += 1;
+            let mut repl_lines = Vec::new();
+            while i < lines.len() && lines[i].trim() != "END" {
+                repl_lines.push(lines[i].trim_end_matches('\r'));
+                i += 1;
+            }
+            if i >= lines.len() || lines[i].trim() != "END" {
+                return None;
+            }
+            i += 1;
+            let f = find_lines.join("\n");
+            let r = repl_lines.join("\n");
+            if f.is_empty() {
+                return None;
+            }
+            hunks.push((f, r));
+        } else {
+            i += 1;
+        }
+    }
+    if hunks.is_empty() {
+        return None;
+    }
+    let mut cur = source.to_string();
+    for (f, r) in hunks {
+        let mut iter = cur.match_indices(&f);
+        let Some((start, _)) = iter.next() else {
+            return None;
+        };
+        if iter.next().is_some() {
+            return None;
+        }
+        cur.replace_range(start..start + f.len(), &r);
+    }
+    Some(cur)
+}
+
 fn collect_machine_applicable_spans(
     val: &serde_json::Value,
     out: &mut Vec<(String, usize, usize, String)>,
@@ -1251,5 +1403,31 @@ pub fn first_res(xs: &[i64]) -> Result<i64, &'static str> {
             .expect("should fix E0507 clone, E0599 alias, Option ?, and Result ?");
         assert!(msg.contains("0 LLM tokens"), "{msg}");
         assert!(run_check_json(d.path()).unwrap().0);
+    }
+
+    #[test]
+    fn cegar_patch_retry_prompt_and_find_repl_applier_work() {
+        let prompt = build_cegar_patch_retry_prompt(
+            "Fix eval",
+            2,
+            false,
+            None,
+            "left: 6, right: 7",
+            Some("<aessence_fault_slice>\n1. eval.rs:10\n</aessence_fault_slice>"),
+        );
+        assert!(prompt.contains("FIND") && prompt.contains("REPL") && prompt.contains("END"));
+        assert!(prompt.contains("<aessence_fault_slice>"));
+        assert!(prompt.contains("<oracle_counterexample>"));
+
+        let src = "fn f(x: i64) -> i64 {\n    let a = x + 1;\n    let b = a * 2;\n    b\n}\n";
+        let patch = "FIND\n    let a = x + 1;\nREPL\n    let a = x + 2;\nEND\nFIND\n    let b = a * 2;\nREPL\n    let b = a * 3;\nEND\n";
+        let out = apply_find_repl_patches(src, patch).expect("apply 2 hunks");
+        assert!(out.contains("x + 2") && out.contains("a * 3"), "{out}");
+
+        // Ambiguous FIND returns None.
+        let dup_src = "let a = 1;\nlet a = 1;\n";
+        assert!(apply_find_repl_patches(dup_src, "FIND\nlet a = 1;\nREPL\nlet a = 2;\nEND").is_none());
+        // Missing FIND returns None.
+        assert!(apply_find_repl_patches(src, "FIND\nmissing line\nREPL\nx\nEND").is_none());
     }
 }

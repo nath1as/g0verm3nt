@@ -1287,12 +1287,18 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
                 }
                 let mut retry_spec = spec.clone();
                 retry_spec.id = format!("{worker_id}-cegar-{}", attempt + 1);
+                let fault_slice =
+                    crate::cegar::build_cegar_fault_slice_for_workspace(&child_ws, &compact);
                 retry_spec.task = crate::cegar::build_cegar_retry_prompt(
                     &base_task,
                     attempt + 1,
                     repeated,
                     &compact,
                 );
+                if let Some(slice) = fault_slice {
+                    retry_spec.task.push_str("\n\n");
+                    retry_spec.task.push_str(&slice);
+                }
                 if let Some(ref mut opts) = retry_spec.generate_options {
                     opts.temperature = Some(if repeated { cfg.branch_temp } else { cfg.initial_temp });
                 }

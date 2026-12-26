@@ -967,15 +967,130 @@ fn try_presolve_adt_or_graph(user_text: &str) -> Option<PresolvedAessence> {
     None
 }
 
+fn try_presolve_num_or_search(user_text: &str) -> Option<PresolvedAessence> {
+    use aessence::code_scope::{
+        extract_num_binary_u64_io_witnesses, extract_num_pred_u64_io_witnesses,
+        extract_num_unary_u64_io_witnesses, extract_param_seq_usize_io_witnesses,
+        extract_rust_model, extract_seq_io_witnesses,
+    };
+    use aessence::promises::lambda::num_synth::{
+        discover_binary_search_fn, discover_kadane_fn, discover_num_binary_fn,
+        discover_num_pred_fn, discover_num_unary_fn,
+    };
+    let model = extract_rust_model(&[("prompt.rs", user_text)]);
+    let ps_w = extract_param_seq_usize_io_witnesses(&model);
+    if ps_w.len() >= 3 {
+        let fn_name = ps_w[0].fn_name.rsplit("::").next().unwrap_or(&ps_w[0].fn_name);
+        let ws: Vec<_> = ps_w
+            .iter()
+            .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == fn_name)
+            .map(|w| (w.input.clone(), w.param, w.expected))
+            .collect();
+        if let Some(res) = discover_binary_search_fn(fn_name, &ws) {
+            let block = format!(
+                "<aessence_presolved mode=\"discover_search\" matched=\"{}/{}\">\n{}\n</aessence_presolved>",
+                res.matched, res.total, res.rust_fn.trim_end()
+            );
+            return Some(PresolvedAessence {
+                mode: "discover_search",
+                answer: res.rust_fn,
+                block,
+            });
+        }
+    }
+    let seq_w = extract_seq_io_witnesses(&model);
+    if seq_w.len() >= 2 {
+        let fn_name = seq_w[0].fn_name.rsplit("::").next().unwrap_or(&seq_w[0].fn_name);
+        let ws: Vec<_> = seq_w
+            .iter()
+            .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == fn_name)
+            .map(|w| (w.input.clone(), w.expected))
+            .collect();
+        if let Some(res) = discover_kadane_fn(fn_name, &ws) {
+            let block = format!(
+                "<aessence_presolved mode=\"discover_num\" matched=\"{}/{}\">\n{}\n</aessence_presolved>",
+                res.matched, res.total, res.rust_fn.trim_end()
+            );
+            return Some(PresolvedAessence {
+                mode: "discover_num",
+                answer: res.rust_fn,
+                block,
+            });
+        }
+    }
+    let nb_w = extract_num_binary_u64_io_witnesses(&model);
+    if nb_w.len() >= 3 {
+        let fn_name = nb_w[0].fn_name.rsplit("::").next().unwrap_or(&nb_w[0].fn_name);
+        let ws: Vec<_> = nb_w
+            .iter()
+            .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == fn_name)
+            .map(|w| (w.a, w.b, w.expected))
+            .collect();
+        if let Some(res) = discover_num_binary_fn(fn_name, &ws) {
+            let block = format!(
+                "<aessence_presolved mode=\"discover_num\" matched=\"{}/{}\">\n{}\n</aessence_presolved>",
+                res.matched, res.total, res.rust_fn.trim_end()
+            );
+            return Some(PresolvedAessence {
+                mode: "discover_num",
+                answer: res.rust_fn,
+                block,
+            });
+        }
+    }
+    let np_w = extract_num_pred_u64_io_witnesses(&model);
+    if np_w.len() >= 4 {
+        let fn_name = np_w[0].fn_name.rsplit("::").next().unwrap_or(&np_w[0].fn_name);
+        let ws: Vec<_> = np_w
+            .iter()
+            .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == fn_name)
+            .map(|w| (w.x, w.expected))
+            .collect();
+        if let Some(res) = discover_num_pred_fn(fn_name, &ws) {
+            let block = format!(
+                "<aessence_presolved mode=\"discover_num\" matched=\"{}/{}\">\n{}\n</aessence_presolved>",
+                res.matched, res.total, res.rust_fn.trim_end()
+            );
+            return Some(PresolvedAessence {
+                mode: "discover_num",
+                answer: res.rust_fn,
+                block,
+            });
+        }
+    }
+    let nu_w = extract_num_unary_u64_io_witnesses(&model);
+    if nu_w.len() >= 3 {
+        let fn_name = nu_w[0].fn_name.rsplit("::").next().unwrap_or(&nu_w[0].fn_name);
+        let ws: Vec<_> = nu_w
+            .iter()
+            .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == fn_name)
+            .map(|w| (w.x, w.expected))
+            .collect();
+        if let Some(res) = discover_num_unary_fn(fn_name, &ws) {
+            let block = format!(
+                "<aessence_presolved mode=\"discover_num\" matched=\"{}/{}\">\n{}\n</aessence_presolved>",
+                res.matched, res.total, res.rust_fn.trim_end()
+            );
+            return Some(PresolvedAessence {
+                mode: "discover_num",
+                answer: res.rust_fn,
+                block,
+            });
+        }
+    }
+    None
+}
+
 /// Deterministically pre-solve embedded 4-valued Belnap circuits, 2..=4-variable Boolean
 /// truth tables, bounded integer / `Option<T>` validators, sequence/interval/string
-/// pipeline specs, stateful ADTs, or graph algorithms in `< 2 ms`.
+/// pipeline specs, stateful ADTs, graph algorithms, or numeric/search primitives in `< 2 ms`.
 pub fn try_presolve_turn_text(user_text: &str) -> Option<PresolvedAessence> {
     try_presolve_belnap_circuit(user_text)
         .or_else(|| try_presolve_truth_table(user_text))
         .or_else(|| try_presolve_bounded_int(user_text))
         .or_else(|| try_presolve_pipeline_or_str(user_text))
         .or_else(|| try_presolve_adt_or_graph(user_text))
+        .or_else(|| try_presolve_num_or_search(user_text))
 }
 
 fn extract_target_rs_path(user_text: &str) -> Option<String> {
@@ -1031,7 +1146,7 @@ pub fn try_apply_presolved_discover(
                 format!("exact bounded-integer function `{}`", first.trim_end_matches(" {")),
             )
         }
-        "discover_pipeline" | "discover_str" | "discover_graph" if pre.answer.starts_with("pub fn ") => {
+        "discover_pipeline" | "discover_str" | "discover_graph" | "discover_search" | "discover_num" if pre.answer.starts_with("pub fn ") => {
             let first = pre.answer.lines().next().unwrap_or("pub fn");
             (
                 pre.answer.clone(),
@@ -1126,7 +1241,7 @@ impl AessenceToolSuite {
                     "vars": { "type": "array", "items": { "type": "string" } },
                     "rows": { "type": "array" },
                     "fn_name": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["seq", "interval", "seq_vec", "interval_merge", "seq_group", "param_seq_vec", "param_seq_scalar", "arith_guard", "str", "str_parse_int", "str_pred", "str_split", "adt", "graph", "state_transition"] },
+                    "kind": { "type": "string", "enum": ["seq", "interval", "seq_vec", "interval_merge", "seq_group", "param_seq_vec", "param_seq_scalar", "arith_guard", "str", "str_parse_int", "str_pred", "str_split", "adt", "graph", "num", "search", "state_transition"] },
                     "subkind": { "type": "string" },
                     "struct_name": { "type": "string" },
                     "trust_level": { "type": "string" },
@@ -2028,8 +2143,124 @@ impl AessenceToolSuite {
                     })),
                 }
             }
+            "search" | "num" => {
+                use aessence::promises::lambda::num_synth::{
+                    discover_binary_search_fn, discover_binary_search_opt_fn, discover_kadane_fn,
+                    discover_num_binary_fn, discover_num_pred_fn, discover_num_unary_fn,
+                    discover_two_sum_sorted_fn,
+                };
+                let default_sub = if kind == "search" { "lower_bound" } else { "binary" };
+                let subkind = args.get("subkind").and_then(Value::as_str).unwrap_or(default_sub);
+                let parse_i64_vec = |v: &Value| -> std::result::Result<Vec<i64>, String> {
+                    let arr = v.as_array().ok_or("requires integer array 'input'")?;
+                    arr.iter()
+                        .map(|x| x.as_i64().ok_or_else(|| "elements must be i64".to_string()))
+                        .collect()
+                };
+                let synth = match subkind {
+                    "lower_bound" | "upper_bound" => {
+                        let mut ws = Vec::with_capacity(examples.len());
+                        for ex in examples {
+                            let xs = parse_i64_vec(ex.get("input").ok_or("missing 'input'")?)?;
+                            let t = ex.get("target").and_then(Value::as_i64).ok_or("missing 'target'")?;
+                            let o = ex.get("output").and_then(Value::as_u64).ok_or("missing usize 'output'")? as usize;
+                            ws.push((xs, t, o));
+                        }
+                        discover_binary_search_fn(fn_name, &ws)
+                    }
+                    "binary_search_opt" => {
+                        let mut ws = Vec::with_capacity(examples.len());
+                        for ex in examples {
+                            let xs = parse_i64_vec(ex.get("input").ok_or("missing 'input'")?)?;
+                            let t = ex.get("target").and_then(Value::as_i64).ok_or("missing 'target'")?;
+                            let o = match ex.get("output") {
+                                Some(Value::Null) => None,
+                                Some(Value::Number(n)) => Some(n.as_u64().ok_or("bad output")? as usize),
+                                _ => return Err("output must be usize or null".into()),
+                            };
+                            ws.push((xs, t, o));
+                        }
+                        discover_binary_search_opt_fn(fn_name, &ws)
+                    }
+                    "kadane" => {
+                        let mut ws = Vec::with_capacity(examples.len());
+                        for ex in examples {
+                            let xs = parse_i64_vec(ex.get("input").ok_or("missing 'input'")?)?;
+                            let o = ex.get("output").and_then(Value::as_i64).ok_or("missing 'output'")?;
+                            ws.push((xs, o));
+                        }
+                        discover_kadane_fn(fn_name, &ws)
+                    }
+                    "two_sum" => {
+                        let mut ws = Vec::with_capacity(examples.len());
+                        for ex in examples {
+                            let xs = parse_i64_vec(ex.get("input").ok_or("missing 'input'")?)?;
+                            let t = ex.get("target").and_then(Value::as_i64).ok_or("missing 'target'")?;
+                            let o = match ex.get("output") {
+                                Some(Value::Null) => None,
+                                Some(Value::Array(a)) if a.len() == 2 => Some((
+                                    a[0].as_u64().ok_or("bad idx")? as usize,
+                                    a[1].as_u64().ok_or("bad idx")? as usize,
+                                )),
+                                _ => return Err("output must be [i, j] or null".into()),
+                            };
+                            ws.push((xs, t, o));
+                        }
+                        discover_two_sum_sorted_fn(fn_name, &ws)
+                    }
+                    "unary" => {
+                        let mut ws = Vec::with_capacity(examples.len());
+                        for ex in examples {
+                            let x = ex.get("input").and_then(Value::as_u64).ok_or("missing u64 'input'")?;
+                            let o = ex.get("output").and_then(Value::as_u64).ok_or("missing u64 'output'")?;
+                            ws.push((x, o));
+                        }
+                        discover_num_unary_fn(fn_name, &ws)
+                    }
+                    "pred" => {
+                        let mut ws = Vec::with_capacity(examples.len());
+                        for ex in examples {
+                            let x = ex.get("input").and_then(Value::as_u64).ok_or("missing u64 'input'")?;
+                            let o = ex.get("output").and_then(Value::as_bool).ok_or("missing bool 'output'")?;
+                            ws.push((x, o));
+                        }
+                        discover_num_pred_fn(fn_name, &ws)
+                    }
+                    "binary" => {
+                        let mut ws = Vec::with_capacity(examples.len());
+                        for ex in examples {
+                            let a = ex.get("a").and_then(Value::as_u64).ok_or("missing u64 'a'")?;
+                            let b = ex.get("b").and_then(Value::as_u64).ok_or("missing u64 'b'")?;
+                            let o = ex.get("output").and_then(Value::as_u64).ok_or("missing u64 'output'")?;
+                            ws.push((a, b, o));
+                        }
+                        discover_num_binary_fn(fn_name, &ws)
+                    }
+                    other => return Err(format!("unknown num/search subkind '{other}'")),
+                };
+                match synth {
+                    Some(res) => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": kind,
+                        "subkind": subkind,
+                        "exact": res.exact,
+                        "rust_fn": res.rust_fn,
+                        "matched": res.matched,
+                        "total": res.total,
+                    })),
+                    None => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": kind,
+                        "subkind": subkind,
+                        "exact": false,
+                        "rust_fn": Value::Null,
+                        "matched": 0,
+                        "total": examples.len(),
+                    })),
+                }
+            }
             other => Err(format!(
-                "unknown discover_pipeline kind '{other}' (expected seq | interval | seq_vec | interval_merge | seq_group | param_seq_vec | param_seq_scalar | arith_guard | str | str_parse_int | str_pred | str_split | adt | graph | state_transition)"
+                "unknown discover_pipeline kind '{other}' (expected seq | interval | seq_vec | interval_merge | seq_group | param_seq_vec | param_seq_scalar | arith_guard | str | str_parse_int | str_pred | str_split | adt | graph | num | search | state_transition)"
             )),
         }
     }
@@ -3006,5 +3237,74 @@ fn t_topo() {
 "#;
         let pre_topo = try_presolve_turn_text(prompt_topo).expect("should presolve toposort");
         assert_eq!(pre_topo.mode, "discover_graph");
+    }
+
+    #[tokio::test]
+    async fn presolve_and_discover_pipeline_cover_lower_bound_kadane_and_gcd() {
+        let suite = AessenceToolSuite::new(None);
+        let c = ctx();
+
+        let lb = suite
+            .execute(
+                TOOL_AESSENCE_REASON,
+                json!({
+                    "mode": "discover_pipeline",
+                    "kind": "search",
+                    "subkind": "lower_bound",
+                    "fn_name": "lower_bound",
+                    "examples": [
+                        { "input": [1, 2, 2, 5, 9], "target": 2, "output": 1 },
+                        { "input": [1, 2, 2, 5, 9], "target": 6, "output": 4 },
+                        { "input": [1, 2, 2, 5, 9], "target": 0, "output": 0 }
+                    ]
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(lb.content.contains("\"exact\":true"), "{}", lb.content);
+
+        let kd = suite
+            .execute(
+                TOOL_AESSENCE_REASON,
+                json!({
+                    "mode": "discover_pipeline",
+                    "kind": "num",
+                    "subkind": "kadane",
+                    "fn_name": "max_subarray",
+                    "examples": [
+                        { "input": [-2, 1, -3, 4, -1, 2, 1, -5, 4], "output": 6 },
+                        { "input": [-5, -2, -9], "output": -2 }
+                    ]
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(kd.content.contains("\"exact\":true"), "{}", kd.content);
+
+        let g = suite
+            .execute(
+                TOOL_AESSENCE_REASON,
+                json!({
+                    "mode": "discover_pipeline",
+                    "kind": "num",
+                    "subkind": "binary",
+                    "fn_name": "gcd",
+                    "examples": [
+                        { "a": 12, "b": 18, "output": 6 },
+                        { "a": 7, "b": 5, "output": 1 },
+                        { "a": 0, "b": 9, "output": 9 }
+                    ]
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(g.content.contains("\"exact\":true"), "{}", g.content);
+
+        let p_gcd = "#[test]\nfn t() {\n    assert_eq!(gcd(12, 18), 6);\n    assert_eq!(gcd(7, 5), 1);\n    assert_eq!(gcd(0, 9), 9);\n}\n";
+        let pre = try_presolve_turn_text(p_gcd).expect("should presolve gcd");
+        assert_eq!(pre.mode, "discover_num");
     }
 }

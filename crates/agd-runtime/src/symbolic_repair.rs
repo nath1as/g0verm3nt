@@ -13,7 +13,9 @@ use std::process::Command;
 use aessence::code_scope::{
     CodeModel, GuardMutation, extract_adt_traces, extract_graph_bool_io_witnesses,
     extract_graph_scalar_io_witnesses, extract_interval_io_witnesses,
-    extract_interval_merge_io_witnesses, extract_param_seq_scalar_io_witnesses,
+    extract_interval_merge_io_witnesses, extract_num_binary_u64_io_witnesses,
+    extract_num_pred_u64_io_witnesses, extract_num_unary_u64_io_witnesses,
+    extract_param_seq_scalar_io_witnesses, extract_param_seq_usize_io_witnesses,
     extract_param_seq_vec_io_witnesses, extract_rust_model, extract_seq_group_io_witnesses,
     extract_seq_io_witnesses, extract_seq_vec_io_witnesses, extract_str_io_witnesses,
     extract_str_opt_int_io_witnesses, extract_str_pred_io_witnesses,
@@ -26,6 +28,10 @@ use aessence::promises::lambda::compose_synth::{
 };
 use aessence::promises::lambda::graph_synth::{
     discover_graph_bool_fn, discover_graph_scalar_fn, discover_topo_sort_fn,
+};
+use aessence::promises::lambda::num_synth::{
+    discover_binary_search_fn, discover_kadane_fn, discover_num_binary_fn, discover_num_pred_fn,
+    discover_num_unary_fn,
 };
 use aessence::promises::lambda::seq_synth::{
     discover_interval_merge_fn, discover_param_seq_scalar_fn, discover_param_seq_vec_fn,
@@ -444,6 +450,10 @@ fn try_whole_fn_pipeline_repair(
     let topo_w = extract_topo_sort_io_witnesses(model);
     let graph_bool_w = extract_graph_bool_io_witnesses(model);
     let graph_scalar_w = extract_graph_scalar_io_witnesses(model);
+    let param_usize_w = extract_param_seq_usize_io_witnesses(model);
+    let num_bin_w = extract_num_binary_u64_io_witnesses(model);
+    let num_pred_w = extract_num_pred_u64_io_witnesses(model);
+    let num_unary_w = extract_num_unary_u64_io_witnesses(model);
     if seq_w.is_empty()
         && iv_w.is_empty()
         && str_w.is_empty()
@@ -458,6 +468,10 @@ fn try_whole_fn_pipeline_repair(
         && topo_w.is_empty()
         && graph_bool_w.is_empty()
         && graph_scalar_w.is_empty()
+        && param_usize_w.is_empty()
+        && num_bin_w.is_empty()
+        && num_pred_w.is_empty()
+        && num_unary_w.is_empty()
     {
         return RepairStageOutcome::NoChange;
     }
@@ -521,6 +535,11 @@ fn try_whole_fn_pipeline_repair(
                 discover_composed_seq_fn(short, &ins, &outs)
                     .map(|r| r.rust_fn)
                     .or_else(|| discover_seq_fold_fn(short, &ins, &outs).map(|r| r.rust_fn))
+                    .or_else(|| {
+                        let pairs: Vec<(Vec<i64>, i64)> =
+                            ins.into_iter().zip(outs).collect();
+                        discover_kadane_fn(short, &pairs).map(|r| r.rust_fn)
+                    })
             } else {
                 None
             }
@@ -709,6 +728,50 @@ fn try_whole_fn_pipeline_repair(
                 .collect();
             if ws.len() >= 2 {
                 discover_graph_scalar_fn(short, &ws).map(|r| r.rust_fn)
+            } else {
+                None
+            }
+        } else if sig_line.contains("&[i64]") && sig_line.contains(": i64)") && sig_line.contains("-> usize") {
+            let ws: Vec<_> = param_usize_w
+                .iter()
+                .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == short)
+                .map(|w| (w.input.clone(), w.param, w.expected))
+                .collect();
+            if ws.len() >= 3 {
+                discover_binary_search_fn(short, &ws).map(|r| r.rust_fn)
+            } else {
+                None
+            }
+        } else if sig_line.contains("u64") && sig_line.contains(',') && sig_line.contains("-> u64") {
+            let ws: Vec<_> = num_bin_w
+                .iter()
+                .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == short)
+                .map(|w| (w.a, w.b, w.expected))
+                .collect();
+            if ws.len() >= 3 {
+                discover_num_binary_fn(short, &ws).map(|r| r.rust_fn)
+            } else {
+                None
+            }
+        } else if sig_line.contains("u64") && sig_line.contains("-> bool") {
+            let ws: Vec<_> = num_pred_w
+                .iter()
+                .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == short)
+                .map(|w| (w.x, w.expected))
+                .collect();
+            if ws.len() >= 4 {
+                discover_num_pred_fn(short, &ws).map(|r| r.rust_fn)
+            } else {
+                None
+            }
+        } else if sig_line.contains("u64") && !sig_line.contains(',') && sig_line.contains("-> u64") {
+            let ws: Vec<_> = num_unary_w
+                .iter()
+                .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == short)
+                .map(|w| (w.x, w.expected))
+                .collect();
+            if ws.len() >= 3 {
+                discover_num_unary_fn(short, &ws).map(|r| r.rust_fn)
             } else {
                 None
             }
@@ -1867,5 +1930,55 @@ fn t_port() {
         assert!(receipt.summary.contains("0 LLM tokens"), "{}", receipt.summary);
         assert!(receipt.summary.contains("LruCache"), "{}", receipt.summary);
         assert!(receipt.summary.contains("parse_port"), "{}", receipt.summary);
+    }
+
+    #[test]
+    fn repairs_lower_bound_kadane_gcd_and_is_prime_at_zero_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            r#"pub fn lower_bound(_xs: &[i64], _target: i64) -> usize { 0 }
+pub fn max_subarray(_xs: &[i64]) -> i64 { 0 }
+pub fn gcd(_a: u64, _b: u64) -> u64 { 0 }
+pub fn is_prime(_n: u64) -> bool { false }
+
+#[test]
+fn t_lb() {
+    assert_eq!(lower_bound(&[1, 2, 2, 5, 9], 2), 1);
+    assert_eq!(lower_bound(&[1, 2, 2, 5, 9], 6), 4);
+    assert_eq!(lower_bound(&[1, 2, 2, 5, 9], 0), 0);
+}
+#[test]
+fn t_kd() {
+    assert_eq!(max_subarray(&[-2, 1, -3, 4, -1, 2, 1, -5, 4]), 6);
+    assert_eq!(max_subarray(&[-5, -2, -9]), -2);
+}
+#[test]
+fn t_gcd() {
+    assert_eq!(gcd(12, 18), 6);
+    assert_eq!(gcd(7, 5), 1);
+    assert_eq!(gcd(0, 9), 9);
+}
+#[test]
+fn t_prime() {
+    assert!(!is_prime(1));
+    assert!(is_prime(2));
+    assert!(!is_prime(9));
+    assert!(is_prime(17));
+}
+"#,
+        )
+        .unwrap();
+        let receipt = try_symbolic_rust_repair(
+            dir.path(),
+            "Fix failing t_lb t_kd t_gcd t_prime",
+        )
+        .expect("should repair lower_bound + kadane + gcd + is_prime at 0 LLM tokens");
+        assert!(receipt.summary.contains("0 LLM tokens"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("lower_bound"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("max_subarray"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("gcd"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("is_prime"), "{}", receipt.summary);
     }
 }
