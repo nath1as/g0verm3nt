@@ -1221,6 +1221,7 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
 
         // Optional worktree CEGAR oracle gate: refuse to merge unless verify_cmd passes!
         let mut cegar_receipt: Option<crate::cegar::CegarReceipt> = None;
+        let mut jepa_trace: Vec<crate::jepa_planner::JepaStepTelemetry> = Vec::new();
         if let Some(ref cmd) = verify_cmd
             && report.question().is_none()
             && report.outcome == agd_core::schema::TurnOutcome::Completed
@@ -1236,6 +1237,11 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             let mut last_fp: Option<String> = None;
             let mut passed = false;
             let mut last_diag = String::new();
+            let mut jepa_model = crate::jepa_planner::CodeJepaWorldModel::pretrained_default();
+            let mut prev_jepa_state: Option<(
+                crate::jepa_planner::CodeStateFeatures,
+                crate::jepa_planner::RepairAction,
+            )> = None;
             for attempt in 1..=cfg.max_attempts {
                 attempts_run = attempt;
                 let run_res = tokio::time::timeout(
@@ -1302,6 +1308,33 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
                     budget_exhausted_reason = Some(reason);
                     break;
                 }
+                let cur_state = crate::jepa_planner::extract_code_state_features(
+                    &compact,
+                    report.truncated,
+                    repeated,
+                    attempt,
+                );
+                let voe = if let Some((prev_state, prev_act)) = prev_jepa_state.take() {
+                    let score = jepa_model.voe_score(&prev_state, prev_act, &cur_state);
+                    jepa_model.observe_and_update(crate::jepa_planner::CodeTransition {
+                        before: prev_state,
+                        action: prev_act,
+                        after: cur_state.clone(),
+                    });
+                    Some(score)
+                } else {
+                    None
+                };
+                let high_surprise = voe.is_some_and(|v| v > 0.5);
+                let ranked = jepa_model.rank_actions_to_goal(
+                    &cur_state,
+                    &crate::jepa_planner::CodeStateFeatures::green_goal(),
+                    &crate::jepa_planner::RepairAction::ALL,
+                );
+                let (top_act, top_energy) = ranked
+                    .first()
+                    .copied()
+                    .unwrap_or((crate::jepa_planner::RepairAction::FindReplPatch, 0.0));
                 let mut retry_spec = spec.clone();
                 retry_spec.id = format!("{worker_id}-cegar-{}", attempt + 1);
                 let mut escalated_truncation = false;
@@ -1344,9 +1377,29 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
                         retry_spec.task.push_str(&slice);
                     }
                     if let Some(ref mut opts) = retry_spec.generate_options {
-                        opts.temperature = Some(if repeated { cfg.branch_temp } else { cfg.initial_temp });
+                        opts.temperature = Some(if repeated || high_surprise {
+                            cfg.branch_temp
+                        } else {
+                            cfg.initial_temp
+                        });
                     }
                 }
+                let chosen_action = if escalated_truncation {
+                    crate::jepa_planner::RepairAction::TruncationEscalate
+                } else if repeated || high_surprise {
+                    crate::jepa_planner::RepairAction::FullRewrite
+                } else {
+                    crate::jepa_planner::RepairAction::FindReplPatch
+                };
+                jepa_trace.push(crate::jepa_planner::JepaStepTelemetry {
+                    attempt,
+                    chosen_action,
+                    top_ranked_action: top_act,
+                    top_predicted_energy: top_energy,
+                    voe_surprise: voe,
+                    high_surprise_flagged: high_surprise,
+                });
+                prev_jepa_state = Some((cur_state, chosen_action));
                 prev_diag = Some(compact);
                 match spawn_subagent(
                     &mut backend,
@@ -1387,7 +1440,7 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
                 } else {
                     "cegar_failed"
                 };
-                let payload = json!({
+                let mut payload = json!({
                     "id": report.id,
                     "outcome": outcome,
                     "verify_cmd": cmd,
@@ -1396,6 +1449,11 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
                     "last_diagnostic": last_diag,
                     "cegar_receipt": receipt,
                 });
+                if !jepa_trace.is_empty()
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert("jepa_trace".to_string(), json!(jepa_trace));
+                }
                 return Ok(RawToolOutput::err(serde_json::to_string(&payload)?)
                     .with_taint(report.effective_taint));
             }
@@ -1443,6 +1501,11 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
                     && let Some(obj) = payload.as_object_mut()
                 {
                     obj.insert("cegar_receipt".to_string(), json!(receipt));
+                }
+                if !jepa_trace.is_empty()
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert("jepa_trace".to_string(), json!(jepa_trace));
                 }
                 if let Some(err) = &cleanup_err
                     && let Some(obj) = payload.as_object_mut()

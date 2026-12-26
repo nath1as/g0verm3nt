@@ -27,6 +27,7 @@ pub mod eval;
 pub mod gbnf_patch;
 pub mod hooks;
 pub mod ipc;
+pub mod jepa_planner;
 pub mod lessons;
 pub mod m5;
 pub mod mcp;

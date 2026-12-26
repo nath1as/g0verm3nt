@@ -17,9 +17,17 @@ use tokio::sync::{RwLock, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::auth::{AuthError, TokenVerifier, parse_bearer_token};
+use crate::billing::{
+    BillingLedger, BillingSummary, DEFAULT_BASELINE_TOKENS_PER_FIX,
+    DEFAULT_USD_PER_MILLION_TOKENS, StripeMeterEvent,
+};
 use crate::egress::validate_egress_url;
 use crate::jobs::{JobRecord, RepairJobRequest, execute_repair_job, validate_request};
-use crate::tenant::{TenantError, TenantQuota, TenantRegistry, validate_tenant_id};
+use crate::lifecycle::{delete_tenant, export_tenant};
+use crate::tenant::{TenantDirs, TenantError, TenantQuota, TenantRegistry, validate_tenant_id};
+use crate::webhook::{
+    PrProposal, WebhookDeduper, format_pr_plan, parse_github_ci_event, verify_github_signature,
+};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -37,6 +45,7 @@ pub struct GatewayConfig {
     pub conceptd_url: Option<String>,
     pub allow_loopback_conceptd: bool,
     pub max_ws_connection_duration: Duration,
+    pub github_webhook_secret: Option<Vec<u8>>,
 }
 
 impl Default for GatewayConfig {
@@ -49,6 +58,7 @@ impl Default for GatewayConfig {
             conceptd_url: None,
             allow_loopback_conceptd: false,
             max_ws_connection_duration: Duration::from_secs(MAX_WS_CONNECTION_SECS),
+            github_webhook_secret: None,
         }
     }
 }
@@ -57,6 +67,9 @@ pub struct GatewayState {
     pub verifier: TokenVerifier,
     pub registry: TenantRegistry,
     pub jobs: RwLock<BTreeMap<String, JobRecord>>,
+    pub billing: BillingLedger,
+    pub webhook_deduper: WebhookDeduper,
+    pub github_webhook_secret: Option<Vec<u8>>,
     pub uds_dir: PathBuf,
     pub conceptd_url: Option<String>,
     pub allow_loopback_conceptd: bool,
@@ -70,6 +83,9 @@ impl GatewayState {
             verifier,
             registry: TenantRegistry::new(&config.data_dir, config.default_quota),
             jobs: RwLock::new(BTreeMap::new()),
+            billing: BillingLedger::new(),
+            webhook_deduper: WebhookDeduper::new(),
+            github_webhook_secret: config.github_webhook_secret.clone(),
             uds_dir: config.uds_dir.clone(),
             conceptd_url: config.conceptd_url.clone(),
             allow_loopback_conceptd: config.allow_loopback_conceptd,
@@ -330,6 +346,223 @@ struct CompilePolicyResponse {
     statements: usize,
 }
 
+async fn run_and_record_repair_job(
+    state: &GatewayState,
+    job_id: &str,
+    tenant_id: &str,
+    dirs: &TenantDirs,
+    quota: TenantQuota,
+    req: &RepairJobRequest,
+) -> JobRecord {
+    {
+        let mut guard = state.jobs.write().await;
+        if let Some(rec) = guard.get_mut(job_id) {
+            rec.status = "running".to_string();
+        }
+    }
+    let record = execute_repair_job(job_id, tenant_id, dirs, quota, req).await;
+    let passed = record.status == "passed";
+    let zero_token = record
+        .cegar_receipt
+        .as_ref()
+        .is_some_and(|r| r.zero_token_rescued);
+    let budget_exhausted = record.status == "budget_exhausted";
+    let tokens = record
+        .cegar_receipt
+        .as_ref()
+        .map_or(0, |r| r.total_tokens);
+
+    if let Some(receipt) = record.cegar_receipt.as_ref()
+        && let Err(err) = state.billing.record_from_receipt(
+            &dirs.root,
+            tenant_id,
+            job_id,
+            receipt,
+            DEFAULT_BASELINE_TOKENS_PER_FIX,
+            DEFAULT_USD_PER_MILLION_TOKENS,
+        )
+    {
+        tracing::warn!(
+            tenant_id = %tenant_id,
+            job_id = %job_id,
+            error = %err,
+            "failed to record billing entry"
+        );
+    }
+
+    state
+        .jobs
+        .write()
+        .await
+        .insert(job_id.to_string(), record.clone());
+    state
+        .registry
+        .finish_job(tenant_id, passed, zero_token, budget_exhausted, tokens);
+    record
+}
+
+async fn handle_github_webhook(
+    mut stream: TcpStream,
+    req: HttpRequest,
+    state: Arc<GatewayState>,
+) -> std::io::Result<()> {
+    let Some(secret) = state.github_webhook_secret.as_deref() else {
+        return write_error(&mut stream, 401, "github webhook secret not configured").await;
+    };
+    let Some(sig_hdr) = req.headers.get("x-hub-signature-256") else {
+        return write_error(&mut stream, 401, "missing X-Hub-Signature-256 header").await;
+    };
+    if !verify_github_signature(secret, &req.body, sig_hdr) {
+        return write_error(&mut stream, 401, "invalid webhook signature").await;
+    }
+
+    let Some(event_type) = req.headers.get("x-github-event") else {
+        return write_error(&mut stream, 400, "missing X-GitHub-Event header").await;
+    };
+    let event = match parse_github_ci_event(event_type, &req.body) {
+        Ok(ev) => ev,
+        Err(msg) => return write_error(&mut stream, 400, msg).await,
+    };
+
+    if validate_tenant_id(&event.tenant_id).is_err() {
+        return write_error(&mut stream, 400, "invalid tenant id").await;
+    }
+    if state.registry.is_deleted(&event.tenant_id) {
+        return write_error(&mut stream, 403, "tenant_deleted").await;
+    }
+
+    if event.conclusion != "failure" {
+        #[derive(Serialize)]
+        struct IgnoredResp {
+            status: &'static str,
+            conclusion: String,
+        }
+        return write_json_response(
+            &mut stream,
+            200,
+            &IgnoredResp {
+                status: "ignored",
+                conclusion: event.conclusion,
+            },
+        )
+        .await;
+    }
+
+    let dedupe_key = WebhookDeduper::key_for_event(&event);
+    let job_id = state.next_job_id();
+    if let Err(existing_job_id) = state.webhook_deduper.insert_if_absent(&dedupe_key, &job_id) {
+        #[derive(Serialize)]
+        struct DupResp {
+            status: &'static str,
+            job_id: String,
+        }
+        return write_json_response(
+            &mut stream,
+            200,
+            &DupResp {
+                status: "duplicate",
+                job_id: existing_job_id,
+            },
+        )
+        .await;
+    }
+
+    let Some(bundle) = event.repair_bundle.clone() else {
+        state.webhook_deduper.remove(&dedupe_key);
+        return write_error(&mut stream, 400, "missing repair_bundle").await;
+    };
+    if let Err(err) = validate_request(&bundle) {
+        state.webhook_deduper.remove(&dedupe_key);
+        return write_error(&mut stream, 400, err.to_string()).await;
+    }
+
+    let (dirs, quota) = match state.registry.try_acquire_job(&event.tenant_id, &job_id) {
+        Ok(v) => v,
+        Err(TenantError::Deleted) => {
+            state.webhook_deduper.remove(&dedupe_key);
+            return write_error(&mut stream, 403, "tenant_deleted").await;
+        }
+        Err(TenantError::QuotaExceeded(msg)) => {
+            state.webhook_deduper.remove(&dedupe_key);
+            return write_error(&mut stream, 429, msg).await;
+        }
+        Err(TenantError::InvalidTenantId(msg)) => {
+            state.webhook_deduper.remove(&dedupe_key);
+            return write_error(&mut stream, 400, msg).await;
+        }
+        Err(err) => {
+            state.webhook_deduper.remove(&dedupe_key);
+            return write_error(&mut stream, 500, err.to_string()).await;
+        }
+    };
+
+    let queued = JobRecord {
+        job_id: job_id.clone(),
+        tenant_id: event.tenant_id.clone(),
+        status: "queued".to_string(),
+        sandbox_mode: "pending".to_string(),
+        cegar_receipt: None,
+        patched_files: BTreeMap::new(),
+        error: None,
+    };
+    state.jobs.write().await.insert(job_id.clone(), queued);
+
+    if event.sync {
+        let record =
+            run_and_record_repair_job(&state, &job_id, &event.tenant_id, &dirs, quota, &bundle)
+                .await;
+        let pr_proposal = format_pr_plan(&event, &record);
+        #[derive(Serialize)]
+        struct WebhookSyncResponse {
+            status: String,
+            job_id: String,
+            job: JobRecord,
+            pr_proposal: Option<PrProposal>,
+        }
+        return write_json_response(
+            &mut stream,
+            200,
+            &WebhookSyncResponse {
+                status: record.status.clone(),
+                job_id,
+                job: record,
+                pr_proposal,
+            },
+        )
+        .await;
+    }
+
+    let bg_state = Arc::clone(&state);
+    let bg_job_id = job_id.clone();
+    let bg_tenant = event.tenant_id.clone();
+    tokio::spawn(async move {
+        let _ = run_and_record_repair_job(
+            &bg_state,
+            &bg_job_id,
+            &bg_tenant,
+            &dirs,
+            quota,
+            &bundle,
+        )
+        .await;
+    });
+
+    #[derive(Serialize)]
+    struct QueuedResponse {
+        job_id: String,
+        status: &'static str,
+    }
+    write_json_response(
+        &mut stream,
+        202,
+        &QueuedResponse {
+            job_id,
+            status: "queued",
+        },
+    )
+    .await
+}
+
 async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> std::io::Result<()> {
     let req = match read_http_request(&mut stream).await {
         Ok(Some(r)) => r,
@@ -345,6 +578,10 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
         return write_json_response(&mut stream, 200, &Health { status: "ok" }).await;
     }
 
+    if req.method == "POST" && req.path == "/v1/webhooks/github" {
+        return handle_github_webhook(stream, req, state).await;
+    }
+
     if req.method == "GET" && req.path == "/ws" {
         return handle_ws_upgrade(stream, req, state).await;
     }
@@ -356,6 +593,9 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
         Ok(ctx) => ctx,
         Err(err) => return write_error(&mut stream, auth_error_status(&err), err.to_string()).await,
     };
+    if state.registry.is_deleted(&auth.tenant_id) {
+        return write_error(&mut stream, 403, "tenant_deleted").await;
+    }
 
     if req.method == "POST" && req.path == "/v1/jobs/repair" {
         let parsed: RepairJobRequest = match serde_json::from_slice(&req.body) {
@@ -369,6 +609,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
         let job_id = state.next_job_id();
         let (dirs, quota) = match state.registry.try_acquire_job(&auth.tenant_id, &job_id) {
             Ok(v) => v,
+            Err(TenantError::Deleted) => return write_error(&mut stream, 403, "tenant_deleted").await,
             Err(TenantError::QuotaExceeded(msg)) => return write_error(&mut stream, 429, msg).await,
             Err(TenantError::InvalidTenantId(msg)) => return write_error(&mut stream, 400, msg).await,
             Err(err) => return write_error(&mut stream, 500, err.to_string()).await,
@@ -389,31 +630,15 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
         let bg_job_id = job_id.clone();
         let bg_tenant = auth.tenant_id.clone();
         tokio::spawn(async move {
-            {
-                let mut guard = bg_state.jobs.write().await;
-                if let Some(rec) = guard.get_mut(&bg_job_id) {
-                    rec.status = "running".to_string();
-                }
-            }
-            let record = execute_repair_job(&bg_job_id, &bg_tenant, &dirs, quota, &parsed).await;
-            let passed = record.status == "passed";
-            let zero_token = record
-                .cegar_receipt
-                .as_ref()
-                .is_some_and(|r| r.zero_token_rescued);
-            let budget_exhausted = record.status == "budget_exhausted";
-            let tokens = record
-                .cegar_receipt
-                .as_ref()
-                .map_or(0, |r| r.total_tokens);
-            bg_state
-                .jobs
-                .write()
-                .await
-                .insert(bg_job_id, record);
-            bg_state
-                .registry
-                .finish_job(&bg_tenant, passed, zero_token, budget_exhausted, tokens);
+            let _ = run_and_record_repair_job(
+                &bg_state,
+                &bg_job_id,
+                &bg_tenant,
+                &dirs,
+                quota,
+                &parsed,
+            )
+            .await;
         });
 
         #[derive(Serialize)]
@@ -494,6 +719,61 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
         }
         return match state.registry.usage(tenant_id) {
             Ok(usage) => write_json_response(&mut stream, 200, &usage).await,
+            Err(TenantError::Deleted) => write_error(&mut stream, 403, "tenant_deleted").await,
+            Err(err) => write_error(&mut stream, 400, err.to_string()).await,
+        };
+    }
+
+    if req.method == "GET"
+        && let Some(tenant_id) = req.path.strip_prefix("/v1/billing/")
+    {
+        if tenant_id.contains('/') || validate_tenant_id(tenant_id).is_err() {
+            return write_error(&mut stream, 400, "invalid tenant id").await;
+        }
+        if auth.tenant_id != tenant_id {
+            return write_error(&mut stream, 403, "cross-tenant billing access denied").await;
+        }
+        #[derive(Serialize)]
+        struct BillingResponse {
+            summary: BillingSummary,
+            stripe_meter_events: Vec<StripeMeterEvent>,
+        }
+        let resp = BillingResponse {
+            summary: state.billing.summarize(tenant_id),
+            stripe_meter_events: state.billing.export_stripe_meter_events(tenant_id),
+        };
+        return write_json_response(&mut stream, 200, &resp).await;
+    }
+
+    if req.method == "GET"
+        && let Some(rest) = req.path.strip_prefix("/v1/tenants/")
+        && let Some(tenant_id) = rest.strip_suffix("/export")
+    {
+        if tenant_id.contains('/') || validate_tenant_id(tenant_id).is_err() {
+            return write_error(&mut stream, 400, "invalid tenant id").await;
+        }
+        if auth.tenant_id != tenant_id {
+            return write_error(&mut stream, 403, "cross-tenant export denied").await;
+        }
+        return match export_tenant(&state, tenant_id).await {
+            Ok(bundle) => write_json_response(&mut stream, 200, &bundle).await,
+            Err(TenantError::Deleted) => write_error(&mut stream, 403, "tenant_deleted").await,
+            Err(err) => write_error(&mut stream, 400, err.to_string()).await,
+        };
+    }
+
+    if req.method == "DELETE"
+        && let Some(tenant_id) = req.path.strip_prefix("/v1/tenants/")
+    {
+        if tenant_id.contains('/') || validate_tenant_id(tenant_id).is_err() {
+            return write_error(&mut stream, 400, "invalid tenant id").await;
+        }
+        if auth.tenant_id != tenant_id {
+            return write_error(&mut stream, 403, "cross-tenant delete denied").await;
+        }
+        return match delete_tenant(&state, tenant_id).await {
+            Ok(receipt) => write_json_response(&mut stream, 200, &receipt).await,
+            Err(TenantError::Deleted) => write_error(&mut stream, 403, "tenant_deleted").await,
             Err(err) => write_error(&mut stream, 400, err.to_string()).await,
         };
     }
@@ -517,6 +797,9 @@ async fn handle_ws_upgrade(
         Ok(c) => c,
         Err(err) => return write_error(&mut stream, 401, err.to_string()).await,
     };
+    if state.registry.is_deleted(&claims.sub) {
+        return write_error(&mut stream, 403, "tenant_deleted").await;
+    }
 
     let upgrade_ok = req
         .headers
@@ -808,7 +1091,9 @@ mod tests {
         DEFAULT_EXPECTED_AUD, DEFAULT_EXPECTED_ISS, JwtClaims, generate_ed25519_keypair_pkcs8,
         sign_ed25519_jwt,
     };
+    use crate::lifecycle::{DeletionReceipt, TenantExportBundle};
     use crate::tenant::TenantUsage;
+    use crate::webhook::compute_github_hmac_sha256;
     use agd_aex::home::MemHome;
     use agd_aex::{AexBackend, AexConfig, DynHome, HomedOptions, StoreDurability};
     use agd_core::backend::ContinuumBackend;
@@ -817,11 +1102,11 @@ mod tests {
     use tempfile::TempDir;
     use tokio::net::UnixListener;
 
-    async fn http_call(
+    async fn http_call_with_headers(
         addr: SocketAddr,
         method: &str,
         path: &str,
-        auth: Option<&str>,
+        headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> (u16, Vec<u8>) {
         let mut s = TcpStream::connect(addr).await.unwrap();
@@ -830,8 +1115,8 @@ mod tests {
             "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n",
             body_bytes.len()
         );
-        if let Some(a) = auth {
-            req.push_str(&format!("Authorization: {a}\r\n"));
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
         }
         if body.is_some() {
             req.push_str("Content-Type: application/json\r\n");
@@ -857,6 +1142,21 @@ mod tests {
             .parse()
             .unwrap();
         (status, resp[end + 4..].to_vec())
+    }
+
+    async fn http_call(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        auth: Option<&str>,
+        body: Option<&[u8]>,
+    ) -> (u16, Vec<u8>) {
+        match auth {
+            Some(a) => {
+                http_call_with_headers(addr, method, path, &[("Authorization", a)], body).await
+            }
+            None => http_call_with_headers(addr, method, path, &[], body).await,
+        }
     }
 
     #[test]
@@ -1255,5 +1555,532 @@ mod tests {
             wake_ms,
             woken.open_shard_count()
         );
+    }
+
+    #[tokio::test]
+    async fn webhook_rejects_tampered_hmac_and_deduplicates_deliveries() {
+        let tmp = TempDir::new().unwrap();
+        let secret = b"whsec_test_m4_secret".to_vec();
+        let verifier = TokenVerifier::new();
+        let cfg = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: tmp.path().join("data"),
+            uds_dir: tmp.path().join("uds"),
+            github_webhook_secret: Some(secret.clone()),
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(cfg, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "installation": { "id": 101 },
+            "repository": { "full_name": "acme/ci-repo", "owner": { "login": "tenant-wh" } },
+            "check_suite": {
+                "id": 7001,
+                "head_branch": "main",
+                "head_sha": "deadbeef00112233",
+                "conclusion": "failure"
+            },
+            "tenant_id": "tenant-wh",
+            "repair_bundle": {
+                "files": { "ok.py": "x = 1\n" },
+                "oracle_cmd": "true",
+                "language": "python"
+            },
+            "sync": false
+        }))
+        .unwrap();
+
+        // Missing signature -> 401
+        let (st, _) = http_call_with_headers(
+            addr,
+            "POST",
+            "/v1/webhooks/github",
+            &[("X-GitHub-Event", "check_suite")],
+            Some(&payload),
+        )
+        .await;
+        assert_eq!(st, 401);
+
+        // Tampered HMAC -> 401
+        let valid_sig = compute_github_hmac_sha256(&secret, &payload);
+        let mut tampered_sig = valid_sig.clone();
+        tampered_sig.pop();
+        tampered_sig.push(if valid_sig.ends_with('0') { '1' } else { '0' });
+        let (st, _) = http_call_with_headers(
+            addr,
+            "POST",
+            "/v1/webhooks/github",
+            &[
+                ("X-GitHub-Event", "check_suite"),
+                ("X-Hub-Signature-256", &tampered_sig),
+            ],
+            Some(&payload),
+        )
+        .await;
+        assert_eq!(st, 401);
+
+        // First valid delivery -> 202 queued
+        let (st, b1) = http_call_with_headers(
+            addr,
+            "POST",
+            "/v1/webhooks/github",
+            &[
+                ("X-GitHub-Event", "check_suite"),
+                ("X-Hub-Signature-256", &valid_sig),
+            ],
+            Some(&payload),
+        )
+        .await;
+        assert_eq!(st, 202);
+        let j1: serde_json::Value = serde_json::from_slice(&b1).unwrap();
+        let job_id_1 = j1["job_id"].as_str().unwrap().to_string();
+
+        // Identical duplicate delivery -> 200 duplicate with same job_id
+        let (st, b2) = http_call_with_headers(
+            addr,
+            "POST",
+            "/v1/webhooks/github",
+            &[
+                ("X-GitHub-Event", "check_suite"),
+                ("X-Hub-Signature-256", &valid_sig),
+            ],
+            Some(&payload),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let j2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
+        assert_eq!(j2["status"], "duplicate");
+        assert_eq!(j2["job_id"], job_id_1);
+
+        // Non-failure conclusion is ignored (200)
+        let success_payload = serde_json::to_vec(&serde_json::json!({
+            "installation": { "id": 101 },
+            "repository": { "full_name": "acme/ci-repo" },
+            "workflow_run": {
+                "id": 7002,
+                "workflow_id": 7002,
+                "head_branch": "main",
+                "head_sha": "cafe000011112222",
+                "conclusion": "success"
+            },
+            "tenant_id": "tenant-wh"
+        }))
+        .unwrap();
+        let success_sig = compute_github_hmac_sha256(&secret, &success_payload);
+        let (st, b3) = http_call_with_headers(
+            addr,
+            "POST",
+            "/v1/webhooks/github",
+            &[
+                ("X-GitHub-Event", "workflow_run"),
+                ("X-Hub-Signature-256", &success_sig),
+            ],
+            Some(&success_payload),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let j3: serde_json::Value = serde_json::from_slice(&b3).unwrap();
+        assert_eq!(j3["status"], "ignored");
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn webhook_staging_e2e_repairs_failing_ci_and_produces_pr_comment_and_billing() {
+        let tmp = TempDir::new().unwrap();
+        let secret = b"whsec_staging_secret".to_vec();
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-staging", "tenant-staging");
+
+        let cfg = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: tmp.path().join("data"),
+            uds_dir: tmp.path().join("uds"),
+            github_webhook_secret: Some(secret.clone()),
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(cfg, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "installation": { "id": 505 },
+            "repository": { "full_name": "acme/python-ci", "owner": { "login": "acme" } },
+            "workflow_run": {
+                "id": 9901,
+                "workflow_id": 44,
+                "head_branch": "main",
+                "head_sha": "abc12345fedcba9876",
+                "conclusion": "failure"
+            },
+            "tenant_id": "tenant-staging",
+            "sync": true,
+            "repair_bundle": {
+                "files": {
+                    "calc.py": "def area(r):\n    return math.pi * r * r\n",
+                    "test_calc.py": "from calc import area\n\ndef test_area():\n    assert round(area(1), 2) == 3.14\n"
+                },
+                "oracle_cmd": "pytest -q",
+                "language": "python"
+            }
+        }))
+        .unwrap();
+        let sig = compute_github_hmac_sha256(&secret, &payload);
+
+        let (st, resp_bytes) = http_call_with_headers(
+            addr,
+            "POST",
+            "/v1/webhooks/github",
+            &[
+                ("X-GitHub-Event", "workflow_run"),
+                ("X-Hub-Signature-256", &sig),
+            ],
+            Some(&payload),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let resp: serde_json::Value = serde_json::from_slice(&resp_bytes).unwrap();
+        assert_eq!(resp["status"], "passed");
+
+        let job: JobRecord = serde_json::from_value(resp["job"].clone()).unwrap();
+        let receipt = job.cegar_receipt.as_ref().unwrap();
+        assert!(receipt.passed);
+        assert!(receipt.verify_hash());
+        assert!(receipt.zero_token_rescued);
+
+        let proposal: PrProposal =
+            serde_json::from_value(resp["pr_proposal"].clone()).unwrap();
+        assert_eq!(proposal.branch, "g0verm3nt/fix-abc12345");
+        assert_eq!(proposal.receipt_hash, receipt.receipt_hash);
+        assert!(proposal.comment_markdown.contains(&receipt.receipt_hash));
+        assert!(proposal.comment_markdown.contains("zero_token"));
+
+        // Verify billing summary + stripe meter events via GET /v1/billing/:tenant_id
+        let (st, bill_bytes) = http_call(
+            addr,
+            "GET",
+            "/v1/billing/tenant-staging",
+            Some("Bearer key-staging"),
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let bill: serde_json::Value = serde_json::from_slice(&bill_bytes).unwrap();
+        assert_eq!(bill["summary"]["verified_green_fixes"], 1);
+        assert_eq!(bill["summary"]["zero_token_fixes"], 1);
+        assert_eq!(bill["stripe_meter_events"].as_array().unwrap().len(), 1);
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tenant_export_and_cryptographic_delete_removes_artifacts_and_blocks_tokens() {
+        let tmp = TempDir::new().unwrap();
+        let (pkcs8, pubkey) = generate_ed25519_keypair_pkcs8().unwrap();
+        let mut verifier = TokenVerifier::new().with_pinned_key("k1", pubkey).unwrap();
+        verifier.add_api_key("key-t5", "tenant-t5");
+
+        let data_dir = tmp.path().join("data");
+        let cfg = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.clone(),
+            uds_dir: tmp.path().join("uds"),
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(cfg, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        // Run a passing repair job for tenant-t5
+        let job_req = serde_json::to_vec(&serde_json::json!({
+            "files": {
+                "calc.py": "def area(r):\n    return math.pi * r * r\n",
+                "test_calc.py": "from calc import area\n\ndef test_area():\n    assert round(area(1), 2) == 3.14\n"
+            },
+            "oracle_cmd": "pytest -q",
+            "language": "python"
+        }))
+        .unwrap();
+        let (st, qb) = http_call(
+            addr,
+            "POST",
+            "/v1/jobs/repair",
+            Some("Bearer key-t5"),
+            Some(&job_req),
+        )
+        .await;
+        assert_eq!(st, 202);
+        let qv: serde_json::Value = serde_json::from_slice(&qb).unwrap();
+        let job_id = qv["job_id"].as_str().unwrap().to_string();
+
+        for _ in 0..100 {
+            let (st, jb) = http_call(
+                addr,
+                "GET",
+                &format!("/v1/jobs/{job_id}"),
+                Some("Bearer key-t5"),
+                None,
+            )
+            .await;
+            assert_eq!(st, 200);
+            let rec: JobRecord = serde_json::from_slice(&jb).unwrap();
+            if rec.status != "queued" && rec.status != "running" {
+                assert_eq!(rec.status, "passed");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        // Seed an aeXistence artifact under tenant-t5/aexistence/
+        let aex_file = data_dir
+            .join("tenants")
+            .join("tenant-t5")
+            .join("aexistence")
+            .join("history.aex");
+        std::fs::write(&aex_file, b"sensitive-tenant-t5-memory-payload").unwrap();
+
+        // Export bundle
+        let (st, exp_bytes) = http_call(
+            addr,
+            "GET",
+            "/v1/tenants/tenant-t5/export",
+            Some("Bearer key-t5"),
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let bundle: TenantExportBundle = serde_json::from_slice(&exp_bytes).unwrap();
+        assert_eq!(bundle.tenant_id, "tenant-t5");
+        assert_eq!(bundle.jobs.len(), 1);
+        assert_eq!(bundle.billing.verified_green_fixes, 1);
+        assert!(bundle.aexistence_files.iter().any(|f| f.contains("history.aex")));
+
+        // Delete tenant (cryptographic shred + purge)
+        let (st, del_bytes) = http_call(
+            addr,
+            "DELETE",
+            "/v1/tenants/tenant-t5",
+            Some("Bearer key-t5"),
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let receipt: DeletionReceipt = serde_json::from_slice(&del_bytes).unwrap();
+        assert_eq!(receipt.tenant_id, "tenant-t5");
+        assert!(receipt.files_shredded >= 2);
+        assert!(receipt.bytes_zeroed > 0);
+        assert_eq!(receipt.jobs_purged, 1);
+        assert!(!data_dir.join("tenants").join("tenant-t5").exists());
+
+        // Subsequent API-key requests -> 403 {"error":"tenant_deleted"}
+        let (st, err_bytes) = http_call(
+            addr,
+            "GET",
+            "/v1/usage/tenant-t5",
+            Some("Bearer key-t5"),
+            None,
+        )
+        .await;
+        assert_eq!(st, 403);
+        let ev: serde_json::Value = serde_json::from_slice(&err_bytes).unwrap();
+        assert_eq!(ev["error"], "tenant_deleted");
+
+        // Subsequent Ed25519 JWT requests -> 403 {"error":"tenant_deleted"}
+        let now = now_unix_secs();
+        let jwt = sign_ed25519_jwt(
+            &pkcs8,
+            "k1",
+            &JwtClaims {
+                iss: DEFAULT_EXPECTED_ISS.to_string(),
+                aud: DEFAULT_EXPECTED_AUD.to_string(),
+                sub: "tenant-t5".to_string(),
+                uid: Some("u-t5".to_string()),
+                did: Some("d-t5".to_string()),
+                iat: now,
+                exp: now + 300,
+                jti: Some("jti-t5".to_string()),
+            },
+        )
+        .unwrap();
+        let (st, err_jwt_bytes) = http_call(
+            addr,
+            "GET",
+            "/v1/billing/tenant-t5",
+            Some(&format!("Bearer {jwt}")),
+            None,
+        )
+        .await;
+        assert_eq!(st, 403);
+        let ev_jwt: serde_json::Value = serde_json::from_slice(&err_jwt_bytes).unwrap();
+        assert_eq!(ev_jwt["error"], "tenant_deleted");
+
+        // WebSocket upgrade for deleted tenant -> 403 {"error":"tenant_deleted"}
+        let (st, ws_err) = http_call(
+            addr,
+            "GET",
+            "/ws",
+            Some(&format!("Bearer {jwt}")),
+            None,
+        )
+        .await;
+        assert_eq!(st, 403);
+        let ev_ws: serde_json::Value = serde_json::from_slice(&ws_err).unwrap();
+        assert_eq!(ev_ws["error"], "tenant_deleted");
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn multi_tenant_burst_load_test() {
+        let tmp = TempDir::new().unwrap();
+        let mut verifier = TokenVerifier::new();
+        let tenants = ["burst-t0", "burst-t1", "burst-t2", "burst-t3"];
+        for t in &tenants {
+            verifier.add_api_key(&format!("key-{t}"), *t);
+        }
+
+        let cfg = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: tmp.path().join("data"),
+            uds_dir: tmp.path().join("uds"),
+            default_quota: TenantQuota {
+                max_concurrent_jobs: 4,
+                max_daily_jobs: 50,
+                max_job_tokens: 100_000,
+                max_job_wall_ms: 30_000,
+            },
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(cfg, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        // 4 tenants x 3 concurrent sandboxed repair jobs = 12 jobs
+        let mut tasks = Vec::new();
+        for (ti, tenant_id) in tenants.iter().enumerate() {
+            for ji in 0..3usize {
+                let t_name = (*tenant_id).to_string();
+                let auth = format!("Bearer key-{t_name}");
+                let mod_name = format!("calc_{ti}_{ji}");
+                let test_name = format!("test_{ti}_{ji}");
+                let payload = serde_json::to_vec(&serde_json::json!({
+                    "files": {
+                        format!("{mod_name}.py"): "def area(r):\n    return math.pi * r * r\n",
+                        format!("{test_name}.py"): format!("from {mod_name} import area\n\ndef test_area():\n    assert round(area(1), 2) == 3.14\n")
+                    },
+                    "oracle_cmd": format!("pytest -q {test_name}.py"),
+                    "language": "python"
+                }))
+                .unwrap();
+
+                tasks.push(tokio::spawn(async move {
+                    let started = Instant::now();
+                    let (st, qb) = http_call(
+                        addr,
+                        "POST",
+                        "/v1/jobs/repair",
+                        Some(&auth),
+                        Some(&payload),
+                    )
+                    .await;
+                    assert_eq!(st, 202, "submit failed for {t_name}/{ji}");
+                    let qv: serde_json::Value = serde_json::from_slice(&qb).unwrap();
+                    let job_id = qv["job_id"].as_str().unwrap().to_string();
+
+                    let mut final_rec: Option<JobRecord> = None;
+                    for _ in 0..600 {
+                        let (st, jb) = http_call(
+                            addr,
+                            "GET",
+                            &format!("/v1/jobs/{job_id}"),
+                            Some(&auth),
+                            None,
+                        )
+                        .await;
+                        assert_eq!(st, 200);
+                        let rec: JobRecord = serde_json::from_slice(&jb).unwrap();
+                        if rec.status != "queued" && rec.status != "running" {
+                            final_rec = Some(rec);
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    let rec = final_rec.expect("burst repair job timed out");
+                    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    (t_name, mod_name, rec, elapsed_ms)
+                }));
+            }
+        }
+
+        let mut latencies_ms = Vec::with_capacity(12);
+        let mut receipts_by_tenant: BTreeMap<String, Vec<agd_runtime::cegar::CegarReceipt>> =
+            BTreeMap::new();
+        let mut sample_jobs: Vec<(String, String)> = Vec::new();
+
+        for task in tasks {
+            let (tenant_id, mod_name, rec, ms) = task.await.unwrap();
+            assert_eq!(rec.status, "passed", "job failed: {:?}", rec.error);
+            assert_eq!(rec.tenant_id, tenant_id);
+            assert!(rec.patched_files.contains_key(&format!("{mod_name}.py")));
+            assert_eq!(rec.patched_files.len(), 2);
+            let receipt = rec.cegar_receipt.unwrap();
+            assert!(receipt.verify_hash());
+            receipts_by_tenant
+                .entry(tenant_id.clone())
+                .or_default()
+                .push(receipt);
+            sample_jobs.push((tenant_id, rec.job_id));
+            latencies_ms.push(ms);
+        }
+        assert_eq!(latencies_ms.len(), 12);
+
+        // Zero cross-tenant leakage & exact billing reconciliation per tenant
+        for (idx, t) in tenants.iter().enumerate() {
+            let other = tenants[(idx + 1) % tenants.len()];
+            let other_job = &sample_jobs
+                .iter()
+                .find(|(owner, _)| owner == other)
+                .unwrap()
+                .1;
+            let (st, _) = http_call(
+                addr,
+                "GET",
+                &format!("/v1/jobs/{other_job}"),
+                Some(&format!("Bearer key-{t}")),
+                None,
+            )
+            .await;
+            assert_eq!(st, 403);
+
+            let receipts = &receipts_by_tenant[*t];
+            assert_eq!(receipts.len(), 3);
+            handle
+                .state
+                .billing
+                .reconcile_against_receipts(t, receipts)
+                .unwrap();
+
+            let (st, bill_bytes) = http_call(
+                addr,
+                "GET",
+                &format!("/v1/billing/{t}"),
+                Some(&format!("Bearer key-{t}")),
+                None,
+            )
+            .await;
+            assert_eq!(st, 200);
+            let bill: serde_json::Value = serde_json::from_slice(&bill_bytes).unwrap();
+            assert_eq!(bill["summary"]["verified_green_fixes"], 3);
+            assert_eq!(bill["stripe_meter_events"].as_array().unwrap().len(), 3);
+        }
+
+        latencies_ms.sort_by(|a, b| a.total_cmp(b));
+        let p50 = latencies_ms[latencies_ms.len() / 2];
+        let p95_idx = ((latencies_ms.len() as f64) * 0.95).ceil() as usize - 1;
+        let p95 = latencies_ms[p95_idx.min(latencies_ms.len() - 1)];
+        let max = *latencies_ms.last().unwrap();
+        println!(
+            "[MULTI_TENANT_BURST] jobs=12 tenants=4 passed=12 p50_ms={p50:.2} p95_ms={p95:.2} max_ms={max:.2}"
+        );
+
+        handle.shutdown().await;
     }
 }

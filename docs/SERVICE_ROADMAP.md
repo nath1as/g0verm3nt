@@ -1,6 +1,6 @@
 # g0verm3nt Hosted Service Roadmap
 
-*Date: 2026-12-26. Status: Active execution roadmap (Milestones 1, 2 & 3 complete; Milestone 4 next).*
+*Date: 2026-12-26. Status: Active execution roadmap — **Milestones 1–4 COMPLETE** (all specs implemented, verified, and pushed).*
 *Scope: Product, architecture, engineering milestones, and verification gates. Licensing and open-sourcing are intentionally out of scope for this document.*
 
 ## 1. Executive Summary
@@ -44,7 +44,7 @@
 | **M1 — Production CEGAR Hardening & Budget Circuit-Breakers** | [SERVICE-M1-CEGAR-HARDENING.md](specs/SERVICE-M1-CEGAR-HARDENING.md) | Eliminate runaway truncation loops and enforce hard per-job cost/time caps with signed receipts. | — | **DONE (2026-12-26):** `StopReason::MaxTokens` propagated; `CegarBudget` + BLAKE3 `CegarReceipt` wired; live Qwen4 18-task bench **`18/18` (`100%`)**, `3,922 tok` (`27.0%` savings), `142.7 s` (`3.27x`), `escalate_mini_json_lookup` fixed via 1 truncation escalation. |
 | **M2 — Multi-Language Code Scope & 0-Token Repair (TS + Python)** | [SERVICE-M2-POLYGLOT-SCOPE.md](specs/SERVICE-M2-POLYGLOT-SCOPE.md) | Expand addressable market beyond Rust to TypeScript/JS and Python repositories. | M1 | **DONE (2026-12-26):** `code_scope_polyglot.rs` (`15/15` `code_scope` tests); `OracleKind` compactors + fault slice (`16/16` `cegar` tests); transactional TS (`tsc 6.0.3`) & Python (`pytest 9.2.0`) 0-token repairers wired into live worker rescue (`4/4` `polyglot_repair` tests); workspace check green. |
 | **M3 — Multi-Tenant Hosted Gateway & Sandboxed Job Runner** | [SERVICE-M3-HOSTED-GATEWAY.md](specs/SERVICE-M3-HOSTED-GATEWAY.md) | Ship `agd-gateway` fronting isolated per-tenant `agathodaemond` daemons and headless repair/policy APIs. | M1, M2 | **DONE (2026-12-26):** `crates/agd-gateway` (Ed25519 JWT + BLAKE3 API key auth, `T4` SSRF guard, tenant quotas, `bwrap_net_disabled` repair runner, HTTP + WSS-to-UDS relay, `14/14` tests, 0 clippy warnings, `--offline`); `T2` `MemHome` footprint measured (`+6.3 MB` RSS, `+18` FDs, `0.798 ms` wake). |
-| **M4 — CI Green-Keeper Webhook & Usage Metering** | [SERVICE-M4-CI-GREENKEEPER-BILLING.md](specs/SERVICE-M4-CI-GREENKEEPER-BILLING.md) | Automate end-to-end CI failure → verified PR loop and meter billable value units. | M3 | GitHub `check_suite`/`workflow_run` webhook receiver producing verified green PRs with signed `CegarReceipt` comments; durable usage ledger (`verified_green_fixes`, `zero_token_fixes`, `llm_tokens_used`, `estimated_usd_saved`, `truncation_escapes`); tenant export/delete (T5); private-beta load test. |
+| **M4 — CI Green-Keeper Webhook & Usage Metering** | [SERVICE-M4-CI-GREENKEEPER-BILLING.md](specs/SERVICE-M4-CI-GREENKEEPER-BILLING.md) | Automate end-to-end CI failure → verified PR loop and meter billable value units. | M3 | **DONE (2026-12-26):** HMAC-SHA256 GitHub webhook (`check_suite`/`workflow_run`, dedup, PR comment w/ BLAKE3 receipt), idempotent JSONL + Stripe Meter Event ledger, `T5` export & zero-overwrite deletion (`403 tenant_deleted`), `22/22` `agd-gateway` tests (0 clippy warnings); 4-tenant × 3-job burst `12/12` passed (`p50=941.07 ms`, `p95=1,030.26 ms`). |
 
 ## 5. Architecture Overview
 
@@ -84,3 +84,4 @@ Added [code_jepa.rs](../../aessence/crates/aessence-gpu/src/code_jepa.rs) (pure 
 - **I-JEPA EMA target encoder (`2301.08243`):** stop-grad slow target encoder updated via EMA (`tau * target + (1 - tau) * online`).
 - **V-JEPA Violation-of-Expectation (`2502.11831`):** latent transition surprise `mean_possible = 0.0030` vs `mean_impossible = 0.8548` (**`282.02x` separation**).
 - **V-JEPA 2-AC action-conditioned planner (`2506.09985`):** ranked the true green-reaching repair action **`#1`** across all 3 unseen test states (`compile_error -> ZeroTokenCompile`, `guard_failure -> GuardMutation`, `truncation -> TruncationEscalate`).
+- **Live `agd-runtime` wiring (`crates/agd-runtime/src/jepa_planner.rs` + `orchestration_tools.rs`):** pure-Rust CPU + `serde` world model (`pretrained_default()` debug cold-start `78.97 ms`, `3/3` `jepa_planner` tests, `16/16` `cegar` tests, 0 warnings) wired into the worktree CEGAR gate for action ranking, VoE surprise branching (`> 0.5` → `branch_temp`), online updates, and `"jepa_trace"` telemetry.

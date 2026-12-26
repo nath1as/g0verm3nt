@@ -1,6 +1,6 @@
 //! Tenant ID sanitization, canonical directory containment, quotas, usage counters, and strict ownership.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -23,6 +23,8 @@ pub enum TenantError {
     JobNotFound,
     #[error("cross-tenant access forbidden")]
     Forbidden,
+    #[error("tenant deleted")]
+    Deleted,
 }
 
 /// Allows only `[a-zA-Z0-9_-]{1,64}` (rejects `..`, `/`, `\`, NUL, empty, whitespace).
@@ -149,30 +151,54 @@ impl TenantState {
 
 #[derive(Debug)]
 struct RegistryInner {
-    base_dir: PathBuf,
     default_quota: TenantQuota,
     tenant_quotas: BTreeMap<String, TenantQuota>,
     tenants: BTreeMap<String, TenantState>,
     job_owners: BTreeMap<String, String>,
+    deleted_tenants: HashSet<String>,
 }
 
 /// Thread-safe multi-tenant registry enforcing directory isolation, quotas, and job ownership.
 #[derive(Debug)]
 pub struct TenantRegistry {
+    base_dir: PathBuf,
     inner: Mutex<RegistryInner>,
 }
 
 impl TenantRegistry {
     pub fn new(base_dir: impl Into<PathBuf>, default_quota: TenantQuota) -> Self {
         Self {
+            base_dir: base_dir.into(),
             inner: Mutex::new(RegistryInner {
-                base_dir: base_dir.into(),
                 default_quota,
                 tenant_quotas: BTreeMap::new(),
                 tenants: BTreeMap::new(),
                 job_owners: BTreeMap::new(),
+                deleted_tenants: HashSet::new(),
             }),
         }
+    }
+
+    pub fn base_dir(&self) -> &Path {
+        &self.base_dir
+    }
+
+    pub fn mark_deleted(&self, tenant_id: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.deleted_tenants.insert(tenant_id.to_string());
+        inner.tenants.remove(tenant_id);
+        inner.tenant_quotas.remove(tenant_id);
+    }
+
+    pub fn is_deleted(&self, tenant_id: &str) -> bool {
+        self.inner.lock().unwrap().deleted_tenants.contains(tenant_id)
+    }
+
+    pub fn purge_tenant_jobs(&self, tenant_id: &str) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let before = inner.job_owners.len();
+        inner.job_owners.retain(|_, owner| owner != tenant_id);
+        before.saturating_sub(inner.job_owners.len())
     }
 
     pub fn set_tenant_quota(&self, tenant_id: &str, quota: TenantQuota) -> Result<(), TenantError> {
@@ -193,11 +219,10 @@ impl TenantRegistry {
     }
 
     pub fn ensure_tenant_dirs(&self, tenant_id: &str) -> Result<TenantDirs, TenantError> {
-        let base_dir = {
-            let inner = self.inner.lock().unwrap();
-            inner.base_dir.clone()
-        };
-        TenantDirs::ensure(&base_dir, tenant_id)
+        if self.is_deleted(tenant_id) {
+            return Err(TenantError::Deleted);
+        }
+        TenantDirs::ensure(&self.base_dir, tenant_id)
     }
 
     pub fn try_acquire_job(
@@ -210,6 +235,9 @@ impl TenantRegistry {
         let day = current_utc_day();
 
         let mut inner = self.inner.lock().unwrap();
+        if inner.deleted_tenants.contains(tenant_id) {
+            return Err(TenantError::Deleted);
+        }
         let quota = inner
             .tenant_quotas
             .get(tenant_id)
@@ -282,6 +310,9 @@ impl TenantRegistry {
         validate_tenant_id(tenant_id)?;
         let day = current_utc_day();
         let mut inner = self.inner.lock().unwrap();
+        if inner.deleted_tenants.contains(tenant_id) {
+            return Err(TenantError::Deleted);
+        }
         let quota = inner
             .tenant_quotas
             .get(tenant_id)
