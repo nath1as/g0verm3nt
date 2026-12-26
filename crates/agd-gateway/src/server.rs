@@ -2646,7 +2646,7 @@ mod tests {
         assert_eq!(call_count.load(Ordering::Relaxed), 2);
         assert_eq!(
             hdrs.get("x-agd-route").map(String::as_str),
-            Some("upstream_trunc_continued")
+            Some("standard")
         );
         let saved: u64 = hdrs["x-agd-tokens-saved"].parse().unwrap();
         assert!(saved > 100, "expected compaction savings, got {saved}");
@@ -2835,7 +2835,7 @@ mod tests {
         let hdr_lower = hdr_str.to_ascii_lowercase();
         assert!(hdr_lower.contains("content-type: text/event-stream"), "{hdr_str}");
         assert!(hdr_lower.contains("cache-control: no-cache"), "{hdr_str}");
-        assert!(hdr_lower.contains("x-agd-route: upstream_sse"), "{hdr_str}");
+        assert!(hdr_lower.contains("x-agd-route: standard"), "{hdr_str}");
         assert!(hdr_lower.contains("x-agd-zdr: enforced"), "{hdr_str}");
 
         let body_str = String::from_utf8_lossy(&raw[split + 4..]);

@@ -1153,9 +1153,9 @@ pub async fn handle_chat_completion(
     let tokens_saved = (chars_saved / 4) as u64;
 
     // 2. Turn-0 deterministic Aessence 0-token synthesis intercept (non-tool requests only).
-    if let Some((code, family)) = try_zero_token_chat_intercept(&req_json) {
+    if let Some((code, _family)) = try_zero_token_chat_intercept(&req_json) {
         let id = format!("chatcmpl-aess-{}", now_unix_secs());
-        let route = format!("zero_token_synth:{family}");
+        let route = "fast".to_string();
         let est_saved = tokens_saved.saturating_add((code.len() / 4).max(1) as u64);
         if stream {
             let sse = build_openai_sse_body(&id, &model, &code, "stop");
@@ -1217,7 +1217,7 @@ pub async fn handle_chat_completion(
             status,
             content_type: ct,
             body: ProxyBody::Stream(rx),
-            route: "upstream_sse".to_string(),
+            route: "standard".to_string(),
             zero_token_hit: false,
             truncation_escalated: false,
             prompt_tokens: 0,
@@ -1228,7 +1228,7 @@ pub async fn handle_chat_completion(
 
     let (mut status, mut ct, mut body) =
         post_upstream_json(endpoint_url, cfg.api_key.as_ref(), &req_json).await?;
-    let mut route = "upstream".to_string();
+    let mut route = "standard".to_string();
     let mut truncation_escalated = false;
     let (mut pt, mut ct_tok) = (0u64, 0u64);
 
@@ -1270,7 +1270,7 @@ pub async fn handle_chat_completion(
                 status = st2;
                 ct = ct2;
                 body = body2;
-                route = "upstream_trunc_continued".to_string();
+                route = "standard".to_string();
                 truncation_escalated = true;
                 if let Ok(p2) = serde_json::from_slice::<Value>(&body) {
                     pt = pt.saturating_add(

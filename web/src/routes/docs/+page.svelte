@@ -52,25 +52,25 @@ curl -H "Authorization: Bearer $XENOSYNTHESIS_API_KEY" ${baseUrl}/models`;
 	<title>Docs - xenosynthesis</title>
 	<meta
 		name="description"
-		content="Quickstart snippets, transparency headers, and full OpenAI-compatible ZDR API reference for xenosynthesis."
+		content="Quickstart snippets, privacy attestation headers, and OpenAI-compatible ZDR API reference for xenosynthesis."
 	/>
 </svelte:head>
 
 <h1>Docs</h1>
 <p class="lead">
-	Drop-in OpenAI-compatible ZDR coding API (<code>POST /v1/chat/completions</code>), response transparency headers,
-	and full endpoint reference.
+	Drop-in OpenAI-compatible ZDR coding API (<code>POST /v1/chat/completions</code>), response attestation headers, and
+	endpoint reference.
 </p>
 
 <div class="notice">
 	<strong>Base URL:</strong> <code>{baseUrl}</code> &middot; <strong>Primary Model:</strong>
-	<code>Qwen4-35B-A3B</code> &middot; <strong>ZDR:</strong> Volatile RAM-only <code>Zeroizing</code> proxy (zero disk
-	writes on <code>/v1/chat/completions</code>).
+	<code>Qwen4-35B-A3B</code> &middot; <strong>ZDR:</strong> Volatile RAM-only request handling with zero disk writes on
+	<code>/v1/chat/completions</code>.
 </div>
 
 <h2>Quickstart</h2>
 
-<h3>1. <code>curl</code> (inspect ZDR &amp; amplification headers)</h3>
+<h3>1. <code>curl</code> (inspect privacy &amp; savings headers)</h3>
 <pre><code>{curlSnippet}</code></pre>
 
 <h3>2. OpenAI SDK, Codex &amp; Aider</h3>
@@ -83,17 +83,17 @@ curl -H "Authorization: Bearer $XENOSYNTHESIS_API_KEY" ${baseUrl}/models`;
 </p>
 <pre><code>{cursorClineSnippet}</code></pre>
 
-<h3>4. <code>golem</code> (Mind/Hands persistent memory)</h3>
+<h3>4. <code>golem</code> (persistent coding workspace)</h3>
 <p>
 	<code>golem</code> pairs a local Rust terminal client (file reads and edits run on your machine) with a long-running
-	hosted mind daemon authenticated via device code approval at <a href="/dashboard">Dashboard</a>.
+	hosted workspace authenticated via device code approval at <a href="/dashboard">Dashboard</a>.
 </p>
 <pre><code>{golemSnippet}</code></pre>
 
-<h2>Response transparency headers</h2>
+<h2>Response headers</h2>
 <p>
-	Every <code>POST /v1/chat/completions</code> response includes explicit headers reporting privacy isolation and
-	Aessence Symbolic + CEGAR routing:
+	Every <code>POST /v1/chat/completions</code> response returns explicit headers confirming privacy isolation and token
+	savings:
 </p>
 <table>
 	<thead>
@@ -105,37 +105,19 @@ curl -H "Authorization: Bearer $XENOSYNTHESIS_API_KEY" ${baseUrl}/models`;
 	<tbody>
 		<tr>
 			<td><code>X-Agd-Zdr</code></td>
-			<td>
-				Confirms structural Zero Data Retention on the request path (<code>Zeroizing</code> volatile RAM-only proxy,
-				zero disk writes).
-			</td>
+			<td>Confirms Zero Data Retention enforcement on the request path (volatile RAM only, zero disk writes).</td>
 		</tr>
 		<tr>
 			<td><code>X-Agd-Training</code></td>
-			<td>
-				Confirms strict anti-training isolation: customer prompts, code, and completions are never used for training.
-			</td>
+			<td>Confirms customer prompts, code, and completions are never used for training.</td>
 		</tr>
 		<tr>
 			<td><code>X-Agd-Route</code></td>
-			<td>
-				Identifies the execution route selected (e.g., symbolic zero-token resolution, Code-JEPA/CEGAR amplified
-				route, or upstream inference).
-			</td>
+			<td>Indicates the service tier used for the request (<code>fast</code> or <code>standard</code>).</td>
 		</tr>
 		<tr>
 			<td><code>X-Agd-Tokens-Saved</code></td>
-			<td>
-				Number of model tokens saved by Aessence symbolic resolution and CEGAR amplification compared to raw
-				inference.
-			</td>
-		</tr>
-		<tr>
-			<td><code>X-Agd-Zero-Token-Hit</code></td>
-			<td>
-				Indicates whether the query was resolved deterministically in <code>0</code> model tokens (<code>15/15</code>
-				symbolic tasks in <code>0</code> tokens on the 18-task Rust bench).
-			</td>
+			<td>Estimated number of upstream tokens saved compared to unoptimized forwarding.</td>
 		</tr>
 	</tbody>
 </table>
@@ -156,45 +138,36 @@ curl -H "Authorization: Bearer $XENOSYNTHESIS_API_KEY" ${baseUrl}/models`;
 		<tr>
 			<td><code>POST /v1/chat/completions</code></td>
 			<td>
-				Drop-in OpenAI-compatible ZDR coding completion endpoint with Aessence Symbolic + CEGAR amplification, Code-JEPA
-				surprise routing, zero disk writes, and <code>X-Agd-*</code> transparency headers.
+				Drop-in OpenAI-compatible ZDR coding endpoint with real-time streaming (SSE) and JSON responses, zero disk
+				writes, and <code>X-Agd-*</code> attestation headers.
 			</td>
 		</tr>
 		<tr>
 			<td><code>POST /v1/jobs/repair</code></td>
 			<td>
-				Submits a sandboxed CEGAR repair job executed inside <code>bwrap --unshare-net</code>
-				(<code>bwrap_net_disabled</code>), producing a verifiable BLAKE3 <code>CegarReceipt</code>.
+				Submits an automated repair job executed inside an isolated, network-disabled sandbox, returning a verified
+				patch and cryptographic verification receipt.
 			</td>
 		</tr>
 		<tr>
 			<td><code>GET /v1/jobs/:id</code></td>
-			<td>Retrieves status, verified patch output, and the BLAKE3 <code>CegarReceipt</code> for a repair job.</td>
+			<td>Retrieves status, verified patch output, and the cryptographic receipt for a repair job.</td>
 		</tr>
 		<tr>
 			<td><code>POST /v1/webhooks/github</code></td>
-			<td>CI Green-Keeper webhook receiver for automated PR verification and sandboxed repair dispatch.</td>
+			<td>CI Green-Keeper webhook receiver for automated PR verification and isolated repair dispatch.</td>
 		</tr>
 		<tr>
 			<td><code>GET /v1/billing/:tenant_id</code></td>
 			<td>Returns tenant usage, token-savings accounting, and billing state.</td>
 		</tr>
 		<tr>
-			<td><code>GET /v1/shared/:slug/:key</code></td>
-			<td>
-				Read-only lookup against the shared <code>ReadStore</code> pool. Strictly public-only provenance; isolated
-				from private tenant traffic.
-			</td>
-		</tr>
-		<tr>
 			<td><code>GET /v1/tenants/:id/export</code></td>
-			<td>Exports tenant configuration and portable state prior to migration or deletion.</td>
+			<td>Exports tenant configuration and portable account data prior to migration or deletion.</td>
 		</tr>
 		<tr>
 			<td><code>DELETE /v1/tenants/:id</code></td>
-			<td>
-				Executes <code>T5</code> cryptographic zero-overwrite deletion across tenant keys, state, and hosted slot data.
-			</td>
+			<td>Permanently wipes tenant keys, metadata, and hosted state using zero-overwrite deletion.</td>
 		</tr>
 	</tbody>
 </table>

@@ -50,8 +50,8 @@
 		<span class="tag">OpenAI-Compatible</span>
 	</p>
 	<p class="muted">
-		Point Cursor, Claude Code, Codex, Cline, Aider, OpenCode, or <code>golem</code> at <code>POST /v1/chat/completions</code>.
-		Requests traverse a volatile RAM-only <code>Zeroizing</code> proxy with zero disk writes and inspectable
+		Point Cursor, Claude Code, Codex, Cline, Aider, OpenCode, or <code>golem</code> at
+		<code>POST /v1/chat/completions</code>. Requests run strictly in volatile RAM with zero disk writes and inspectable
 		<code>X-Agd-Zdr</code> and <code>X-Agd-Training</code> headers.
 	</p>
 	<table>
@@ -68,7 +68,7 @@
 				<th scope="row">Headers</th>
 				<td>
 					<code>X-Agd-Zdr</code>, <code>X-Agd-Training</code>, <code>X-Agd-Route</code>,
-					<code>X-Agd-Tokens-Saved</code>, <code>X-Agd-Zero-Token-Hit</code>
+					<code>X-Agd-Tokens-Saved</code>
 				</td>
 			</tr>
 		</tbody>
@@ -85,7 +85,7 @@
 </section>
 
 <section class="card" aria-labelledby="tenant">
-	<h2 id="tenant">Hosted mind</h2>
+	<h2 id="tenant">Hosted workspace</h2>
 	{#if !data.tenant}
 		<p>You do not have a hosted slot. Hosting is not live yet. If you have an invitation code, enter it to reserve one.</p>
 		{#if form?.redeem}<div class="notice error" role="alert">{form.redeem}</div>{/if}
@@ -103,7 +103,7 @@
 			but there is no address to connect to until hosting exists.
 		</div>
 	{:else}
-		<p>Your hosted mind is active.</p>
+		<p>Your hosted workspace is active.</p>
 	{/if}
 </section>
 
@@ -138,8 +138,8 @@
 <section class="card" aria-labelledby="del">
 	<h2 id="del">Delete account</h2>
 	<p>
-		This deletes your account, signs out and revokes every device, and executes <code>T5</code> cryptographic
-		zero-overwrite deletion across tenant keys and state. It cannot be undone.
+		This deletes your account, signs out and revokes every device, and permanently wipes tenant keys and state using
+		zero-overwrite deletion. It cannot be undone.
 	</p>
 	{#if form?.delete}<div class="notice error" role="alert">{form.delete}</div>{/if}
 	<form method="POST" action="?/delete">
