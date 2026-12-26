@@ -16,7 +16,10 @@ use aessence::promises::lambda::seq_synth::{
     discover_interval_merge_fn, discover_param_seq_scalar_fn, discover_param_seq_vec_fn,
     discover_seq_filter_fn, discover_seq_fold_fn, discover_seq_group_fn,
 };
-use aessence::promises::lambda::str_synth::{discover_str_parse_int_fn, discover_str_transform_fn};
+use aessence::promises::lambda::str_synth::{
+    discover_str_parse_int_fn, discover_str_pred_fn, discover_str_split_fn,
+    discover_str_transform_fn,
+};
 use aessence::promises::lambda::ssa::{EpistemicVal, eval_epistemic_ssa};
 use agd_core::aessence_engine::{
     AnalyticGuard, ClarificationCandidate, ClarificationOption, compile_cached_aesp_policy,
@@ -388,8 +391,37 @@ fn try_presolve_bounded_int(user_text: &str) -> Option<PresolvedAessence> {
         return None;
     }
     let code = res.to_rust_fn(&fn_name, &param_refs, &int_ty);
+    let amb_attr = match &res.body {
+        aessence::promises::lambda::arith_synth::BoundedIntBody::GuardedOption { guard, .. } => {
+            let guard_labels: Vec<aessence::goals::Fulfillment> = outs
+                .iter()
+                .map(|o| {
+                    if o.is_some() {
+                        aessence::goals::Fulfillment::Yes
+                    } else {
+                        aessence::goals::Fulfillment::No
+                    }
+                })
+                .collect();
+            let probe = aessence::promises::lambda::arith_synth::check_arith_guard_ambiguity(
+                &param_refs,
+                &rows,
+                &guard_labels,
+                guard,
+            );
+            let mut s = format!(
+                " underdetermined=\"{}\" cert=\"{}\"",
+                probe.underdetermined, probe.cert_digest_hex
+            );
+            if let Some(d) = probe.distinguishing_input {
+                s.push_str(&format!(" distinguishing=\"{d:?}\""));
+            }
+            s
+        }
+        _ => String::new(),
+    };
     let block = format!(
-        "<aessence_presolved mode=\"discover_int\" matched=\"{}/{}\">\n{}\n</aessence_presolved>",
+        "<aessence_presolved mode=\"discover_int\" matched=\"{}/{}\"{amb_attr}>\n{}\n</aessence_presolved>",
         res.matched, res.total, code.trim_end()
     );
     Some(PresolvedAessence {
@@ -726,6 +758,103 @@ fn try_presolve_pipeline_or_str(user_text: &str) -> Option<PresolvedAessence> {
         }
     }
 
+    // 7. &str -> bool validator
+    if user_text.contains("&str")
+        && user_text.contains("-> bool")
+        && let Some(fn_name) = extract_sig_fn_name(user_text, "&str")
+    {
+        let mut ins = Vec::new();
+        let mut outs = Vec::new();
+        for line in user_text.lines() {
+            let Some((lhs, rhs)) = line.trim().split_once("->") else { continue };
+            if lhs.contains("pub fn ") { continue; }
+            let Some(i) = lhs.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+                continue;
+            };
+            let o = match rhs.trim() {
+                "true" => true,
+                "false" => false,
+                _ => continue,
+            };
+            ins.push(i);
+            outs.push(o);
+        }
+        if ins.len() >= 2
+            && let Some(res) = discover_str_pred_fn(&fn_name, &ins, &outs)
+        {
+            let block = format!(
+                "<aessence_presolved mode=\"discover_str\" matched=\"{}/{}\">\n{}\n</aessence_presolved>",
+                res.matched,
+                res.total,
+                res.rust_fn.trim_end()
+            );
+            return Some(PresolvedAessence {
+                mode: "discover_str",
+                answer: res.rust_fn,
+                block,
+            });
+        }
+    }
+
+    // 8. &str -> Vec<String> tokenizer
+    if user_text.contains("&str")
+        && user_text.contains("-> Vec<String>")
+        && let Some(fn_name) = extract_sig_fn_name(user_text, "&str")
+    {
+        let mut ins = Vec::new();
+        let mut outs = Vec::new();
+        for line in user_text.lines() {
+            let Some((lhs, rhs)) = line.trim().split_once("->") else { continue };
+            if lhs.contains("pub fn ") { continue; }
+            let Some(i) = lhs.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+                continue;
+            };
+            let rt = rhs.trim();
+            let inner = if rt == "[]" || rt == "vec![]" || rt == "Vec::new()" {
+                ""
+            } else if let Some(s) = rt
+                .strip_prefix("vec![")
+                .or_else(|| rt.strip_prefix('['))
+                .and_then(|s| s.strip_suffix(']'))
+            {
+                s.trim()
+            } else {
+                continue;
+            };
+            let mut toks = Vec::new();
+            let mut ok = true;
+            if !inner.is_empty() {
+                for p in inner.split(',') {
+                    if let Some(s) = p.trim().strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+                        toks.push(s.to_owned());
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                ins.push(i);
+                outs.push(toks);
+            }
+        }
+        if ins.len() >= 2
+            && let Some(res) = discover_str_split_fn(&fn_name, &ins, &outs)
+        {
+            let block = format!(
+                "<aessence_presolved mode=\"discover_str\" matched=\"{}/{}\">\n{}\n</aessence_presolved>",
+                res.matched,
+                res.total,
+                res.rust_fn.trim_end()
+            );
+            return Some(PresolvedAessence {
+                mode: "discover_str",
+                answer: res.rust_fn,
+                block,
+            });
+        }
+    }
+
     None
 }
 
@@ -879,7 +1008,7 @@ impl AessenceToolSuite {
                     "vars": { "type": "array", "items": { "type": "string" } },
                     "rows": { "type": "array" },
                     "fn_name": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["seq", "interval", "seq_vec", "interval_merge", "seq_group", "param_seq_vec", "param_seq_scalar", "str", "str_parse_int", "state_transition"] },
+                    "kind": { "type": "string", "enum": ["seq", "interval", "seq_vec", "interval_merge", "seq_group", "param_seq_vec", "param_seq_scalar", "arith_guard", "str", "str_parse_int", "str_pred", "str_split", "state_transition"] },
                     "examples": { "type": "array" },
                     "symbol": { "type": "string" },
                     "target_symbol": { "type": "string" },
@@ -1443,8 +1572,123 @@ impl AessenceToolSuite {
                     })),
                 }
             }
+            "arith_guard" => {
+                use aessence::goals::Fulfillment;
+                use aessence::promises::lambda::arith_synth::{
+                    check_arith_guard_ambiguity, discover_interval_guard_ssa,
+                };
+                let mut rows = Vec::with_capacity(examples.len());
+                let mut labels = Vec::with_capacity(examples.len());
+                for ex in examples {
+                    let arr = ex
+                        .get("input")
+                        .and_then(Value::as_array)
+                        .ok_or("arith_guard requires integer array 'input'")?;
+                    let mut row = Vec::with_capacity(arr.len());
+                    for v in arr {
+                        row.push(v.as_i64().ok_or("arith_guard input elements must be integers")?);
+                    }
+                    let o = ex
+                        .get("output")
+                        .and_then(Value::as_bool)
+                        .ok_or("arith_guard requires boolean 'output'")?;
+                    rows.push(row);
+                    labels.push(if o { Fulfillment::Yes } else { Fulfillment::No });
+                }
+                let arity = rows.first().map_or(1, Vec::len);
+                let var_owned: Vec<String> = match args.get("vars").and_then(Value::as_array) {
+                    Some(vs) if vs.len() == arity => vs
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect(),
+                    _ => (0..arity).map(|i| if i == 0 && arity == 1 { "x".into() } else { format!("x{i}") }).collect(),
+                };
+                let var_refs: Vec<&str> = var_owned.iter().map(String::as_str).collect();
+                match discover_interval_guard_ssa(&var_refs, &rows, &labels) {
+                    Some(res) => {
+                        let probe = check_arith_guard_ambiguity(&var_refs, &rows, &labels, &res.expr);
+                        Ok(json!({
+                            "mode": "discover_pipeline",
+                            "kind": "arith_guard",
+                            "exact": res.exact,
+                            "rust_expr": res.rust_expr,
+                            "ssa": res.ssa,
+                            "underdetermined": probe.underdetermined,
+                            "candidate_count": probe.candidate_count,
+                            "distinguishing_input": probe.distinguishing_input,
+                            "cert_digest": probe.cert_digest_hex,
+                        }))
+                    }
+                    None => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "arith_guard",
+                        "exact": false,
+                        "rust_expr": Value::Null,
+                        "underdetermined": true,
+                        "cert_digest": Value::Null,
+                    })),
+                }
+            }
+            "str_pred" => {
+                let mut ins = Vec::with_capacity(examples.len());
+                let mut outs = Vec::with_capacity(examples.len());
+                for ex in examples {
+                    ins.push(ex.get("input").and_then(Value::as_str).ok_or("str_pred requires string 'input'")?);
+                    outs.push(ex.get("output").and_then(Value::as_bool).ok_or("str_pred requires bool 'output'")?);
+                }
+                match discover_str_pred_fn(fn_name, &ins, &outs) {
+                    Some(res) => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "str_pred",
+                        "exact": res.exact,
+                        "rust_fn": res.rust_fn,
+                        "matched": res.matched,
+                        "total": res.total,
+                    })),
+                    None => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "str_pred",
+                        "exact": false,
+                        "rust_fn": Value::Null,
+                        "matched": 0,
+                        "total": examples.len(),
+                    })),
+                }
+            }
+            "str_split" => {
+                let mut ins = Vec::with_capacity(examples.len());
+                let mut outs = Vec::with_capacity(examples.len());
+                for ex in examples {
+                    ins.push(ex.get("input").and_then(Value::as_str).ok_or("str_split requires string 'input'")?);
+                    let oarr = ex.get("output").and_then(Value::as_array).ok_or("str_split requires string array 'output'")?;
+                    let mut toks = Vec::with_capacity(oarr.len());
+                    for v in oarr {
+                        toks.push(v.as_str().ok_or("str_split output elements must be strings")?.to_owned());
+                    }
+                    outs.push(toks);
+                }
+                match discover_str_split_fn(fn_name, &ins, &outs) {
+                    Some(res) => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "str_split",
+                        "exact": res.exact,
+                        "rust_fn": res.rust_fn,
+                        "matched": res.matched,
+                        "total": res.total,
+                    })),
+                    None => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "str_split",
+                        "exact": false,
+                        "rust_fn": Value::Null,
+                        "matched": 0,
+                        "total": examples.len(),
+                    })),
+                }
+            }
             other => Err(format!(
-                "unknown discover_pipeline kind '{other}' (expected seq | interval | seq_vec | interval_merge | seq_group | param_seq_vec | param_seq_scalar | str | str_parse_int | state_transition)"
+                "unknown discover_pipeline kind '{other}' (expected seq | interval | seq_vec | interval_merge | seq_group | param_seq_vec | param_seq_scalar | arith_guard | str | str_parse_int | str_pred | str_split | state_transition)"
             )),
         }
     }
@@ -1982,5 +2226,84 @@ mod tests {
         let wmax_prompt = "Implement `pub fn window_max_sum(xs: &[i64], k: i64) -> i64`:\n([1, 4, 2, 10], 2) -> 12\n([1, 2], 5) -> 0\n";
         let pre_w = try_presolve_turn_text(wmax_prompt).expect("should presolve window_max_sum");
         assert_eq!(pre_w.mode, "discover_pipeline");
+
+        let out_amb = suite
+            .execute(
+                TOOL_AESSENCE_REASON,
+                json!({
+                    "mode": "discover_pipeline",
+                    "kind": "arith_guard",
+                    "examples": [
+                        { "input": [1], "output": true },
+                        { "input": [10], "output": false }
+                    ]
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(out_amb.content.contains("\"underdetermined\":true"), "{}", out_amb.content);
+        assert!(out_amb.content.contains("\"distinguishing_input\":["), "{}", out_amb.content);
+
+        let out_cert = suite
+            .execute(
+                TOOL_AESSENCE_REASON,
+                json!({
+                    "mode": "discover_pipeline",
+                    "kind": "arith_guard",
+                    "examples": [
+                        { "input": [0], "output": false },
+                        { "input": [1], "output": true },
+                        { "input": [5], "output": true },
+                        { "input": [10], "output": true },
+                        { "input": [11], "output": false }
+                    ]
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(out_cert.content.contains("\"underdetermined\":false"), "{}", out_cert.content);
+        let parsed_cert: Value = serde_json::from_str(&out_cert.content).unwrap();
+        assert_eq!(parsed_cert["cert_digest"].as_str().unwrap().len(), 64);
+
+        let out_pred = suite
+            .execute(
+                TOOL_AESSENCE_REASON,
+                json!({
+                    "mode": "discover_pipeline",
+                    "fn_name": "valid_code",
+                    "kind": "str_pred",
+                    "examples": [
+                        { "input": "", "output": false },
+                        { "input": "ab", "output": false },
+                        { "input": "ab12", "output": true },
+                        { "input": "ab-1", "output": false },
+                        { "input": "123456789", "output": false }
+                    ]
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(out_pred.content.contains("\"exact\":true"), "{}", out_pred.content);
+
+        let out_split = suite
+            .execute(
+                TOOL_AESSENCE_REASON,
+                json!({
+                    "mode": "discover_pipeline",
+                    "fn_name": "parse_tags",
+                    "kind": "str_split",
+                    "examples": [
+                        { "input": "  Alpha , BETA,, gamma ", "output": ["alpha", "beta", "gamma"] },
+                        { "input": "", "output": [] }
+                    ]
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(out_split.content.contains("\"exact\":true"), "{}", out_split.content);
     }
 }

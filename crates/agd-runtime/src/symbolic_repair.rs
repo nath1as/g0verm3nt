@@ -15,7 +15,8 @@ use aessence::code_scope::{
     extract_param_seq_scalar_io_witnesses, extract_param_seq_vec_io_witnesses,
     extract_rust_model, extract_seq_group_io_witnesses, extract_seq_io_witnesses,
     extract_seq_vec_io_witnesses, extract_str_io_witnesses, extract_str_opt_int_io_witnesses,
-    extract_test_io_witnesses, generate_guard_mutations, localize_fault,
+    extract_str_pred_io_witnesses, extract_str_split_io_witnesses, extract_test_io_witnesses,
+    generate_guard_mutations, localize_fault,
 };
 use aessence::promises::lambda::compose_synth::{
     discover_composed_seq_fn, discover_interval_span_fn,
@@ -24,7 +25,10 @@ use aessence::promises::lambda::seq_synth::{
     discover_interval_merge_fn, discover_param_seq_scalar_fn, discover_param_seq_vec_fn,
     discover_seq_filter_fn, discover_seq_fold_fn, discover_seq_group_fn,
 };
-use aessence::promises::lambda::str_synth::{discover_str_parse_int_fn, discover_str_transform_fn};
+use aessence::promises::lambda::str_synth::{
+    discover_str_parse_int_fn, discover_str_pred_fn, discover_str_split_fn,
+    discover_str_transform_fn,
+};
 
 const MAX_FILES: usize = 128;
 const MAX_FILE_BYTES: u64 = 65_536;
@@ -402,6 +406,8 @@ fn try_whole_fn_pipeline_repair(
     let seq_group_w = extract_seq_group_io_witnesses(model);
     let param_scalar_w = extract_param_seq_scalar_io_witnesses(model);
     let param_vec_w = extract_param_seq_vec_io_witnesses(model);
+    let str_pred_w = extract_str_pred_io_witnesses(model);
+    let str_split_w = extract_str_split_io_witnesses(model);
     if seq_w.is_empty()
         && iv_w.is_empty()
         && str_w.is_empty()
@@ -411,6 +417,8 @@ fn try_whole_fn_pipeline_repair(
         && seq_group_w.is_empty()
         && param_scalar_w.is_empty()
         && param_vec_w.is_empty()
+        && str_pred_w.is_empty()
+        && str_split_w.is_empty()
     {
         return None;
     }
@@ -492,6 +500,30 @@ fn try_whole_fn_pipeline_repair(
                     );
                     r.rust_fn.replace(&old_sig, &new_sig)
                 })
+            } else {
+                None
+            }
+        } else if sig_line.contains("&str") && sig_line.contains("-> bool") {
+            let ws: Vec<_> = str_pred_w
+                .iter()
+                .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == short)
+                .collect();
+            if ws.len() >= 2 {
+                let ins: Vec<&str> = ws.iter().map(|w| w.input.as_str()).collect();
+                let outs: Vec<bool> = ws.iter().map(|w| w.expected).collect();
+                discover_str_pred_fn(short, &ins, &outs).map(|r| r.rust_fn)
+            } else {
+                None
+            }
+        } else if sig_line.contains("&str") && sig_line.contains("-> Vec<String>") {
+            let ws: Vec<_> = str_split_w
+                .iter()
+                .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == short)
+                .collect();
+            if ws.len() >= 2 {
+                let ins: Vec<&str> = ws.iter().map(|w| w.input.as_str()).collect();
+                let outs: Vec<Vec<String>> = ws.iter().map(|w| w.expected.clone()).collect();
+                discover_str_split_fn(short, &ins, &outs).map(|r| r.rust_fn)
             } else {
                 None
             }
@@ -1246,6 +1278,58 @@ fn t_wmax() {
         assert!(receipt.summary.contains("rle_encode"), "{}", receipt.summary);
         assert!(receipt.summary.contains("filter_ge"), "{}", receipt.summary);
         assert!(receipt.summary.contains("window_max_sum"), "{}", receipt.summary);
+    }
+
+    #[test]
+    fn repairs_str_pred_split_and_2stage_slug_at_zero_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            r#"pub fn slugify(s: &str) -> String {
+    let _ = s;
+    String::new()
+}
+
+pub fn valid_code(s: &str) -> bool {
+    let _ = s;
+    false
+}
+
+pub fn parse_tags(s: &str) -> Vec<String> {
+    let _ = s;
+    Vec::new()
+}
+
+#[test]
+fn t_slug() {
+    assert_eq!(slugify("  Hello   World "), "hello-world");
+    assert_eq!(slugify("Rust  Lang"), "rust-lang");
+}
+
+#[test]
+fn t_code() {
+    assert!(valid_code("ab12"));
+    assert!(!valid_code("ab-1"));
+    assert!(!valid_code(""));
+    assert!(!valid_code("ab"));
+    assert!(!valid_code("123456789"));
+}
+
+#[test]
+fn t_tags() {
+    assert_eq!(parse_tags("  Alpha , BETA,, gamma "), vec!["alpha", "beta", "gamma"]);
+    assert_eq!(parse_tags(""), Vec::<String>::new());
+}
+"#,
+        )
+        .unwrap();
+        let receipt = try_symbolic_rust_repair(dir.path(), "Fix failing t_slug t_code t_tags")
+            .expect("should repair slugify, valid_code, and parse_tags");
+        assert!(receipt.summary.contains("0 LLM tokens"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("slugify"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("valid_code"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("parse_tags"), "{}", receipt.summary);
     }
 
     #[test]
