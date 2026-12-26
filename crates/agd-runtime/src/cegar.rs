@@ -514,41 +514,114 @@ fn run_check_json(workspace_root: &std::path::Path) -> Option<(bool, String)> {
     None
 }
 
-/// Attempt transactional compiler-error-guided repair (`E0308`, `E0382`, `MachineApplicable`,
-/// `MaybeIncorrect`) at `0` LLM tokens. Rolls back verbatim on any failed trial.
+/// Count concrete compiler errors (excluding summary `"aborting due to ..."` lines).
+pub fn count_compiler_errors(json_lines: &str) -> usize {
+    let mut count = 0usize;
+    for line in json_lines.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let msg = if v.get("reason").and_then(|r| r.as_str()) == Some("compiler-message") {
+            let Some(m) = v.get("message") else { continue };
+            m
+        } else if v.get("level").and_then(|l| l.as_str()) == Some("error") {
+            &v
+        } else {
+            continue;
+        };
+        if msg.get("level").and_then(|l| l.as_str()) != Some("error") {
+            continue;
+        }
+        let text = msg.get("message").and_then(|m| m.as_str()).unwrap_or("");
+        if text.starts_with("aborting due to") || text.starts_with("could not compile") {
+            continue;
+        }
+        count += 1;
+    }
+    count
+}
+
+/// Attempt monotone-iterative transactional compiler-error-guided repair (`E0308`, `E0382`,
+/// `MachineApplicable`, `MaybeIncorrect`) up to `6` rounds at `0` LLM tokens.
+/// Commits only if final error count reaches `0`; rolls back every modified file verbatim otherwise.
 pub fn try_symbolic_compile_repair(workspace_root: &std::path::Path) -> Option<String> {
-    let (base_ok, base_json) = run_check_json(workspace_root)?;
+    const MAX_COMPILE_ROUNDS: usize = 6;
+    let (base_ok, mut cur_json) = run_check_json(workspace_root)?;
     if base_ok {
         return None;
     }
-    let candidates = extract_compiler_repair_candidates(workspace_root, &base_json);
-    if candidates.is_empty() {
+    let mut cur_errors = count_compiler_errors(&cur_json);
+    if cur_errors == 0 {
         return None;
     }
-    for c in &candidates {
-        let path = workspace_root.join(&c.file);
-        let Ok(orig) = std::fs::read(&path) else {
-            continue;
-        };
-        if c.byte_start > c.byte_end || c.byte_end > orig.len() {
-            continue;
+    let mut originals: std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> =
+        std::collections::BTreeMap::new();
+    let mut applied_log: Vec<String> = Vec::new();
+
+    for _round in 0..MAX_COMPILE_ROUNDS {
+        let candidates = extract_compiler_repair_candidates(workspace_root, &cur_json);
+        if candidates.is_empty() {
+            break;
         }
-        let mut patched = orig.clone();
-        patched.splice(c.byte_start..c.byte_end, c.replacement.as_bytes().iter().copied());
-        if std::fs::write(&path, &patched).is_err() {
-            continue;
+        let mut improved = false;
+        for c in &candidates {
+            let path = workspace_root.join(&c.file);
+            let Ok(cur_bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            if c.byte_start > c.byte_end || c.byte_end > cur_bytes.len() {
+                continue;
+            }
+            originals
+                .entry(path.clone())
+                .or_insert_with(|| cur_bytes.clone());
+            let mut patched = cur_bytes.clone();
+            patched.splice(
+                c.byte_start..c.byte_end,
+                c.replacement.as_bytes().iter().copied(),
+            );
+            if std::fs::write(&path, &patched).is_err() {
+                continue;
+            }
+            let Some((ok, next_json)) = run_check_json(workspace_root) else {
+                let _ = std::fs::write(&path, &cur_bytes);
+                continue;
+            };
+            let code_lbl = if c.code.is_empty() {
+                "rustc"
+            } else {
+                c.code.as_str()
+            };
+            if ok {
+                applied_log.push(format!("{code_lbl} in {} via `{}`", c.file, c.strategy));
+                return Some(format!(
+                    "Fixed {} compile error(s) [{}] (0 LLM tokens).",
+                    applied_log.len(),
+                    applied_log.join("; ")
+                ));
+            }
+            let next_errors = count_compiler_errors(&next_json);
+            if next_errors < cur_errors {
+                applied_log.push(format!("{code_lbl} in {} via `{}`", c.file, c.strategy));
+                cur_json = next_json;
+                cur_errors = next_errors;
+                improved = true;
+                break;
+            }
+            let _ = std::fs::write(&path, &cur_bytes);
         }
-        if let Some((ok, _)) = run_check_json(workspace_root)
-            && ok
-        {
-            return Some(format!(
-                "Fixed {} compile error in {} via `{}` (0 LLM tokens).",
-                if c.code.is_empty() { "rustc" } else { c.code.as_str() },
-                c.file,
-                c.strategy
-            ));
+        if !improved {
+            break;
         }
-        let _ = std::fs::write(&path, &orig);
+    }
+
+    // Roll back every modified file verbatim if final check still fails.
+    for (path, orig_bytes) in &originals {
+        let _ = std::fs::write(path, orig_bytes);
     }
     None
 }
@@ -631,5 +704,21 @@ mod tests {
         let r2 = try_symbolic_compile_repair(d2.path()).expect("should fix E0382");
         assert!(r2.contains("0 LLM tokens"), "{r2}");
         assert!(run_check_json(d2.path()).unwrap().0);
+    }
+
+    #[test]
+    fn symbolic_compile_repair_fixes_multi_error_crate_e0308_and_e0382() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("src")).unwrap();
+        std::fs::write(
+            d.path().join("src/lib.rs"),
+            "pub fn as_idx(i: i64) -> usize {\n    i\n}\n\npub fn dup(s: String) -> (String, String) {\n    let a = s;\n    (s, a)\n}\n",
+        )
+        .unwrap();
+        let msg = try_symbolic_compile_repair(d.path())
+            .expect("should iteratively fix both E0308 and E0382");
+        assert!(msg.contains("0 LLM tokens"), "{msg}");
+        assert!(msg.contains("E0308") && msg.contains("E0382"), "{msg}");
+        assert!(run_check_json(d.path()).unwrap().0);
     }
 }

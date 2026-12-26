@@ -7,7 +7,12 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use aessence::code_scope::IncrementalCodeIndex;
 use aessence::dag::ConceptDag;
+use aessence::promises::lambda::compose_synth::{
+    discover_composed_seq_fn, discover_interval_span_fn,
+};
+use aessence::promises::lambda::seq_synth::discover_seq_fold_fn;
 use aessence::promises::lambda::ssa::{EpistemicVal, eval_epistemic_ssa};
 use agd_core::aessence_engine::{
     AnalyticGuard, ClarificationCandidate, ClarificationOption, compile_cached_aesp_policy,
@@ -491,11 +496,20 @@ pub fn try_apply_presolved_discover(
 #[derive(Clone, Default)]
 pub struct AessenceToolSuite {
     analytic_guard: Option<Arc<Mutex<AnalyticGuard>>>,
+    code_index: Option<Arc<Mutex<IncrementalCodeIndex>>>,
 }
 
 impl AessenceToolSuite {
     pub fn new(analytic_guard: Option<Arc<Mutex<AnalyticGuard>>>) -> Self {
-        Self { analytic_guard }
+        Self {
+            analytic_guard,
+            code_index: None,
+        }
+    }
+
+    pub fn with_code_index(mut self, code_index: Arc<Mutex<IncrementalCodeIndex>>) -> Self {
+        self.code_index = Some(code_index);
+        self
     }
 
     pub fn tool_def() -> ToolDef {
@@ -504,6 +518,8 @@ impl AessenceToolSuite {
             description: "Run exact in-process Aessence 4-valued reasoning (<100µs, zero side effects): \
                 mode='eval_ssa' (exact 4-valued Belnap/Kleene Flat-SSA evaluation with yes/no/outstanding/distinction), \
                 mode='discover' (minimal Boolean ConceptDag + Flat-SSA decompilation from truth-table rows), \
+                mode='discover_pipeline' (synthesize verified Rust &[i64]->i64 or &[(i64,i64)]->i64 pipelines + boundary probes), \
+                mode='code_graph' (query resident 128-file incremental code index for callers, callees, and transitive reachability), \
                 mode='clarify' (exact minimax cheapest distinguishing question preserving ties), \
                 mode='slice' (minimal AnalyticScope slice + ScopeBasis preflight for a file target), \
                 mode='check_policy' (evaluate opposite allow_action/deny_action .aesp policy rules and detect Distinction clashes)."
@@ -514,12 +530,17 @@ impl AessenceToolSuite {
                 "properties": {
                     "mode": {
                         "type": "string",
-                        "enum": ["eval_ssa", "discover", "clarify", "slice", "check_policy"]
+                        "enum": ["eval_ssa", "discover", "discover_pipeline", "code_graph", "clarify", "slice", "check_policy"]
                     },
                     "ssa": { "type": "string" },
                     "atoms": { "type": "object" },
                     "vars": { "type": "array", "items": { "type": "string" } },
                     "rows": { "type": "array" },
+                    "fn_name": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["seq", "interval"] },
+                    "examples": { "type": "array" },
+                    "symbol": { "type": "string" },
+                    "target_symbol": { "type": "string" },
                     "questions": { "type": "array" },
                     "candidates": { "type": "array" },
                     "target": { "type": "string" },
@@ -683,6 +704,199 @@ impl AessenceToolSuite {
         }))
     }
 
+    fn run_discover_pipeline(&self, args: &Value) -> std::result::Result<Value, String> {
+        let fn_name = args
+            .get("fn_name")
+            .and_then(Value::as_str)
+            .unwrap_or("synth_fn");
+        let kind = args.get("kind").and_then(Value::as_str).unwrap_or("seq");
+        let examples = args
+            .get("examples")
+            .and_then(Value::as_array)
+            .ok_or("discover_pipeline requires array field 'examples'")?;
+        if examples.is_empty() {
+            return Err("discover_pipeline requires at least 1 example".into());
+        }
+        match kind {
+            "seq" => {
+                let mut inputs = Vec::with_capacity(examples.len());
+                let mut outputs = Vec::with_capacity(examples.len());
+                for ex in examples {
+                    let arr = ex
+                        .get("input")
+                        .and_then(Value::as_array)
+                        .ok_or("each seq example requires integer array 'input'")?;
+                    let mut xs = Vec::with_capacity(arr.len());
+                    for v in arr {
+                        xs.push(v.as_i64().ok_or("seq input elements must be integers")?);
+                    }
+                    let out = ex
+                        .get("output")
+                        .and_then(Value::as_i64)
+                        .ok_or("each example requires integer 'output'")?;
+                    inputs.push(xs);
+                    outputs.push(out);
+                }
+                if let Some(res) = discover_composed_seq_fn(fn_name, &inputs, &outputs) {
+                    return Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "seq",
+                        "exact": res.exact,
+                        "rust_fn": res.rust_fn,
+                        "boundary_probes": res.boundary_probes,
+                        "matched": res.matched,
+                        "total": res.total,
+                    }));
+                }
+                if let Some(res) = discover_seq_fold_fn(fn_name, &inputs, &outputs) {
+                    return Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "seq",
+                        "exact": res.exact,
+                        "rust_fn": res.rust_fn,
+                        "boundary_probes": [],
+                        "matched": res.matched,
+                        "total": res.total,
+                    }));
+                }
+                Ok(json!({
+                    "mode": "discover_pipeline",
+                    "kind": "seq",
+                    "exact": false,
+                    "rust_fn": Value::Null,
+                    "boundary_probes": [],
+                    "matched": 0,
+                    "total": examples.len(),
+                }))
+            }
+            "interval" => {
+                let mut inputs = Vec::with_capacity(examples.len());
+                let mut outputs = Vec::with_capacity(examples.len());
+                for ex in examples {
+                    let arr = ex
+                        .get("input")
+                        .and_then(Value::as_array)
+                        .ok_or("each interval example requires [[lo, hi], ...] 'input'")?;
+                    let mut iv = Vec::with_capacity(arr.len());
+                    for pair in arr {
+                        let p = pair
+                            .as_array()
+                            .ok_or("each interval must be a 2-element [lo, hi] array")?;
+                        if p.len() != 2 {
+                            return Err("interval elements must have length 2".into());
+                        }
+                        let lo = p[0].as_i64().ok_or("interval start must be integer")?;
+                        let hi = p[1].as_i64().ok_or("interval end must be integer")?;
+                        iv.push((lo, hi));
+                    }
+                    let out = ex
+                        .get("output")
+                        .and_then(Value::as_i64)
+                        .ok_or("each example requires integer 'output'")?;
+                    inputs.push(iv);
+                    outputs.push(out);
+                }
+                if let Some(res) = discover_interval_span_fn(fn_name, &inputs, &outputs) {
+                    Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "interval",
+                        "exact": res.exact,
+                        "rust_fn": res.rust_fn,
+                        "boundary_probes": res.boundary_probes,
+                        "matched": res.matched,
+                        "total": res.total,
+                    }))
+                } else {
+                    Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "interval",
+                        "exact": false,
+                        "rust_fn": Value::Null,
+                        "boundary_probes": [],
+                        "matched": 0,
+                        "total": examples.len(),
+                    }))
+                }
+            }
+            other => Err(format!(
+                "unknown discover_pipeline kind '{other}' (expected 'seq' or 'interval')"
+            )),
+        }
+    }
+
+    fn run_code_graph(&self, args: &Value) -> std::result::Result<Value, String> {
+        let Some(idx_arc) = &self.code_index else {
+            return Err("code_index is not attached".into());
+        };
+        let idx = idx_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let files_indexed = idx.file_count();
+        let model = idx.model();
+        let total_functions = model.functions.len();
+        let symbol = args.get("symbol").and_then(Value::as_str).unwrap_or("");
+        let target_symbol = args.get("target_symbol").and_then(Value::as_str);
+
+        let mut callers = std::collections::BTreeSet::new();
+        let mut callees = std::collections::BTreeSet::new();
+        let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for edge in &model.calls {
+            adj.entry(edge.caller.clone())
+                .or_default()
+                .push(edge.callee.clone());
+            if !symbol.is_empty() {
+                if edge.callee == symbol || edge.callee.ends_with(&format!("::{symbol}")) {
+                    callers.insert(edge.caller.clone());
+                }
+                if edge.caller == symbol || edge.caller.ends_with(&format!("::{symbol}")) {
+                    callees.insert(edge.callee.clone());
+                }
+            }
+        }
+        let reachable = if let Some(target) = target_symbol
+            && !symbol.is_empty()
+        {
+            let mut visited = std::collections::BTreeSet::new();
+            let mut q = std::collections::VecDeque::new();
+            for f in &model.functions {
+                if f.symbol == symbol || f.symbol.ends_with(&format!("::{symbol}")) {
+                    if visited.insert(f.symbol.clone()) {
+                        q.push_back(f.symbol.clone());
+                    }
+                }
+            }
+            if visited.is_empty() {
+                visited.insert(symbol.to_string());
+                q.push_back(symbol.to_string());
+            }
+            let mut found = false;
+            while let Some(cur) = q.pop_front() {
+                if cur == target || cur.ends_with(&format!("::{target}")) {
+                    found = true;
+                    break;
+                }
+                if let Some(nexts) = adj.get(&cur) {
+                    for nx in nexts {
+                        if visited.insert(nx.clone()) {
+                            q.push_back(nx.clone());
+                        }
+                    }
+                }
+            }
+            Value::Bool(found)
+        } else {
+            Value::Null
+        };
+
+        Ok(json!({
+            "mode": "code_graph",
+            "files_indexed": files_indexed,
+            "total_functions": total_functions,
+            "symbol": symbol,
+            "callers": callers.into_iter().collect::<Vec<_>>(),
+            "callees": callees.into_iter().collect::<Vec<_>>(),
+            "reachable": reachable,
+        }))
+    }
+
     fn run_check_policy(&self, args: &Value) -> std::result::Result<Value, String> {
         let source = args
             .get("source")
@@ -722,11 +936,13 @@ impl ToolExecutor for AessenceToolSuite {
             let res = match mode {
                 "eval_ssa" => self.run_eval_ssa(&args),
                 "discover" => self.run_discover(&args),
+                "discover_pipeline" => self.run_discover_pipeline(&args),
+                "code_graph" => self.run_code_graph(&args),
                 "clarify" => self.run_clarify(&args),
                 "slice" => self.run_slice(&args),
                 "check_policy" => self.run_check_policy(&args),
                 other => Err(format!(
-                    "unknown aessence_reason mode '{other}' (expected eval_ssa | discover | clarify | slice | check_policy)"
+                    "unknown aessence_reason mode '{other}' (expected eval_ssa | discover | discover_pipeline | code_graph | clarify | slice | check_policy)"
                 )),
             };
             Ok(match res {
@@ -945,5 +1161,77 @@ mod tests {
         assert!(msg.contains("0 LLM tokens"), "{msg}");
         let written = std::fs::read_to_string(dir.path().join("src/limit.rs")).unwrap();
         assert!(written.contains("pub fn parse_limit(n: i64) -> Option<i64>"), "{written}");
+    }
+
+    #[tokio::test]
+    async fn aessence_reason_supports_discover_pipeline_and_code_graph() {
+        let mut idx = IncrementalCodeIndex::new();
+        idx.sync_files(&[
+            ("src/api.rs", "pub fn entry() {\n    middle();\n}\n"),
+            ("src/mid.rs", "pub fn middle() {\n    leaf();\n}\n"),
+            ("src/leaf.rs", "pub fn leaf() {\n    let _ = 1;\n}\n"),
+        ]);
+        let suite = AessenceToolSuite::new(None).with_code_index(Arc::new(Mutex::new(idx)));
+        let c = ctx();
+
+        // 1. discover_pipeline (seq: filter->sum)
+        let out_seq = suite
+            .execute(
+                TOOL_AESSENCE_REASON,
+                json!({
+                    "mode": "discover_pipeline",
+                    "fn_name": "sum_valid",
+                    "kind": "seq",
+                    "examples": [
+                        { "input": [-5, 0, 1, 50, 100, 101], "output": 151 },
+                        { "input": [0, 200, 10], "output": 10 }
+                    ]
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(!out_seq.is_error, "{}", out_seq.content);
+        assert!(out_seq.content.contains("\"exact\":true"), "{}", out_seq.content);
+        assert!(out_seq.content.contains("pub fn sum_valid"), "{}", out_seq.content);
+
+        // 2. discover_pipeline (interval: covered_span)
+        let out_iv = suite
+            .execute(
+                TOOL_AESSENCE_REASON,
+                json!({
+                    "mode": "discover_pipeline",
+                    "fn_name": "covered_span",
+                    "kind": "interval",
+                    "examples": [
+                        { "input": [[1, 5], [3, 8], [10, 12]], "output": 9 },
+                        { "input": [[0, 2], [2, 5]], "output": 5 }
+                    ]
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(!out_iv.is_error, "{}", out_iv.content);
+        assert!(out_iv.content.contains("\"exact\":true"), "{}", out_iv.content);
+        assert!(out_iv.content.contains("pub fn covered_span"), "{}", out_iv.content);
+
+        // 3. code_graph transitive reachability
+        let out_cg = suite
+            .execute(
+                TOOL_AESSENCE_REASON,
+                json!({
+                    "mode": "code_graph",
+                    "symbol": "entry",
+                    "target_symbol": "leaf"
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(!out_cg.is_error, "{}", out_cg.content);
+        assert!(out_cg.content.contains("\"files_indexed\":3"), "{}", out_cg.content);
+        assert!(out_cg.content.contains("\"reachable\":true"), "{}", out_cg.content);
+        assert!(out_cg.content.contains("\"middle\""), "{}", out_cg.content);
     }
 }

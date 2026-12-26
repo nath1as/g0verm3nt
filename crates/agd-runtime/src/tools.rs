@@ -554,6 +554,13 @@ impl<B: ContinuumBackend + Send + 'static> fmt::Debug for BuiltInToolSuite<B> {
 }
 
 impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
+    /// Clone the shared incremental whole-repo Aessence code index handle.
+    pub fn code_index_handle(
+        &self,
+    ) -> Arc<Mutex<aessence::code_scope::IncrementalCodeIndex>> {
+        Arc::clone(&self.code_index)
+    }
+
     /// Construct a new built-in tool suite rooted at `workspace_root` using `backend`, running
     /// its effects through a [`LocalEffector`] (probed once) rooted there. Use
     /// [`Self::with_effector`] to attach another effector.

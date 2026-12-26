@@ -5159,6 +5159,7 @@ impl DaemonHost {
         }
         orch_suite.register_banked_into(&mut registry);
         crate::aessence_tools::AessenceToolSuite::new(analytic_guard.clone())
+            .with_code_index(builtin_suite.code_index_handle())
             .register_deferred_into(&mut registry);
 
         if !client_mode {

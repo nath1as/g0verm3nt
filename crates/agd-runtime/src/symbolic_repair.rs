@@ -11,11 +11,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use aessence::code_scope::{
-    GuardMutation, extract_rust_model, extract_test_io_witnesses, generate_guard_mutations,
-    localize_fault,
+    CodeModel, GuardMutation, extract_interval_io_witnesses, extract_rust_model,
+    extract_seq_io_witnesses, extract_test_io_witnesses, generate_guard_mutations, localize_fault,
 };
+use aessence::promises::lambda::compose_synth::{
+    discover_composed_seq_fn, discover_interval_span_fn,
+};
+use aessence::promises::lambda::seq_synth::discover_seq_fold_fn;
 
-const MAX_FILES: usize = 12;
+const MAX_FILES: usize = 128;
 const MAX_FILE_BYTES: u64 = 65_536;
 const MAX_ATTEMPTS: usize = 24;
 
@@ -248,6 +252,144 @@ fn action_priority(action: &str, strategy: &str) -> u8 {
     }
 }
 
+fn replace_line_span(src: &str, start_line: usize, end_line: usize, replacement: &str) -> Option<String> {
+    let lines: Vec<&str> = src.lines().collect();
+    let s = start_line.checked_sub(1)?;
+    let e = end_line.checked_sub(1)?;
+    if s > e || e >= lines.len() {
+        return None;
+    }
+    let mut out = String::new();
+    for line in &lines[..s] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(replacement.trim_end());
+    out.push('\n');
+    for line in &lines[(e + 1)..] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    Some(out)
+}
+
+fn try_whole_fn_pipeline_repair(
+    workspace_root: &Path,
+    runner: &VerifyRunner,
+    model: &CodeModel,
+    backups: &BTreeMap<String, String>,
+    mut cur_fails: usize,
+) -> Option<SymbolicRepairReceipt> {
+    let seq_w = extract_seq_io_witnesses(model);
+    let iv_w = extract_interval_io_witnesses(model);
+    if seq_w.is_empty() && iv_w.is_empty() {
+        return None;
+    }
+    let mut cur_files = backups.clone();
+    let mut originals_touched: BTreeMap<String, String> = BTreeMap::new();
+    let mut applied_notes: Vec<String> = Vec::new();
+    let mut attempts = 0usize;
+
+    let mut sorted_fns = model.functions.clone();
+    sorted_fns.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| b.start_line.cmp(&a.start_line)));
+
+    for func in &sorted_fns {
+        if func.is_test {
+            continue;
+        }
+        let Some(file_src) = cur_files.get(&func.file).cloned() else {
+            continue;
+        };
+        let sig_line = file_src
+            .lines()
+            .nth(func.start_line.saturating_sub(1))
+            .unwrap_or("");
+        let short = func.symbol.rsplit("::").next().unwrap_or(&func.symbol);
+
+        let synth_code = if sig_line.contains("&[i64]") && sig_line.contains("-> i64") {
+            let ws: Vec<_> = seq_w
+                .iter()
+                .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == short)
+                .collect();
+            if ws.len() >= 2 {
+                let ins: Vec<Vec<i64>> = ws.iter().map(|w| w.input.clone()).collect();
+                let outs: Vec<i64> = ws.iter().map(|w| w.expected).collect();
+                discover_composed_seq_fn(short, &ins, &outs)
+                    .map(|r| r.rust_fn)
+                    .or_else(|| discover_seq_fold_fn(short, &ins, &outs).map(|r| r.rust_fn))
+            } else {
+                None
+            }
+        } else if sig_line.contains("&[(i64, i64)]") && sig_line.contains("-> i64") {
+            let ws: Vec<_> = iv_w
+                .iter()
+                .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == short)
+                .collect();
+            if ws.len() >= 2 {
+                let ins: Vec<Vec<(i64, i64)>> = ws.iter().map(|w| w.input.clone()).collect();
+                let outs: Vec<i64> = ws.iter().map(|w| w.expected).collect();
+                discover_interval_span_fn(short, &ins, &outs).map(|r| {
+                    let old_sig = format!("pub fn {short}(mut intervals: Vec<(i64, i64)>) -> i64 {{");
+                    let new_sig = format!(
+                        "pub fn {short}(intervals: &[(i64, i64)]) -> i64 {{\n    let mut intervals = intervals.to_vec();"
+                    );
+                    r.rust_fn.replace(&old_sig, &new_sig)
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let Some(new_fn) = synth_code else {
+            continue;
+        };
+        let Some(patched) = replace_line_span(&file_src, func.start_line, func.end_line, &new_fn)
+        else {
+            continue;
+        };
+        let full = workspace_root.join(&func.file);
+        if fs::write(&full, patched.as_bytes()).is_err() {
+            continue;
+        }
+        attempts += 1;
+        let (ok, fails, _) = runner.run();
+        if ok {
+            applied_notes.push(format!("{}:{short}", func.file));
+            let mut files_patched: Vec<String> = originals_touched.keys().cloned().collect();
+            if !files_patched.contains(&func.file) {
+                files_patched.push(func.file.clone());
+            }
+            return Some(SymbolicRepairReceipt {
+                files_patched,
+                summary: format!(
+                    "Synthesized whole function body [{}] ({attempts} trial(s), verified by `{}`, 0 LLM tokens).",
+                    applied_notes.join(", "),
+                    runner.label()
+                ),
+                verify_cmd: runner.label(),
+                attempts,
+            });
+        }
+        if fails < cur_fails {
+            originals_touched
+                .entry(func.file.clone())
+                .or_insert_with(|| backups.get(&func.file).cloned().unwrap_or_default());
+            cur_files.insert(func.file.clone(), patched);
+            cur_fails = fails;
+            applied_notes.push(format!("{}:{short}", func.file));
+        } else {
+            let _ = fs::write(&full, file_src.as_bytes());
+        }
+    }
+
+    for (file, orig) in originals_touched {
+        let _ = fs::write(workspace_root.join(file), orig.as_bytes());
+    }
+    None
+}
+
 /// Attempt bounded, test-verified symbolic repair over a failing Rust workspace at `0` LLM tokens.
 /// Returns `None` if the baseline already passes or no candidate passes cleanly; rolls back all
 /// modified files verbatim on every non-passing candidate.
@@ -309,6 +451,11 @@ pub fn try_symbolic_rust_repair_with_action(
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     let model = extract_rust_model(&file_refs);
+    if let Some(receipt) =
+        try_whole_fn_pipeline_repair(workspace_root, &runner, &model, &backups, base_fails)
+    {
+        return Some(receipt);
+    }
     let diag = format!("{user_text}\n{base_log}");
     let loc = localize_fault(&model, &[], &diag);
     if loc.ranked.is_empty() {
@@ -594,5 +741,43 @@ impl LruPinCache {
         .expect("should repair Qwen4 Task 3 fixture at 0 LLM tokens");
         assert_eq!(receipt.files_patched.len(), 2, "receipt={receipt:?}");
         assert!(receipt.summary.contains("0 LLM tokens"));
+    }
+
+    #[test]
+    fn repairs_broken_seq_pipeline_and_interval_span_whole_bodies_at_zero_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            r#"pub fn sum_valid(xs: &[i64]) -> i64 {
+    0
+}
+
+pub fn covered_span(iv: &[(i64, i64)]) -> i64 {
+    0
+}
+
+#[test]
+fn test_sum_valid() {
+    assert_eq!(sum_valid(&[-5, 0, 1, 50, 100, 101]), 151);
+    assert_eq!(sum_valid(&[0, 200, 10]), 10);
+}
+
+#[test]
+fn test_covered_span() {
+    assert_eq!(covered_span(&[(1, 5), (3, 8), (10, 12)]), 9);
+    assert_eq!(covered_span(&[(0, 2), (2, 5)]), 5);
+}
+"#,
+        )
+        .unwrap();
+        let receipt = try_symbolic_rust_repair(
+            dir.path(),
+            "Fix failing tests test_sum_valid and test_covered_span",
+        )
+        .expect("should synthesize both broken function bodies at 0 LLM tokens");
+        assert!(receipt.summary.contains("0 LLM tokens"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("sum_valid"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("covered_span"), "{}", receipt.summary);
     }
 }
