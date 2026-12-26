@@ -1254,14 +1254,15 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
                     passed = true;
                     break;
                 }
-                if attempt == 1 && child_ws.join("Cargo.toml").exists() {
+                if attempt == 1 {
                     let ws_clone = child_ws.clone();
+                    let task_clone = base_task.clone();
                     let fixed = tokio::task::spawn_blocking(move || {
-                        crate::cegar::try_apply_rustc_machine_applicable_fixes(&ws_clone)
+                        try_worker_zero_token_rescue(&ws_clone, &task_clone)
                     })
                     .await
-                    .unwrap_or(0);
-                    if fixed > 0
+                    .unwrap_or(false);
+                    if fixed
                         && let Ok(Ok(recheck)) = tokio::time::timeout(
                             std::time::Duration::from_secs(120),
                             tokio::process::Command::new("sh")
@@ -4329,4 +4330,63 @@ mod tests {
         assert!(out.content.contains("aessence subagent preflight blocked secret.rs"));
         assert!(transport.take_recorded().is_empty(), "must block before spending any LLM call");
     }
+
+    #[test]
+    fn worker_zero_token_rescue_fixes_broken_crate_without_llm_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"rescue_test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            r#"pub fn build_map(k: i64, v: i64) -> BTreeMap<i64, i64> {
+    let m = BTreeMap::new();
+    m.insert(k, v);
+    m
+}
+
+pub fn first_name(names: &Vec<String>) -> String {
+    names[0]
+}
+
+#[test]
+fn t_rescue() {
+    assert_eq!(build_map(1, 2).get(&1), Some(&2));
+    assert_eq!(first_name(&vec!["ok".to_string()]), "ok");
+}
+"#,
+        )
+        .unwrap();
+        assert!(try_worker_zero_token_rescue(
+            dir.path(),
+            "Fix failing t_rescue compile errors"
+        ));
+        let out = std::process::Command::new("cargo")
+            .args(["test", "--quiet"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "cargo test failed after rescue: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// Deterministic `0`-token rescue gate run inside worker verification before burning a CEGAR
+/// LLM retry turn: tries full `try_symbolic_compile_repair`, falls back to machine-applicable
+/// `rustc` suggestions, and then attempts `try_symbolic_rust_repair` for runtime test failures.
+pub(crate) fn try_worker_zero_token_rescue(child_ws: &std::path::Path, task_text: &str) -> bool {
+    let mut fixed = crate::cegar::try_symbolic_compile_repair(child_ws).is_some();
+    if !fixed && child_ws.join("Cargo.toml").exists() {
+        fixed = crate::cegar::try_apply_rustc_machine_applicable_fixes(child_ws) > 0;
+    }
+    if !fixed {
+        fixed = crate::symbolic_repair::try_symbolic_rust_repair(child_ws, task_text).is_some();
+    }
+    fixed
 }

@@ -1008,7 +1008,8 @@ impl AessenceToolSuite {
                     "vars": { "type": "array", "items": { "type": "string" } },
                     "rows": { "type": "array" },
                     "fn_name": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["seq", "interval", "seq_vec", "interval_merge", "seq_group", "param_seq_vec", "param_seq_scalar", "arith_guard", "str", "str_parse_int", "str_pred", "str_split", "state_transition"] },
+                    "kind": { "type": "string", "enum": ["seq", "interval", "seq_vec", "interval_merge", "seq_group", "param_seq_vec", "param_seq_scalar", "arith_guard", "str", "str_parse_int", "str_pred", "str_split", "adt", "state_transition"] },
+                    "struct_name": { "type": "string" },
                     "examples": { "type": "array" },
                     "symbol": { "type": "string" },
                     "target_symbol": { "type": "string" },
@@ -1687,8 +1688,85 @@ impl AessenceToolSuite {
                     })),
                 }
             }
+            "adt" => {
+                use aessence::promises::lambda::adt_synth::{
+                    AdtOut, AdtStep, AdtTrace, discover_adt_struct,
+                };
+                let sname = args
+                    .get("struct_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(fn_name);
+                let mut traces = Vec::with_capacity(examples.len());
+                for ex in examples {
+                    let init_args: Vec<i64> = ex
+                        .get("init_args")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_i64).collect())
+                        .unwrap_or_default();
+                    let raw_steps = ex
+                        .get("steps")
+                        .and_then(Value::as_array)
+                        .ok_or("adt example requires array field 'steps'")?;
+                    let mut steps = Vec::with_capacity(raw_steps.len());
+                    for st in raw_steps {
+                        let op = st.get("op").and_then(Value::as_str).ok_or("adt step requires 'op'")?;
+                        let arg = st.get("arg").and_then(Value::as_i64);
+                        let step = match op {
+                            "push" => AdtStep::Push(arg.ok_or("push requires integer 'arg'")?),
+                            "pop" => AdtStep::Pop,
+                            "inc" => AdtStep::Inc,
+                            "dec" => AdtStep::Dec,
+                            "add" => AdtStep::Add(arg.ok_or("add requires integer 'arg'")?),
+                            "get" => AdtStep::Get,
+                            "min" => AdtStep::Min,
+                            "max" => AdtStep::Max,
+                            "len" => AdtStep::Len,
+                            "count" => AdtStep::Count(arg.ok_or("count requires integer 'arg'")?),
+                            "unique" => AdtStep::Unique,
+                            other => return Err(format!("unknown adt step op '{other}'")),
+                        };
+                        let out = match st.get("out") {
+                            None => AdtOut::Unit,
+                            Some(Value::Null) => AdtOut::OptInt(None),
+                            Some(Value::Bool(b)) => AdtOut::Bool(*b),
+                            Some(Value::Number(n)) => {
+                                let v = n.as_i64().ok_or("adt out number must be i64")?;
+                                if matches!(step, AdtStep::Len | AdtStep::Count(_) | AdtStep::Unique) && v >= 0 {
+                                    AdtOut::Usize(v as usize)
+                                } else {
+                                    AdtOut::Int(v)
+                                }
+                            }
+                            Some(Value::Object(map)) if map.contains_key("some") => {
+                                let v = map["some"].as_i64().ok_or("some must be i64")?;
+                                AdtOut::OptInt(Some(v))
+                            }
+                            Some(_) => return Err("unsupported adt step 'out' value".into()),
+                        };
+                        steps.push((step, out));
+                    }
+                    traces.push(AdtTrace { init_args, steps });
+                }
+                match discover_adt_struct(sname, &traces) {
+                    Some(res) => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "adt",
+                        "exact": res.exact,
+                        "struct_name": res.struct_name,
+                        "rust_code": res.rust_code,
+                        "matched_steps": res.matched_steps,
+                        "total_steps": res.total_steps,
+                    })),
+                    None => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "adt",
+                        "exact": false,
+                        "rust_code": Value::Null,
+                    })),
+                }
+            }
             other => Err(format!(
-                "unknown discover_pipeline kind '{other}' (expected seq | interval | seq_vec | interval_merge | seq_group | param_seq_vec | param_seq_scalar | arith_guard | str | str_parse_int | str_pred | str_split | state_transition)"
+                "unknown discover_pipeline kind '{other}' (expected seq | interval | seq_vec | interval_merge | seq_group | param_seq_vec | param_seq_scalar | arith_guard | str | str_parse_int | str_pred | str_split | adt | state_transition)"
             )),
         }
     }
@@ -2305,5 +2383,31 @@ mod tests {
             .await
             .unwrap();
         assert!(out_split.content.contains("\"exact\":true"), "{}", out_split.content);
+
+        let out_adt = suite
+            .execute(
+                TOOL_AESSENCE_REASON,
+                json!({
+                    "mode": "discover_pipeline",
+                    "kind": "adt",
+                    "struct_name": "MinStack",
+                    "examples": [{
+                        "init_args": [],
+                        "steps": [
+                            { "op": "push", "arg": 5 },
+                            { "op": "push", "arg": 2 },
+                            { "op": "min", "out": { "some": 2 } },
+                            { "op": "pop", "out": { "some": 2 } },
+                            { "op": "min", "out": { "some": 5 } },
+                            { "op": "len", "out": 1 }
+                        ]
+                    }]
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(out_adt.content.contains("\"exact\":true"), "{}", out_adt.content);
+        assert!(out_adt.content.contains("pub struct MinStack"), "{}", out_adt.content);
     }
 }

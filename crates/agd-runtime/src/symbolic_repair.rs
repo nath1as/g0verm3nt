@@ -11,13 +11,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use aessence::code_scope::{
-    CodeModel, GuardMutation, extract_interval_io_witnesses, extract_interval_merge_io_witnesses,
-    extract_param_seq_scalar_io_witnesses, extract_param_seq_vec_io_witnesses,
-    extract_rust_model, extract_seq_group_io_witnesses, extract_seq_io_witnesses,
-    extract_seq_vec_io_witnesses, extract_str_io_witnesses, extract_str_opt_int_io_witnesses,
-    extract_str_pred_io_witnesses, extract_str_split_io_witnesses, extract_test_io_witnesses,
-    generate_guard_mutations, localize_fault,
+    CodeModel, GuardMutation, extract_adt_traces, extract_interval_io_witnesses,
+    extract_interval_merge_io_witnesses, extract_param_seq_scalar_io_witnesses,
+    extract_param_seq_vec_io_witnesses, extract_rust_model, extract_seq_group_io_witnesses,
+    extract_seq_io_witnesses, extract_seq_vec_io_witnesses, extract_str_io_witnesses,
+    extract_str_opt_int_io_witnesses, extract_str_pred_io_witnesses,
+    extract_str_split_io_witnesses, extract_test_io_witnesses, generate_guard_mutations,
+    localize_fault,
 };
+use aessence::promises::lambda::adt_synth::discover_adt_struct;
 use aessence::promises::lambda::compose_synth::{
     discover_composed_seq_fn, discover_interval_span_fn,
 };
@@ -692,6 +694,129 @@ fn try_whole_fn_pipeline_repair(
     None
 }
 
+fn find_struct_and_impl_span(src: &str, struct_name: &str) -> Option<(usize, usize)> {
+    let mut start_byte: Option<usize> = None;
+    let mut end_byte: Option<usize> = None;
+    let mut depth = 0i32;
+    let mut in_block = false;
+    let mut off = 0usize;
+    let s_pat1 = format!("pub struct {struct_name}");
+    let s_pat2 = format!("struct {struct_name}");
+    let i_pat = format!("impl {struct_name}");
+    for line in src.split_inclusive('\n') {
+        let t = line.trim();
+        let is_target_struct = (t.starts_with(&s_pat1)
+            && !t[s_pat1.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+            || (t.starts_with(&s_pat2)
+                && !t[s_pat2.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'));
+        let is_target_impl = t.starts_with(&i_pat)
+            && !t[i_pat.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        if !in_block && is_target_struct && start_byte.is_none() {
+            start_byte = Some(off);
+            in_block = true;
+            depth = 0;
+        } else if !in_block && is_target_impl && start_byte.is_some() {
+            in_block = true;
+            depth = 0;
+        }
+        if in_block {
+            for ch in line.chars() {
+                if ch == '{' {
+                    depth += 1;
+                } else if ch == '}' {
+                    depth -= 1;
+                }
+            }
+            if depth <= 0 && line.contains('}') {
+                in_block = false;
+                end_byte = Some(off + line.len());
+            }
+        }
+        off += line.len();
+    }
+    Some((start_byte?, end_byte?))
+}
+
+fn try_whole_struct_adt_repair(
+    workspace_root: &Path,
+    runner: &VerifyRunner,
+    backups: &BTreeMap<String, String>,
+    file_refs: &[(&str, &str)],
+) -> Option<SymbolicRepairReceipt> {
+    let all_traces = extract_adt_traces(file_refs);
+    if all_traces.is_empty() {
+        return None;
+    }
+    let mut by_name: BTreeMap<String, Vec<aessence::promises::lambda::adt_synth::AdtTrace>> =
+        BTreeMap::new();
+    for (name, tr) in all_traces {
+        by_name.entry(name).or_default().push(tr);
+    }
+    let mut cur_files = backups.clone();
+    let mut originals_touched: BTreeMap<String, String> = BTreeMap::new();
+    let mut notes = Vec::new();
+    let mut attempts = 0usize;
+    let (_, mut cur_fails, _) = runner.run();
+
+    for (sname, traces) in by_name {
+        let Some(synth) = discover_adt_struct(&sname, &traces) else {
+            continue;
+        };
+        let mut target_hit: Option<(String, usize, usize)> = None;
+        for (file, src) in &cur_files {
+            if let Some((bs, be)) = find_struct_and_impl_span(src, &sname) {
+                target_hit = Some((file.clone(), bs, be));
+                break;
+            }
+        }
+        let Some((file, bs, be)) = target_hit else {
+            continue;
+        };
+        let orig_cur = cur_files.get(&file).cloned()?;
+        let mut patched = String::with_capacity(orig_cur.len() + synth.rust_code.len());
+        patched.push_str(&orig_cur[..bs]);
+        patched.push_str(&synth.rust_code);
+        patched.push_str(&orig_cur[be..]);
+        let full = workspace_root.join(&file);
+        if fs::write(&full, patched.as_bytes()).is_err() {
+            continue;
+        }
+        attempts += 1;
+        let (ok, fails, _) = runner.run();
+        if ok {
+            notes.push(format!("{file}:{sname}"));
+            let mut files_patched: Vec<String> = originals_touched.keys().cloned().collect();
+            if !files_patched.contains(&file) {
+                files_patched.push(file);
+            }
+            return Some(SymbolicRepairReceipt {
+                files_patched,
+                summary: format!(
+                    "Synthesized stateful ADT struct(s) [{}] ({attempts} trial(s), verified by `{}`, 0 LLM tokens).",
+                    notes.join(", "),
+                    runner.label()
+                ),
+                verify_cmd: runner.label(),
+                attempts,
+            });
+        }
+        if fails < cur_fails {
+            originals_touched
+                .entry(file.clone())
+                .or_insert_with(|| backups.get(&file).cloned().unwrap_or_default());
+            cur_files.insert(file, patched);
+            cur_fails = fails;
+            notes.push(format!("{sname}"));
+        } else {
+            let _ = fs::write(&full, orig_cur.as_bytes());
+        }
+    }
+    for (file, orig) in originals_touched {
+        let _ = fs::write(workspace_root.join(file), orig.as_bytes());
+    }
+    None
+}
+
 /// Attempt bounded, test-verified symbolic repair over a failing Rust workspace at `0` LLM tokens.
 /// Returns `None` if the baseline already passes or no candidate passes cleanly; rolls back all
 /// modified files verbatim on every non-passing candidate.
@@ -752,6 +877,10 @@ pub fn try_symbolic_rust_repair_with_action(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
+    if let Some(receipt) = try_whole_struct_adt_repair(workspace_root, &runner, &backups, &file_refs)
+    {
+        return Some(receipt);
+    }
     let model = extract_rust_model(&file_refs);
     if let Some(receipt) =
         try_whole_fn_pipeline_repair(workspace_root, &runner, &model, &backups, base_fails)
@@ -1330,6 +1459,67 @@ fn t_tags() {
         assert!(receipt.summary.contains("slugify"), "{}", receipt.summary);
         assert!(receipt.summary.contains("valid_code"), "{}", receipt.summary);
         assert!(receipt.summary.contains("parse_tags"), "{}", receipt.summary);
+    }
+
+    #[test]
+    fn repairs_stubbed_min_stack_and_ring_buffer_adts_at_zero_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            r#"pub struct MinStack {
+    _unused: (),
+}
+impl MinStack {
+    pub fn new() -> Self { Self { _unused: () } }
+    pub fn push(&mut self, _v: i64) {}
+    pub fn pop(&mut self) -> Option<i64> { None }
+    pub fn min(&self) -> Option<i64> { None }
+    pub fn len(&self) -> usize { 0 }
+}
+
+pub struct RingBuffer {
+    _unused: (),
+}
+impl RingBuffer {
+    pub fn new(_cap: usize) -> Self { Self { _unused: () } }
+    pub fn push(&mut self, _v: i64) {}
+    pub fn pop(&mut self) -> Option<i64> { None }
+    pub fn len(&self) -> usize { 0 }
+}
+
+#[test]
+fn t_min_stack() {
+    let mut s = MinStack::new();
+    s.push(5);
+    s.push(2);
+    s.push(7);
+    assert_eq!(s.min(), Some(2));
+    assert_eq!(s.pop(), Some(7));
+    assert_eq!(s.pop(), Some(2));
+    assert_eq!(s.min(), Some(5));
+    assert_eq!(s.len(), 1);
+}
+
+#[test]
+fn t_ring() {
+    let mut q = RingBuffer::new(2);
+    q.push(1);
+    q.push(2);
+    q.push(3);
+    assert_eq!(q.len(), 2);
+    assert_eq!(q.pop(), Some(2));
+    assert_eq!(q.pop(), Some(3));
+    assert_eq!(q.pop(), None);
+}
+"#,
+        )
+        .unwrap();
+        let receipt = try_symbolic_rust_repair(dir.path(), "Fix failing t_min_stack t_ring")
+            .expect("should repair MinStack and RingBuffer ADTs");
+        assert!(receipt.summary.contains("0 LLM tokens"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("MinStack"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("RingBuffer"), "{}", receipt.summary);
     }
 
     #[test]
