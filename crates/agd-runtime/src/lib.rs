@@ -41,6 +41,7 @@ pub mod secret_index;
 pub mod scheduler;
 pub mod store_file;
 pub mod store_home;
+pub mod symbolic_repair;
 pub mod telemetry;
 pub(crate) mod tasks;
 pub(crate) mod threads;

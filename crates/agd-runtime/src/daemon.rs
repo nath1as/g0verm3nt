@@ -3857,6 +3857,17 @@ async fn execute_queued_turn(
     };
     let has_speculative_replay = speculative_replay.is_some();
     let speculative_direct_reply = speculative_replay.as_ref().map(|r| r.summary.clone());
+    let symbolic_repair_direct_reply = if is_local_turn
+        && matches!(turn.source, InputSource::InteractiveUser)
+        && effective_taint <= TaintLevel::LocalRepo
+        && discover_direct_reply.is_none()
+        && speculative_direct_reply.is_none()
+    {
+        crate::symbolic_repair::try_symbolic_rust_repair(&res.workspace_root, &turn.user_text)
+            .map(|r| r.summary)
+    } else {
+        None
+    };
     if let Some(rep) = speculative_replay {
         pre_turn_parts.push(format!(
             "<aessence_speculative_replay status=\"verified_exit_0\" lesson=\"{}\" path=\"{}\" verify_cmd=\"{}\">\n{}\n</aessence_speculative_replay>\nConfirm this verified change in one short line; do not re-edit.",
@@ -3981,6 +3992,7 @@ async fn execute_queued_turn(
 
     let zero_llm_reply = speculative_direct_reply
         .or(discover_direct_reply)
+        .or(symbolic_repair_direct_reply)
         .or(presolved_direct_reply)
         .or(fresh_fact_direct_reply);
     let gbnf_fast_reply = if zero_llm_reply.is_none()
