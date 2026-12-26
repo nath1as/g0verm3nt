@@ -275,10 +275,34 @@ pub fn try_symbolic_rust_repair_with_action(
     }
 
     // Never touch an already-passing workspace.
-    let (base_ok, base_fails, base_log) = runner.run();
+    let (mut base_ok, mut base_fails, mut base_log) = runner.run();
+    if base_ok {
+        return None;
+    }
+    let mut compile_fix_note: Option<String> = None;
+    if (base_fails == 0 || base_fails == usize::MAX || base_log.contains("error[E"))
+        && let Some(msg) = crate::cegar::try_symbolic_compile_repair(workspace_root)
+    {
+        let (ok2, fails2, log2) = runner.run();
+        if ok2 {
+            return Some(SymbolicRepairReceipt {
+                files_patched: Vec::new(),
+                summary: msg,
+                verify_cmd: runner.label(),
+                attempts: 1,
+            });
+        }
+        compile_fix_note = Some(msg);
+        base_ok = ok2;
+        base_fails = fails2;
+        base_log = log2;
+    }
+    let _ = compile_fix_note;
     if base_ok || base_fails == 0 || base_fails == usize::MAX {
         return None;
     }
+    // Refresh backups after any compile fix that unlocked runtime tests.
+    let backups = collect_rs_files(workspace_root);
 
     let file_refs: Vec<(&str, &str)> = backups
         .iter()

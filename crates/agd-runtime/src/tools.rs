@@ -416,6 +416,7 @@ pub struct BuiltInToolSuite<B: ContinuumBackend + Send + 'static> {
     diff_tracker: Arc<Mutex<TurnDiffTracker>>,
     pending_reread: Arc<Mutex<BTreeSet<String>>>,
     epoch_read_cache: EpochReadCache,
+    code_index: Arc<Mutex<aessence::code_scope::IncrementalCodeIndex>>,
     effector: Arc<dyn Effector>,
     host_key: Arc<Mutex<Option<(String, String)>>>,
     default_sandbox: SandboxProfile,
@@ -519,6 +520,7 @@ impl<B: ContinuumBackend + Send + 'static> Clone for BuiltInToolSuite<B> {
             diff_tracker: Arc::clone(&self.diff_tracker),
             pending_reread: Arc::clone(&self.pending_reread),
             epoch_read_cache: Arc::clone(&self.epoch_read_cache),
+            code_index: Arc::clone(&self.code_index),
             effector: Arc::clone(&self.effector),
             host_key: Arc::clone(&self.host_key),
             default_sandbox: self.default_sandbox,
@@ -575,6 +577,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             diff_tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
             pending_reread: Arc::new(Mutex::new(BTreeSet::new())),
             epoch_read_cache: Arc::default(),
+            code_index: Arc::new(Mutex::new(aessence::code_scope::IncrementalCodeIndex::new())),
             effector,
             host_key: Arc::new(Mutex::new(None)),
             default_sandbox: SandboxProfile::WorktreeRwNetDisabled,
@@ -3005,7 +3008,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 .into_iter()
                 .filter_map(Result::ok)
             {
-                if rs_files.len() >= 8 {
+                if rs_files.len() >= 128 {
                     break;
                 }
                 let p = entry.path();
@@ -3044,7 +3047,14 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                     .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                     .filter(|t| t.starts_with("test_") && t.len() >= 6)
                     .collect();
-                let model = aessence::code_scope::extract_rust_model(&refs);
+                let model = {
+                    let mut idx = self
+                        .code_index
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let _ = idx.sync_files(&refs);
+                    idx.model().clone()
+                };
                 let loc =
                     aessence::code_scope::localize_fault(&model, &explicit_tests, user_text);
                 let slice = loc.format_compact_slice(4);

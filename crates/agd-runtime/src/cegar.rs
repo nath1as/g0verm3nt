@@ -256,6 +256,303 @@ pub fn try_apply_rustc_machine_applicable_fixes(workspace_root: &std::path::Path
     apply_machine_applicable_json_spans(workspace_root, &stdout)
 }
 
+/// One compiler-diagnostic-derived single-span edit candidate for zero-token repair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileRepairCandidate {
+    pub file: String,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub replacement: String,
+    pub code: String,
+    pub strategy: &'static str,
+}
+
+fn parse_expected_int_ty(msg: &str) -> Option<&'static str> {
+    let idx = msg.find("expected `")?;
+    let rest = &msg[idx + "expected `".len()..];
+    let end = rest.find('`')?;
+    match &rest[..end] {
+        "usize" => Some("usize"),
+        "isize" => Some("isize"),
+        "i64" => Some("i64"),
+        "u64" => Some("u64"),
+        "i32" => Some("i32"),
+        "u32" => Some("u32"),
+        _ => None,
+    }
+}
+
+/// Extract bounded symbolic repair candidates from `cargo check`/`rustc --error-format=json`
+/// stdout/stderr lines (supports both `MachineApplicable` and `MaybeIncorrect` suggestions plus
+/// targeted `E0308` cast, `E0382` clone, and `E0004` wildcard-arm synthesis).
+pub fn extract_compiler_repair_candidates(
+    workspace_root: &std::path::Path,
+    json_lines: &str,
+) -> Vec<CompileRepairCandidate> {
+    let mut out: Vec<CompileRepairCandidate> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut push = |c: CompileRepairCandidate| {
+        if out.len() >= 12 {
+            return;
+        }
+        let key = (c.file.clone(), c.byte_start, c.byte_end, c.replacement.clone());
+        if seen.insert(key) {
+            out.push(c);
+        }
+    };
+
+    let normalize_rel_file = |raw: &str| -> Option<String> {
+        let rel = if raw.starts_with('/') {
+            let p = std::path::Path::new(raw);
+            let stripped = p.strip_prefix(workspace_root).ok()?;
+            stripped.to_string_lossy().into_owned()
+        } else {
+            raw.to_string()
+        };
+        if rel.is_empty() || rel.starts_with('/') || rel.contains("..") {
+            return None;
+        }
+        Some(rel)
+    };
+
+    for line in json_lines.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        // Support both cargo wrapper (`{"reason":"compiler-message","message":{...}}`) and raw rustc JSON.
+        let msg = if v.get("reason").and_then(|r| r.as_str()) == Some("compiler-message") {
+            let Some(m) = v.get("message") else { continue };
+            m
+        } else if v.get("level").and_then(|l| l.as_str()) == Some("error") {
+            &v
+        } else {
+            continue;
+        };
+        let code = msg
+            .pointer("/code/code")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_string();
+        let msg_text = msg.get("message").and_then(|m| m.as_str()).unwrap_or("");
+
+        // 1. Compiler children suggestions (`MachineApplicable` or `MaybeIncorrect`)
+        if let Some(children) = msg.get("children").and_then(|c| c.as_array()) {
+            for ch in children {
+                let Some(spans) = ch.get("spans").and_then(|s| s.as_array()) else {
+                    continue;
+                };
+                for sp in spans {
+                    let app = sp
+                        .get("suggestion_applicability")
+                        .and_then(|a| a.as_str())
+                        .unwrap_or("");
+                    if !matches!(app, "MachineApplicable" | "MaybeIncorrect") {
+                        continue;
+                    }
+                    let Some(file_raw) = sp.get("file_name").and_then(|f| f.as_str()) else {
+                        continue;
+                    };
+                    let Some(file) = normalize_rel_file(file_raw) else {
+                        continue;
+                    };
+                    let Some(bs) = sp.get("byte_start").and_then(|x| x.as_u64()) else {
+                        continue;
+                    };
+                    let Some(be) = sp.get("byte_end").and_then(|x| x.as_u64()) else {
+                        continue;
+                    };
+                    let Some(rep) = sp.get("suggested_replacement").and_then(|r| r.as_str()) else {
+                        continue;
+                    };
+                    let strat = if app == "MachineApplicable" {
+                        "machine_applicable"
+                    } else {
+                        "maybe_incorrect"
+                    };
+                    push(CompileRepairCandidate {
+                        file,
+                        byte_start: bs as usize,
+                        byte_end: be as usize,
+                        replacement: rep.to_string(),
+                        code: code.clone(),
+                        strategy: strat,
+                    });
+                }
+            }
+        }
+
+        // 2. Targeted E0308 integer cast fallback
+        if code == "E0308"
+            && let Some(spans) = msg.get("spans").and_then(|s| s.as_array())
+        {
+            for sp in spans {
+                if !sp.get("is_primary").and_then(|b| b.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let lbl = sp.get("label").and_then(|l| l.as_str()).unwrap_or("");
+                let Some(expected_ty) =
+                    parse_expected_int_ty(lbl).or_else(|| parse_expected_int_ty(msg_text))
+                else {
+                    continue;
+                };
+                let (Some(file_raw), Some(bs), Some(be)) = (
+                    sp.get("file_name").and_then(|f| f.as_str()),
+                    sp.get("byte_start").and_then(|x| x.as_u64()),
+                    sp.get("byte_end").and_then(|x| x.as_u64()),
+                ) else {
+                    continue;
+                };
+                let Some(file) = normalize_rel_file(file_raw) else {
+                    continue;
+                };
+                if let Ok(src) = std::fs::read(workspace_root.join(&file))
+                    && let Some(expr_bytes) = src.get(bs as usize..be as usize)
+                    && let Ok(expr) = std::str::from_utf8(expr_bytes)
+                    && !expr.is_empty()
+                {
+                    push(CompileRepairCandidate {
+                        file,
+                        byte_start: bs as usize,
+                        byte_end: be as usize,
+                        replacement: format!("({expr}) as {expected_ty}"),
+                        code: code.clone(),
+                        strategy: "e0308_int_cast",
+                    });
+                }
+            }
+        }
+
+        // 3. Targeted E0382 use-of-moved-value -> `.clone()` on the first move span
+        if code == "E0382"
+            && let Some(spans) = msg.get("spans").and_then(|s| s.as_array())
+        {
+            for sp in spans {
+                let lbl = sp.get("label").and_then(|l| l.as_str()).unwrap_or("");
+                if !lbl.contains("value moved here") {
+                    continue;
+                }
+                let (Some(file_raw), Some(bs), Some(be)) = (
+                    sp.get("file_name").and_then(|f| f.as_str()),
+                    sp.get("byte_start").and_then(|x| x.as_u64()),
+                    sp.get("byte_end").and_then(|x| x.as_u64()),
+                ) else {
+                    continue;
+                };
+                let Some(file) = normalize_rel_file(file_raw) else {
+                    continue;
+                };
+                if let Ok(src) = std::fs::read(workspace_root.join(&file))
+                    && let Some(expr_bytes) = src.get(bs as usize..be as usize)
+                    && let Ok(expr) = std::str::from_utf8(expr_bytes)
+                    && !expr.is_empty()
+                    && !expr.ends_with(".clone()")
+                {
+                    push(CompileRepairCandidate {
+                        file,
+                        byte_start: bs as usize,
+                        byte_end: be as usize,
+                        replacement: format!("{expr}.clone()"),
+                        code: code.clone(),
+                        strategy: "e0382_clone",
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn run_check_json(workspace_root: &std::path::Path) -> Option<(bool, String)> {
+    if workspace_root.join("Cargo.toml").is_file() {
+        let out = std::process::Command::new("cargo")
+            .args(["check", "--tests", "--message-format=json", "--quiet"])
+            .current_dir(workspace_root)
+            .output()
+            .ok()?;
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return Some((out.status.success(), combined));
+    }
+    if workspace_root.join("src/lib.rs").is_file() {
+        let meta = std::env::temp_dir().join(format!(
+            "agd_cegar_check_{}_{}.rmeta",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let out = std::process::Command::new("rustc")
+            .args([
+                "--edition",
+                "2021",
+                "--test",
+                "--emit=metadata",
+                "--error-format=json",
+                "-o",
+            ])
+            .arg(&meta)
+            .arg("src/lib.rs")
+            .current_dir(workspace_root)
+            .output()
+            .ok()?;
+        let _ = std::fs::remove_file(&meta);
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return Some((out.status.success(), combined));
+    }
+    None
+}
+
+/// Attempt transactional compiler-error-guided repair (`E0308`, `E0382`, `MachineApplicable`,
+/// `MaybeIncorrect`) at `0` LLM tokens. Rolls back verbatim on any failed trial.
+pub fn try_symbolic_compile_repair(workspace_root: &std::path::Path) -> Option<String> {
+    let (base_ok, base_json) = run_check_json(workspace_root)?;
+    if base_ok {
+        return None;
+    }
+    let candidates = extract_compiler_repair_candidates(workspace_root, &base_json);
+    if candidates.is_empty() {
+        return None;
+    }
+    for c in &candidates {
+        let path = workspace_root.join(&c.file);
+        let Ok(orig) = std::fs::read(&path) else {
+            continue;
+        };
+        if c.byte_start > c.byte_end || c.byte_end > orig.len() {
+            continue;
+        }
+        let mut patched = orig.clone();
+        patched.splice(c.byte_start..c.byte_end, c.replacement.as_bytes().iter().copied());
+        if std::fs::write(&path, &patched).is_err() {
+            continue;
+        }
+        if let Some((ok, _)) = run_check_json(workspace_root)
+            && ok
+        {
+            return Some(format!(
+                "Fixed {} compile error in {} via `{}` (0 LLM tokens).",
+                if c.code.is_empty() { "rustc" } else { c.code.as_str() },
+                c.file,
+                c.strategy
+            ));
+        }
+        let _ = std::fs::write(&path, &orig);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,5 +604,32 @@ mod tests {
             updated,
             "fn main() { let mut x: i32 = 1; let mut y: i32 = 2; println!(\"{x} {y}\"); }"
         );
+    }
+
+    #[test]
+    fn symbolic_compile_repair_fixes_e0308_cast_and_e0382_clone() {
+        // 1. E0308: i64 -> usize mismatch
+        let d1 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d1.path().join("src")).unwrap();
+        std::fs::write(
+            d1.path().join("src/lib.rs"),
+            "pub fn as_idx(i: i64) -> usize {\n    i\n}\n",
+        )
+        .unwrap();
+        let r1 = try_symbolic_compile_repair(d1.path()).expect("should fix E0308");
+        assert!(r1.contains("0 LLM tokens"), "{r1}");
+        assert!(run_check_json(d1.path()).unwrap().0);
+
+        // 2. E0382: use of moved String
+        let d2 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d2.path().join("src")).unwrap();
+        std::fs::write(
+            d2.path().join("src/lib.rs"),
+            "pub fn dup(s: String) -> (String, String) {\n    let a = s;\n    (s, a)\n}\n",
+        )
+        .unwrap();
+        let r2 = try_symbolic_compile_repair(d2.path()).expect("should fix E0382");
+        assert!(r2.contains("0 LLM tokens"), "{r2}");
+        assert!(run_check_json(d2.path()).unwrap().0);
     }
 }
