@@ -364,6 +364,43 @@ pub struct AgdConfig {
     /// How `shard_recall` and `match_text` find their answer (`[recall]`).
     #[serde(default)]
     pub recall: RecallSettings,
+    /// Optional local `aessence_conceptd` verifying proxy + wake-sleep bridge (`[concept_bridge]`).
+    #[serde(default)]
+    pub concept_bridge: ConceptBridgeSettings,
+}
+
+/// `[concept_bridge]` in `config.toml` (disabled by default; also enabled by `AGD_CONCEPTD_URL`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConceptBridgeSettings {
+    pub enabled: bool,
+    pub daemon_url: String,
+    pub conceptd_bin: PathBuf,
+    pub state_dir: Option<PathBuf>,
+    pub min_confidence: f64,
+    pub clash_threshold: f64,
+    /// When enabled and `AGD_LOCAL_URL` is not explicitly set, route `providers.local.base_url`
+    /// through `<daemon_url>/v1` so `golem` hits `aessence_conceptd` directly.
+    pub route_local_via_proxy: bool,
+    /// Auto-register the taint-safe `HookEvent::Sleep` consolidation hook on local daemons.
+    pub auto_register_sleep_hook: bool,
+    pub eval_timeout_ms: u64,
+}
+
+impl Default for ConceptBridgeSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            daemon_url: crate::concept_bridge::DEFAULT_CONCEPTD_URL.to_string(),
+            conceptd_bin: PathBuf::from("aessence_conceptd"),
+            state_dir: None,
+            min_confidence: crate::concept_bridge::DEFAULT_MIN_CONFIDENCE,
+            clash_threshold: crate::concept_bridge::DEFAULT_CLASH_THRESHOLD,
+            route_local_via_proxy: true,
+            auto_register_sleep_hook: true,
+            eval_timeout_ms: 1_500,
+        }
+    }
 }
 
 /// `[recall]` in `config.toml`.
@@ -572,6 +609,7 @@ impl Default for AgdConfig {
             apperception: ApperceptionSettings::default(),
             store: StoreSettings::default(),
             recall: RecallSettings::default(),
+            concept_bridge: ConceptBridgeSettings::default(),
         }
     }
 }
@@ -621,11 +659,12 @@ impl AgdConfig {
             })
         };
 
+        let explicit_local_url = non_empty(get_env("AGD_LOCAL_URL"));
         if let Some(model) = non_empty(get_env("AGD_MODEL")) {
             self.default_model = model;
         }
-        if let Some(local_url) = non_empty(get_env("AGD_LOCAL_URL")) {
-            self.providers.local.base_url = local_url;
+        if let Some(local_url) = &explicit_local_url {
+            self.providers.local.base_url = local_url.clone();
         }
         if let Some(fast_model) = non_empty(get_env("AGD_FAST_MODEL")) {
             self.decider.fast_model = Some(fast_model);
@@ -635,6 +674,28 @@ impl AgdConfig {
         }
         if let Some(router_model) = non_empty(get_env("AGD_ROUTER_MODEL")) {
             self.decider.router_model = Some(router_model);
+        }
+        if let Some(conceptd_url) = non_empty(get_env(crate::concept_bridge::CONCEPTD_URL_ENV)) {
+            self.concept_bridge.enabled = true;
+            self.concept_bridge.daemon_url = conceptd_url;
+        }
+        if let Some(bin) = non_empty(get_env("AGD_CONCEPTD_BIN")) {
+            self.concept_bridge.conceptd_bin = PathBuf::from(bin);
+        }
+        if let Some(dir) = non_empty(get_env("AGD_CONCEPTD_STATE_DIR")) {
+            self.concept_bridge.state_dir = Some(PathBuf::from(dir));
+        }
+        if self.concept_bridge.enabled
+            && self.concept_bridge.route_local_via_proxy
+            && explicit_local_url.is_none()
+        {
+            let base = self.concept_bridge.daemon_url.trim().trim_end_matches('/');
+            let v1 = if base.ends_with("/v1") {
+                base.to_string()
+            } else {
+                format!("{base}/v1")
+            };
+            self.providers.local.base_url = v1;
         }
     }
 
@@ -1830,5 +1891,26 @@ mod store_settings_tests {
             RecallIndex::Scan
         );
         assert!(AgdConfig::from_toml_str("[recall]\nindex = \"fast\"\n").is_err());
+    }
+
+    #[test]
+    fn concept_bridge_env_enables_proxy_and_respects_explicit_local_url() {
+        let mut cfg = AgdConfig::default();
+        assert!(!cfg.concept_bridge.enabled);
+        cfg.apply_env_overrides_with(|k| match k {
+            "AGD_CONCEPTD_URL" => Some("http://127.0.0.1:8085".into()),
+            _ => None,
+        });
+        assert!(cfg.concept_bridge.enabled);
+        assert_eq!(cfg.providers.local.base_url, "http://127.0.0.1:8085/v1");
+
+        let mut override_cfg = AgdConfig::default();
+        override_cfg.apply_env_overrides_with(|k| match k {
+            "AGD_CONCEPTD_URL" => Some("http://127.0.0.1:8085".into()),
+            "AGD_LOCAL_URL" => Some("http://127.0.0.1:9999/v1".into()),
+            _ => None,
+        });
+        assert!(override_cfg.concept_bridge.enabled);
+        assert_eq!(override_cfg.providers.local.base_url, "http://127.0.0.1:9999/v1");
     }
 }

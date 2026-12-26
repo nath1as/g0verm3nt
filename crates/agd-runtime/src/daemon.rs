@@ -2808,6 +2808,8 @@ struct TurnLoopResources {
     telemetry: Arc<Telemetry>,
     apperception: Arc<Apperception>,
     store: Arc<StoreWatch>,
+    concept_bridge: Option<crate::concept_bridge::ConceptBridgeConfig>,
+    concept_eval_timeout_ms: u64,
     /// `--a-disable tier0`: the harness adds no tier-0 sections of its own.
     plain_tier0: bool,
 }
@@ -3573,8 +3575,9 @@ async fn execute_queued_turn(
         }
     };
 
+    let is_auto_selection = matches!(model_selection, TurnModelSelection::Auto { .. });
     let DeciderTurnPlan {
-        model_alias,
+        mut model_alias,
         escalation_model,
         scout_model,
         strategy,
@@ -3635,6 +3638,34 @@ async fn execute_queued_turn(
     // written from up to date, so that the store's own staleness sees an external change.
     res.builtin_suite.refresh_note_sources().await;
     let mut pre_turn_parts = Vec::new();
+    if let Some(cb) = &res.concept_bridge
+        && let Some(eval) = crate::concept_bridge::eval_turn_async(
+            cb,
+            &turn.user_text,
+            res.concept_eval_timeout_ms,
+        )
+        .await
+    {
+        let decision = crate::concept_bridge::route_concept_reply(
+            &eval,
+            cb.min_confidence,
+            cb.clash_threshold,
+        );
+        pre_turn_parts.push(crate::concept_bridge::format_pre_turn_grounding(
+            &eval, &decision,
+        ));
+        if matches!(
+            decision,
+            crate::concept_bridge::ConceptRouteDecision::EscalateToTeacher { .. }
+        ) && is_auto_selection
+            && let Some(deep) = escalation_model
+                .as_deref()
+                .or(res.decider.deep_model.as_deref())
+            && deep != model_alias
+        {
+            model_alias = deep.to_string();
+        }
+    }
     if res.workspace_root != previous_root {
         pre_turn_parts.push(format!("Workspace for this turn: {}", res.workspace_root.display()));
     }
@@ -4297,6 +4328,27 @@ impl DaemonHost {
                 eprintln!("agd: warning: {line}");
             }
             hooks_config = HooksConfig::default();
+        } else if agd_config.concept_bridge.enabled && agd_config.concept_bridge.auto_register_sleep_hook {
+            let already_registered = hooks_config
+                .hooks
+                .iter()
+                .any(|h| h.name == "aessence_concept_sleep");
+            if !already_registered {
+                let state_dir = agd_config
+                    .concept_bridge
+                    .state_dir
+                    .clone()
+                    .unwrap_or_else(|| cfg.store_dir.join("aessence_conceptd"));
+                let mirror_path = cfg.store_dir.join("mirror").join("epoch-000001.jsonl");
+                hooks_config.hooks.push(
+                    crate::concept_bridge::sleep_consolidation_hook_entry(
+                        &agd_config.concept_bridge.conceptd_bin,
+                        mirror_path,
+                        state_dir,
+                        &agd_config.concept_bridge.daemon_url,
+                    ),
+                );
+            }
         }
         // The provider-key vault: `vault.json` beside the store (`aex/`, `mirror/`,
         // `mcp_pins.json`), opened (and so checked) before anything is served.
@@ -4842,6 +4894,20 @@ impl DaemonHost {
             telemetry: Arc::clone(&telemetry),
             apperception: Arc::clone(&apperception),
             store: Arc::clone(&store),
+            concept_bridge: agd_config.concept_bridge.enabled.then(|| {
+                crate::concept_bridge::ConceptBridgeConfig {
+                    daemon_base_url: agd_config.concept_bridge.daemon_url.clone(),
+                    conceptd_bin: agd_config.concept_bridge.conceptd_bin.clone(),
+                    state_dir: agd_config
+                        .concept_bridge
+                        .state_dir
+                        .clone()
+                        .unwrap_or_else(|| cfg.store_dir.join("aessence_conceptd")),
+                    min_confidence: agd_config.concept_bridge.min_confidence,
+                    clash_threshold: agd_config.concept_bridge.clash_threshold,
+                }
+            }),
+            concept_eval_timeout_ms: agd_config.concept_bridge.eval_timeout_ms,
         };
         let loop_handle = tokio::spawn(run_continuum_loop(loop_res));
         if store_homed {

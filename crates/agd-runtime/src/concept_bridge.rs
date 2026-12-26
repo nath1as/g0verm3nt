@@ -17,12 +17,15 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use agd_core::schema::{
     ContentBlock, HookEvent, InputSource, StreamExchange, TaintLevel, TurnOutcome,
 };
 use agd_providers::ChatCompletionsConfig;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 use crate::hooks::HookEntry;
 
@@ -303,6 +306,97 @@ pub fn write_verified_experiences_jsonl(
         writeln!(file, "{line}")?;
     }
     file.flush()
+}
+
+/// Format a compact pre-turn grounding notice for `agathodaemond`'s `pre_turn_parts`.
+pub fn format_pre_turn_grounding(
+    eval: &ConceptEvalResponse,
+    decision: &ConceptRouteDecision,
+) -> String {
+    let conf = eval
+        .probs
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(0.0f64, f64::max);
+    let action = match decision {
+        ConceptRouteDecision::LocalAnswer { verdict, .. } => {
+            format!("proceed_local(verdict={verdict})")
+        }
+        ConceptRouteDecision::Clarify { atom_index, reason, .. } => {
+            format!("clarify(atom={atom_index}: {reason})")
+        }
+        ConceptRouteDecision::EscalateToTeacher { reason, .. } => {
+            format!("escalate({reason})")
+        }
+    };
+    format!(
+        "<aessence_concept_grounding domain=\"{}\" verdict=\"{}\" conf=\"{conf:.3}\" clash=\"{:.3}\" action=\"{action}\" />",
+        eval.domain, eval.verdict, eval.clash_prob
+    )
+}
+
+fn parse_http_host_port(base_url: &str) -> Option<(String, String)> {
+    let rest = base_url.trim().strip_prefix("http://")?;
+    let (host_port, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/')),
+        None => (rest, ""),
+    };
+    if host_port.is_empty() {
+        return None;
+    }
+    let host_port = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:80")
+    };
+    let base_path = raw_path.strip_suffix("/v1").unwrap_or(raw_path).to_string();
+    Some((host_port, base_path))
+}
+
+/// Fail-open async loopback call to `aessence_conceptd` `POST /v1/aessence/eval`.
+///
+/// Returns `None` on connection refusal, timeout, or malformed response so an offline
+/// `aessence_conceptd` daemon never blocks or crashes `golem`.
+pub async fn eval_turn_async(
+    cfg: &ConceptBridgeConfig,
+    user_text: &str,
+    timeout_ms: u64,
+) -> Option<ConceptEvalResponse> {
+    let (host_port, base_path) = parse_http_host_port(&cfg.daemon_base_url)?;
+    let body = serde_json::json!({ "query": user_text }).to_string();
+    let req = format!(
+        "POST {base_path}/v1/aessence/eval HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let timeout = Duration::from_millis(timeout_ms.max(50));
+    let fut = async {
+        let mut stream = TcpStream::connect(&host_port).await.ok()?;
+        stream.write_all(req.as_bytes()).await.ok()?;
+        stream.flush().await.ok()?;
+        let mut raw = Vec::with_capacity(1024);
+        stream.read_to_end(&mut raw).await.ok()?;
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let hdr = std::str::from_utf8(&raw[..split]).ok()?;
+        let status: u16 = hdr
+            .lines()
+            .next()?
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()?;
+        if !(200..300).contains(&status) {
+            return None;
+        }
+        serde_json::from_slice::<ConceptEvalResponse>(&raw[split + 4..]).ok()
+    };
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(res) => res,
+        Err(_) => {
+            tracing::debug!(url = %cfg.daemon_base_url, "aessence_conceptd eval timed out");
+            None
+        }
+    }
 }
 
 /// Build a native [`HookEntry`] for `HookEvent::Sleep` invoking `aessence_conceptd sleep`.
@@ -589,5 +683,45 @@ mod tests {
             .build_request("aessence-belnap-moe", &plan, &GenerateOptions::default())
             .unwrap();
         assert_eq!(req.url, "http://127.0.0.1:8085/v1/chat/completions");
+    }
+
+    #[tokio::test]
+    async fn eval_turn_async_roundtrips_and_fails_open_when_offline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let body = r#"{"domain":"epistemic_4val","verdict":"distinction","probs":[0.05,0.05,0.05,0.85],"clash_prob":0.85,"clarify_atom":null,"should_escalate":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let cfg = ConceptBridgeConfig {
+            daemon_base_url: format!("http://{addr}"),
+            ..Default::default()
+        };
+        let eval = eval_turn_async(&cfg, "Check contradiction clash", 1_000)
+            .await
+            .expect("mock conceptd eval must succeed");
+        srv.await.unwrap();
+        assert_eq!(eval.verdict, "distinction");
+        let decision = route_concept_reply(&eval, cfg.min_confidence, cfg.clash_threshold);
+        assert!(matches!(decision, ConceptRouteDecision::EscalateToTeacher { .. }));
+        let tag = format_pre_turn_grounding(&eval, &decision);
+        assert!(tag.contains("aessence_concept_grounding"));
+        assert!(tag.contains("clash=\"0.850\""));
+
+        // Closed port must fail open (return None).
+        let dead_cfg = ConceptBridgeConfig {
+            daemon_base_url: "http://127.0.0.1:1".into(),
+            ..Default::default()
+        };
+        assert!(eval_turn_async(&dead_cfg, "hi", 200).await.is_none());
     }
 }
