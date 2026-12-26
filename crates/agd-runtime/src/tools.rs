@@ -2992,6 +2992,68 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             }
         }
 
+        // 3. Aessence formal Rust fault-localization slice when prompt references test failures.
+        if user_text.contains("FAILED")
+            || user_text.contains("assertion")
+            || user_text.contains("panicked at")
+            || user_text.contains("test_")
+        {
+            let mut rs_files: Vec<(String, String)> = Vec::new();
+            let mut rs_seen: BTreeSet<String> = BTreeSet::new();
+            for entry in walkdir::WalkDir::new(&host.root)
+                .max_depth(4)
+                .into_iter()
+                .filter_map(Result::ok)
+            {
+                if rs_files.len() >= 8 {
+                    break;
+                }
+                let p = entry.path();
+                if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let rel = p
+                    .strip_prefix(&host.root)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if rel.starts_with("target/")
+                    || rel.starts_with(".git/")
+                    || is_sensitive_path_str(&rel)
+                    || !rs_seen.insert(rel.clone())
+                {
+                    continue;
+                }
+                let Ok(meta) = std::fs::metadata(p) else {
+                    continue;
+                };
+                if meta.len() > 65_536 {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(p) else {
+                    continue;
+                };
+                rs_files.push((rel, text));
+            }
+            if !rs_files.is_empty() {
+                let refs: Vec<(&str, &str)> = rs_files
+                    .iter()
+                    .map(|(p, c)| (p.as_str(), c.as_str()))
+                    .collect();
+                let explicit_tests: Vec<&str> = user_text
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .filter(|t| t.starts_with("test_") && t.len() >= 6)
+                    .collect();
+                let model = aessence::code_scope::extract_rust_model(&refs);
+                let loc =
+                    aessence::code_scope::localize_fault(&model, &explicit_tests, user_text);
+                let slice = loc.format_compact_slice(4);
+                if !slice.is_empty() {
+                    blocks.insert(0, slice);
+                }
+            }
+        }
+
         if blocks.is_empty() {
             None
         } else {
@@ -7661,5 +7723,38 @@ mod effector_tests {
         assert!(pre.contains("pub fn insert"), "{pre}");
         assert!(!pre.contains("pub fn new"), "must skip sibling method new: {pre}");
         assert!(!pre.contains("pub fn len"), "must skip sibling method len: {pre}");
+    }
+
+    #[tokio::test]
+    async fn prehydrate_injects_aessence_fault_slice_on_failing_test_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(
+            ws.join("src/parser.rs"),
+            "pub fn parse_limit(raw: &str) -> Option<usize> {\n    let val: usize = raw.trim().parse().ok()?;\n    if val <= 1024 { Some(val) } else { None }\n}\n\n#[test]\nfn test_parse_limit_rejects_zero() {\n    assert_eq!(parse_limit(\"0\"), None);\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("src/cache.rs"),
+            "pub struct LruPinCache { cap: usize }\nimpl LruPinCache {\n    pub fn evict(&mut self) {\n        if self.cap == 0 { return; }\n    }\n}\n",
+        )
+        .unwrap();
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = Arc::new(
+            BuiltInToolSuite::new(ws, backend).with_elision(ElisionConfig::local_compact()),
+        );
+        let pre = suite
+            .prehydrate_symbols_and_frames(
+                "test test_parse_limit_rejects_zero ... FAILED\nassertion left == right failed: Some(0) != None",
+                &PolicyConfig::default_personal(),
+                &Principal::Continuum,
+                TaintLevel::LocalRepo,
+                4_096,
+            )
+            .await
+            .expect("should inject aessence_fault_slice");
+        assert!(pre.contains("<aessence_fault_slice>"), "{pre}");
+        assert!(pre.contains("parse_limit"), "{pre}");
     }
 }

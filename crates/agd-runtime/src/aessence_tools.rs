@@ -289,10 +289,114 @@ fn try_presolve_truth_table(user_text: &str) -> Option<PresolvedAessence> {
     })
 }
 
-/// Deterministically pre-solve embedded 4-valued Belnap circuits or 2..=4-variable Boolean
-/// truth tables in `< 1 ms` so the LLM spends zero CoT tokens rediscovering exact answers.
+fn parse_int_fn_sig(user_text: &str) -> Option<(String, Vec<String>, String, bool)> {
+    let start = user_text.find("pub fn ")?;
+    let rest = &user_text[start + "pub fn ".len()..];
+    let lp = rest.find('(')?;
+    let rp = rest[lp + 1..].find(')')? + lp + 1;
+    let fn_name = rest[..lp].trim();
+    if fn_name.is_empty() || !fn_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let params_raw = &rest[lp + 1..rp];
+    let mut params = Vec::new();
+    let mut int_ty = String::new();
+    for part in params_raw.split(',') {
+        let (pname, pty) = part.split_once(':')?;
+        let pn = pname.trim();
+        let pt = pty.trim();
+        if !matches!(pt, "i64" | "usize" | "i32" | "u64" | "u32") {
+            return None;
+        }
+        if int_ty.is_empty() {
+            int_ty = pt.to_string();
+        } else if int_ty != pt {
+            return None;
+        }
+        params.push(pn.to_string());
+    }
+    if params.is_empty() {
+        return None;
+    }
+    let after = rest[rp + 1..].trim_start();
+    let ret_part = after.strip_prefix("->")?.trim_start();
+    let ret_tok: String = ret_part
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '<' | '>'))
+        .collect();
+    let is_option = ret_tok == format!("Option<{int_ty}>");
+    if !is_option && ret_tok != int_ty {
+        return None;
+    }
+    Some((fn_name.to_string(), params, int_ty, is_option))
+}
+
+fn try_presolve_bounded_int(user_text: &str) -> Option<PresolvedAessence> {
+    let (fn_name, params, int_ty, is_option) = parse_int_fn_sig(user_text)?;
+    let mut rows = Vec::new();
+    let mut outs = Vec::new();
+    for line in user_text.lines() {
+        let t = line.trim();
+        let Some((lhs, rhs)) = t.split_once("->") else {
+            continue;
+        };
+        if lhs.contains("pub fn ") || lhs.contains('(') || lhs.contains(':') {
+            continue;
+        }
+        let nums: Option<Vec<i64>> = lhs
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse::<i64>().ok())
+            .collect();
+        let Some(row) = nums else { continue };
+        if row.len() != params.len() {
+            continue;
+        }
+        let out_raw = rhs.trim();
+        let parsed_out = if out_raw == "None" {
+            Some(None)
+        } else if let Some(inner) = out_raw.strip_prefix("Some(").and_then(|s| s.strip_suffix(')')) {
+            inner.trim().parse::<i64>().ok().map(Some)
+        } else if !is_option {
+            out_raw.parse::<i64>().ok().map(Some)
+        } else {
+            None
+        };
+        let Some(val) = parsed_out else { continue };
+        rows.push(row);
+        outs.push(val);
+    }
+    if rows.len() < 3 {
+        return None;
+    }
+    let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
+    let res = aessence::promises::lambda::arith_synth::discover_bounded_int_fn(
+        &param_refs,
+        &rows,
+        &outs,
+    )?;
+    if !res.exact {
+        return None;
+    }
+    let code = res.to_rust_fn(&fn_name, &param_refs, &int_ty);
+    let block = format!(
+        "<aessence_presolved mode=\"discover_int\" matched=\"{}/{}\">\n{}\n</aessence_presolved>",
+        res.matched, res.total, code.trim_end()
+    );
+    Some(PresolvedAessence {
+        mode: "discover_int",
+        answer: code,
+        block,
+    })
+}
+
+/// Deterministically pre-solve embedded 4-valued Belnap circuits, 2..=4-variable Boolean
+/// truth tables, or bounded integer / `Option<T>` validators in `< 2 ms` so the LLM spends
+/// zero CoT tokens rediscovering exact answers.
 pub fn try_presolve_turn_text(user_text: &str) -> Option<PresolvedAessence> {
-    try_presolve_belnap_circuit(user_text).or_else(|| try_presolve_truth_table(user_text))
+    try_presolve_belnap_circuit(user_text)
+        .or_else(|| try_presolve_truth_table(user_text))
+        .or_else(|| try_presolve_bounded_int(user_text))
 }
 
 fn extract_target_rs_path(user_text: &str) -> Option<String> {
@@ -321,25 +425,40 @@ fn extract_bool_fn_sig(user_text: &str) -> Option<String> {
     Some(sig.to_string())
 }
 
-/// Apply an exact pre-solved `discover` Boolean expression directly to an explicitly named
-/// `.rs` file with an explicit `pub fn ... -> bool` signature, verifying compilation with
+/// Apply an exact pre-solved `discover` Boolean or `discover_int` bounded-integer function
+/// directly to an explicitly named `.rs` file, verifying compilation with
 /// `rustc --edition 2021 --crate-type lib --emit=metadata`. Rolls back verbatim on any failure.
 pub fn try_apply_presolved_discover(
     workspace_root: &std::path::Path,
     user_text: &str,
     pre: &PresolvedAessence,
 ) -> Option<String> {
-    if pre.mode != "discover" || pre.answer.contains('\n') || pre.answer.contains("unsafe ") {
+    if pre.answer.contains("unsafe ") {
         return None;
     }
     let rel = extract_target_rs_path(user_text)?;
-    let sig = extract_bool_fn_sig(user_text)?;
+    let (code, label) = match pre.mode {
+        "discover" if !pre.answer.contains('\n') => {
+            let sig = extract_bool_fn_sig(user_text)?;
+            (
+                format!("{sig} {{\n    {}\n}}\n", pre.answer),
+                format!("exact Boolean function `{sig}`"),
+            )
+        }
+        "discover_int" if pre.answer.starts_with("pub fn ") => {
+            let first = pre.answer.lines().next().unwrap_or("pub fn");
+            (
+                pre.answer.clone(),
+                format!("exact bounded-integer function `{}`", first.trim_end_matches(" {")),
+            )
+        }
+        _ => return None,
+    };
     let full = workspace_root.join(&rel);
     let backup = std::fs::read(&full).ok();
     if let Some(parent) = full.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let code = format!("{sig} {{\n    {}\n}}\n", pre.answer);
     if std::fs::write(&full, code.as_bytes()).is_err() {
         return None;
     }
@@ -356,7 +475,7 @@ pub fn try_apply_presolved_discover(
     let _ = std::fs::remove_file(&meta_out);
     if ok {
         Some(format!(
-            "Synthesized and verified exact Boolean function `{sig}` in {rel} (0 LLM tokens)."
+            "Synthesized and verified {label} in {rel} (0 LLM tokens)."
         ))
     } else {
         if let Some(orig) = backup {
@@ -806,5 +925,25 @@ mod tests {
         let written = std::fs::read_to_string(dir.path().join("src/lib.rs")).unwrap();
         assert!(written.contains("pub fn rule(a: bool, b: bool, c: bool, d: bool) -> bool"));
         assert!(written.contains("((a ^ b) && c) || (!a && d)"));
+    }
+
+    #[test]
+    fn presolved_bounded_int_synthesizes_and_verifies_option_validator() {
+        let dir = tempfile::tempdir().unwrap();
+        let prompt = "Implement `pub fn parse_limit(n: i64) -> Option<i64>` in `src/limit.rs` matching:\n\
+0 -> None\n\
+1 -> Some(1)\n\
+50 -> Some(50)\n\
+100 -> Some(100)\n\
+101 -> None\n\
+500 -> None\n";
+        let pre = try_presolve_turn_text(prompt).expect("should presolve bounded int");
+        assert_eq!(pre.mode, "discover_int");
+        assert!(pre.block.contains("matched=\"6/6\""));
+        let msg = try_apply_presolved_discover(dir.path(), prompt, &pre)
+            .expect("should write and rustc-verify bounded int fn");
+        assert!(msg.contains("0 LLM tokens"), "{msg}");
+        let written = std::fs::read_to_string(dir.path().join("src/limit.rs")).unwrap();
+        assert!(written.contains("pub fn parse_limit(n: i64) -> Option<i64>"), "{written}");
     }
 }
