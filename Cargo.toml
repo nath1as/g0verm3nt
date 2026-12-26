@@ -46,6 +46,7 @@ tokio = { version = "1.54.1", features = ["net", "rt", "rt-multi-thread", "time"
 toml = "0.9.12"
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
+zeroize = "1.9.2"
 
 [profile.dev.package.blake3]
 opt-level = 3

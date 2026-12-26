@@ -9,6 +9,7 @@
 //! - [`webhook`] — GitHub App HMAC-SHA256 webhook verification, deduplication, and PR proposal formatting.
 //! - [`billing`] — Idempotent per-tenant billing ledger, Stripe Meter Event export, and receipt reconciliation.
 //! - [`lifecycle`] — T5 tenant export bundle and verified cryptographic deletion.
+//! - [`openai_proxy`] — Drop-in OpenAI-compatible amplified proxy (`GET /v1/models`, `POST /v1/chat/completions`) with strict ZDR and anti-training isolation.
 //! - [`server`] — Pure `tokio::net::TcpListener` HTTP/1.1 + RFC 6455 WebSocket-to-UDS relay server.
 
 pub mod auth;
@@ -16,6 +17,7 @@ pub mod billing;
 pub mod egress;
 pub mod jobs;
 pub mod lifecycle;
+pub mod openai_proxy;
 pub mod server;
 pub mod tenant;
 pub mod webhook;

@@ -11,7 +11,9 @@ use base64::engine::general_purpose::STANDARD;
 use clap::Parser;
 
 use agd_gateway::auth::TokenVerifier;
+use agd_gateway::openai_proxy::UpstreamOpenAiConfig;
 use agd_gateway::server::{GatewayConfig, run_gateway};
+use zeroize::Zeroizing;
 
 #[derive(Debug, Parser)]
 #[command(name = "agd-gateway", about = "Multi-tenant hosted gateway for agathodaemon")]
@@ -36,6 +38,14 @@ struct Cli {
     github_webhook_secret: Option<String>,
     #[arg(long)]
     shared_pool_dir: Option<PathBuf>,
+    #[arg(long)]
+    upstream_openai_url: Option<String>,
+    #[arg(long)]
+    upstream_api_key_env: Option<String>,
+    #[arg(long, default_value = "qwen4-35b-a3b")]
+    upstream_model: String,
+    #[arg(long, default_value_t = false)]
+    allow_loopback_upstream: bool,
 }
 
 fn load_api_keys(path: &Path, verifier: &mut TokenVerifier) -> Result<(), String> {
@@ -75,6 +85,13 @@ async fn main() {
         load_api_keys(keys_path, &mut verifier).expect("failed to load --api-keys-file");
     }
 
+    let upstream_api_key = cli
+        .upstream_api_key_env
+        .as_deref()
+        .and_then(|env_name| std::env::var(env_name).ok())
+        .filter(|v| !v.is_empty())
+        .map(Zeroizing::new);
+
     let config = GatewayConfig {
         listen_addr: cli.listen,
         data_dir: cli.data_dir,
@@ -83,6 +100,13 @@ async fn main() {
         allow_loopback_conceptd: cli.allow_loopback_conceptd,
         github_webhook_secret: cli.github_webhook_secret.map(|s| s.into_bytes()),
         shared_pool_dir: cli.shared_pool_dir,
+        upstream_openai: UpstreamOpenAiConfig {
+            endpoint_url: cli.upstream_openai_url,
+            api_key: upstream_api_key,
+            default_model: cli.upstream_model,
+            allow_loopback: cli.allow_loopback_upstream,
+            ..UpstreamOpenAiConfig::default()
+        },
         ..GatewayConfig::default()
     };
 

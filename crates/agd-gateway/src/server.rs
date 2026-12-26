@@ -47,6 +47,8 @@ pub struct GatewayConfig {
     pub max_ws_connection_duration: Duration,
     pub github_webhook_secret: Option<Vec<u8>>,
     pub shared_pool_dir: Option<PathBuf>,
+    pub upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig,
+    pub privacy_policy: crate::openai_proxy::PrivacyPolicy,
 }
 
 impl Default for GatewayConfig {
@@ -61,6 +63,8 @@ impl Default for GatewayConfig {
             max_ws_connection_duration: Duration::from_secs(MAX_WS_CONNECTION_SECS),
             github_webhook_secret: None,
             shared_pool_dir: None,
+            upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig::default(),
+            privacy_policy: crate::openai_proxy::PrivacyPolicy::strict_zdr(),
         }
     }
 }
@@ -70,9 +74,12 @@ pub struct GatewayState {
     pub registry: TenantRegistry,
     pub jobs: RwLock<BTreeMap<String, JobRecord>>,
     pub billing: BillingLedger,
+    pub zdr_meter: crate::openai_proxy::ZdrMeterLedger,
     pub webhook_deduper: WebhookDeduper,
     pub github_webhook_secret: Option<Vec<u8>>,
     pub shared_pool: Option<Arc<agd_aex::SharedPool>>,
+    pub upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig,
+    pub privacy_policy: crate::openai_proxy::PrivacyPolicy,
     pub uds_dir: PathBuf,
     pub conceptd_url: Option<String>,
     pub allow_loopback_conceptd: bool,
@@ -92,9 +99,12 @@ impl GatewayState {
             registry: TenantRegistry::new(&config.data_dir, config.default_quota),
             jobs: RwLock::new(BTreeMap::new()),
             billing: BillingLedger::new(),
+            zdr_meter: crate::openai_proxy::ZdrMeterLedger::new(),
             webhook_deduper: WebhookDeduper::new(),
             github_webhook_secret: config.github_webhook_secret.clone(),
             shared_pool,
+            upstream_openai: config.upstream_openai.clone(),
+            privacy_policy: config.privacy_policy,
             uds_dir: config.uds_dir.clone(),
             conceptd_url: config.conceptd_url.clone(),
             allow_loopback_conceptd: config.allow_loopback_conceptd,
@@ -314,20 +324,43 @@ fn status_reason(code: u16) -> &'static str {
     }
 }
 
+async fn write_raw_response_with_headers(
+    stream: &mut TcpStream,
+    code: u16,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> std::io::Result<()> {
+    let reason = status_reason(code);
+    let mut head = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.flush().await
+}
+
+async fn write_json_response_with_headers<T: Serialize>(
+    stream: &mut TcpStream,
+    code: u16,
+    extra_headers: &[(&str, &str)],
+    payload: &T,
+) -> std::io::Result<()> {
+    let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+    write_raw_response_with_headers(stream, code, "application/json", extra_headers, &body).await
+}
+
 async fn write_json_response<T: Serialize>(
     stream: &mut TcpStream,
     code: u16,
     payload: &T,
 ) -> std::io::Result<()> {
-    let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
-    let reason = status_reason(code);
-    let head = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(&body).await?;
-    stream.flush().await
+    write_json_response_with_headers(stream, code, &[], payload).await
 }
 
 async fn write_error(stream: &mut TcpStream, code: u16, msg: impl Into<String>) -> std::io::Result<()> {
@@ -781,9 +814,67 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             return write_error(&mut stream, 403, "cross-tenant delete denied").await;
         }
         return match delete_tenant(&state, tenant_id).await {
-            Ok(receipt) => write_json_response(&mut stream, 200, &receipt).await,
+            Ok(receipt) => {
+                state.zdr_meter.purge_tenant(tenant_id);
+                write_json_response(&mut stream, 200, &receipt).await
+            }
             Err(TenantError::Deleted) => write_error(&mut stream, 403, "tenant_deleted").await,
             Err(err) => write_error(&mut stream, 400, err.to_string()).await,
+        };
+    }
+
+    if req.method == "GET" && req.path == "/v1/models" {
+        let payload =
+            crate::openai_proxy::build_models_list_json(&state.upstream_openai.default_model);
+        let hdrs = [
+            ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
+            ("X-Agd-Training", state.privacy_policy.training_header_value()),
+        ];
+        return write_json_response_with_headers(&mut stream, 200, &hdrs, &payload).await;
+    }
+
+    if req.method == "POST" && req.path == "/v1/chat/completions" {
+        return match crate::openai_proxy::handle_chat_completion(
+            &req.body,
+            &state.upstream_openai,
+            state.privacy_policy,
+        )
+        .await
+        {
+            Ok(resp) => {
+                state.zdr_meter.record(
+                    &auth.tenant_id,
+                    resp.zero_token_hit,
+                    resp.truncation_escalated,
+                    resp.prompt_tokens,
+                    resp.completion_tokens,
+                    resp.tokens_saved,
+                );
+                let saved_str = resp.tokens_saved.to_string();
+                let zero_str = if resp.zero_token_hit { "true" } else { "false" };
+                let hdrs = [
+                    ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
+                    ("X-Agd-Training", state.privacy_policy.training_header_value()),
+                    ("X-Agd-Route", resp.route.as_str()),
+                    ("X-Agd-Tokens-Saved", saved_str.as_str()),
+                    ("X-Agd-Zero-Token-Hit", zero_str),
+                ];
+                write_raw_response_with_headers(
+                    &mut stream,
+                    resp.status,
+                    resp.content_type,
+                    &hdrs,
+                    &resp.body,
+                )
+                .await
+            }
+            Err(crate::openai_proxy::ProxyError::EgressBlocked(msg)) => {
+                write_error(&mut stream, 403, msg).await
+            }
+            Err(crate::openai_proxy::ProxyError::UpstreamNotConfigured) => {
+                write_error(&mut stream, 503, "upstream openai endpoint not configured").await
+            }
+            Err(err) => write_error(&mut stream, 502, err.to_string()).await,
         };
     }
 
@@ -2272,5 +2363,355 @@ mod tests {
         assert_eq!(v["blake3"], expected_motif_hash);
 
         handle.shutdown().await;
+    }
+
+    async fn http_call_raw(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        auth: Option<&str>,
+        body: Option<&[u8]>,
+    ) -> (u16, BTreeMap<String, String>, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let b = body.unwrap_or(&[]);
+        let auth_hdr = match auth {
+            Some(a) => format!("Authorization: {a}\r\n"),
+            None => String::new(),
+        };
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            b.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        s.write_all(b).await.unwrap();
+        s.flush().await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let split = find_header_end(&raw).unwrap();
+        let hdr_str = std::str::from_utf8(&raw[..split]).unwrap();
+        let status = hdr_str
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let mut hdrs = BTreeMap::new();
+        for line in hdr_str.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        (status, hdrs, raw[split + 4..].to_vec())
+    }
+
+    fn dir_contains_bytes(root: &std::path::Path, needle: &[u8]) -> bool {
+        if !root.exists() {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if dir_contains_bytes(&p, needle) {
+                    return true;
+                }
+            } else if let Ok(data) = std::fs::read(&p)
+                && data.windows(needle.len()).any(|w| w == needle)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn zdr_openai_proxy_e2e_turn0_json_and_sse_with_zero_disk_persistence() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-zdr", "tenant-zdr");
+
+        let config = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(config, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        // 1. GET /v1/models
+        let (st, hdrs, body) =
+            http_call_raw(addr, "GET", "/v1/models", Some("Bearer key-zdr"), None).await;
+        assert_eq!(st, 200);
+        assert_eq!(hdrs.get("x-agd-zdr").map(String::as_str), Some("enforced"));
+        assert_eq!(
+            hdrs.get("x-agd-training").map(String::as_str),
+            Some("disabled")
+        );
+        let models: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(models["object"], "list");
+        assert_eq!(models["data"][0]["zdr"], true);
+        assert_eq!(models["data"][0]["training"], false);
+
+        // 2. Non-streaming Turn-0 synthesis at 0 upstream tokens
+        let req_json = serde_json::json!({
+            "model": "qwen4-35b-a3b",
+            "stream": false,
+            "messages": [{
+                "role": "user",
+                "content": "// CANARY_ZDR_TURN0_7741\n#[test] fn t_gcd() { assert_eq!(gcd(12, 18), 6); assert_eq!(gcd(7, 5), 1); assert_eq!(gcd(0, 9), 9); }"
+            }]
+        });
+        let (st, hdrs, body) = http_call_raw(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some("Bearer key-zdr"),
+            Some(&serde_json::to_vec(&req_json).unwrap()),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(hdrs.get("x-agd-zdr").map(String::as_str), Some("enforced"));
+        assert_eq!(
+            hdrs.get("x-agd-training").map(String::as_str),
+            Some("disabled")
+        );
+        assert_eq!(
+            hdrs.get("x-agd-zero-token-hit").map(String::as_str),
+            Some("true")
+        );
+        let resp: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            resp["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("pub fn gcd")
+        );
+
+        // 3. Streaming SSE Turn-0 synthesis
+        let mut req_sse = req_json.clone();
+        req_sse["stream"] = serde_json::json!(true);
+        let (st, hdrs, body) = http_call_raw(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some("Bearer key-zdr"),
+            Some(&serde_json::to_vec(&req_sse).unwrap()),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(
+            hdrs.get("content-type").map(String::as_str),
+            Some("text/event-stream")
+        );
+        let sse_txt = String::from_utf8_lossy(&body);
+        assert!(sse_txt.contains("pub fn gcd") && sse_txt.contains("data: [DONE]"));
+
+        // Verify content-free meter incremented and zero prompt bytes hit disk.
+        let meter = handle.state.zdr_meter.summarize("tenant-zdr");
+        assert_eq!(meter.requests_total, 2);
+        assert_eq!(meter.zero_token_hits, 2);
+        assert!(!dir_contains_bytes(data_dir.path(), b"CANARY_ZDR_TURN0_7741"));
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn zdr_openai_proxy_forwards_escalates_truncation_and_zero_canary_on_disk() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+
+        // Mock upstream OpenAI server returning finish_reason="length" on call 1, "stop" on call 2.
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let call_count = Arc::new(AtomicU64::new(0));
+        let saw_zdr_prefs = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cc_clone = Arc::clone(&call_count);
+        let zdr_clone = Arc::clone(&saw_zdr_prefs);
+        let mock_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut s, _) = upstream_listener.accept().await.unwrap();
+                let req = read_http_request(&mut s).await.unwrap().unwrap();
+                let body_v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                if body_v.pointer("/provider/data_collection") == Some(&serde_json::json!("deny"))
+                    && body_v.pointer("/provider/zdr") == Some(&serde_json::json!(true))
+                {
+                    zdr_clone.store(true, Ordering::Relaxed);
+                }
+                let n = cc_clone.fetch_add(1, Ordering::Relaxed);
+                let payload = if n == 0 {
+                    serde_json::json!({
+                        "id": "u1",
+                        "object": "chat.completion",
+                        "model": "qwen4-35b-a3b",
+                        "choices": [{ "index": 0, "message": { "role": "assistant", "content": "half..." }, "finish_reason": "length" }],
+                        "usage": { "prompt_tokens": 20, "completion_tokens": 1024 }
+                    })
+                } else {
+                    assert!(body_v["max_tokens"].as_u64().unwrap() >= 2048);
+                    serde_json::json!({
+                        "id": "u2",
+                        "object": "chat.completion",
+                        "model": "qwen4-35b-a3b",
+                        "choices": [{ "index": 0, "message": { "role": "assistant", "content": "complete answer" }, "finish_reason": "stop" }],
+                        "usage": { "prompt_tokens": 25, "completion_tokens": 42 }
+                    })
+                };
+                let b = serde_json::to_vec(&payload).unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    b.len()
+                );
+                s.write_all(head.as_bytes()).await.unwrap();
+                s.write_all(&b).await.unwrap();
+                s.flush().await.unwrap();
+            }
+        });
+
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-fwd", "tenant-fwd");
+        let config = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig {
+                endpoint_url: Some(format!("http://{upstream_addr}/v1/chat/completions")),
+                allow_loopback: true,
+                inject_zdr_provider_prefs: true,
+                enable_truncation_escalation: true,
+                ..crate::openai_proxy::UpstreamOpenAiConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(config, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        let mut noisy = String::new();
+        for i in 0..80 {
+            noisy.push_str(&format!("   Compiling crate-{i} v1.0.0\n"));
+        }
+        noisy.push_str("error[E0425]: cannot find value `x`\n");
+        let req_json = serde_json::json!({
+            "model": "qwen4-35b-a3b",
+            "max_tokens": 1024,
+            "messages": [
+                { "role": "system", "content": "CANARY_ZDR_SECRET_9917 system" },
+                { "role": "tool", "content": noisy },
+                { "role": "user", "content": "Explain CANARY_ZDR_SECRET_9917 error briefly" }
+            ]
+        });
+        let (st, hdrs, body) = http_call_raw(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some("Bearer key-fwd"),
+            Some(&serde_json::to_vec(&req_json).unwrap()),
+        )
+        .await;
+        mock_task.await.unwrap();
+
+        assert_eq!(st, 200);
+        assert!(saw_zdr_prefs.load(Ordering::Relaxed));
+        assert_eq!(call_count.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            hdrs.get("x-agd-route").map(String::as_str),
+            Some("upstream_trunc_continued")
+        );
+        let saved: u64 = hdrs["x-agd-tokens-saved"].parse().unwrap();
+        assert!(saved > 100, "expected compaction savings, got {saved}");
+        let resp: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(resp["choices"][0]["message"]["content"], "complete answer");
+
+        // Zero bytes of canary prompt ever touched disk!
+        assert!(!dir_contains_bytes(data_dir.path(), b"CANARY_ZDR_SECRET_9917"));
+
+        let meter = handle.state.zdr_meter.summarize("tenant-fwd");
+        assert_eq!(meter.truncation_escalations, 1);
+        assert_eq!(meter.requests_total, 1);
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn zdr_openai_proxy_enforces_ssrf_guard_and_blocks_deleted_tenants() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-s", "tenant-s");
+
+        // Loopback upstream blocked when allow_loopback == false.
+        let config = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig {
+                endpoint_url: Some("http://127.0.0.1:8080/v1/chat/completions".to_string()),
+                allow_loopback: false,
+                ..crate::openai_proxy::UpstreamOpenAiConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(config, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        let req_json = serde_json::json!({
+            "messages": [{ "role": "user", "content": "hello" }]
+        });
+        let (st, _) = http_call(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some("Bearer key-s"),
+            Some(&serde_json::to_vec(&req_json).unwrap()),
+        )
+        .await;
+        assert_eq!(st, 403);
+
+        // Deleted tenant blocked on both /v1/models and /v1/chat/completions.
+        let (st, _) = http_call(
+            addr,
+            "DELETE",
+            "/v1/tenants/tenant-s",
+            Some("Bearer key-s"),
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let (st, _) = http_call(addr, "GET", "/v1/models", Some("Bearer key-s"), None).await;
+        assert_eq!(st, 403);
+        let (st, _) = http_call(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some("Bearer key-s"),
+            Some(&serde_json::to_vec(&req_json).unwrap()),
+        )
+        .await;
+        assert_eq!(st, 403);
+
+        handle.shutdown().await;
+
+        // Metadata IP always rejected even when allow_loopback == true.
+        let meta_cfg = crate::openai_proxy::UpstreamOpenAiConfig {
+            endpoint_url: Some("http://169.254.169.254/latest/meta-data/".to_string()),
+            allow_loopback: true,
+            ..crate::openai_proxy::UpstreamOpenAiConfig::default()
+        };
+        let err = crate::openai_proxy::handle_chat_completion(
+            &serde_json::to_vec(&req_json).unwrap(),
+            &meta_cfg,
+            crate::openai_proxy::PrivacyPolicy::strict_zdr(),
+        )
+        .await;
+        assert!(matches!(
+            err,
+            Err(crate::openai_proxy::ProxyError::EgressBlocked(_))
+        ));
     }
 }
