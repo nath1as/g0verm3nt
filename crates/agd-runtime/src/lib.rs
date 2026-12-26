@@ -13,6 +13,7 @@
 
 pub mod apperception;
 pub mod bench;
+pub mod concept_bridge;
 pub mod config;
 pub mod daemon;
 pub mod desktop;

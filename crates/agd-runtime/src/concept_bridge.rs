@@ -1,0 +1,593 @@
+//! Bridge between `g0verm3nt` (`agathodaemond` + `golem`) and the local self-updating
+//! `aessence_conceptd` conceptual inference / wake-sleep daemon.
+//!
+//! Enforces all host-side epistemic & security guardrails without delegating policy
+//! authority to model weights:
+//! 1. **Taint quarantine**: [`extract_verified_experiences`] strictly drops
+//!    `TaintLevel::UntrustedExternal`, `InputSource::ExternalEvent`, non-`Completed`
+//!    turn outcomes, and errored/untrusted tool results before writing JSONL shards
+//!    for `aessence_conceptd sleep`.
+//! 2. **Domain-isolated updates**: routed strictly by `aessence_conceptd` using
+//!    deterministic conceptual signatures.
+//! 3. **Content-addressed provenance**: every emitted [`VerifiedExperience`] carries
+//!    a canonical BLAKE3 digest.
+//! 4. **Immutable gate & host authority**: [`route_concept_reply`] keeps escalation,
+//!    clarification, and policy decisions strictly inside `g0verm3nt`.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use agd_core::schema::{
+    ContentBlock, HookEvent, InputSource, StreamExchange, TaintLevel, TurnOutcome,
+};
+use agd_providers::ChatCompletionsConfig;
+use serde::{Deserialize, Serialize};
+
+use crate::hooks::HookEntry;
+
+/// Environment variable overriding the local `aessence_conceptd` daemon base URL.
+pub const CONCEPTD_URL_ENV: &str = "AGD_CONCEPTD_URL";
+/// Default local URL for `aessence_conceptd`.
+pub const DEFAULT_CONCEPTD_URL: &str = "http://127.0.0.1:8085";
+/// Default minimum 4-valued softmax probability to answer locally without escalation.
+pub const DEFAULT_MIN_CONFIDENCE: f64 = 0.70;
+/// Default clash probability ceiling before escalating to the teacher model.
+pub const DEFAULT_CLASH_THRESHOLD: f64 = 0.35;
+
+/// Configuration connecting `g0verm3nt` to a local `aessence_conceptd` daemon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConceptBridgeConfig {
+    pub daemon_base_url: String,
+    pub conceptd_bin: PathBuf,
+    pub state_dir: PathBuf,
+    pub min_confidence: f64,
+    pub clash_threshold: f64,
+}
+
+impl Default for ConceptBridgeConfig {
+    fn default() -> Self {
+        let daemon_base_url = std::env::var(CONCEPTD_URL_ENV)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_CONCEPTD_URL.to_string());
+        Self {
+            daemon_base_url,
+            conceptd_bin: PathBuf::from("aessence_conceptd"),
+            state_dir: PathBuf::from(".aessence_conceptd"),
+            min_confidence: DEFAULT_MIN_CONFIDENCE,
+            clash_threshold: DEFAULT_CLASH_THRESHOLD,
+        }
+    }
+}
+
+impl ConceptBridgeConfig {
+    /// Build a [`ChatCompletionsConfig`] wired directly into `agd-providers`'s
+    /// OpenAI-compatible local dialect (`<daemon_base_url>/v1`).
+    pub fn local_chat_completions_config(&self) -> ChatCompletionsConfig {
+        let base = self.daemon_base_url.trim().trim_end_matches('/');
+        let v1_url = if base.ends_with("/v1") {
+            base.to_string()
+        } else {
+            format!("{base}/v1")
+        };
+        ChatCompletionsConfig::local(v1_url)
+    }
+
+    /// Return the full URL for `POST /v1/aessence/eval`.
+    pub fn eval_url(&self) -> String {
+        let base = self.daemon_base_url.trim().trim_end_matches('/');
+        format!("{base}/v1/aessence/eval")
+    }
+
+    /// Return the full URL for `GET /health`.
+    pub fn health_url(&self) -> String {
+        let base = self.daemon_base_url.trim().trim_end_matches('/');
+        format!("{base}/health")
+    }
+}
+
+/// Structured response returned by `aessence_conceptd` `POST /v1/aessence/eval`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConceptEvalResponse {
+    pub domain: String,
+    pub verdict: String,
+    pub probs: [f64; 4],
+    pub clash_prob: f64,
+    pub clarify_atom: Option<usize>,
+    pub should_escalate: bool,
+}
+
+/// Host-side deterministic routing decision derived from a [`ConceptEvalResponse`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ConceptRouteDecision {
+    LocalAnswer {
+        domain: String,
+        verdict: String,
+        confidence: f64,
+    },
+    Clarify {
+        domain: String,
+        atom_index: usize,
+        reason: String,
+    },
+    EscalateToTeacher {
+        domain: String,
+        reason: String,
+    },
+}
+
+/// Apply `g0verm3nt`'s immutable epistemic routing gate to a conceptual daemon evaluation.
+///
+/// Contradictions (`distinction` or high `clash_prob`) are never averaged away locally:
+/// they always escalate. `outstanding` verdicts with an info-gain target request targeted
+/// clarification instead of guessing.
+pub fn route_concept_reply(
+    eval: &ConceptEvalResponse,
+    min_confidence: f64,
+    clash_threshold: f64,
+) -> ConceptRouteDecision {
+    let max_prob = eval
+        .probs
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(0.0f64, f64::max);
+
+    if eval.verdict == "distinction" || eval.clash_prob >= clash_threshold {
+        return ConceptRouteDecision::EscalateToTeacher {
+            domain: eval.domain.clone(),
+            reason: format!(
+                "clash detected (verdict={}, clash_prob={:.3} >= {clash_threshold:.3})",
+                eval.verdict, eval.clash_prob
+            ),
+        };
+    }
+
+    if eval.verdict == "outstanding"
+        && let Some(atom_index) = eval.clarify_atom
+    {
+        return ConceptRouteDecision::Clarify {
+            domain: eval.domain.clone(),
+            atom_index,
+            reason: format!("outstanding evidence; highest info-gain atom is {atom_index}"),
+        };
+    }
+
+    if eval.should_escalate || eval.verdict == "outstanding" || max_prob < min_confidence {
+        return ConceptRouteDecision::EscalateToTeacher {
+            domain: eval.domain.clone(),
+            reason: format!(
+                "insufficient confidence (verdict={}, max_prob={max_prob:.3}, min={min_confidence:.3})",
+                eval.verdict
+            ),
+        };
+    }
+
+    ConceptRouteDecision::LocalAnswer {
+        domain: eval.domain.clone(),
+        verdict: eval.verdict.clone(),
+        confidence: max_prob,
+    }
+}
+
+/// Sanitized, taint-verified exchange record emitted for `aessence_conceptd sleep`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedExperience {
+    pub seq: u64,
+    pub taint: TaintLevel,
+    pub user_text: String,
+    pub assistant_text: String,
+    pub outcome: TurnOutcome,
+    pub timestamp_ms: u64,
+    pub blake3_hex: String,
+}
+
+/// Counters explaining every accepted and quarantined/rejected exchange during filtering.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExperienceFilterStats {
+    pub total: usize,
+    pub accepted: usize,
+    pub quarantined_taint: usize,
+    pub quarantined_external_source: usize,
+    pub rejected_incomplete_outcome: usize,
+    pub rejected_tool_error: usize,
+    pub rejected_empty: usize,
+}
+
+/// Filter `StreamExchange` records for safe wake-sleep consolidation (Guardrail #1).
+///
+/// Only `Completed` exchanges with `taint <= TaintLevel::LocalRepo`, non-external
+/// input sources, zero `ToolResult::is_error` flags, zero untrusted tool results,
+/// and non-empty assistant text are allowed through.
+pub fn extract_verified_experiences(
+    exchanges: &[StreamExchange],
+) -> (Vec<VerifiedExperience>, ExperienceFilterStats) {
+    let mut kept = Vec::new();
+    let mut stats = ExperienceFilterStats {
+        total: exchanges.len(),
+        ..Default::default()
+    };
+
+    for ex in exchanges {
+        if ex.taint > TaintLevel::LocalRepo {
+            stats.quarantined_taint += 1;
+            continue;
+        }
+        if matches!(ex.source, InputSource::ExternalEvent { .. }) {
+            stats.quarantined_external_source += 1;
+            continue;
+        }
+        if ex.outcome != TurnOutcome::Completed {
+            stats.rejected_incomplete_outcome += 1;
+            continue;
+        }
+
+        let mut has_untrusted_tool = false;
+        let mut has_tool_error = false;
+        let mut text_parts = Vec::new();
+
+        for step in &ex.steps {
+            for tr in &step.tool_results {
+                if tr.taint > TaintLevel::LocalRepo {
+                    has_untrusted_tool = true;
+                }
+                if tr.is_error {
+                    has_tool_error = true;
+                }
+            }
+            for block in &step.blocks {
+                if let ContentBlock::Text { text } = block {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        text_parts.push(trimmed);
+                    }
+                }
+            }
+        }
+
+        if has_untrusted_tool {
+            stats.quarantined_taint += 1;
+            continue;
+        }
+        if has_tool_error {
+            stats.rejected_tool_error += 1;
+            continue;
+        }
+        if text_parts.is_empty() {
+            stats.rejected_empty += 1;
+            continue;
+        }
+
+        let assistant_text = text_parts.join("\n");
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"AGD_AESSENCE_EXP_V1\0");
+        hasher.update(&ex.seq.to_le_bytes());
+        hasher.update(ex.user_text.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(assistant_text.as_bytes());
+        let blake3_hex = hasher.finalize().to_hex().to_string();
+
+        stats.accepted += 1;
+        kept.push(VerifiedExperience {
+            seq: ex.seq,
+            taint: ex.taint,
+            user_text: ex.user_text.clone(),
+            assistant_text,
+            outcome: ex.outcome.clone(),
+            timestamp_ms: ex.timestamp_ms,
+            blake3_hex,
+        });
+    }
+
+    (kept, stats)
+}
+
+/// Write verified experience records as newline-delimited JSON ready for `aessence_conceptd sleep`.
+pub fn write_verified_experiences_jsonl(
+    path: impl AsRef<Path>,
+    experiences: &[VerifiedExperience],
+) -> std::io::Result<()> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    for exp in experiences {
+        let line = serde_json::to_string(exp)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        writeln!(file, "{line}")?;
+    }
+    file.flush()
+}
+
+/// Build a native [`HookEntry`] for `HookEvent::Sleep` invoking `aessence_conceptd sleep`.
+///
+/// Sets `max_taint: TaintLevel::LocalRepo` so `HookRunner` itself also blocks
+/// `UntrustedExternal` sessions, and `fail_closed: false` so background sleep
+/// consolidation can never brick an interactive session.
+pub fn sleep_consolidation_hook_entry(
+    conceptd_bin: impl AsRef<Path>,
+    mirror_path: impl AsRef<Path>,
+    state_dir: impl AsRef<Path>,
+    daemon_url: impl Into<String>,
+) -> HookEntry {
+    HookEntry {
+        name: "aessence_concept_sleep".to_string(),
+        event: HookEvent::Sleep,
+        command: vec![
+            conceptd_bin.as_ref().display().to_string(),
+            "sleep".to_string(),
+            "--mirror".to_string(),
+            mirror_path.as_ref().display().to_string(),
+            "--state-dir".to_string(),
+            state_dir.as_ref().display().to_string(),
+            "--daemon-url".to_string(),
+            daemon_url.into(),
+        ],
+        timeout_ms: 60_000,
+        max_stdout_bytes: 64 * 1024,
+        max_taint: TaintLevel::LocalRepo,
+        fail_closed: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agd_core::schema::{AssistantStep, ModelId, ProviderId, ToolResult};
+    use agd_providers::{GenerateOptions, ProviderDialect};
+    use crate::hooks::HooksConfig;
+
+    fn mk_exchange(
+        seq: u64,
+        source: InputSource,
+        taint: TaintLevel,
+        outcome: TurnOutcome,
+        text: &str,
+        tool_results: Vec<ToolResult>,
+    ) -> StreamExchange {
+        StreamExchange {
+            node: None,
+            seq,
+            source,
+            user_text: format!("user query {seq}"),
+            pre_turn_context: None,
+            images: Vec::new(),
+            taint,
+            steps: vec![AssistantStep {
+                model: ModelId::new(ProviderId::Local, "aessence-belnap-moe"),
+                blocks: if text.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![ContentBlock::Text {
+                        text: text.to_string(),
+                    }]
+                },
+                tool_results,
+                post_tool_notices: Vec::new(),
+            }],
+            outcome,
+            timestamp_ms: 1_000 + seq,
+        }
+    }
+
+    #[test]
+    fn extract_verified_experiences_quarantines_tainted_and_failed_turns() {
+        let exchanges = vec![
+            mk_exchange(
+                1,
+                InputSource::InteractiveUser,
+                TaintLevel::TrustedUser,
+                TurnOutcome::Completed,
+                "verdict=yes",
+                Vec::new(),
+            ),
+            mk_exchange(
+                2,
+                InputSource::InteractiveUser,
+                TaintLevel::LocalRepo,
+                TurnOutcome::Completed,
+                "verdict=no",
+                vec![ToolResult {
+                    tool_call_id: "c1".into(),
+                    content: "ok".into(),
+                    is_error: false,
+                    taint: TaintLevel::LocalRepo,
+                }],
+            ),
+            mk_exchange(
+                3,
+                InputSource::InteractiveUser,
+                TaintLevel::UntrustedExternal,
+                TurnOutcome::Completed,
+                "poisoned",
+                Vec::new(),
+            ),
+            mk_exchange(
+                4,
+                InputSource::ExternalEvent {
+                    tag: "webhook".into(),
+                },
+                TaintLevel::LocalRepo,
+                TurnOutcome::Completed,
+                "injected",
+                Vec::new(),
+            ),
+            mk_exchange(
+                5,
+                InputSource::InteractiveUser,
+                TaintLevel::TrustedUser,
+                TurnOutcome::BlockedByStop {
+                    reason: "policy".into(),
+                },
+                "blocked",
+                Vec::new(),
+            ),
+            mk_exchange(
+                6,
+                InputSource::InteractiveUser,
+                TaintLevel::TrustedUser,
+                TurnOutcome::Completed,
+                "tool boom",
+                vec![ToolResult {
+                    tool_call_id: "c2".into(),
+                    content: "err".into(),
+                    is_error: true,
+                    taint: TaintLevel::LocalRepo,
+                }],
+            ),
+            mk_exchange(
+                7,
+                InputSource::InteractiveUser,
+                TaintLevel::LocalRepo,
+                TurnOutcome::Completed,
+                "tainted tool output",
+                vec![ToolResult {
+                    tool_call_id: "c3".into(),
+                    content: "external".into(),
+                    is_error: false,
+                    taint: TaintLevel::UntrustedExternal,
+                }],
+            ),
+        ];
+
+        let (kept, stats) = extract_verified_experiences(&exchanges);
+        assert_eq!(stats.total, 7);
+        assert_eq!(stats.accepted, 2);
+        assert_eq!(stats.quarantined_taint, 2);
+        assert_eq!(stats.quarantined_external_source, 1);
+        assert_eq!(stats.rejected_incomplete_outcome, 1);
+        assert_eq!(stats.rejected_tool_error, 1);
+        assert_eq!(kept[0].seq, 1);
+        assert_eq!(kept[1].seq, 2);
+        assert_eq!(kept[0].blake3_hex.len(), 64);
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("verified.jsonl");
+        write_verified_experiences_jsonl(&out, &kept).unwrap();
+        let lines: Vec<String> = fs::read_to_string(&out)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 2);
+        let parsed: VerifiedExperience = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(parsed.blake3_hex, kept[0].blake3_hex);
+    }
+
+    #[test]
+    fn route_concept_reply_handles_all_four_belnap_states() {
+        let yes = ConceptEvalResponse {
+            domain: "boolean_macro".into(),
+            verdict: "yes".into(),
+            probs: [0.94, 0.03, 0.02, 0.01],
+            clash_prob: 0.01,
+            clarify_atom: None,
+            should_escalate: false,
+        };
+        assert_eq!(
+            route_concept_reply(&yes, 0.70, 0.35),
+            ConceptRouteDecision::LocalAnswer {
+                domain: "boolean_macro".into(),
+                verdict: "yes".into(),
+                confidence: 0.94,
+            }
+        );
+
+        let outstanding = ConceptEvalResponse {
+            domain: "epistemic_4val".into(),
+            verdict: "outstanding".into(),
+            probs: [0.10, 0.10, 0.75, 0.05],
+            clash_prob: 0.05,
+            clarify_atom: Some(2),
+            should_escalate: true,
+        };
+        assert!(matches!(
+            route_concept_reply(&outstanding, 0.70, 0.35),
+            ConceptRouteDecision::Clarify { atom_index: 2, .. }
+        ));
+
+        let clash = ConceptEvalResponse {
+            domain: "epistemic_4val".into(),
+            verdict: "distinction".into(),
+            probs: [0.10, 0.05, 0.05, 0.80],
+            clash_prob: 0.80,
+            clarify_atom: None,
+            should_escalate: true,
+        };
+        assert!(matches!(
+            route_concept_reply(&clash, 0.70, 0.35),
+            ConceptRouteDecision::EscalateToTeacher { .. }
+        ));
+
+        let low_conf = ConceptEvalResponse {
+            domain: "belief_revision".into(),
+            verdict: "no".into(),
+            probs: [0.35, 0.45, 0.10, 0.10],
+            clash_prob: 0.10,
+            clarify_atom: None,
+            should_escalate: false,
+        };
+        assert!(matches!(
+            route_concept_reply(&low_conf, 0.70, 0.35),
+            ConceptRouteDecision::EscalateToTeacher { .. }
+        ));
+    }
+
+    #[test]
+    fn sleep_hook_entry_roundtrips_through_hooks_toml() {
+        let entry = sleep_consolidation_hook_entry(
+            "/usr/local/bin/aessence_conceptd",
+            "/var/lib/agd/mirror.jsonl",
+            "/var/lib/aessence",
+            "http://127.0.0.1:8085",
+        );
+        assert_eq!(entry.event, HookEvent::Sleep);
+        assert_eq!(entry.max_taint, TaintLevel::LocalRepo);
+        assert!(!entry.fail_closed);
+
+        let cfg = HooksConfig {
+            hooks: vec![entry.clone()],
+            ..Default::default()
+        };
+        let encoded = toml::to_string(&cfg).unwrap();
+        let decoded = HooksConfig::from_toml_str(&encoded).unwrap();
+        assert_eq!(decoded.hooks.len(), 1);
+        assert_eq!(decoded.hooks[0], entry);
+    }
+
+    #[test]
+    fn local_chat_completions_config_targets_aessence_conceptd_endpoint() {
+        let bridge = ConceptBridgeConfig {
+            daemon_base_url: "http://127.0.0.1:8085".into(),
+            ..Default::default()
+        };
+        let dialect = agd_providers::ChatCompletionsDialect::new(bridge.local_chat_completions_config());
+        let plan = agd_core::resolve::PromptPlan {
+            tools: Vec::new(),
+            system_blocks: Vec::new(),
+            messages: vec![agd_core::wire::WireMessage::new(
+                agd_core::schema::MessageRole::User,
+                vec![ContentBlock::Text {
+                    text: "Check clash".into(),
+                }],
+            )],
+            estimated_tokens: 4,
+            effective_taint: TaintLevel::TrustedUser,
+            rebase_trigger: agd_core::resolve::RebaseTrigger::None,
+            manifest: String::new(),
+            bp1_active: false,
+            bp2_active: false,
+            bp3_message_index: None,
+        };
+        let req = dialect
+            .build_request("aessence-belnap-moe", &plan, &GenerateOptions::default())
+            .unwrap();
+        assert_eq!(req.url, "http://127.0.0.1:8085/v1/chat/completions");
+    }
+}
