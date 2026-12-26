@@ -257,6 +257,15 @@ pub fn try_apply_rustc_machine_applicable_fixes(workspace_root: &std::path::Path
 }
 
 /// One compiler-diagnostic-derived single-span edit candidate for zero-token repair.
+/// Single byte-span edit belonging to a [`CompileRepairCandidate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ByteSpanEdit {
+    pub file: String,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub replacement: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompileRepairCandidate {
     pub file: String,
@@ -265,6 +274,20 @@ pub struct CompileRepairCandidate {
     pub replacement: String,
     pub code: String,
     pub strategy: &'static str,
+    pub extra_edits: Vec<ByteSpanEdit>,
+}
+
+fn parse_expected_and_found_ty(msg: &str) -> Option<(&str, &str)> {
+    let ei = msg.find("expected `")? + "expected `".len();
+    let e_rest = &msg[ei..];
+    let e_end = e_rest.find('`')?;
+    let expected = &e_rest[..e_end];
+    let after = &e_rest[e_end + 1..];
+    let fi = after.find("found `")? + "found `".len();
+    let f_rest = &after[fi..];
+    let f_end = f_rest.find('`')?;
+    let found = &f_rest[..f_end];
+    Some((expected, found))
 }
 
 fn parse_expected_int_ty(msg: &str) -> Option<&'static str> {
@@ -339,12 +362,13 @@ pub fn extract_compiler_repair_candidates(
             .to_string();
         let msg_text = msg.get("message").and_then(|m| m.as_str()).unwrap_or("");
 
-        // 1. Compiler children suggestions (`MachineApplicable` or `MaybeIncorrect`)
+        // 1. Compiler children suggestions (`MachineApplicable` or `MaybeIncorrect`), atomic multi-span
         if let Some(children) = msg.get("children").and_then(|c| c.as_array()) {
             for ch in children {
                 let Some(spans) = ch.get("spans").and_then(|s| s.as_array()) else {
                     continue;
                 };
+                let mut child_edits: Vec<(ByteSpanEdit, &'static str)> = Vec::new();
                 for sp in spans {
                     let app = sp
                         .get("suggestion_applicability")
@@ -373,19 +397,39 @@ pub fn extract_compiler_repair_candidates(
                     } else {
                         "maybe_incorrect"
                     };
+                    child_edits.push((
+                        ByteSpanEdit {
+                            file,
+                            byte_start: bs as usize,
+                            byte_end: be as usize,
+                            replacement: rep.to_string(),
+                        },
+                        strat,
+                    ));
+                }
+                if !child_edits.is_empty() {
+                    let (first, first_strat) = child_edits.remove(0);
+                    let strat = if child_edits.is_empty() {
+                        first_strat
+                    } else {
+                        "multi_span_suggestion"
+                    };
+                    let extra_edits: Vec<ByteSpanEdit> =
+                        child_edits.into_iter().map(|(e, _)| e).collect();
                     push(CompileRepairCandidate {
-                        file,
-                        byte_start: bs as usize,
-                        byte_end: be as usize,
-                        replacement: rep.to_string(),
+                        file: first.file,
+                        byte_start: first.byte_start,
+                        byte_end: first.byte_end,
+                        replacement: first.replacement,
                         code: code.clone(),
                         strategy: strat,
+                        extra_edits,
                     });
                 }
             }
         }
 
-        // 2. Targeted E0308 integer cast fallback
+        // 2. Targeted E0308 coercions (int cast, String/&str, &T, Option::Some, Result::Ok)
         if code == "E0308"
             && let Some(spans) = msg.get("spans").and_then(|s| s.as_array())
         {
@@ -394,11 +438,6 @@ pub fn extract_compiler_repair_candidates(
                     continue;
                 }
                 let lbl = sp.get("label").and_then(|l| l.as_str()).unwrap_or("");
-                let Some(expected_ty) =
-                    parse_expected_int_ty(lbl).or_else(|| parse_expected_int_ty(msg_text))
-                else {
-                    continue;
-                };
                 let (Some(file_raw), Some(bs), Some(be)) = (
                     sp.get("file_name").and_then(|f| f.as_str()),
                     sp.get("byte_start").and_then(|x| x.as_u64()),
@@ -409,19 +448,58 @@ pub fn extract_compiler_repair_candidates(
                 let Some(file) = normalize_rel_file(file_raw) else {
                     continue;
                 };
-                if let Ok(src) = std::fs::read(workspace_root.join(&file))
-                    && let Some(expr_bytes) = src.get(bs as usize..be as usize)
-                    && let Ok(expr) = std::str::from_utf8(expr_bytes)
-                    && !expr.is_empty()
+                let Ok(src) = std::fs::read(workspace_root.join(&file)) else {
+                    continue;
+                };
+                let Some(expr_bytes) = src.get(bs as usize..be as usize) else {
+                    continue;
+                };
+                let Ok(expr) = std::str::from_utf8(expr_bytes) else {
+                    continue;
+                };
+                if expr.is_empty() {
+                    continue;
+                }
+                if let Some(expected_ty) =
+                    parse_expected_int_ty(lbl).or_else(|| parse_expected_int_ty(msg_text))
                 {
                     push(CompileRepairCandidate {
-                        file,
+                        file: file.clone(),
                         byte_start: bs as usize,
                         byte_end: be as usize,
                         replacement: format!("({expr}) as {expected_ty}"),
                         code: code.clone(),
                         strategy: "e0308_int_cast",
+                        extra_edits: Vec::new(),
                     });
+                }
+                if let Some((expected, found)) =
+                    parse_expected_and_found_ty(lbl).or_else(|| parse_expected_and_found_ty(msg_text))
+                {
+                    let coercion = if expected == "String" && found == "&str" {
+                        Some((format!("{expr}.to_string()"), "e0308_to_string"))
+                    } else if expected == "&str" && found == "String" {
+                        Some((format!("{expr}.as_str()"), "e0308_as_str"))
+                    } else if expected.starts_with("Option<") && !found.starts_with("Option<") {
+                        Some((format!("Some({expr})"), "e0308_wrap_some"))
+                    } else if expected.starts_with("Result<") && !found.starts_with("Result<") {
+                        Some((format!("Ok({expr})"), "e0308_wrap_ok"))
+                    } else if expected.starts_with('&') && !found.starts_with('&') {
+                        Some((format!("&{expr}"), "e0308_borrow"))
+                    } else {
+                        None
+                    };
+                    if let Some((rep, strat)) = coercion {
+                        push(CompileRepairCandidate {
+                            file,
+                            byte_start: bs as usize,
+                            byte_end: be as usize,
+                            replacement: rep,
+                            code: code.clone(),
+                            strategy: strat,
+                            extra_edits: Vec::new(),
+                        });
+                    }
                 }
             }
         }
@@ -458,6 +536,7 @@ pub fn extract_compiler_repair_candidates(
                         replacement: format!("{expr}.clone()"),
                         code: code.clone(),
                         strategy: "e0382_clone",
+                        extra_edits: Vec::new(),
                     });
                 }
             }
@@ -569,26 +648,66 @@ pub fn try_symbolic_compile_repair(workspace_root: &std::path::Path) -> Option<S
         }
         let mut improved = false;
         for c in &candidates {
-            let path = workspace_root.join(&c.file);
-            let Ok(cur_bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            if c.byte_start > c.byte_end || c.byte_end > cur_bytes.len() {
-                continue;
+            let mut by_file: std::collections::BTreeMap<String, Vec<ByteSpanEdit>> =
+                std::collections::BTreeMap::new();
+            by_file.entry(c.file.clone()).or_default().push(ByteSpanEdit {
+                file: c.file.clone(),
+                byte_start: c.byte_start,
+                byte_end: c.byte_end,
+                replacement: c.replacement.clone(),
+            });
+            for ex in &c.extra_edits {
+                by_file.entry(ex.file.clone()).or_default().push(ex.clone());
             }
-            originals
-                .entry(path.clone())
-                .or_insert_with(|| cur_bytes.clone());
-            let mut patched = cur_bytes.clone();
-            patched.splice(
-                c.byte_start..c.byte_end,
-                c.replacement.as_bytes().iter().copied(),
-            );
-            if std::fs::write(&path, &patched).is_err() {
+
+            let mut trial_backups: std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> =
+                std::collections::BTreeMap::new();
+            let mut valid = true;
+            for (rel, mut edits) in by_file {
+                let path = workspace_root.join(&rel);
+                let Ok(cur_bytes) = std::fs::read(&path) else {
+                    valid = false;
+                    break;
+                };
+                edits.sort_by(|a, b| b.byte_start.cmp(&a.byte_start));
+                let mut patched = cur_bytes.clone();
+                let mut last_start = usize::MAX;
+                for ed in &edits {
+                    if ed.byte_start > ed.byte_end
+                        || ed.byte_end > cur_bytes.len()
+                        || ed.byte_end > last_start
+                    {
+                        valid = false;
+                        break;
+                    }
+                    patched.splice(
+                        ed.byte_start..ed.byte_end,
+                        ed.replacement.as_bytes().iter().copied(),
+                    );
+                    last_start = ed.byte_start;
+                }
+                if !valid {
+                    break;
+                }
+                originals
+                    .entry(path.clone())
+                    .or_insert_with(|| cur_bytes.clone());
+                trial_backups.insert(path.clone(), cur_bytes);
+                if std::fs::write(&path, &patched).is_err() {
+                    valid = false;
+                    break;
+                }
+            }
+            if !valid {
+                for (p, b) in &trial_backups {
+                    let _ = std::fs::write(p, b);
+                }
                 continue;
             }
             let Some((ok, next_json)) = run_check_json(workspace_root) else {
-                let _ = std::fs::write(&path, &cur_bytes);
+                for (p, b) in &trial_backups {
+                    let _ = std::fs::write(p, b);
+                }
                 continue;
             };
             let code_lbl = if c.code.is_empty() {
@@ -612,7 +731,9 @@ pub fn try_symbolic_compile_repair(workspace_root: &std::path::Path) -> Option<S
                 improved = true;
                 break;
             }
-            let _ = std::fs::write(&path, &cur_bytes);
+            for (p, b) in &trial_backups {
+                let _ = std::fs::write(p, b);
+            }
         }
         if !improved {
             break;
@@ -719,6 +840,37 @@ mod tests {
             .expect("should iteratively fix both E0308 and E0382");
         assert!(msg.contains("0 LLM tokens"), "{msg}");
         assert!(msg.contains("E0308") && msg.contains("E0382"), "{msg}");
+        assert!(run_check_json(d.path()).unwrap().0);
+    }
+
+    #[test]
+    fn symbolic_compile_repair_fixes_e0308_string_str_option_result_and_multispan() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("src")).unwrap();
+        std::fs::write(
+            d.path().join("src/lib.rs"),
+            r#"pub fn to_owned_s(s: &str) -> String {
+    s
+}
+
+fn need_str(s: &str) -> usize { s.len() }
+pub fn as_borrowed_s(s: String) -> usize {
+    need_str(s)
+}
+
+pub fn wrap_opt(x: i64) -> Option<i64> {
+    x
+}
+
+pub fn wrap_res(x: i64) -> Result<i64, ()> {
+    x
+}
+"#,
+        )
+        .unwrap();
+        let msg = try_symbolic_compile_repair(d.path())
+            .expect("should fix String, Option, and Result E0308 mismatches");
+        assert!(msg.contains("0 LLM tokens"), "{msg}");
         assert!(run_check_json(d.path()).unwrap().0);
     }
 }

@@ -13,7 +13,8 @@ use std::process::Command;
 use aessence::code_scope::{
     CodeModel, GuardMutation, extract_interval_io_witnesses, extract_interval_merge_io_witnesses,
     extract_rust_model, extract_seq_io_witnesses, extract_seq_vec_io_witnesses,
-    extract_str_io_witnesses, extract_test_io_witnesses, generate_guard_mutations, localize_fault,
+    extract_str_io_witnesses, extract_str_opt_int_io_witnesses, extract_test_io_witnesses,
+    generate_guard_mutations, localize_fault,
 };
 use aessence::promises::lambda::compose_synth::{
     discover_composed_seq_fn, discover_interval_span_fn,
@@ -21,7 +22,7 @@ use aessence::promises::lambda::compose_synth::{
 use aessence::promises::lambda::seq_synth::{
     discover_interval_merge_fn, discover_seq_filter_fn, discover_seq_fold_fn,
 };
-use aessence::promises::lambda::str_synth::discover_str_transform_fn;
+use aessence::promises::lambda::str_synth::{discover_str_parse_int_fn, discover_str_transform_fn};
 
 const MAX_FILES: usize = 128;
 const MAX_FILE_BYTES: u64 = 65_536;
@@ -351,11 +352,13 @@ fn try_whole_fn_pipeline_repair(
     let seq_w = extract_seq_io_witnesses(model);
     let iv_w = extract_interval_io_witnesses(model);
     let str_w = extract_str_io_witnesses(model);
+    let str_opt_w = extract_str_opt_int_io_witnesses(model);
     let seq_vec_w = extract_seq_vec_io_witnesses(model);
     let iv_merge_w = extract_interval_merge_io_witnesses(model);
     if seq_w.is_empty()
         && iv_w.is_empty()
         && str_w.is_empty()
+        && str_opt_w.is_empty()
         && seq_vec_w.is_empty()
         && iv_merge_w.is_empty()
     {
@@ -423,6 +426,29 @@ fn try_whole_fn_pipeline_repair(
                 let ins: Vec<&str> = ws.iter().map(|w| w.input.as_str()).collect();
                 let outs: Vec<&str> = ws.iter().map(|w| w.expected.as_str()).collect();
                 discover_str_transform_fn(short, &ins, &outs).map(|r| r.rust_fn)
+            } else {
+                None
+            }
+        } else if sig_line.contains("&str")
+            && (sig_line.contains("-> Option<i64>") || sig_line.contains("-> Option<usize>"))
+        {
+            let ws: Vec<_> = str_opt_w
+                .iter()
+                .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == short)
+                .collect();
+            if ws.len() >= 3 {
+                let ins: Vec<&str> = ws.iter().map(|w| w.input.as_str()).collect();
+                let outs: Vec<Option<i64>> = ws.iter().map(|w| w.expected).collect();
+                let is_usize = sig_line.contains("-> Option<usize>");
+                discover_str_parse_int_fn(short, &ins, &outs).map(|r| {
+                    if is_usize {
+                        r.rust_fn
+                            .replace("-> Option<i64>", "-> Option<usize>")
+                            .replace("Some(v)", "usize::try_from(v).ok()")
+                    } else {
+                        r.rust_fn
+                    }
+                })
             } else {
                 None
             }
@@ -1010,5 +1036,51 @@ fn test_keep_pos() {
         assert!(receipt.summary.contains("0 LLM tokens"));
         srv.join().unwrap();
         assert!(*seen_post.lock().unwrap(), "expected POST /v1/aessence/motifs with local_repo taint");
+    }
+
+    #[test]
+    fn repairs_stubbed_str_parse_option_usize_whole_body_at_zero_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            r#"pub fn parse_port(s: &str) -> Option<usize> {
+    None
+}
+
+#[test]
+fn t_port_zero() {
+    assert_eq!(parse_port("0"), None);
+}
+#[test]
+fn t_port_min() {
+    assert_eq!(parse_port("1"), Some(1));
+}
+#[test]
+fn t_port_mid() {
+    assert_eq!(parse_port("8080"), Some(8080));
+}
+#[test]
+fn t_port_max() {
+    assert_eq!(parse_port("65535"), Some(65535));
+}
+#[test]
+fn t_port_hi() {
+    assert_eq!(parse_port("65536"), None);
+}
+#[test]
+fn t_port_bad() {
+    assert_eq!(parse_port("abc"), None);
+}
+"#,
+        )
+        .unwrap();
+        let receipt = try_symbolic_rust_repair(
+            dir.path(),
+            "Fix failing tests t_port_min and t_port_mid",
+        )
+        .expect("should synthesize parse_port whole body at 0 LLM tokens");
+        assert!(receipt.summary.contains("0 LLM tokens"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("parse_port"), "{}", receipt.summary);
     }
 }
