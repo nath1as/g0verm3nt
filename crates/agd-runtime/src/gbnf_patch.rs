@@ -10,10 +10,11 @@ use std::path::Path;
 
 use crate::lessons::PatchRecipe;
 
-/// Concise GBNF grammar enforcing `F <path>\nL<line> <new_line>\n...END\n`.
-pub const LINE_PATCH_GBNF: &str = "root ::= file_block+ \"END\\n\"\n\
-file_block ::= \"F \" path \"\\n\" line_edit+\n\
-line_edit ::= \"L\" [0-9]+ \" \" line \"\\n\"\n\
+/// Concise GBNF grammar enforcing `F <path>\nL<line> <new_line>\n...END\n`
+/// (hyphenated rule names per `llama.cpp` GBNF spec).
+pub const LINE_PATCH_GBNF: &str = "root ::= file-block+ \"END\\n\"\n\
+file-block ::= \"F \" path \"\\n\" line-edit+\n\
+line-edit ::= \"L\" [0-9]+ \" \" line \"\\n\"\n\
 path ::= [a-zA-Z0-9_./-]+\n\
 line ::= [^\\n]*\n";
 
