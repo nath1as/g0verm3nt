@@ -3647,6 +3647,27 @@ async fn execute_queued_turn(
             .map(|t| t.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | ':' | ',')).to_string())
             .take(8)
             .collect();
+        if !candidate_files.is_empty() && prehydrated_files.is_some() {
+            let obs_targets: Vec<String> = candidate_files.iter().take(8).cloned().collect();
+            let _ = crate::concept_bridge::incorporate_observation_async(
+                cb,
+                "observed",
+                &obs_targets,
+                TaintLevel::LocalRepo,
+                400,
+            )
+            .await;
+        }
+        if !drift_files.is_empty() {
+            let _ = crate::concept_bridge::incorporate_observation_async(
+                cb,
+                "drift",
+                &drift_files,
+                TaintLevel::LocalRepo,
+                400,
+            )
+            .await;
+        }
         let eval_ctx = crate::concept_bridge::TurnEvalContext {
             workspace_facts: vec![format!("workspace={}", res.workspace_root.display())],
             drift_files,

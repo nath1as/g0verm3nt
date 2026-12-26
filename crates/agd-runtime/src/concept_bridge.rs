@@ -115,6 +115,34 @@ pub struct TurnEvalContext {
     pub recent_errors: Vec<String>,
 }
 
+/// Exact refusal metadata from Aessence's `AnalyticScope::lookup` (`ScopeGap`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeGapInfo {
+    pub reason: String,
+    pub question: String,
+    pub role: String,
+}
+
+/// One placement entry from `Session::slice` / `ScopeBasis::plan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeSlicePlacement {
+    pub question: String,
+    pub alternatives: Vec<Vec<String>>,
+}
+
+/// Summary returned by `aessence_conceptd` `POST /v1/aessence/slice`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeSliceSummary {
+    pub settled: bool,
+    pub minimum_entries: usize,
+    #[serde(default)]
+    pub static_basis_clauses: usize,
+    #[serde(default)]
+    pub placements: Vec<ScopeSlicePlacement>,
+    #[serde(default)]
+    pub scope_gap: Option<ScopeGapInfo>,
+}
+
 /// Structured response returned by `aessence_conceptd` `POST /v1/aessence/eval`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConceptEvalResponse {
@@ -126,6 +154,8 @@ pub struct ConceptEvalResponse {
     pub should_escalate: bool,
     #[serde(default)]
     pub ideas_8: Vec<IdeaStatus>,
+    #[serde(default)]
+    pub scope_gap: Option<ScopeGapInfo>,
 }
 
 /// Structured verdict returned by `aessence_conceptd` `POST /v1/aessence/verify_tool`.
@@ -141,7 +171,28 @@ pub struct ToolVerifyVerdict {
     #[serde(default)]
     pub advisory: Option<String>,
     #[serde(default)]
+    pub scope_gap: Option<ScopeGapInfo>,
+    #[serde(default)]
     pub ideas_8: Vec<IdeaStatus>,
+}
+
+/// Returns `true` for read tools whose settled results can be incorporated into `$observed`.
+pub fn is_read_observation_tool(tool: &str) -> bool {
+    let l = tool.to_ascii_lowercase();
+    matches!(l.as_str(), "fs_read" | "read_file" | "view_file" | "read")
+}
+
+/// Extract a target file path from common tool call JSON argument keys.
+pub fn extract_tool_target_path(args: &serde_json::Value) -> Option<String> {
+    for key in ["path", "Path", "file_path", "target_file", "AbsolutePath", "TargetFile"] {
+        if let Some(p) = args.get(key).and_then(serde_json::Value::as_str) {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Returns `true` for mutating/side-effecting tool names checked by the closed-loop 8-idea gate.
@@ -414,8 +465,12 @@ pub fn format_pre_turn_grounding(
     } else {
         ideas_summary.join(";")
     };
+    let gap_attr = match &eval.scope_gap {
+        Some(g) => format!(" scope_gap=\"{}({}:{})\"", g.reason, g.role, g.question),
+        None => String::new(),
+    };
     format!(
-        "<aessence_concept_grounding domain=\"{}\" verdict=\"{}\" conf=\"{conf:.3}\" clash=\"{:.3}\" ideas=\"{ideas_attr}\" action=\"{action}\" />",
+        "<aessence_concept_grounding domain=\"{}\" verdict=\"{}\" conf=\"{conf:.3}\" clash=\"{:.3}\" ideas=\"{ideas_attr}\"{gap_attr} action=\"{action}\" />",
         eval.domain, eval.verdict, eval.clash_prob
     )
 }
@@ -552,6 +607,85 @@ pub async fn verify_tool_call_async(
             None
         }
     }
+}
+
+/// Fail-open call to `aessence_conceptd` `POST /v1/aessence/incorporate`.
+///
+/// Client-side enforces Guardrail #1 too: `UntrustedExternal` observations are never sent.
+pub async fn incorporate_observation_async(
+    cfg: &ConceptBridgeConfig,
+    kind: &str,
+    targets: &[String],
+    taint: TaintLevel,
+    timeout_ms: u64,
+) -> Option<bool> {
+    if taint > TaintLevel::LocalRepo || targets.is_empty() {
+        return Some(false);
+    }
+    let (host_port, base_path) = parse_http_host_port(&cfg.daemon_base_url)?;
+    let taint_str = match taint {
+        TaintLevel::TrustedUser => "trusted_user",
+        TaintLevel::LocalRepo => "local_repo",
+        TaintLevel::UntrustedExternal => return Some(false),
+    };
+    let body = serde_json::json!({
+        "kind": kind,
+        "targets": targets,
+        "taint": taint_str,
+    })
+    .to_string();
+    let req = format!(
+        "POST {base_path}/v1/aessence/incorporate HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let timeout = Duration::from_millis(timeout_ms.max(50));
+    let fut = async {
+        let mut stream = TcpStream::connect(&host_port).await.ok()?;
+        stream.write_all(req.as_bytes()).await.ok()?;
+        stream.flush().await.ok()?;
+        let mut raw = Vec::with_capacity(512);
+        stream.read_to_end(&mut raw).await.ok()?;
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let hdr = std::str::from_utf8(&raw[..split]).ok()?;
+        let status: u16 = hdr.lines().next()?.split_whitespace().nth(1)?.parse().ok()?;
+        Some((200..300).contains(&status))
+    };
+    tokio::time::timeout(timeout, fut).await.ok().flatten()
+}
+
+/// Fail-open call to `aessence_conceptd` `POST /v1/aessence/slice` (`Session::slice` + `ScopeBasis`).
+pub async fn slice_scope_async(
+    cfg: &ConceptBridgeConfig,
+    target: Option<&str>,
+    command: Option<&str>,
+    timeout_ms: u64,
+) -> Option<ScopeSliceSummary> {
+    let (host_port, base_path) = parse_http_host_port(&cfg.daemon_base_url)?;
+    let body = serde_json::json!({
+        "target": target,
+        "command": command,
+    })
+    .to_string();
+    let req = format!(
+        "POST {base_path}/v1/aessence/slice HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let timeout = Duration::from_millis(timeout_ms.max(50));
+    let fut = async {
+        let mut stream = TcpStream::connect(&host_port).await.ok()?;
+        stream.write_all(req.as_bytes()).await.ok()?;
+        stream.flush().await.ok()?;
+        let mut raw = Vec::with_capacity(2048);
+        stream.read_to_end(&mut raw).await.ok()?;
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let hdr = std::str::from_utf8(&raw[..split]).ok()?;
+        let status: u16 = hdr.lines().next()?.split_whitespace().nth(1)?.parse().ok()?;
+        if !(200..300).contains(&status) {
+            return None;
+        }
+        serde_json::from_slice::<ScopeSliceSummary>(&raw[split + 4..]).ok()
+    };
+    tokio::time::timeout(timeout, fut).await.ok().flatten()
 }
 
 /// Build a native [`HookEntry`] for `HookEvent::Sleep` invoking `aessence_conceptd sleep`.
@@ -739,6 +873,7 @@ mod tests {
             clarify_atom: None,
             should_escalate: false,
             ideas_8: Vec::new(),
+            scope_gap: None,
         };
         assert_eq!(
             route_concept_reply(&yes, 0.70, 0.35),
@@ -757,6 +892,7 @@ mod tests {
             clarify_atom: Some(2),
             should_escalate: true,
             ideas_8: Vec::new(),
+            scope_gap: None,
         };
         assert!(matches!(
             route_concept_reply(&outstanding, 0.70, 0.35),
@@ -771,6 +907,7 @@ mod tests {
             clarify_atom: None,
             should_escalate: true,
             ideas_8: Vec::new(),
+            scope_gap: None,
         };
         assert!(matches!(
             route_concept_reply(&clash, 0.70, 0.35),
@@ -785,6 +922,7 @@ mod tests {
             clarify_atom: None,
             should_escalate: false,
             ideas_8: Vec::new(),
+            scope_gap: None,
         };
         assert!(matches!(
             route_concept_reply(&low_conf, 0.70, 0.35),
@@ -935,5 +1073,51 @@ mod tests {
             .await
             .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn incorporate_blocks_untrusted_and_slice_roundtrips() {
+        let dead = ConceptBridgeConfig {
+            daemon_base_url: "http://127.0.0.1:1".into(),
+            ..Default::default()
+        };
+        // Client-side refuses UntrustedExternal immediately without even connecting.
+        assert_eq!(
+            incorporate_observation_async(
+                &dead,
+                "observed",
+                &["evil.rs".into()],
+                TaintLevel::UntrustedExternal,
+                200,
+            )
+            .await,
+            Some(false)
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let body = r#"{"settled":true,"minimum_entries":2,"static_basis_clauses":2,"placements":[{"question":"file_readme_md ... observed","alternatives":[["observed"]]}],"scope_gap":null}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+        let cfg = ConceptBridgeConfig {
+            daemon_base_url: format!("http://{addr}"),
+            ..Default::default()
+        };
+        let slice = slice_scope_async(&cfg, Some("README.md"), None, 1_000)
+            .await
+            .expect("mock slice must succeed");
+        srv.await.unwrap();
+        assert!(slice.settled);
+        assert_eq!(slice.minimum_entries, 2);
+        assert_eq!(slice.placements.len(), 1);
     }
 }

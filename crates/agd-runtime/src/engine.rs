@@ -1367,17 +1367,21 @@ impl ToolDispatcher {
             .await
             && !verdict.allow
         {
+            let gap_detail = match &verdict.scope_gap {
+                Some(g) => format!(" [scope_gap={} role={} missing='{}']", g.reason, g.role, g.question),
+                None => String::new(),
+            };
             return Ok(DispatchedToolOutcome::from_result(ToolResult {
                 tool_call_id: call.id.clone(),
                 content: format!(
-                    "[aessence 8-idea gate blocked {}] {} (ideas: {:?})",
+                    "[aessence analytic/8-idea gate blocked {}]{gap_detail} {} (ideas: {:?})",
                     call.name, verdict.reason, verdict.blocking_ideas
                 ),
                 is_error: true,
                 taint,
             }));
         }
-        match call.name.as_str() {
+        let outcome = match call.name.as_str() {
             TOOL_SEARCH => {
                 let res = self.dispatch_tool_search(principal, role, taint, call);
                 Ok(DispatchedToolOutcome::from_result(res))
@@ -1421,7 +1425,41 @@ impl ToolDispatcher {
                 )
                 .await
             }
+        }?;
+        if let Some(gate) = &self.concept_gate
+            && taint <= TaintLevel::LocalRepo
+        {
+            if !outcome.result.is_error
+                && crate::concept_bridge::is_read_observation_tool(&call.name)
+                && let Some(path) = crate::concept_bridge::extract_tool_target_path(&call.arguments)
+            {
+                let _ = crate::concept_bridge::incorporate_observation_async(
+                    gate,
+                    "observed",
+                    &[path],
+                    taint,
+                    400,
+                )
+                .await;
+            } else if matches!(call.name.as_str(), "host_shell" | "bash" | "run_command")
+                && call
+                    .arguments
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|c| c.contains("cargo test"))
+            {
+                let kind = if outcome.result.is_error { "test_fail" } else { "test_pass" };
+                let _ = crate::concept_bridge::incorporate_observation_async(
+                    gate,
+                    kind,
+                    &["workspace".to_string()],
+                    taint,
+                    400,
+                )
+                .await;
+            }
         }
+        Ok(outcome)
     }
 
     /// Run compatible reads or coder launches concurrently when policy allows every call.
@@ -9476,7 +9514,7 @@ mod tests {
             .unwrap();
         srv.await.unwrap();
         assert!(out.result.is_error);
-        assert!(out.result.content.contains("aessence 8-idea gate blocked edit_file"));
+        assert!(out.result.content.contains("aessence analytic/8-idea gate blocked edit_file"));
         assert!(out.result.content.contains("incompossible-with"));
     }
 }
