@@ -920,6 +920,7 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             .with_parent_shard(ShardId::Continuum);
         spec.origin_tool_call_id = Some(ctx.tool_call_id.clone());
         spec.inherited_taint = Some(ctx.taint);
+        spec.verify_cmd = parsed.verify_cmd.filter(|s| !s.trim().is_empty());
         for cut in shard_cuts {
             spec = spec.with_shard_cut(cut);
         }
@@ -1169,6 +1170,8 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
         let rel_subdir = self.workspace_rel_subdir(repo_root).await;
         let child_ws = worktree_child_workspace(&wt, &rel_subdir);
 
+        let base_task = spec.task.clone();
+        let verify_cmd = spec.verify_cmd.clone();
         spec.display_task = Some(spec.task.clone());
         spec.task = format!(
             "Your working directory is an isolated copy of {}. Use repository-relative paths for reads, edits and tests.\n\n{}",
@@ -1179,14 +1182,14 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
         let mut backend = self.backend.clone();
         spec.awaiting_merge = true;
         let worker_id = spec.id.clone();
-        let report = match spawn_subagent(
+        let mut report = match spawn_subagent(
             &mut backend,
             self.router.as_ref(),
             self.transport.as_deref(),
             dispatcher.as_ref(),
             &self.resolve,
             &self.engine_config,
-            spec,
+            spec.clone(),
         )
         .await
         {
@@ -1195,6 +1198,90 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
                 return Ok(self.failed_worker_output(&worker_id, &err, Some(&wt.worktree_dir)));
             }
         };
+
+        // Optional worktree CEGAR oracle gate: refuse to merge unless verify_cmd passes!
+        if let Some(ref cmd) = verify_cmd
+            && report.question().is_none()
+            && report.outcome == agd_core::schema::TurnOutcome::Completed
+        {
+            let cfg = crate::cegar::CegarConfig::default();
+            let mut last_fp: Option<String> = None;
+            let mut passed = false;
+            let mut last_diag = String::new();
+            for attempt in 1..=cfg.max_attempts {
+                let run_res = tokio::time::timeout(
+                    std::time::Duration::from_secs(120),
+                    tokio::process::Command::new("sh")
+                        .arg("-c")
+                        .arg(cmd)
+                        .current_dir(&child_ws)
+                        .output(),
+                )
+                .await;
+                let (ok, raw_out) = match run_res {
+                    Ok(Ok(out)) => {
+                        let combined = format!(
+                            "{}\n{}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                        (out.status.success(), combined)
+                    }
+                    Ok(Err(e)) => (false, format!("error: failed to run verify_cmd: {e}")),
+                    Err(_) => (false, "error: verify_cmd timed out after 120s".to_string()),
+                };
+                if ok {
+                    passed = true;
+                    break;
+                }
+                let (compact, fp) = crate::cegar::compact_compiler_diagnostic(&raw_out, cfg.max_diag_bytes);
+                let repeated = cfg.branch_on_repeat_error && last_fp.as_deref() == Some(fp.as_str());
+                last_fp = Some(fp);
+                last_diag = compact.clone();
+                if attempt >= cfg.max_attempts {
+                    break;
+                }
+                let mut retry_spec = spec.clone();
+                retry_spec.id = format!("{worker_id}-cegar-{}", attempt + 1);
+                retry_spec.task = crate::cegar::build_cegar_retry_prompt(
+                    &base_task,
+                    attempt + 1,
+                    repeated,
+                    &compact,
+                );
+                if let Some(ref mut opts) = retry_spec.generate_options {
+                    opts.temperature = Some(if repeated { cfg.branch_temp } else { cfg.initial_temp });
+                }
+                match spawn_subagent(
+                    &mut backend,
+                    self.router.as_ref(),
+                    self.transport.as_deref(),
+                    dispatcher.as_ref(),
+                    &self.resolve,
+                    &self.engine_config,
+                    retry_spec,
+                )
+                .await
+                {
+                    Ok(r) => report = r,
+                    Err(err) => {
+                        return Ok(self.failed_worker_output(&worker_id, &err, Some(&wt.worktree_dir)));
+                    }
+                }
+            }
+            if !passed {
+                let payload = json!({
+                    "id": report.id,
+                    "outcome": "cegar_failed",
+                    "verify_cmd": cmd,
+                    "merged": false,
+                    "preserved_worktree": wt.worktree_dir,
+                    "last_diagnostic": last_diag,
+                });
+                return Ok(RawToolOutput::err(serde_json::to_string(&payload)?)
+                    .with_taint(report.effective_taint));
+            }
+        }
 
         if report.question().is_some() {
             let mut payload = compact_worker_summary_json(&report);
@@ -1887,7 +1974,8 @@ fn subagent_spawn_def() -> ToolDef {
                 "mounts": { "type": "array", "description": "Memory shard IDs (topic:design), not paths.", "items": { "type": "string" } },
                 "max_steps": { "type": "integer" },
                 "max_tokens": { "type": "integer" },
-                "max_wall_ms": { "type": "integer" }
+                "max_wall_ms": { "type": "integer" },
+                "verify_cmd": { "type": "string", "description": "optional oracle command run inside worktree before merge (enables CEGAR repair retries)" }
             },
             "required": ["role", "prompt"]
         }),
@@ -1992,6 +2080,8 @@ struct SubagentSpawnArgs {
     max_tokens: Option<u64>,
     #[serde(default)]
     max_wall_ms: Option<u64>,
+    #[serde(default)]
+    verify_cmd: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

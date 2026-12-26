@@ -599,6 +599,17 @@ fn detect_bank1_tools(lower: &str) -> Vec<String> {
         tools.push("intention_list".to_string());
         tools.push("intention_cancel".to_string());
     }
+    if lower.contains("aessence")
+        || contains_word(lower, "invariant")
+        || contains_word(lower, "invariants")
+        || contains_word(lower, "clarify")
+        || contains_word(lower, "contradiction")
+        || contains_word(lower, "clash")
+        || lower.contains("truth table")
+        || lower.contains("policy rule")
+    {
+        tools.push("aessence_reason".to_string());
+    }
     tools
 }
 

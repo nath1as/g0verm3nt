@@ -5539,6 +5539,10 @@ pub struct SubagentSpec {
     pub generate_options: Option<GenerateOptions>,
     #[serde(default)]
     pub allowed_bank0_tools: Option<Vec<String>>,
+    /// Optional verification oracle command (e.g. `cargo test -p foo`) run inside the
+    /// isolated worktree before merging; enables bounded clean-context CEGAR repair retries.
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
 }
 
 impl SubagentSpec {
@@ -5566,6 +5570,7 @@ impl SubagentSpec {
             now_ms: None,
             generate_options: None,
             allowed_bank0_tools: role.default_bank0_tools(),
+            verify_cmd: None,
         }
     }
 

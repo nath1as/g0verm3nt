@@ -3725,6 +3725,12 @@ async fn execute_queued_turn(
     if let Some(hook_ctx_str) = pre_turn_context {
         pre_turn_parts.push(hook_ctx_str);
     }
+    if let Ok(fresh_lessons) =
+        crate::lessons::retrieve_fresh_lessons(&res.backend, &ShardId::Continuum, &turn.user_text, 3)
+        && let Some(block) = crate::lessons::format_lessons_block(&fresh_lessons)
+    {
+        pre_turn_parts.push(block);
+    }
     let combined_pre_turn = if pre_turn_parts.is_empty() {
         None
     } else {
@@ -4714,6 +4720,8 @@ impl DaemonHost {
             orch_suite = orch_suite.with_transport(Arc::clone(transport));
         }
         orch_suite.register_banked_into(&mut registry);
+        crate::aessence_tools::AessenceToolSuite::new(analytic_guard.clone())
+            .register_deferred_into(&mut registry);
 
         if !client_mode {
             let desktop = Arc::new(DesktopController::with_defaults(
