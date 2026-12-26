@@ -858,14 +858,124 @@ fn try_presolve_pipeline_or_str(user_text: &str) -> Option<PresolvedAessence> {
     None
 }
 
+fn try_presolve_adt_or_graph(user_text: &str) -> Option<PresolvedAessence> {
+    use aessence::code_scope::{
+        extract_adt_traces, extract_graph_bool_io_witnesses, extract_graph_scalar_io_witnesses,
+        extract_rust_model, extract_topo_sort_io_witnesses,
+    };
+    use aessence::promises::lambda::adt_synth::discover_adt_struct;
+    use aessence::promises::lambda::graph_synth::{
+        discover_graph_bool_fn, discover_graph_scalar_fn, discover_topo_sort_fn,
+    };
+
+    let traces = extract_adt_traces(&[("prompt.rs", user_text)]);
+    if !traces.is_empty() {
+        let mut by_name: BTreeMap<String, Vec<aessence::promises::lambda::adt_synth::AdtTrace>> =
+            BTreeMap::new();
+        for (name, tr) in traces {
+            by_name.entry(name).or_default().push(tr);
+        }
+        let mut snippets = Vec::new();
+        for (name, trs) in by_name {
+            if let Some(res) = discover_adt_struct(&name, &trs)
+                && res.exact
+            {
+                snippets.push(res.rust_code);
+            }
+        }
+        if !snippets.is_empty() {
+            let answer = snippets.join("\n");
+            let block = format!(
+                "<aessence_presolved mode=\"discover_adt\">\n{}\n</aessence_presolved>",
+                answer.trim_end()
+            );
+            return Some(PresolvedAessence {
+                mode: "discover_adt",
+                answer,
+                block,
+            });
+        }
+    }
+
+    let model = extract_rust_model(&[("prompt.rs", user_text)]);
+    let topo_w = extract_topo_sort_io_witnesses(&model);
+    if topo_w.len() >= 2 {
+        let fn_name = topo_w[0].fn_name.rsplit("::").next().unwrap_or(&topo_w[0].fn_name);
+        let ws: Vec<_> = topo_w
+            .iter()
+            .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == fn_name)
+            .map(|w| (w.n, w.edges.clone(), w.expected.clone()))
+            .collect();
+        if let Some(res) = discover_topo_sort_fn(fn_name, &ws) {
+            let block = format!(
+                "<aessence_presolved mode=\"discover_graph\" matched=\"{}/{}\">\n{}\n</aessence_presolved>",
+                res.matched,
+                res.total,
+                res.rust_fn.trim_end()
+            );
+            return Some(PresolvedAessence {
+                mode: "discover_graph",
+                answer: res.rust_fn,
+                block,
+            });
+        }
+    }
+    let gb_w = extract_graph_bool_io_witnesses(&model);
+    if gb_w.len() >= 2 {
+        let fn_name = gb_w[0].fn_name.rsplit("::").next().unwrap_or(&gb_w[0].fn_name);
+        let ws: Vec<_> = gb_w
+            .iter()
+            .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == fn_name)
+            .map(|w| (w.n, w.edges.clone(), w.expected))
+            .collect();
+        if let Some(res) = discover_graph_bool_fn(fn_name, &ws) {
+            let block = format!(
+                "<aessence_presolved mode=\"discover_graph\" matched=\"{}/{}\">\n{}\n</aessence_presolved>",
+                res.matched,
+                res.total,
+                res.rust_fn.trim_end()
+            );
+            return Some(PresolvedAessence {
+                mode: "discover_graph",
+                answer: res.rust_fn,
+                block,
+            });
+        }
+    }
+    let gs_w = extract_graph_scalar_io_witnesses(&model);
+    if gs_w.len() >= 2 {
+        let fn_name = gs_w[0].fn_name.rsplit("::").next().unwrap_or(&gs_w[0].fn_name);
+        let ws: Vec<_> = gs_w
+            .iter()
+            .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == fn_name)
+            .map(|w| (w.n, w.edges.clone(), w.expected))
+            .collect();
+        if let Some(res) = discover_graph_scalar_fn(fn_name, &ws) {
+            let block = format!(
+                "<aessence_presolved mode=\"discover_graph\" matched=\"{}/{}\">\n{}\n</aessence_presolved>",
+                res.matched,
+                res.total,
+                res.rust_fn.trim_end()
+            );
+            return Some(PresolvedAessence {
+                mode: "discover_graph",
+                answer: res.rust_fn,
+                block,
+            });
+        }
+    }
+    None
+}
+
 /// Deterministically pre-solve embedded 4-valued Belnap circuits, 2..=4-variable Boolean
-/// truth tables, bounded integer / `Option<T>` validators, or sequence/interval/string
-/// pipeline specs in `< 2 ms` so the LLM spends zero CoT tokens rediscovering exact answers.
+/// truth tables, bounded integer / `Option<T>` validators, sequence/interval/string
+/// pipeline specs, stateful ADTs, or graph algorithms in `< 2 ms`.
 pub fn try_presolve_turn_text(user_text: &str) -> Option<PresolvedAessence> {
     try_presolve_belnap_circuit(user_text)
         .or_else(|| try_presolve_truth_table(user_text))
         .or_else(|| try_presolve_bounded_int(user_text))
         .or_else(|| try_presolve_pipeline_or_str(user_text))
+        .or_else(|| try_presolve_adt_or_graph(user_text))
 }
 
 fn extract_target_rs_path(user_text: &str) -> Option<String> {
@@ -921,11 +1031,18 @@ pub fn try_apply_presolved_discover(
                 format!("exact bounded-integer function `{}`", first.trim_end_matches(" {")),
             )
         }
-        "discover_pipeline" | "discover_str" if pre.answer.starts_with("pub fn ") => {
+        "discover_pipeline" | "discover_str" | "discover_graph" if pre.answer.starts_with("pub fn ") => {
             let first = pre.answer.lines().next().unwrap_or("pub fn");
             (
                 pre.answer.clone(),
                 format!("exact synthesized function `{}`", first.trim_end_matches(" {")),
+            )
+        }
+        "discover_adt" if pre.answer.starts_with("pub struct ") => {
+            let first = pre.answer.lines().next().unwrap_or("pub struct");
+            (
+                pre.answer.clone(),
+                format!("exact synthesized ADT `{}`", first.trim_end_matches(" {")),
             )
         }
         _ => return None,
@@ -993,7 +1110,8 @@ impl AessenceToolSuite {
                 mode='code_graph' (query resident 128-file incremental code index for callers, callees, and transitive reachability), \
                 mode='clarify' (exact minimax cheapest distinguishing question preserving ties), \
                 mode='slice' (minimal AnalyticScope slice + ScopeBasis preflight for a file target), \
-                mode='check_policy' (evaluate opposite allow_action/deny_action .aesp policy rules and detect Distinction clashes)."
+                mode='check_policy' (evaluate opposite allow_action/deny_action .aesp policy rules and detect Distinction clashes), \
+                mode='compile_policy' (taint- and ambiguity-gated compilation of arithmetic policy specs into a verified multi-export binary .wasm module with BLAKE3 certificates)."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -1001,15 +1119,18 @@ impl AessenceToolSuite {
                 "properties": {
                     "mode": {
                         "type": "string",
-                        "enum": ["eval_ssa", "discover", "discover_pipeline", "code_graph", "clarify", "slice", "check_policy"]
+                        "enum": ["eval_ssa", "discover", "discover_pipeline", "code_graph", "clarify", "slice", "check_policy", "compile_policy"]
                     },
                     "ssa": { "type": "string" },
                     "atoms": { "type": "object" },
                     "vars": { "type": "array", "items": { "type": "string" } },
                     "rows": { "type": "array" },
                     "fn_name": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["seq", "interval", "seq_vec", "interval_merge", "seq_group", "param_seq_vec", "param_seq_scalar", "arith_guard", "str", "str_parse_int", "str_pred", "str_split", "adt", "state_transition"] },
+                    "kind": { "type": "string", "enum": ["seq", "interval", "seq_vec", "interval_merge", "seq_group", "param_seq_vec", "param_seq_scalar", "arith_guard", "str", "str_parse_int", "str_pred", "str_split", "adt", "graph", "state_transition"] },
+                    "subkind": { "type": "string" },
                     "struct_name": { "type": "string" },
+                    "trust_level": { "type": "string" },
+                    "policies": { "type": "array" },
                     "examples": { "type": "array" },
                     "symbol": { "type": "string" },
                     "target_symbol": { "type": "string" },
@@ -1711,13 +1832,50 @@ impl AessenceToolSuite {
                     for st in raw_steps {
                         let op = st.get("op").and_then(Value::as_str).ok_or("adt step requires 'op'")?;
                         let arg = st.get("arg").and_then(Value::as_i64);
+                        let pair_args = st.get("args").and_then(Value::as_array);
                         let step = match op {
                             "push" => AdtStep::Push(arg.ok_or("push requires integer 'arg'")?),
                             "pop" => AdtStep::Pop,
                             "inc" => AdtStep::Inc,
                             "dec" => AdtStep::Dec,
                             "add" => AdtStep::Add(arg.ok_or("add requires integer 'arg'")?),
-                            "get" => AdtStep::Get,
+                            "get" => match arg {
+                                Some(k) => AdtStep::GetKey(k),
+                                None => AdtStep::Get,
+                            },
+                            "put" => {
+                                let a = pair_args.ok_or("put requires 2-element 'args'")?;
+                                if a.len() != 2 {
+                                    return Err("put 'args' must have length 2".into());
+                                }
+                                AdtStep::Put(
+                                    a[0].as_i64().ok_or("put key must be i64")?,
+                                    a[1].as_i64().ok_or("put val must be i64")?,
+                                )
+                            }
+                            "union" => {
+                                let a = pair_args.ok_or("union requires 2-element 'args'")?;
+                                if a.len() != 2 {
+                                    return Err("union 'args' must have length 2".into());
+                                }
+                                AdtStep::Union(
+                                    a[0].as_u64().ok_or("union a must be usize")? as usize,
+                                    a[1].as_u64().ok_or("union b must be usize")? as usize,
+                                )
+                            }
+                            "connected" => {
+                                let a = pair_args.ok_or("connected requires 2-element 'args'")?;
+                                if a.len() != 2 {
+                                    return Err("connected 'args' must have length 2".into());
+                                }
+                                AdtStep::Connected(
+                                    a[0].as_u64().ok_or("connected a must be usize")? as usize,
+                                    a[1].as_u64().ok_or("connected b must be usize")? as usize,
+                                )
+                            }
+                            "components" => AdtStep::Components,
+                            "allow" => AdtStep::Allow(arg.ok_or("allow requires integer 'arg'")?),
+                            "tokens" => AdtStep::Tokens,
                             "min" => AdtStep::Min,
                             "max" => AdtStep::Max,
                             "len" => AdtStep::Len,
@@ -1731,7 +1889,14 @@ impl AessenceToolSuite {
                             Some(Value::Bool(b)) => AdtOut::Bool(*b),
                             Some(Value::Number(n)) => {
                                 let v = n.as_i64().ok_or("adt out number must be i64")?;
-                                if matches!(step, AdtStep::Len | AdtStep::Count(_) | AdtStep::Unique) && v >= 0 {
+                                if matches!(
+                                    step,
+                                    AdtStep::Len
+                                        | AdtStep::Count(_)
+                                        | AdtStep::Unique
+                                        | AdtStep::Components
+                                ) && v >= 0
+                                {
                                     AdtOut::Usize(v as usize)
                                 } else {
                                     AdtOut::Int(v)
@@ -1765,8 +1930,106 @@ impl AessenceToolSuite {
                     })),
                 }
             }
+            "graph" => {
+                use aessence::promises::lambda::graph_synth::{
+                    discover_graph_bool_fn, discover_graph_scalar_fn, discover_shortest_path_fn,
+                    discover_topo_sort_fn,
+                };
+                let subkind = args.get("subkind").and_then(Value::as_str).unwrap_or("topo_sort");
+                let parse_edges = |v: &Value| -> std::result::Result<Vec<(usize, usize)>, String> {
+                    let arr = v.as_array().ok_or("graph example requires array 'edges'")?;
+                    let mut edges = Vec::with_capacity(arr.len());
+                    for e in arr {
+                        let p = e.as_array().ok_or("each edge must be [u, v]")?;
+                        if p.len() != 2 {
+                            return Err("edge must have length 2".into());
+                        }
+                        let u = p[0].as_u64().ok_or("edge u must be usize")? as usize;
+                        let vv = p[1].as_u64().ok_or("edge v must be usize")? as usize;
+                        edges.push((u, vv));
+                    }
+                    Ok(edges)
+                };
+                let synth = match subkind {
+                    "topo_sort" => {
+                        let mut ws = Vec::with_capacity(examples.len());
+                        for ex in examples {
+                            let n = ex.get("n").and_then(Value::as_u64).ok_or("requires 'n'")? as usize;
+                            let edges = parse_edges(ex.get("edges").ok_or("requires 'edges'")?)?;
+                            let out = match ex.get("output") {
+                                Some(Value::Null) => None,
+                                Some(Value::Array(a)) => Some(
+                                    a.iter()
+                                        .map(|x| x.as_u64().map(|v| v as usize).ok_or("order must be usize"))
+                                        .collect::<std::result::Result<Vec<_>, _>>()?,
+                                ),
+                                _ => return Err("topo_sort 'output' must be array or null".into()),
+                            };
+                            ws.push((n, edges, out));
+                        }
+                        discover_topo_sort_fn(fn_name, &ws)
+                    }
+                    "bool" => {
+                        let mut ws = Vec::with_capacity(examples.len());
+                        for ex in examples {
+                            let n = ex.get("n").and_then(Value::as_u64).ok_or("requires 'n'")? as usize;
+                            let edges = parse_edges(ex.get("edges").ok_or("requires 'edges'")?)?;
+                            let out = ex.get("output").and_then(Value::as_bool).ok_or("requires bool 'output'")?;
+                            ws.push((n, edges, out));
+                        }
+                        discover_graph_bool_fn(fn_name, &ws)
+                    }
+                    "scalar" => {
+                        let mut ws = Vec::with_capacity(examples.len());
+                        for ex in examples {
+                            let n = ex.get("n").and_then(Value::as_u64).ok_or("requires 'n'")? as usize;
+                            let edges = parse_edges(ex.get("edges").ok_or("requires 'edges'")?)?;
+                            let out = ex.get("output").and_then(Value::as_u64).ok_or("requires usize 'output'")? as usize;
+                            ws.push((n, edges, out));
+                        }
+                        discover_graph_scalar_fn(fn_name, &ws)
+                    }
+                    "shortest_path" => {
+                        let mut ws = Vec::with_capacity(examples.len());
+                        for ex in examples {
+                            let n = ex.get("n").and_then(Value::as_u64).ok_or("requires 'n'")? as usize;
+                            let edges = parse_edges(ex.get("edges").ok_or("requires 'edges'")?)?;
+                            let src = ex.get("src").and_then(Value::as_u64).ok_or("requires 'src'")? as usize;
+                            let dst = ex.get("dst").and_then(Value::as_u64).ok_or("requires 'dst'")? as usize;
+                            let out = match ex.get("output") {
+                                Some(Value::Null) => None,
+                                Some(Value::Number(num)) => Some(num.as_u64().ok_or("output must be usize")? as usize),
+                                _ => return Err("shortest_path 'output' must be usize or null".into()),
+                            };
+                            ws.push((n, edges, src, dst, out));
+                        }
+                        discover_shortest_path_fn(fn_name, &ws)
+                    }
+                    other => return Err(format!("unknown graph subkind '{other}'")),
+                };
+                match synth {
+                    Some(res) => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "graph",
+                        "subkind": subkind,
+                        "exact": res.exact,
+                        "rust_fn": res.rust_fn,
+                        "matched": res.matched,
+                        "total": res.total,
+                    })),
+                    None => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "graph",
+                        "subkind": subkind,
+                        "exact": false,
+                        "rust_fn": Value::Null,
+                        "matched": 0,
+                        "total": examples.len(),
+                    })),
+                }
+            }
             other => Err(format!(
-                "unknown discover_pipeline kind '{other}' (expected seq | interval | seq_vec | interval_merge | seq_group | param_seq_vec | param_seq_scalar | arith_guard | str | str_parse_int | str_pred | str_split | adt | state_transition)"
+                "unknown discover_pipeline kind '{other}' (expected seq | interval | seq_vec | interval_merge | seq_group | param_seq_vec | param_seq_scalar | arith_guard | str | str_parse_int | str_pred | str_split | adt | graph | state_transition)"
             )),
         }
     }
@@ -1869,6 +2132,170 @@ impl AessenceToolSuite {
             "problems": pol.problems,
         }))
     }
+
+    fn run_compile_policy(&self, args: &Value) -> std::result::Result<Value, String> {
+        let trust = args
+            .get("trust_level")
+            .and_then(Value::as_str)
+            .unwrap_or("local_repo");
+        if trust == "untrusted_external" {
+            return Err("403 untrusted_external taint cannot compile policy wasm".into());
+        }
+
+        // Optional remote forward to `aessence_conceptd` when explicitly configured.
+        if let Ok(url) = std::env::var("AESSENCE_CONCEPT_DAEMON_URL")
+            && !url.trim().is_empty()
+            && let Some(forwarded) = try_forward_compile_policy(url.trim(), args)
+        {
+            return forwarded;
+        }
+
+        use aessence::goals::Fulfillment;
+        use aessence::promises::lambda::arith_synth::{
+            check_arith_guard_ambiguity, discover_interval_guard_ssa,
+        };
+        use aessence::promises::lambda::codegen::{
+            emit_multi_arith_wasm_bytes, eval_emitted_wasm_i64_export,
+        };
+
+        let policies = args
+            .get("policies")
+            .and_then(Value::as_array)
+            .ok_or("compile_policy requires non-empty array field 'policies'")?;
+        if policies.is_empty() {
+            return Err("compile_policy requires at least 1 policy".into());
+        }
+
+        let mut specs = Vec::with_capacity(policies.len());
+        let mut export_certs = Vec::with_capacity(policies.len());
+        let mut verify_rows = Vec::with_capacity(policies.len());
+        for pol in policies {
+            let name = pol
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("each policy requires string 'name'")?
+                .to_owned();
+            let arity = pol
+                .get("arity")
+                .and_then(Value::as_u64)
+                .ok_or("each policy requires integer 'arity'")? as usize;
+            let exs = pol
+                .get("examples")
+                .and_then(Value::as_array)
+                .ok_or("each policy requires array 'examples'")?;
+            if exs.is_empty() {
+                return Err(format!("policy '{name}' has no examples"));
+            }
+            let mut rows = Vec::with_capacity(exs.len());
+            let mut labels = Vec::with_capacity(exs.len());
+            let mut vrow = Vec::with_capacity(exs.len());
+            for ex in exs {
+                let raw_args = ex
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .ok_or("each policy example requires array 'args'")?;
+                if raw_args.len() != arity {
+                    return Err(format!("policy '{name}' example args len != arity {arity}"));
+                }
+                let mut r = Vec::with_capacity(arity);
+                for a in raw_args {
+                    r.push(a.as_i64().ok_or("policy example args must be i64")?);
+                }
+                let out_yes = match ex.get("outcome") {
+                    Some(Value::Bool(b)) => *b,
+                    Some(Value::String(s)) => matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "yes" | "true" | "1" | "allow"
+                    ),
+                    _ => return Err("policy example requires bool/string 'outcome'".into()),
+                };
+                vrow.push((r.clone(), i32::from(out_yes)));
+                rows.push(r);
+                labels.push(if out_yes { Fulfillment::Yes } else { Fulfillment::No });
+            }
+            let var_names: Vec<String> = (0..arity).map(|i| format!("x{i}")).collect();
+            let var_refs: Vec<&str> = var_names.iter().map(String::as_str).collect();
+            let disc = discover_interval_guard_ssa(&var_refs, &rows, &labels)
+                .ok_or_else(|| format!("422 could not synthesize exact guard for policy '{name}'"))?;
+            if !disc.exact {
+                return Err(format!("422 policy '{name}' witnesses are contradictory or inexact"));
+            }
+            let probe = check_arith_guard_ambiguity(&var_refs, &rows, &labels, &disc.expr);
+            if probe.underdetermined {
+                return Err(format!(
+                    "422 underdetermined policy '{name}': candidate_count={}, distinguishing_input={:?}",
+                    probe.candidate_count, probe.distinguishing_input
+                ));
+            }
+            export_certs.push(json!({
+                "name": name,
+                "cert": probe.cert_digest_hex,
+                "verified": true,
+            }));
+            specs.push((name, arity, disc.expr));
+            verify_rows.push(vrow);
+        }
+
+        let spec_refs: Vec<(&str, usize, &aessence::promises::lambda::arith_synth::ArithExpr)> =
+            specs.iter().map(|(n, a, e)| (n.as_str(), *a, e)).collect();
+        let wasm_bytes = emit_multi_arith_wasm_bytes(&spec_refs)?;
+        for ((name, _, _), vrow) in specs.iter().zip(&verify_rows) {
+            for (r, want) in vrow {
+                let got = eval_emitted_wasm_i64_export(&wasm_bytes, name, r)?;
+                if got != *want {
+                    return Err(format!("internal wasm parity failure on {name}({r:?}): {got} != {want}"));
+                }
+            }
+        }
+        let mut wasm_hex = String::with_capacity(wasm_bytes.len() * 2);
+        for b in &wasm_bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut wasm_hex, "{b:02x}");
+        }
+        Ok(json!({
+            "mode": "compile_policy",
+            "ok": true,
+            "wasm_bytes": wasm_bytes.len(),
+            "wasm_hex": wasm_hex,
+            "exports": export_certs,
+        }))
+    }
+}
+
+fn try_forward_compile_policy(
+    daemon_url: &str,
+    args: &Value,
+) -> Option<std::result::Result<Value, String>> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+    let host_port = daemon_url
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    let mut stream = TcpStream::connect(host_port).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let body = args.to_string();
+    let req = format!(
+        "POST /v1/aessence/compile_policy HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    let (hdr, rbody) = resp.split_once("\r\n\r\n")?;
+    let status: u16 = hdr.lines().next()?.split_whitespace().nth(1)?.parse().ok()?;
+    if status == 200 {
+        let mut val: Value = serde_json::from_str(rbody).ok()?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("mode".into(), Value::String("compile_policy".into()));
+        }
+        Some(Ok(val))
+    } else if status == 403 || status == 422 {
+        Some(Err(format!("{status} {rbody}")))
+    } else {
+        None
+    }
 }
 
 impl ToolExecutor for AessenceToolSuite {
@@ -1888,8 +2315,9 @@ impl ToolExecutor for AessenceToolSuite {
                 "clarify" => self.run_clarify(&args),
                 "slice" => self.run_slice(&args),
                 "check_policy" => self.run_check_policy(&args),
+                "compile_policy" => self.run_compile_policy(&args),
                 other => Err(format!(
-                    "unknown aessence_reason mode '{other}' (expected eval_ssa | discover | discover_pipeline | code_graph | clarify | slice | check_policy)"
+                    "unknown aessence_reason mode '{other}' (expected eval_ssa | discover | discover_pipeline | code_graph | clarify | slice | check_policy | compile_policy)"
                 )),
             };
             Ok(match res {
@@ -2409,5 +2837,174 @@ mod tests {
             .unwrap();
         assert!(out_adt.content.contains("\"exact\":true"), "{}", out_adt.content);
         assert!(out_adt.content.contains("pub struct MinStack"), "{}", out_adt.content);
+    }
+
+    #[tokio::test]
+    async fn compile_policy_mode_enforces_taint_ambiguity_and_emits_verified_wasm() {
+        let suite = AessenceToolSuite::new(None);
+        let c = ctx();
+
+        let tainted = suite
+            .execute(
+                TOOL_AESSENCE_REASON,
+                json!({
+                    "mode": "compile_policy",
+                    "trust_level": "untrusted_external",
+                    "policies": [{
+                        "name": "lim",
+                        "arity": 1,
+                        "examples": [{ "args": [1], "outcome": "yes" }]
+                    }]
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(tainted.is_error && tainted.content.contains("403"), "{}", tainted.content);
+
+        let amb = suite
+            .execute(
+                TOOL_AESSENCE_REASON,
+                json!({
+                    "mode": "compile_policy",
+                    "trust_level": "local_repo",
+                    "policies": [{
+                        "name": "lim",
+                        "arity": 1,
+                        "examples": [
+                            { "args": [0], "outcome": "no" },
+                            { "args": [1], "outcome": "yes" },
+                            { "args": [10], "outcome": "yes" },
+                            { "args": [11], "outcome": "no" }
+                        ]
+                    }]
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(amb.is_error && amb.content.contains("422"), "{}", amb.content);
+
+        let ok = suite
+            .execute(
+                TOOL_AESSENCE_REASON,
+                json!({
+                    "mode": "compile_policy",
+                    "trust_level": "local_repo",
+                    "policies": [{
+                        "name": "lim",
+                        "arity": 1,
+                        "examples": [
+                            { "args": [0], "outcome": "no" },
+                            { "args": [1], "outcome": "yes" },
+                            { "args": [5], "outcome": "yes" },
+                            { "args": [10], "outcome": "yes" },
+                            { "args": [11], "outcome": "no" }
+                        ]
+                    }]
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(!ok.is_error, "{}", ok.content);
+        let j: Value = serde_json::from_str(&ok.content).unwrap();
+        assert!(j["wasm_hex"].as_str().unwrap().starts_with("0061736d"));
+        assert_eq!(j["exports"][0]["cert"].as_str().unwrap().len(), 64);
+    }
+
+    #[tokio::test]
+    async fn presolve_and_discover_pipeline_cover_lru_dsu_and_toposort() {
+        let suite = AessenceToolSuite::new(None);
+        let c = ctx();
+
+        let lru = suite
+            .execute(
+                TOOL_AESSENCE_REASON,
+                json!({
+                    "mode": "discover_pipeline",
+                    "kind": "adt",
+                    "struct_name": "LruCache",
+                    "examples": [{
+                        "init_args": [2],
+                        "steps": [
+                            { "op": "put", "args": [1, 10] },
+                            { "op": "put", "args": [2, 20] },
+                            { "op": "get", "arg": 1, "out": { "some": 10 } },
+                            { "op": "put", "args": [3, 30] },
+                            { "op": "get", "arg": 2, "out": null }
+                        ]
+                    }]
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(lru.content.contains("pub struct LruCache"), "{}", lru.content);
+
+        let dsu = suite
+            .execute(
+                TOOL_AESSENCE_REASON,
+                json!({
+                    "mode": "discover_pipeline",
+                    "kind": "adt",
+                    "struct_name": "DisjointSet",
+                    "examples": [{
+                        "init_args": [4],
+                        "steps": [
+                            { "op": "union", "args": [0, 1], "out": true },
+                            { "op": "connected", "args": [0, 1], "out": true },
+                            { "op": "components", "out": 3 }
+                        ]
+                    }]
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(dsu.content.contains("pub struct DisjointSet"), "{}", dsu.content);
+
+        let topo = suite
+            .execute(
+                TOOL_AESSENCE_REASON,
+                json!({
+                    "mode": "discover_pipeline",
+                    "kind": "graph",
+                    "subkind": "topo_sort",
+                    "fn_name": "toposort",
+                    "examples": [
+                        { "n": 4, "edges": [[0, 1], [0, 2], [1, 3], [2, 3]], "output": [0, 1, 2, 3] },
+                        { "n": 2, "edges": [[0, 1], [1, 0]], "output": null }
+                    ]
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(topo.content.contains("\"exact\":true") && topo.content.contains("BinaryHeap"), "{}", topo.content);
+
+        let prompt_adt = r#"
+#[test]
+fn t_lru() {
+    let mut c = LruCache::new(2);
+    c.put(1, 10);
+    c.put(2, 20);
+    assert_eq!(c.get(1), Some(10));
+    c.put(3, 30);
+    assert_eq!(c.get(2), None);
+}
+"#;
+        let pre_adt = try_presolve_turn_text(prompt_adt).expect("should presolve LruCache");
+        assert_eq!(pre_adt.mode, "discover_adt");
+
+        let prompt_topo = r#"
+#[test]
+fn t_topo() {
+    assert_eq!(toposort(4, &[(0, 1), (0, 2), (1, 3), (2, 3)]), Some(vec![0, 1, 2, 3]));
+    assert_eq!(toposort(2, &[(0, 1), (1, 0)]), None);
+}
+"#;
+        let pre_topo = try_presolve_turn_text(prompt_topo).expect("should presolve toposort");
+        assert_eq!(pre_topo.mode, "discover_graph");
     }
 }

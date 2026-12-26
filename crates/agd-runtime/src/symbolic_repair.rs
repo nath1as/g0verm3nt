@@ -11,17 +11,21 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use aessence::code_scope::{
-    CodeModel, GuardMutation, extract_adt_traces, extract_interval_io_witnesses,
+    CodeModel, GuardMutation, extract_adt_traces, extract_graph_bool_io_witnesses,
+    extract_graph_scalar_io_witnesses, extract_interval_io_witnesses,
     extract_interval_merge_io_witnesses, extract_param_seq_scalar_io_witnesses,
     extract_param_seq_vec_io_witnesses, extract_rust_model, extract_seq_group_io_witnesses,
     extract_seq_io_witnesses, extract_seq_vec_io_witnesses, extract_str_io_witnesses,
     extract_str_opt_int_io_witnesses, extract_str_pred_io_witnesses,
-    extract_str_split_io_witnesses, extract_test_io_witnesses, generate_guard_mutations,
-    localize_fault,
+    extract_str_split_io_witnesses, extract_test_io_witnesses, extract_topo_sort_io_witnesses,
+    generate_guard_mutations, localize_fault,
 };
 use aessence::promises::lambda::adt_synth::discover_adt_struct;
 use aessence::promises::lambda::compose_synth::{
     discover_composed_seq_fn, discover_interval_span_fn,
+};
+use aessence::promises::lambda::graph_synth::{
+    discover_graph_bool_fn, discover_graph_scalar_fn, discover_topo_sort_fn,
 };
 use aessence::promises::lambda::seq_synth::{
     discover_interval_merge_fn, discover_param_seq_scalar_fn, discover_param_seq_vec_fn,
@@ -120,9 +124,25 @@ impl VerifyRunner {
 }
 
 fn count_failed_tests(log: &str) -> usize {
-    log.lines()
+    let verbose = log
+        .lines()
         .filter(|l| l.trim().ends_with("... FAILED"))
-        .count()
+        .count();
+    if verbose > 0 {
+        return verbose;
+    }
+    // `cargo test --quiet` prints `test result: FAILED. X passed; Y failed; ...` without `... FAILED` lines.
+    for line in log.lines() {
+        let t = line.trim();
+        if t.starts_with("test result: FAILED.")
+            && let Some(pos) = t.find(" failed;")
+            && let Some(num) = t[..pos].split_whitespace().last()
+            && let Ok(n) = num.parse::<usize>()
+        {
+            return n;
+        }
+    }
+    0
 }
 
 fn should_attempt_repair(user_text: &str) -> bool {
@@ -392,13 +412,24 @@ fn replace_line_span(src: &str, start_line: usize, end_line: usize, replacement:
     Some(out)
 }
 
+enum RepairStageOutcome {
+    Solved(SymbolicRepairReceipt),
+    Improved {
+        files_patched: Vec<String>,
+        notes: Vec<String>,
+        new_fails: usize,
+        attempts: usize,
+    },
+    NoChange,
+}
+
 fn try_whole_fn_pipeline_repair(
     workspace_root: &Path,
     runner: &VerifyRunner,
     model: &CodeModel,
     backups: &BTreeMap<String, String>,
     mut cur_fails: usize,
-) -> Option<SymbolicRepairReceipt> {
+) -> RepairStageOutcome {
     let seq_w = extract_seq_io_witnesses(model);
     let iv_w = extract_interval_io_witnesses(model);
     let str_w = extract_str_io_witnesses(model);
@@ -410,6 +441,9 @@ fn try_whole_fn_pipeline_repair(
     let param_vec_w = extract_param_seq_vec_io_witnesses(model);
     let str_pred_w = extract_str_pred_io_witnesses(model);
     let str_split_w = extract_str_split_io_witnesses(model);
+    let topo_w = extract_topo_sort_io_witnesses(model);
+    let graph_bool_w = extract_graph_bool_io_witnesses(model);
+    let graph_scalar_w = extract_graph_scalar_io_witnesses(model);
     if seq_w.is_empty()
         && iv_w.is_empty()
         && str_w.is_empty()
@@ -421,8 +455,11 @@ fn try_whole_fn_pipeline_repair(
         && param_vec_w.is_empty()
         && str_pred_w.is_empty()
         && str_split_w.is_empty()
+        && topo_w.is_empty()
+        && graph_bool_w.is_empty()
+        && graph_scalar_w.is_empty()
     {
-        return None;
+        return RepairStageOutcome::NoChange;
     }
     let mut cur_files = backups.clone();
     let mut originals_touched: BTreeMap<String, String> = BTreeMap::new();
@@ -642,6 +679,39 @@ fn try_whole_fn_pipeline_repair(
             } else {
                 None
             }
+        } else if sig_line.contains("&[(usize, usize)]") && sig_line.contains("-> Option<Vec<usize>>") {
+            let ws: Vec<_> = topo_w
+                .iter()
+                .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == short)
+                .map(|w| (w.n, w.edges.clone(), w.expected.clone()))
+                .collect();
+            if ws.len() >= 2 {
+                discover_topo_sort_fn(short, &ws).map(|r| r.rust_fn)
+            } else {
+                None
+            }
+        } else if sig_line.contains("&[(usize, usize)]") && sig_line.contains("-> bool") {
+            let ws: Vec<_> = graph_bool_w
+                .iter()
+                .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == short)
+                .map(|w| (w.n, w.edges.clone(), w.expected))
+                .collect();
+            if ws.len() >= 2 {
+                discover_graph_bool_fn(short, &ws).map(|r| r.rust_fn)
+            } else {
+                None
+            }
+        } else if sig_line.contains("&[(usize, usize)]") && sig_line.contains("-> usize") {
+            let ws: Vec<_> = graph_scalar_w
+                .iter()
+                .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == short)
+                .map(|w| (w.n, w.edges.clone(), w.expected))
+                .collect();
+            if ws.len() >= 2 {
+                discover_graph_scalar_fn(short, &ws).map(|r| r.rust_fn)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -665,7 +735,7 @@ fn try_whole_fn_pipeline_repair(
             if !files_patched.contains(&func.file) {
                 files_patched.push(func.file.clone());
             }
-            return Some(SymbolicRepairReceipt {
+            return RepairStageOutcome::Solved(SymbolicRepairReceipt {
                 files_patched,
                 summary: format!(
                     "Synthesized whole function body [{}] ({attempts} trial(s), verified by `{}`, 0 LLM tokens).",
@@ -688,10 +758,15 @@ fn try_whole_fn_pipeline_repair(
         }
     }
 
-    for (file, orig) in originals_touched {
-        let _ = fs::write(workspace_root.join(file), orig.as_bytes());
+    if !originals_touched.is_empty() {
+        return RepairStageOutcome::Improved {
+            files_patched: originals_touched.keys().cloned().collect(),
+            notes: applied_notes,
+            new_fails: cur_fails,
+            attempts,
+        };
     }
-    None
+    RepairStageOutcome::NoChange
 }
 
 fn find_struct_and_impl_span(src: &str, struct_name: &str) -> Option<(usize, usize)> {
@@ -742,10 +817,11 @@ fn try_whole_struct_adt_repair(
     runner: &VerifyRunner,
     backups: &BTreeMap<String, String>,
     file_refs: &[(&str, &str)],
-) -> Option<SymbolicRepairReceipt> {
+    mut cur_fails: usize,
+) -> RepairStageOutcome {
     let all_traces = extract_adt_traces(file_refs);
     if all_traces.is_empty() {
-        return None;
+        return RepairStageOutcome::NoChange;
     }
     let mut by_name: BTreeMap<String, Vec<aessence::promises::lambda::adt_synth::AdtTrace>> =
         BTreeMap::new();
@@ -756,7 +832,6 @@ fn try_whole_struct_adt_repair(
     let mut originals_touched: BTreeMap<String, String> = BTreeMap::new();
     let mut notes = Vec::new();
     let mut attempts = 0usize;
-    let (_, mut cur_fails, _) = runner.run();
 
     for (sname, traces) in by_name {
         let Some(synth) = discover_adt_struct(&sname, &traces) else {
@@ -772,7 +847,9 @@ fn try_whole_struct_adt_repair(
         let Some((file, bs, be)) = target_hit else {
             continue;
         };
-        let orig_cur = cur_files.get(&file).cloned()?;
+        let Some(orig_cur) = cur_files.get(&file).cloned() else {
+            continue;
+        };
         let mut patched = String::with_capacity(orig_cur.len() + synth.rust_code.len());
         patched.push_str(&orig_cur[..bs]);
         patched.push_str(&synth.rust_code);
@@ -789,7 +866,7 @@ fn try_whole_struct_adt_repair(
             if !files_patched.contains(&file) {
                 files_patched.push(file);
             }
-            return Some(SymbolicRepairReceipt {
+            return RepairStageOutcome::Solved(SymbolicRepairReceipt {
                 files_patched,
                 summary: format!(
                     "Synthesized stateful ADT struct(s) [{}] ({attempts} trial(s), verified by `{}`, 0 LLM tokens).",
@@ -804,17 +881,28 @@ fn try_whole_struct_adt_repair(
             originals_touched
                 .entry(file.clone())
                 .or_insert_with(|| backups.get(&file).cloned().unwrap_or_default());
-            cur_files.insert(file, patched);
+            cur_files.insert(file.clone(), patched);
             cur_fails = fails;
-            notes.push(format!("{sname}"));
+            notes.push(format!("{file}:{sname}"));
         } else {
             let _ = fs::write(&full, orig_cur.as_bytes());
         }
     }
-    for (file, orig) in originals_touched {
+    if !originals_touched.is_empty() {
+        return RepairStageOutcome::Improved {
+            files_patched: originals_touched.keys().cloned().collect(),
+            notes,
+            new_fails: cur_fails,
+            attempts,
+        };
+    }
+    RepairStageOutcome::NoChange
+}
+
+fn restore_files(workspace_root: &Path, backups: &BTreeMap<String, String>) {
+    for (file, orig) in backups {
         let _ = fs::write(workspace_root.join(file), orig.as_bytes());
     }
-    None
 }
 
 /// Attempt bounded, test-verified symbolic repair over a failing Rust workspace at `0` LLM tokens.
@@ -827,8 +915,9 @@ pub fn try_symbolic_rust_repair(
     try_symbolic_rust_repair_with_action(workspace_root, user_text, None)
 }
 
-/// Action-guided variant: queries `concept_daemon_url`'s `POST /v1/aessence/action` before
-/// running trial compiles. Immediately skips repair (`0 ms` wasted) on `escalate_to_llm`.
+/// Action-guided multi-module variant: saves `outer_backups` once and composes
+/// compile-repair -> stateful-ADT -> whole-fn/graph -> guard-CEGIS stages.
+/// Rolls back every modified file verbatim if the workspace does not end green.
 pub fn try_symbolic_rust_repair_with_action(
     workspace_root: &Path,
     user_text: &str,
@@ -838,8 +927,8 @@ pub fn try_symbolic_rust_repair_with_action(
         return None;
     }
     let runner = detect_runner(workspace_root, user_text)?;
-    let backups = collect_rs_files(workspace_root);
-    if backups.is_empty() {
+    let outer_backups = collect_rs_files(workspace_root);
+    if outer_backups.is_empty() {
         return None;
     }
 
@@ -848,48 +937,117 @@ pub fn try_symbolic_rust_repair_with_action(
     if base_ok {
         return None;
     }
-    let mut compile_fix_note: Option<String> = None;
+
+    let mut combined_files: BTreeSet<String> = BTreeSet::new();
+    let mut combined_notes: Vec<String> = Vec::new();
+    let mut total_attempts = 0usize;
+
+    // Stage 1: compiler-error repair (E0308/E0382/E0433/E0277/E0596/E0507/E0599/?).
     if (base_fails == 0 || base_fails == usize::MAX || base_log.contains("error[E"))
         && let Some(msg) = crate::cegar::try_symbolic_compile_repair(workspace_root)
     {
+        total_attempts += 1;
         let (ok2, fails2, log2) = runner.run();
         if ok2 {
             return Some(SymbolicRepairReceipt {
                 files_patched: Vec::new(),
                 summary: msg,
                 verify_cmd: runner.label(),
-                attempts: 1,
+                attempts: total_attempts,
             });
         }
-        compile_fix_note = Some(msg);
+        combined_notes.push("compile_fix".to_string());
         base_ok = ok2;
         base_fails = fails2;
         base_log = log2;
     }
-    let _ = compile_fix_note;
     if base_ok || base_fails == 0 || base_fails == usize::MAX {
+        restore_files(workspace_root, &outer_backups);
         return None;
     }
-    // Refresh backups after any compile fix that unlocked runtime tests.
-    let backups = collect_rs_files(workspace_root);
 
+    // Stage 2: whole-struct stateful ADT synthesis (MinStack/MaxStack/Ring/Counter/Freq/Lru/Dsu/TokenBucket).
+    let backups = collect_rs_files(workspace_root);
     let file_refs: Vec<(&str, &str)> = backups
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    if let Some(receipt) = try_whole_struct_adt_repair(workspace_root, &runner, &backups, &file_refs)
-    {
-        return Some(receipt);
+    match try_whole_struct_adt_repair(workspace_root, &runner, &backups, &file_refs, base_fails) {
+        RepairStageOutcome::Solved(mut r) => {
+            combined_files.extend(r.files_patched);
+            combined_notes.push(r.summary.clone());
+            r.files_patched = combined_files.into_iter().collect();
+            r.attempts += total_attempts;
+            if combined_notes.len() > 1 {
+                r.summary = format!(
+                    "Multi-stage symbolic repair [{}] (verified by `{}`, 0 LLM tokens).",
+                    combined_notes.join(" + "),
+                    runner.label()
+                );
+            }
+            return Some(r);
+        }
+        RepairStageOutcome::Improved {
+            files_patched,
+            notes,
+            new_fails,
+            attempts,
+        } => {
+            combined_files.extend(files_patched);
+            combined_notes.extend(notes);
+            base_fails = new_fails;
+            total_attempts += attempts;
+        }
+        RepairStageOutcome::NoChange => {}
     }
+
+    // Stage 3: whole-function pipeline/string/graph synthesis (re-reading current on-disk state).
+    let backups = collect_rs_files(workspace_root);
+    let file_refs: Vec<(&str, &str)> = backups
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     let model = extract_rust_model(&file_refs);
-    if let Some(receipt) =
-        try_whole_fn_pipeline_repair(workspace_root, &runner, &model, &backups, base_fails)
-    {
-        return Some(receipt);
+    match try_whole_fn_pipeline_repair(workspace_root, &runner, &model, &backups, base_fails) {
+        RepairStageOutcome::Solved(mut r) => {
+            combined_files.extend(r.files_patched);
+            combined_notes.push(r.summary.clone());
+            r.files_patched = combined_files.into_iter().collect();
+            r.attempts += total_attempts;
+            if combined_notes.len() > 1 {
+                r.summary = format!(
+                    "Multi-stage symbolic repair [{}] (verified by `{}`, 0 LLM tokens).",
+                    combined_notes.join(" + "),
+                    runner.label()
+                );
+            }
+            return Some(r);
+        }
+        RepairStageOutcome::Improved {
+            files_patched,
+            notes,
+            new_fails,
+            attempts,
+        } => {
+            combined_files.extend(files_patched);
+            combined_notes.extend(notes);
+            base_fails = new_fails;
+            total_attempts += attempts;
+        }
+        RepairStageOutcome::NoChange => {}
     }
+
+    // Stage 4: guard/pin CEGIS mutations on current on-disk state.
+    let backups = collect_rs_files(workspace_root);
+    let file_refs: Vec<(&str, &str)> = backups
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let model = extract_rust_model(&file_refs);
     let diag = format!("{user_text}\n{base_log}");
     let loc = localize_fault(&model, &[], &diag);
     if loc.ranked.is_empty() {
+        restore_files(workspace_root, &outer_backups);
         return None;
     }
     let witnesses = extract_test_io_witnesses(&model);
@@ -898,6 +1056,7 @@ pub fn try_symbolic_rust_repair_with_action(
         let slice_txt = loc.format_compact_slice(4);
         if let Some((act, escalate)) = query_concept_action(url, &slice_txt) {
             if escalate || act == "escalate_to_llm" {
+                restore_files(workspace_root, &outer_backups);
                 return None;
             }
             (Some(act), fetch_learned_motif_names(url))
@@ -942,7 +1101,7 @@ pub fn try_symbolic_rust_repair_with_action(
     }
     candidates.truncate(MAX_ATTEMPTS);
 
-    let mut attempts = 0usize;
+    let mut attempts = total_attempts;
     let mut best_per_file: BTreeMap<String, (usize, GuardMutation)> = BTreeMap::new();
 
     // Phase A: single-site trials with verbatim rollback.
@@ -1028,13 +1187,14 @@ pub fn try_symbolic_rust_repair_with_action(
                 attempts,
             });
         }
-        // Verbatim rollback of every modified file.
+        // Verbatim rollback of every modified file across all stages.
         for file in &applied_files {
             if let Some(orig_src) = backups.get(file) {
                 let _ = fs::write(workspace_root.join(file), orig_src.as_bytes());
             }
         }
     }
+    restore_files(workspace_root, &outer_backups);
 
     None
 }
@@ -1565,6 +1725,147 @@ fn t_port_bad() {
         )
         .expect("should synthesize parse_port whole body at 0 LLM tokens");
         assert!(receipt.summary.contains("0 LLM tokens"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("parse_port"), "{}", receipt.summary);
+    }
+
+    #[test]
+    fn repairs_lru_cache_dsu_balanced_brackets_and_toposort_at_zero_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            r#"pub struct LruCache { _u: () }
+impl LruCache {
+    pub fn new(_cap: usize) -> Self { Self { _u: () } }
+    pub fn get(&mut self, _k: i64) -> Option<i64> { None }
+    pub fn put(&mut self, _k: i64, _v: i64) {}
+    pub fn len(&self) -> usize { 0 }
+}
+
+pub struct DisjointSet { _u: () }
+impl DisjointSet {
+    pub fn new(_n: usize) -> Self { Self { _u: () } }
+    pub fn union(&mut self, _a: usize, _b: usize) -> bool { false }
+    pub fn connected(&mut self, _a: usize, _b: usize) -> bool { false }
+    pub fn components(&self) -> usize { 0 }
+}
+
+pub fn balanced_brackets(s: &str) -> bool {
+    false
+}
+
+pub fn toposort(n: usize, edges: &[(usize, usize)]) -> Option<Vec<usize>> {
+    None
+}
+
+#[test]
+fn t_lru() {
+    let mut c = LruCache::new(2);
+    c.put(1, 10);
+    c.put(2, 20);
+    assert_eq!(c.get(1), Some(10));
+    c.put(3, 30);
+    assert_eq!(c.get(2), None);
+    assert_eq!(c.get(3), Some(30));
+}
+
+#[test]
+fn t_dsu() {
+    let mut d = DisjointSet::new(4);
+    assert!(d.union(0, 1));
+    assert!(d.union(1, 2));
+    assert!(!d.union(0, 2));
+    assert!(d.connected(0, 2));
+    assert!(!d.connected(0, 3));
+    assert_eq!(d.components(), 2);
+}
+
+#[test]
+fn t_bal() {
+    assert!(balanced_brackets("([{}])"));
+    assert!(!balanced_brackets("(]"));
+    assert!(!balanced_brackets("((("));
+    assert!(balanced_brackets(""));
+}
+
+#[test]
+fn t_topo() {
+    assert_eq!(toposort(4, &[(0, 1), (0, 2), (1, 3), (2, 3)]), Some(vec![0, 1, 2, 3]));
+    assert_eq!(toposort(2, &[(0, 1), (1, 0)]), None);
+}
+"#,
+        )
+        .unwrap();
+        let receipt = try_symbolic_rust_repair(
+            dir.path(),
+            "Fix failing t_lru t_dsu t_bal t_topo",
+        )
+        .expect("should synthesize all 4 at 0 LLM tokens");
+        assert!(receipt.summary.contains("0 LLM tokens"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("LruCache"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("DisjointSet"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("balanced_brackets"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("toposort"), "{}", receipt.summary);
+    }
+
+    #[test]
+    fn repairs_multi_module_crate_with_compile_adt_and_fn_faults_in_one_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"w12_multi\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub mod cache;\npub mod net;\npub fn widen(x: i64) -> usize {\n    x\n}\n#[test]\nfn t_widen() { assert_eq!(widen(7), 7usize); }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/cache.rs"),
+            r#"pub struct LruCache { _u: () }
+impl LruCache {
+    pub fn new(_cap: usize) -> Self { Self { _u: () } }
+    pub fn get(&mut self, _k: i64) -> Option<i64> { None }
+    pub fn put(&mut self, _k: i64, _v: i64) {}
+}
+#[test]
+fn t_lru() {
+    let mut c = LruCache::new(2);
+    c.put(1, 10);
+    c.put(2, 20);
+    assert_eq!(c.get(1), Some(10));
+    c.put(3, 30);
+    assert_eq!(c.get(2), None);
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/net.rs"),
+            r#"pub fn parse_port(s: &str) -> Option<usize> {
+    None
+}
+#[test]
+fn t_port() {
+    assert_eq!(parse_port("0"), None);
+    assert_eq!(parse_port("1"), Some(1));
+    assert_eq!(parse_port("8080"), Some(8080));
+    assert_eq!(parse_port("65535"), Some(65535));
+    assert_eq!(parse_port("65536"), None);
+    assert_eq!(parse_port("abc"), None);
+}
+"#,
+        )
+        .unwrap();
+        let receipt = try_symbolic_rust_repair(
+            dir.path(),
+            "Fix failing cargo test across lib.rs cache.rs net.rs",
+        )
+        .expect("should repair compile + ADT + parse_port across 3 files in one pass");
+        assert!(receipt.summary.contains("0 LLM tokens"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("LruCache"), "{}", receipt.summary);
         assert!(receipt.summary.contains("parse_port"), "{}", receipt.summary);
     }
 }
