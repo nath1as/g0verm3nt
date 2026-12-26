@@ -419,7 +419,9 @@ pub fn classify_http_error(status: u16, body: String) -> ProviderError {
         || lower.contains("context_length_exceeded")
         || lower.contains("maximum context length")
         || lower.contains("exceeds the maximum number of tokens")
-        || lower.contains("input token count exceeds");
+        || lower.contains("input token count exceeds")
+        || lower.contains("exceed_context_size_error")
+        || lower.contains("exceeds the available context size");
     if is_overflow {
         let actual_tokens = extract_first_token_number(&lower);
         ProviderError::ContextOverflow {
@@ -438,6 +440,22 @@ fn extract_first_token_number(lower: &str) -> Option<usize> {
         if window[1].starts_with("token") {
             let cleaned: String = window[0].chars().filter(|c| c.is_ascii_digit()).collect();
             if let Ok(n) = cleaned.parse::<usize>()
+                && n > 0
+            {
+                return Some(n);
+            }
+        }
+    }
+    // Fallback for llama.cpp JSON field `"n_prompt_tokens":16659`.
+    if let Some(pos) = lower.find("\"n_prompt_tokens\"") {
+        let rest = &lower[pos + "\"n_prompt_tokens\"".len()..];
+        if let Some(colon) = rest.find(':') {
+            let digits: String = rest[colon + 1..]
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(n) = digits.parse::<usize>()
                 && n > 0
             {
                 return Some(n);
@@ -767,6 +785,20 @@ mod tests {
         match err {
             ProviderError::ContextOverflow { actual_tokens, .. } => {
                 assert_eq!(actual_tokens, Some(214_500));
+            }
+            other => panic!("expected ContextOverflow, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_http_error_detects_llama_cpp_exceed_context_size_error() {
+        let err = classify_http_error(
+            400,
+            r#"{"error":{"code":400,"message":"request (16659 tokens) exceeds the available context size (16384 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":16659,"n_ctx":16384}}"#.into(),
+        );
+        match err {
+            ProviderError::ContextOverflow { actual_tokens, .. } => {
+                assert_eq!(actual_tokens, Some(16_659));
             }
             other => panic!("expected ContextOverflow, got {other:?}"),
         }

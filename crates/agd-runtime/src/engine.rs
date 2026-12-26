@@ -4054,6 +4054,11 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                         .map(|m| (m.mount_name.clone(), m.shard.clone()))
                         .collect();
 
+                    if let Some(limit) = extract_provider_context_limit(&message) {
+                        mat_input.budget_tokens =
+                            mat_input.budget_tokens.min((limit * 78 / 100).max(1));
+                    }
+
                     let reported_actual = match actual_tokens {
                         Some(actual) => {
                             if actual <= mat_input.budget_tokens {
@@ -6213,6 +6218,35 @@ fn current_time_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn extract_provider_context_limit(message: &str) -> Option<usize> {
+    let lower = message.to_ascii_lowercase();
+    if let Some(pos) = lower.find("\"n_ctx\"") {
+        let rest = &lower[pos + "\"n_ctx\"".len()..];
+        if let Some(colon) = rest.find(':') {
+            let digits: String = rest[colon + 1..]
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(n) = digits.parse::<usize>()
+                && n > 0
+            {
+                return Some(n);
+            }
+        }
+    }
+    if let Some(pos) = lower.find("available context size (") {
+        let rest = &lower[pos + "available context size (".len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse::<usize>()
+            && n > 0
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6593,6 +6627,15 @@ mod tests {
         assert_eq!(report.transport_retries, 1);
         assert_eq!(transport.take_recorded().len(), 1);
         assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn extract_provider_context_limit_parses_llama_cpp_error() {
+        let msg = r#"{"error":{"code":400,"message":"request (16659 tokens) exceeds the available context size (16384 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":16659,"n_ctx":16384}}"#;
+        assert_eq!(extract_provider_context_limit(msg), Some(16_384));
+        let msg_no_json = "request (16659 tokens) exceeds the available context size (16384 tokens)";
+        assert_eq!(extract_provider_context_limit(msg_no_json), Some(16_384));
+        assert_eq!(extract_provider_context_limit("unrelated error"), None);
     }
 
     #[tokio::test]

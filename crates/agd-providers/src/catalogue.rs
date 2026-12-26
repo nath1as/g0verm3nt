@@ -185,7 +185,10 @@ fn parse_price(item: &Value) -> Option<CataloguePrice> {
 }
 
 fn parse_context_length(item: &Value) -> Option<u64> {
-    let v = item.get("context_length").or_else(|| item.get("context_window"))?;
+    let v = item
+        .get("context_length")
+        .or_else(|| item.get("context_window"))
+        .or_else(|| item.get("meta").and_then(|m| m.get("n_ctx")))?;
     let n = match v {
         Value::Number(n) => n.as_u64().or_else(|| n.as_f64().filter(|f| *f >= 1.0).map(|f| f as u64))?,
         Value::String(s) => s.trim().parse::<u64>().ok()?,
@@ -372,5 +375,13 @@ mod tests {
         assert_eq!(by("junk").context_length, None);
         // Ids alone still parse the same way.
         assert_eq!(parse_catalogue(CatalogueKind::Synthetic, body).unwrap().len(), 7);
+    }
+
+    #[test]
+    fn llama_cpp_meta_n_ctx_is_parsed_as_context_length() {
+        let body = br#"{"data":[{"id":"qwen4-35b-a3b","meta":{"n_ctx":16384,"n_ctx_train":1048576}}]}"#;
+        let models = parse_catalogue_models(CatalogueKind::OpenAi, body).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].context_length, Some(16_384));
     }
 }

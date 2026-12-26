@@ -2525,6 +2525,43 @@ fn commit_model(active: &RwLock<String>, fallback: &RwLock<String>, spec: &str) 
     changed
 }
 
+async fn probe_local_n_ctx(base_url: &str) -> Option<usize> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let rest = base_url.trim().strip_prefix("http://")?;
+    let (host_port, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let path = format!("{}/models", raw_path.trim_end_matches('/'));
+    let host_port = host_port.to_string();
+    let probe = async move {
+        let mut stream = tokio::net::TcpStream::connect(&host_port).await.ok()?;
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.ok()?;
+        stream.flush().await.ok()?;
+        let mut buf = Vec::new();
+        stream.take(65_536).read_to_end(&mut buf).await.ok()?;
+        let split = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let val: serde_json::Value = serde_json::from_slice(&buf[split + 4..]).ok()?;
+        let first = val.get("data")?.as_array()?.first()?;
+        let n_ctx = first
+            .get("meta")
+            .and_then(|m| m.get("n_ctx"))
+            .or_else(|| first.get("context_length"))
+            .or_else(|| first.get("context_window"))
+            .and_then(serde_json::Value::as_u64)?;
+        let n = usize::try_from(n_ctx).ok()?;
+        (n > 0).then_some(n)
+    };
+    tokio::time::timeout(Duration::from_millis(500), probe)
+        .await
+        .ok()
+        .flatten()
+}
+
 fn resolve_initial_model_alias(router: &ModelRouter, configured: &str) -> String {
     if router.resolve_alias(configured).is_ok() {
         return configured.to_string();
@@ -4483,13 +4520,36 @@ impl DaemonHost {
             Some(s) => Arc::clone(s),
             None => Arc::new(backend.clone()),
         };
+        let effective_budget_tokens = if cfg.transport_override.is_none()
+            && router
+                .resolve_alias(&resolve_initial_model_alias(&router, &agd_config.default_model))
+                .is_ok_and(|(_, m)| m.provider == ProviderId::Local)
+        {
+            if let Some(local_n_ctx) = probe_local_n_ctx(&agd_config.providers.local.base_url).await {
+                let capped = (local_n_ctx * 78 / 100)
+                    .max(2_048)
+                    .min(agd_config.budget_tokens);
+                if capped < agd_config.budget_tokens {
+                    tracing::info!(
+                        local_n_ctx,
+                        effective_budget_tokens = capped,
+                        "capped local context budget to llama-server n_ctx"
+                    );
+                }
+                capped
+            } else {
+                agd_config.budget_tokens
+            }
+        } else {
+            agd_config.budget_tokens
+        };
         let telemetry = Telemetry::open(
             telemetry_store,
             cfg.telemetry_clock.clone().unwrap_or_else(|| Arc::new(SystemClock)),
             Arc::clone(router.ledger()),
             TelemetryConfig {
                 raw_retention_days: agd_config.telemetry.raw_retention_days,
-                budget_tokens: agd_config.budget_tokens,
+                budget_tokens: effective_budget_tokens,
                 verified_path: Some(cfg.store_dir.join("eval").join("latest.json")),
                 ..TelemetryConfig::default()
             },
@@ -4647,6 +4707,28 @@ impl DaemonHost {
         let is_local_primary = router
             .resolve_alias(&initial_model_alias)
             .is_ok_and(|(_, m)| m.provider == ProviderId::Local);
+        let effective_budget_tokens = if cfg.transport_override.is_none()
+            && is_local_primary
+            && effective_budget_tokens == agd_config.budget_tokens
+        {
+            if let Some(local_n_ctx) = probe_local_n_ctx(&agd_config.providers.local.base_url).await {
+                let capped = (local_n_ctx * 78 / 100)
+                    .max(2_048)
+                    .min(agd_config.budget_tokens);
+                if capped < agd_config.budget_tokens {
+                    tracing::info!(
+                        local_n_ctx,
+                        effective_budget_tokens = capped,
+                        "capped local context budget to llama-server n_ctx"
+                    );
+                }
+                capped
+            } else {
+                effective_budget_tokens
+            }
+        } else {
+            effective_budget_tokens
+        };
         let tool_elision = if !cfg.tool_ablation.elision
             && agd_config.elision == agd_core::elision::ElisionMode::Budget
             && is_local_primary
@@ -4655,7 +4737,7 @@ impl DaemonHost {
         } else {
             ElisionConfig::for_mode(
                 if cfg.tool_ablation.elision { agd_core::elision::ElisionMode::Off } else { agd_config.elision },
-                agd_config.budget_tokens,
+                effective_budget_tokens,
                 crate::telemetry::baseline::TOOL_OUTPUT_CAP_CHARS,
             )
         };
@@ -4837,7 +4919,7 @@ impl DaemonHost {
             only_tools: cfg.tool_ablation.extras.then(|| {
                 Arc::new(default_tools.clone()).core_tool_specs().into_iter().map(|s| s.def.name).collect()
             }),
-            budget_tokens: agd_config.budget_tokens,
+            budget_tokens: effective_budget_tokens,
             midturn_keep_recent_steps: agd_config.midturn_keep_recent_steps,
             transport_retries: agd_config.transport_retries,
             transport_retry_backoff_ms: agd_config.transport_retry_backoff_ms,
