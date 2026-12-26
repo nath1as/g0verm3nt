@@ -1160,6 +1160,7 @@ pub struct ToolDispatcher {
     pub redactor: SecretRedactor,
     pub elision: ElisionConfig,
     pub approval_handler: Option<Arc<dyn ApprovalHandler>>,
+    pub concept_gate: Option<crate::concept_bridge::ConceptBridgeConfig>,
 }
 
 impl ToolDispatcher {
@@ -1175,6 +1176,7 @@ impl ToolDispatcher {
             redactor,
             elision,
             approval_handler: None,
+            concept_gate: None,
         }
     }
 
@@ -1190,11 +1192,17 @@ impl ToolDispatcher {
             redactor,
             elision,
             approval_handler: None,
+            concept_gate: None,
         }
     }
 
     pub fn with_approval_handler(mut self, handler: Arc<dyn ApprovalHandler>) -> Self {
         self.approval_handler = Some(handler);
+        self
+    }
+
+    pub fn with_concept_gate(mut self, gate: crate::concept_bridge::ConceptBridgeConfig) -> Self {
+        self.concept_gate = Some(gate);
         self
     }
 
@@ -1345,6 +1353,29 @@ impl ToolDispatcher {
         }
         if self.registry.is_unavailable(&call.name) {
             return Ok(unavailable_tool_outcome(&call.id, &call.name, taint));
+        }
+        if let Some(gate) = &self.concept_gate
+            && crate::concept_bridge::is_mutating_tool(&call.name)
+            && let Some(verdict) = crate::concept_bridge::verify_tool_call_async(
+                gate,
+                &call.name,
+                &call.arguments,
+                taint,
+                &[],
+                800,
+            )
+            .await
+            && !verdict.allow
+        {
+            return Ok(DispatchedToolOutcome::from_result(ToolResult {
+                tool_call_id: call.id.clone(),
+                content: format!(
+                    "[aessence 8-idea gate blocked {}] {} (ideas: {:?})",
+                    call.name, verdict.reason, verdict.blocking_ideas
+                ),
+                is_error: true,
+                taint,
+            }));
         }
         match call.name.as_str() {
             TOOL_SEARCH => {
@@ -3092,6 +3123,21 @@ impl TurnEngine {
             redactor: current.redactor.clone(),
             elision: current.elision.clone(),
             approval_handler: Some(handler),
+            concept_gate: current.concept_gate.clone(),
+        };
+        self.dispatcher = Arc::new(updated);
+        self
+    }
+
+    pub fn with_concept_gate(mut self, gate: crate::concept_bridge::ConceptBridgeConfig) -> Self {
+        let current = Arc::clone(&self.dispatcher);
+        let updated = ToolDispatcher {
+            registry: Arc::clone(&current.registry),
+            policy: current.policy.clone(),
+            redactor: current.redactor.clone(),
+            elision: current.elision.clone(),
+            approval_handler: current.approval_handler.clone(),
+            concept_gate: Some(gate),
         };
         self.dispatcher = Arc::new(updated);
         self
@@ -9377,5 +9423,60 @@ mod tests {
         };
         let masked = compact_steps_for_view(&[step], 1, &HashMap::new());
         assert!(masked[0].tool_results[0].content.starts_with("[compacted mid-turn: fs_read path=a.rs, 15000 bytes"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_call_blocks_mutating_tool_on_8_idea_concept_gate_rejection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await.unwrap();
+            let body = r#"{"allow":false,"blocking_ideas":["incompossible-with"],"reason":"violates rules.aess","counterexample":"forbidden=core","advisory":null,"ideas_8":[]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await.unwrap();
+            tokio::io::AsyncWriteExt::flush(&mut sock).await.unwrap();
+        });
+        let dispatcher = ToolDispatcher::new(
+            ToolRegistry::new(),
+            PolicyConfig::default_personal(),
+            SecretRedactor::new(&[]),
+            ElisionConfig::default(),
+        )
+        .with_concept_gate(crate::concept_bridge::ConceptBridgeConfig {
+            daemon_base_url: format!("http://{addr}"),
+            ..Default::default()
+        });
+        let mut backend = InMemoryBackend::new();
+        let mut rseq = 0u64;
+        let mut tseq = 0u64;
+        let out = dispatcher
+            .dispatch_call(
+                &mut backend,
+                &ShardId::Continuum,
+                &Principal::Continuum,
+                None,
+                TaintLevel::LocalRepo,
+                1,
+                &mut rseq,
+                &mut tseq,
+                &ToolCall {
+                    id: "tc-gate".into(),
+                    name: "edit_file".into(),
+                    arguments: json!({ "Path": "core.rs" }),
+                    malformed: None,
+                    repaired: false,
+                },
+            )
+            .await
+            .unwrap();
+        srv.await.unwrap();
+        assert!(out.result.is_error);
+        assert!(out.result.content.contains("aessence 8-idea gate blocked edit_file"));
+        assert!(out.result.content.contains("incompossible-with"));
     }
 }

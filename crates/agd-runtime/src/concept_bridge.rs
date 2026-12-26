@@ -90,6 +90,31 @@ impl ConceptBridgeConfig {
     }
 }
 
+/// One of the eight ideas of sense returned by `aessence_conceptd` (`000..111`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IdeaStatus {
+    pub code: u8,
+    pub copula: String,
+    #[serde(default)]
+    pub notation: String,
+    #[serde(default)]
+    pub dominion: String,
+    pub interpreter_decides: bool,
+    pub outcome: String,
+    #[serde(default)]
+    pub score: f64,
+    #[serde(default)]
+    pub evidence: String,
+}
+
+/// Real workspace context sent with `/v1/aessence/eval`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnEvalContext {
+    pub workspace_facts: Vec<String>,
+    pub drift_files: Vec<String>,
+    pub recent_errors: Vec<String>,
+}
+
 /// Structured response returned by `aessence_conceptd` `POST /v1/aessence/eval`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConceptEvalResponse {
@@ -99,6 +124,47 @@ pub struct ConceptEvalResponse {
     pub clash_prob: f64,
     pub clarify_atom: Option<usize>,
     pub should_escalate: bool,
+    #[serde(default)]
+    pub ideas_8: Vec<IdeaStatus>,
+}
+
+/// Structured verdict returned by `aessence_conceptd` `POST /v1/aessence/verify_tool`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolVerifyVerdict {
+    pub allow: bool,
+    #[serde(default)]
+    pub blocking_ideas: Vec<String>,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub counterexample: Option<String>,
+    #[serde(default)]
+    pub advisory: Option<String>,
+    #[serde(default)]
+    pub ideas_8: Vec<IdeaStatus>,
+}
+
+/// Returns `true` for mutating/side-effecting tool names checked by the closed-loop 8-idea gate.
+pub fn is_mutating_tool(tool: &str) -> bool {
+    let l = tool.to_ascii_lowercase();
+    matches!(
+        l.as_str(),
+        "write_file"
+            | "edit_file"
+            | "patch_file"
+            | "apply_patch"
+            | "delete_file"
+            | "host_shell"
+            | "shell"
+            | "bash"
+            | "run_command"
+            | "execute"
+            | "git_commit"
+            | "git_push"
+    ) || l.contains("write")
+        || l.contains("edit")
+        || l.contains("delete")
+        || l.contains("shell")
 }
 
 /// Host-side deterministic routing decision derived from a [`ConceptEvalResponse`].
@@ -330,8 +396,26 @@ pub fn format_pre_turn_grounding(
             format!("escalate({reason})")
         }
     };
+    let mut ideas_summary = Vec::new();
+    for iv in &eval.ideas_8 {
+        let active = match iv.code {
+            1 | 4 | 6 => iv.outcome == "yes" || iv.outcome == "distinction",
+            5 | 7 => iv.outcome == "no" || iv.outcome == "outstanding",
+            3 => iv.score >= 0.45,
+            _ => false,
+        };
+        if active {
+            let mode = if iv.interpreter_decides { "apriori" } else { "aposteriori" };
+            ideas_summary.push(format!("{}={}[{mode}]", iv.copula, iv.outcome));
+        }
+    }
+    let ideas_attr = if ideas_summary.is_empty() {
+        "all_8_clear".to_string()
+    } else {
+        ideas_summary.join(";")
+    };
     format!(
-        "<aessence_concept_grounding domain=\"{}\" verdict=\"{}\" conf=\"{conf:.3}\" clash=\"{:.3}\" action=\"{action}\" />",
+        "<aessence_concept_grounding domain=\"{}\" verdict=\"{}\" conf=\"{conf:.3}\" clash=\"{:.3}\" ideas=\"{ideas_attr}\" action=\"{action}\" />",
         eval.domain, eval.verdict, eval.clash_prob
     )
 }
@@ -355,16 +439,30 @@ fn parse_http_host_port(base_url: &str) -> Option<(String, String)> {
 }
 
 /// Fail-open async loopback call to `aessence_conceptd` `POST /v1/aessence/eval`.
-///
-/// Returns `None` on connection refusal, timeout, or malformed response so an offline
-/// `aessence_conceptd` daemon never blocks or crashes `golem`.
 pub async fn eval_turn_async(
     cfg: &ConceptBridgeConfig,
     user_text: &str,
     timeout_ms: u64,
 ) -> Option<ConceptEvalResponse> {
+    eval_turn_with_context_async(cfg, user_text, &TurnEvalContext::default(), timeout_ms).await
+}
+
+/// Fail-open async loopback call to `aessence_conceptd` `POST /v1/aessence/eval` with real
+/// workspace facts, drifted file paths, and recent errors for full 8-idea grounding.
+pub async fn eval_turn_with_context_async(
+    cfg: &ConceptBridgeConfig,
+    user_text: &str,
+    ctx: &TurnEvalContext,
+    timeout_ms: u64,
+) -> Option<ConceptEvalResponse> {
     let (host_port, base_path) = parse_http_host_port(&cfg.daemon_base_url)?;
-    let body = serde_json::json!({ "query": user_text }).to_string();
+    let body = serde_json::json!({
+        "query": user_text,
+        "workspace_facts": ctx.workspace_facts,
+        "drift_files": ctx.drift_files,
+        "recent_errors": ctx.recent_errors,
+    })
+    .to_string();
     let req = format!(
         "POST {base_path}/v1/aessence/eval HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -374,7 +472,7 @@ pub async fn eval_turn_async(
         let mut stream = TcpStream::connect(&host_port).await.ok()?;
         stream.write_all(req.as_bytes()).await.ok()?;
         stream.flush().await.ok()?;
-        let mut raw = Vec::with_capacity(1024);
+        let mut raw = Vec::with_capacity(2048);
         stream.read_to_end(&mut raw).await.ok()?;
         let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
         let hdr = std::str::from_utf8(&raw[..split]).ok()?;
@@ -394,6 +492,63 @@ pub async fn eval_turn_async(
         Ok(res) => res,
         Err(_) => {
             tracing::debug!(url = %cfg.daemon_base_url, "aessence_conceptd eval timed out");
+            None
+        }
+    }
+}
+
+/// Fail-open closed-loop call to `aessence_conceptd` `POST /v1/aessence/verify_tool`.
+pub async fn verify_tool_call_async(
+    cfg: &ConceptBridgeConfig,
+    tool_name: &str,
+    arguments: &serde_json::Value,
+    taint: TaintLevel,
+    drift_files: &[String],
+    timeout_ms: u64,
+) -> Option<ToolVerifyVerdict> {
+    let (host_port, base_path) = parse_http_host_port(&cfg.daemon_base_url)?;
+    let taint_str = match taint {
+        TaintLevel::TrustedUser => "trusted_user",
+        TaintLevel::LocalRepo => "local_repo",
+        TaintLevel::UntrustedExternal => "untrusted_external",
+    };
+    let body = serde_json::json!({
+        "tool": tool_name,
+        "arguments": arguments,
+        "taint": taint_str,
+        "drift_files": drift_files,
+        "recent_errors": [],
+    })
+    .to_string();
+    let req = format!(
+        "POST {base_path}/v1/aessence/verify_tool HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let timeout = Duration::from_millis(timeout_ms.max(50));
+    let fut = async {
+        let mut stream = TcpStream::connect(&host_port).await.ok()?;
+        stream.write_all(req.as_bytes()).await.ok()?;
+        stream.flush().await.ok()?;
+        let mut raw = Vec::with_capacity(2048);
+        stream.read_to_end(&mut raw).await.ok()?;
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let hdr = std::str::from_utf8(&raw[..split]).ok()?;
+        let status: u16 = hdr
+            .lines()
+            .next()?
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()?;
+        if !(200..300).contains(&status) {
+            return None;
+        }
+        serde_json::from_slice::<ToolVerifyVerdict>(&raw[split + 4..]).ok()
+    };
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(res) => res,
+        Err(_) => {
+            tracing::debug!(url = %cfg.daemon_base_url, tool = tool_name, "aessence_conceptd verify_tool timed out");
             None
         }
     }
@@ -583,6 +738,7 @@ mod tests {
             clash_prob: 0.01,
             clarify_atom: None,
             should_escalate: false,
+            ideas_8: Vec::new(),
         };
         assert_eq!(
             route_concept_reply(&yes, 0.70, 0.35),
@@ -600,6 +756,7 @@ mod tests {
             clash_prob: 0.05,
             clarify_atom: Some(2),
             should_escalate: true,
+            ideas_8: Vec::new(),
         };
         assert!(matches!(
             route_concept_reply(&outstanding, 0.70, 0.35),
@@ -613,6 +770,7 @@ mod tests {
             clash_prob: 0.80,
             clarify_atom: None,
             should_escalate: true,
+            ideas_8: Vec::new(),
         };
         assert!(matches!(
             route_concept_reply(&clash, 0.70, 0.35),
@@ -626,6 +784,7 @@ mod tests {
             clash_prob: 0.10,
             clarify_atom: None,
             should_escalate: false,
+            ideas_8: Vec::new(),
         };
         assert!(matches!(
             route_concept_reply(&low_conf, 0.70, 0.35),
@@ -723,5 +882,58 @@ mod tests {
             ..Default::default()
         };
         assert!(eval_turn_async(&dead_cfg, "hi", 200).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn verify_tool_call_async_blocks_on_hard_gate_and_fails_open() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let body = r#"{"allow":false,"blocking_ideas":["discontinues-from"],"reason":"drifted file","counterexample":"drifted=src/lib.rs","advisory":null,"ideas_8":[]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+        let cfg = ConceptBridgeConfig {
+            daemon_base_url: format!("http://{addr}"),
+            ..Default::default()
+        };
+        let v = verify_tool_call_async(
+            &cfg,
+            "edit_file",
+            &serde_json::json!({"Path": "src/lib.rs"}),
+            TaintLevel::LocalRepo,
+            &["src/lib.rs".into()],
+            1_000,
+        )
+        .await
+        .expect("mock verify_tool must respond");
+        srv.await.unwrap();
+        assert!(!v.allow);
+        assert!(v.blocking_ideas.iter().any(|s| s == "discontinues-from"));
+
+        // Closed port fails open.
+        let dead = ConceptBridgeConfig {
+            daemon_base_url: "http://127.0.0.1:1".into(),
+            ..Default::default()
+        };
+        assert!(
+            verify_tool_call_async(
+                &dead,
+                "edit_file",
+                &serde_json::json!({}),
+                TaintLevel::LocalRepo,
+                &[],
+                200,
+            )
+            .await
+            .is_none()
+        );
     }
 }

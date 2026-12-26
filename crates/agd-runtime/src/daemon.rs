@@ -3638,32 +3638,47 @@ async fn execute_queued_turn(
     // written from up to date, so that the store's own staleness sees an external change.
     res.builtin_suite.refresh_note_sources().await;
     let mut pre_turn_parts = Vec::new();
-    if let Some(cb) = &res.concept_bridge
-        && let Some(eval) = crate::concept_bridge::eval_turn_async(
+    if let Some(cb) = &res.concept_bridge {
+        let drift_files: Vec<String> = drift_notices
+            .as_deref()
+            .into_iter()
+            .flat_map(|s| s.lines())
+            .filter_map(|l| l.split_whitespace().find(|t| t.contains('/') || t.ends_with(".rs")))
+            .map(|t| t.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | ':' | ',')).to_string())
+            .take(8)
+            .collect();
+        let eval_ctx = crate::concept_bridge::TurnEvalContext {
+            workspace_facts: vec![format!("workspace={}", res.workspace_root.display())],
+            drift_files,
+            recent_errors: Vec::new(),
+        };
+        if let Some(eval) = crate::concept_bridge::eval_turn_with_context_async(
             cb,
             &turn.user_text,
+            &eval_ctx,
             res.concept_eval_timeout_ms,
         )
         .await
-    {
-        let decision = crate::concept_bridge::route_concept_reply(
-            &eval,
-            cb.min_confidence,
-            cb.clash_threshold,
-        );
-        pre_turn_parts.push(crate::concept_bridge::format_pre_turn_grounding(
-            &eval, &decision,
-        ));
-        if matches!(
-            decision,
-            crate::concept_bridge::ConceptRouteDecision::EscalateToTeacher { .. }
-        ) && is_auto_selection
-            && let Some(deep) = escalation_model
-                .as_deref()
-                .or(res.decider.deep_model.as_deref())
-            && deep != model_alias
         {
-            model_alias = deep.to_string();
+            let decision = crate::concept_bridge::route_concept_reply(
+                &eval,
+                cb.min_confidence,
+                cb.clash_threshold,
+            );
+            pre_turn_parts.push(crate::concept_bridge::format_pre_turn_grounding(
+                &eval, &decision,
+            ));
+            if matches!(
+                decision,
+                crate::concept_bridge::ConceptRouteDecision::EscalateToTeacher { .. }
+            ) && is_auto_selection
+                && let Some(deep) = escalation_model
+                    .as_deref()
+                    .or(res.decider.deep_model.as_deref())
+                && deep != model_alias
+            {
+                model_alias = deep.to_string();
+            }
         }
     }
     if res.workspace_root != previous_root {
@@ -4720,6 +4735,7 @@ impl DaemonHost {
             Some(g) => crate::secret_index::SecretIndexSource::Local(Arc::clone(g)),
             None => crate::secret_index::SecretIndexSource::Sent(sent_index.clone()),
         };
+        // 5. Construct the main TurnEngine + attach approval handler & optional 8-idea concept gate.
         let mut engine = TurnEngine::new(
             Arc::clone(&router),
             registry,
@@ -4750,6 +4766,19 @@ impl DaemonHost {
             },
             ..TurnEngineConfig::default()
         });
+        if agd_config.concept_bridge.enabled {
+            engine = engine.with_concept_gate(crate::concept_bridge::ConceptBridgeConfig {
+                daemon_base_url: agd_config.concept_bridge.daemon_url.clone(),
+                conceptd_bin: agd_config.concept_bridge.conceptd_bin.clone(),
+                state_dir: agd_config
+                    .concept_bridge
+                    .state_dir
+                    .clone()
+                    .unwrap_or_else(|| cfg.store_dir.join("aessence_conceptd")),
+                min_confidence: agd_config.concept_bridge.min_confidence,
+                clash_threshold: agd_config.concept_bridge.clash_threshold,
+            });
+        }
         // A rebase or an overflow shrink (the engine's tracker) tells the tools (the shared
         // tracker) that earlier results may be out of the model's context.
         engine
