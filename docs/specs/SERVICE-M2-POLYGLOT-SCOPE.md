@@ -1,6 +1,6 @@
 # Service Milestone 2 Spec: Multi-Language Code Scope & 0-Token Repair (TS + Python)
 
-*Status: Planned (depends on M1).*
+*Status: Completed and verified (2026-12-26).*
 *Parent roadmap: [SERVICE_ROADMAP.md](../SERVICE_ROADMAP.md).*
 
 ## 1. Objective
@@ -44,3 +44,26 @@ Expand `aessence` fault localization and `g0verm3nt` zero-token compiler/lint re
 - Unit tests in `agd-runtime` verifying `tsc`, `vitest`, `pytest`, `ruff`, and `mypy` compaction + fingerprint stability.
 - End-to-end fixture tests (1 TS repo, 1 Python repo) repaired from failing to green with `zero_token_rescued: true` and `0` LLM calls.
 - Live A/B eval measuring token savings on mixed Rust/TS/Python tasks vs. raw model baseline.
+
+## 4. Measured Results
+
+### `aessence` (`crates/aessence`)
+- Added [code_scope_polyglot.rs](../../../aessence/crates/aessence/src/code_scope_polyglot.rs) (`#![forbid(unsafe_code)]`, Rust 2021, zero external parser crates): `extract_ts_model`, `extract_python_model`, and `extract_polyglot_model`.
+- Extended `parse_diagnostic_failures` in `code_scope.rs` for `pytest`, `vitest`/`jest`, `tsc`, and `mypy`.
+- `cargo test --lib code_scope`: **15/15 passed** (`0.00 s`) — 11 existing + 4 new polyglot tests (TS & Python multi-file top-4 fault localization + `<aessence_fault_slice>`, mixed Rust+TS+Python merge, and `tsc`/`mypy` diagnostic parsing).
+- `cargo clippy --lib -- -D warnings`: zero warnings in `code_scope_polyglot.rs` and `parse_diagnostic_failures` (15 pre-existing errors remain in untouched files: `code_scope.rs:448` and `promises/lambda/*`).
+
+### `g0verm3nt` (`crates/agd-runtime`)
+- Extended `cegar.rs` with `OracleKind`, `strip_ansi`, temp-path/timing fingerprint normalization, `compact_polyglot_diagnostic` (delegated from `compact_compiler_diagnostic`), and polyglot `build_cegar_fault_slice_for_workspace` (using `extract_polyglot_model` and skipping `target`, `.git`, `node_modules`, `.venv`, `__pycache__`, `dist`, `build`).
+- Added `polyglot_repair.rs` (`PolyglotRepairReceipt`, `try_ts_zero_token_repair`, `try_python_zero_token_repair`, `try_polyglot_zero_token_repair`) and wired it into `orchestration_tools.rs::try_worker_zero_token_rescue`.
+- `cargo test --lib -p agd-runtime cegar`: **16/16 passed** (`0.16 s`), including `polyglot_compactor_handles_tsc_and_vitest_with_stable_fingerprints`, `polyglot_compactor_handles_pytest_ruff_and_mypy_with_stable_fingerprints`, and `build_cegar_fault_slice_supports_ts_and_python_workspaces`.
+- `cargo test --lib -p agd-runtime polyglot_repair`: **4/4 passed** (`1.32 s`):
+  - `ts_zero_token_repair_fixes_missing_import_and_unused_local` (real `tsc 6.0.3` run)
+  - `ts_zero_token_repair_fixes_possibly_undefined_guard` (real `tsc 6.0.3` run)
+  - `python_zero_token_repair_fixes_missing_stdlib_import_and_off_by_one_guard` (real `pytest 9.2.0` run)
+  - `polyglot_repair_rolls_back_verbatim_when_unfixable` (byte-for-byte rollback on unfixable TS & Python tempdirs)
+- `cargo check --workspace --all-targets`: passed with zero errors (`11.86 s`).
+
+### Caveats
+- `ruff` is not installed on this host, so the optional `ruff check --fix --exit-zero .` pass was verified via graceful skip (`Err(NotFound)`) and `ruff` JSON compaction was verified with synthetic JSON input.
+- Live mixed Rust/TS/Python LLM A/B evaluation remains deferred to follow-up benchmarking alongside M3/M4.

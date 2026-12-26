@@ -4468,5 +4468,8 @@ pub(crate) fn try_worker_zero_token_rescue(child_ws: &std::path::Path, task_text
     if !fixed {
         fixed = crate::symbolic_repair::try_symbolic_rust_repair(child_ws, task_text).is_some();
     }
+    if !fixed {
+        fixed = crate::polyglot_repair::try_polyglot_zero_token_repair(child_ws).is_some();
+    }
     fixed
 }

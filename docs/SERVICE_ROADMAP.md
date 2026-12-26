@@ -1,6 +1,6 @@
 # g0verm3nt Hosted Service Roadmap
 
-*Date: 2026-12-26. Status: Active execution roadmap (Milestone 1 complete & live-verified; Milestone 2 next).*
+*Date: 2026-12-26. Status: Active execution roadmap (Milestones 1 & 2 complete; Milestone 3 next).*
 *Scope: Product, architecture, engineering milestones, and verification gates. Licensing and open-sourcing are intentionally out of scope for this document.*
 
 ## 1. Executive Summary
@@ -42,7 +42,7 @@
 | Milestone | Spec | Goal | Depends On | Key Exit Criteria / KPIs |
 |---|---|---|---|---|
 | **M1 — Production CEGAR Hardening & Budget Circuit-Breakers** | [SERVICE-M1-CEGAR-HARDENING.md](specs/SERVICE-M1-CEGAR-HARDENING.md) | Eliminate runaway truncation loops and enforce hard per-job cost/time caps with signed receipts. | — | **DONE (2026-12-26):** `StopReason::MaxTokens` propagated; `CegarBudget` + BLAKE3 `CegarReceipt` wired; live Qwen4 18-task bench **`18/18` (`100%`)**, `3,922 tok` (`27.0%` savings), `142.7 s` (`3.27x`), `escalate_mini_json_lookup` fixed via 1 truncation escalation. |
-| **M2 — Multi-Language Code Scope & 0-Token Repair (TS + Python)** | [SERVICE-M2-POLYGLOT-SCOPE.md](specs/SERVICE-M2-POLYGLOT-SCOPE.md) | Expand addressable market beyond Rust to TypeScript/JS and Python repositories. | M1 | `#![forbid(unsafe_code)]` TS/JS & Python extractors emitting `<aessence_fault_slice>`; `tsc`/`vitest`/`jest` and `pytest`/`ruff`/`mypy` compactors + deterministic 0-token repairers; fixture repos green in 0 LLM tokens. |
+| **M2 — Multi-Language Code Scope & 0-Token Repair (TS + Python)** | [SERVICE-M2-POLYGLOT-SCOPE.md](specs/SERVICE-M2-POLYGLOT-SCOPE.md) | Expand addressable market beyond Rust to TypeScript/JS and Python repositories. | M1 | **DONE (2026-12-26):** `code_scope_polyglot.rs` (`15/15` `code_scope` tests); `OracleKind` compactors + fault slice (`16/16` `cegar` tests); transactional TS (`tsc 6.0.3`) & Python (`pytest 9.2.0`) 0-token repairers wired into live worker rescue (`4/4` `polyglot_repair` tests); workspace check green. |
 | **M3 — Multi-Tenant Hosted Gateway & Sandboxed Job Runner** | [SERVICE-M3-HOSTED-GATEWAY.md](specs/SERVICE-M3-HOSTED-GATEWAY.md) | Ship `agd-gateway` fronting isolated per-tenant `agathodaemond` daemons and headless repair/policy APIs. | M1, M2 | `Continuum` struct (T1) + measured RAM/FD/wake benchmark (T2); Ed25519 auth; WebSocket relay for `golem --hosted`; HTTP API (`repair`, `status`, `compile`, `usage`); zero cross-tenant leakage; `--unshare-net` sandbox + SSRF egress guard (T4). |
 | **M4 — CI Green-Keeper Webhook & Usage Metering** | [SERVICE-M4-CI-GREENKEEPER-BILLING.md](specs/SERVICE-M4-CI-GREENKEEPER-BILLING.md) | Automate end-to-end CI failure → verified PR loop and meter billable value units. | M3 | GitHub `check_suite`/`workflow_run` webhook receiver producing verified green PRs with signed `CegarReceipt` comments; durable usage ledger (`verified_green_fixes`, `zero_token_fixes`, `llm_tokens_used`, `estimated_usd_saved`, `truncation_escapes`); tenant export/delete (T5); private-beta load test. |
 

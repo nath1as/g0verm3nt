@@ -179,31 +179,359 @@ pub struct CegarOutcome {
     pub last_diag: String,
 }
 
-/// Extract concise compiler/test error lines and a stable BLAKE3 fingerprint.
-pub fn compact_compiler_diagnostic(raw: &str, max_bytes: usize) -> (String, String) {
-    let mut kept = Vec::new();
-    let mut norm_lines = Vec::new();
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let is_signal = t.starts_with("error")
-            || t.starts_with("FAILED")
-            || t.contains("panicked at")
-            || t.contains("assertion")
-            || t.contains("--> ")
-            || t.starts_with("test ") && t.ends_with("FAILED")
-            || t.starts_with("failures:")
-            || t.starts_with("left:")
-            || t.starts_with("right:");
-        if is_signal {
-            kept.push(t);
-            norm_lines.push(t.to_ascii_lowercase());
+/// Verification oracle language/tool family for diagnostic compaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OracleKind {
+    Auto,
+    Rust,
+    TypeScript,
+    Python,
+}
+
+/// Strip ANSI escape sequences (CSI, OSC, and 2-byte ESC sequences) from terminal output.
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            if bytes[i] == b'[' {
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else if bytes[i] == b']' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        } else {
+            let ch = s[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
         }
     }
+    out
+}
+
+fn normalize_temp_paths(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let prefixes = ["/private/tmp/", "/var/tmp/", "/tmp/"];
+    while i < s.len() {
+        let rest = &s[i..];
+        if let Some(prefix) = prefixes.iter().copied().find(|p| rest.starts_with(p)) {
+            let after_prefix = &rest[prefix.len()..];
+            // Handle pytest tempdir layout: /tmp/pytest-of-<user>/pytest-<num>/...
+            if prefix == "/tmp/"
+                && after_prefix.starts_with("pytest-of-")
+                && let Some(slash1) = after_prefix.find('/')
+            {
+                let after_user = &after_prefix[slash1 + 1..];
+                if let Some(after_pytest) = after_user.strip_prefix("pytest-") {
+                    let digits_len = after_pytest
+                        .bytes()
+                        .take_while(|b| b.is_ascii_digit())
+                        .count();
+                    if digits_len > 0 {
+                        let consumed =
+                            prefix.len() + slash1 + 1 + "pytest-".len() + digits_len;
+                        out.push_str("<tmp>");
+                        i += consumed;
+                        continue;
+                    }
+                }
+            }
+            let seg_len = after_prefix
+                .bytes()
+                .take_while(|b| {
+                    !matches!(
+                        b,
+                        b'/' | b'\\' | b' ' | b'\t' | b'\r' | b'\n' | b':' | b'\'' | b'"' | b'(' | b')' | b'[' | b']'
+                    )
+                })
+                .count();
+            if seg_len > 0 {
+                out.push_str("<tmp>");
+                i += prefix.len() + seg_len;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn normalize_timings(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !prev_is_ident && bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let mut has_dot = false;
+            if j + 1 < bytes.len() && bytes[j] == b'.' && bytes[j + 1].is_ascii_digit() {
+                has_dot = true;
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+            }
+            let mut k = j;
+            while k < bytes.len() && bytes[k] == b' ' {
+                k += 1;
+            }
+            let tail = &s[k..];
+            let unit_len = if tail.starts_with("seconds") {
+                Some("seconds".len())
+            } else if tail.starts_with("second") {
+                Some("second".len())
+            } else if tail.starts_with("secs") {
+                Some("secs".len())
+            } else if tail.starts_with("sec") {
+                Some("sec".len())
+            } else if tail.starts_with("ms") {
+                Some("ms".len())
+            } else if tail.starts_with("us") {
+                Some("us".len())
+            } else if tail.starts_with("µs") {
+                Some("µs".len())
+            } else if tail.starts_with('s') {
+                let prev_context = s[..start].to_ascii_lowercase();
+                let timed_ctx = has_dot
+                    || prev_context.ends_with("in ")
+                    || prev_context.ends_with('(')
+                    || prev_context.ends_with("time: ")
+                    || prev_context.ends_with("duration ");
+                if timed_ctx { Some(1) } else { None }
+            } else {
+                None
+            };
+            if let Some(ulen) = unit_len {
+                let end = k + ulen;
+                let next_ok = end == bytes.len()
+                    || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_');
+                if next_ok {
+                    out.push_str("<time>");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn normalize_diag_line_for_fingerprint(line: &str) -> String {
+    normalize_timings(&normalize_temp_paths(line)).to_ascii_lowercase()
+}
+
+fn contains_ts_error_code(line: &str) -> bool {
+    let mut search = line;
+    while let Some(pos) = search.find("error TS") {
+        let after = &search[pos + "error TS".len()..];
+        if after.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+            return true;
+        }
+        search = &search[pos + "error TS".len()..];
+    }
+    false
+}
+
+fn is_pytest_failed_line(line: &str) -> bool {
+    line.starts_with("FAILED ") && line.contains("::")
+}
+
+fn is_rust_signal(t: &str) -> bool {
+    t.starts_with("error")
+        || t.starts_with("FAILED")
+        || t.contains("panicked at")
+        || t.contains("assertion")
+        || t.contains("--> ")
+        || (t.starts_with("test ") && t.ends_with("FAILED"))
+        || t.starts_with("failures:")
+        || t.starts_with("left:")
+        || t.starts_with("right:")
+}
+
+fn is_ts_signal(t: &str) -> bool {
+    contains_ts_error_code(t)
+        || t.starts_with("FAIL ")
+        || t.contains(" FAIL ")
+        || t.starts_with("× ")
+        || t.starts_with("✕ ")
+        || t.contains("AssertionError")
+        || t.contains("Expected:")
+        || t.contains("Received:")
+        || t.contains("ReferenceError")
+        || t.contains("TypeError")
+}
+
+fn is_python_signal(t: &str) -> bool {
+    is_pytest_failed_line(t)
+        || t.starts_with("E  ")
+        || t.contains("AssertionError")
+        || t.contains("NameError")
+        || t.contains("TypeError")
+        || t.contains("IndexError")
+        || t.contains("SyntaxError")
+        || t.contains(": error:")
+        || t.contains("F821")
+        || t.contains("F401")
+        || (t.contains("\"code\":") && t.contains("\"message\":"))
+}
+
+fn try_format_ruff_json(cleaned: &str) -> Option<Vec<String>> {
+    let trimmed = cleaned.trim();
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let items: Vec<serde_json::Value> = serde_json::from_str(trimmed).ok()?;
+    let mut lines = Vec::new();
+    for item in items {
+        let filename = item
+            .get("filename")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("<unknown>");
+        let code = item
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let message = item
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if code.is_empty() && message.is_empty() {
+            continue;
+        }
+        let row = item
+            .get("location")
+            .and_then(|l| l.get("row"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let col = item
+            .get("location")
+            .and_then(|l| l.get("column"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        lines.push(format!("{filename}:{row}:{col}: {code} {message}"));
+    }
+    if lines.is_empty() { None } else { Some(lines) }
+}
+
+fn detect_oracle_kind(cleaned: &str) -> Option<OracleKind> {
+    if contains_ts_error_code(cleaned)
+        || cleaned.contains("vitest")
+        || cleaned.contains("jest")
+        || cleaned.contains("× ")
+        || cleaned.contains("✕ ")
+        || (cleaned.contains("FAIL ")
+            && (cleaned.contains(".ts")
+                || cleaned.contains(".js")
+                || cleaned.contains(".tsx")
+                || cleaned.contains(".jsx")))
+    {
+        return Some(OracleKind::TypeScript);
+    }
+    if cleaned.lines().any(|l| is_pytest_failed_line(l.trim()))
+        || cleaned.contains("pytest")
+        || (cleaned.contains(": error:") && cleaned.contains(".py"))
+        || cleaned.contains("NameError")
+        || cleaned.contains("IndexError")
+        || cleaned.contains("F821")
+        || cleaned.contains("F401")
+        || (cleaned.contains("\"filename\"") && cleaned.contains("\"code\""))
+    {
+        return Some(OracleKind::Python);
+    }
+    if cleaned.contains("error[E")
+        || cleaned.contains("--> ")
+        || cleaned.contains("panicked at")
+        || cleaned
+            .lines()
+            .any(|l| l.trim().starts_with("test ") && l.trim().ends_with("FAILED"))
+    {
+        return Some(OracleKind::Rust);
+    }
+    None
+}
+
+/// Extract concise compiler/test error lines for Rust, TypeScript, or Python oracles and compute
+/// a stable ANSI/temp-path/timing-normalized BLAKE3 fingerprint.
+pub fn compact_polyglot_diagnostic(
+    raw: &str,
+    max_bytes: usize,
+    kind: OracleKind,
+) -> (String, String) {
+    let cleaned = strip_ansi(raw);
+    let effective_kind = match kind {
+        OracleKind::Auto => detect_oracle_kind(&cleaned),
+        other => Some(other),
+    };
+
+    let mut kept: Vec<String> = Vec::new();
+    let mut norm_lines: Vec<String> = Vec::new();
+
+    if matches!(effective_kind, Some(OracleKind::Python) | None)
+        && let Some(ruff_lines) = try_format_ruff_json(&cleaned)
+    {
+        for l in ruff_lines {
+            norm_lines.push(normalize_diag_line_for_fingerprint(&l));
+            kept.push(l);
+        }
+    }
+
+    if kept.is_empty() {
+        for line in cleaned.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let is_signal = match effective_kind {
+                Some(OracleKind::Rust) => is_rust_signal(t),
+                Some(OracleKind::TypeScript) => is_ts_signal(t),
+                Some(OracleKind::Python) => is_python_signal(t),
+                Some(OracleKind::Auto) | None => {
+                    is_rust_signal(t) || is_ts_signal(t) || is_python_signal(t)
+                }
+            };
+            if is_signal {
+                kept.push(t.to_string());
+                norm_lines.push(normalize_diag_line_for_fingerprint(t));
+            }
+        }
+    }
+
     let body = if kept.is_empty() {
-        let tail: Vec<&str> = raw.lines().rev().take(20).collect();
+        let tail: Vec<&str> = cleaned.lines().rev().take(20).collect();
         tail.into_iter().rev().collect::<Vec<_>>().join("\n")
     } else {
         kept.join("\n")
@@ -219,12 +547,17 @@ pub fn compact_compiler_diagnostic(raw: &str, max_bytes: usize) -> (String, Stri
         body
     };
     let fp_src = if norm_lines.is_empty() {
-        compact.as_str().to_string()
+        normalize_diag_line_for_fingerprint(&compact)
     } else {
         norm_lines.join("\n")
     };
     let fp = blake3::hash(fp_src.as_bytes()).to_hex().to_string();
     (compact, fp)
+}
+
+/// Extract concise compiler/test error lines and a stable BLAKE3 fingerprint.
+pub fn compact_compiler_diagnostic(raw: &str, max_bytes: usize) -> (String, String) {
+    compact_polyglot_diagnostic(raw, max_bytes, OracleKind::Auto)
 }
 
 /// Build a minimal clean-context CEGAR repair prompt without stacking prior failed transcripts.
@@ -278,7 +611,10 @@ pub fn build_cegar_fault_slice_for_workspace(
         .into_iter()
         .filter_entry(|e| {
             let n = e.file_name().to_string_lossy();
-            n != "target" && n != ".git"
+            !matches!(
+                n.as_ref(),
+                "target" | ".git" | "node_modules" | ".venv" | "__pycache__" | "dist" | "build"
+            )
         })
         .flatten()
     {
@@ -289,7 +625,10 @@ pub fn build_cegar_fault_slice_for_workspace(
             continue;
         }
         let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+        if !matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py")
+        ) {
             continue;
         }
         if let Ok(src) = std::fs::read_to_string(path)
@@ -310,7 +649,7 @@ pub fn build_cegar_fault_slice_for_workspace(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    let model = aessence::code_scope::extract_rust_model(&refs);
+    let model = aessence::code_scope_polyglot::extract_polyglot_model(&refs);
     let loc = aessence::code_scope::localize_fault(&model, &[], diag);
     if loc.ranked.is_empty() {
         return None;
@@ -1637,5 +1976,119 @@ pub fn first_res(xs: &[i64]) -> Result<i64, &'static str> {
         let mut tampered_flag = r1.clone();
         tampered_flag.zero_token_rescued = true;
         assert!(!tampered_flag.verify_hash());
+    }
+
+    #[test]
+    fn polyglot_compactor_handles_tsc_and_vitest_with_stable_fingerprints() {
+        let tsc1 = "\x1b[31msrc/app.ts(4,12): error TS2304: Cannot find name 'add'.\x1b[0m\n\
+                    Found 1 error in /tmp/.tmpAAA111/src/app.ts:4\n";
+        let tsc2 = "src/app.ts(4,12): error TS2304: Cannot find name 'add'.\n\
+                    Found 1 error in /tmp/.tmpBBB999/src/app.ts:4\n";
+        let (d_tsc, fp_tsc1) = compact_polyglot_diagnostic(tsc1, 1024, OracleKind::TypeScript);
+        let (_, fp_tsc2) = compact_polyglot_diagnostic(tsc2, 1024, OracleKind::Auto);
+        assert!(d_tsc.contains("error TS2304: Cannot find name 'add'."), "{d_tsc}");
+        assert!(!d_tsc.contains('\x1b'));
+        assert_eq!(fp_tsc1, fp_tsc2);
+
+        let vitest1 = "\x1b[2m RUN v2.1.0 /tmp/.tmp111/proj\x1b[0m\n\
+                       \x1b[31m FAIL \x1b[39msrc/math.test.ts > adds numbers\n\
+                       \x1b[31m× adds numbers (12 ms)\x1b[39m\n\
+                       AssertionError: expected 3 to be 4\n\
+                       Expected: 4\n\
+                       Received: 3\n\
+                       Duration 1.24s (transform 45ms)\n";
+        let vitest2 = " RUN v2.1.0 /tmp/.tmp222/proj\n\
+                        FAIL src/math.test.ts > adds numbers\n\
+                       × adds numbers (98 ms)\n\
+                       AssertionError: expected 3 to be 4\n\
+                       Expected: 4\n\
+                       Received: 3\n\
+                       Duration 0.42s (transform 11ms)\n";
+        let (d_vit, fp_v1) = compact_polyglot_diagnostic(vitest1, 1024, OracleKind::Auto);
+        let (_, fp_v2) = compact_polyglot_diagnostic(vitest2, 1024, OracleKind::TypeScript);
+        assert!(d_vit.contains("FAIL src/math.test.ts"));
+        assert!(d_vit.contains("Expected: 4"));
+        assert!(d_vit.contains("Received: 3"));
+        assert!(!d_vit.contains("Duration"));
+        assert_eq!(fp_v1, fp_v2);
+    }
+
+    #[test]
+    fn polyglot_compactor_handles_pytest_ruff_and_mypy_with_stable_fingerprints() {
+        let pytest1 = "\x1b[31mFAILED tests/test_calc.py::test_bound - AssertionError: assert 2 == 3\x1b[0m\n\
+                       E       assert 2 == 3\n\
+                       E       +  where 2 = clamp(2)\n\
+                       /tmp/pytest-of-u/pytest-10/test_a0/calc.py:9: AssertionError\n\
+                       1 failed in 0.12s\n";
+        let pytest2 = "FAILED tests/test_calc.py::test_bound - AssertionError: assert 2 == 3\n\
+                       E       assert 2 == 3\n\
+                       E       +  where 2 = clamp(2)\n\
+                       /tmp/pytest-of-u/pytest-99/test_a0/calc.py:9: AssertionError\n\
+                       1 failed in 1.87s\n";
+        let (d_py, fp_py1) = compact_polyglot_diagnostic(pytest1, 1024, OracleKind::Auto);
+        let (_, fp_py2) = compact_polyglot_diagnostic(pytest2, 1024, OracleKind::Python);
+        assert!(d_py.contains("FAILED tests/test_calc.py::test_bound"));
+        assert!(d_py.contains("E       assert 2 == 3"));
+        assert_eq!(fp_py1, fp_py2);
+
+        let ruff_json1 = r#"[{"code":"F821","filename":"/tmp/.tmpOne/app.py","location":{"row":3,"column":12},"message":"Undefined name `Path`"}]"#;
+        let ruff_json2 = r#"[{"code":"F821","filename":"/tmp/.tmpTwo/app.py","location":{"row":3,"column":12},"message":"Undefined name `Path`"}]"#;
+        let (d_ruff, fp_r1) = compact_polyglot_diagnostic(ruff_json1, 1024, OracleKind::Python);
+        let (_, fp_r2) = compact_polyglot_diagnostic(ruff_json2, 1024, OracleKind::Auto);
+        assert!(d_ruff.contains("F821 Undefined name `Path`"), "{d_ruff}");
+        assert_eq!(fp_r1, fp_r2);
+
+        let mypy = "pkg/mod.py:14: error: Name \"Optional\" is not defined  [name-defined]\nFound 1 error in 1 file (checked 2 source files)\n";
+        let (d_mypy, fp_mypy) = compact_polyglot_diagnostic(mypy, 1024, OracleKind::Auto);
+        assert!(d_mypy.contains(": error: Name \"Optional\" is not defined"));
+        assert!(!d_mypy.contains("checked 2 source files"));
+        assert_eq!(fp_mypy.len(), 64);
+    }
+
+    #[test]
+    fn build_cegar_fault_slice_supports_ts_and_python_workspaces() {
+        let ts_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ts_dir.path().join("clamp.ts"),
+            "export function clampMax(x: number, limit: number): number {\n  if (x < limit) {\n    return limit;\n  }\n  return x;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ts_dir.path().join("clamp.test.ts"),
+            "import { clampMax } from './clamp';\ntest('test_clamp_max', () => {\n  expect(clampMax(5, 3)).toBe(3);\n});\n",
+        )
+        .unwrap();
+        let ts_slice = build_cegar_fault_slice_for_workspace(
+            ts_dir.path(),
+            "FAIL clamp.test.ts > test_clamp_max\n× test_clamp_max\nExpected: 3\nReceived: 5\n",
+        )
+        .expect("should localize TS fault");
+        assert!(ts_slice.contains("<aessence_fault_slice>"), "{ts_slice}");
+        assert!(
+            ts_slice.contains("clamp.ts") && ts_slice.contains("clampMax"),
+            "{ts_slice}"
+        );
+
+        let py_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            py_dir.path().join("bounds.py"),
+            "def is_valid_port(p: int) -> bool:\n    if p < 65535 and p >= 1:\n        return True\n    return False\n",
+        )
+        .unwrap();
+        std::fs::write(
+            py_dir.path().join("test_bounds.py"),
+            "from bounds import is_valid_port\ndef test_max_port():\n    assert is_valid_port(65535) is True\n",
+        )
+        .unwrap();
+        let py_slice = build_cegar_fault_slice_for_workspace(
+            py_dir.path(),
+            "FAILED test_bounds.py::test_max_port - AssertionError\nE   assert False is True\n",
+        )
+        .expect("should localize Python fault");
+        assert!(py_slice.contains("<aessence_fault_slice>"), "{py_slice}");
+        assert!(
+            py_slice.contains("bounds.py") && py_slice.contains("is_valid_port"),
+            "{py_slice}"
+        );
     }
 }
