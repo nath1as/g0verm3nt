@@ -24,6 +24,7 @@ pub mod engine;
 mod node_reply;
 mod questions;
 pub mod eval;
+pub mod gbnf_patch;
 pub mod hooks;
 pub mod ipc;
 pub mod lessons;

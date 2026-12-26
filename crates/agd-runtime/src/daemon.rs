@@ -3808,6 +3808,22 @@ async fn execute_queued_turn(
         pre_turn_parts.push(hint);
     }
     let has_presolved = presolved_aessence.is_some();
+    let is_local_turn = res
+        .engine
+        .router
+        .resolve_alias(&model_alias)
+        .is_ok_and(|(_, m)| m.provider == ProviderId::Local);
+    let discover_direct_reply = if is_local_turn && effective_taint <= TaintLevel::LocalRepo {
+        presolved_aessence.as_ref().and_then(|pre| {
+            crate::aessence_tools::try_apply_presolved_discover(
+                &res.workspace_root,
+                &turn.user_text,
+                pre,
+            )
+        })
+    } else {
+        None
+    };
     let presolved_direct_reply = presolved_aessence.as_ref().and_then(|pre| {
         let lower = turn.user_text.to_ascii_lowercase();
         let asks_file_edit = lower.contains("write")
@@ -3826,11 +3842,6 @@ async fn execute_queued_turn(
         pre_turn_parts.push(fact);
     }
     let has_prehydrated_any = prehydrated_files.is_some() || prehydrated_symbols.is_some();
-    let is_local_turn = res
-        .engine
-        .router
-        .resolve_alias(&model_alias)
-        .is_ok_and(|(_, m)| m.provider == ProviderId::Local);
     let speculative_replay = if is_local_turn
         && matches!(turn.source, InputSource::InteractiveUser)
         && effective_taint <= TaintLevel::LocalRepo
@@ -3969,9 +3980,115 @@ async fn execute_queued_turn(
     let mut final_reply_for_post_yield: Option<String> = None;
 
     let zero_llm_reply = speculative_direct_reply
+        .or(discover_direct_reply)
         .or(presolved_direct_reply)
         .or(fresh_fact_direct_reply);
-    if let Some(reply) = zero_llm_reply {
+    let gbnf_fast_reply = if zero_llm_reply.is_none()
+        && is_local_turn
+        && res.engine.transport.is_none()
+        && strategy == ExecutionStrategy::BatchEditVerify
+        && has_prehydrated_any
+        && effective_taint <= TaintLevel::LocalRepo
+        && res.workspace_root.join("Cargo.toml").exists()
+        && let Some(ctx_str) = combined_pre_turn.as_deref()
+    {
+        let gbnf_plan = agd_core::resolve::PromptPlan {
+            tools: Vec::new(),
+            system_blocks: vec![agd_core::resolve::SystemBlock {
+                text: "Emit minimal line replacements ONLY:\nF <path>\nL<line_no> <new_line>\nEND".to_string(),
+                cache_breakpoint: None,
+            }],
+            messages: vec![agd_core::wire::WireMessage::new(
+                agd_core::schema::MessageRole::User,
+                vec![ContentBlock::Text {
+                    text: format!("{ctx_str}\n\n{}", original_user_text),
+                }],
+            )],
+            estimated_tokens: 0,
+            effective_taint,
+            rebase_trigger: agd_core::resolve::RebaseTrigger::None,
+            manifest: String::new(),
+            bp1_active: false,
+            bp2_active: false,
+            bp3_message_index: None,
+        };
+        let gbnf_opts = agd_providers::types::GenerateOptions {
+            max_output_tokens: 256,
+            temperature: Some(0.0),
+            reasoning_effort: Some("none".to_string()),
+            grammar: Some(crate::gbnf_patch::LINE_PATCH_GBNF.to_string()),
+            timeout_ms: 60_000,
+            ..agd_providers::types::GenerateOptions::default()
+        };
+        match res
+            .engine
+            .router
+            .generate(
+                &active_turn_model,
+                agd_providers::router::CallerRole::Continuum,
+                &gbnf_plan,
+                &gbnf_opts,
+                &mut |_| {},
+            )
+            .await
+        {
+            Ok(resp) => {
+                let dsl: String = resp
+                    .blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let patches = crate::gbnf_patch::parse_line_patch_dsl(&dsl);
+                if patches.is_empty() {
+                    None
+                } else {
+                    let ws_clone = res.workspace_root.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        crate::gbnf_patch::apply_line_patches_transactional(
+                            &ws_clone,
+                            &patches,
+                            Some("cargo test --no-fail-fast"),
+                        )
+                    })
+                    .await
+                    {
+                        Ok(Ok(applied)) => {
+                            let mut b = res.backend.clone();
+                            for (i, recipe) in applied.recipes.into_iter().enumerate() {
+                                let lesson = crate::lessons::VerifiedLesson {
+                                    id: format!("gbnf-{}-{}", prompt_event.timestamp_ms, i),
+                                    error_signature: original_user_text
+                                        .chars()
+                                        .take(100)
+                                        .collect(),
+                                    root_cause: "gbnf verified line patch".to_string(),
+                                    fix_recipe: format!("{} -> {}", recipe.find.trim(), recipe.replace.trim()),
+                                    paths: vec![recipe.path.clone()],
+                                    created_ms: prompt_event.timestamp_ms,
+                                    recipe: Some(recipe),
+                                };
+                                let _ = crate::lessons::record_verified_lesson(
+                                    &mut b,
+                                    &ShardId::Continuum,
+                                    &lesson,
+                                );
+                            }
+                            Some(applied.summary)
+                        }
+                        _ => None,
+                    }
+                }
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    if let Some(reply) = zero_llm_reply.or(gbnf_fast_reply) {
         let seq = res
             .backend
             .list_prefix_rev(&ShardId::Continuum, "stream/", 1)

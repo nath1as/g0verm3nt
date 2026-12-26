@@ -262,15 +262,20 @@ fn try_presolve_truth_table(user_text: &str) -> Option<PresolvedAessence> {
             .map(|s| (*s).to_string())
             .collect(),
     };
-    let (expr, nodes) = match ConceptDag::discover_boolean(&inputs, &labels, k, 64, 200) {
-        Ok(disc) if disc.matched == disc.total => {
-            let names: Vec<&str> = vars.iter().map(String::as_str).collect();
-            match disc.dag.to_ssa(&names) {
-                Ok(ssa) => (ssa, disc.dag.nodes.len()),
-                Err(_) => (synthesize_exact_bool_expr(&vars, &inputs, &labels)?, 1),
+    let prefer_rust_expr = user_text.contains("pub fn ");
+    let (expr, nodes) = if prefer_rust_expr {
+        (synthesize_exact_bool_expr(&vars, &inputs, &labels)?, 1)
+    } else {
+        match ConceptDag::discover_boolean(&inputs, &labels, k, 64, 200) {
+            Ok(disc) if disc.matched == disc.total => {
+                let names: Vec<&str> = vars.iter().map(String::as_str).collect();
+                match disc.dag.to_ssa(&names) {
+                    Ok(ssa) => (ssa, disc.dag.nodes.len()),
+                    Err(_) => (synthesize_exact_bool_expr(&vars, &inputs, &labels)?, 1),
+                }
             }
+            _ => (synthesize_exact_bool_expr(&vars, &inputs, &labels)?, 1),
         }
-        _ => (synthesize_exact_bool_expr(&vars, &inputs, &labels)?, 1),
     };
     let block = format!(
         "<aessence_presolved mode=\"discover\" matched=\"{}/{}\" nodes=\"{nodes}\">\n{expr}\n</aessence_presolved>\nUse this exact verified Aessence synthesis directly without re-deriving from the table.",
@@ -288,6 +293,79 @@ fn try_presolve_truth_table(user_text: &str) -> Option<PresolvedAessence> {
 /// truth tables in `< 1 ms` so the LLM spends zero CoT tokens rediscovering exact answers.
 pub fn try_presolve_turn_text(user_text: &str) -> Option<PresolvedAessence> {
     try_presolve_belnap_circuit(user_text).or_else(|| try_presolve_truth_table(user_text))
+}
+
+fn extract_target_rs_path(user_text: &str) -> Option<String> {
+    for tok in user_text.split(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | ',' | ';' | '(' | ')')) {
+        if tok.ends_with(".rs")
+            && !tok.starts_with('/')
+            && !tok.contains("..")
+            && !tok.contains(".env")
+            && !tok.contains(".ssh")
+            && tok.len() <= 160
+        {
+            return Some(tok.to_string());
+        }
+    }
+    None
+}
+
+fn extract_bool_fn_sig(user_text: &str) -> Option<String> {
+    let start = user_text.find("pub fn ")?;
+    let rest = &user_text[start..];
+    let arrow = rest.find("-> bool")?;
+    let sig = rest[..arrow + "-> bool".len()].trim();
+    if sig.contains('\n') || sig.contains('{') || sig.len() > 140 {
+        return None;
+    }
+    Some(sig.to_string())
+}
+
+/// Apply an exact pre-solved `discover` Boolean expression directly to an explicitly named
+/// `.rs` file with an explicit `pub fn ... -> bool` signature, verifying compilation with
+/// `rustc --edition 2021 --crate-type lib --emit=metadata`. Rolls back verbatim on any failure.
+pub fn try_apply_presolved_discover(
+    workspace_root: &std::path::Path,
+    user_text: &str,
+    pre: &PresolvedAessence,
+) -> Option<String> {
+    if pre.mode != "discover" || pre.answer.contains('\n') || pre.answer.contains("unsafe ") {
+        return None;
+    }
+    let rel = extract_target_rs_path(user_text)?;
+    let sig = extract_bool_fn_sig(user_text)?;
+    let full = workspace_root.join(&rel);
+    let backup = std::fs::read(&full).ok();
+    if let Some(parent) = full.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let code = format!("{sig} {{\n    {}\n}}\n", pre.answer);
+    if std::fs::write(&full, code.as_bytes()).is_err() {
+        return None;
+    }
+    let meta_out = std::env::temp_dir().join(format!(
+        "aessence_discover_meta_{}.rmeta",
+        std::process::id()
+    ));
+    let ok = std::process::Command::new("rustc")
+        .args(["--edition", "2021", "--crate-type", "lib", "--emit=metadata", "-o"])
+        .arg(&meta_out)
+        .arg(&full)
+        .status()
+        .is_ok_and(|s| s.success());
+    let _ = std::fs::remove_file(&meta_out);
+    if ok {
+        Some(format!(
+            "Synthesized and verified exact Boolean function `{sig}` in {rel} (0 LLM tokens)."
+        ))
+    } else {
+        if let Some(orig) = backup {
+            let _ = std::fs::write(&full, orig);
+        } else {
+            let _ = std::fs::remove_file(&full);
+        }
+        None
+    }
 }
 
 /// Tool suite exposing Aessence's pure deterministic symbolic engines inside `g0verm3nt`.
@@ -697,5 +775,36 @@ mod tests {
         let disc = try_presolve_turn_text(&table).expect("should presolve truth table");
         assert_eq!(disc.mode, "discover");
         assert!(disc.block.contains("matched=\"16/16\""));
+    }
+
+    #[test]
+    fn presolved_discover_writes_and_verifies_rust_fn_with_zero_llm_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut prompt = String::from(
+            "Implement `pub fn rule(a: bool, b: bool, c: bool, d: bool) -> bool` in `src/lib.rs` matching:\na b c d -> out\n",
+        );
+        for idx in 0..16usize {
+            let a = (idx & 8) != 0;
+            let b = (idx & 4) != 0;
+            let c = (idx & 2) != 0;
+            let d = (idx & 1) != 0;
+            let out = ((a ^ b) && c) || (!a && d);
+            prompt.push_str(&format!(
+                "{} {} {} {} -> {}\n",
+                u8::from(a),
+                u8::from(b),
+                u8::from(c),
+                u8::from(d),
+                u8::from(out)
+            ));
+        }
+        let pre = try_presolve_turn_text(&prompt).expect("should presolve");
+        assert_eq!(pre.mode, "discover");
+        let msg = try_apply_presolved_discover(dir.path(), &prompt, &pre)
+            .expect("should write and verify with rustc");
+        assert!(msg.contains("0 LLM tokens"), "{msg}");
+        let written = std::fs::read_to_string(dir.path().join("src/lib.rs")).unwrap();
+        assert!(written.contains("pub fn rule(a: bool, b: bool, c: bool, d: bool) -> bool"));
+        assert!(written.contains("((a ^ b) && c) || (!a && d)"));
     }
 }
