@@ -101,6 +101,18 @@ pub fn build_cegar_retry_prompt(
     repeated_error: bool,
     diag: &str,
 ) -> String {
+    build_cegar_retry_prompt_with_prev(original_task, attempt, repeated_error, None, diag)
+}
+
+/// Like [`build_cegar_retry_prompt`], emitting a compact diagnostic diff when `prev_diag`
+/// overlaps with `diag`.
+pub fn build_cegar_retry_prompt_with_prev(
+    original_task: &str,
+    attempt: usize,
+    repeated_error: bool,
+    prev_diag: Option<&str>,
+    diag: &str,
+) -> String {
     let strategy = if repeated_error {
         "WARNING: The previous repair hit the EXACT SAME error signature (Discontinuity loop). \
          Do NOT repeat the previous patch approach — step back, re-read the failing assertion, \
@@ -108,9 +120,15 @@ pub fn build_cegar_retry_prompt(
     } else {
         "Fix ONLY the root cause shown in the minimal oracle counterexample below."
     };
+    let rendered = match prev_diag {
+        Some(prev) if !repeated_error => {
+            agd_core::elision::diff_diagnostic_retry(prev, diag).unwrap_or_else(|| diag.to_string())
+        }
+        _ => diag.to_string(),
+    };
     format!(
         "CEGAR repair attempt {attempt}.\n{strategy}\n\n\
-         <oracle_counterexample>\n{diag}\n</oracle_counterexample>\n\n\
+         <oracle_counterexample>\n{rendered}\n</oracle_counterexample>\n\n\
          Original task:\n{original_task}"
     )
 }

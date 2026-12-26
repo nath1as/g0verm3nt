@@ -3050,6 +3050,8 @@ pub struct TurnRequest {
     pub allowed_bank0_tools: Option<Vec<String>>,
     pub escalation_model: Option<String>,
     pub extra_tier0: Vec<(String, String)>,
+    pub adaptive_reasoning: bool,
+    pub initial_reasoning_effort: Option<String>,
 }
 
 impl TurnRequest {
@@ -3067,7 +3069,19 @@ impl TurnRequest {
             allowed_bank0_tools: None,
             escalation_model: None,
             extra_tier0: Vec::new(),
+            adaptive_reasoning: false,
+            initial_reasoning_effort: None,
         }
+    }
+
+    pub fn with_adaptive_reasoning(
+        mut self,
+        initial_effort: Option<String>,
+        adaptive: bool,
+    ) -> Self {
+        self.initial_reasoning_effort = initial_effort;
+        self.adaptive_reasoning = adaptive;
+        self
     }
 
     pub fn with_source(mut self, source: InputSource) -> Self {
@@ -3338,6 +3352,8 @@ impl TurnEngine {
             observer: self.observer.clone(),
             secret_index: self.secret_index.clone(),
             folder_index: self.folder_index.clone(),
+            adaptive_reasoning: req.adaptive_reasoning,
+            initial_reasoning_effort: req.initial_reasoning_effort,
         };
 
         execute_turn_loop(
@@ -3417,6 +3433,8 @@ impl TurnEngine {
                 allowed_bank0_tools: None,
                 escalation_model: next_escalation_model,
                 extra_tier0,
+                adaptive_reasoning: false,
+                initial_reasoning_effort: None,
             };
         }
         Ok(reports)
@@ -3465,6 +3483,8 @@ struct TurnLoopParams {
     observer: Option<Arc<dyn TurnObserver>>,
     secret_index: Option<crate::secret_index::SecretIndexSource>,
     folder_index: Option<crate::folder_index::FolderIndexSource>,
+    adaptive_reasoning: bool,
+    initial_reasoning_effort: Option<String>,
 }
 
 fn apply_bank0_filter(base: Vec<ToolDef>, allow: Option<&[String]>) -> Vec<ToolDef> {
@@ -3728,6 +3748,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
     let mut repeated_failed_batch_count: usize = 0;
     let mut consecutive_failed_verify_no_edit: usize = 0;
     let mut consecutive_failed_same_edit_path: Option<(String, usize)> = None;
+    let mut last_step_had_error = false;
     let mut last_effective_taint = TaintLevel::TrustedUser;
     let mut final_text = String::new();
     let started = Instant::now();
@@ -3947,6 +3968,16 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                 let _ = tx.send(sanitize_stream_event(&event_redactor, ev));
             };
 
+            let mut step_gen_opts = params.generate_options.clone();
+            if params.adaptive_reasoning && step_gen_opts.reasoning_effort.is_none() {
+                if step_idx == 0 {
+                    step_gen_opts.reasoning_effort = params.initial_reasoning_effort.clone();
+                } else if !last_step_had_error
+                    && target_model.provider == agd_core::schema::ProviderId::Local
+                {
+                    step_gen_opts.reasoning_effort = Some("none".to_string());
+                }
+            }
             let call_fut = async {
                 match explicit_transport {
                     Some(t) => {
@@ -3956,7 +3987,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                                 &active_model_alias,
                                 params.caller_role,
                                 &plan,
-                                &params.generate_options,
+                                &step_gen_opts,
                                 &mut on_event,
                             )
                             .await
@@ -3967,7 +3998,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                                 &active_model_alias,
                                 params.caller_role,
                                 &plan,
-                                &params.generate_options,
+                                &step_gen_opts,
                                 &mut on_event,
                             )
                             .await
@@ -4468,6 +4499,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
         } else if step_has_non_bash_ok {
             consecutive_non_bash_errors = 0;
         }
+        last_step_had_error = step_has_bash_err || step_has_non_bash_err || step_has_verify_fail;
         if step_has_bash_err {
             consecutive_bash_errors += 1;
         } else if step_has_bash_ok {
@@ -5092,7 +5124,33 @@ fn apply_observation_masking(retained: &mut [StreamExchange], compact_tool_bytes
 
     for (ex_idx, ex) in retained.iter_mut().enumerate().rev() {
         let is_newest_exchange = ex_idx + 1 == total_retained;
+        let is_old_completed = ex_idx + 2 < total_retained;
         for step in ex.steps.iter_mut().rev() {
+            if !is_newest_exchange {
+                for block in &mut step.blocks {
+                    if let ContentBlock::ToolUse(call) = block
+                        && matches!(call.name.as_str(), "fs_write" | "fs_edit_hashline" | "apply_patch")
+                        && let Some(obj) = call.arguments.as_object_mut()
+                    {
+                        let path_label = obj
+                            .get("path")
+                            .or_else(|| obj.get("cwd"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("file")
+                            .to_string();
+                        for key in ["content", "edits", "patch"] {
+                            if let Some(val) = obj.get_mut(key) {
+                                let ser_len = serde_json::to_string(val).map(|s| s.len()).unwrap_or(0);
+                                if ser_len > 512 {
+                                    *val = Value::String(format!(
+                                        "[crystallized_edit path={path_label} bytes={ser_len}; verified in History]"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let calls: Vec<ToolCall> = step
                 .blocks
                 .iter()
@@ -5113,7 +5171,18 @@ fn apply_observation_masking(retained: &mut [StreamExchange], compact_tool_bytes
                 };
                 let tr = &mut step.tool_results[tr_idx];
 
-                if call.name == "fs_read"
+                if is_old_completed
+                    && matches!(call.name.as_str(), "search_code" | "fs_read")
+                    && !tr.is_error
+                    && tr.content.len() > 256
+                {
+                    tr.content = format!(
+                        "[crystallized_observation tool={} bytes={}; archived in History]",
+                        call.name,
+                        tr.content.len()
+                    );
+                    masked_result_indices.insert(tr_idx);
+                } else if call.name == "fs_read"
                     && !tr.is_error
                     && let Some(raw_path) = call.arguments.get("path").and_then(Value::as_str)
                 {
@@ -5786,6 +5855,8 @@ async fn run_subagent<B: ContinuumBackend>(
         observer,
         secret_index: None,
         folder_index: None,
+        adaptive_reasoning: false,
+        initial_reasoning_effort: None,
     };
 
     let mut no_steer = || None;

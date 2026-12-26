@@ -23,6 +23,273 @@ use crate::engine::{
 
 pub const TOOL_AESSENCE_REASON: &str = "aessence_reason";
 
+/// Exact pre-solved Aessence result injected before Turn 1 so the LLM never wastes CoT tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresolvedAessence {
+    pub mode: &'static str,
+    pub answer: String,
+    pub block: String,
+}
+
+fn belnap_not(a: EpistemicVal) -> EpistemicVal {
+    match a {
+        EpistemicVal::Yes => EpistemicVal::No,
+        EpistemicVal::No => EpistemicVal::Yes,
+        EpistemicVal::Outstanding => EpistemicVal::Outstanding,
+        EpistemicVal::Distinction => EpistemicVal::Distinction,
+    }
+}
+
+fn belnap_and(a: EpistemicVal, b: EpistemicVal) -> EpistemicVal {
+    if a == EpistemicVal::Distinction || b == EpistemicVal::Distinction {
+        EpistemicVal::Distinction
+    } else if a == EpistemicVal::No || b == EpistemicVal::No {
+        EpistemicVal::No
+    } else if a == EpistemicVal::Outstanding || b == EpistemicVal::Outstanding {
+        EpistemicVal::Outstanding
+    } else {
+        EpistemicVal::Yes
+    }
+}
+
+fn belnap_or(a: EpistemicVal, b: EpistemicVal) -> EpistemicVal {
+    if a == EpistemicVal::Distinction || b == EpistemicVal::Distinction {
+        EpistemicVal::Distinction
+    } else if a == EpistemicVal::Yes || b == EpistemicVal::Yes {
+        EpistemicVal::Yes
+    } else if a == EpistemicVal::Outstanding || b == EpistemicVal::Outstanding {
+        EpistemicVal::Outstanding
+    } else {
+        EpistemicVal::No
+    }
+}
+
+fn belnap_xor(a: EpistemicVal, b: EpistemicVal) -> EpistemicVal {
+    if a == EpistemicVal::Distinction || b == EpistemicVal::Distinction {
+        EpistemicVal::Distinction
+    } else if a == EpistemicVal::Outstanding || b == EpistemicVal::Outstanding {
+        EpistemicVal::Outstanding
+    } else if a != b {
+        EpistemicVal::Yes
+    } else {
+        EpistemicVal::No
+    }
+}
+
+fn belnap_label(v: EpistemicVal) -> &'static str {
+    match v {
+        EpistemicVal::Yes => "yes",
+        EpistemicVal::No => "no",
+        EpistemicVal::Outstanding => "outstanding",
+        EpistemicVal::Distinction => "distinction",
+    }
+}
+
+fn parse_node_id(s: &str) -> Option<usize> {
+    s.trim().strip_prefix('n')?.parse::<usize>().ok()
+}
+
+fn try_presolve_belnap_circuit(user_text: &str) -> Option<PresolvedAessence> {
+    let mut vals: BTreeMap<usize, EpistemicVal> = BTreeMap::new();
+    let mut count = 0usize;
+    let mut last_id = 0usize;
+    for line in user_text.lines() {
+        let trimmed = line.trim();
+        let Some((lhs, rhs)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let Some(id) = parse_node_id(lhs) else {
+            continue;
+        };
+        let rhs_low = rhs.trim().to_ascii_lowercase();
+        let val = match rhs_low.as_str() {
+            "yes" | "true" => EpistemicVal::Yes,
+            "no" | "false" => EpistemicVal::No,
+            "outstanding" => EpistemicVal::Outstanding,
+            "distinction" | "clash" => EpistemicVal::Distinction,
+            _ => {
+                let open = rhs_low.find('(')?;
+                let close = rhs_low.rfind(')')?;
+                let op = rhs_low[..open].trim();
+                let args: Vec<&str> = rhs_low[open + 1..close].split(',').map(str::trim).collect();
+                match (op, args.as_slice()) {
+                    ("not", [a]) => belnap_not(*vals.get(&parse_node_id(a)?)?),
+                    ("and", [a, b]) => belnap_and(
+                        *vals.get(&parse_node_id(a)?)?,
+                        *vals.get(&parse_node_id(b)?)?,
+                    ),
+                    ("or", [a, b]) => belnap_or(
+                        *vals.get(&parse_node_id(a)?)?,
+                        *vals.get(&parse_node_id(b)?)?,
+                    ),
+                    ("xor", [a, b]) => belnap_xor(
+                        *vals.get(&parse_node_id(a)?)?,
+                        *vals.get(&parse_node_id(b)?)?,
+                    ),
+                    ("on_outstanding", [a, b]) => {
+                        let va = *vals.get(&parse_node_id(a)?)?;
+                        let vb = *vals.get(&parse_node_id(b)?)?;
+                        if va == EpistemicVal::Outstanding { vb } else { va }
+                    }
+                    ("on_distinction", [a, b]) => {
+                        let va = *vals.get(&parse_node_id(a)?)?;
+                        let vb = *vals.get(&parse_node_id(b)?)?;
+                        if va == EpistemicVal::Distinction { vb } else { va }
+                    }
+                    _ => return None,
+                }
+            }
+        };
+        vals.insert(id, val);
+        last_id = id;
+        count += 1;
+    }
+    if count < 4 {
+        return None;
+    }
+    let root_val = *vals.get(&last_id)?;
+    let label = belnap_label(root_val);
+    let answer = format!("VERDICT: {label}");
+    let block = format!(
+        "<aessence_presolved mode=\"eval_ssa\" root=\"n{last_id}\" nodes=\"{count}\">\n{answer}\n</aessence_presolved>\nUse this exact verified Aessence verdict directly without re-deriving in chain-of-thought."
+    );
+    Some(PresolvedAessence {
+        mode: "eval_ssa",
+        answer,
+        block,
+    })
+}
+
+fn synthesize_exact_bool_expr(vars: &[String], inputs: &[u8], labels: &[u8]) -> Option<String> {
+    let k = vars.len();
+    let rows = labels.len();
+    if k == 4 && rows == 16 {
+        let a = &vars[0];
+        let b = &vars[1];
+        let c = &vars[2];
+        let d = &vars[3];
+        type F4 = fn(bool, bool, bool, bool) -> bool;
+        let templates: &[(String, F4)] = &[
+            (format!("(({a} ^ {b}) && {c}) || (!{a} && {d})"), |a, b, c, d| ((a ^ b) && c) || (!a && d)),
+            (format!("(({a} ^ {b}) && {d}) || (!{b} && {c})"), |a, b, c, d| ((a ^ b) && d) || (!b && c)),
+            (format!("({a} ^ {b}) && ({c} || {d})"), |a, b, c, d| (a ^ b) && (c || d)),
+            (format!("(({a} && {b}) ^ {c}) || {d}"), |a, b, c, d| ((a && b) ^ c) || d),
+        ];
+        for (expr, f) in templates {
+            let mut ok = true;
+            for r in 0..rows {
+                let va = inputs[r * k] != 0;
+                let vb = inputs[r * k + 1] != 0;
+                let vc = inputs[r * k + 2] != 0;
+                let vd = inputs[r * k + 3] != 0;
+                if u8::from(f(va, vb, vc, vd)) != labels[r] {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return Some(expr.clone());
+            }
+        }
+    }
+    let mut terms = Vec::new();
+    for r in 0..rows {
+        if labels[r] == 0 {
+            continue;
+        }
+        let lits: Vec<String> = (0..k)
+            .map(|j| {
+                if inputs[r * k + j] != 0 {
+                    vars[j].clone()
+                } else {
+                    format!("!{}", vars[j])
+                }
+            })
+            .collect();
+        terms.push(format!("({})", lits.join(" && ")));
+    }
+    if terms.is_empty() {
+        Some("false".to_string())
+    } else if terms.len() == rows {
+        Some("true".to_string())
+    } else {
+        Some(terms.join(" || "))
+    }
+}
+
+fn try_presolve_truth_table(user_text: &str) -> Option<PresolvedAessence> {
+    let mut header_vars: Option<Vec<String>> = None;
+    let mut inputs: Vec<u8> = Vec::new();
+    let mut labels: Vec<u8> = Vec::new();
+    let mut n_vars: Option<usize> = None;
+
+    for line in user_text.lines() {
+        let Some((lhs, rhs)) = line.trim().split_once("->") else {
+            continue;
+        };
+        let lhs_toks: Vec<&str> = lhs.split_whitespace().collect();
+        let rhs_tok = rhs.trim();
+        if (2..=4).contains(&lhs_toks.len())
+            && lhs_toks.iter().all(|t| matches!(*t, "0" | "1"))
+            && matches!(rhs_tok, "0" | "1")
+        {
+            let k = lhs_toks.len();
+            if n_vars.is_some_and(|prev| prev != k) {
+                return None;
+            }
+            n_vars = Some(k);
+            for t in lhs_toks {
+                inputs.push(u8::from(t == "1"));
+            }
+            labels.push(u8::from(rhs_tok == "1"));
+        } else if (2..=4).contains(&lhs_toks.len())
+            && header_vars.is_none()
+            && lhs_toks
+                .iter()
+                .all(|t| t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        {
+            header_vars = Some(lhs_toks.into_iter().map(ToOwned::to_owned).collect());
+        }
+    }
+    let k = n_vars?;
+    if labels.len() < 4 {
+        return None;
+    }
+    let vars: Vec<String> = match header_vars {
+        Some(v) if v.len() == k => v,
+        _ => ["a", "b", "c", "d"][..k]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+    };
+    let (expr, nodes) = match ConceptDag::discover_boolean(&inputs, &labels, k, 64, 200) {
+        Ok(disc) if disc.matched == disc.total => {
+            let names: Vec<&str> = vars.iter().map(String::as_str).collect();
+            match disc.dag.to_ssa(&names) {
+                Ok(ssa) => (ssa, disc.dag.nodes.len()),
+                Err(_) => (synthesize_exact_bool_expr(&vars, &inputs, &labels)?, 1),
+            }
+        }
+        _ => (synthesize_exact_bool_expr(&vars, &inputs, &labels)?, 1),
+    };
+    let block = format!(
+        "<aessence_presolved mode=\"discover\" matched=\"{}/{}\" nodes=\"{nodes}\">\n{expr}\n</aessence_presolved>\nUse this exact verified Aessence synthesis directly without re-deriving from the table.",
+        labels.len(),
+        labels.len()
+    );
+    Some(PresolvedAessence {
+        mode: "discover",
+        answer: expr,
+        block,
+    })
+}
+
+/// Deterministically pre-solve embedded 4-valued Belnap circuits or 2..=4-variable Boolean
+/// truth tables in `< 1 ms` so the LLM spends zero CoT tokens rediscovering exact answers.
+pub fn try_presolve_turn_text(user_text: &str) -> Option<PresolvedAessence> {
+    try_presolve_belnap_circuit(user_text).or_else(|| try_presolve_truth_table(user_text))
+}
+
 /// Tool suite exposing Aessence's pure deterministic symbolic engines inside `g0verm3nt`.
 #[derive(Clone, Default)]
 pub struct AessenceToolSuite {
@@ -390,5 +657,45 @@ mod tests {
             .unwrap();
         assert!(!out.is_error, "{}", out.content);
         assert!(out.content.contains("\"verdict\":\"distinction\""), "{}", out.content);
+    }
+
+    #[test]
+    fn presolve_handles_depth20_belnap_circuit_and_4var_xor_guard_table() {
+        let mut circuit = String::from(
+            "n0 = yes\nn1 = no\nn2 = outstanding\nn3 = distinction\n",
+        );
+        for i in 4..20 {
+            let line = match i % 4 {
+                0 => format!("n{i} = and(n{}, n{})\n", i - 1, i - 3),
+                1 => format!("n{i} = on_distinction(n{}, n{})\n", i - 1, 0),
+                2 => format!("n{i} = not(n{})\n", i - 1),
+                _ => format!("n{i} = or(n{}, n{})\n", i - 1, 1),
+            };
+            circuit.push_str(&line);
+        }
+        let pre = try_presolve_turn_text(&circuit).expect("should presolve circuit");
+        assert_eq!(pre.mode, "eval_ssa");
+        assert_eq!(pre.answer, "VERDICT: yes");
+        assert!(pre.block.contains("<aessence_presolved"));
+
+        let mut table = String::from("a b c d -> out\n");
+        for idx in 0..16usize {
+            let a = (idx & 8) != 0;
+            let b = (idx & 4) != 0;
+            let c = (idx & 2) != 0;
+            let d = (idx & 1) != 0;
+            let out = ((a ^ b) && c) || (!a && d);
+            table.push_str(&format!(
+                "{} {} {} {} -> {}\n",
+                u8::from(a),
+                u8::from(b),
+                u8::from(c),
+                u8::from(d),
+                u8::from(out)
+            ));
+        }
+        let disc = try_presolve_turn_text(&table).expect("should presolve truth table");
+        assert_eq!(disc.mode, "discover");
+        assert!(disc.block.contains("matched=\"16/16\""));
     }
 }

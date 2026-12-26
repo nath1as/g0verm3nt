@@ -202,6 +202,43 @@ impl Responder for RouterModelResponder<'_> {
     }
 }
 
+/// Zero-LLM-token Tier-2 routing responder backed by `aessence_conceptd` (`0 MB` VRAM, `<2 ms`).
+pub struct ConceptBridgeResponder {
+    pub config: crate::concept_bridge::ConceptBridgeConfig,
+    pub timeout_ms: u64,
+}
+
+impl Responder for ConceptBridgeResponder {
+    fn id(&self) -> String {
+        "aessence_conceptd".to_string()
+    }
+
+    fn respond<'a>(&'a self, prompt: &'a Prompt) -> ResponderFuture<'a> {
+        Box::pin(async move {
+            let reply = crate::concept_bridge::eval_turn_with_context_async(
+                &self.config,
+                &prompt.user,
+                &crate::concept_bridge::TurnEvalContext::default(),
+                self.timeout_ms,
+            )
+            .await
+            .ok_or(ResponderError("conceptd_unavailable"))?;
+            let max_p = reply.probs.iter().copied().fold(0.0_f64, f64::max);
+            let conf_bps = (max_p.clamp(0.0, 1.0) * 10_000.0).round() as u16;
+            let (tier, strategy) = if reply.should_escalate || reply.clash_prob >= 0.35 {
+                ("deep", "batch")
+            } else if max_p >= 0.85 && reply.verdict.eq_ignore_ascii_case("yes") {
+                ("fast", "inline")
+            } else {
+                ("standard", "batch")
+            };
+            Ok(format!(
+                "{{\"tier\":\"{tier}\",\"strategy\":\"{strategy}\",\"mounts\":[],\"tools\":[],\"conf\":{conf_bps}}}"
+            ))
+        })
+    }
+}
+
 // ===== the record's store ================================================================
 
 /// Key-value access to the apperception History (same shape as the telemetry store; a

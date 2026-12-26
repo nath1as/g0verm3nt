@@ -454,6 +454,8 @@ pub struct BuiltInToolSuite<B: ContinuumBackend + Send + 'static> {
     /// How `verify_cmd` output is shortened (the daemon's mode; `--a-disable elision` is
     /// [`ElisionConfig::off`]). The legacy rules by default.
     elision: ElisionConfig,
+    /// Last failed `bash` output in the current epoch for cross-command diagnostic diffing.
+    last_failed_diag: Arc<Mutex<Option<(u64, String)>>>,
 }
 
 /// Tool-output shaping to switch off, for ablation runs. All `false` (the default): nothing
@@ -534,6 +536,7 @@ impl<B: ContinuumBackend + Send + 'static> Clone for BuiltInToolSuite<B> {
             fold_long_reads: self.fold_long_reads,
             residual_stubs: self.residual_stubs,
             elision: self.elision.clone(),
+            last_failed_diag: Arc::clone(&self.last_failed_diag),
         }
     }
 }
@@ -589,6 +592,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             fold_long_reads: true,
             residual_stubs: true,
             elision: ElisionConfig::default(),
+            last_failed_diag: Arc::default(),
         }
     }
 
@@ -1051,7 +1055,24 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
 
         // A long file read without a range folds, unless the whole file fits what the model may
         // be sent whole (folding would only cost a second call).
-        let unranged = parsed.start_line.is_none() && parsed.end_line.is_none() && !parsed.force_full;
+        let (eff_start_line, eff_end_line) = if parsed.start_line.is_none()
+            && parsed.end_line.is_none()
+            && let Some(sym) = parsed.symbol.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            match find_symbol_line_range(&lines, sym) {
+                Some((s, e)) => (Some(s), Some(e)),
+                None => {
+                    let fold = render_auto_fold(&relpath, &lines, parsed.hashlines.unwrap_or(self.default_hashlines));
+                    return Ok(RawToolOutput::err(format!(
+                        "symbol '{sym}' not found in '{relpath}'.\n{fold}"
+                    ))
+                    .with_taint(TaintLevel::LocalRepo));
+                }
+            }
+        } else {
+            (parsed.start_line, parsed.end_line)
+        };
+        let unranged = eff_start_line.is_none() && eff_end_line.is_none() && !parsed.force_full;
         let would_fold = unranged
             && self.folds_long_reads()
             && total_lines > AUTO_FOLD_LINE_THRESHOLD
@@ -1059,7 +1080,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 && render_line_slice(&lines, 1, total_lines, parsed.hashlines.unwrap_or(self.default_hashlines)).len()
                     <= self.elision.full_bytes);
         let (slice_label, range_bounds) = if total_lines == 0 {
-            if let Some(start) = parsed.start_line
+            if let Some(start) = eff_start_line
                 && start > 0
             {
                 return Ok(RawToolOutput::err(format!(
@@ -1067,13 +1088,13 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 ))
                 .with_taint(TaintLevel::LocalRepo));
             }
-            if parsed.start_line == Some(0) || parsed.end_line == Some(0) {
+            if eff_start_line == Some(0) || eff_end_line == Some(0) {
                 return Ok(RawToolOutput::err("line numbers are 1-based (>= 1)")
                     .with_taint(TaintLevel::LocalRepo));
             }
             (None, None)
         } else {
-            let start = parsed.start_line.unwrap_or(1);
+            let start = eff_start_line.unwrap_or(1);
             if start == 0 {
                 return Ok(RawToolOutput::err("start_line must be >= 1")
                     .with_taint(TaintLevel::LocalRepo));
@@ -1084,7 +1105,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 ))
                 .with_taint(TaintLevel::LocalRepo));
             }
-            let end = parsed.end_line.unwrap_or(total_lines).min(total_lines);
+            let end = eff_end_line.unwrap_or(total_lines).min(total_lines);
             if end < start {
                 return Ok(RawToolOutput::err(format!(
                     "end_line {end} is less than start_line {start}"
@@ -1092,7 +1113,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 .with_taint(TaintLevel::LocalRepo));
             }
 
-            let slice = if parsed.start_line.is_some() || parsed.end_line.is_some() {
+            let slice = if eff_start_line.is_some() || eff_end_line.is_some() {
                 Some(format!("{start}..={end}"))
             } else if would_fold {
                 Some(format!(
@@ -1117,8 +1138,8 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         let remembers = reads_are_remembered_for(&ctx.principal) && self.stubs_repeat_reads();
         let cache_key = (
             relpath.clone(),
-            parsed.start_line,
-            parsed.end_line,
+            eff_start_line,
+            eff_end_line,
             use_hashlines,
         );
         let residual_hit = {
@@ -1804,7 +1825,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         let norm_target = normalize_lexical(&target);
         let prefix = norm_target.strip_prefix(&norm_ws).ok();
 
-        let mut lines = Vec::with_capacity(search_out.matches.len() + 1);
+        let mut raw_entries: Vec<(String, usize, String)> = Vec::with_capacity(search_out.matches.len());
         for m in &search_out.matches {
             let display_path = match prefix {
                 Some(p) if !p.as_os_str().is_empty() => p.join(&m.path),
@@ -1815,20 +1836,24 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             if is_sensitive_path_str(&display_str) {
                 continue;
             }
-            lines.push(format!("{display_str}:{}: {}", m.line_number, m.line));
+            raw_entries.push((display_str, m.line_number as usize, m.line.clone()));
         }
 
-        if lines.is_empty() {
+        if raw_entries.is_empty() {
             return Ok(RawToolOutput::ok("No matches found.").with_taint(TaintLevel::LocalRepo));
         }
+        let use_compact_grouped = raw_entries.len() > 12
+            || self.elision.strip_build_noise
+            || raw_entries.iter().any(|(_, _, l)| l.len() > 160);
+        let mut rendered = format_search_matches(&raw_entries, use_compact_grouped);
         if search_out.truncated {
-            lines.push(format!(
-                "[truncated at {} matches; refine pattern or path]",
+            rendered.push_str(&format!(
+                "\n[truncated at {} matches; refine pattern or path]",
                 parsed.max_matches
             ));
         }
 
-        Ok(RawToolOutput::ok(lines.join("\n")).with_taint(TaintLevel::LocalRepo))
+        Ok(RawToolOutput::ok(rendered).with_taint(TaintLevel::LocalRepo))
     }
 
     async fn exec_bash(
@@ -2049,10 +2074,44 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             explicit_request: parsed.full,
             changed_files: Vec::new(),
         };
+        let cur_epoch = self
+            .diff_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .epoch();
         if let Some(delta) = delta {
             raw_out.model_text = Some(assemble(&[delta]));
             let full = raw_out.content.clone();
             raw_out = raw_out.with_baseline_full(&full);
+        } else if is_error && !parsed.full {
+            let prev = {
+                let mut slot = self
+                    .last_failed_diag
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let prev = slot
+                    .as_ref()
+                    .filter(|(ep, _)| *ep == cur_epoch)
+                    .map(|(_, s)| s.clone());
+                *slot = Some((cur_epoch, raw_out.content.clone()));
+                prev
+            };
+            if let Some(prev_txt) = prev
+                && let Some(diag_delta) =
+                    agd_core::elision::diff_diagnostic_retry(&prev_txt, &raw_out.content)
+            {
+                let full = raw_out.content.clone();
+                raw_out.model_text = Some(assemble(&[diag_delta]));
+                raw_out = raw_out.with_baseline_full(&full);
+            }
+        } else if !is_error {
+            let mut slot = self
+                .last_failed_diag
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|(ep, _)| *ep == cur_epoch) {
+                *slot = None;
+            }
         }
         if output.timed_out {
             raw_out.notices.push(format!(
@@ -2665,6 +2724,188 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             .epoch()
     }
 
+    /// Pre-hydrate up to 3 symbol definitions or `path:line` stack-trace windows extracted from
+    /// `user_text` into `<pre_hydrated_symbols>` XML so the model can edit in 1 turn.
+    pub async fn prehydrate_symbols_and_frames(
+        &self,
+        user_text: &str,
+        policy: &PolicyConfig,
+        principal: &Principal,
+        taint: TaintLevel,
+        max_total_bytes: usize,
+    ) -> Option<String> {
+        if max_total_bytes == 0 || user_text.trim().is_empty() {
+            return None;
+        }
+        let host = self.attached_host().ok()?;
+        let mut blocks: Vec<String> = Vec::new();
+        let mut total_bytes: usize = 0;
+        let mut seen: BTreeSet<(String, usize)> = BTreeSet::new();
+
+        // 1. Extract `path:line` stack-trace frames (e.g., `--> src/foo.rs:42` or `src/bar.rs:17`).
+        for tok in user_text.split_whitespace() {
+            if blocks.len() >= 3 {
+                break;
+            }
+            let cleaned = tok.trim_matches(|c: char| {
+                matches!(c, '`' | '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']')
+            });
+            let Some((raw_path, rest)) = cleaned.split_once(':') else {
+                continue;
+            };
+            if !(raw_path.contains('/') || raw_path.ends_with(".rs") || raw_path.ends_with(".py") || raw_path.ends_with(".ts") || raw_path.ends_with(".js")) {
+                continue;
+            }
+            let line_digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let Ok(target_line) = line_digits.parse::<usize>() else {
+                continue;
+            };
+            if target_line == 0 || is_sensitive_path_str(raw_path) {
+                continue;
+            }
+            let Ok(resolved) = self.resolve_and_guard_path(&host, raw_path).await else {
+                continue;
+            };
+            let resolved_str = resolved.to_string_lossy().into_owned();
+            let Ok(stat) = self.effector.fs_stat(&resolved_str).await else {
+                continue;
+            };
+            if !stat.is_file() || stat.size > 262_144 {
+                continue;
+            }
+            let verdict = policy.evaluate(&PolicyRequest {
+                principal: principal.clone(),
+                tool: TOOL_FS_READ.to_string(),
+                category: ActionCategory::Read,
+                target: resolved_str.clone(),
+                taint,
+            });
+            if !matches!(verdict, PolicyVerdict::Allow) {
+                continue;
+            }
+            let Ok(file) = self.effector.fs_read(&resolved_str).await else {
+                continue;
+            };
+            let Ok(content) = String::from_utf8(file.bytes.clone()) else {
+                continue;
+            };
+            let lines: Vec<&str> = content.lines().collect();
+            if lines.is_empty() || target_line > lines.len() {
+                continue;
+            }
+            let relpath = self.relpath_for(&host, &resolved).await;
+            let start = target_line.saturating_sub(18).max(1);
+            let end = (target_line + 22).min(lines.len());
+            if !seen.insert((relpath.clone(), start)) {
+                continue;
+            }
+            let rendered = render_line_slice(&lines, start, end, true);
+            let chunk = format!("[frame: {relpath}:{start}..={end}]\n{rendered}");
+            if total_bytes + chunk.len() > max_total_bytes {
+                break;
+            }
+            total_bytes += chunk.len();
+            blocks.push(chunk);
+            let mtime_ns = mtime_to_u64(file.mtime_ns);
+            let fp = FileFingerprint::from_bytes(&file.bytes, mtime_ns);
+            let mut tracker = self.diff_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            if tracker.baseline_fingerprint(&relpath).is_none() {
+                tracker.record_baseline(relpath, fp, Some(content));
+            }
+        }
+
+        // 2. Extract symbol candidates (`>= 5` chars containing `_` or mixedCase) up to 3.
+        let mut syms = Vec::new();
+        let mut seen_syms = BTreeSet::new();
+        for raw in user_text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            if syms.len() >= 3 {
+                break;
+            }
+            if raw.len() < 5 || raw.len() > 64 {
+                continue;
+            }
+            let has_under = raw.contains('_');
+            let has_upper = raw.chars().any(|c| c.is_ascii_uppercase());
+            let has_lower = raw.chars().any(|c| c.is_ascii_lowercase());
+            if !(has_under || (has_upper && has_lower && raw.chars().next().is_some_and(|c| c.is_ascii_alphabetic()))) {
+                continue;
+            }
+            if seen_syms.insert(raw.to_string()) {
+                syms.push(raw.to_string());
+            }
+        }
+        let root_str = host.root.to_string_lossy().into_owned();
+        for sym in syms {
+            if blocks.len() >= 3 || total_bytes >= max_total_bytes {
+                break;
+            }
+            let Ok(out) = self.effector.search(&root_str, &sym, 8).await else {
+                continue;
+            };
+            let Some(hit) = out.matches.iter().find(|m| {
+                let p = m.path.replace('\\', "/");
+                if is_sensitive_path_str(&p) {
+                    return false;
+                }
+                is_symbol_definition_line(&m.line, &sym)
+            }) else {
+                continue;
+            };
+            let rel_candidate = hit.path.replace('\\', "/");
+            let Ok(resolved) = self.resolve_and_guard_path(&host, &rel_candidate).await else {
+                continue;
+            };
+            let resolved_str = resolved.to_string_lossy().into_owned();
+            let verdict = policy.evaluate(&PolicyRequest {
+                principal: principal.clone(),
+                tool: TOOL_FS_READ.to_string(),
+                category: ActionCategory::Read,
+                target: resolved_str.clone(),
+                taint,
+            });
+            if !matches!(verdict, PolicyVerdict::Allow) {
+                continue;
+            }
+            let Ok(file) = self.effector.fs_read(&resolved_str).await else {
+                continue;
+            };
+            let Ok(content) = String::from_utf8(file.bytes.clone()) else {
+                continue;
+            };
+            let lines: Vec<&str> = content.lines().collect();
+            let Some((start, raw_end)) = find_symbol_line_range(&lines, &sym) else {
+                continue;
+            };
+            let end = raw_end.min(start + 45).min(lines.len());
+            let relpath = self.relpath_for(&host, &resolved).await;
+            if !seen.insert((relpath.clone(), start)) {
+                continue;
+            }
+            let rendered = render_line_slice(&lines, start, end, true);
+            let chunk = format!("[symbol: {sym} @ {relpath}:{start}..={end}]\n{rendered}");
+            if total_bytes + chunk.len() > max_total_bytes {
+                break;
+            }
+            total_bytes += chunk.len();
+            blocks.push(chunk);
+            let mtime_ns = mtime_to_u64(file.mtime_ns);
+            let fp = FileFingerprint::from_bytes(&file.bytes, mtime_ns);
+            let mut tracker = self.diff_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            if tracker.baseline_fingerprint(&relpath).is_none() {
+                tracker.record_baseline(relpath, fp, Some(content));
+            }
+        }
+
+        if blocks.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "<pre_hydrated_symbols>\n{}\n</pre_hydrated_symbols>",
+                blocks.join("\n\n")
+            ))
+        }
+    }
+
     /// Pre-hydrate up to 3 small readable workspace files into `<pre_hydrated_files>` XML
     /// while updating [`TurnDiffTracker`] and the epoch residual read cache.
     pub async fn prehydrate_paths(
@@ -2952,17 +3193,18 @@ enum ShellOutcome {
 fn fs_read_def() -> ToolDef {
     ToolDef {
         name: TOOL_FS_READ.into(),
-        description: "Read a UTF-8 file, optionally lines start_line..end_line (1-based). Long files fold; range/force_full returns whole.".into(),
+        description: "Read UTF-8 file (range or symbol).".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "path": { "type": "string" },
                 "start_line": { "type": "integer" },
                 "end_line": { "type": "integer" },
+                "symbol": { "type": "string" },
                 "hashlines": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Include L:4hex | hashes (for fs_edit_hashline); false saves tokens."
+                    "description": "L:4hex hashes."
                 },
                 "force_full": { "type": "boolean" }
             },
@@ -3043,7 +3285,7 @@ fn apply_patch_def() -> ToolDef {
 fn search_code_def() -> ToolDef {
     ToolDef {
         name: TOOL_SEARCH_CODE.into(),
-        description: "Search workspace files for a pattern.".into(),
+        description: "Search files.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -3119,6 +3361,8 @@ struct FsReadArgs {
     start_line: Option<usize>,
     #[serde(default)]
     end_line: Option<usize>,
+    #[serde(default)]
+    symbol: Option<String>,
     #[serde(default)]
     hashlines: Option<bool>,
     #[serde(default)]
@@ -3551,6 +3795,154 @@ fn render_line_slice(lines: &[&str], start: usize, end: usize, hashlines: bool) 
     } else {
         slice.join("\n")
     }
+}
+
+fn format_search_matches(entries: &[(String, usize, String)], compact_grouped: bool) -> String {
+    if !compact_grouped {
+        return entries
+            .iter()
+            .map(|(path, line_no, line)| format!("{path}:{line_no}: {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    let mut out = String::new();
+    let mut current_file = "";
+    for (path, line_no, line) in entries {
+        if path != current_file {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!("== {path} =="));
+            current_file = path.as_str();
+        }
+        let trimmed = line.trim();
+        let clipped: String = if trimmed.chars().count() > 140 {
+            let mut s: String = trimmed.chars().take(137).collect();
+            s.push_str("...");
+            s
+        } else {
+            trimmed.to_string()
+        };
+        out.push_str(&format!("\nL{line_no}: {clipped}"));
+    }
+    out
+}
+
+fn is_word_boundary_match(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        let prev_ok = haystack[..abs]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        let next_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = abs + needle.len().max(1);
+    }
+    false
+}
+
+fn is_symbol_definition_line(line: &str, symbol: &str) -> bool {
+    let t = line.trim_start();
+    let kw_prefixes = [
+        "fn ",
+        "pub fn ",
+        "pub(crate) fn ",
+        "pub(super) fn ",
+        "async fn ",
+        "pub async fn ",
+        "struct ",
+        "pub struct ",
+        "pub(crate) struct ",
+        "enum ",
+        "pub enum ",
+        "trait ",
+        "pub trait ",
+        "const ",
+        "pub const ",
+        "type ",
+        "pub type ",
+        "def ",
+        "async def ",
+        "class ",
+        "function ",
+        "export function ",
+        "impl ",
+    ];
+    kw_prefixes.iter().any(|p| t.starts_with(p)) && is_word_boundary_match(t, symbol)
+}
+
+/// Locate the 1-based `(start_line, end_line)` enclosing `symbol`'s definition (including up to
+/// 3 preceding doc/attribute lines, capped at `start + 120`).
+pub(crate) fn find_symbol_line_range(lines: &[&str], symbol: &str) -> Option<(usize, usize)> {
+    let sym = symbol.trim();
+    if sym.is_empty() {
+        return None;
+    }
+    let def_idx = lines.iter().position(|l| is_symbol_definition_line(l, sym))?;
+    let mut start_idx = def_idx;
+    for _ in 0..3 {
+        if start_idx == 0 {
+            break;
+        }
+        let prev = lines[start_idx - 1].trim_start();
+        if prev.starts_with("///") || prev.starts_with("#[") || prev.starts_with("//") {
+            start_idx -= 1;
+        } else {
+            break;
+        }
+    }
+    let max_end_idx = (start_idx + 119).min(lines.len().saturating_sub(1));
+    let def_trim = lines[def_idx].trim_start();
+    if def_trim.starts_with("def ") || def_trim.starts_with("async def ") || def_trim.starts_with("class ") {
+        let base_indent = lines[def_idx].len() - def_trim.len();
+        let mut end_idx = def_idx;
+        for (idx, line) in lines.iter().enumerate().take(max_end_idx + 1).skip(def_idx + 1) {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+            if indent <= base_indent {
+                break;
+            }
+            end_idx = idx;
+        }
+        return Some((start_idx + 1, end_idx + 1));
+    }
+
+    let mut depth: i32 = 0;
+    let mut saw_brace = false;
+    let mut end_idx = def_idx;
+    for (idx, line) in lines.iter().enumerate().take(max_end_idx + 1).skip(def_idx) {
+        for ch in line.chars() {
+            match ch {
+                '{' => {
+                    depth += 1;
+                    saw_brace = true;
+                }
+                '}' => {
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        end_idx = idx;
+        if saw_brace && depth <= 0 {
+            break;
+        }
+        if !saw_brace && line.trim_end().ends_with(';') {
+            break;
+        }
+    }
+    Some((start_idx + 1, end_idx + 1))
 }
 
 fn render_auto_fold(relpath: &str, lines: &[&str], hashlines: bool) -> String {
@@ -7006,5 +7398,68 @@ mod effector_tests {
             .unwrap();
         assert!(!legacy_res.is_error, "{}", legacy_res.content);
         assert_eq!(rec.file("/ws/a.txt").as_deref(), Some("alpha\nBETA\nGAMMA\n"));
+    }
+
+    #[tokio::test]
+    async fn symbol_scoped_fs_read_and_compact_grouped_search_code() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        let mut src = String::from("// header\n");
+        for i in 0..170 {
+            src.push_str(&format!("fn filler_{i:03}() {{ let _x = {i}; }}\n"));
+        }
+        src.push_str("/// Target doc\n#[inline]\npub fn target_helper(x: i32) -> i32 {\n    x + 1\n}\n");
+        std::fs::write(ws.join("src/big.rs"), &src).unwrap();
+
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = Arc::new(BuiltInToolSuite::new(ws, backend));
+        let ctx = ToolExecutionContext {
+            principal: Principal::Continuum,
+            taint: TaintLevel::TrustedUser,
+            sandbox: None,
+            tool_call_id: "tc-sym".to_string(),
+            approval: None,
+        };
+
+        let res = suite
+            .execute(
+                TOOL_FS_READ,
+                json!({ "path": "src/big.rs", "symbol": "target_helper" }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.content);
+        assert!(res.content.contains("Target doc"), "{}", res.content);
+        assert!(res.content.contains("pub fn target_helper"), "{}", res.content);
+        assert!(!res.content.contains("filler_001"), "should skip unrelated lines");
+        assert!(!res.content.contains("[auto_fold_index"), "symbol read must not fold");
+
+        let pre = suite
+            .prehydrate_symbols_and_frames(
+                "Please fix target_helper bug",
+                &PolicyConfig::default_personal(),
+                &Principal::Continuum,
+                TaintLevel::LocalRepo,
+                4_096,
+            )
+            .await
+            .expect("should prehydrate target_helper");
+        assert!(pre.contains("<pre_hydrated_symbols>"), "{pre}");
+        assert!(pre.contains("pub fn target_helper"), "{pre}");
+
+        // Compact grouped search_code activates for >12 matches.
+        let search_res = suite
+            .execute(
+                TOOL_SEARCH_CODE,
+                json!({ "pattern": "filler_", "max_matches": 20 }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!search_res.is_error, "{}", search_res.content);
+        assert!(search_res.content.contains("== src/big.rs =="), "{}", search_res.content);
+        assert!(search_res.content.contains("L2: fn filler_000"), "{}", search_res.content);
     }
 }

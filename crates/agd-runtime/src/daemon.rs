@@ -3258,15 +3258,33 @@ async fn run_three_tier_decider(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .filter(|alias| res.engine.router.resolve_alias(alias).is_ok());
-    let responder = responder_alias.map(|alias| RouterModelResponder {
+    let llm_responder = responder_alias.map(|alias| RouterModelResponder {
         router: res.engine.router.as_ref(),
         transport: res.engine.transport.as_deref(),
         alias,
         taint: effective_taint,
     });
+    let concept_responder = if llm_responder.is_none() {
+        res.concept_bridge
+            .as_ref()
+            .map(|cb| crate::apperception::ConceptBridgeResponder {
+                config: cb.clone(),
+                timeout_ms: res.concept_eval_timeout_ms.min(400),
+            })
+    } else {
+        None
+    };
+    let active_responder: Option<&dyn crate::apperception::Responder> = llm_responder
+        .as_ref()
+        .map(|r| r as &dyn crate::apperception::Responder)
+        .or_else(|| {
+            concept_responder
+                .as_ref()
+                .map(|r| r as &dyn crate::apperception::Responder)
+        });
     let answer = crate::apperception::ask(
         &question,
-        responder.as_ref().map(|r| r as &dyn crate::apperception::Responder),
+        active_responder,
         Duration::from_millis(res.apperception.settings().route_deadline_ms),
     )
     .await;
@@ -3375,11 +3393,21 @@ async fn run_three_tier_decider(
         Some(hint)
     };
 
+    let resolved_is_local = res
+        .engine
+        .router
+        .resolve_alias(&resolved_alias)
+        .is_ok_and(|(_, m)| m.provider == ProviderId::Local);
     let epoch_bank0 = select_epoch_bank0_tools(&input, &final_decision).map(|mut names| {
         if names.contains(&"tool_search") && !names.contains(&"call_deferred") {
             names.push("call_deferred");
         }
-        if !res.hosted && !names.contains(&"subagent_spawn") {
+        let skip_subagent = resolved_is_local
+            && matches!(
+                final_decision.strategy,
+                ExecutionStrategy::DirectInline | ExecutionStrategy::BatchEditVerify
+            );
+        if !res.hosted && !skip_subagent && !names.contains(&"subagent_spawn") {
             names.push("subagent_spawn");
         }
         names.into_iter().map(str::to_string).collect()
@@ -3664,6 +3692,25 @@ async fn execute_queued_turn(
             )
             .await
     };
+    let prehydrated_symbols = if prehydrated_files.is_none() {
+        res.builtin_suite
+            .prehydrate_symbols_and_frames(
+                &turn.user_text,
+                &res.policy_config,
+                &Principal::Continuum,
+                effective_taint,
+                6_144,
+            )
+            .await
+    } else {
+        None
+    };
+    let presolved_aessence = crate::aessence_tools::try_presolve_turn_text(&turn.user_text);
+    let fresh_fact_answer = crate::lessons::try_answer_from_fresh_facts(
+        &res.backend,
+        &ShardId::Continuum,
+        &turn.user_text,
+    );
 
     let turn_id = res.telemetry.next_turn_id();
     let allow_scout_source = matches!(turn.source, InputSource::InteractiveUser)
@@ -3756,6 +3803,14 @@ async fn execute_queued_turn(
     if let Some(hint) = decider_hint {
         pre_turn_parts.push(hint);
     }
+    let has_presolved = presolved_aessence.is_some();
+    if let Some(pre) = presolved_aessence {
+        pre_turn_parts.push(pre.block);
+    }
+    let has_fresh_fact = fresh_fact_answer.is_some();
+    if let Some(fact) = fresh_fact_answer {
+        pre_turn_parts.push(fact);
+    }
     if let Some(brief) = scout_brief {
         pre_turn_parts.push(format!(
             "<local_scout_brief>\n{brief}\n</local_scout_brief>\n\
@@ -3765,6 +3820,8 @@ async fn execute_queued_turn(
         ));
     } else if let Some(hydrated) = prehydrated_files {
         pre_turn_parts.push(hydrated);
+    } else if let Some(sym_hydrated) = prehydrated_symbols {
+        pre_turn_parts.push(sym_hydrated);
     }
     if let Some(hook_ctx_str) = pre_turn_context {
         pre_turn_parts.push(hook_ctx_str);
@@ -3811,6 +3868,22 @@ async fn execute_queued_turn(
         .with_source(turn.source)
         .with_now_ms(prompt_event.timestamp_ms)
         .with_extra_tier0(harness_tier0.clone());
+    let is_local_turn = res
+        .engine
+        .router
+        .resolve_alias(&active_turn_model)
+        .is_ok_and(|(_, m)| m.provider == ProviderId::Local);
+    if is_local_turn {
+        let initial_effort = if strategy == ExecutionStrategy::DirectInline
+            || has_presolved
+            || has_fresh_fact
+        {
+            Some("none".to_string())
+        } else {
+            None
+        };
+        current_req = current_req.with_adaptive_reasoning(initial_effort, true);
+    }
     current_req.node_input = Some(input.clone());
     if let Some(ctx_str) = combined_pre_turn.clone() {
         current_req = current_req.with_pre_turn_context(ctx_str);

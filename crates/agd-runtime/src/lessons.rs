@@ -112,6 +112,43 @@ pub fn retrieve_fresh_lessons(
     Ok(scored.into_iter().take(limit).map(|(_, _, l)| l).collect())
 }
 
+/// Answer recall-style questions directly from non-stale `aeXistence` derived lessons
+/// (verified by `why_not_open`) when at least 2 content tokens match.
+pub fn try_answer_from_fresh_facts(
+    backend: &impl ContinuumBackend,
+    shard: &ShardId,
+    query: &str,
+) -> Option<String> {
+    let lower = query.trim().to_ascii_lowercase();
+    let is_recall_query = lower.starts_with("recall:")
+        || lower.starts_with("what did we learn about")
+        || lower.starts_with("verified lesson for");
+    if !is_recall_query {
+        return None;
+    }
+    let lessons = retrieve_fresh_lessons(backend, shard, query, 1).ok()?;
+    let lesson = lessons.first()?;
+    let q_toks = tokenize(query);
+    let l_toks = tokenize(&format!(
+        "{} {} {} {}",
+        lesson.error_signature,
+        lesson.root_cause,
+        lesson.fix_recipe,
+        lesson.paths.join(" ")
+    ));
+    if q_toks.intersection(&l_toks).count() < 2 {
+        return None;
+    }
+    Some(format!(
+        "<aessence_fresh_fact source=\"aeXistence:verified_lesson\" id=\"{}\">\nsig=\"{}\" cause=\"{}\" fix=\"{}\" files=\"{}\"\n</aessence_fresh_fact>\nThis derived fact is verified fresh against live disk by aeXistence; answer directly in one short line.",
+        lesson.id,
+        lesson.error_signature,
+        lesson.root_cause,
+        lesson.fix_recipe,
+        lesson.paths.join(",")
+    ))
+}
+
 /// Format fresh verified lessons into a compact pre-turn XML block (`<= 1,200` bytes).
 pub fn format_lessons_block(lessons: &[VerifiedLesson]) -> Option<String> {
     if lessons.is_empty() {
@@ -516,5 +553,44 @@ mod tests {
         };
         assert!(!harvest_recovered_turn(&mut backend, &ShardId::Continuum, &train_path, &untrusted).unwrap());
         assert_eq!(fs::read_to_string(&train_path).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn fresh_fact_short_circuit_returns_fresh_lesson_and_skips_stale() {
+        let mut backend = DriftMockBackend {
+            inner: InMemoryBackend::new(),
+            stale_keys: Vec::new(),
+        };
+        let lesson = VerifiedLesson {
+            id: "lru-pin".into(),
+            error_signature: "lru pinned eviction bug".into(),
+            root_cause: "removed index 0 ignoring pin".into(),
+            fix_recipe: "evict first unpinned entry".into(),
+            paths: vec!["src/cache.rs".into()],
+            created_ms: 10,
+        };
+        let key = record_verified_lesson(&mut backend, &ShardId::Continuum, &lesson).unwrap();
+        let hit = try_answer_from_fresh_facts(
+            &backend,
+            &ShardId::Continuum,
+            "what did we learn about the lru pinned eviction bug?",
+        )
+        .expect("should hit fresh lesson");
+        assert!(hit.contains("<aessence_fresh_fact"));
+        assert!(hit.contains("evict first unpinned entry"));
+
+        // Non-recall prompt does not trigger short-circuit.
+        assert!(try_answer_from_fresh_facts(&backend, &ShardId::Continuum, "fix lru pinned eviction").is_none());
+
+        // Stale lesson is rejected automatically.
+        backend.stale_keys.push(key);
+        assert!(
+            try_answer_from_fresh_facts(
+                &backend,
+                &ShardId::Continuum,
+                "what did we learn about the lru pinned eviction bug?",
+            )
+            .is_none()
+        );
     }
 }

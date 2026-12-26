@@ -320,9 +320,18 @@ impl Resolve {
         );
 
         let rebase_trigger = self.evaluate_rebase_with_counts(input, core.estimated_tokens, cpt);
+        let tools = if input.target_model.provider == crate::schema::ProviderId::Local {
+            input
+                .frozen_tools
+                .iter()
+                .map(crate::schema::compact_tool_def)
+                .collect()
+        } else {
+            input.frozen_tools.clone()
+        };
 
         Ok(PromptPlan {
-            tools: input.frozen_tools.clone(),
+            tools,
             system_blocks: core.system_blocks,
             messages: core.messages,
             estimated_tokens: core.estimated_tokens,
@@ -394,11 +403,19 @@ impl Resolve {
         let manifest = render_manifest(&input.partial_gaps, &input.absent_gaps);
         append_epoch_tail_notices(&mut messages, &input.unmount_tombstones, &manifest);
 
-        let tools_tokens: usize = input
-            .frozen_tools
-            .iter()
-            .map(|t| estimate_tool_tokens(t, cpt))
-            .sum();
+        let tools_tokens: usize = if input.target_model.provider == crate::schema::ProviderId::Local {
+            input
+                .frozen_tools
+                .iter()
+                .map(|t| estimate_tool_tokens(&crate::schema::compact_tool_def(t), cpt))
+                .sum()
+        } else {
+            input
+                .frozen_tools
+                .iter()
+                .map(|t| estimate_tool_tokens(t, cpt))
+                .sum()
+        };
         let messages_tokens: usize = messages
             .iter()
             .map(|m| estimate_message_tokens(m, cpt))
@@ -1476,5 +1493,39 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn local_provider_compacts_tool_schemas_deterministically() {
+        let resolve = Resolve::default();
+        let verbose_tool = crate::schema::ToolDef {
+            name: "bash".into(),
+            description: "Run a shell command in the workspace. Extra verbose guidance that wastes local context budget across every turn.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "required": ["command"],
+                "properties": {
+                    "command": { "type": "string", "description": "Shell command line to run in the sandboxed workspace." },
+                    "cwd": { "type": "string", "description": "Optional working directory override." }
+                }
+            }),
+        };
+        let mut cloud_input = base_input();
+        cloud_input.target_model = ModelId::new(ProviderId::Anthropic, "claude-sonnet-4");
+        cloud_input.frozen_tools = vec![verbose_tool.clone()];
+        let cloud_plan = resolve.materialize(&cloud_input).unwrap();
+
+        let mut local_input = base_input();
+        local_input.target_model = ModelId::new(ProviderId::Local, "qwen4");
+        local_input.frozen_tools = vec![verbose_tool];
+        let local_plan = resolve.materialize(&local_input).unwrap();
+        let local_plan2 = resolve.materialize(&local_input).unwrap();
+
+        assert_eq!(local_plan.tools, local_plan2.tools);
+        let cloud_bytes = serde_json::to_string(&cloud_plan.tools).unwrap().len();
+        let local_bytes = serde_json::to_string(&local_plan.tools).unwrap().len();
+        assert!(local_bytes < cloud_bytes, "{local_bytes} should be < {cloud_bytes}");
+        assert_eq!(local_plan.tools[0].input_schema["required"], serde_json::json!(["command"]));
+        assert!(cloud_plan.tools[0].description.contains("Extra verbose"));
     }
 }

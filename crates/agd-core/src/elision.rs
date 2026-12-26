@@ -217,6 +217,72 @@ pub fn strip_build_progress_noise(raw: &str) -> (String, usize) {
     (out, removed)
 }
 
+fn extract_canonical_diagnostics(raw: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        if !(is_diagnostic_line(line, true) || line.contains("FAILED")) {
+            continue;
+        }
+        let norm = line.trim().to_string();
+        if !norm.is_empty() && seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// Emit a compact delta when retrying a failing build/test command with overlapping diagnostics.
+/// Returns `None` if there is no overlap, the output is already short (`<= 300` bytes), or
+/// either run had no recognizable diagnostic lines.
+pub fn diff_diagnostic_retry(prev_raw: &str, curr_raw: &str) -> Option<String> {
+    if curr_raw.len() <= 300 {
+        return None;
+    }
+    let prev = extract_canonical_diagnostics(prev_raw);
+    let curr = extract_canonical_diagnostics(curr_raw);
+    if prev.is_empty() || curr.is_empty() {
+        return None;
+    }
+    let prev_set: std::collections::HashSet<&str> = prev.iter().map(String::as_str).collect();
+    let curr_set: std::collections::HashSet<&str> = curr.iter().map(String::as_str).collect();
+
+    let resolved = prev.iter().filter(|d| !curr_set.contains(d.as_str())).count();
+    let unchanged: Vec<&str> = curr
+        .iter()
+        .filter(|d| prev_set.contains(d.as_str()))
+        .map(String::as_str)
+        .collect();
+    let new_diags: Vec<&str> = curr
+        .iter()
+        .filter(|d| !prev_set.contains(d.as_str()))
+        .map(String::as_str)
+        .collect();
+
+    if resolved == 0 && unchanged.is_empty() {
+        return None;
+    }
+
+    let mut out = format!(
+        "[diagnostic_diff vs previous run: {resolved} resolved, {} unchanged, {} new]",
+        unchanged.len(),
+        new_diags.len()
+    );
+    for d in new_diags.iter().take(16) {
+        out.push('\n');
+        out.push_str(d);
+    }
+    for d in unchanged.iter().take(4) {
+        out.push_str("\n[still] ");
+        out.push_str(d);
+    }
+    if out.len() < curr_raw.len() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 /// Result of applying [`elide_tool_output`] to a raw tool output string.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ElidedOutput {
@@ -890,5 +956,22 @@ mod tests {
         assert!(out.content.contains("test result: FAILED"));
         assert!(!out.content.contains("Compiling dep_050"));
         assert!(!out.content.contains("Downloading crate_15"));
+    }
+
+    #[test]
+    fn diff_diagnostic_retry_emits_compact_delta_on_repeated_errors() {
+        let noise = "   Compiling crate_a v0.1.0\n   Compiling crate_b v0.1.0\n".repeat(12);
+        let prev = format!(
+            "{noise}error[E0308]: mismatched types\n --> src/lib.rs:10:5\nerror[E0425]: cannot find value `foo`\n --> src/lib.rs:20:5\n"
+        );
+        let curr = format!(
+            "{noise}error[E0308]: mismatched types\n --> src/lib.rs:10:5\nerror[E0599]: no method `bar`\n --> src/lib.rs:30:5\n"
+        );
+        let delta = diff_diagnostic_retry(&prev, &curr).expect("should emit diff");
+        assert!(delta.contains("2 resolved, 2 unchanged, 2 new"), "{delta}");
+        assert!(delta.contains("error[E0599]"), "{delta}");
+        assert!(delta.contains("[still] error[E0308]"), "{delta}");
+        assert!(!delta.contains("Compiling crate_a"));
+        assert!(delta.len() < curr.len());
     }
 }
