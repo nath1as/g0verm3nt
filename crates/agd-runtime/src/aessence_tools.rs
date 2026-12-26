@@ -13,7 +13,8 @@ use aessence::promises::lambda::compose_synth::{
     discover_composed_seq_fn, discover_interval_span_fn,
 };
 use aessence::promises::lambda::seq_synth::{
-    discover_interval_merge_fn, discover_seq_filter_fn, discover_seq_fold_fn,
+    discover_interval_merge_fn, discover_param_seq_scalar_fn, discover_param_seq_vec_fn,
+    discover_seq_filter_fn, discover_seq_fold_fn, discover_seq_group_fn,
 };
 use aessence::promises::lambda::str_synth::{discover_str_parse_int_fn, discover_str_transform_fn};
 use aessence::promises::lambda::ssa::{EpistemicVal, eval_epistemic_ssa};
@@ -598,6 +599,133 @@ fn try_presolve_pipeline_or_str(user_text: &str) -> Option<PresolvedAessence> {
         }
     }
 
+    // 5. &[i64] -> Vec<(i64, usize)> (RLE / sorted value counts)
+    if user_text.contains("&[i64]")
+        && user_text.contains("-> Vec<(i64, usize)>")
+        && let Some(fn_name) = extract_sig_fn_name(user_text, "&[i64]")
+    {
+        let mut ins = Vec::new();
+        let mut outs = Vec::new();
+        for line in user_text.lines() {
+            let Some((lhs, rhs)) = line.trim().split_once("->") else { continue };
+            if lhs.contains("pub fn ") { continue; }
+            let Some(xs) = parse_slice_i64_str(lhs) else { continue };
+            let rt = rhs.trim();
+            let inner = if rt == "[]" || rt == "vec![]" || rt == "Vec::new()" || rt == "&[]" {
+                ""
+            } else if let Some(s) = rt
+                .strip_prefix("vec![")
+                .or_else(|| rt.strip_prefix("&["))
+                .or_else(|| rt.strip_prefix('['))
+                .and_then(|s| s.strip_suffix(']'))
+            {
+                s.trim()
+            } else {
+                continue;
+            };
+            let mut pairs = Vec::new();
+            let mut ok = true;
+            if !inner.is_empty() {
+                let mut rest = inner;
+                while let Some(lp) = rest.find('(') {
+                    let after = &rest[lp + 1..];
+                    let Some(rp) = after.find(')') else { ok = false; break };
+                    let Some((a_s, b_s)) = after[..rp].split_once(',') else { ok = false; break };
+                    let (Ok(a), Ok(b)) = (a_s.trim().parse::<i64>(), b_s.trim().parse::<usize>()) else {
+                        ok = false;
+                        break;
+                    };
+                    pairs.push((a, b));
+                    rest = &after[rp + 1..];
+                }
+                if pairs.is_empty() {
+                    ok = false;
+                }
+            }
+            if ok {
+                ins.push(xs);
+                outs.push(pairs);
+            }
+        }
+        if ins.len() >= 2
+            && let Some(res) = discover_seq_group_fn(&fn_name, &ins, &outs)
+        {
+            let block = format!(
+                "<aessence_presolved mode=\"discover_pipeline\" matched=\"{}/{}\">\n{}\n</aessence_presolved>",
+                res.matched,
+                res.total,
+                res.rust_fn.trim_end()
+            );
+            return Some(PresolvedAessence {
+                mode: "discover_pipeline",
+                answer: res.rust_fn,
+                block,
+            });
+        }
+    }
+
+    // 6. (&[i64], i64|usize) -> Vec<i64> or i64
+    if user_text.contains("&[i64]")
+        && (user_text.contains("-> Vec<i64>") || user_text.contains("-> i64"))
+        && let Some(fn_name) = extract_sig_fn_name(user_text, "&[i64]")
+    {
+        let mut p_ins = Vec::new();
+        let mut p_vec_outs = Vec::new();
+        let mut p_sc_outs = Vec::new();
+        for line in user_text.lines() {
+            let Some((lhs, rhs)) = line.trim().split_once("->") else { continue };
+            if lhs.contains("pub fn ") { continue; }
+            let lt = lhs.trim();
+            let inner = lt.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(lt);
+            let Some(rb) = inner.rfind(']') else { continue };
+            let xs_part = inner[..=rb].trim();
+            let Some(k_part) = inner[rb + 1..].trim().strip_prefix(',') else { continue };
+            let (Some(xs), Ok(k)) = (parse_slice_i64_str(xs_part), k_part.trim().parse::<i64>()) else {
+                continue;
+            };
+            let rt = rhs.trim();
+            if let Some(ov) = parse_slice_i64_str(rt)
+                .or_else(|| rt.strip_prefix("vec!").and_then(|s| parse_slice_i64_str(s)))
+            {
+                p_ins.push((xs, k));
+                p_vec_outs.push(ov);
+            } else if let Ok(v) = rt.parse::<i64>() {
+                p_ins.push((xs, k));
+                p_sc_outs.push(v);
+            }
+        }
+        if p_ins.len() >= 2 && p_vec_outs.len() == p_ins.len()
+            && let Some(res) = discover_param_seq_vec_fn(&fn_name, &p_ins, &p_vec_outs)
+        {
+            let block = format!(
+                "<aessence_presolved mode=\"discover_pipeline\" matched=\"{}/{}\">\n{}\n</aessence_presolved>",
+                res.matched,
+                res.total,
+                res.rust_fn.trim_end()
+            );
+            return Some(PresolvedAessence {
+                mode: "discover_pipeline",
+                answer: res.rust_fn,
+                block,
+            });
+        }
+        if p_ins.len() >= 2 && p_sc_outs.len() == p_ins.len()
+            && let Some(res) = discover_param_seq_scalar_fn(&fn_name, &p_ins, &p_sc_outs)
+        {
+            let block = format!(
+                "<aessence_presolved mode=\"discover_pipeline\" matched=\"{}/{}\">\n{}\n</aessence_presolved>",
+                res.matched,
+                res.total,
+                res.rust_fn.trim_end()
+            );
+            return Some(PresolvedAessence {
+                mode: "discover_pipeline",
+                answer: res.rust_fn,
+                block,
+            });
+        }
+    }
+
     None
 }
 
@@ -751,7 +879,7 @@ impl AessenceToolSuite {
                     "vars": { "type": "array", "items": { "type": "string" } },
                     "rows": { "type": "array" },
                     "fn_name": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["seq", "interval", "seq_vec", "interval_merge", "str", "str_parse_int", "state_transition"] },
+                    "kind": { "type": "string", "enum": ["seq", "interval", "seq_vec", "interval_merge", "seq_group", "param_seq_vec", "param_seq_scalar", "str", "str_parse_int", "state_transition"] },
                     "examples": { "type": "array" },
                     "symbol": { "type": "string" },
                     "target_symbol": { "type": "string" },
@@ -1203,8 +1331,120 @@ impl AessenceToolSuite {
                     "total": examples.len(),
                 }))
             }
+            "seq_group" => {
+                let mut inputs = Vec::with_capacity(examples.len());
+                let mut outputs = Vec::with_capacity(examples.len());
+                for ex in examples {
+                    let arr = ex.get("input").and_then(Value::as_array).ok_or("seq_group requires array 'input'")?;
+                    let mut xs = Vec::with_capacity(arr.len());
+                    for v in arr {
+                        xs.push(v.as_i64().ok_or("input elements must be integers")?);
+                    }
+                    let oarr = ex.get("output").and_then(Value::as_array).ok_or("seq_group requires [[val, count], ...] 'output'")?;
+                    let mut out = Vec::with_capacity(oarr.len());
+                    for pair in oarr {
+                        let p = pair.as_array().ok_or("output pairs must be 2-element arrays")?;
+                        if p.len() != 2 {
+                            return Err("output pairs must have length 2".into());
+                        }
+                        let val = p[0].as_i64().ok_or("pair value must be integer")?;
+                        let cnt = p[1].as_u64().ok_or("pair count must be non-negative integer")? as usize;
+                        out.push((val, cnt));
+                    }
+                    inputs.push(xs);
+                    outputs.push(out);
+                }
+                match discover_seq_group_fn(fn_name, &inputs, &outputs) {
+                    Some(res) => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "seq_group",
+                        "exact": res.exact,
+                        "rust_fn": res.rust_fn,
+                        "matched": res.matched,
+                        "total": res.total,
+                    })),
+                    None => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "seq_group",
+                        "exact": false,
+                        "rust_fn": Value::Null,
+                        "matched": 0,
+                        "total": examples.len(),
+                    })),
+                }
+            }
+            "param_seq_vec" => {
+                let mut inputs = Vec::with_capacity(examples.len());
+                let mut outputs = Vec::with_capacity(examples.len());
+                for ex in examples {
+                    let arr = ex.get("input").and_then(Value::as_array).ok_or("param_seq_vec requires array 'input'")?;
+                    let mut xs = Vec::with_capacity(arr.len());
+                    for v in arr {
+                        xs.push(v.as_i64().ok_or("input elements must be integers")?);
+                    }
+                    let k = ex.get("param").and_then(Value::as_i64).ok_or("param_seq_vec requires integer 'param'")?;
+                    let oarr = ex.get("output").and_then(Value::as_array).ok_or("param_seq_vec requires integer array 'output'")?;
+                    let mut out = Vec::with_capacity(oarr.len());
+                    for v in oarr {
+                        out.push(v.as_i64().ok_or("output elements must be integers")?);
+                    }
+                    inputs.push((xs, k));
+                    outputs.push(out);
+                }
+                match discover_param_seq_vec_fn(fn_name, &inputs, &outputs) {
+                    Some(res) => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "param_seq_vec",
+                        "exact": res.exact,
+                        "rust_fn": res.rust_fn,
+                        "matched": res.matched,
+                        "total": res.total,
+                    })),
+                    None => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "param_seq_vec",
+                        "exact": false,
+                        "rust_fn": Value::Null,
+                        "matched": 0,
+                        "total": examples.len(),
+                    })),
+                }
+            }
+            "param_seq_scalar" => {
+                let mut inputs = Vec::with_capacity(examples.len());
+                let mut outputs = Vec::with_capacity(examples.len());
+                for ex in examples {
+                    let arr = ex.get("input").and_then(Value::as_array).ok_or("param_seq_scalar requires array 'input'")?;
+                    let mut xs = Vec::with_capacity(arr.len());
+                    for v in arr {
+                        xs.push(v.as_i64().ok_or("input elements must be integers")?);
+                    }
+                    let k = ex.get("param").and_then(Value::as_i64).ok_or("param_seq_scalar requires integer 'param'")?;
+                    let out = ex.get("output").and_then(Value::as_i64).ok_or("param_seq_scalar requires integer 'output'")?;
+                    inputs.push((xs, k));
+                    outputs.push(out);
+                }
+                match discover_param_seq_scalar_fn(fn_name, &inputs, &outputs) {
+                    Some(res) => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "param_seq_scalar",
+                        "exact": res.exact,
+                        "rust_fn": res.rust_fn,
+                        "matched": res.matched,
+                        "total": res.total,
+                    })),
+                    None => Ok(json!({
+                        "mode": "discover_pipeline",
+                        "kind": "param_seq_scalar",
+                        "exact": false,
+                        "rust_fn": Value::Null,
+                        "matched": 0,
+                        "total": examples.len(),
+                    })),
+                }
+            }
             other => Err(format!(
-                "unknown discover_pipeline kind '{other}' (expected seq | interval | seq_vec | interval_merge | str | str_parse_int | state_transition)"
+                "unknown discover_pipeline kind '{other}' (expected seq | interval | seq_vec | interval_merge | seq_group | param_seq_vec | param_seq_scalar | str | str_parse_int | state_transition)"
             )),
         }
     }
@@ -1681,5 +1921,66 @@ mod tests {
             .await
             .unwrap();
         assert!(!out_vec.is_error && out_vec.content.contains("\"exact\":true"), "{}", out_vec.content);
+
+        let out_grp = suite
+            .execute(
+                TOOL_AESSENCE_REASON,
+                json!({
+                    "mode": "discover_pipeline",
+                    "fn_name": "rle",
+                    "kind": "seq_group",
+                    "examples": [
+                        { "input": [1, 1, 2, 3, 3], "output": [[1, 2], [2, 1], [3, 2]] },
+                        { "input": [], "output": [] }
+                    ]
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(!out_grp.is_error && out_grp.content.contains("\"exact\":true"), "{}", out_grp.content);
+
+        let out_pv = suite
+            .execute(
+                TOOL_AESSENCE_REASON,
+                json!({
+                    "mode": "discover_pipeline",
+                    "fn_name": "filter_ge",
+                    "kind": "param_seq_vec",
+                    "examples": [
+                        { "input": [1, 5, 2, 8], "param": 5, "output": [5, 8] },
+                        { "input": [0, 3], "param": 4, "output": [] }
+                    ]
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(!out_pv.is_error && out_pv.content.contains("\"exact\":true"), "{}", out_pv.content);
+
+        let out_ps = suite
+            .execute(
+                TOOL_AESSENCE_REASON,
+                json!({
+                    "mode": "discover_pipeline",
+                    "fn_name": "window_max_sum",
+                    "kind": "param_seq_scalar",
+                    "examples": [
+                        { "input": [1, 4, 2, 10, 2, 3], "param": 2, "output": 12 },
+                        { "input": [1, 2], "param": 5, "output": 0 }
+                    ]
+                }),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(!out_ps.is_error && out_ps.content.contains("\"exact\":true"), "{}", out_ps.content);
+
+        let rle_prompt = "Implement `pub fn rle_encode(xs: &[i64]) -> Vec<(i64, usize)>`:\n[1, 1, 2] -> [(1, 2), (2, 1)]\n[] -> []\n";
+        let pre_rle = try_presolve_turn_text(rle_prompt).expect("should presolve rle_encode");
+        assert_eq!(pre_rle.mode, "discover_pipeline");
+        let wmax_prompt = "Implement `pub fn window_max_sum(xs: &[i64], k: i64) -> i64`:\n([1, 4, 2, 10], 2) -> 12\n([1, 2], 5) -> 0\n";
+        let pre_w = try_presolve_turn_text(wmax_prompt).expect("should presolve window_max_sum");
+        assert_eq!(pre_w.mode, "discover_pipeline");
     }
 }

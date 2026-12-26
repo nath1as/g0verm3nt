@@ -12,15 +12,17 @@ use std::process::Command;
 
 use aessence::code_scope::{
     CodeModel, GuardMutation, extract_interval_io_witnesses, extract_interval_merge_io_witnesses,
-    extract_rust_model, extract_seq_io_witnesses, extract_seq_vec_io_witnesses,
-    extract_str_io_witnesses, extract_str_opt_int_io_witnesses, extract_test_io_witnesses,
-    generate_guard_mutations, localize_fault,
+    extract_param_seq_scalar_io_witnesses, extract_param_seq_vec_io_witnesses,
+    extract_rust_model, extract_seq_group_io_witnesses, extract_seq_io_witnesses,
+    extract_seq_vec_io_witnesses, extract_str_io_witnesses, extract_str_opt_int_io_witnesses,
+    extract_test_io_witnesses, generate_guard_mutations, localize_fault,
 };
 use aessence::promises::lambda::compose_synth::{
     discover_composed_seq_fn, discover_interval_span_fn,
 };
 use aessence::promises::lambda::seq_synth::{
-    discover_interval_merge_fn, discover_seq_filter_fn, discover_seq_fold_fn,
+    discover_interval_merge_fn, discover_param_seq_scalar_fn, discover_param_seq_vec_fn,
+    discover_seq_filter_fn, discover_seq_fold_fn, discover_seq_group_fn,
 };
 use aessence::promises::lambda::str_synth::{discover_str_parse_int_fn, discover_str_transform_fn};
 
@@ -275,6 +277,48 @@ fn post_verified_patch_motif(daemon_url: &str, pattern: &str, replacement: &str,
     let _ = stream.read(&mut drain);
 }
 
+fn post_action_feedback_to_conceptd(daemon_url: &str, fault_text: &str, action_name: &str) {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+    let Some(rest) = daemon_url.trim().strip_prefix("http://") else {
+        return;
+    };
+    let (host_port, _) = rest.split_once('/').unwrap_or((rest, ""));
+    let Ok(mut stream) = TcpStream::connect(host_port) else {
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
+    let body = serde_json::json!({
+        "fault_text": fault_text.trim(),
+        "action": action_name,
+        "taint": "local_repo",
+    })
+    .to_string();
+    let req = format!(
+        "POST /v1/aessence/action/feedback HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(req.as_bytes());
+    let mut drain = [0u8; 256];
+    let _ = stream.read(&mut drain);
+}
+
+fn strategy_to_action_name(strategy: &str) -> &'static str {
+    if strategy == "arith_synth_guard" || strategy.starts_with("tighten_lower") {
+        "tighten_lower_bound"
+    } else if strategy.starts_with("tighten_upper") {
+        "tighten_upper_bound"
+    } else if strategy.contains("flip") || strategy.contains("cmp") || strategy.contains("range") {
+        "flip_comparison"
+    } else if strategy.contains("pin") || strategy.contains("evict") {
+        "add_pin_or_guard"
+    } else {
+        "apply_motif"
+    }
+}
+
 fn query_concept_action(daemon_url: &str, fault_text: &str) -> Option<(String, bool)> {
     use std::io::{Read, Write};
     use std::net::TcpStream;
@@ -355,12 +399,18 @@ fn try_whole_fn_pipeline_repair(
     let str_opt_w = extract_str_opt_int_io_witnesses(model);
     let seq_vec_w = extract_seq_vec_io_witnesses(model);
     let iv_merge_w = extract_interval_merge_io_witnesses(model);
+    let seq_group_w = extract_seq_group_io_witnesses(model);
+    let param_scalar_w = extract_param_seq_scalar_io_witnesses(model);
+    let param_vec_w = extract_param_seq_vec_io_witnesses(model);
     if seq_w.is_empty()
         && iv_w.is_empty()
         && str_w.is_empty()
         && str_opt_w.is_empty()
         && seq_vec_w.is_empty()
         && iv_merge_w.is_empty()
+        && seq_group_w.is_empty()
+        && param_scalar_w.is_empty()
+        && param_vec_w.is_empty()
     {
         return None;
     }
@@ -385,7 +435,35 @@ fn try_whole_fn_pipeline_repair(
             .unwrap_or("");
         let short = func.symbol.rsplit("::").next().unwrap_or(&func.symbol);
 
-        let synth_code = if sig_line.contains("&[i64]") && sig_line.contains("-> i64") {
+        let synth_code = if sig_line.contains("&[i64]")
+            && (sig_line.contains(": i64)") || sig_line.contains(": usize)"))
+            && sig_line.contains("-> i64")
+        {
+            let ws: Vec<_> = param_scalar_w
+                .iter()
+                .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == short)
+                .collect();
+            if ws.len() >= 2 {
+                let ins: Vec<(Vec<i64>, i64)> =
+                    ws.iter().map(|w| (w.input.clone(), w.param)).collect();
+                let outs: Vec<i64> = ws.iter().map(|w| w.expected).collect();
+                let is_usize_param = sig_line.contains(": usize)");
+                discover_param_seq_scalar_fn(short, &ins, &outs).map(|r| {
+                    if is_usize_param {
+                        r.rust_fn
+                            .replace("(xs: &[i64], k: i64)", "(xs: &[i64], k: usize)")
+                            .replace("if k <= 0 || (k as usize) > xs.len()", "if k == 0 || k > xs.len()")
+                            .replace("xs.windows(k as usize)", "xs.windows(k)")
+                            .replace("x >= k", "x >= k as i64")
+                            .replace("x == k", "x == k as i64")
+                    } else {
+                        r.rust_fn
+                    }
+                })
+            } else {
+                None
+            }
+        } else if sig_line.contains("&[i64]") && sig_line.contains("-> i64") {
             let ws: Vec<_> = seq_w
                 .iter()
                 .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == short)
@@ -452,6 +530,35 @@ fn try_whole_fn_pipeline_repair(
             } else {
                 None
             }
+        } else if sig_line.contains("&[i64]")
+            && (sig_line.contains(", k: i64)") || sig_line.contains(": i64)") || sig_line.contains(": usize)"))
+            && sig_line.contains("-> Vec<i64>")
+        {
+            let ws: Vec<_> = param_vec_w
+                .iter()
+                .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == short)
+                .collect();
+            if ws.len() >= 2 {
+                let ins: Vec<(Vec<i64>, i64)> =
+                    ws.iter().map(|w| (w.input.clone(), w.param)).collect();
+                let outs: Vec<Vec<i64>> = ws.iter().map(|w| w.expected.clone()).collect();
+                let is_usize_param = sig_line.contains(": usize)");
+                discover_param_seq_vec_fn(short, &ins, &outs).map(|r| {
+                    if is_usize_param {
+                        r.rust_fn
+                            .replace("(xs: &[i64], k: i64)", "(xs: &[i64], k: usize)")
+                            .replace("k.max(0) as usize", "k")
+                            .replace("x >= k", "x >= k as i64")
+                            .replace("x > k", "x > k as i64")
+                            .replace("x <= k", "x <= k as i64")
+                            .replace("x < k", "x < k as i64")
+                    } else {
+                        r.rust_fn
+                    }
+                })
+            } else {
+                None
+            }
         } else if sig_line.contains("&[i64]") && sig_line.contains("-> Vec<i64>") {
             let ws: Vec<_> = seq_vec_w
                 .iter()
@@ -486,6 +593,18 @@ fn try_whole_fn_pipeline_repair(
                         r.rust_fn
                     }
                 })
+            } else {
+                None
+            }
+        } else if sig_line.contains("&[i64]") && sig_line.contains("-> Vec<(i64, usize)>") {
+            let ws: Vec<_> = seq_group_w
+                .iter()
+                .filter(|w| w.fn_name.rsplit("::").next().unwrap_or(&w.fn_name) == short)
+                .collect();
+            if ws.len() >= 2 {
+                let ins: Vec<Vec<i64>> = ws.iter().map(|w| w.input.clone()).collect();
+                let outs: Vec<Vec<(i64, usize)>> = ws.iter().map(|w| w.expected.clone()).collect();
+                discover_seq_group_fn(short, &ins, &outs).map(|r| r.rust_fn)
             } else {
                 None
             }
@@ -682,6 +801,12 @@ pub fn try_symbolic_rust_repair_with_action(
         if ok {
             if let Some(url) = concept_daemon_url {
                 post_verified_patch_motif(url, &m.original, &m.replacement, &m.file);
+                let fault_txt = loc.format_compact_slice(4);
+                post_action_feedback_to_conceptd(
+                    url,
+                    &fault_txt,
+                    strategy_to_action_name(m.strategy),
+                );
             }
             let summary = format!(
                 "Repaired {}:{} via `{}` ({attempts} symbolic trial(s), verified by `{}`, 0 LLM tokens).",
@@ -1012,10 +1137,12 @@ fn test_keep_pos() {
         let addr = listener.local_addr().unwrap();
         let seen_post = Arc::new(Mutex::new(false));
         let seen_flag = Arc::clone(&seen_post);
+        let seen_fb = Arc::new(Mutex::new(false));
+        let seen_fb_flag = Arc::clone(&seen_fb);
         let srv = std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut handled = 0usize;
-            while handled < 3 && Instant::now() < deadline {
+            while handled < 4 && Instant::now() < deadline {
                 let mut st = match listener.accept() {
                     Ok((s, _)) => s,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1029,7 +1156,12 @@ fn test_keep_pos() {
                 let mut buf = [0u8; 4096];
                 let n = st.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let body = if req.starts_with("POST /v1/aessence/action ") {
+                let body = if req.starts_with("POST /v1/aessence/action/feedback ") {
+                    if req.contains("\"taint\":\"local_repo\"") && req.contains("\"action\":") {
+                        *seen_fb_flag.lock().unwrap() = true;
+                    }
+                    r#"{"recorded":true}"#
+                } else if req.starts_with("POST /v1/aessence/action ") {
                     r#"{"action":"tighten_lower_bound","confidence":0.95,"escalate":false}"#
                 } else if req.starts_with("GET /v1/aessence/motifs ") {
                     r#"{"count":0,"motifs":[]}"#
@@ -1064,6 +1196,56 @@ fn test_keep_pos() {
         assert!(receipt.summary.contains("0 LLM tokens"));
         srv.join().unwrap();
         assert!(*seen_post.lock().unwrap(), "expected POST /v1/aessence/motifs with local_repo taint");
+        assert!(*seen_fb.lock().unwrap(), "expected POST /v1/aessence/action/feedback with local_repo taint");
+    }
+
+    #[test]
+    fn repairs_rle_encode_and_param_seq_whole_bodies_at_zero_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            r#"pub fn rle_encode(xs: &[i64]) -> Vec<(i64, usize)> {
+    let _ = xs;
+    Vec::new()
+}
+
+pub fn filter_ge(xs: &[i64], k: i64) -> Vec<i64> {
+    let _ = (xs, k);
+    Vec::new()
+}
+
+pub fn window_max_sum(xs: &[i64], k: usize) -> i64 {
+    let _ = (xs, k);
+    0
+}
+
+#[test]
+fn t_rle() {
+    assert_eq!(rle_encode(&[1, 1, 2, 3, 3, 3]), vec![(1, 2), (2, 1), (3, 3)]);
+    assert_eq!(rle_encode(&[]), Vec::new());
+}
+
+#[test]
+fn t_fge() {
+    assert_eq!(filter_ge(&[1, 5, 2, 8], 5), vec![5, 8]);
+    assert_eq!(filter_ge(&[0, 3], 4), Vec::new());
+}
+
+#[test]
+fn t_wmax() {
+    assert_eq!(window_max_sum(&[1, 4, 2, 10, 2, 3], 2), 12);
+    assert_eq!(window_max_sum(&[1, 2], 5), 0);
+}
+"#,
+        )
+        .unwrap();
+        let receipt = try_symbolic_rust_repair(dir.path(), "Fix failing t_rle t_fge t_wmax")
+            .expect("should repair rle_encode, filter_ge, and window_max_sum");
+        assert!(receipt.summary.contains("0 LLM tokens"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("rle_encode"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("filter_ge"), "{}", receipt.summary);
+        assert!(receipt.summary.contains("window_max_sum"), "{}", receipt.summary);
     }
 
     #[test]

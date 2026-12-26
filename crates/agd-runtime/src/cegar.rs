@@ -681,6 +681,178 @@ pub fn extract_compiler_repair_candidates(
                 }
             }
         }
+
+        // 7. E0507 / E0505 cannot move out of borrowed/shared context -> `.clone()`
+        if matches!(code.as_str(), "E0507" | "E0505")
+            && let Some(spans) = msg.get("spans").and_then(|s| s.as_array())
+        {
+            for sp in spans {
+                if !sp.get("is_primary").and_then(|b| b.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let (Some(file_raw), Some(bs), Some(be)) = (
+                    sp.get("file_name").and_then(|f| f.as_str()),
+                    sp.get("byte_start").and_then(|x| x.as_u64()),
+                    sp.get("byte_end").and_then(|x| x.as_u64()),
+                ) else {
+                    continue;
+                };
+                let Some(file) = normalize_rel_file(file_raw) else {
+                    continue;
+                };
+                let Ok(src_str) = std::fs::read_to_string(workspace_root.join(&file)) else {
+                    continue;
+                };
+                let Some(expr) = src_str.get(bs as usize..be as usize) else {
+                    continue;
+                };
+                let trimmed = expr.trim();
+                if trimmed.is_empty() || trimmed.ends_with(".clone()") {
+                    continue;
+                }
+                let rep = if let Some(inner) = trimmed.strip_prefix('*') {
+                    format!("{}.clone()", inner.trim())
+                } else {
+                    format!("{trimmed}.clone()")
+                };
+                push(CompileRepairCandidate {
+                    file,
+                    byte_start: bs as usize,
+                    byte_end: be as usize,
+                    replacement: rep,
+                    code: code.clone(),
+                    strategy: "e0507_clone",
+                    extra_edits: Vec::new(),
+                });
+            }
+        }
+
+        // 8. E0599 common method aliases + missing std trait imports
+        if code == "E0599"
+            && let Some(spans) = msg.get("spans").and_then(|s| s.as_array())
+        {
+            let rendered = msg.get("rendered").and_then(|r| r.as_str()).unwrap_or("");
+            for sp in spans {
+                if !sp.get("is_primary").and_then(|b| b.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let (Some(file_raw), Some(bs), Some(be)) = (
+                    sp.get("file_name").and_then(|f| f.as_str()),
+                    sp.get("byte_start").and_then(|x| x.as_u64()),
+                    sp.get("byte_end").and_then(|x| x.as_u64()),
+                ) else {
+                    continue;
+                };
+                let Some(file) = normalize_rel_file(file_raw) else {
+                    continue;
+                };
+                let Ok(src_str) = std::fs::read_to_string(workspace_root.join(&file)) else {
+                    continue;
+                };
+                if let Some(mname) = src_str.get(bs as usize..be as usize) {
+                    let alias = match mname.trim() {
+                        "length" => Some("len"),
+                        "size" => Some("len"),
+                        "push_back" => Some("push"),
+                        "append_str" => Some("push_str"),
+                        _ => None,
+                    };
+                    if let Some(rep) = alias {
+                        push(CompileRepairCandidate {
+                            file: file.clone(),
+                            byte_start: bs as usize,
+                            byte_end: be as usize,
+                            replacement: rep.to_string(),
+                            code: code.clone(),
+                            strategy: "e0599_method_alias",
+                            extra_edits: Vec::new(),
+                        });
+                    }
+                }
+                for trait_path in [
+                    "std::io::Write",
+                    "std::fmt::Write",
+                    "std::io::Read",
+                    "std::str::FromStr",
+                ] {
+                    if (msg_text.contains(trait_path) || rendered.contains(trait_path))
+                        && !src_str.contains(trait_path)
+                    {
+                        push(CompileRepairCandidate {
+                            file: file.clone(),
+                            byte_start: 0,
+                            byte_end: 0,
+                            replacement: format!("use {trait_path};\n"),
+                            code: code.clone(),
+                            strategy: "e0599_trait_import",
+                            extra_edits: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 9. E0277 Option/Result `?` mismatch -> `.ok()?` or `.ok_or("missing")?`
+        if code == "E0277"
+            && (msg_text.contains("the `?` operator can only be used")
+                || msg_text.contains("cannot use the `?` operator")
+                || msg_text.contains("FromResidual"))
+            && let Some(spans) = msg.get("spans").and_then(|s| s.as_array())
+        {
+            let rendered = msg.get("rendered").and_then(|r| r.as_str()).unwrap_or("");
+            for sp in spans {
+                if !sp.get("is_primary").and_then(|b| b.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let (Some(file_raw), Some(bs), Some(be)) = (
+                    sp.get("file_name").and_then(|f| f.as_str()),
+                    sp.get("byte_start").and_then(|x| x.as_u64()),
+                    sp.get("byte_end").and_then(|x| x.as_u64()),
+                ) else {
+                    continue;
+                };
+                let Some(file) = normalize_rel_file(file_raw) else {
+                    continue;
+                };
+                let Ok(src_str) = std::fs::read_to_string(workspace_root.join(&file)) else {
+                    continue;
+                };
+                let (bs_u, mut be_u) = (bs as usize, be as usize);
+                if src_str.get(bs_u..be_u).is_some_and(|s| !s.ends_with('?'))
+                    && src_str.as_bytes().get(be_u) == Some(&b'?')
+                {
+                    be_u += 1;
+                }
+                let Some(expr) = src_str.get(bs_u..be_u) else {
+                    continue;
+                };
+                let Some(inner) = expr.strip_suffix('?') else {
+                    continue;
+                };
+                if msg_text.contains("Option") || rendered.contains("Option") {
+                    push(CompileRepairCandidate {
+                        file: file.clone(),
+                        byte_start: bs_u,
+                        byte_end: be_u,
+                        replacement: format!("{inner}.ok()?"),
+                        code: code.clone(),
+                        strategy: "e0277_try_ok",
+                        extra_edits: Vec::new(),
+                    });
+                }
+                if msg_text.contains("Result") || rendered.contains("Result") {
+                    push(CompileRepairCandidate {
+                        file,
+                        byte_start: bs_u,
+                        byte_end: be_u,
+                        replacement: format!("{inner}.ok_or(\"missing\")?"),
+                        code: code.clone(),
+                        strategy: "e0277_try_ok_or",
+                        extra_edits: Vec::new(),
+                    });
+                }
+            }
+        }
     }
     out
 }
@@ -1045,6 +1217,38 @@ fn t_point_eq() {
         .unwrap();
         let msg = try_symbolic_compile_repair(d.path())
             .expect("should fix E0433 BTreeMap import, E0277/E0369 derive, and E0596 let mut");
+        assert!(msg.contains("0 LLM tokens"), "{msg}");
+        assert!(run_check_json(d.path()).unwrap().0);
+    }
+
+    #[test]
+    fn symbolic_compile_repair_fixes_e0507_e0599_and_option_result_try() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("src")).unwrap();
+        std::fs::write(
+            d.path().join("src/lib.rs"),
+            r#"pub fn take_name(v: &Vec<String>) -> String {
+    v[0]
+}
+
+pub fn vec_len(xs: &[i64]) -> usize {
+    xs.length()
+}
+
+pub fn parse_opt(s: &str) -> Option<i64> {
+    let x: i64 = s.parse()?;
+    Some(x)
+}
+
+pub fn first_res(xs: &[i64]) -> Result<i64, &'static str> {
+    let x = xs.first()?;
+    Ok(*x)
+}
+"#,
+        )
+        .unwrap();
+        let msg = try_symbolic_compile_repair(d.path())
+            .expect("should fix E0507 clone, E0599 alias, Option ?, and Result ?");
         assert!(msg.contains("0 LLM tokens"), "{msg}");
         assert!(run_check_json(d.path()).unwrap().0);
     }
