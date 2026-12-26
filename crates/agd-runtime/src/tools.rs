@@ -2818,8 +2818,86 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             if !seen.insert((relpath.clone(), start)) {
                 continue;
             }
-            let rendered = render_line_slice(&lines, start, end, true);
+            let rendered = self.render_slice(&lines, start, end, true);
             let chunk = format!("[frame: {relpath}:{start}..={end}]\n{rendered}");
+            if total_bytes + chunk.len() > max_total_bytes {
+                break;
+            }
+            total_bytes += chunk.len();
+            blocks.push(chunk);
+            let mtime_ns = mtime_to_u64(file.mtime_ns);
+            let fp = FileFingerprint::from_bytes(&file.bytes, mtime_ns);
+            let mut tracker = self.diff_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            if tracker.baseline_fingerprint(&relpath).is_none() {
+                tracker.record_baseline(relpath, fp, Some(content));
+            }
+        }
+
+        // 1b. Extract qualified `Type::method` references first so only the single enclosing
+        // method is sent instead of the entire `impl` block.
+        let root_str = host.root.to_string_lossy().into_owned();
+        let mut seen_methods = BTreeSet::new();
+        for tok in user_text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != ':') {
+            if blocks.len() >= 3 || total_bytes >= max_total_bytes {
+                break;
+            }
+            let Some((ty, method)) = tok.split_once("::") else {
+                continue;
+            };
+            let ty = ty.trim();
+            let method = method.trim();
+            if ty.len() < 3 || method.len() < 2 || method.contains("::") {
+                continue;
+            }
+            if !seen_methods.insert((ty.to_string(), method.to_string())) {
+                continue;
+            }
+            let Ok(out) = self.effector.search(&root_str, ty, 8).await else {
+                continue;
+            };
+            let Some(hit) = out.matches.iter().find(|m| {
+                let p = m.path.replace('\\', "/");
+                !is_sensitive_path_str(&p) && m.line.contains("impl ") && m.line.contains(ty)
+            }).or_else(|| {
+                out.matches.iter().find(|m| {
+                    let p = m.path.replace('\\', "/");
+                    !is_sensitive_path_str(&p) && is_symbol_definition_line(&m.line, ty)
+                })
+            }) else {
+                continue;
+            };
+            let rel_candidate = hit.path.replace('\\', "/");
+            let Ok(resolved) = self.resolve_and_guard_path(&host, &rel_candidate).await else {
+                continue;
+            };
+            let resolved_str = resolved.to_string_lossy().into_owned();
+            let verdict = policy.evaluate(&PolicyRequest {
+                principal: principal.clone(),
+                tool: TOOL_FS_READ.to_string(),
+                category: ActionCategory::Read,
+                target: resolved_str.clone(),
+                taint,
+            });
+            if !matches!(verdict, PolicyVerdict::Allow) {
+                continue;
+            }
+            let Ok(file) = self.effector.fs_read(&resolved_str).await else {
+                continue;
+            };
+            let Ok(content) = String::from_utf8(file.bytes.clone()) else {
+                continue;
+            };
+            let lines: Vec<&str> = content.lines().collect();
+            let Some((start, raw_end)) = find_symbol_line_range(&lines, method) else {
+                continue;
+            };
+            let end = raw_end.min(start + 35).min(lines.len());
+            let relpath = self.relpath_for(&host, &resolved).await;
+            if !seen.insert((relpath.clone(), start)) {
+                continue;
+            }
+            let rendered = self.render_slice(&lines, start, end, true);
+            let chunk = format!("[method: {ty}::{method} @ {relpath}:{start}..={end}]\n{rendered}");
             if total_bytes + chunk.len() > max_total_bytes {
                 break;
             }
@@ -2853,7 +2931,6 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 syms.push(raw.to_string());
             }
         }
-        let root_str = host.root.to_string_lossy().into_owned();
         for sym in syms {
             if blocks.len() >= 3 || total_bytes >= max_total_bytes {
                 break;
@@ -2900,7 +2977,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             if !seen.insert((relpath.clone(), start)) {
                 continue;
             }
-            let rendered = render_line_slice(&lines, start, end, true);
+            let rendered = self.render_slice(&lines, start, end, true);
             let chunk = format!("[symbol: {sym} @ {relpath}:{start}..={end}]\n{rendered}");
             if total_bytes + chunk.len() > max_total_bytes {
                 break;
@@ -7554,5 +7631,35 @@ mod effector_tests {
             std::fs::read_to_string(ws.join("src/b.rs")).unwrap(),
             "pub fn b() -> u32 { 20 }\n"
         );
+    }
+
+    #[tokio::test]
+    async fn prehydrate_qualified_type_method_extracts_only_target_method() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(
+            ws.join("src/cache.rs"),
+            "pub struct LruPinCache { cap: usize }\nimpl LruPinCache {\n    pub fn new(cap: usize) -> Self { Self { cap } }\n    pub fn insert(&mut self, k: &str) {\n        let _ = k;\n    }\n    pub fn len(&self) -> usize { self.cap }\n}\n",
+        )
+        .unwrap();
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = Arc::new(
+            BuiltInToolSuite::new(ws, backend).with_elision(ElisionConfig::local_compact()),
+        );
+        let pre = suite
+            .prehydrate_symbols_and_frames(
+                "Fix bug in LruPinCache::insert",
+                &PolicyConfig::default_personal(),
+                &Principal::Continuum,
+                TaintLevel::LocalRepo,
+                4_096,
+            )
+            .await
+            .expect("should prehydrate LruPinCache::insert");
+        assert!(pre.contains("[method: LruPinCache::insert @ src/cache.rs:"), "{pre}");
+        assert!(pre.contains("pub fn insert"), "{pre}");
+        assert!(!pre.contains("pub fn new"), "must skip sibling method new: {pre}");
+        assert!(!pre.contains("pub fn len"), "must skip sibling method len: {pre}");
     }
 }

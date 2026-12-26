@@ -5,7 +5,7 @@
 //! `aeXistence`'s `Present::why_not_open` automatically invalidates any lesson the moment
 //! an underlying source file changes on disk.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -321,6 +321,109 @@ fn extract_error_signature(content: &str) -> String {
     truncate_chars(sig_line, 140)
 }
 
+fn parse_hashline_line(line: &str) -> Option<(usize, String)> {
+    // Supports both `14:4528 | code` (4-hex) and `14:45|code` (2-hex compact).
+    let (lhs, rhs) = line.split_once('|')?;
+    let (num_s, hash_s) = lhs.trim().split_once(':')?;
+    let line_no: usize = num_s.trim().parse().ok()?;
+    let h = hash_s.trim();
+    if line_no == 0 || h.is_empty() || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let code = rhs.strip_prefix(' ').unwrap_or(rhs).to_string();
+    Some((line_no, code))
+}
+
+fn parse_single_line_span(span: &str) -> Option<usize> {
+    let trimmed = span.trim();
+    if trimmed.contains("..") {
+        return None;
+    }
+    let (num_s, _) = trimmed.split_once(':')?;
+    let n: usize = num_s.trim().strip_prefix('L').unwrap_or(num_s.trim()).parse().ok()?;
+    (n > 0).then_some(n)
+}
+
+fn extract_patch_recipe_from_exchange(exchange: &StreamExchange) -> Option<PatchRecipe> {
+    let mut read_lines: HashMap<(String, usize), String> = HashMap::new();
+    let mut call_map: HashMap<String, (String, serde_json::Value)> = HashMap::new();
+    let mut last_verify_cmd: Option<String> = None;
+    let mut last_edit: Option<(String, String, String, Option<String>)> = None;
+
+    for step in &exchange.steps {
+        for block in &step.blocks {
+            if let ContentBlock::ToolUse(call) = block {
+                call_map.insert(call.id.clone(), (call.name.clone(), call.arguments.clone()));
+            }
+        }
+        for res in &step.tool_results {
+            let Some((tool_name, args)) = call_map.get(&res.tool_call_id) else {
+                continue;
+            };
+            if res.is_error {
+                continue;
+            }
+            match tool_name.as_str() {
+                "fs_read" => {
+                    if let Some(p) = args.get("path").and_then(serde_json::Value::as_str) {
+                        for line in res.content.lines() {
+                            if let Some((ln, code)) = parse_hashline_line(line) {
+                                read_lines.insert((p.to_string(), ln), code);
+                            }
+                        }
+                    }
+                }
+                "bash" => {
+                    if let Some(cmd) = args.get("command").and_then(serde_json::Value::as_str) {
+                        let lc = cmd.to_ascii_lowercase();
+                        if lc.contains("test") || lc.contains("check") || lc.contains("rustc") || lc.contains("grep") {
+                            last_verify_cmd = Some(cmd.trim().to_string());
+                        }
+                    }
+                }
+                "fs_edit_hashline" => {
+                    let inline_v = args
+                        .get("verify_cmd")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .filter(|_| !res.content.contains("[verify_cmd exit=") || res.content.contains("[verify_cmd exit=0]"))
+                        .map(|s| s.trim().to_string());
+                    if let Some(v) = &inline_v {
+                        last_verify_cmd = Some(v.clone());
+                    }
+                    if let (Some(p), Some(edits)) = (
+                        args.get("path").and_then(serde_json::Value::as_str),
+                        args.get("edits").and_then(serde_json::Value::as_array),
+                    ) && edits.len() == 1
+                        && let Some(span) = edits[0].get("span").and_then(serde_json::Value::as_str)
+                        && let Some(line_no) = parse_single_line_span(span)
+                        && let Some(new_line) = edits[0].get("new").and_then(serde_json::Value::as_str)
+                        && let Some(old_line) = read_lines.get(&(p.to_string(), line_no))
+                        && !old_line.trim().is_empty()
+                        && old_line != new_line
+                    {
+                        last_edit = Some((
+                            p.to_string(),
+                            old_line.clone(),
+                            new_line.to_string(),
+                            inline_v,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let (path, find, replace, inline_v) = last_edit?;
+    Some(PatchRecipe {
+        path,
+        find,
+        replace,
+        verify_cmd: inline_v.or(last_verify_cmd),
+    })
+}
+
 /// Automatically harvest a drift-checked `aeXistence` derived lesson and a taint-quarantined
 /// `verified_train.jsonl` row from a completed local interactive exchange that either recovered
 /// from a tool error or passed a verification command.
@@ -397,7 +500,7 @@ pub fn harvest_recovered_turn(
         fix_recipe: fix_summary.clone(),
         paths: paths.clone(),
         created_ms: exchange.timestamp_ms,
-        recipe: None,
+        recipe: extract_patch_recipe_from_exchange(exchange),
     };
     record_verified_lesson(backend, shard, &lesson)?;
 
@@ -734,6 +837,93 @@ mod tests {
         let rep = try_speculative_lesson_replay(&backend, &ShardId::Continuum, dir.path(), "fix limit off-by-one")
             .expect("good recipe should apply");
         assert_eq!(rep.lesson_id, "good-recipe");
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "pub fn ok(n: usize) -> bool { n == 0 }\n"
+        );
+    }
+
+    #[test]
+    fn harvest_recovered_turn_extracts_executable_patch_recipe() {
+        use agd_core::schema::{AssistantStep, ModelId, ProviderId, ToolCall, ToolResult};
+
+        let dir = tempfile::tempdir().unwrap();
+        let train_path = dir.path().join("verified_train.jsonl");
+        let src_dir = dir.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let target = src_dir.join("lib.rs");
+        fs::write(&target, "pub fn ok(n: usize) -> bool { n <= 1 }\n").unwrap();
+
+        let mut backend = DriftMockBackend {
+            inner: InMemoryBackend::new(),
+            stale_keys: Vec::new(),
+        };
+        let model = ModelId::new(ProviderId::Local, "qwen4");
+        let ex = StreamExchange {
+            node: None,
+            seq: 11,
+            source: InputSource::InteractiveUser,
+            user_text: "fix ok limit check in src/lib.rs".into(),
+            pre_turn_context: None,
+            images: vec![],
+            taint: TaintLevel::LocalRepo,
+            steps: vec![
+                AssistantStep {
+                    model: model.clone(),
+                    blocks: vec![ContentBlock::ToolUse(ToolCall {
+                        id: "r1".into(),
+                        name: "fs_read".into(),
+                        arguments: serde_json::json!({ "path": "src/lib.rs" }),
+                        malformed: None,
+                        repaired: false,
+                    })],
+                    tool_results: vec![ToolResult {
+                        tool_call_id: "r1".into(),
+                        content: "1:ab|pub fn ok(n: usize) -> bool { n <= 1 }".into(),
+                        is_error: false,
+                        taint: TaintLevel::LocalRepo,
+                    }],
+                    post_tool_notices: vec![],
+                },
+                AssistantStep {
+                    model,
+                    blocks: vec![ContentBlock::ToolUse(ToolCall {
+                        id: "e1".into(),
+                        name: "fs_edit_hashline".into(),
+                        arguments: serde_json::json!({
+                            "path": "src/lib.rs",
+                            "edits": [{ "span": "1:ab", "new": "pub fn ok(n: usize) -> bool { n == 0 }" }],
+                            "verify_cmd": "grep -q 'n == 0' src/lib.rs"
+                        }),
+                        malformed: None,
+                        repaired: false,
+                    })],
+                    tool_results: vec![ToolResult {
+                        tool_call_id: "e1".into(),
+                        content: "applied 1 hashline edit(s) to src/lib.rs\n[verify_cmd exit=0]\ntest result: ok. 1 passed".into(),
+                        is_error: false,
+                        taint: TaintLevel::LocalRepo,
+                    }],
+                    post_tool_notices: vec![],
+                },
+            ],
+            outcome: TurnOutcome::Completed,
+            timestamp_ms: 1234,
+        };
+
+        assert!(harvest_recovered_turn(&mut backend, &ShardId::Continuum, &train_path, &ex).unwrap());
+        let lessons = retrieve_fresh_lessons(&backend, &ShardId::Continuum, "fix ok limit check in src/lib.rs", 1).unwrap();
+        assert_eq!(lessons.len(), 1);
+        assert!(lessons[0].recipe.is_some(), "expected auto-extracted PatchRecipe");
+
+        let rep = try_speculative_lesson_replay(
+            &backend,
+            &ShardId::Continuum,
+            dir.path(),
+            "fix ok limit check in src/lib.rs",
+        )
+        .expect("auto-extracted recipe should replay cleanly");
+        assert_eq!(rep.path, "src/lib.rs");
         assert_eq!(
             fs::read_to_string(&target).unwrap(),
             "pub fn ok(n: usize) -> bool { n == 0 }\n"

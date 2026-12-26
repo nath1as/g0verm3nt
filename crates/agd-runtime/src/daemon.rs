@@ -3808,10 +3808,20 @@ async fn execute_queued_turn(
         pre_turn_parts.push(hint);
     }
     let has_presolved = presolved_aessence.is_some();
+    let presolved_direct_reply = presolved_aessence.as_ref().and_then(|pre| {
+        let lower = turn.user_text.to_ascii_lowercase();
+        let asks_file_edit = lower.contains("write")
+            || lower.contains("edit")
+            || lower.contains("patch")
+            || lower.contains("src/")
+            || lower.contains(".rs");
+        (pre.mode == "eval_ssa" && !asks_file_edit).then(|| pre.answer.clone())
+    });
     if let Some(pre) = presolved_aessence {
         pre_turn_parts.push(pre.block);
     }
     let has_fresh_fact = fresh_fact_answer.is_some();
+    let fresh_fact_direct_reply = fresh_fact_answer.clone();
     if let Some(fact) = fresh_fact_answer {
         pre_turn_parts.push(fact);
     }
@@ -3835,6 +3845,7 @@ async fn execute_queued_turn(
         None
     };
     let has_speculative_replay = speculative_replay.is_some();
+    let speculative_direct_reply = speculative_replay.as_ref().map(|r| r.summary.clone());
     if let Some(rep) = speculative_replay {
         pre_turn_parts.push(format!(
             "<aessence_speculative_replay status=\"verified_exit_0\" lesson=\"{}\" path=\"{}\" verify_cmd=\"{}\">\n{}\n</aessence_speculative_replay>\nConfirm this verified change in one short line; do not re-edit.",
@@ -3957,6 +3968,52 @@ async fn execute_queued_turn(
     let mut final_outcome = TurnOutcome::Completed;
     let mut final_reply_for_post_yield: Option<String> = None;
 
+    let zero_llm_reply = speculative_direct_reply
+        .or(presolved_direct_reply)
+        .or(fresh_fact_direct_reply);
+    if let Some(reply) = zero_llm_reply {
+        let seq = res
+            .backend
+            .list_prefix_rev(&ShardId::Continuum, "stream/", 1)
+            .ok()
+            .and_then(|v| v.first().and_then(|f| keys::parse_stream(&f.key)))
+            .unwrap_or(0)
+            .saturating_add(1);
+        res.live_stream.record_event(
+            &res.ipc_state.events,
+            TurnEventKind::TurnStarted { exchange_seq: seq },
+        );
+        res.live_stream.record_event(
+            &res.ipc_state.events,
+            TurnEventKind::TextDelta { text: reply.clone() },
+        );
+        let symbolic_ex = StreamExchange {
+            node: Some(input.node.clone()),
+            seq,
+            source: original_source.clone(),
+            user_text: original_user_text.clone(),
+            pre_turn_context: None,
+            images: Vec::new(),
+            taint: effective_taint,
+            steps: vec![agd_core::schema::AssistantStep {
+                model: ModelId::new(ProviderId::Local, "aessence-symbolic"),
+                blocks: vec![ContentBlock::Text { text: reply.clone() }],
+                tool_results: Vec::new(),
+                post_tool_notices: Vec::new(),
+            }],
+            outcome: TurnOutcome::Completed,
+            timestamp_ms: prompt_event.timestamp_ms,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&symbolic_ex) {
+            let _ = res.backend.put_in_place(
+                &ShardId::Continuum,
+                &keys::stream(seq),
+                Prop::Json,
+                &bytes,
+            );
+        }
+        final_reply_for_post_yield = Some(reply);
+    } else {
     loop {
         let expected_seq = res
             .backend
@@ -4247,6 +4304,7 @@ async fn execute_queued_turn(
 
         final_reply_for_post_yield = Some(last_report.final_text.clone());
         break;
+    }
     }
 
     if matches!(final_outcome, TurnOutcome::Completed)
@@ -7481,7 +7539,7 @@ mod tests {
             pre_turn_context: None,
             images: vec![],
             taint: TaintLevel::TrustedUser,
-            steps: vec![AssistantStep {
+            steps: vec![agd_core::schema::AssistantStep {
                 model,
                 blocks: vec![
                     ContentBlock::ToolUse(ToolCall {

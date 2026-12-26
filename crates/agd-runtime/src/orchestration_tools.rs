@@ -1254,6 +1254,29 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
                     passed = true;
                     break;
                 }
+                if attempt == 1 && child_ws.join("Cargo.toml").exists() {
+                    let ws_clone = child_ws.clone();
+                    let fixed = tokio::task::spawn_blocking(move || {
+                        crate::cegar::try_apply_rustc_machine_applicable_fixes(&ws_clone)
+                    })
+                    .await
+                    .unwrap_or(0);
+                    if fixed > 0
+                        && let Ok(Ok(recheck)) = tokio::time::timeout(
+                            std::time::Duration::from_secs(120),
+                            tokio::process::Command::new("sh")
+                                .arg("-c")
+                                .arg(cmd)
+                                .current_dir(&child_ws)
+                                .output(),
+                        )
+                        .await
+                        && recheck.status.success()
+                    {
+                        passed = true;
+                        break;
+                    }
+                }
                 let (compact, fp) = crate::cegar::compact_compiler_diagnostic(&raw_out, cfg.max_diag_bytes);
                 let repeated = cfg.branch_on_repeat_error && last_fp.as_deref() == Some(fp.as_str());
                 last_fp = Some(fp);

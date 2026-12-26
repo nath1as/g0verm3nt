@@ -85,6 +85,9 @@ pub struct GenerateOptions {
     /// Optional OpenAI-compatible `tool_choice` override (`"auto"`, `"required"`, `"none"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<String>,
+    /// Optional `llama.cpp` GBNF grammar string for zero-schema logit-constrained output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grammar: Option<String>,
     /// Timeout in milliseconds for the HTTP call.
     pub timeout_ms: u64,
 }
@@ -99,6 +102,7 @@ impl Default for GenerateOptions {
             prompt_cache_key: None,
             local_slot_id: None,
             tool_choice: None,
+            grammar: None,
             timeout_ms: 120_000,
         }
     }

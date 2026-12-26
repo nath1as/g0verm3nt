@@ -133,6 +133,129 @@ pub fn build_cegar_retry_prompt_with_prev(
     )
 }
 
+fn collect_machine_applicable_spans(
+    val: &serde_json::Value,
+    out: &mut Vec<(String, usize, usize, String)>,
+) {
+    if let Some(spans) = val.get("spans").and_then(serde_json::Value::as_array) {
+        for s in spans {
+            let app = s.get("suggestion_applicability").and_then(serde_json::Value::as_str);
+            if app != Some("MachineApplicable") {
+                continue;
+            }
+            let Some(file_name) = s.get("file_name").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if file_name.is_empty()
+                || file_name.starts_with('/')
+                || file_name.contains("..")
+                || file_name.contains(".env")
+                || file_name.contains(".ssh")
+            {
+                continue;
+            }
+            let Some(replacement) = s.get("suggested_replacement").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let (Some(byte_start), Some(byte_end)) = (
+                s.get("byte_start").and_then(serde_json::Value::as_u64).and_then(|n| usize::try_from(n).ok()),
+                s.get("byte_end").and_then(serde_json::Value::as_u64).and_then(|n| usize::try_from(n).ok()),
+            ) else {
+                continue;
+            };
+            if byte_start <= byte_end {
+                out.push((file_name.to_string(), byte_start, byte_end, replacement.to_string()));
+            }
+        }
+    }
+    if let Some(children) = val.get("children").and_then(serde_json::Value::as_array) {
+        for child in children {
+            collect_machine_applicable_spans(child, out);
+        }
+    }
+}
+
+/// Apply non-overlapping `MachineApplicable` suggestions from `cargo --message-format=json`
+/// output directly to workspace files with zero LLM tokens. Returns count of applied edits.
+pub fn apply_machine_applicable_json_spans(
+    workspace_root: &std::path::Path,
+    cargo_json_stdout: &str,
+) -> usize {
+    use std::collections::{BTreeMap, HashSet};
+
+    let mut raw_edits: Vec<(String, usize, usize, String)> = Vec::new();
+    for line in cargo_json_stdout.lines() {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if val.get("reason").and_then(serde_json::Value::as_str) != Some("compiler-message") {
+            continue;
+        }
+        if let Some(msg) = val.get("message") {
+            collect_machine_applicable_spans(msg, &mut raw_edits);
+        }
+    }
+    if raw_edits.is_empty() {
+        return 0;
+    }
+
+    let mut by_file: BTreeMap<String, Vec<(usize, usize, String)>> = BTreeMap::new();
+    let mut seen: HashSet<(String, usize, usize)> = HashSet::new();
+    for (file, start, end, repl) in raw_edits {
+        if seen.insert((file.clone(), start, end)) {
+            by_file.entry(file).or_default().push((start, end, repl));
+        }
+    }
+
+    let mut applied = 0usize;
+    for (rel, mut spans) in by_file {
+        let path = workspace_root.join(&rel);
+        let Ok(mut bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        spans.sort_by_key(|(s, e, _)| (*s, *e));
+        // Discard any overlapping spans conservatively.
+        let mut non_overlapping: Vec<(usize, usize, String)> = Vec::with_capacity(spans.len());
+        let mut prev_end = 0usize;
+        for (s, e, r) in spans {
+            if s >= prev_end && e <= bytes.len() {
+                prev_end = e;
+                non_overlapping.push((s, e, r));
+            }
+        }
+        // Apply descending by byte_start so earlier offsets stay exact.
+        let mut changed = false;
+        for (s, e, r) in non_overlapping.into_iter().rev() {
+            if s <= e && e <= bytes.len() {
+                bytes.splice(s..e, r.into_bytes());
+                applied += 1;
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = std::fs::write(&path, &bytes);
+        }
+    }
+    applied
+}
+
+/// Run `cargo check --tests --message-format=json --quiet` and apply any `MachineApplicable`
+/// compiler suggestions directly (`0` LLM tokens). Returns number of applied edits.
+pub fn try_apply_rustc_machine_applicable_fixes(workspace_root: &std::path::Path) -> usize {
+    if !workspace_root.join("Cargo.toml").exists() {
+        return 0;
+    }
+    let Ok(out) = std::process::Command::new("cargo")
+        .args(["check", "--tests", "--message-format=json", "--quiet"])
+        .current_dir(workspace_root)
+        .output()
+    else {
+        return 0;
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    apply_machine_applicable_json_spans(workspace_root, &stdout)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +283,29 @@ mod tests {
         assert!(compact.len() < 240);
         assert!(compact.contains("...[truncated]"));
         assert_eq!(fp.len(), 64);
+    }
+
+    #[test]
+    fn apply_machine_applicable_json_spans_fixes_multiple_non_overlapping_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let file = src_dir.join("main.rs");
+        let orig = "fn main() { let x: i32 = 1; let y: i32 = 2; println!(\"{x} {y}\"); }";
+        std::fs::write(&file, orig).unwrap();
+        let s1 = orig.find("x: i32").unwrap();
+        let s2 = orig.find("y: i32").unwrap();
+        let json_lines = format!(
+            "{{\"reason\":\"compiler-message\",\"message\":{{\"spans\":[],\"children\":[{{\"spans\":[{{\"file_name\":\"src/main.rs\",\"byte_start\":{s1},\"byte_end\":{},\"suggestion_applicability\":\"MachineApplicable\",\"suggested_replacement\":\"mut x: i32\"}}]}},{{\"spans\":[{{\"file_name\":\"src/main.rs\",\"byte_start\":{s2},\"byte_end\":{},\"suggestion_applicability\":\"MachineApplicable\",\"suggested_replacement\":\"mut y: i32\"}}]}}]}}}}\n",
+            s1 + 6,
+            s2 + 6
+        );
+        let applied = apply_machine_applicable_json_spans(dir.path(), &json_lines);
+        assert_eq!(applied, 2);
+        let updated = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            updated,
+            "fn main() { let mut x: i32 = 1; let mut y: i32 = 2; println!(\"{x} {y}\"); }"
+        );
     }
 }

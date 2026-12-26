@@ -164,6 +164,9 @@ impl ProviderDialect for ChatCompletionsDialect {
             if let Some(slot) = opts.local_slot_id {
                 body.insert("id_slot".into(), json!(slot));
             }
+            if let Some(g) = &opts.grammar {
+                body.insert("grammar".into(), json!(g));
+            }
         }
 
         if !plan.tools.is_empty() {
@@ -1140,5 +1143,25 @@ mod tests {
         let req_req = dialect.build_request("default", &plan, &req_opt).unwrap();
         let body_req: serde_json::Value = serde_json::from_slice(&req_req.body).unwrap();
         assert_eq!(body_req["tool_choice"], json!("required"));
+    }
+
+    #[test]
+    fn llama_cpp_grammar_serializes_when_set_and_omits_when_none() {
+        let dialect =
+            ChatCompletionsDialect::new(ChatCompletionsConfig::llama_cpp("http://127.0.0.1:8080/v1"));
+        let plan = plan_for_turns(false);
+        let req_none = dialect
+            .build_request("default", &plan, &GenerateOptions::default())
+            .unwrap();
+        let body_none: serde_json::Value = serde_json::from_slice(&req_none.body).unwrap();
+        assert!(body_none.get("grammar").is_none());
+
+        let opts = GenerateOptions {
+            grammar: Some("root ::= \"OK\"".to_string()),
+            ..GenerateOptions::default()
+        };
+        let req_g = dialect.build_request("default", &plan, &opts).unwrap();
+        let body_g: serde_json::Value = serde_json::from_slice(&req_g.body).unwrap();
+        assert_eq!(body_g["grammar"], json!("root ::= \"OK\""));
     }
 }
