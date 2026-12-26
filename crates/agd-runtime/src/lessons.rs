@@ -19,6 +19,26 @@ use serde::{Deserialize, Serialize};
 pub const LESSON_PREFIX: &str = "lessons/";
 const MAX_LESSONS_BLOCK_BYTES: usize = 1_200;
 
+/// Optional deterministic micro-patch recipe attached to a verified lesson for zero-LLM
+/// speculative replay on repeat bugs (always verified against `verify_cmd` and rolled back on fail).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchRecipe {
+    pub path: String,
+    pub find: String,
+    pub replace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_cmd: Option<String>,
+}
+
+/// Outcome of a successful zero-LLM speculative verified-recipe replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeculativeReplayResult {
+    pub lesson_id: String,
+    pub path: String,
+    pub verify_cmd: String,
+    pub summary: String,
+}
+
 /// A verified `(error_signature -> root_cause -> fix_recipe)` lesson bound to source paths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiedLesson {
@@ -28,6 +48,8 @@ pub struct VerifiedLesson {
     pub fix_recipe: String,
     pub paths: Vec<String>,
     pub created_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<PatchRecipe>,
 }
 
 /// Verified trace record appended strictly for trusted/local passed recoveries.
@@ -147,6 +169,67 @@ pub fn try_answer_from_fresh_facts(
         lesson.fix_recipe,
         lesson.paths.join(",")
     ))
+}
+
+/// Speculatively replay a fresh (`why_not_open` clean) verified micro-recipe without invoking
+/// the LLM. Applies strictly when `recipe.path` is safe, `recipe.find` occurs exactly once,
+/// and `recipe.verify_cmd` exits 0; rolls back verbatim on any failure.
+pub fn try_speculative_lesson_replay(
+    backend: &impl ContinuumBackend,
+    shard: &ShardId,
+    workspace_root: &Path,
+    query: &str,
+) -> Option<SpeculativeReplayResult> {
+    let lessons = retrieve_fresh_lessons(backend, shard, query, 3).ok()?;
+    for lesson in lessons {
+        let Some(recipe) = &lesson.recipe else {
+            continue;
+        };
+        let rel = recipe.path.trim();
+        let Some(verify_cmd) = recipe.verify_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.contains("..")
+            || rel.contains(".env")
+            || rel.contains(".ssh")
+            || rel.contains("credentials")
+            || recipe.find.is_empty()
+        {
+            continue;
+        }
+        let target = workspace_root.join(rel);
+        let Ok(original) = fs::read_to_string(&target) else {
+            continue;
+        };
+        if original.matches(&recipe.find).count() != 1 {
+            continue;
+        }
+        let patched = original.replacen(&recipe.find, &recipe.replace, 1);
+        if fs::write(&target, patched.as_bytes()).is_err() {
+            continue;
+        }
+        let ok = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(verify_cmd)
+            .current_dir(workspace_root)
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            return Some(SpeculativeReplayResult {
+                lesson_id: lesson.id.clone(),
+                path: rel.to_string(),
+                verify_cmd: verify_cmd.to_string(),
+                summary: format!(
+                    "Speculatively replayed verified lesson '{}' on {rel} and passed `{verify_cmd}` (0 LLM patch tokens).",
+                    lesson.id
+                ),
+            });
+        }
+        let _ = fs::write(&target, original.as_bytes());
+    }
+    None
 }
 
 /// Format fresh verified lessons into a compact pre-turn XML block (`<= 1,200` bytes).
@@ -314,6 +397,7 @@ pub fn harvest_recovered_turn(
         fix_recipe: fix_summary.clone(),
         paths: paths.clone(),
         created_ms: exchange.timestamp_ms,
+        recipe: None,
     };
     record_verified_lesson(backend, shard, &lesson)?;
 
@@ -429,6 +513,7 @@ mod tests {
             fix_recipe: "call .to_string() on borrowed slice".into(),
             paths: vec!["src/lib.rs".into()],
             created_ms: 42,
+            recipe: None,
         };
         let key = record_verified_lesson(&mut backend, &ShardId::Continuum, &lesson).unwrap();
         let fresh = retrieve_fresh_lessons(&backend, &ShardId::Continuum, "fix E0308 in src/lib.rs", 3).unwrap();
@@ -568,6 +653,7 @@ mod tests {
             fix_recipe: "evict first unpinned entry".into(),
             paths: vec!["src/cache.rs".into()],
             created_ms: 10,
+            recipe: None,
         };
         let key = record_verified_lesson(&mut backend, &ShardId::Continuum, &lesson).unwrap();
         let hit = try_answer_from_fresh_facts(
@@ -591,6 +677,66 @@ mod tests {
                 "what did we learn about the lru pinned eviction bug?",
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn speculative_lesson_replay_applies_verified_patch_and_rolls_back_on_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let target = src_dir.join("limit.rs");
+        fs::write(&target, "pub fn ok(n: usize) -> bool { n <= 1 }\n").unwrap();
+
+        let mut backend = DriftMockBackend {
+            inner: InMemoryBackend::new(),
+            stale_keys: Vec::new(),
+        };
+        let failing_lesson = VerifiedLesson {
+            id: "bad-recipe".into(),
+            error_signature: "limit off-by-one".into(),
+            root_cause: "wrong check".into(),
+            fix_recipe: "use false".into(),
+            paths: vec!["src/limit.rs".into()],
+            created_ms: 2,
+            recipe: Some(PatchRecipe {
+                path: "src/limit.rs".into(),
+                find: "n <= 1".into(),
+                replace: "n < 99".into(),
+                verify_cmd: Some("false".into()),
+            }),
+        };
+        record_verified_lesson(&mut backend, &ShardId::Continuum, &failing_lesson).unwrap();
+        assert!(
+            try_speculative_lesson_replay(&backend, &ShardId::Continuum, dir.path(), "fix limit off-by-one").is_none()
+        );
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "pub fn ok(n: usize) -> bool { n <= 1 }\n",
+            "failed speculative replay must roll back verbatim"
+        );
+
+        let good_lesson = VerifiedLesson {
+            id: "good-recipe".into(),
+            error_signature: "limit off-by-one".into(),
+            root_cause: "rejected 1".into(),
+            fix_recipe: "change <= 1 to == 0".into(),
+            paths: vec!["src/limit.rs".into()],
+            created_ms: 3,
+            recipe: Some(PatchRecipe {
+                path: "src/limit.rs".into(),
+                find: "n <= 1".into(),
+                replace: "n == 0".into(),
+                verify_cmd: Some("grep -q 'n == 0' src/limit.rs".into()),
+            }),
+        };
+        record_verified_lesson(&mut backend, &ShardId::Continuum, &good_lesson).unwrap();
+        let rep = try_speculative_lesson_replay(&backend, &ShardId::Continuum, dir.path(), "fix limit off-by-one")
+            .expect("good recipe should apply");
+        assert_eq!(rep.lesson_id, "good-recipe");
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "pub fn ok(n: usize) -> bool { n == 0 }\n"
         );
     }
 }

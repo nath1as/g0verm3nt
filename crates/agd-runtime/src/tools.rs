@@ -1077,7 +1077,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
             && self.folds_long_reads()
             && total_lines > AUTO_FOLD_LINE_THRESHOLD
             && !(self.elision.full_bytes > 0
-                && render_line_slice(&lines, 1, total_lines, parsed.hashlines.unwrap_or(self.default_hashlines)).len()
+                && self.render_slice(&lines, 1, total_lines, parsed.hashlines.unwrap_or(self.default_hashlines)).len()
                     <= self.elision.full_bytes);
         let (slice_label, range_bounds) = if total_lines == 0 {
             if let Some(start) = eff_start_line
@@ -1165,7 +1165,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         let folded = range_bounds.is_some() && would_fold;
         let baseline_full = match range_bounds {
             Some((start, end)) if residual_hit || folded => {
-                Some(render_line_slice(&lines, start, end, use_hashlines))
+                Some(self.render_slice(&lines, start, end, use_hashlines))
             }
             _ => None,
         };
@@ -1181,7 +1181,7 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 Some(_) if would_fold => {
                     render_auto_fold(&relpath, &lines, use_hashlines)
                 }
-                Some((start, end)) => render_line_slice(&lines, start, end, use_hashlines),
+                Some((start, end)) => self.render_slice(&lines, start, end, use_hashlines),
             };
             if remembers {
                 let mut cache = self
@@ -1383,87 +1383,63 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         Ok(edit_output(summary, verify_sent, notice, changed_files))
     }
 
-    async fn exec_fs_edit_hashline(
+    fn render_slice(&self, lines: &[&str], start: usize, end: usize, hashlines: bool) -> String {
+        render_line_slice_mode(lines, start, end, hashlines, self.elision.strip_build_noise)
+    }
+
+    async fn apply_single_hashline_file(
         &self,
-        args: Value,
+        host: &HostCtx,
+        raw_path: &str,
+        raw_edits: &[EditArgItem],
         ctx: &ToolExecutionContext,
-    ) -> EngineResult<RawToolOutput> {
-        let parsed: FsEditHashlineArgs = match serde_json::from_value(args) {
-            Ok(a) => a,
-            Err(err) => {
-                return Ok(RawToolOutput::err(format!(
-                    "invalid fs_edit_hashline arguments: {err}"
-                )));
-            }
-        };
-        if parsed.path.trim().is_empty() {
-            return Ok(RawToolOutput::err(
-                "fs_edit_hashline requires a non-empty 'path'",
-            ));
+    ) -> std::result::Result<(String, Option<String>, Vec<String>), RawToolOutput> {
+        if raw_path.trim().is_empty() {
+            return Err(RawToolOutput::err("fs_edit_hashline requires a non-empty 'path'"));
         }
-        if parsed.edits.is_empty() {
-            return Ok(RawToolOutput::err(
-                "fs_edit_hashline requires at least one edit in 'edits'",
-            ));
+        if raw_edits.is_empty() {
+            return Err(RawToolOutput::err("fs_edit_hashline requires at least one edit in 'edits'"));
         }
-
-        let host = match self.attached_host() {
-            Ok(c) => c,
-            Err(out) => return Ok(out),
-        };
-        let resolved = match self.resolve_and_guard_path(&host, &parsed.path).await {
-            Ok(p) => p,
-            Err(err_msg) => return Ok(RawToolOutput::err(err_msg)),
-        };
+        let resolved = self
+            .resolve_and_guard_path(host, raw_path)
+            .await
+            .map_err(RawToolOutput::err)?;
         let resolved_str = resolved.to_string_lossy().into_owned();
-        let relpath = self.relpath_for(&host, &resolved).await;
+        let relpath = self.relpath_for(host, &resolved).await;
 
-        let mut converted_edits = Vec::with_capacity(parsed.edits.len());
-        for (idx, item) in parsed.edits.iter().enumerate() {
+        let mut converted_edits = Vec::with_capacity(raw_edits.len());
+        for (idx, item) in raw_edits.iter().enumerate() {
             match item.to_hashline_edit() {
                 Ok(edit) => converted_edits.push(edit),
                 Err(msg) => {
-                    return Ok(RawToolOutput::err(format!(
+                    return Err(RawToolOutput::err(format!(
                         "invalid edit at index {idx} for '{relpath}': {msg}"
                     )));
                 }
             }
         }
-
-        let live_state = match read_live_fingerprint(&*self.effector, &resolved).await {
+        let (live_fp, live_bytes) = match read_live_fingerprint(&*self.effector, &resolved).await {
             Ok(info) => info,
             Err(err) => {
                 if err.is_not_found() {
                     let _ = self.check_tracked_drift(&relpath, None);
-                    return Ok(RawToolOutput::err(host.missing(
+                    return Err(RawToolOutput::err(host.missing(
                         &resolved,
                         format!("failed to read '{relpath}': {err}"),
                     )));
                 }
-                return Ok(RawToolOutput::err(format!(
-                    "failed to read '{relpath}': {err}"
-                )));
+                return Err(RawToolOutput::err(format!("failed to read '{relpath}': {err}")));
             }
         };
-        let (live_fp, live_bytes) = live_state;
-        let current_content = match String::from_utf8(live_bytes) {
-            Ok(text) => text,
-            Err(_) => {
-                return Ok(RawToolOutput::err(format!(
-                    "file '{relpath}' is not valid UTF-8 text"
-                )));
-            }
-        };
-
+        let current_content = String::from_utf8(live_bytes)
+            .map_err(|_| RawToolOutput::err(format!("file '{relpath}' is not valid UTF-8 text")))?;
         if let Some(drift_err) = self.check_tracked_drift(&relpath, Some(live_fp.clone())) {
-            return Ok(drift_err);
+            return Err(drift_err);
         }
-
         let updated_content = match apply_hashline_edits(&current_content, &converted_edits) {
             Ok(updated) => updated,
             Err(CoreError::PatchFailed(reason)) => {
-                let fresh_context =
-                    format_surrounding_hashlines(&current_content, &converted_edits);
+                let fresh_context = format_surrounding_hashlines(&current_content, &converted_edits);
                 let payload = json!({
                     "error": "hashline_patch_failed",
                     "path": relpath,
@@ -1473,12 +1449,11 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 });
                 let formatted = serde_json::to_string_pretty(&payload)
                     .unwrap_or_else(|_| format!("hashline_patch_failed: {reason}\n{fresh_context}"));
-                return Ok(RawToolOutput::err(formatted));
+                return Err(RawToolOutput::err(formatted));
             }
-            Err(err) => return Err(EngineError::Core(err)),
+            Err(err) => return Err(RawToolOutput::err(err.to_string())),
         };
-
-        let written = match self
+        let written = self
             .effector
             .fs_write_approved(
                 &resolved_str,
@@ -1488,24 +1463,10 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
                 ctx.approval.clone(),
             )
             .await
+            .map_err(|err| RawToolOutput::err(format!("failed to write updated '{relpath}': {err}")))?;
+        let new_fp = FileFingerprint::from_bytes(updated_content.as_bytes(), mtime_to_u64(written.mtime_ns));
         {
-            Ok(w) => w,
-            Err(err) => {
-                return Ok(RawToolOutput::err(format!(
-                    "failed to write updated '{relpath}': {err}"
-                )));
-            }
-        };
-        let new_fp = FileFingerprint::from_bytes(
-            updated_content.as_bytes(),
-            mtime_to_u64(written.mtime_ns),
-        );
-
-        {
-            let mut tracker = self
-                .diff_tracker
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut tracker = self.diff_tracker.lock().unwrap_or_else(|e| e.into_inner());
             if tracker.baseline_fingerprint(&relpath).is_none() {
                 tracker.record_baseline(relpath.clone(), live_fp, Some(current_content.clone()));
             }
@@ -1521,27 +1482,85 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         let header = format!(
             "applied {edit_count} hashline edit(s) to {relpath} ({old_lines} -> {new_lines} lines) [blake3={short_hash}]"
         );
-        let (echoed_window, single_window) =
-            format_post_edit_hashlines(&updated_content, &converted_edits);
+        let (echoed_window, single_window) = format_post_edit_hashlines(&updated_content, &converted_edits);
         if let Some((win_start, win_end)) = single_window
             && reads_are_remembered_for(&ctx.principal)
             && self.stubs_repeat_reads()
         {
             let epoch = self.context_epoch();
-            let mut cache = self
-                .epoch_read_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut cache = self.epoch_read_cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.sync_epoch(epoch);
             cache.entries.insert(
                 (relpath.clone(), Some(win_start), Some(win_end), true),
                 new_fp.blake3_hex,
             );
         }
-        let mut summary = if echoed_window.is_empty() {
+        let summary = if echoed_window.is_empty() {
             header
         } else {
             format!("{header}\n{echoed_window}")
+        };
+        let notice = format!(
+            "fs_edit_hashline: {edit_count} edit(s) on {relpath} ({old_lines} -> {new_lines} lines)"
+        );
+        let changed = if updated_content != current_content { vec![relpath] } else { Vec::new() };
+        Ok((summary, Some(notice), changed))
+    }
+
+    async fn exec_fs_edit_hashline(
+        &self,
+        args: Value,
+        ctx: &ToolExecutionContext,
+    ) -> EngineResult<RawToolOutput> {
+        let parsed: FsEditHashlineArgs = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(err) => {
+                return Ok(RawToolOutput::err(format!(
+                    "invalid fs_edit_hashline arguments: {err}"
+                )));
+            }
+        };
+        let host = match self.attached_host() {
+            Ok(c) => c,
+            Err(out) => return Ok(out),
+        };
+        if !parsed.files.is_empty() {
+            let mut summaries = Vec::with_capacity(parsed.files.len());
+            let mut notices = Vec::with_capacity(parsed.files.len());
+            let mut changed_files = Vec::new();
+            for item in &parsed.files {
+                match self
+                    .apply_single_hashline_file(&host, &item.path, &item.edits, ctx)
+                    .await
+                {
+                    Ok((s, n, c)) => {
+                        summaries.push(s);
+                        if let Some(note) = n {
+                            notices.push(note);
+                        }
+                        changed_files.extend(c);
+                    }
+                    Err(err_out) => return Ok(err_out),
+                }
+            }
+            let mut summary = summaries.join("\n");
+            let mut verify_sent = None;
+            if let Some(v) = self
+                .run_inline_verify(parsed.verify_cmd.as_deref(), ctx)
+                .await?
+            {
+                verify_sent = v.append_to(&mut summary);
+            }
+            let notice = notices.join("; ");
+            return Ok(edit_output(summary, verify_sent, notice, changed_files));
+        }
+
+        let (mut summary, notice_opt, changed_files) = match self
+            .apply_single_hashline_file(&host, &parsed.path, &parsed.edits, ctx)
+            .await
+        {
+            Ok(res) => res,
+            Err(err_out) => return Ok(err_out),
         };
         let mut verify_sent = None;
         if let Some(v) = self
@@ -1550,12 +1569,12 @@ impl<B: ContinuumBackend + Send + 'static> BuiltInToolSuite<B> {
         {
             verify_sent = v.append_to(&mut summary);
         }
-        let notice = format!(
-            "fs_edit_hashline: {edit_count} edit(s) on {relpath} ({old_lines} -> {new_lines} lines)"
-        );
-
-        let changed_files = if updated_content != current_content { vec![relpath] } else { Vec::new() };
-        Ok(edit_output(summary, verify_sent, notice, changed_files))
+        Ok(edit_output(
+            summary,
+            verify_sent,
+            notice_opt.unwrap_or_default(),
+            changed_files,
+        ))
     }
 
     async fn exec_apply_patch(
@@ -3233,7 +3252,7 @@ fn fs_write_def() -> ToolDef {
 fn fs_edit_hashline_def() -> ToolDef {
     ToolDef {
         name: TOOL_FS_EDIT_HASHLINE.into(),
-        description: "Replace line spans, addressed by line:hash anchors from fs_read.".into(),
+        description: "Edit file or files[] by line:hash anchors.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -3243,25 +3262,16 @@ fn fs_edit_hashline_def() -> ToolDef {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "span": {
-                                "type": "string",
-                                "description": "Anchor \"14:4528\" or range \"14:4528..18:9abc\"."
-                            },
-                            "new": {
-                                "type": "string",
-                                "description": "Replacement (or inserted) text; \"\" deletes."
-                            },
-                            "insert_after": {
-                                "type": "string",
-                                "description": "Insert \"new\" after this anchor instead of replacing \"span\"."
-                            }
+                            "span": { "type": "string", "description": "14:4528 or 14:4528..18:9abc" },
+                            "new": { "type": "string" },
+                            "insert_after": { "type": "string" }
                         },
                         "required": ["new"]
                     }
                 },
+                "files": { "type": "array" },
                 "verify_cmd": { "type": "string" }
-            },
-            "required": ["path", "edits"]
+            }
         }),
     }
 }
@@ -3380,9 +3390,19 @@ struct FsWriteArgs {
 }
 
 #[derive(Debug, Deserialize)]
-struct FsEditHashlineArgs {
+struct FileEditBatchItem {
     path: String,
     edits: Vec<EditArgItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FsEditHashlineArgs {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    edits: Vec<EditArgItem>,
+    #[serde(default)]
+    files: Vec<FileEditBatchItem>,
     #[serde(default)]
     verify_cmd: Option<String>,
 }
@@ -3781,6 +3801,16 @@ const AUTO_FOLD_SYMBOL_PREFIXES: &[&str] = &[
 ];
 
 fn render_line_slice(lines: &[&str], start: usize, end: usize, hashlines: bool) -> String {
+    render_line_slice_mode(lines, start, end, hashlines, false)
+}
+
+fn render_line_slice_mode(
+    lines: &[&str],
+    start: usize,
+    end: usize,
+    hashlines: bool,
+    compact_2hex: bool,
+) -> String {
     let slice = &lines[(start - 1)..end];
     if hashlines {
         slice
@@ -3788,7 +3818,11 @@ fn render_line_slice(lines: &[&str], start: usize, end: usize, hashlines: bool) 
             .enumerate()
             .map(|(offset, line)| {
                 let line_no = start + offset;
-                format!("{line_no}:{} | {line}", line_hash(line))
+                if compact_2hex {
+                    format!("{line_no}:{}|{line}", agd_core::edit::line_hash_short(line))
+                } else {
+                    format!("{line_no}:{} | {line}", line_hash(line))
+                }
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -7461,5 +7495,64 @@ mod effector_tests {
         assert!(!search_res.is_error, "{}", search_res.content);
         assert!(search_res.content.contains("== src/big.rs =="), "{}", search_res.content);
         assert!(search_res.content.contains("L2: fn filler_000"), "{}", search_res.content);
+    }
+
+    #[tokio::test]
+    async fn multi_file_fs_edit_hashline_applies_batch_and_runs_verify_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/a.rs"), "pub fn a() -> u32 { 1 }\n").unwrap();
+        std::fs::write(ws.join("src/b.rs"), "pub fn b() -> u32 { 2 }\n").unwrap();
+
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let suite = Arc::new(
+            BuiltInToolSuite::new(ws, backend).with_elision(ElisionConfig::local_compact()),
+        );
+        let ctx = ToolExecutionContext {
+            principal: Principal::Continuum,
+            taint: TaintLevel::TrustedUser,
+            sandbox: None,
+            tool_call_id: "tc-batch".to_string(),
+            approval: None,
+        };
+        let ra = suite
+            .execute(TOOL_FS_READ, json!({ "path": "src/a.rs" }), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            ra.content.starts_with(&format!("1:{}|", agd_core::edit::line_hash_short("pub fn a() -> u32 { 1 }"))),
+            "expected 2-hex compact hashline under local_compact: {}",
+            ra.content
+        );
+        let ha = agd_core::edit::line_hash_short("pub fn a() -> u32 { 1 }");
+        let hb = agd_core::edit::line_hash_short("pub fn b() -> u32 { 2 }");
+        let edit_res = suite
+            .execute(
+                TOOL_FS_EDIT_HASHLINE,
+                json!({
+                    "files": [
+                        { "path": "src/a.rs", "edits": [{ "span": format!("1:{ha}"), "new": "pub fn a() -> u32 { 10 }" }] },
+                        { "path": "src/b.rs", "edits": [{ "span": format!("1:{hb}"), "new": "pub fn b() -> u32 { 20 }" }] }
+                    ],
+                    "verify_cmd": "echo BATCH_OK"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!edit_res.is_error, "{}", edit_res.content);
+        assert!(edit_res.content.contains("src/a.rs"));
+        assert!(edit_res.content.contains("src/b.rs"));
+        assert!(edit_res.content.contains("[verify_cmd exit=0]"));
+        assert!(edit_res.content.contains("BATCH_OK"));
+        assert_eq!(
+            std::fs::read_to_string(ws.join("src/a.rs")).unwrap(),
+            "pub fn a() -> u32 { 10 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("src/b.rs")).unwrap(),
+            "pub fn b() -> u32 { 20 }\n"
+        );
     }
 }

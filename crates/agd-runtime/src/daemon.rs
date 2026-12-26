@@ -82,8 +82,10 @@ const DEFAULT_CORE_INSTRUCTIONS: &str = "\
 Operational rules:
 - When issuing tool calls, emit tool calls only with zero prose or narration.
 - Batch independent read and search tool calls into a single step.
-- Use `fs_edit_hashline` for targeted edits in existing files, or `fs_write` for new or small (<80-line) files.
+- Use `fs_edit_hashline` for all existing files (or `fs_write` only for new files).
 - Keep final replies terse and direct unless the user asks for detail.";
+const LOCAL_COMPACT_TIER0: &str = "\
+Rules: use fs_edit_hashline for existing files (fs_write only for new files); batch tool calls with zero prose; pass verify_cmd on final edit; terse reply.";
 const HARNESS_PROTOCOL_INSTRUCTIONS: &str = "\
 Harness protocol:
 - Batch independent reads/searches in one step; emit no narration on tool-call steps (only optional `<agd_commit_if_ok>` below).
@@ -3778,9 +3780,11 @@ async fn execute_queued_turn(
                 cb.min_confidence,
                 cb.clash_threshold,
             );
-            pre_turn_parts.push(crate::concept_bridge::format_pre_turn_grounding(
-                &eval, &decision,
-            ));
+            if let Some(tag) =
+                crate::concept_bridge::format_pre_turn_grounding_compact(&eval, &decision)
+            {
+                pre_turn_parts.push(tag);
+            }
             if matches!(
                 decision,
                 crate::concept_bridge::ConceptRouteDecision::EscalateToTeacher { .. }
@@ -3810,6 +3814,32 @@ async fn execute_queued_turn(
     let has_fresh_fact = fresh_fact_answer.is_some();
     if let Some(fact) = fresh_fact_answer {
         pre_turn_parts.push(fact);
+    }
+    let has_prehydrated_any = prehydrated_files.is_some() || prehydrated_symbols.is_some();
+    let is_local_turn = res
+        .engine
+        .router
+        .resolve_alias(&model_alias)
+        .is_ok_and(|(_, m)| m.provider == ProviderId::Local);
+    let speculative_replay = if is_local_turn
+        && matches!(turn.source, InputSource::InteractiveUser)
+        && effective_taint <= TaintLevel::LocalRepo
+    {
+        crate::lessons::try_speculative_lesson_replay(
+            &res.backend,
+            &ShardId::Continuum,
+            &res.workspace_root,
+            &turn.user_text,
+        )
+    } else {
+        None
+    };
+    let has_speculative_replay = speculative_replay.is_some();
+    if let Some(rep) = speculative_replay {
+        pre_turn_parts.push(format!(
+            "<aessence_speculative_replay status=\"verified_exit_0\" lesson=\"{}\" path=\"{}\" verify_cmd=\"{}\">\n{}\n</aessence_speculative_replay>\nConfirm this verified change in one short line; do not re-edit.",
+            rep.lesson_id, rep.path, rep.verify_cmd, rep.summary
+        ));
     }
     if let Some(brief) = scout_brief {
         pre_turn_parts.push(format!(
@@ -3855,34 +3885,53 @@ async fn execute_queued_turn(
     let original_source = turn.source.clone();
     let mut active_turn_model = model_alias.clone();
     let mut escalated = false;
-    let mut harness_tier0 = vec![(
-        "harness".to_string(),
-        HARNESS_PROTOCOL_INSTRUCTIONS.to_string(),
-    )];
-    if res.plain_tier0 {
-        harness_tier0.clear();
-    } else if matches!(original_source, InputSource::InteractiveUser) {
-        harness_tier0.push(("clarification".into(), INTERACTIVE_CLARIFICATION.into()));
-    }
+    let mut harness_tier0 = if res.plain_tier0 {
+        Vec::new()
+    } else if is_local_turn {
+        vec![("harness".to_string(), LOCAL_COMPACT_TIER0.to_string())]
+    } else {
+        let mut t0 = vec![(
+            "harness".to_string(),
+            HARNESS_PROTOCOL_INSTRUCTIONS.to_string(),
+        )];
+        if matches!(original_source, InputSource::InteractiveUser) {
+            t0.push(("clarification".into(), INTERACTIVE_CLARIFICATION.into()));
+        }
+        t0
+    };
+    let _ = &mut harness_tier0;
     let mut current_req = TurnRequest::new(active_turn_model.clone(), turn.user_text)
         .with_source(turn.source)
         .with_now_ms(prompt_event.timestamp_ms)
         .with_extra_tier0(harness_tier0.clone());
-    let is_local_turn = res
-        .engine
-        .router
-        .resolve_alias(&active_turn_model)
-        .is_ok_and(|(_, m)| m.provider == ProviderId::Local);
     if is_local_turn {
         let initial_effort = if strategy == ExecutionStrategy::DirectInline
             || has_presolved
             || has_fresh_fact
+            || has_speculative_replay
         {
             Some("none".to_string())
         } else {
             None
         };
-        current_req = current_req.with_adaptive_reasoning(initial_effort, true);
+        let step0_tc = if strategy == ExecutionStrategy::BatchEditVerify
+            && has_prehydrated_any
+            && !has_speculative_replay
+        {
+            Some("required".to_string())
+        } else {
+            None
+        };
+        let local_max_out = Some(if has_speculative_replay {
+            128
+        } else if has_prehydrated_any {
+            768
+        } else {
+            2_048
+        });
+        current_req = current_req
+            .with_adaptive_reasoning(initial_effort, true)
+            .with_local_execution_caps(true, step0_tc, local_max_out);
     }
     current_req.node_input = Some(input.clone());
     if let Some(ctx_str) = combined_pre_turn.clone() {

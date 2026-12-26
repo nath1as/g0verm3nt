@@ -15,6 +15,13 @@ pub fn line_hash(line: &str) -> String {
     hex[..4].to_string()
 }
 
+/// Compute a compact 2-hex-character BLAKE3 prefix for local small-context models
+/// (1-in-256 collision safety per line number with half the anchor token overhead).
+pub fn line_hash_short(line: &str) -> String {
+    let hex = blake3::hash(line.as_bytes()).to_hex();
+    hex[..2].to_string()
+}
+
 /// Format `content` as `{line_no}:{hash} | {line}` lines starting at `start_line` (1-based).
 pub fn format_hashlines(content: &str, start_line: usize) -> String {
     if content.is_empty() {
@@ -192,7 +199,12 @@ fn validate_edit_anchor(
 
 fn verify_line_hash(lines: &[String], line_no: usize, expected_hash: &str) -> Result<()> {
     let actual = line_hash(&lines[line_no - 1]);
-    if actual != expected_hash {
+    let matched = if expected_hash.len() == 2 {
+        actual.starts_with(expected_hash)
+    } else {
+        actual == expected_hash
+    };
+    if !matched {
         return Err(CoreError::PatchFailed(format!(
             "stale hash at line {line_no}: expected {expected_hash}, found {actual}"
         )));
@@ -809,5 +821,30 @@ mod tests {
         engine_side.bump_epoch();
         assert_eq!(tool_side.epoch(), 2);
         assert_eq!(engine_side.epoch(), 2);
+    }
+
+    #[test]
+    fn apply_hashline_edits_accepts_2hex_compact_anchors_and_rejects_mismatch() {
+        let src = "fn a() {}\nfn b() {}\n";
+        let h2 = line_hash_short("fn b() {}");
+        assert_eq!(h2.len(), 2);
+        let edit = HashlineEdit::ReplaceRange {
+            start_line: 2,
+            start_hash: h2,
+            end_line: 2,
+            end_hash: line_hash_short("fn b() {}"),
+            replacement: vec!["fn b() { 1 }".into()],
+        };
+        let out = apply_hashline_edits(src, &[edit]).unwrap();
+        assert_eq!(out, "fn a() {}\nfn b() { 1 }\n");
+
+        let bad = HashlineEdit::ReplaceRange {
+            start_line: 2,
+            start_hash: if line_hash_short("fn b() {}") == "00" { "ff".into() } else { "00".into() },
+            end_line: 2,
+            end_hash: line_hash_short("fn b() {}"),
+            replacement: vec!["nope".into()],
+        };
+        assert!(apply_hashline_edits(src, &[bad]).is_err());
     }
 }

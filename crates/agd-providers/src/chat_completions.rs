@@ -167,6 +167,9 @@ impl ProviderDialect for ChatCompletionsDialect {
         }
 
         if !plan.tools.is_empty() {
+            if let Some(tc) = &opts.tool_choice {
+                body.insert("tool_choice".into(), json!(tc));
+            }
             let tools: Vec<Value> = plan
                 .tools
                 .iter()
@@ -1112,5 +1115,30 @@ mod tests {
         let low_body: serde_json::Value = serde_json::from_slice(&low_req.body).unwrap();
         assert_eq!(low_body["reasoning_effort"], json!("low"));
         assert!(low_body.get("chat_template_kwargs").is_none());
+    }
+
+    #[test]
+    fn tool_choice_serializes_when_tools_present_and_omits_when_none() {
+        let dialect =
+            ChatCompletionsDialect::new(ChatCompletionsConfig::llama_cpp("http://127.0.0.1:8080/v1"));
+        let mut plan = plan_for_turns(false);
+        plan.tools.push(agd_core::schema::ToolDef {
+            name: "fs_edit_hashline".into(),
+            description: "edit".into(),
+            input_schema: json!({"type":"object"}),
+        });
+        let req_default = dialect
+            .build_request("default", &plan, &GenerateOptions::default())
+            .unwrap();
+        let body_default: serde_json::Value = serde_json::from_slice(&req_default.body).unwrap();
+        assert!(body_default.get("tool_choice").is_none());
+
+        let req_opt = GenerateOptions {
+            tool_choice: Some("required".into()),
+            ..GenerateOptions::default()
+        };
+        let req_req = dialect.build_request("default", &plan, &req_opt).unwrap();
+        let body_req: serde_json::Value = serde_json::from_slice(&req_req.body).unwrap();
+        assert_eq!(body_req["tool_choice"], json!("required"));
     }
 }

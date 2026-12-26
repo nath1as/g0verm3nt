@@ -82,6 +82,9 @@ pub struct GenerateOptions {
     pub prompt_cache_key: Option<String>,
     /// Optional explicit KV slot ID for `llama.cpp` (`n_parallel >= 2`).
     pub local_slot_id: Option<i32>,
+    /// Optional OpenAI-compatible `tool_choice` override (`"auto"`, `"required"`, `"none"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<String>,
     /// Timeout in milliseconds for the HTTP call.
     pub timeout_ms: u64,
 }
@@ -95,6 +98,7 @@ impl Default for GenerateOptions {
             reasoning_effort: None,
             prompt_cache_key: None,
             local_slot_id: None,
+            tool_choice: None,
             timeout_ms: 120_000,
         }
     }

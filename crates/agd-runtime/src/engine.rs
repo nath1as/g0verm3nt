@@ -3052,6 +3052,9 @@ pub struct TurnRequest {
     pub extra_tier0: Vec<(String, String)>,
     pub adaptive_reasoning: bool,
     pub initial_reasoning_effort: Option<String>,
+    pub auto_commit_on_verify_ok: bool,
+    pub step0_tool_choice: Option<String>,
+    pub local_max_output_tokens: Option<u32>,
 }
 
 impl TurnRequest {
@@ -3071,6 +3074,9 @@ impl TurnRequest {
             extra_tier0: Vec::new(),
             adaptive_reasoning: false,
             initial_reasoning_effort: None,
+            auto_commit_on_verify_ok: false,
+            step0_tool_choice: None,
+            local_max_output_tokens: None,
         }
     }
 
@@ -3081,6 +3087,18 @@ impl TurnRequest {
     ) -> Self {
         self.initial_reasoning_effort = initial_effort;
         self.adaptive_reasoning = adaptive;
+        self
+    }
+
+    pub fn with_local_execution_caps(
+        mut self,
+        auto_commit_on_verify_ok: bool,
+        step0_tool_choice: Option<String>,
+        local_max_output_tokens: Option<u32>,
+    ) -> Self {
+        self.auto_commit_on_verify_ok = auto_commit_on_verify_ok;
+        self.step0_tool_choice = step0_tool_choice;
+        self.local_max_output_tokens = local_max_output_tokens;
         self
     }
 
@@ -3354,6 +3372,9 @@ impl TurnEngine {
             folder_index: self.folder_index.clone(),
             adaptive_reasoning: req.adaptive_reasoning,
             initial_reasoning_effort: req.initial_reasoning_effort,
+            auto_commit_on_verify_ok: req.auto_commit_on_verify_ok,
+            step0_tool_choice: req.step0_tool_choice,
+            local_max_output_tokens: req.local_max_output_tokens,
         };
 
         execute_turn_loop(
@@ -3435,6 +3456,9 @@ impl TurnEngine {
                 extra_tier0,
                 adaptive_reasoning: false,
                 initial_reasoning_effort: None,
+                auto_commit_on_verify_ok: false,
+                step0_tool_choice: None,
+                local_max_output_tokens: None,
             };
         }
         Ok(reports)
@@ -3485,6 +3509,9 @@ struct TurnLoopParams {
     folder_index: Option<crate::folder_index::FolderIndexSource>,
     adaptive_reasoning: bool,
     initial_reasoning_effort: Option<String>,
+    auto_commit_on_verify_ok: bool,
+    step0_tool_choice: Option<String>,
+    local_max_output_tokens: Option<u32>,
 }
 
 fn apply_bank0_filter(base: Vec<ToolDef>, allow: Option<&[String]>) -> Vec<ToolDef> {
@@ -3978,6 +4005,17 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                     step_gen_opts.reasoning_effort = Some("none".to_string());
                 }
             }
+            if step_idx == 0
+                && !plan.tools.is_empty()
+                && params.step0_tool_choice.is_some()
+            {
+                step_gen_opts.tool_choice = params.step0_tool_choice.clone();
+            }
+            if target_model.provider == agd_core::schema::ProviderId::Local
+                && let Some(cap) = params.local_max_output_tokens
+            {
+                step_gen_opts.max_output_tokens = step_gen_opts.max_output_tokens.min(cap);
+            }
             let call_fut = async {
                 match explicit_transport {
                     Some(t) => {
@@ -4415,7 +4453,34 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             pending_steer = Some(steer_msg);
         }
 
-        if let Some(summary) = commit_if_ok
+        let effective_commit_summary = commit_if_ok.or_else(|| {
+            if !params.auto_commit_on_verify_ok {
+                return None;
+            }
+            let verified_edit = tool_calls.iter().zip(&step_results).any(|(c, tr)| {
+                matches!(c.name.as_str(), "fs_edit_hashline" | "fs_write" | "apply_patch")
+                    && !tr.is_error
+                    && tr.content.contains("[verify_cmd exit=0]")
+            });
+            if !verified_edit {
+                return None;
+            }
+            let mut paths = Vec::new();
+            for c in &tool_calls {
+                for p in extract_edit_targets(&c.name, &c.arguments) {
+                    if !paths.contains(&p) {
+                        paths.push(p);
+                    }
+                }
+            }
+            let label = if paths.is_empty() {
+                "workspace".to_string()
+            } else {
+                paths.join(", ")
+            };
+            Some(format!("Applied verified edit(s) to {label} (verify_cmd exit 0)."))
+        });
+        if let Some(summary) = effective_commit_summary
             && !workers.pending()
             && can_commit_if_ok(
                 &tool_calls,
@@ -5857,6 +5922,9 @@ async fn run_subagent<B: ContinuumBackend>(
         folder_index: None,
         adaptive_reasoning: false,
         initial_reasoning_effort: None,
+        auto_commit_on_verify_ok: false,
+        step0_tool_choice: None,
+        local_max_output_tokens: None,
     };
 
     let mut no_steer = || None;
@@ -6707,6 +6775,53 @@ mod tests {
         let msg_no_json = "request (16659 tokens) exceeds the available context size (16384 tokens)";
         assert_eq!(extract_provider_context_limit(msg_no_json), Some(16_384));
         assert_eq!(extract_provider_context_limit("unrelated error"), None);
+    }
+
+    #[tokio::test]
+    async fn auto_commit_on_verify_ok_finishes_turn_in_single_llm_call() {
+        struct VerifyOkExec;
+        impl ToolExecutor for VerifyOkExec {
+            fn execute<'a>(
+                &'a self,
+                _name: &'a str,
+                _args: Value,
+                _ctx: &'a ToolExecutionContext,
+            ) -> EngineFuture<'a, Result<RawToolOutput>> {
+                Box::pin(async move {
+                    Ok(RawToolOutput::ok("applied 1 hashline edit(s) to src/lib.rs\n[verify_cmd exit=0]\nOK"))
+                })
+            }
+        }
+        let transport = Arc::new(MockTransport::new());
+        transport.push_sse_chunks(sse_tool_calls_response(&[(
+            "e1",
+            "fs_edit_hashline",
+            json!({ "path": "src/lib.rs", "edits": [], "verify_cmd": "cargo test" }),
+        )]));
+        let mut registry = ToolRegistry::new();
+        registry.register_core_tool(CoreToolSpec::new(
+            ToolDef {
+                name: "fs_edit_hashline".into(),
+                description: "edit".into(),
+                input_schema: json!({"type":"object"}),
+            },
+            ActionCategory::WorktreeEdit,
+            Arc::new(VerifyOkExec),
+        ));
+        let mut engine = TurnEngine::new(
+            anthropic_router(Arc::clone(&transport)),
+            registry,
+            PolicyConfig::default_personal(),
+            SecretRedactor::new(&[]),
+            ElisionConfig::default(),
+        );
+        let mut backend = InMemoryBackend::new();
+        let req = TurnRequest::new("sonnet", "Fix src/lib.rs")
+            .with_local_execution_caps(true, None, None);
+        let report = engine.run_turn(&mut backend, req, || None).await.unwrap();
+        assert_eq!(report.outcome, TurnOutcome::Completed);
+        assert!(report.final_text.contains("verify_cmd exit 0"), "{}", report.final_text);
+        assert_eq!(transport.take_recorded().len(), 1, "must commit in exactly 1 LLM call");
     }
 
     #[tokio::test]

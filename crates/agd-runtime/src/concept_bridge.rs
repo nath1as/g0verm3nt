@@ -427,6 +427,28 @@ pub fn write_verified_experiences_jsonl(
     file.flush()
 }
 
+/// Silent-on-green compact grounding notice: emits `None` (`0` bytes!) when the local answer
+/// has zero active warning ideas, zero clash pressure (`< 0.15`), and no scope gap.
+pub fn format_pre_turn_grounding_compact(
+    eval: &ConceptEvalResponse,
+    decision: &ConceptRouteDecision,
+) -> Option<String> {
+    let any_active_idea = eval.ideas_8.iter().any(|iv| match iv.code {
+        1 | 4 | 6 => iv.outcome == "yes" || iv.outcome == "distinction",
+        5 | 7 => iv.outcome == "no" || iv.outcome == "outstanding",
+        3 => iv.score >= 0.45,
+        _ => false,
+    });
+    if matches!(decision, ConceptRouteDecision::LocalAnswer { .. })
+        && eval.scope_gap.is_none()
+        && eval.clash_prob < 0.15
+        && !any_active_idea
+    {
+        return None;
+    }
+    Some(format_pre_turn_grounding(eval, decision))
+}
+
 /// Format a compact pre-turn grounding notice for `agathodaemond`'s `pre_turn_parts`.
 pub fn format_pre_turn_grounding(
     eval: &ConceptEvalResponse,
@@ -1114,6 +1136,20 @@ mod tests {
         let tag = format_pre_turn_grounding(&eval, &decision);
         assert!(tag.contains("aessence_concept_grounding"));
         assert!(tag.contains("clash=\"0.850\""));
+        assert!(format_pre_turn_grounding_compact(&eval, &decision).is_some());
+
+        let green_eval = ConceptEvalResponse {
+            domain: "boolean_macro".into(),
+            verdict: "yes".into(),
+            probs: [0.95, 0.02, 0.02, 0.01],
+            clash_prob: 0.01,
+            clarify_atom: None,
+            should_escalate: false,
+            ideas_8: Vec::new(),
+            scope_gap: None,
+        };
+        let green_dec = route_concept_reply(&green_eval, cfg.min_confidence, cfg.clash_threshold);
+        assert!(format_pre_turn_grounding_compact(&green_eval, &green_dec).is_none());
 
         // Closed port must fail open (return None).
         let dead_cfg = ConceptBridgeConfig {
