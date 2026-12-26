@@ -831,10 +831,25 @@ fn test_cache_respects_pin() {
     fn action_daemon_escalate_skips_trial_compiles() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
+        use std::time::{Duration, Instant};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _ = listener.set_nonblocking(true);
         let addr = listener.local_addr().unwrap();
         let srv = std::thread::spawn(move || {
-            let (mut st, _) = listener.accept().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut st = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
+            };
+            let _ = st.set_nonblocking(false);
             let mut buf = [0u8; 2048];
             let _ = st.read(&mut buf);
             let body = r#"{"action":"escalate_to_llm","confidence":1.0,"escalate":true}"#;
@@ -991,13 +1006,26 @@ fn test_keep_pos() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _ = listener.set_nonblocking(true);
         let addr = listener.local_addr().unwrap();
         let seen_post = Arc::new(Mutex::new(false));
         let seen_flag = Arc::clone(&seen_post);
         let srv = std::thread::spawn(move || {
-            for _ in 0..3 {
-                let Ok((mut st, _)) = listener.accept() else { break };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut handled = 0usize;
+            while handled < 3 && Instant::now() < deadline {
+                let mut st = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = st.set_nonblocking(false);
+                handled += 1;
                 let mut buf = [0u8; 4096];
                 let n = st.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);

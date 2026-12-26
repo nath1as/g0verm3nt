@@ -541,6 +541,146 @@ pub fn extract_compiler_repair_candidates(
                 }
             }
         }
+
+        // 4. E0433 / E0412 / E0425 standard collection auto-import
+        if matches!(code.as_str(), "E0433" | "E0412" | "E0425")
+            && let Some(spans) = msg.get("spans").and_then(|s| s.as_array())
+        {
+            let rendered = msg.get("rendered").and_then(|r| r.as_str()).unwrap_or("");
+            for sp in spans {
+                if !sp.get("is_primary").and_then(|b| b.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let Some(file_raw) = sp.get("file_name").and_then(|f| f.as_str()) else {
+                    continue;
+                };
+                let Some(file) = normalize_rel_file(file_raw) else {
+                    continue;
+                };
+                let Ok(src_str) = std::fs::read_to_string(workspace_root.join(&file)) else {
+                    continue;
+                };
+                for coll in ["HashMap", "BTreeMap", "HashSet", "BTreeSet", "VecDeque"] {
+                    let import_line = format!("use std::collections::{coll};\n");
+                    if (msg_text.contains(coll) || rendered.contains(coll))
+                        && !src_str.contains(&format!("std::collections::{coll}"))
+                    {
+                        push(CompileRepairCandidate {
+                            file: file.clone(),
+                            byte_start: 0,
+                            byte_end: 0,
+                            replacement: import_line,
+                            code: code.clone(),
+                            strategy: "e0433_std_import",
+                            extra_edits: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 5. E0277 / E0369 missing standard #[derive(Debug, Clone, PartialEq, Eq)]
+        if matches!(code.as_str(), "E0277" | "E0369")
+            && (msg_text.contains("Debug")
+                || msg_text.contains("PartialEq")
+                || msg_text.contains("Eq")
+                || msg_text.contains("Clone")
+                || msg_text.contains("cannot be formatted")
+                || msg_text.contains("binary operation `==`"))
+            && let Some(spans) = msg.get("spans").and_then(|s| s.as_array())
+        {
+            let rendered = msg.get("rendered").and_then(|r| r.as_str()).unwrap_or("");
+            for sp in spans {
+                if !sp.get("is_primary").and_then(|b| b.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let Some(file_raw) = sp.get("file_name").and_then(|f| f.as_str()) else {
+                    continue;
+                };
+                let Some(file) = normalize_rel_file(file_raw) else {
+                    continue;
+                };
+                let Ok(src_str) = std::fs::read_to_string(workspace_root.join(&file)) else {
+                    continue;
+                };
+                let mut byte_off = 0usize;
+                let mut prev_line = "";
+                for line in src_str.split_inclusive('\n') {
+                    let t = line.trim();
+                    let rest = t
+                        .strip_prefix("pub struct ")
+                        .or_else(|| t.strip_prefix("struct "));
+                    if let Some(after) = rest {
+                        let sname: String = after
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        if !sname.is_empty()
+                            && (msg_text.contains(&sname) || rendered.contains(&sname))
+                            && !prev_line.trim().starts_with("#[derive(")
+                        {
+                            push(CompileRepairCandidate {
+                                file: file.clone(),
+                                byte_start: byte_off,
+                                byte_end: byte_off,
+                                replacement: "#[derive(Debug, Clone, PartialEq, Eq)]\n".to_string(),
+                                code: code.clone(),
+                                strategy: "e0277_derive",
+                                extra_edits: Vec::new(),
+                            });
+                        }
+                    }
+                    byte_off += line.len();
+                    prev_line = line;
+                }
+            }
+        }
+
+        // 6. E0596 cannot borrow as mutable -> `let x` -> `let mut x`
+        if code == "E0596"
+            && let Some(spans) = msg.get("spans").and_then(|s| s.as_array())
+        {
+            for sp in spans {
+                if !sp.get("is_primary").and_then(|b| b.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let (Some(file_raw), Some(bs), Some(be)) = (
+                    sp.get("file_name").and_then(|f| f.as_str()),
+                    sp.get("byte_start").and_then(|x| x.as_u64()),
+                    sp.get("byte_end").and_then(|x| x.as_u64()),
+                ) else {
+                    continue;
+                };
+                let Some(file) = normalize_rel_file(file_raw) else {
+                    continue;
+                };
+                let Ok(src_str) = std::fs::read_to_string(workspace_root.join(&file)) else {
+                    continue;
+                };
+                let Some(expr) = src_str.get(bs as usize..be as usize) else {
+                    continue;
+                };
+                let ident = expr.trim().split('.').next().unwrap_or("").trim();
+                if ident.is_empty() || !ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    continue;
+                }
+                for pat in [format!("let {ident} ="), format!("let {ident}:")] {
+                    if let Some(pos) = src_str.find(&pat) {
+                        let rep = pat.replacen(&format!("let {ident}"), &format!("let mut {ident}"), 1);
+                        push(CompileRepairCandidate {
+                            file: file.clone(),
+                            byte_start: pos,
+                            byte_end: pos + pat.len(),
+                            replacement: rep,
+                            code: code.clone(),
+                            strategy: "e0596_let_mut",
+                            extra_edits: Vec::new(),
+                        });
+                        break;
+                    }
+                }
+            }
+        }
     }
     out
 }
@@ -870,6 +1010,41 @@ pub fn wrap_res(x: i64) -> Result<i64, ()> {
         .unwrap();
         let msg = try_symbolic_compile_repair(d.path())
             .expect("should fix String, Option, and Result E0308 mismatches");
+        assert!(msg.contains("0 LLM tokens"), "{msg}");
+        assert!(run_check_json(d.path()).unwrap().0);
+    }
+
+    #[test]
+    fn symbolic_compile_repair_fixes_e0433_import_e0277_derive_and_e0596_mut() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("src")).unwrap();
+        std::fs::write(
+            d.path().join("src/lib.rs"),
+            r#"pub struct Point {
+    pub x: i64,
+}
+
+pub fn make_map(k: i64, v: i64) -> BTreeMap<i64, i64> {
+    let mut m = BTreeMap::new();
+    m.insert(k, v);
+    m
+}
+
+pub fn push_one() -> Vec<i64> {
+    let xs = Vec::new();
+    xs.push(1);
+    xs
+}
+
+#[test]
+fn t_point_eq() {
+    assert_eq!(Point { x: 1 }, Point { x: 1 });
+}
+"#,
+        )
+        .unwrap();
+        let msg = try_symbolic_compile_repair(d.path())
+            .expect("should fix E0433 BTreeMap import, E0277/E0369 derive, and E0596 let mut");
         assert!(msg.contains("0 LLM tokens"), "{msg}");
         assert!(run_check_json(d.path()).unwrap().0);
     }
