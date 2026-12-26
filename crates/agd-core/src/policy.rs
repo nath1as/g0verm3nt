@@ -484,6 +484,8 @@ pub struct PolicyConfig {
     pub rules: Vec<PolicyRule>,
     #[serde(default)]
     pub desktop_allowlist: DesktopAllowlist,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aesp_policy: Option<String>,
 }
 
 impl PolicyConfig {
@@ -634,6 +636,7 @@ impl PolicyConfig {
         Self {
             rules,
             desktop_allowlist: DesktopAllowlist::default(),
+            aesp_policy: None,
         }
     }
 
@@ -678,21 +681,105 @@ impl PolicyConfig {
         true
     }
 
-    /// Evaluates a `PolicyRequest` top-to-bottom and applies scoped monotone
-    /// `UntrustedExternal` attenuation.
+    /// Attach an optional declarative `.aesp` policy program evaluated via cached `RegisterVmProgram`.
+    pub fn with_aesp_policy(mut self, source: impl Into<String>) -> Self {
+        self.aesp_policy = Some(source.into());
+        self
+    }
+
+    /// Validate any configured `.aesp` policy and return non-fatal diagnostics.
+    pub fn validate_aesp_policy(&self) -> Result<Vec<String>> {
+        let Some(src) = &self.aesp_policy else {
+            return Ok(Vec::new());
+        };
+        let compiled = crate::aessence_engine::compile_cached_aesp_policy(src)
+            .map_err(CoreError::InvalidPolicy)?;
+        Ok(compiled.problems.clone())
+    }
+
+    /// Detect contradictory allow-vs-deny matches (`Distinction`) for `req`.
+    pub fn detect_rule_clashes(&self, req: &PolicyRequest) -> Option<String> {
+        if let Some(src) = &self.aesp_policy
+            && let Ok(compiled) = crate::aessence_engine::compile_cached_aesp_policy(src)
+        {
+            let cat = format!("{:?}", req.category).to_ascii_lowercase();
+            let taint = format!("{:?}", req.taint).to_ascii_lowercase();
+            let principal = req.principal.to_string();
+            if let crate::aessence_engine::AespPolicyOutcome::Clash { reason } =
+                compiled.evaluate(&principal, &req.tool, &req.target, &cat, &taint)
+            {
+                return Some(reason);
+            }
+        }
+        let mut saw_allow = false;
+        let mut saw_deny = false;
+        for rule in &self.rules {
+            if !rule.matches(req) {
+                continue;
+            }
+            match rule.verdict {
+                RuleVerdict::Allow | RuleVerdict::Sandbox(_) => saw_allow = true,
+                RuleVerdict::Deny { .. } => saw_deny = true,
+                _ => {}
+            }
+        }
+        if saw_allow && saw_deny {
+            Some(format!(
+                "policy Distinction clash: matching rules both allow and deny tool='{}' target='{}'",
+                req.tool, req.target
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Evaluates a `PolicyRequest` against optional `.aesp` rules (never bypassing Rust
+    /// credential denial or taint attenuation) and top-to-bottom TOML rules.
     pub fn evaluate(&self, req: &PolicyRequest) -> PolicyVerdict {
-        let raw_verdict = self
-            .rules
-            .iter()
-            .find(|rule| rule.matches(req))
-            .map(|rule| rule.verdict.to_policy_verdict())
-            .unwrap_or_else(|| PolicyVerdict::Ask {
-                lane: AttentionLane::Now,
-                reason: format!(
-                    "no policy rule matched tool '{}' on target '{}'",
-                    req.tool, req.target
-                ),
-            });
+        // Host authority invariant: credential paths are ALWAYS checked in Rust first
+        // so an `.aesp` `Allow` can never bypass credential protection.
+        let is_cred =
+            req.category == ActionCategory::CredentialPath || is_credential_path(&req.target);
+        let aesp_verdict = self.aesp_policy.as_deref().and_then(|src| {
+            let compiled = crate::aessence_engine::compile_cached_aesp_policy(src).ok()?;
+            let cat = format!("{:?}", req.category).to_ascii_lowercase();
+            let taint = format!("{:?}", req.taint).to_ascii_lowercase();
+            let principal = req.principal.to_string();
+            match compiled.evaluate(&principal, &req.tool, &req.target, &cat, &taint) {
+                crate::aessence_engine::AespPolicyOutcome::Clash { reason } => {
+                    Some(PolicyVerdict::Ask {
+                        lane: AttentionLane::Now,
+                        reason,
+                    })
+                }
+                crate::aessence_engine::AespPolicyOutcome::Deny => Some(PolicyVerdict::Deny {
+                    reason: "denied by aessence policy".to_string(),
+                }),
+                crate::aessence_engine::AespPolicyOutcome::Allow => {
+                    if is_cred {
+                        // Never allow `.aesp` to override Rust's credential-path boundary.
+                        None
+                    } else {
+                        Some(PolicyVerdict::Allow)
+                    }
+                }
+                crate::aessence_engine::AespPolicyOutcome::Outstanding => None,
+            }
+        });
+
+        let raw_verdict = aesp_verdict.unwrap_or_else(|| {
+            self.rules
+                .iter()
+                .find(|rule| rule.matches(req))
+                .map(|rule| rule.verdict.to_policy_verdict())
+                .unwrap_or_else(|| PolicyVerdict::Ask {
+                    lane: AttentionLane::Now,
+                    reason: format!(
+                        "no policy rule matched tool '{}' on target '{}'",
+                        req.tool, req.target
+                    ),
+                })
+        });
 
         attenuate_for_taint(req, raw_verdict)
     }
@@ -1603,6 +1690,48 @@ mod tests {
         assert!(matches!(
             policy.evaluate(&shell(TaintLevel::TrustedUser, "ls")),
             PolicyVerdict::Ask { reason, .. } if reason == "mine"
+        ));
+    }
+
+    #[test]
+    fn aesp_policy_cannot_bypass_rust_credential_or_untrusted_taint_boundary() {
+        let pol = PolicyConfig::default_personal()
+            .with_aesp_policy("allow_action = Bool(true)\ndeny_action = Bool(false)\n");
+        assert!(pol.validate_aesp_policy().unwrap().is_empty());
+
+        // Credential path MUST stay denied by Rust even if .aesp says Allow.
+        let cred = PolicyRequest {
+            principal: Principal::Continuum,
+            taint: TaintLevel::TrustedUser,
+            tool: "fs_read".into(),
+            category: ActionCategory::Read,
+            target: "/home/user/.ssh/id_rsa".into(),
+        };
+        assert!(matches!(pol.evaluate(&cred), PolicyVerdict::Deny { .. }));
+
+        // UntrustedExternal high-risk action MUST stay escalated to Ask(Now).
+        assert!(matches!(
+            pol.evaluate(&shell(TaintLevel::UntrustedExternal, "ls")),
+            PolicyVerdict::Ask { lane: AttentionLane::Now, .. }
+        ));
+    }
+
+    #[test]
+    fn aesp_policy_clash_escalates_fail_closed_to_ask_now() {
+        let pol = PolicyConfig::default_personal().with_aesp_policy(
+            "allow_action = equalText(tool)(\"fs_read\")\ndeny_action = containsText(target)(\"vault\")\n",
+        );
+        let req = PolicyRequest {
+            principal: Principal::Continuum,
+            taint: TaintLevel::LocalRepo,
+            tool: "fs_read".into(),
+            category: ActionCategory::Read,
+            target: "vault.toml".into(),
+        };
+        assert!(pol.detect_rule_clashes(&req).is_some());
+        assert!(matches!(
+            pol.evaluate(&req),
+            PolicyVerdict::Ask { lane: AttentionLane::Now, reason } if reason.contains("Distinction clash")
         ));
     }
 }

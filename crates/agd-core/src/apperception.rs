@@ -221,6 +221,26 @@ pub fn resolve<Q: Question>(
     }
 }
 
+/// Classify an apperception [`Answer`] using Aessence's 4-valued `EpistemicDist`.
+pub fn epistemic_status<C>(
+    answer: &Answer<C>,
+    sure_at_bps: u16,
+    clash: bool,
+) -> crate::aessence_engine::EpistemicStatus {
+    if clash {
+        return crate::aessence_engine::EpistemicStatus::Distinction;
+    }
+    if matches!(answer.by, AnswerBy::Fallback(_)) {
+        return crate::aessence_engine::EpistemicStatus::Outstanding;
+    }
+    crate::aessence_engine::epistemic_from_confidence_and_clash(
+        answer.confidence_bps,
+        sure_at_bps,
+        false,
+    )
+    .0
+}
+
 /// What came of a turn that a decision led to (filled in when the turn ends).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecisionOutcome {
@@ -523,5 +543,32 @@ mod tests {
         let a = command("use model");
         assert_eq!(a.choice, None);
         assert_eq!(a.by, AnswerBy::Fallback(FallbackReason::NoResponder));
+        assert_eq!(
+            epistemic_status(&a, IS_COMMAND_SURE_BPS, false),
+            crate::aessence_engine::EpistemicStatus::Outstanding
+        );
+    }
+
+    #[test]
+    fn epistemic_status_maps_yes_outstanding_and_distinction() {
+        let ok = command("switch to model Haiku");
+        assert_eq!(
+            epistemic_status(&ok, IS_COMMAND_SURE_BPS, false),
+            crate::aessence_engine::EpistemicStatus::Yes
+        );
+        assert_eq!(
+            epistemic_status(&ok, IS_COMMAND_SURE_BPS, true),
+            crate::aessence_engine::EpistemicStatus::Distinction
+        );
+        let low = Answer {
+            choice: (),
+            confidence_bps: 4_000,
+            by: AnswerBy::Model("m".into()),
+            latency_ms: 1,
+        };
+        assert_eq!(
+            epistemic_status(&low, 7_000, false),
+            crate::aessence_engine::EpistemicStatus::Outstanding
+        );
     }
 }

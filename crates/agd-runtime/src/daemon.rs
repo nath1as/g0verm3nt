@@ -584,6 +584,7 @@ pub fn default_daemon_policy(bwrap_available: bool) -> PolicyConfig {
     PolicyConfig {
         rules,
         desktop_allowlist: agd_core::policy::DesktopAllowlist::default(),
+        aesp_policy: None,
     }
 }
 
@@ -4667,6 +4668,19 @@ impl DaemonHost {
             );
         });
 
+        let rules_aess = std::fs::read_to_string(cfg.workspace_root.join(".aessence/rules.aess"))
+            .unwrap_or_default();
+        let guards_path = cfg.workspace_root.join(".aessence/guards.aesp");
+        let custom_guards = std::fs::read_to_string(&guards_path).ok();
+        let enforce_observed = agd_config.concept_bridge.enabled || guards_path.exists();
+        let analytic_guard = agd_core::aessence_engine::AnalyticGuard::new(
+            &rules_aess,
+            custom_guards.as_deref(),
+            enforce_observed,
+        )
+        .ok()
+        .map(|g| Arc::new(std::sync::Mutex::new(g)));
+
         let mut orch_suite = OrchestrationToolSuite::new_with_runner(
             &cfg.workspace_root,
             backend.clone(),
@@ -4693,6 +4707,9 @@ impl DaemonHost {
             )),
             ..TurnEngineConfig::default()
         });
+        if let Some(guard) = &analytic_guard {
+            orch_suite = orch_suite.with_analytic_guard(Arc::clone(guard));
+        }
         if let Some(transport) = &cfg.transport_override {
             orch_suite = orch_suite.with_transport(Arc::clone(transport));
         }
@@ -4787,6 +4804,9 @@ impl DaemonHost {
             },
             ..TurnEngineConfig::default()
         });
+        if let Some(guard) = &analytic_guard {
+            engine = engine.with_analytic_guard(Arc::clone(guard));
+        }
         if agd_config.concept_bridge.enabled {
             engine = engine.with_concept_gate(crate::concept_bridge::ConceptBridgeConfig {
                 daemon_base_url: agd_config.concept_bridge.daemon_url.clone(),

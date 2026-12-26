@@ -196,6 +196,7 @@ pub struct OrchestrationToolSuite<B: ContinuumBackend + Send + 'static> {
     worktree_root: Option<PathBuf>,
     escalation_sink: Option<EscalationSink>,
     builtin_tools: Option<Arc<BuiltInToolSuite<B>>>,
+    analytic_guard: Option<Arc<Mutex<agd_core::aessence_engine::AnalyticGuard>>>,
     receipt_seq: Arc<AtomicU64>,
     next_id_seq: Arc<AtomicU64>,
     // Shared by suite clones. Protects worktree path allocation, and serializes direct
@@ -227,6 +228,7 @@ impl<B: ContinuumBackend + Send + 'static> Clone for OrchestrationToolSuite<B> {
             worktree_root: self.worktree_root.clone(),
             escalation_sink: self.escalation_sink.clone(),
             builtin_tools: self.builtin_tools.clone(),
+            analytic_guard: self.analytic_guard.clone(),
             receipt_seq: Arc::clone(&self.receipt_seq),
             next_id_seq: Arc::clone(&self.next_id_seq),
             coder_setup: self.coder_setup.clone(),
@@ -302,6 +304,7 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
             worktree_root: None,
             escalation_sink: None,
             builtin_tools: None,
+            analytic_guard: None,
             receipt_seq: Arc::new(AtomicU64::new(1)),
             next_id_seq: Arc::new(AtomicU64::new(1)),
             coder_setup: Arc::default(),
@@ -402,6 +405,14 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
 
     pub fn with_builtin_tools(mut self, suite: Arc<BuiltInToolSuite<B>>) -> Self {
         self.builtin_tools = Some(suite);
+        self
+    }
+
+    pub fn with_analytic_guard(
+        mut self,
+        guard: Arc<Mutex<agd_core::aessence_engine::AnalyticGuard>>,
+    ) -> Self {
+        self.analytic_guard = Some(guard);
         self
     }
 
@@ -935,6 +946,67 @@ impl<B: ContinuumBackend + Send + 'static> OrchestrationToolSuite<B> {
     async fn run_worker_spec(&self, mut spec: SubagentSpec, repo: Option<&str>, taint: TaintLevel,
         require_isolation: bool) -> EngineResult<RawToolOutput> {
         let role = spec.role;
+        // In-process Aessence `Session::slice` + `ScopeBasis` preflight before spawning any worker.
+        if let Some(guard_arc) = &self.analytic_guard {
+            let paths = extract_simple_paths(&spec.task, 4);
+            if !paths.is_empty() {
+                let avail: Vec<String> = match role {
+                    AgentRole::Explore | AgentRole::Plan | AgentRole::Desktop => {
+                        vec!["observed".into(), "rules".into()]
+                    }
+                    AgentRole::Verifier | AgentRole::Coder => {
+                        vec!["observed".into(), "rules".into(), "tests".into()]
+                    }
+                };
+                let preflight = (|| -> Option<(Option<String>, Vec<String>)> {
+                    let mut guard = guard_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Ok(bg) = self.backend.0.lock() {
+                        let _ = guard.sync_from_backend(&*bg, &ShardId::Continuum);
+                    }
+                    let mut notes = Vec::new();
+                    for path in &paths {
+                        if let Ok(agd_core::aessence_engine::WithinVerdict::SettledNo {
+                            question,
+                            detail,
+                        }) = guard.check_edit_within(path)
+                        {
+                            return Some((
+                                Some(format!(
+                                    "[aessence subagent preflight blocked {path}] settled No on '{question}' ({detail})"
+                                )),
+                                notes,
+                            ));
+                        }
+                        if let Ok(sl) = guard.slice_for_target(path, Some(&avail)) {
+                            let drifted = guard.is_path_drifted(path);
+                            let missing = sl
+                                .preflight
+                                .as_ref()
+                                .map(|p| p.missing_scopes.join(","))
+                                .unwrap_or_default();
+                            if drifted || !sl.settled || !missing.is_empty() {
+                                notes.push(format!(
+                                    "<aessence_scope_slice target=\"{path}\" settled=\"{}\" drifted=\"{drifted}\" missing_scopes=\"{missing}\"/>",
+                                    sl.settled
+                                ));
+                            }
+                        }
+                    }
+                    Some((None, notes))
+                })();
+                if let Some((Some(block_msg), _)) = preflight {
+                    return Ok(RawToolOutput::err(block_msg).with_taint(taint));
+                }
+                if let Some((None, notes)) = preflight
+                    && !notes.is_empty()
+                {
+                    if spec.display_task.is_none() {
+                        spec.display_task = Some(spec.task.clone());
+                    }
+                    spec.task = format!("{}\n\n{}", notes.join("\n"), spec.task);
+                }
+            }
+        }
         if matches!(
             role,
             AgentRole::Explore | AgentRole::Plan | AgentRole::Verifier
@@ -2655,6 +2727,7 @@ mod tests {
                 },
             ],
             desktop_allowlist: agd_core::policy::DesktopAllowlist::default(),
+            aesp_policy: None,
         };
         let dispatcher = ToolDispatcher::new(
             registry,
@@ -3840,6 +3913,7 @@ mod tests {
                 verdict: RuleVerdict::Allow,
             }],
             desktop_allowlist: agd_core::policy::DesktopAllowlist::default(),
+            aesp_policy: None,
         };
         let dispatcher = ToolDispatcher::new(
             registry,
@@ -4091,5 +4165,35 @@ mod tests {
         }
         let bodies: Vec<Value> = transport.take_recorded().iter().map(|r| serde_json::from_slice(&r.body).unwrap()).collect();
         assert!(bodies.windows(2).all(|w| w[0]["tools"] == w[1]["tools"]));
+    }
+
+    #[tokio::test]
+    async fn subagent_preflight_blocks_forbidden_target_before_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = SharedBackend::new(InMemoryBackend::new());
+        let scheduler = Arc::new(Mutex::new(IntentionScheduler::new()));
+        let transport = Arc::new(MockTransport::new());
+        let guard = Arc::new(Mutex::new(
+            agd_core::aessence_engine::AnalyticGuard::new("secret_rs = forbidden\n", None, false)
+                .unwrap(),
+        ));
+        let suite = OrchestrationToolSuite::new(
+            dir.path(),
+            backend,
+            scheduler,
+            anthropic_router(transport.clone()),
+            "sonnet",
+        )
+        .with_transport(transport.clone())
+        .with_analytic_guard(guard);
+
+        let spec = SubagentSpec::new("pre-1", AgentRole::Explore, "sonnet", "inspect secret.rs");
+        let out = suite
+            .run_worker_spec(spec, None, TaintLevel::LocalRepo, false)
+            .await
+            .unwrap();
+        assert!(out.is_error);
+        assert!(out.content.contains("aessence subagent preflight blocked secret.rs"));
+        assert!(transport.take_recorded().is_empty(), "must block before spending any LLM call");
     }
 }

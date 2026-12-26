@@ -1161,6 +1161,7 @@ pub struct ToolDispatcher {
     pub elision: ElisionConfig,
     pub approval_handler: Option<Arc<dyn ApprovalHandler>>,
     pub concept_gate: Option<crate::concept_bridge::ConceptBridgeConfig>,
+    pub analytic_guard: Option<Arc<std::sync::Mutex<agd_core::aessence_engine::AnalyticGuard>>>,
 }
 
 impl ToolDispatcher {
@@ -1177,6 +1178,7 @@ impl ToolDispatcher {
             elision,
             approval_handler: None,
             concept_gate: None,
+            analytic_guard: None,
         }
     }
 
@@ -1193,6 +1195,7 @@ impl ToolDispatcher {
             elision,
             approval_handler: None,
             concept_gate: None,
+            analytic_guard: None,
         }
     }
 
@@ -1203,6 +1206,14 @@ impl ToolDispatcher {
 
     pub fn with_concept_gate(mut self, gate: crate::concept_bridge::ConceptBridgeConfig) -> Self {
         self.concept_gate = Some(gate);
+        self
+    }
+
+    pub fn with_analytic_guard(
+        mut self,
+        guard: Arc<std::sync::Mutex<agd_core::aessence_engine::AnalyticGuard>>,
+    ) -> Self {
+        self.analytic_guard = Some(guard);
         self
     }
 
@@ -1354,6 +1365,41 @@ impl ToolDispatcher {
         if self.registry.is_unavailable(&call.name) {
             return Ok(unavailable_tool_outcome(&call.id, &call.name, taint));
         }
+        if let Some(guard_arc) = &self.analytic_guard
+            && crate::concept_bridge::is_mutating_tool(&call.name)
+            && let Some(target_path) = crate::concept_bridge::extract_tool_target_path(&call.arguments)
+        {
+            let verdict = {
+                let mut guard = guard_arc.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = guard.sync_from_backend(backend, owner_shard);
+                guard.check_edit_within(&target_path)
+            };
+            match verdict {
+                Ok(agd_core::aessence_engine::WithinVerdict::SettledNo { question, detail }) => {
+                    return Ok(DispatchedToolOutcome::from_result(ToolResult {
+                        tool_call_id: call.id.clone(),
+                        content: format!(
+                            "[aessence in-process analytic guard blocked {}] settled No on '{}' ({detail})",
+                            call.name, question
+                        ),
+                        is_error: true,
+                        taint,
+                    }));
+                }
+                Ok(agd_core::aessence_engine::WithinVerdict::Blocked(gap)) => {
+                    return Ok(DispatchedToolOutcome::from_result(ToolResult {
+                        tool_call_id: call.id.clone(),
+                        content: format!(
+                            "[aessence in-process analytic guard blocked {}] [scope_gap={} role={} missing='{}']",
+                            call.name, gap.reason, gap.role, gap.question
+                        ),
+                        is_error: true,
+                        taint,
+                    }));
+                }
+                _ => {}
+            }
+        }
         if let Some(gate) = &self.concept_gate
             && crate::concept_bridge::is_mutating_tool(&call.name)
         {
@@ -1429,6 +1475,26 @@ impl ToolDispatcher {
                 .await
             }
         }?;
+        if let Some(guard_arc) = &self.analytic_guard
+            && taint <= TaintLevel::LocalRepo
+        {
+            if !outcome.result.is_error
+                && crate::concept_bridge::is_read_observation_tool(&call.name)
+                && let Some(path) = crate::concept_bridge::extract_tool_target_path(&call.arguments)
+            {
+                let mut guard = guard_arc.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = guard.incorporate_observed_batch(&[path]);
+            } else if matches!(call.name.as_str(), "host_shell" | "bash" | "run_command")
+                && call
+                    .arguments
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|c| c.contains("cargo test"))
+            {
+                let mut guard = guard_arc.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = guard.incorporate_test("workspace", !outcome.result.is_error);
+            }
+        }
         if let Some(gate) = &self.concept_gate
             && taint <= TaintLevel::LocalRepo
         {
@@ -3162,6 +3228,7 @@ impl TurnEngine {
             elision: current.elision.clone(),
             approval_handler: Some(handler),
             concept_gate: current.concept_gate.clone(),
+            analytic_guard: current.analytic_guard.clone(),
         };
         self.dispatcher = Arc::new(updated);
         self
@@ -3176,6 +3243,25 @@ impl TurnEngine {
             elision: current.elision.clone(),
             approval_handler: current.approval_handler.clone(),
             concept_gate: Some(gate),
+            analytic_guard: current.analytic_guard.clone(),
+        };
+        self.dispatcher = Arc::new(updated);
+        self
+    }
+
+    pub fn with_analytic_guard(
+        mut self,
+        guard: Arc<std::sync::Mutex<agd_core::aessence_engine::AnalyticGuard>>,
+    ) -> Self {
+        let current = Arc::clone(&self.dispatcher);
+        let updated = ToolDispatcher {
+            registry: Arc::clone(&current.registry),
+            policy: current.policy.clone(),
+            redactor: current.redactor.clone(),
+            elision: current.elision.clone(),
+            approval_handler: current.approval_handler.clone(),
+            concept_gate: current.concept_gate.clone(),
+            analytic_guard: Some(guard),
         };
         self.dispatcher = Arc::new(updated);
         self
@@ -7964,6 +8050,7 @@ mod tests {
                 verdict: agd_core::policy::RuleVerdict::Allow,
             }],
             desktop_allowlist: agd_core::policy::DesktopAllowlist::default(),
+            aesp_policy: None,
         };
 
         // Case A: verify_cmd exits 0 -> commits in 1 LLM call, strips <agd_commit_if_ok> tag.
@@ -8156,6 +8243,7 @@ mod tests {
                 verdict: agd_core::policy::RuleVerdict::Allow,
             }],
             desktop_allowlist: agd_core::policy::DesktopAllowlist::default(),
+            aesp_policy: None,
         };
         let dispatcher = ToolDispatcher::new(
             registry,
@@ -8293,6 +8381,7 @@ mod tests {
                 verdict: agd_core::policy::RuleVerdict::Allow,
             }],
             desktop_allowlist: agd_core::policy::DesktopAllowlist::default(),
+            aesp_policy: None,
         };
         let mut engine = TurnEngine::new(
             anthropic_router(Arc::clone(&transport)),
@@ -8967,6 +9056,7 @@ mod tests {
                 verdict: agd_core::policy::RuleVerdict::Allow,
             }],
             desktop_allowlist: agd_core::policy::DesktopAllowlist::default(),
+            aesp_policy: None,
         };
 
         let transport = Arc::new(MockTransport::new());
@@ -9516,5 +9606,82 @@ mod tests {
         assert!(out.result.is_error);
         assert!(out.result.content.contains("aessence analytic/8-idea gate blocked edit_file"));
         assert!(out.result.content.contains("incompossible-with"));
+    }
+
+    #[tokio::test]
+    async fn in_process_analytic_guard_blocks_blind_and_drifted_edits_without_daemon() {
+        let guard = Arc::new(std::sync::Mutex::new(
+            agd_core::aessence_engine::AnalyticGuard::new("secret_rs = forbidden\n", None, true)
+                .unwrap(),
+        ));
+        let dispatcher = ToolDispatcher::new(
+            ToolRegistry::new(),
+            PolicyConfig::default_personal(),
+            SecretRedactor::new(&[]),
+            ElisionConfig::default(),
+        )
+        .with_analytic_guard(Arc::clone(&guard));
+        let mut backend = InMemoryBackend::new();
+        let mut rseq = 0u64;
+        let mut tseq = 0u64;
+
+        let blind = dispatcher
+            .dispatch_call(
+                &mut backend,
+                &ShardId::Continuum,
+                &Principal::Continuum,
+                None,
+                TaintLevel::LocalRepo,
+                1,
+                &mut rseq,
+                &mut tseq,
+                &ToolCall {
+                    id: "tc-blind".into(),
+                    name: "edit_file".into(),
+                    arguments: json!({ "Path": "src/unseen.rs" }),
+                    malformed: None,
+                    repaired: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(blind.result.is_error);
+        assert!(blind.result.content.contains("not_incorporated"));
+
+        backend
+            .put_in_place(&ShardId::Continuum, "observed/src/ok.rs", Prop::Json, b"{}")
+            .unwrap();
+        guard
+            .lock()
+            .unwrap()
+            .sync_from_backend(&backend, &ShardId::Continuum)
+            .unwrap();
+        guard
+            .lock()
+            .unwrap()
+            .record_drift_batch(&["src/ok.rs".into()])
+            .unwrap();
+        let drifted = dispatcher
+            .dispatch_call(
+                &mut backend,
+                &ShardId::Continuum,
+                &Principal::Continuum,
+                None,
+                TaintLevel::LocalRepo,
+                2,
+                &mut rseq,
+                &mut tseq,
+                &ToolCall {
+                    id: "tc-drift".into(),
+                    name: "edit_file".into(),
+                    arguments: json!({ "Path": "src/ok.rs" }),
+                    malformed: None,
+                    repaired: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(drifted.result.is_error);
+        assert!(drifted.result.content.contains("grounds_changed"));
     }
 }

@@ -13,6 +13,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "aessence"
+version = "0.1.0"
+
+[[package]]
 name = "aex"
 version = "0.14.4"
 dependencies = [
@@ -106,6 +110,7 @@ dependencies = [
 name = "agd-core"
 version = "0.1.0"
 dependencies = [
+ "aessence",
  "agd-proto",
  "aho-corasick",
  "blake3",
@@ -166,6 +171,7 @@ dependencies = [
 name = "agd-runtime"
 version = "0.1.0"
 dependencies = [
+ "aessence",
  "agd-aex",
  "agd-client",
  "agd-core",

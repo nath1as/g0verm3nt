@@ -6,6 +6,7 @@ license.workspace = true
 description = "Continuum daemon, generic lifecycle hooks, Linux sandbox, dirty worktrees, and IPC for agathodaemon"
 
 [dependencies]
+aessence.workspace = true
 agd-aex.workspace = true
 agd-client.workspace = true
 agd-core.workspace = true

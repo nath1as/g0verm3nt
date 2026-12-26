@@ -241,6 +241,15 @@ pub(crate) fn remove(backend: &mut impl ContinuumBackend, id: &str) -> Result<()
     Ok(())
 }
 
+/// Compute the exact minimax cheapest clarifying question using Aessence's `clarify::plan`.
+pub fn plan_minimax_question(
+    candidates: &[agd_core::aessence_engine::ClarificationCandidate],
+    questions: &[agd_core::aessence_engine::ClarificationOption],
+) -> Result<agd_core::aessence_engine::ClarificationPlan> {
+    agd_core::aessence_engine::plan_clarification(candidates, questions)
+        .map_err(agd_core::schema::CoreError::Backend)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,5 +372,44 @@ mod tests {
         let mut legacy = exchange(6, None);
         legacy.node = None;
         assert!(already_answered(&question, &[legacy], "aessence"));
+    }
+
+    #[test]
+    fn plan_minimax_question_selects_optimal_distinguishing_prompt() {
+        use agd_core::aessence_engine::{
+            ClarificationCandidate, ClarificationOption, ClarifyAnswer,
+        };
+        let questions = vec![
+            ClarificationOption {
+                question: "Expensive?".into(),
+                cost: 5,
+            },
+            ClarificationOption {
+                question: "Cheap tie A?".into(),
+                cost: 1,
+            },
+            ClarificationOption {
+                question: "Cheap tie B?".into(),
+                cost: 1,
+            },
+        ];
+        let candidates = vec![
+            ClarificationCandidate {
+                label: "c1".into(),
+                answers: vec![ClarifyAnswer::Yes, ClarifyAnswer::Yes, ClarifyAnswer::No],
+            },
+            ClarificationCandidate {
+                label: "c2".into(),
+                answers: vec![ClarifyAnswer::No, ClarifyAnswer::No, ClarifyAnswer::Yes],
+            },
+            ClarificationCandidate {
+                label: "c3".into(),
+                answers: vec![ClarifyAnswer::Yes, ClarifyAnswer::Outstanding, ClarifyAnswer::Outstanding],
+            },
+        ];
+        let plan = plan_minimax_question(&candidates, &questions).unwrap();
+        assert_eq!(plan.worst_cost, 1);
+        assert_eq!(plan.optimal_first_indices, vec![1, 2]);
+        assert_eq!(plan.optimal_first_questions, vec!["Cheap tie A?", "Cheap tie B?"]);
     }
 }

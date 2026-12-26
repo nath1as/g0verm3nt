@@ -113,100 +113,100 @@ impl StaticDecider {
         let is_clear_readonly_lookup = is_readonly_lookup_prompt(&lower)
             && file_refs.len() <= 1
             && trimmed.chars().count() < 240;
+        let large_or_cross_crate = file_refs.len() > 2
+            || lower.contains("across crates")
+            || lower.contains("across modules")
+            || lower.contains("multi-file")
+            || spans_multiple_crates(&file_refs);
 
-        let (model_tier, strategy, confidence_bps, needs_tier2_probe, rationale) = if has_swarm {
-            (
-                ModelTierChoice::Standard,
+        let features = crate::aessence_engine::RouteFeatures {
+            prompt_len: trimmed.chars().count() as i64,
+            file_refs: file_refs.len() as i64,
+            is_untrusted: input.effective_taint == TaintLevel::UntrustedExternal,
+            explicit_delegation: contains_word(&lower, "subagent")
+                || contains_word(&lower, "subagents")
+                || contains_word(&lower, "swarm"),
+            has_swarm,
+            has_explore: has_explore_kw,
+            has_deep: has_deep_kw,
+            has_refactor: has_refactor_kw,
+            has_bugfix: has_bugfix_kw,
+            large_or_cross_crate,
+            readonly_lookup: is_clear_readonly_lookup,
+            confidence_bps: 0,
+        };
+
+        let aesp = crate::aessence_engine::default_route_program()
+            .eval_static(&features)
+            .expect("built-in .aesp route program must evaluate");
+
+        let model_tier = match aesp.tier.as_str() {
+            "deep" => ModelTierChoice::Deep,
+            "fast" => ModelTierChoice::Fast,
+            _ => ModelTierChoice::Standard,
+        };
+        let (strategy, confidence_bps, needs_tier2_probe, mut rationale) = match aesp.strategy.as_str() {
+            "swarm" => (
                 ExecutionStrategy::DelegateSwarm,
-                8_500,
-                false,
+                aesp.confidence_bps,
+                aesp.needs_probe,
                 "explicit swarm request".to_string(),
-            )
-        } else if file_refs.len() >= 4 || has_explore_kw {
-            let tier = if has_deep_kw {
-                ModelTierChoice::Deep
-            } else {
-                ModelTierChoice::Standard
-            };
-            (
-                tier,
+            ),
+            "explore" if file_refs.len() >= 4 || has_explore_kw => (
                 ExecutionStrategy::DelegateExplore,
-                8_500,
-                false,
+                aesp.confidence_bps,
+                aesp.needs_probe,
                 format!(
                     "broad codebase scope ({} file refs, explore_kw={has_explore_kw})",
                     file_refs.len()
                 ),
-            )
-        } else if has_deep_kw {
-            let strat = if file_refs.is_empty() {
-                ExecutionStrategy::DelegateExplore
-            } else {
-                ExecutionStrategy::BatchEditVerify
-            };
-            (
-                ModelTierChoice::Deep,
-                strat,
-                8_500,
-                false,
+            ),
+            "explore" => (
+                ExecutionStrategy::DelegateExplore,
+                aesp.confidence_bps,
+                aesp.needs_probe,
                 "deep reasoning / design / audit keyword detected".to_string(),
-            )
-        } else if has_refactor_kw {
-            let large_or_cross_crate = file_refs.len() > 2
-                || lower.contains("across crates")
-                || lower.contains("across modules")
-                || lower.contains("multi-file")
-                || spans_multiple_crates(&file_refs);
-            let tier = if large_or_cross_crate {
-                ModelTierChoice::Standard
-            } else {
-                ModelTierChoice::Fast
-            };
-            (
-                tier,
+            ),
+            "batch" if has_deep_kw => (
                 ExecutionStrategy::BatchEditVerify,
-                8_500,
-                false,
+                aesp.confidence_bps,
+                aesp.needs_probe,
+                "deep reasoning / design / audit keyword detected".to_string(),
+            ),
+            "batch" if has_refactor_kw => (
+                ExecutionStrategy::BatchEditVerify,
+                aesp.confidence_bps,
+                aesp.needs_probe,
                 format!("refactor / multi-file change ({} file refs)", file_refs.len()),
-            )
-        } else if has_bugfix_kw {
-            let tier = if file_refs.len() > 2 {
-                ModelTierChoice::Standard
-            } else {
-                ModelTierChoice::Fast
-            };
-            (
-                tier,
+            ),
+            "batch" if has_bugfix_kw => (
                 ExecutionStrategy::BatchEditVerify,
-                8_500,
-                false,
+                aesp.confidence_bps,
+                aesp.needs_probe,
                 format!("targeted bugfix/test-fix ({} file refs)", file_refs.len()),
-            )
-        } else if trimmed.chars().count() < 120 && file_refs.len() <= 1 {
-            (
-                ModelTierChoice::Fast,
+            ),
+            "inline" if trimmed.chars().count() < 120 && file_refs.len() <= 1 => (
                 ExecutionStrategy::DirectInline,
-                9_000,
-                false,
+                aesp.confidence_bps,
+                aesp.needs_probe,
                 "short direct greeting/status/recall".to_string(),
-            )
-        } else if is_clear_readonly_lookup {
-            (
-                ModelTierChoice::Fast,
+            ),
+            "inline" => (
                 ExecutionStrategy::DirectInline,
-                8_500,
-                false,
+                aesp.confidence_bps,
+                aesp.needs_probe,
                 "clear read-only/lookup request".to_string(),
-            )
-        } else {
-            (
-                ModelTierChoice::Standard,
+            ),
+            _ => (
                 ExecutionStrategy::BatchEditVerify,
-                5_000,
-                true,
+                aesp.confidence_bps,
+                aesp.needs_probe,
                 "ambiguous medium/long prompt requires tier2 probe".to_string(),
-            )
+            ),
         };
+        if aesp.clash {
+            rationale.push_str("; aessence routing clash detected");
+        }
 
         RoutingDecision {
             model_tier,
@@ -218,6 +218,91 @@ impl StaticDecider {
             needs_tier2_probe,
             rationale,
         }
+    }
+
+    /// Evaluate `input` using a custom compiled `.aesp` [`crate::aessence_engine::AespRouteProgram`].
+    pub fn evaluate_with_aesp(
+        input: &DeciderInput,
+        program: &crate::aessence_engine::AespRouteProgram,
+    ) -> std::result::Result<RoutingDecision, String> {
+        let trimmed = input.user_text.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let file_refs = extract_distinct_file_refs(trimmed);
+        let features = crate::aessence_engine::RouteFeatures {
+            prompt_len: trimmed.chars().count() as i64,
+            file_refs: file_refs.len() as i64,
+            is_untrusted: input.effective_taint == TaintLevel::UntrustedExternal,
+            explicit_delegation: contains_word(&lower, "subagent")
+                || contains_word(&lower, "subagents")
+                || contains_word(&lower, "swarm"),
+            has_swarm: contains_word(&lower, "swarm") || lower.contains("parallel workers"),
+            has_explore: lower.contains("architecture")
+                || lower.contains("across all crates")
+                || lower.contains("audit entire")
+                || lower.contains("entire codebase")
+                || lower.contains("whole codebase"),
+            has_deep: contains_word(&lower, "deep")
+                || contains_word(&lower, "prove")
+                || contains_word(&lower, "redesign")
+                || lower.contains("security audit")
+                || lower.contains("root cause")
+                || lower.contains("race condition")
+                || contains_word(&lower, "deadlock")
+                || contains_word(&lower, "diagnose"),
+            has_refactor: contains_word(&lower, "refactor")
+                || contains_word(&lower, "refactoring")
+                || contains_word(&lower, "restructure")
+                || lower.contains("multi-file")
+                || lower.contains("across multiple files")
+                || lower.contains("across files")
+                || lower.contains("across modules")
+                || lower.contains("across crates"),
+            has_bugfix: contains_word(&lower, "fix")
+                || contains_word(&lower, "bugfix")
+                || contains_word(&lower, "test")
+                || contains_word(&lower, "tests")
+                || contains_word(&lower, "bug")
+                || contains_word(&lower, "bugs")
+                || contains_word(&lower, "failing")
+                || contains_word(&lower, "clippy")
+                || lower.contains("test-run"),
+            large_or_cross_crate: file_refs.len() > 2
+                || lower.contains("across crates")
+                || lower.contains("across modules")
+                || lower.contains("multi-file")
+                || spans_multiple_crates(&file_refs),
+            readonly_lookup: is_readonly_lookup_prompt(&lower)
+                && file_refs.len() <= 1
+                && trimmed.chars().count() < 240,
+            confidence_bps: 0,
+        };
+        let aesp = program.eval_static(&features)?;
+        let model_tier = match aesp.tier.as_str() {
+            "deep" => ModelTierChoice::Deep,
+            "fast" => ModelTierChoice::Fast,
+            _ => ModelTierChoice::Standard,
+        };
+        let strategy = match aesp.strategy.as_str() {
+            "swarm" => ExecutionStrategy::DelegateSwarm,
+            "explore" => ExecutionStrategy::DelegateExplore,
+            "inline" => ExecutionStrategy::DirectInline,
+            _ => ExecutionStrategy::BatchEditVerify,
+        };
+        let rationale = if aesp.clash {
+            "custom .aesp route; clash detected".to_string()
+        } else {
+            "custom .aesp route".to_string()
+        };
+        Ok(RoutingDecision {
+            model_tier,
+            strategy,
+            mount_shards: select_mount_candidates(input),
+            activate_bank1_tools: detect_bank1_tools(&lower),
+            confidence_bps: aesp.confidence_bps,
+            decided_by: DeciderTier::StaticTier1,
+            needs_tier2_probe: aesp.needs_probe,
+            rationale,
+        })
     }
 }
 
@@ -337,9 +422,22 @@ impl EpistemologicalGate {
     pub fn apply(input: &DeciderInput, mut candidate: RoutingDecision) -> RoutingDecision {
         let mut gate_notes: Vec<&'static str> = Vec::new();
         let lower = input.user_text.to_ascii_lowercase();
+        let file_refs = extract_distinct_file_refs(&input.user_text);
+        let explicit_delegation = contains_word(&lower, "subagent")
+            || contains_word(&lower, "subagents")
+            || contains_word(&lower, "swarm");
+        let gate_flags = crate::aessence_engine::default_route_program()
+            .eval_gate(&crate::aessence_engine::RouteFeatures {
+                is_untrusted: input.effective_taint == TaintLevel::UntrustedExternal,
+                file_refs: file_refs.len() as i64,
+                explicit_delegation,
+                confidence_bps: candidate.confidence_bps as i64,
+                ..Default::default()
+            })
+            .expect("built-in .aesp gate must evaluate");
 
         // 1. Taint safety invariant for untrusted external inputs.
-        if input.effective_taint == TaintLevel::UntrustedExternal {
+        if gate_flags.strip_taint {
             let before_tools = candidate.activate_bank1_tools.len();
             candidate.activate_bank1_tools.retain(|tool| {
                 !matches!(
@@ -365,19 +463,14 @@ impl EpistemologicalGate {
         if matches!(
             candidate.strategy,
             ExecutionStrategy::DelegateExplore | ExecutionStrategy::DelegateSwarm
-        ) {
-            let file_refs = extract_distinct_file_refs(&input.user_text);
-            let explicit_delegation = contains_word(&lower, "subagent")
-                || contains_word(&lower, "subagents")
-                || contains_word(&lower, "swarm");
-            if (1..=2).contains(&file_refs.len()) && !explicit_delegation {
-                candidate.strategy = ExecutionStrategy::BatchEditVerify;
-                gate_notes.push("crossover gate overrode delegation for 1-2 files");
-            }
+        ) && gate_flags.crossover_batch
+        {
+            candidate.strategy = ExecutionStrategy::BatchEditVerify;
+            gate_notes.push("crossover gate overrode delegation for 1-2 files");
         }
 
         // 3. Low-confidence / OOD fallback.
-        if candidate.confidence_bps < 5_500 {
+        if gate_flags.low_conf_fallback {
             candidate.model_tier = ModelTierChoice::Standard;
             candidate.strategy = ExecutionStrategy::BatchEditVerify;
             gate_notes.push("low-confidence fallback to standard batch");
