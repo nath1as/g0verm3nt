@@ -3863,8 +3863,16 @@ async fn execute_queued_turn(
         && discover_direct_reply.is_none()
         && speculative_direct_reply.is_none()
     {
-        crate::symbolic_repair::try_symbolic_rust_repair(&res.workspace_root, &turn.user_text)
-            .map(|r| r.summary)
+        let cb_url = res
+            .concept_bridge
+            .as_ref()
+            .map(|c| c.daemon_base_url.as_str());
+        crate::symbolic_repair::try_symbolic_rust_repair_with_action(
+            &res.workspace_root,
+            &turn.user_text,
+            cb_url,
+        )
+        .map(|r| r.summary)
     } else {
         None
     };

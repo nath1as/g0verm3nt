@@ -202,12 +202,68 @@ fn apply_line_mutation(src: &str, m: &GuardMutation) -> Option<String> {
     Some(out)
 }
 
+fn query_concept_action(daemon_url: &str, fault_text: &str) -> Option<(String, bool)> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+    let rest = daemon_url.trim().strip_prefix("http://")?;
+    let (host_port, _) = rest.split_once('/').unwrap_or((rest, ""));
+    let mut stream = TcpStream::connect(host_port).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
+    let body = serde_json::json!({
+        "fault_text": fault_text,
+        "motif_hits": 0,
+        "has_clash": false,
+    })
+    .to_string();
+    let req = format!(
+        "POST /v1/aessence/action HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    let (_, json_body) = resp.split_once("\r\n\r\n")?;
+    let v: serde_json::Value = serde_json::from_str(json_body.trim()).ok()?;
+    let action = v.get("action")?.as_str()?.to_string();
+    let escalate = v.get("escalate").and_then(|b| b.as_bool()).unwrap_or(false);
+    Some((action, escalate))
+}
+
+fn action_priority(action: &str, strategy: &str) -> u8 {
+    match action {
+        "tighten_lower_bound" | "tighten_upper_bound"
+            if strategy == "arith_synth_guard" || strategy.starts_with("tighten_lower") =>
+        {
+            0
+        }
+        "flip_comparison"
+            if strategy == "flip_cmp" || strategy.starts_with("shift_") =>
+        {
+            0
+        }
+        "add_pin_or_guard" if strategy.starts_with("pin_aware_evict") => 0,
+        _ => 1,
+    }
+}
+
 /// Attempt bounded, test-verified symbolic repair over a failing Rust workspace at `0` LLM tokens.
 /// Returns `None` if the baseline already passes or no candidate passes cleanly; rolls back all
 /// modified files verbatim on every non-passing candidate.
 pub fn try_symbolic_rust_repair(
     workspace_root: &Path,
     user_text: &str,
+) -> Option<SymbolicRepairReceipt> {
+    try_symbolic_rust_repair_with_action(workspace_root, user_text, None)
+}
+
+/// Action-guided variant: queries `concept_daemon_url`'s `POST /v1/aessence/action` before
+/// running trial compiles. Immediately skips repair (`0 ms` wasted) on `escalate_to_llm`.
+pub fn try_symbolic_rust_repair_with_action(
+    workspace_root: &Path,
+    user_text: &str,
+    concept_daemon_url: Option<&str>,
 ) -> Option<SymbolicRepairReceipt> {
     if !should_attempt_repair(user_text) {
         return None;
@@ -236,6 +292,20 @@ pub fn try_symbolic_rust_repair(
     }
     let witnesses = extract_test_io_witnesses(&model);
 
+    let preferred_action = if let Some(url) = concept_daemon_url {
+        let slice_txt = loc.format_compact_slice(4);
+        if let Some((act, escalate)) = query_concept_action(url, &slice_txt) {
+            if escalate || act == "escalate_to_llm" {
+                return None;
+            }
+            Some(act)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut candidates: Vec<GuardMutation> = Vec::new();
     let mut seen_sites = BTreeSet::new();
     for r in &loc.ranked {
@@ -256,6 +326,9 @@ pub fn try_symbolic_rust_repair(
             snippet: r.snippet.clone(),
         };
         candidates.extend(generate_guard_mutations(&site, src, &witnesses));
+    }
+    if let Some(ref act) = preferred_action {
+        candidates.sort_by_key(|m| action_priority(act, m.strategy));
     }
     candidates.truncate(MAX_ATTEMPTS);
 
@@ -414,5 +487,88 @@ fn test_cache_respects_pin() {
         };
         let (ok, fails, log) = runner.run();
         assert!(ok && fails == 0, "patched repo still failing:\n{log}");
+    }
+
+    #[test]
+    fn action_daemon_escalate_skips_trial_compiles() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut st, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = st.read(&mut buf);
+            let body = r#"{"action":"escalate_to_llm","confidence":1.0,"escalate":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = st.write_all(resp.as_bytes());
+        });
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        let orig = "pub fn f(x: i64) -> i64 {\n    if x <= 1 {\n        0\n    } else {\n        x\n    }\n}\n\n#[test]\nfn test_f() {\n    assert_eq!(f(1), 1);\n}\n";
+        fs::write(dir.path().join("src/lib.rs"), orig).unwrap();
+        let res = try_symbolic_rust_repair_with_action(
+            dir.path(),
+            "Fix failing test_f",
+            Some(&format!("http://{addr}")),
+        );
+        srv.join().unwrap();
+        assert!(res.is_none(), "escalate_to_llm must skip repair");
+        assert_eq!(fs::read_to_string(dir.path().join("src/lib.rs")).unwrap(), orig);
+    }
+
+    #[test]
+    fn repairs_qwen4_task3_three_tuple_cache_and_parse_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            "mod parser;\nmod cache;\npub use parser::parse_limit;\npub use cache::LruPinCache;\n\
+#[cfg(test)] mod tests { use super::*; #[test] fn t_parse() { assert_eq!(parse_limit(\"0\"), None); assert_eq!(parse_limit(\"1\"), Some(1)); assert_eq!(parse_limit(\"8\"), Some(8)); } \
+#[test] fn t_cache() { let mut c = LruPinCache::new(2); c.insert(\"a\", \"1\", true); c.insert(\"b\", \"2\", false); c.insert(\"c\", \"3\", false); assert_eq!(c.get(\"a\").as_deref(), Some(\"1\")); assert_eq!(c.get(\"b\"), None); assert_eq!(c.get(\"c\").as_deref(), Some(\"3\")); } }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/parser.rs"),
+            "pub fn parse_limit(s: &str) -> Option<usize> {\n    let n: usize = s.trim().parse().ok()?;\n    if n <= 1 { return None; }\n    Some(n)\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/cache.rs"),
+            r#"pub struct LruPinCache {
+    cap: usize,
+    items: Vec<(String, String, bool)>,
+}
+impl LruPinCache {
+    pub fn new(cap: usize) -> Self { Self { cap, items: Vec::new() } }
+    pub fn insert(&mut self, k: &str, v: &str, pinned: bool) {
+        if let Some(pos) = self.items.iter().position(|e| e.0 == k) {
+            self.items.remove(pos);
+        } else if self.items.len() >= self.cap {
+            self.items.remove(0);
+        }
+        self.items.push((k.to_string(), v.to_string(), pinned));
+    }
+    pub fn get(&mut self, k: &str) -> Option<String> {
+        let pos = self.items.iter().position(|e| e.0 == k)?;
+        let item = self.items.remove(pos);
+        let val = item.1.clone();
+        self.items.push(item);
+        Some(val)
+    }
+}
+"#,
+        )
+        .unwrap();
+        let receipt = try_symbolic_rust_repair(
+            dir.path(),
+            "Fix failing tests in src/parser.rs and src/cache.rs",
+        )
+        .expect("should repair Qwen4 Task 3 fixture at 0 LLM tokens");
+        assert_eq!(receipt.files_patched.len(), 2, "receipt={receipt:?}");
+        assert!(receipt.summary.contains("0 LLM tokens"));
     }
 }
