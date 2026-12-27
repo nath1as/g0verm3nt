@@ -69,8 +69,47 @@ fn value_contains_cache_control(v: &Value) -> bool {
     }
 }
 
-/// Automatically inject up to 3 rolling Anthropic `cache_control: { "type": "ephemeral" }`
-/// breakpoints (`tools[-1]`, `system[-1]`, `messages[len - 2]`) when the client supplied none.
+fn json_text_len(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.len(),
+        Value::Array(arr) => arr.iter().map(json_text_len).sum(),
+        Value::Object(map) => {
+            map.get("text").and_then(Value::as_str).map_or(0, str::len)
+                + map.get("content").map_or(0, json_text_len)
+        }
+        _ => 0,
+    }
+}
+
+fn mark_message_ephemeral(msg: &mut Value, cc: &Value) -> bool {
+    let Some(content) = msg.get_mut("content") else {
+        return false;
+    };
+    match content {
+        Value::String(s) if !s.is_empty() => {
+            let text = s.clone();
+            *content = json!([{
+                "type": "text",
+                "text": text,
+                "cache_control": cc.clone()
+            }]);
+            true
+        }
+        Value::Array(arr) => {
+            if let Some(Value::Object(last)) = arr.last_mut() {
+                last.insert("cache_control".to_string(), cc.clone());
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Automatically inject up to 4 rolling Anthropic `cache_control: { "type": "ephemeral" }`
+/// breakpoints (`tools[-1]`, `system[-1]`, `messages[len - 2]`, and for long sessions
+/// `messages[len - 4]` when `len >= 6 && total_chars >= 16_000`) when the client supplied none.
 pub fn inject_anthropic_cache_breakpoints(req_json: &mut Value) -> usize {
     if value_contains_cache_control(req_json) {
         return 0;
@@ -109,26 +148,16 @@ pub fn inject_anthropic_cache_breakpoints(req_json: &mut Value) -> usize {
     if let Some(Value::Array(msgs)) = req_json.get_mut("messages")
         && msgs.len() >= 2
     {
-        let idx = msgs.len() - 2;
-        if let Some(content) = msgs[idx].get_mut("content") {
-            match content {
-                Value::String(s) if !s.is_empty() => {
-                    let text = s.clone();
-                    *content = json!([{
-                        "type": "text",
-                        "text": text,
-                        "cache_control": cc
-                    }]);
-                    injected += 1;
-                }
-                Value::Array(arr) => {
-                    if let Some(Value::Object(last)) = arr.last_mut() {
-                        last.insert("cache_control".to_string(), cc);
-                        injected += 1;
-                    }
-                }
-                _ => {}
+        let total_chars: usize = msgs.iter().map(json_text_len).sum();
+        if msgs.len() >= 6 && total_chars >= 16_000 {
+            let earlier = msgs.len() - 4;
+            if mark_message_ephemeral(&mut msgs[earlier], &cc) {
+                injected += 1;
             }
+        }
+        let idx = msgs.len() - 2;
+        if mark_message_ephemeral(&mut msgs[idx], &cc) {
+            injected += 1;
         }
     }
 
@@ -168,6 +197,10 @@ pub fn compact_anthropic_messages(messages: &mut [Value]) -> usize {
             }
         }
     }
+    saved = saved.saturating_add(crate::api_limits::distill_assistant_tool_narration(
+        messages,
+        UsageDialect::Anthropic,
+    ));
     saved
 }
 
@@ -203,6 +236,10 @@ pub fn compact_responses_input(input: &mut [Value]) -> usize {
             saved = saved.saturating_add(delta);
         }
     }
+    saved = saved.saturating_add(crate::api_limits::distill_assistant_tool_narration(
+        input,
+        UsageDialect::OpenAiResponses,
+    ));
     saved
 }
 
@@ -415,6 +452,82 @@ pub async fn handle_anthropic_messages(
         select_anthropic_model_tier(&req_json, cfg, meta.auto_routing, loop_detected);
     req_json["model"] = Value::String(selected_model.clone());
 
+    if let Some(pool) = meta.shared_pool.as_deref()
+        && let Some(hit) = crate::api_limits::try_public_analytic_scope_grounding(
+            &req_json,
+            pool,
+            UsageDialect::Anthropic,
+        )
+    {
+        match hit {
+            crate::api_limits::PublicScopeHit::DirectAnswer(ans) => {
+                let est_saved = tokens_saved.saturating_add((ans.len() / 4).max(1) as u64);
+                if stream {
+                    let start = json!({
+                        "type": "message_start",
+                        "message": { "id": "msg_aess_pub", "type": "message", "role": "assistant", "model": selected_model, "content": [], "usage": { "input_tokens": 0, "output_tokens": 0 } }
+                    });
+                    let block_start = json!({
+                        "type": "content_block_start", "index": 0,
+                        "content_block": { "type": "text", "text": "" }
+                    });
+                    let delta = json!({
+                        "type": "content_block_delta", "index": 0,
+                        "delta": { "type": "text_delta", "text": ans }
+                    });
+                    let sse = format!(
+                        "event: message_start\ndata: {start}\n\nevent: content_block_start\ndata: {block_start}\n\nevent: content_block_delta\ndata: {delta}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":0}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+                    );
+                    return Ok(ProxyResponse {
+                        status: 200,
+                        content_type: "text/event-stream".to_string(),
+                        body: ProxyBody::Buffered(Zeroizing::new(sse.into_bytes())),
+                        route: "fast".to_string(),
+                        selected_model,
+                        zero_token_hit: true,
+                        truncation_escalated: false,
+                        prompt_tokens: 0,
+                        cached_prompt_tokens: 0,
+                        completion_tokens: 0,
+                        tokens_saved: est_saved,
+                    });
+                }
+                let payload = json!({
+                    "id": "msg_aess_pub",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": selected_model,
+                    "content": [{ "type": "text", "text": ans }],
+                    "stop_reason": "end_turn",
+                    "usage": { "input_tokens": 0, "output_tokens": 0 }
+                });
+                let body = Zeroizing::new(
+                    serde_json::to_vec(&payload).map_err(|_| ProxyError::InvalidResponse)?,
+                );
+                return Ok(ProxyResponse {
+                    status: 200,
+                    content_type: "application/json".to_string(),
+                    body: ProxyBody::Buffered(body),
+                    route: "fast".to_string(),
+                    selected_model,
+                    zero_token_hit: true,
+                    truncation_escalated: false,
+                    prompt_tokens: 0,
+                    cached_prompt_tokens: 0,
+                    completion_tokens: 0,
+                    tokens_saved: est_saved,
+                });
+            }
+            crate::api_limits::PublicScopeHit::GroundBlock(block) => {
+                crate::api_limits::append_public_ground_block(
+                    &mut req_json,
+                    &block,
+                    UsageDialect::Anthropic,
+                );
+            }
+        }
+    }
+
     if let Some((code, _fam)) =
         try_zero_token_non_tool_synth(&req_json, UsageDialect::Anthropic)
     {
@@ -501,6 +614,9 @@ pub async fn handle_anthropic_messages(
     {
         thinking.insert("budget_tokens".to_string(), json!(1_024));
     }
+    if meta.compact_out {
+        crate::api_limits::append_compact_out_directive(&mut req_json, UsageDialect::Anthropic);
+    }
     if cfg.inject_cache_breakpoints {
         inject_anthropic_cache_breakpoints(&mut req_json);
     }
@@ -550,8 +666,26 @@ pub async fn handle_anthropic_messages(
     let mut truncation_escalated = false;
     let (mut pt, mut cached_pt, mut ct_tok) = (0u64, 0u64, 0u64);
     if (200..300).contains(&status)
-        && let Ok(parsed) = serde_json::from_slice::<Value>(&body)
+        && let Ok(mut parsed) = serde_json::from_slice::<Value>(&body)
     {
+        let mut modified = 0usize;
+        if meta.compact_out {
+            modified += crate::api_limits::rehydrate_compact_edit_tool_calls(
+                &req_json,
+                &mut parsed,
+                UsageDialect::Anthropic,
+            );
+        }
+        modified += crate::api_limits::maybe_batch_parallel_reads(
+            &req_json,
+            &mut parsed,
+            UsageDialect::Anthropic,
+        );
+        if modified > 0
+            && let Ok(fixed) = serde_json::to_vec(&parsed)
+        {
+            body = Zeroizing::new(fixed);
+        }
         let (p0, c0, o0) = extract_usage_counts_for_dialect(&parsed, UsageDialect::Anthropic);
         pt = p0;
         cached_pt = c0;
@@ -703,6 +837,72 @@ pub async fn handle_openai_responses(
     }
     req_json["model"] = Value::String(selected_model.clone());
 
+    if let Some(pool) = meta.shared_pool.as_deref()
+        && let Some(hit) = crate::api_limits::try_public_analytic_scope_grounding(
+            &req_json,
+            pool,
+            UsageDialect::OpenAiResponses,
+        )
+    {
+        match hit {
+            crate::api_limits::PublicScopeHit::DirectAnswer(ans) => {
+                let est_saved = tokens_saved.saturating_add((ans.len() / 4).max(1) as u64);
+                let resp_json = json!({
+                    "id": "resp_aess_pub",
+                    "object": "response",
+                    "model": selected_model,
+                    "status": "completed",
+                    "output": [{
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": ans }]
+                    }],
+                    "usage": { "input_tokens": 0, "output_tokens": 0, "total_tokens": 0 }
+                });
+                if stream {
+                    let done = json!({ "type": "response.completed", "response": resp_json });
+                    let sse = format!("event: response.completed\ndata: {done}\n\n");
+                    return Ok(ProxyResponse {
+                        status: 200,
+                        content_type: "text/event-stream".to_string(),
+                        body: ProxyBody::Buffered(Zeroizing::new(sse.into_bytes())),
+                        route: "fast".to_string(),
+                        selected_model,
+                        zero_token_hit: true,
+                        truncation_escalated: false,
+                        prompt_tokens: 0,
+                        cached_prompt_tokens: 0,
+                        completion_tokens: 0,
+                        tokens_saved: est_saved,
+                    });
+                }
+                let body = Zeroizing::new(
+                    serde_json::to_vec(&resp_json).map_err(|_| ProxyError::InvalidResponse)?,
+                );
+                return Ok(ProxyResponse {
+                    status: 200,
+                    content_type: "application/json".to_string(),
+                    body: ProxyBody::Buffered(body),
+                    route: "fast".to_string(),
+                    selected_model,
+                    zero_token_hit: true,
+                    truncation_escalated: false,
+                    prompt_tokens: 0,
+                    cached_prompt_tokens: 0,
+                    completion_tokens: 0,
+                    tokens_saved: est_saved,
+                });
+            }
+            crate::api_limits::PublicScopeHit::GroundBlock(block) => {
+                crate::api_limits::append_public_ground_block(
+                    &mut req_json,
+                    &block,
+                    UsageDialect::OpenAiResponses,
+                );
+            }
+        }
+    }
+
     if let Some((code, _fam)) =
         try_zero_token_non_tool_synth(&req_json, UsageDialect::OpenAiResponses)
     {
@@ -785,6 +985,12 @@ pub async fn handle_openai_responses(
         obj.insert("reasoning".to_string(), json!({ "effort": "low" }));
     }
 
+    if meta.compact_out {
+        crate::api_limits::append_compact_out_directive(
+            &mut req_json,
+            UsageDialect::OpenAiResponses,
+        );
+    }
     if cfg.inject_prompt_cache_key && req_json.get("prompt_cache_key").is_none() {
         let key = compute_responses_cache_key(&meta.tenant_id, &req_json);
         if let Some(obj) = req_json.as_object_mut() {
@@ -838,7 +1044,19 @@ pub async fn handle_openai_responses(
         pt = p0;
         cached_pt = c0;
         ct_tok = o0;
-        let (repairs, fc_valid) = crate::proxy_accel::repair_nonstream_tool_calls(
+        let (mut repairs, fc_valid) = crate::proxy_accel::repair_nonstream_tool_calls(
+            &req_json,
+            &mut parsed,
+            UsageDialect::OpenAiResponses,
+        );
+        if meta.compact_out {
+            repairs += crate::api_limits::rehydrate_compact_edit_tool_calls(
+                &req_json,
+                &mut parsed,
+                UsageDialect::OpenAiResponses,
+            );
+        }
+        repairs += crate::api_limits::maybe_batch_parallel_reads(
             &req_json,
             &mut parsed,
             UsageDialect::OpenAiResponses,
@@ -1023,6 +1241,26 @@ mod tests {
         );
         // Must not overwrite client-managed breakpoints.
         assert_eq!(inject_anthropic_cache_breakpoints(&mut req), 0);
+
+        // Long conversations get a 4th rolling checkpoint at messages[len - 4].
+        let mut long_req = json!({
+            "model": "claude-sonnet-4-5",
+            "system": "Be helpful.",
+            "tools": [{ "name": "bash", "input_schema": { "type": "object" } }],
+            "messages": (0..6).map(|i| json!({
+                "role": if i % 2 == 0 { "user" } else { "assistant" },
+                "content": "a".repeat(3_500)
+            })).collect::<Vec<_>>()
+        });
+        assert_eq!(inject_anthropic_cache_breakpoints(&mut long_req), 4);
+        assert_eq!(
+            long_req["messages"][2]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+        assert_eq!(
+            long_req["messages"][4]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
     }
 
     #[tokio::test]
@@ -1056,6 +1294,7 @@ mod tests {
                 usage_ledger: None,
                 auto_routing: true,
                 concise: false,
+                ..ProxyRequestMeta::default()
             },
         )
         .await
@@ -1081,6 +1320,7 @@ mod tests {
                 usage_ledger: None,
                 auto_routing: true,
                 concise: false,
+                ..ProxyRequestMeta::default()
             },
         )
         .await

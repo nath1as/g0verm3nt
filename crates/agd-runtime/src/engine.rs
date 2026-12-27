@@ -3912,7 +3912,29 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                         if let Some(last) = mat_input.tier2_exchanges.last_mut() {
                             *last = exchange_view(&current_exchange, &midturn).into_owned();
                         }
-                        plan = resolve.materialize(&mat_input)?;
+                        plan = match resolve.materialize(&mat_input) {
+                            Ok(p) => p,
+                            Err(CoreError::BudgetExceeded { .. }) => {
+                                let mut recovered = None;
+                                for keep_tail in [8usize, 4, 2] {
+                                    if let Some(last) = mat_input.tier2_exchanges.last_mut()
+                                        && trim_oldest_masked_steps(last, keep_tail)
+                                        && let Ok(p) = resolve.materialize(&mat_input)
+                                    {
+                                        recovered = Some(p);
+                                        break;
+                                    }
+                                }
+                                match recovered {
+                                    Some(p) => p,
+                                    None => return Err(CoreError::BudgetExceeded {
+                                        needed: 0,
+                                        budget: config.budget_tokens,
+                                    }.into()),
+                                }
+                            }
+                            Err(e) => return Err(e.into()),
+                        };
                     }
                     if (advanced && !over(&plan, MIDTURN_LOW_WATER_PCT)) || keep == 1 {
                         break;
@@ -4166,10 +4188,23 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                         plan.estimated_tokens,
                     ) {
                         Ok(plan) => plan,
-                        // Still above the shrunk budget with only the latest step verbatim: the
-                        // retry decides (the provider's count is the authority).
+                        // Still above the shrunk budget with only the latest step verbatim: trim
+                        // oldest masked steps progressively before letting the retry decide.
                         Err(CoreError::BudgetExceeded { .. }) if compacted => {
-                            resolve.materialize(&mat_input)?
+                            let mut recovered = None;
+                            for keep_tail in [8usize, 4, 2] {
+                                if let Some(last) = mat_input.tier2_exchanges.last_mut()
+                                    && trim_oldest_masked_steps(last, keep_tail)
+                                    && let Ok(p) = resolve.materialize(&mat_input)
+                                {
+                                    recovered = Some(p);
+                                    break;
+                                }
+                            }
+                            match recovered {
+                                Some(p) => p,
+                                None => resolve.materialize(&mat_input)?,
+                            }
                         }
                         Err(e) => return Err(e.into()),
                     };
@@ -5510,19 +5545,26 @@ fn compact_steps_for_view(
             })
             .collect();
         for block in &mut step.blocks {
-            if let ContentBlock::ToolUse(call) = block
-                && let Some(args) = call.arguments.as_object_mut()
-            {
-                for (key, value) in args.iter_mut() {
-                    if let Some(text) = value.as_str()
-                        && text.len() > MIDTURN_ARG_BYTES
-                    {
-                        *value = Value::String(format!(
-                            "[compacted mid-turn: {key} argument, {} bytes]",
-                            text.len()
-                        ));
+            match block {
+                ContentBlock::ToolUse(call) => {
+                    if let Some(args) = call.arguments.as_object_mut() {
+                        for (key, value) in args.iter_mut() {
+                            if let Some(text) = value.as_str()
+                                && text.len() > MIDTURN_ARG_BYTES
+                            {
+                                *value = Value::String(format!(
+                                    "[compacted mid-turn: {key} argument, {} bytes]",
+                                    text.len()
+                                ));
+                            }
+                        }
                     }
                 }
+                ContentBlock::Text { text } if text.len() > 320 => {
+                    let bytes = text.len();
+                    *text = format!("[compacted mid-turn text, {bytes} bytes]");
+                }
+                _ => {}
             }
         }
         for tr in &mut step.tool_results {
@@ -5573,6 +5615,24 @@ fn compact_steps_for_view(
         }
     }
     out
+}
+
+/// Drop oldest mid-turn steps beyond `keep_tail` (always preserving at least `keep_tail.max(2)`
+/// latest steps) strictly on a rendered view copy so long turns never crash with `BudgetExceeded`.
+fn trim_oldest_masked_steps(ex: &mut StreamExchange, keep_tail: usize) -> bool {
+    let keep = keep_tail.max(2);
+    if ex.steps.len() <= keep {
+        return false;
+    }
+    let drop_n = ex.steps.len() - keep;
+    ex.steps.drain(0..drop_n);
+    if let Some(first) = ex.steps.first_mut() {
+        let note = "[older mid-turn steps trimmed to stay within context budget]";
+        if !first.post_tool_notices.iter().any(|n| n == note) {
+            first.post_tool_notices.insert(0, note.to_string());
+        }
+    }
+    true
 }
 
 /// Report one marker advance: tell the tools that earlier results may be out of the model's
@@ -10236,5 +10296,55 @@ mod tests {
             .await
             .unwrap();
         assert!(!r2.truncated, "end_turn stop_reason must keep TurnReport.truncated false");
+    }
+
+    #[test]
+    fn trim_oldest_masked_steps_and_text_compaction_shrink_long_exchanges() {
+        use agd_core::schema::{InputSource, ModelId, ProviderId, TaintLevel, TurnOutcome};
+        let steps: Vec<AssistantStep> = (0..40)
+            .map(|i| AssistantStep {
+                model: ModelId::new(ProviderId::Local, "test"),
+                blocks: vec![
+                    ContentBlock::Text { text: format!("long reasoning step {i}: {}", "x".repeat(600)) },
+                    ContentBlock::ToolUse(ToolCall {
+                        id: format!("c{i}"),
+                        name: "bash".to_string(),
+                        arguments: json!({"command": "pytest"}),
+                        malformed: None,
+                        repaired: false,
+                    }),
+                ],
+                tool_results: vec![ToolResult {
+                    tool_call_id: format!("c{i}"),
+                    content: "line\n".repeat(200),
+                    is_error: false,
+                    taint: TaintLevel::LocalRepo,
+                }],
+                post_tool_notices: Vec::new(),
+            })
+            .collect();
+
+        let compacted = compact_steps_for_view(&steps, 38, &HashMap::new());
+        match &compacted[0].blocks[0] {
+            ContentBlock::Text { text } => assert!(text.contains("[compacted mid-turn text,"), "{text}"),
+            other => panic!("unexpected block: {other:?}"),
+        }
+
+        let mut ex = StreamExchange {
+            node: None,
+            seq: 1,
+            source: InputSource::InteractiveUser,
+            user_text: "migrate".to_string(),
+            pre_turn_context: None,
+            images: Vec::new(),
+            taint: TaintLevel::LocalRepo,
+            steps: compacted,
+            outcome: TurnOutcome::Completed,
+            timestamp_ms: 1,
+        };
+        assert!(trim_oldest_masked_steps(&mut ex, 4));
+        assert_eq!(ex.steps.len(), 4);
+        assert!(ex.steps[0].post_tool_notices[0].contains("trimmed"));
+        assert!(!trim_oldest_masked_steps(&mut ex, 4));
     }
 }

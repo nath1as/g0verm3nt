@@ -864,14 +864,14 @@ pub async fn maybe_cascade_or_repair_openai_sse(
     ))
 }
 
-struct EditToolSpec {
-    tool_name: String,
-    path_key: String,
-    old_key: String,
-    new_key: String,
+pub(crate) struct EditToolSpec {
+    pub(crate) tool_name: String,
+    pub(crate) path_key: String,
+    pub(crate) old_key: String,
+    pub(crate) new_key: String,
 }
 
-fn find_edit_tool_spec(req_json: &Value) -> Option<EditToolSpec> {
+pub(crate) fn find_edit_tool_spec(req_json: &Value) -> Option<EditToolSpec> {
     let tools = req_json.get("tools").and_then(Value::as_array)?;
     for t in tools {
         let name = t
@@ -992,10 +992,11 @@ fn parse_compiler_typo_fix(diag: &str) -> Option<CompilerTypoFix> {
     None
 }
 
-fn find_all_file_contents_in_history(
+pub(crate) fn find_all_file_contents_in_history_with_last(
     req_json: &Value,
     dialect: UsageDialect,
     target_path: &str,
+    include_last: bool,
 ) -> Vec<String> {
     let mut out = Vec::new();
     let Some(items) = (match dialect {
@@ -1008,7 +1009,7 @@ fn find_all_file_contents_in_history(
 
     let len = items.len();
     for (idx, item) in items.iter().enumerate().rev() {
-        if idx + 1 == len {
+        if !include_last && idx + 1 == len {
             continue;
         }
         let text = match dialect {
@@ -1048,6 +1049,14 @@ fn find_all_file_contents_in_history(
         }
     }
     out
+}
+
+pub(crate) fn find_all_file_contents_in_history(
+    req_json: &Value,
+    dialect: UsageDialect,
+    target_path: &str,
+) -> Vec<String> {
+    find_all_file_contents_in_history_with_last(req_json, dialect, target_path, false)
 }
 
 fn find_file_content_in_history(req_json: &Value, dialect: UsageDialect, target_path: &str) -> Option<String> {
@@ -1314,57 +1323,58 @@ pub fn try_zero_token_tool_call_intercept(
         }
     }
 
-    let fix = parse_compiler_typo_fix(last_diag)?;
-    if fix.line == 0 {
-        return None;
-    }
-    for file_text in find_all_file_contents_in_history(req_json, dialect, &fix.path) {
-        let lines: Vec<&str> = file_text.lines().collect();
-        if fix.line > lines.len() {
-            continue;
-        }
-        let target_idx = fix.line - 1;
-        let Some(new_line) = replace_ident_once(lines[target_idx], &fix.old_ident, &fix.new_ident)
-        else {
-            continue;
-        };
-
-        // Build minimal unique 1–3 line window.
-        let mut old_string = lines[target_idx].to_string();
-        let mut new_string = new_line.clone();
-        if file_text.matches(old_string.as_str()).count() != 1 {
-            let start = target_idx.saturating_sub(1);
-            let end = (target_idx + 2).min(lines.len());
-            old_string = lines[start..end].join("\n");
-            let mut new_window: Vec<String> =
-                lines[start..end].iter().map(|s| s.to_string()).collect();
-            new_window[target_idx - start] = new_line;
-            new_string = new_window.join("\n");
-            if file_text.matches(old_string.as_str()).count() != 1 {
+    if let Some(fix) = parse_compiler_typo_fix(last_diag)
+        && fix.line > 0
+    {
+        for file_text in find_all_file_contents_in_history(req_json, dialect, &fix.path) {
+            let lines: Vec<&str> = file_text.lines().collect();
+            if fix.line > lines.len() {
                 continue;
             }
+            let target_idx = fix.line - 1;
+            let Some(new_line) = replace_ident_once(lines[target_idx], &fix.old_ident, &fix.new_ident)
+            else {
+                continue;
+            };
+
+            // Build minimal unique 1–3 line window.
+            let mut old_string = lines[target_idx].to_string();
+            let mut new_string = new_line.clone();
+            if file_text.matches(old_string.as_str()).count() != 1 {
+                let start = target_idx.saturating_sub(1);
+                let end = (target_idx + 2).min(lines.len());
+                old_string = lines[start..end].join("\n");
+                let mut new_window: Vec<String> =
+                    lines[start..end].iter().map(|s| s.to_string()).collect();
+                new_window[target_idx - start] = new_line;
+                new_string = new_window.join("\n");
+                if file_text.matches(old_string.as_str()).count() != 1 {
+                    continue;
+                }
+            }
+
+            let patched = file_text.replacen(&old_string, &new_string, 1);
+            let lang = fix.path.rsplit('.').next().unwrap_or("rs");
+            let fenced = format!("```{lang}\n{patched}\n```");
+            if !verify_completion_syntax(&fenced).ok {
+                continue;
+            }
+
+            let mut args = serde_json::Map::new();
+            args.insert(edit_tool.path_key, Value::String(fix.path));
+            args.insert(edit_tool.old_key, Value::String(old_string));
+            args.insert(edit_tool.new_key, Value::String(new_string));
+
+            return Some(SynthesizedToolCall {
+                tool_name: edit_tool.tool_name,
+                call_id: "call_aess_t0_1".to_string(),
+                arguments: Value::Object(args),
+                family: fix.family,
+            });
         }
-
-        let patched = file_text.replacen(&old_string, &new_string, 1);
-        let lang = fix.path.rsplit('.').next().unwrap_or("rs");
-        let fenced = format!("```{lang}\n{patched}\n```");
-        if !verify_completion_syntax(&fenced).ok {
-            continue;
-        }
-
-        let mut args = serde_json::Map::new();
-        args.insert(edit_tool.path_key, Value::String(fix.path));
-        args.insert(edit_tool.old_key, Value::String(old_string));
-        args.insert(edit_tool.new_key, Value::String(new_string));
-
-        return Some(SynthesizedToolCall {
-            tool_name: edit_tool.tool_name,
-            call_id: "call_aess_t0_1".to_string(),
-            arguments: Value::Object(args),
-            family: fix.family,
-        });
     }
-    None
+
+    crate::api_limits::try_assertion_guard_tool_call_intercept(req_json, dialect)
 }
 
 /// Format a [`SynthesizedToolCall`] as a non-streaming JSON response for the given dialect.
@@ -1879,6 +1889,7 @@ mod tests {
                 usage_ledger: None,
                 auto_routing: true,
                 concise: true,
+                ..crate::openai_proxy::ProxyRequestMeta::default()
             },
         )
         .await

@@ -12,6 +12,7 @@
 //! - [`openai_proxy`] — Drop-in OpenAI-compatible amplified proxy (`GET /v1/models`, `POST /v1/chat/completions`) with strict ZDR and anti-training isolation.
 //! - [`server`] — Pure `tokio::net::TcpListener` HTTP/1.1 + RFC 6455 WebSocket-to-UDS relay server.
 
+pub mod api_limits;
 pub mod auth;
 pub mod billing;
 pub mod egress;

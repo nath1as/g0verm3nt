@@ -916,11 +916,17 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             .headers
             .get("x-agd-concise")
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+        let compact_out = req
+            .headers
+            .get("x-agd-compact-out")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
         let meta = crate::openai_proxy::ProxyRequestMeta {
             tenant_id: auth.tenant_id.clone(),
             auto_routing,
             concise,
+            compact_out,
             usage_ledger: Some(Arc::clone(&state.zdr_meter)),
+            shared_pool: state.shared_pool.clone(),
         };
         return match crate::openai_proxy::handle_chat_completion(
             &req.body,
@@ -1016,11 +1022,17 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             .headers
             .get("x-agd-concise")
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+        let compact_out = req
+            .headers
+            .get("x-agd-compact-out")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
         let meta = crate::openai_proxy::ProxyRequestMeta {
             tenant_id: auth.tenant_id.clone(),
             auto_routing,
             concise,
+            compact_out,
             usage_ledger: Some(Arc::clone(&state.zdr_meter)),
+            shared_pool: state.shared_pool.clone(),
         };
         let proxy_res = if req.path == "/v1/messages" {
             crate::protocol_proxies::handle_anthropic_messages(

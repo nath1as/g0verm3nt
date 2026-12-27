@@ -588,6 +588,152 @@ async fn main() {
     println!("  jepa_router_latency  : {router_avg_us}us avg");
     println!("  keep_alive_pool      : hits={pool_hits} misses={pool_misses}");
     println!("  polyglot_turn0       : PASS (python-kadane, ts-transform, dedup, two_sum)");
+
+    // --- 7. API Physical-Limit Breakthroughs (1–5) ---
+    let rehyd_req = json!({
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "old_string": { "type": "string" },
+                        "new_string": { "type": "string" }
+                    }
+                }
+            }
+        }],
+        "messages": [
+            { "role": "assistant", "tool_calls": [{ "id": "r1", "function": { "name": "read_file", "arguments": "{\"path\":\"src/m.rs\"}" } }] },
+            { "role": "tool", "content": "pub fn add(a: i32, b: i32) -> i32 {\n    let s = a - b;\n    s\n}" }
+        ]
+    });
+    let mut rehyd_resp = json!({
+        "choices": [{
+            "message": {
+                "tool_calls": [{
+                    "id": "e1",
+                    "type": "function",
+                    "function": {
+                        "name": "edit_file",
+                        "arguments": "{\"path\":\"src/m.rs\",\"old_string\":\"@L2\",\"new_string\":\"    let s = a + b;\"}"
+                    }
+                }]
+            }
+        }]
+    });
+    let rehydrated = agd_gateway::api_limits::rehydrate_compact_edit_tool_calls(
+        &rehyd_req,
+        &mut rehyd_resp,
+        agd_gateway::openai_proxy::UsageDialect::OpenAi,
+    );
+    assert_eq!(rehydrated, 1);
+
+    let batch_req = json!({
+        "messages": [
+            { "role": "tool", "content": "error[E0308]: mismatch\n --> src/a.rs:10:5\n --> src/b.rs:20:5\n --> src/c.rs:30:5" }
+        ]
+    });
+    let mut batch_resp = json!({
+        "choices": [{
+            "message": {
+                "tool_calls": [{
+                    "id": "rb1",
+                    "type": "function",
+                    "function": { "name": "read_file", "arguments": "{\"path\":\"src/a.rs\"}" }
+                }]
+            }
+        }]
+    });
+    let batched = agd_gateway::api_limits::maybe_batch_parallel_reads(
+        &batch_req,
+        &mut batch_resp,
+        agd_gateway::openai_proxy::UsageDialect::OpenAi,
+    );
+    assert_eq!(batched, 2);
+
+    let verbose = "Let me carefully analyze the entire module and inspect every edge case before applying a minimal fix. ".repeat(3);
+    let mut narr_msgs = vec![json!({
+        "role": "assistant",
+        "content": verbose,
+        "tool_calls": [{ "id": "n1", "function": { "name": "read_file", "arguments": "{}" } }]
+    })];
+    let narr_saved = agd_gateway::api_limits::distill_assistant_tool_narration(
+        &mut narr_msgs,
+        agd_gateway::openai_proxy::UsageDialect::OpenAi,
+    );
+    assert!(narr_saved > 100);
+
+    let mut bp_req = json!({
+        "model": "claude-sonnet-4-5",
+        "system": "Be concise.",
+        "tools": [{ "name": "bash", "input_schema": { "type": "object" } }],
+        "messages": (0..6).map(|i| json!({
+            "role": if i % 2 == 0 { "user" } else { "assistant" },
+            "content": "a".repeat(3_500)
+        })).collect::<Vec<_>>()
+    });
+    let bps = agd_gateway::protocol_proxies::inject_anthropic_cache_breakpoints(&mut bp_req);
+    assert_eq!(bps, 4);
+
+    let bg_req = serde_json::to_vec(&json!({
+        "model": "auto",
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "old_string": { "type": "string" },
+                        "new_string": { "type": "string" }
+                    }
+                }
+            }
+        }],
+        "messages": [
+            { "role": "assistant", "tool_calls": [{ "id": "c1", "function": { "name": "read_file", "arguments": "{\"path\":\"src/bound.py\"}" } }] },
+            { "role": "tool", "content": "def count_items(n):\n    total = 0\n    i = 0\n    while i < n:\n        total = total + 1\n        i = i + 1\n    return total\n" },
+            { "role": "assistant", "tool_calls": [{ "id": "c2", "function": { "name": "bash", "arguments": "{\"cmd\":\"pytest\"}" } }] },
+            { "role": "tool", "content": "FAILED src/bound.py::test_count_items\nE       assert 4 == 5" }
+        ]
+    }))
+    .unwrap();
+    let (st_bg, hdrs_bg, body_bg, _) =
+        http_post(gw, "/v1/chat/completions", "bench-key", &[], &bg_req).await;
+    assert_eq!(st_bg, 200);
+    assert_eq!(hdrs_bg.get("x-agd-zero-token-hit").map(String::as_str), Some("true"));
+    assert!(String::from_utf8_lossy(&body_bg).contains("while i <= n:"));
+
+    let pricing = [
+        agd_gateway::jepa_router::ProviderPricing {
+            provider_id: "low-uncached",
+            input_usd_per_mtok: 2.0,
+            cached_input_usd_per_mtok: 1.5,
+            output_usd_per_mtok: 8.0,
+            zdr_supported: true,
+        },
+        agd_gateway::jepa_router::ProviderPricing {
+            provider_id: "deep-cache",
+            input_usd_per_mtok: 3.0,
+            cached_input_usd_per_mtok: 0.30,
+            output_usd_per_mtok: 8.0,
+            zdr_supported: true,
+        },
+    ];
+    let (arb_p, arb_eff) =
+        agd_gateway::jepa_router::select_cheapest_provider(&pricing, 0.85, 0.05, true).unwrap();
+    assert_eq!(arb_p.provider_id, "deep-cache");
+
+    println!("  compact_out_rehyd    : PASS (rehydrated={rehydrated}, @L2 -> verbatim old_string)");
+    println!("  parallel_read_batch  : PASS (batched={batched} unread siblings)");
+    println!("  narration_distill    : PASS (saved={narr_saved} B, 0 prefix breaks)");
+    println!("  anthropic_4_bp       : PASS (breakpoints={bps})");
+    println!("  boundary_guard_t0    : PASS (off-by-one <= synth, 0 upstream tokens)");
+    println!("  cache_price_arb      : PASS (winner={} @ ${arb_eff:.3}/1M eff)", arb_p.provider_id);
     println!("  canary_on_disk       : {canary_on_disk}");
 
     handle.shutdown().await;

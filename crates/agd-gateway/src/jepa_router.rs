@@ -10,10 +10,71 @@ use std::sync::OnceLock;
 use agd_runtime::jepa_planner::{CodeJepaWorldModel, CodeStateFeatures, RepairAction};
 use serde_json::Value;
 
+/// 3-regime routing action produced strictly in volatile RAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoutingRegime {
+    /// High-confidence routine request: stream directly from fast tier with 0 ms speculative buffer.
+    PureFast,
+    /// Borderline request: try fast tier under speculative syntax/tool verification and escalate on failure.
+    SpeculativeDraft,
+    /// Complex/risky/error request: skip fast tier and go straight to the frontier/standard model.
+    DirectStandard,
+}
+
+/// Live provider cache-pricing descriptor for cache-aware egress arbitrage.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderPricing {
+    pub provider_id: &'static str,
+    pub input_usd_per_mtok: f64,
+    pub cached_input_usd_per_mtok: f64,
+    pub output_usd_per_mtok: f64,
+    pub zdr_supported: bool,
+}
+
+/// Select the cheapest eligible provider given the session's observed `cache_hit_ratio`
+/// and `out_to_in_ratio`, enforcing ZDR eligibility when `require_zdr` is `true`.
+/// Returns `(selected_provider, effective_usd_per_mtok_input)`.
+pub fn select_cheapest_provider<'a>(
+    candidates: &'a [ProviderPricing],
+    cache_hit_ratio: f64,
+    out_to_in_ratio: f64,
+    require_zdr: bool,
+) -> Option<(&'a ProviderPricing, f64)> {
+    let h = cache_hit_ratio.clamp(0.0, 1.0);
+    let r = if out_to_in_ratio.is_finite() && out_to_in_ratio >= 0.0 {
+        out_to_in_ratio
+    } else {
+        0.0
+    };
+    let mut best: Option<(&'a ProviderPricing, f64)> = None;
+    for p in candidates {
+        if require_zdr && !p.zdr_supported {
+            continue;
+        }
+        if !p.input_usd_per_mtok.is_finite()
+            || !p.cached_input_usd_per_mtok.is_finite()
+            || !p.output_usd_per_mtok.is_finite()
+            || p.input_usd_per_mtok < 0.0
+            || p.cached_input_usd_per_mtok < 0.0
+            || p.output_usd_per_mtok < 0.0
+        {
+            continue;
+        }
+        let eff = (1.0 - h) * p.input_usd_per_mtok
+            + h * p.cached_input_usd_per_mtok
+            + r * p.output_usd_per_mtok;
+        if best.is_none_or(|(_, best_eff)| eff < best_eff) {
+            best = Some((p, eff));
+        }
+    }
+    best
+}
+
 /// Routing decision produced in `< 0.2 ms` strictly in volatile RAM.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RouterDecision {
     pub use_fast: bool,
+    pub regime: RoutingRegime,
     pub confidence: f32,
     pub voe_score: f32,
 }
@@ -296,6 +357,7 @@ pub fn route_request(req_json: &Value) -> RouterDecision {
     if must_escalate {
         return RouterDecision {
             use_fast: false,
+            regime: RoutingRegime::DirectStandard,
             confidence: (0.85 + (0.14 * (1.0 - (-voe_score).exp()))).clamp(0.0, 0.99),
             voe_score,
         };
@@ -310,8 +372,17 @@ pub fn route_request(req_json: &Value) -> RouterDecision {
         + top_energy.clamp(0.0, 0.5) * 0.10;
     let fast_confidence = (1.0 - blast_penalty).clamp(0.0, 0.99);
 
+    let regime = if fast_confidence >= 0.65 {
+        RoutingRegime::PureFast
+    } else if fast_confidence >= 0.35 {
+        RoutingRegime::SpeculativeDraft
+    } else {
+        RoutingRegime::DirectStandard
+    };
+
     RouterDecision {
-        use_fast: fast_confidence >= 0.35,
+        use_fast: regime != RoutingRegime::DirectStandard,
+        regime,
         confidence: fast_confidence,
         voe_score,
     }
@@ -355,5 +426,56 @@ mod tests {
         }
         let avg_us = t0.elapsed().as_micros() / 100;
         assert!(avg_us < 2_000, "router too slow: avg {avg_us}us");
+        assert_eq!(d_simple.regime, RoutingRegime::PureFast);
+        assert_eq!(route_request(&err_req).regime, RoutingRegime::DirectStandard);
+
+        let borderline = json!({
+            "model": "auto",
+            "tools": vec![json!({ "name": "t" }); 40],
+            "messages": (0..8).map(|i| json!({
+                "role": if i % 2 == 0 { "user" } else { "assistant" },
+                "content": "x".repeat(1_500)
+            })).collect::<Vec<_>>()
+        });
+        assert_eq!(
+            route_request(&borderline).regime,
+            RoutingRegime::SpeculativeDraft
+        );
+    }
+
+    #[test]
+    fn provider_cache_price_arbitrage_switches_winner_at_high_cache_hit() {
+        let providers = [
+            ProviderPricing {
+                provider_id: "low-uncached",
+                input_usd_per_mtok: 2.0,
+                cached_input_usd_per_mtok: 1.5,
+                output_usd_per_mtok: 8.0,
+                zdr_supported: true,
+            },
+            ProviderPricing {
+                provider_id: "deep-cache",
+                input_usd_per_mtok: 3.0,
+                cached_input_usd_per_mtok: 0.30,
+                output_usd_per_mtok: 8.0,
+                zdr_supported: true,
+            },
+            ProviderPricing {
+                provider_id: "non-zdr-cheap",
+                input_usd_per_mtok: 0.1,
+                cached_input_usd_per_mtok: 0.01,
+                output_usd_per_mtok: 0.5,
+                zdr_supported: false,
+            },
+        ];
+        let (cold, _) = select_cheapest_provider(&providers, 0.0, 0.05, true).unwrap();
+        assert_eq!(cold.provider_id, "low-uncached");
+
+        let (warm, eff) = select_cheapest_provider(&providers, 0.85, 0.05, true).unwrap();
+        assert_eq!(warm.provider_id, "deep-cache");
+        assert!(eff < 1.2, "expected deep-cache effective cost < 1.2, got {eff}");
+
+        let (no_zdr, _) = select_cheapest_provider(&providers, 0.85, 0.05, false).unwrap();
+        assert_eq!(no_zdr.provider_id, "non-zdr-cheap");
     }
 }

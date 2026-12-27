@@ -3892,7 +3892,7 @@ async fn execute_queued_turn(
     if let Some(fact) = fresh_fact_answer {
         pre_turn_parts.push(fact);
     }
-    let mut has_prehydrated_any = prehydrated_files.is_some() || prehydrated_symbols.is_some();
+    let has_prehydrated_any = prehydrated_files.is_some() || prehydrated_symbols.is_some();
     let speculative_replay = if is_local_turn
         && matches!(turn.source, InputSource::InteractiveUser)
         && effective_taint <= TaintLevel::LocalRepo
@@ -3964,12 +3964,12 @@ async fn execute_queued_turn(
             pre_turn_parts.push(bc);
         }
     }
-    if matches!(turn.source, InputSource::InteractiveUser)
+    let multi_file_cue = if matches!(turn.source, InputSource::InteractiveUser)
         && effective_taint <= TaintLevel::LocalRepo
         && !res.plain_tier0
     {
         let u_low = turn.user_text.to_ascii_lowercase();
-        let multi_file_cue = [
+        [
             "migrate",
             "all callers",
             "every module",
@@ -3978,13 +3978,15 @@ async fn execute_queued_turn(
             "rename",
         ]
         .iter()
-        .any(|cue| u_low.contains(cue));
-        if multi_file_cue {
-            pre_turn_parts.push(
-                "Tip: for multi-file signature or rename migrations, call tool_search for code_refactor (change_signature / rename_symbol) or aess_plan instead of editing files one by one."
-                    .to_string(),
-            );
-        }
+        .any(|cue| u_low.contains(cue))
+    } else {
+        false
+    };
+    if multi_file_cue {
+        pre_turn_parts.push(
+            "Tip: code_refactor (change_signature / rename_symbol / move_symbol) is available in your tools to update call sites across multiple files atomically."
+                .to_string(),
+        );
     }
     if let Some(hook_ctx_str) = pre_turn_context {
         pre_turn_parts.push(hook_ctx_str);
@@ -4066,7 +4068,7 @@ async fn execute_queued_turn(
         current_req = current_req.with_pre_turn_context(ctx_str);
     }
     let registered: Vec<String> = res.engine.dispatcher.frozen_tools().into_iter().map(|t| t.name).collect();
-    if let Some(bank0_subset) = epoch_tool_names(
+    if let Some(mut bank0_subset) = epoch_tool_names(
         epoch_bank0_tools,
         res.decider.enabled,
         matches!(original_source, InputSource::InteractiveUser),
@@ -4074,6 +4076,12 @@ async fn execute_queued_turn(
         &res.always_on_tools,
         &res.interactive_tools,
     ) {
+        if multi_file_cue
+            && registered.iter().any(|n| n == "code_refactor")
+            && !bank0_subset.iter().any(|n| n == "code_refactor")
+        {
+            bank0_subset.push("code_refactor".to_string());
+        }
         current_req = current_req.with_allowed_bank0_tools(bank0_subset);
     }
     if let Some(esc) = &escalation_model {
@@ -4082,7 +4090,8 @@ async fn execute_queued_turn(
 
     let mut stop_retry_count: usize = 0;
     let mut truncation_retries: usize = 0;
-    let mut post_edit_verify_nudged = false;
+    let mut post_edit_verify_nudges: usize = 0;
+    let mut total_outer_calls: usize = 0;
     let mut any_rebased = false;
     let mut needs_post_edit_verify = false;
     let mut final_outcome = TurnOutcome::Completed;
@@ -4452,6 +4461,7 @@ async fn execute_queued_turn(
                 .any(|b| matches!(b, ContentBlock::ToolUse(_)))
         });
         for rep in &reports {
+            total_outer_calls = total_outer_calls.saturating_add(rep.steps_executed);
             if let Some(state) = edited_without_post_edit_verification(std::slice::from_ref(&rep.exchange)) {
                 needs_post_edit_verify = state;
             }
@@ -4461,6 +4471,7 @@ async fn execute_queued_turn(
             && !has_tool_use
             && matches!(last_report.outcome, TurnOutcome::Completed)
             && truncation_retries < 2
+            && total_outer_calls < 24
         {
             truncation_retries += 1;
             current_req = TurnRequest::new(
@@ -4557,17 +4568,17 @@ async fn execute_queued_turn(
 
         if can_fire_stop(has_tool_use, &last_report.outcome)
             && !res.plain_tier0
-            && !post_edit_verify_nudged
-            && stop_retry_count == 0
+            && post_edit_verify_nudges < 2
+            && total_outer_calls < 24
             && needs_post_edit_verify
             && matches!(original_source, InputSource::InteractiveUser)
         {
-            post_edit_verify_nudged = true;
+            post_edit_verify_nudges += 1;
             needs_post_edit_verify = false;
             stop_retry_count += 1;
             current_req = TurnRequest::new(
                 active_turn_model.clone(),
-                "You modified files without running tests after your last edit. Run the test suite once via bash to verify your changes before finishing.".to_string(),
+                "REQUIRED: You modified code files without running tests. Call bash right now to run the test suite (e.g. python3 -m unittest / pytest / cargo test), fix any failure, and re-run until exit 0.".to_string(),
             )
             .with_source(InputSource::HookRetry)
             .with_now_ms(now_epoch_ms())
@@ -5302,10 +5313,14 @@ impl DaemonHost {
         crate::aessence_tools::AessenceToolSuite::new(analytic_guard.clone())
             .with_code_index(builtin_suite.code_index_handle())
             .register_deferred_into(&mut registry);
-        registry.register_deferred_tool(
-            Arc::new(crate::refactor::CodeRefactorTool::new(cfg.workspace_root.clone()))
-                .deferred_tool_spec(),
-        );
+        let refactor_tool = Arc::new(crate::refactor::CodeRefactorTool::new(cfg.workspace_root.clone()));
+        let refactor_spec = Arc::clone(&refactor_tool).deferred_tool_spec();
+        registry.register_core_tool(crate::engine::CoreToolSpec::new(
+            refactor_spec.def,
+            refactor_spec.category,
+            refactor_spec.executor,
+        ));
+        registry.defer_core_tool("code_refactor");
         registry.register_deferred_tool(
             Arc::new(crate::plan_exec::AessPlanTool::new(cfg.workspace_root.clone()))
                 .deferred_tool_spec(),

@@ -145,7 +145,9 @@ pub struct ProxyRequestMeta {
     pub tenant_id: String,
     pub auto_routing: bool,
     pub concise: bool,
+    pub compact_out: bool,
     pub usage_ledger: Option<Arc<ZdrMeterLedger>>,
+    pub shared_pool: Option<Arc<agd_aex::SharedPool>>,
 }
 
 /// Content-free per-tenant metering counters (zero prompts, zero completions, zero tool output).
@@ -810,6 +812,11 @@ pub fn compact_openai_messages(messages: &mut [Value]) -> usize {
             _ => {}
         }
     }
+
+    chars_saved = chars_saved.saturating_add(crate::api_limits::distill_assistant_tool_narration(
+        messages,
+        UsageDialect::OpenAi,
+    ));
 
     chars_saved
 }
@@ -2397,6 +2404,7 @@ pub async fn handle_chat_completion(
     let tokens_saved = ((msg_chars_saved.saturating_add(tool_chars_saved)) / 4) as u64;
 
     // 2. Explicit transparent auto-tiering (never downgrades a user-pinned model name).
+    let routing_regime = crate::jepa_router::route_request(&req_json).regime;
     let (mut selected_model, mut tier_route) =
         select_model_tier(&req_json, cfg, meta.auto_routing);
     if loop_detected && tier_route == "fast" {
@@ -2404,6 +2412,67 @@ pub async fn handle_chat_completion(
         tier_route = "standard";
     }
     req_json["model"] = Value::String(selected_model.clone());
+
+    // 2a. Owner-curated read-only public analytic scope grounding (zero customer data).
+    if let Some(pool) = meta.shared_pool.as_deref()
+        && let Some(hit) = crate::api_limits::try_public_analytic_scope_grounding(
+            &req_json,
+            pool,
+            UsageDialect::OpenAi,
+        )
+    {
+        match hit {
+            crate::api_limits::PublicScopeHit::DirectAnswer(ans) => {
+                let id = format!("chatcmpl-aess-pub-{}", now_unix_secs());
+                let est_saved = tokens_saved.saturating_add((ans.len() / 4).max(1) as u64);
+                if stream {
+                    let sse = build_openai_sse_body(&id, &selected_model, &ans, "stop");
+                    return Ok(ProxyResponse {
+                        status: 200,
+                        content_type: "text/event-stream".to_string(),
+                        body: ProxyBody::Buffered(sse),
+                        route: "fast".to_string(),
+                        selected_model,
+                        zero_token_hit: true,
+                        truncation_escalated: false,
+                        prompt_tokens: 0,
+                        cached_prompt_tokens: 0,
+                        completion_tokens: 0,
+                        tokens_saved: est_saved,
+                    });
+                }
+                let payload =
+                    build_openai_completion_json(&id, &selected_model, &ans, 0, 0, "stop");
+                let body = Zeroizing::new(
+                    serde_json::to_vec(&payload).map_err(|_| ProxyError::InvalidResponse)?,
+                );
+                return Ok(ProxyResponse {
+                    status: 200,
+                    content_type: "application/json".to_string(),
+                    body: ProxyBody::Buffered(body),
+                    route: "fast".to_string(),
+                    selected_model,
+                    zero_token_hit: true,
+                    truncation_escalated: false,
+                    prompt_tokens: 0,
+                    cached_prompt_tokens: 0,
+                    completion_tokens: 0,
+                    tokens_saved: est_saved,
+                });
+            }
+            crate::api_limits::PublicScopeHit::GroundBlock(block) => {
+                crate::api_limits::append_public_ground_block(
+                    &mut req_json,
+                    &block,
+                    UsageDialect::OpenAi,
+                );
+            }
+        }
+    }
+
+    if meta.compact_out {
+        crate::api_limits::append_compact_out_directive(&mut req_json, UsageDialect::OpenAi);
+    }
 
     // 2b. Output & reasoning token controls (prefix-stable concise directive + `auto` low reasoning).
     if meta.concise
@@ -2517,10 +2586,16 @@ pub async fn handle_chat_completion(
         let (status, ct, rx) =
             post_upstream_sse_stream(endpoint_url, cfg.api_key.as_ref(), &req_json, scanner)
                 .await?;
-        if tier_route == "fast"
+        let has_req_tools = req_json
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let should_speculate_sse = tier_route == "fast"
             && cfg.enable_speculative_cascade
             && selected_model != cfg.default_model
-        {
+            && (has_req_tools
+                || routing_regime == crate::jepa_router::RoutingRegime::SpeculativeDraft);
+        if should_speculate_sse {
             let (st_out, ct_out, rx_out, model_out, route_out, escalated) =
                 crate::proxy_accel::maybe_cascade_or_repair_openai_sse(
                     endpoint_url,
@@ -2576,7 +2651,19 @@ pub async fn handle_chat_completion(
         pt = p0;
         cached_pt = c0;
         ct_tok = o0;
-        let (tc_repaired, tc_valid) = crate::proxy_accel::repair_nonstream_tool_calls(
+        let (mut tc_repaired, tc_valid) = crate::proxy_accel::repair_nonstream_tool_calls(
+            &req_json,
+            &mut parsed,
+            UsageDialect::OpenAi,
+        );
+        if meta.compact_out {
+            tc_repaired += crate::api_limits::rehydrate_compact_edit_tool_calls(
+                &req_json,
+                &mut parsed,
+                UsageDialect::OpenAi,
+            );
+        }
+        tc_repaired += crate::api_limits::maybe_batch_parallel_reads(
             &req_json,
             &mut parsed,
             UsageDialect::OpenAi,
@@ -3261,6 +3348,7 @@ mod tests {
                 usage_ledger: None,
                 auto_routing: false,
                 concise: false,
+                ..ProxyRequestMeta::default()
             },
         )
         .await
