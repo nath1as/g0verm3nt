@@ -788,6 +788,13 @@ fn transform_openai_calls(
         }
     }
     if all_valid {
+        if flags.repair_drift {
+            changed += crate::api_limits_v5::repair_edit_target_drift(
+                req_json,
+                &mut synthetic,
+                UsageDialect::OpenAi,
+            );
+        }
         if flags.enable_parallel_read_batch {
             changed += crate::api_limits::maybe_batch_parallel_reads(
                 req_json,
@@ -801,6 +808,23 @@ fn transform_openai_calls(
                 &mut synthetic,
                 UsageDialect::OpenAi,
             );
+        }
+        if flags.auto_verify {
+            changed += crate::api_limits_v5::maybe_fuse_edit_and_verify(
+                req_json,
+                &mut synthetic,
+                UsageDialect::OpenAi,
+            );
+        }
+        if changed > 0
+            && !crate::api_limits_v3::verify_semantic_draft(
+                req_json,
+                &synthetic,
+                UsageDialect::OpenAi,
+            )
+            .ok
+        {
+            all_valid = false;
         }
     }
     if changed > 0
@@ -2632,6 +2656,8 @@ mod tests {
                 compact_out: true,
                 auto_propagate: false,
                 enable_parallel_read_batch: false,
+                auto_verify: false,
+                repair_drift: false,
             },
         );
         let wchunk = wrx.recv().await.unwrap();

@@ -30,11 +30,17 @@ pub struct SseTransformFlags {
     pub compact_out: bool,
     pub auto_propagate: bool,
     pub enable_parallel_read_batch: bool,
+    pub auto_verify: bool,
+    pub repair_drift: bool,
 }
 
 impl SseTransformFlags {
     pub fn any(self) -> bool {
-        self.compact_out || self.auto_propagate || self.enable_parallel_read_batch
+        self.compact_out
+            || self.auto_propagate
+            || self.enable_parallel_read_batch
+            || self.auto_verify
+            || self.repair_drift
     }
 }
 
@@ -82,8 +88,44 @@ fn is_volatile_meta_line(line: &str) -> bool {
         "date:",
         "request id:",
         "session id:",
+        "gitstatus:",
+        "git status:",
+        "current open files:",
+        "active file:",
+        "cursor line:",
     ];
     PREFIXES.iter().any(|p| lower.starts_with(p)) || contains_iso_datetime(t)
+}
+
+fn extract_volatile_tagged_blocks(text: &mut String, extracted: &mut Vec<String>) -> bool {
+    const TAGS: &[&str] = &[
+        "git_status",
+        "open_files",
+        "ide_state",
+        "cursor_position",
+        "current_file",
+    ];
+    let mut changed = false;
+    for tag in TAGS {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        while let Some(start) = text.find(&open) {
+            let after_open = start + open.len();
+            let Some(rel_end) = text[after_open..].find(&close) else {
+                break;
+            };
+            let end = after_open + rel_end + close.len();
+            let block = text[start..end].trim().to_string();
+            if !block.is_empty() && block.len() <= 4_096 {
+                extracted.push(block);
+                text.replace_range(start..end, "");
+                changed = true;
+            } else {
+                break;
+            }
+        }
+    }
+    changed
 }
 
 fn sort_required_arrays(v: &mut Value) {
@@ -115,8 +157,8 @@ fn tool_name_of(tool: &Value) -> &str {
 }
 
 fn extract_volatile_lines(text: &mut String, extracted: &mut Vec<String>) -> bool {
+    let mut changed = extract_volatile_tagged_blocks(text, extracted);
     let mut kept = Vec::new();
-    let mut changed = false;
     for line in text.lines() {
         if is_volatile_meta_line(line) {
             extracted.push(line.trim().to_string());
@@ -1113,6 +1155,13 @@ pub fn wrap_anthropic_sse_tool_transform(
                 UsageDialect::Anthropic,
             );
         }
+        if flags.repair_drift {
+            changed += crate::api_limits_v5::repair_edit_target_drift(
+                &req_json,
+                &mut synthetic,
+                UsageDialect::Anthropic,
+            );
+        }
         if flags.enable_parallel_read_batch {
             changed += maybe_batch_parallel_reads(&req_json, &mut synthetic, UsageDialect::Anthropic);
         }
@@ -1120,7 +1169,18 @@ pub fn wrap_anthropic_sse_tool_transform(
             changed +=
                 propagate_symbol_rename_edits(&req_json, &mut synthetic, UsageDialect::Anthropic);
         }
+        if flags.auto_verify {
+            changed += crate::api_limits_v5::maybe_fuse_edit_and_verify(
+                &req_json,
+                &mut synthetic,
+                UsageDialect::Anthropic,
+            );
+        }
+        let draft_ok =
+            crate::api_limits_v3::verify_semantic_draft(&req_json, &synthetic, UsageDialect::Anthropic)
+                .ok;
         if changed > 0
+            && draft_ok
             && let Some(blocks) = synthetic.get("content").and_then(Value::as_array)
         {
             let sse = build_anthropic_tool_use_sse(&model, blocks, &stop_reason);
@@ -1183,6 +1243,13 @@ pub fn wrap_responses_sse_tool_transform(
                         UsageDialect::OpenAiResponses,
                     );
                 }
+                if flags.repair_drift {
+                    changed += crate::api_limits_v5::repair_edit_target_drift(
+                        &req_json,
+                        resp_obj,
+                        UsageDialect::OpenAiResponses,
+                    );
+                }
                 if flags.enable_parallel_read_batch {
                     changed += maybe_batch_parallel_reads(
                         &req_json,
@@ -1197,7 +1264,20 @@ pub fn wrap_responses_sse_tool_transform(
                         UsageDialect::OpenAiResponses,
                     );
                 }
-                if changed > 0 {
+                if flags.auto_verify {
+                    changed += crate::api_limits_v5::maybe_fuse_edit_and_verify(
+                        &req_json,
+                        resp_obj,
+                        UsageDialect::OpenAiResponses,
+                    );
+                }
+                let draft_ok = crate::api_limits_v3::verify_semantic_draft(
+                    &req_json,
+                    resp_obj,
+                    UsageDialect::OpenAiResponses,
+                )
+                .ok;
+                if changed > 0 && draft_ok {
                     let out = format!("event: response.completed\ndata: {evt}\n\n");
                     if out_tx.send(Zeroizing::new(out.into_bytes())).await.is_err() {
                         return;
@@ -1352,6 +1432,8 @@ mod tests {
                 compact_out: true,
                 auto_propagate: false,
                 enable_parallel_read_batch: false,
+                auto_verify: false,
+                repair_drift: false,
             },
         );
         let chunk = out_rx.recv().await.unwrap();

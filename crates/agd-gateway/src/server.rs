@@ -32,6 +32,8 @@ use crate::webhook::{
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_KEEPALIVE_REQS: usize = 64;
+const KEEPALIVE_IDLE_SECS: u64 = 15;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// `AUTH.md` §A7: closes WebSocket connections after 24 hours so revoked devices cannot stay connected indefinitely.
 pub const MAX_WS_CONNECTION_SECS: u64 = 24 * 60 * 60;
@@ -212,13 +214,37 @@ fn now_unix_secs() -> u64 {
 struct HttpRequest {
     method: String,
     path: String,
+    version: String,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
     extra: Vec<u8>,
 }
 
+fn wants_keep_alive(req: &HttpRequest) -> bool {
+    if !req.version.eq_ignore_ascii_case("HTTP/1.1") {
+        return false;
+    }
+    !req.headers
+        .get("connection")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("close"))
+}
+
+#[cfg(test)]
 async fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, (u16, String)> {
-    let mut buf = Vec::with_capacity(2048);
+    let mut carry = Vec::new();
+    read_http_request_with_prefix(stream, &mut carry, Duration::from_secs(10), false).await
+}
+
+async fn read_http_request_with_prefix(
+    stream: &mut TcpStream,
+    carry: &mut Vec<u8>,
+    header_timeout: Duration,
+    idle_close_on_timeout: bool,
+) -> Result<Option<HttpRequest>, (u16, String)> {
+    let mut buf = std::mem::take(carry);
+    if buf.capacity() < 2048 {
+        buf.reserve(2048 - buf.capacity());
+    }
     let mut chunk = [0u8; 2048];
     let header_end;
 
@@ -230,10 +256,16 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>
         if buf.len() >= MAX_HEADER_BYTES {
             return Err((431, "request headers too large".to_string()));
         }
-        let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut chunk))
-            .await
-            .map_err(|_| (408, "request header timeout".to_string()))?
-            .map_err(|e| (400, format!("read error: {e}")))?;
+        let n = match tokio::time::timeout(header_timeout, stream.read(&mut chunk)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err((400, format!("read error: {e}"))),
+            Err(_) => {
+                if idle_close_on_timeout && buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err((408, "request header timeout".to_string()));
+            }
+        };
         if n == 0 {
             if buf.is_empty() {
                 return Ok(None);
@@ -260,9 +292,10 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>
     let raw_target = req_parts
         .next()
         .ok_or_else(|| (400, "missing request target".to_string()))?;
-    let _version = req_parts
+    let version = req_parts
         .next()
-        .ok_or_else(|| (400, "missing HTTP version".to_string()))?;
+        .ok_or_else(|| (400, "missing HTTP version".to_string()))?
+        .to_ascii_uppercase();
 
     let path = raw_target
         .split_once('?')
@@ -348,6 +381,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>
     Ok(Some(HttpRequest {
         method,
         path,
+        version,
         headers,
         body,
         extra,
@@ -427,8 +461,8 @@ fn accepts_gzip(headers: &BTreeMap<String, String>) -> bool {
         .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"))
 }
 
-const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, Content-Encoding, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-Agd-Routing, X-Agd-Concise, X-Agd-Compact-Out, X-Agd-Stabilize-Prefix, X-Agd-Epistemic-Guard, X-Agd-Auto-Propagate, X-Agd-Max-Context-Tokens, X-Agd-Avoid-Long-Context-Cliff, X-Agd-Dedup-Calls, X-Agd-Tight-Output, X-Agd-Idempotency-Key, X-Agd-Max-Usd";
-const CORS_EXPOSE_HEADERS: &str = "X-Agd-Zdr, X-Agd-Training, X-Agd-Route, X-Agd-Model, X-Agd-Tokens-Saved, X-Agd-Cost-Saved-Usd, X-Agd-Zero-Token-Hit, X-Agd-Cache-Hit-Pct, Retry-After";
+const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, Content-Encoding, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-Agd-Routing, X-Agd-Concise, X-Agd-Compact-Out, X-Agd-Stabilize-Prefix, X-Agd-Epistemic-Guard, X-Agd-Auto-Propagate, X-Agd-Max-Context-Tokens, X-Agd-Avoid-Long-Context-Cliff, X-Agd-Dedup-Calls, X-Agd-Tight-Output, X-Agd-Idempotency-Key, X-Agd-Max-Usd, X-Agd-Adaptive-Triage, X-Agd-Auto-Verify, X-Agd-Plan-Batch, X-Agd-Hedge-Ms";
+const CORS_EXPOSE_HEADERS: &str = "X-Agd-Zdr, X-Agd-Training, X-Agd-Route, X-Agd-Model, X-Agd-Tokens-Saved, X-Agd-Cost-Saved-Usd, X-Agd-Zero-Token-Hit, X-Agd-Cache-Hit-Pct, X-Agd-Budget-Mode, Retry-After";
 
 async fn write_raw_response_maybe_gzip(
     stream: &mut TcpStream,
@@ -438,6 +472,27 @@ async fn write_raw_response_maybe_gzip(
     body: &[u8],
     client_accepts_gzip: bool,
 ) -> std::io::Result<()> {
+    write_raw_response_maybe_gzip_ka(
+        stream,
+        code,
+        content_type,
+        extra_headers,
+        body,
+        client_accepts_gzip,
+        false,
+    )
+    .await
+}
+
+async fn write_raw_response_maybe_gzip_ka(
+    stream: &mut TcpStream,
+    code: u16,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+    client_accepts_gzip: bool,
+    keep_alive: bool,
+) -> std::io::Result<()> {
     if client_accepts_gzip && body.len() >= 512 {
         let gz = crate::api_limits_v4::gzip_compress(body);
         if gz.len() < body.len() {
@@ -445,10 +500,19 @@ async fn write_raw_response_maybe_gzip(
             hdrs.extend_from_slice(extra_headers);
             hdrs.push(("Content-Encoding", "gzip"));
             hdrs.push(("Vary", "Accept-Encoding"));
-            return write_raw_response_with_headers(stream, code, content_type, &hdrs, &gz).await;
+            return write_raw_response_with_headers_ka(
+                stream,
+                code,
+                content_type,
+                &hdrs,
+                &gz,
+                keep_alive,
+            )
+            .await;
         }
     }
-    write_raw_response_with_headers(stream, code, content_type, extra_headers, body).await
+    write_raw_response_with_headers_ka(stream, code, content_type, extra_headers, body, keep_alive)
+        .await
 }
 
 async fn write_json_response_maybe_gzip<T: Serialize>(
@@ -470,27 +534,35 @@ async fn write_json_response_maybe_gzip<T: Serialize>(
     .await
 }
 
-/// Enforce optional `X-Agd-Max-Usd` spend cap (`402`) and per-tenant sliding-window RPM/TPM (`429`).
-/// Returns `Ok(true)` if request may proceed, `Ok(false)` if an error response was already written.
+/// Enforce optional `X-Agd-Max-Usd` spend cap (`Normal`, `Conserve` >= 85%, `Exceeded` >= 100% -> `402`)
+/// and per-tenant sliding-window RPM/TPM (`429`).
+/// Returns `Ok(Some(budget_conserve))` if allowed, `Ok(None)` if an error response was already written.
 async fn enforce_spend_and_rate_limits(
     stream: &mut TcpStream,
     state: &GatewayState,
     tenant_id: &str,
     headers: &BTreeMap<String, String>,
     body_len: usize,
-) -> std::io::Result<bool> {
+) -> std::io::Result<Option<bool>> {
+    let mut budget_conserve = false;
     if let Some(raw_cap) = headers.get("x-agd-max-usd")
         && let Ok(max_usd) = raw_cap.trim().parse::<f64>()
     {
         let summary = state.zdr_meter.summarize(tenant_id);
-        if let Err((spent, cap)) = crate::api_limits_v4::check_spend_cap(&summary, max_usd) {
-            write_error(
-                stream,
-                402,
-                format!("spend cap exceeded: estimated ${spent:.6} >= limit ${cap:.6}"),
-            )
-            .await?;
-            return Ok(false);
+        match crate::api_limits_v5::evaluate_budget_action(&summary, max_usd) {
+            crate::api_limits_v5::BudgetAction::Normal => {}
+            crate::api_limits_v5::BudgetAction::Conserve => {
+                budget_conserve = true;
+            }
+            crate::api_limits_v5::BudgetAction::Exceeded { spent, cap } => {
+                write_error(
+                    stream,
+                    402,
+                    format!("spend cap exceeded: estimated ${spent:.6} >= limit ${cap:.6}"),
+                )
+                .await?;
+                return Ok(None);
+            }
         }
     }
     let est_tokens = (body_len as u64 / 4).max(1);
@@ -510,21 +582,27 @@ async fn enforce_spend_and_rate_limits(
             &body,
         )
         .await?;
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(true)
+    Ok(Some(budget_conserve))
 }
 
-async fn write_raw_response_with_headers(
+async fn write_raw_response_with_headers_ka(
     stream: &mut TcpStream,
     code: u16,
     content_type: &str,
     extra_headers: &[(&str, &str)],
     body: &[u8],
+    keep_alive: bool,
 ) -> std::io::Result<()> {
     let reason = status_reason(code);
+    let conn_hdr = if keep_alive {
+        "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=64\r\n"
+    } else {
+        "Connection: close\r\n"
+    };
     let mut head = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{conn_hdr}",
         body.len()
     );
     for (k, v) in extra_headers {
@@ -534,6 +612,353 @@ async fn write_raw_response_with_headers(
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(body).await?;
     stream.flush().await
+}
+
+async fn write_raw_response_with_headers(
+    stream: &mut TcpStream,
+    code: u16,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> std::io::Result<()> {
+    write_raw_response_with_headers_ka(stream, code, content_type, extra_headers, body, false).await
+}
+
+fn header_bool(headers: &BTreeMap<String, String>, key: &str) -> bool {
+    headers
+        .get(key)
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+}
+
+fn parse_proxy_meta(
+    headers: &BTreeMap<String, String>,
+    tenant_id: &str,
+    budget_conserve: bool,
+    state: &GatewayState,
+) -> crate::openai_proxy::ProxyRequestMeta {
+    let auto_routing = budget_conserve
+        || headers
+            .get("x-agd-routing")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("auto"));
+    let concise = budget_conserve || header_bool(headers, "x-agd-concise");
+    let compact_out = budget_conserve || header_bool(headers, "x-agd-compact-out");
+    let stabilize_prefix = header_bool(headers, "x-agd-stabilize-prefix");
+    let epistemic_guard = header_bool(headers, "x-agd-epistemic-guard");
+    let auto_propagate = header_bool(headers, "x-agd-auto-propagate");
+    let max_context_tokens = headers
+        .get("x-agd-max-context-tokens")
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    let avoid_long_context_cliff = header_bool(headers, "x-agd-avoid-long-context-cliff");
+    let dedup_calls = header_bool(headers, "x-agd-dedup-calls");
+    let tight_output = budget_conserve || header_bool(headers, "x-agd-tight-output");
+    let adaptive_triage = header_bool(headers, "x-agd-adaptive-triage");
+    let auto_verify = header_bool(headers, "x-agd-auto-verify");
+    let plan_batch = header_bool(headers, "x-agd-plan-batch");
+    let hedge_ms = headers
+        .get("x-agd-hedge-ms")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms >= 50);
+    crate::openai_proxy::ProxyRequestMeta {
+        tenant_id: tenant_id.to_string(),
+        auto_routing,
+        concise,
+        compact_out,
+        stabilize_prefix,
+        epistemic_guard,
+        auto_propagate,
+        max_context_tokens,
+        avoid_long_context_cliff,
+        dedup_calls,
+        tight_output,
+        adaptive_triage,
+        auto_verify,
+        plan_batch,
+        hedge_ms,
+        budget_conserve,
+        provider_health: Some(Arc::clone(&state.provider_health)),
+        usage_ledger: Some(Arc::clone(&state.zdr_meter)),
+        shared_pool: state.shared_pool.clone(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_proxy_endpoint(
+    stream: &mut TcpStream,
+    state: &GatewayState,
+    req: &HttpRequest,
+    tenant_id: &str,
+    client_accepts_gzip: bool,
+    keep_alive: bool,
+) -> std::io::Result<bool> {
+    let Some(budget_conserve) =
+        enforce_spend_and_rate_limits(stream, state, tenant_id, &req.headers, req.body.len())
+            .await?
+    else {
+        return Ok(false);
+    };
+    let idemp_key = req
+        .headers
+        .get("x-agd-idempotency-key")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let is_stream = serde_json::from_slice::<serde_json::Value>(&req.body)
+        .ok()
+        .and_then(|v| v.get("stream").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false);
+    if !is_stream
+        && let Some(ref ik) = idemp_key
+        && let Some(cached) =
+            state
+                .coalesce_pool
+                .get_idempotent(tenant_id, ik, now_unix_secs())
+    {
+        let saved_str = cached.tokens_saved.to_string();
+        let zero_str = if cached.zero_token_hit { "true" } else { "false" };
+        let cost_saved_str = format!(
+            "{:.6}",
+            crate::api_limits_v3::estimate_request_saved_usd(
+                cached.tokens_saved,
+                cached.cached_prompt_tokens,
+                cached.zero_token_hit,
+            )
+        );
+        let mut hdrs = vec![
+            ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
+            ("X-Agd-Training", state.privacy_policy.training_header_value()),
+            ("X-Agd-Route", cached.route.as_str()),
+            ("X-Agd-Model", cached.selected_model.as_str()),
+            ("X-Agd-Tokens-Saved", saved_str.as_str()),
+            ("X-Agd-Cost-Saved-Usd", cost_saved_str.as_str()),
+            ("X-Agd-Zero-Token-Hit", zero_str),
+        ];
+        if budget_conserve {
+            hdrs.push(("X-Agd-Budget-Mode", "conserve"));
+        }
+        write_raw_response_maybe_gzip_ka(
+            stream,
+            cached.status,
+            &cached.content_type,
+            &hdrs,
+            &cached.body,
+            client_accepts_gzip,
+            keep_alive,
+        )
+        .await?;
+        return Ok(keep_alive);
+    }
+    let sf_guard = if !is_stream {
+        let sf_hash = crate::api_limits_v4::CoalesceAndIdempotencyPool::hash_request_key(
+            &req.path,
+            &req.body,
+        );
+        match state.coalesce_pool.begin_singleflight(tenant_id, sf_hash) {
+            crate::api_limits_v4::SingleflightRole::Leader(g) => Some(g),
+            crate::api_limits_v4::SingleflightRole::Follower(mut rx) => {
+                let cached_opt = if rx.changed().await.is_ok() {
+                    rx.borrow().clone()
+                } else {
+                    None
+                };
+                if let Some(cached) = cached_opt {
+                    let saved_str = cached.tokens_saved.to_string();
+                    let zero_str = if cached.zero_token_hit { "true" } else { "false" };
+                    let cost_saved_str = format!(
+                        "{:.6}",
+                        crate::api_limits_v3::estimate_request_saved_usd(
+                            cached.tokens_saved,
+                            cached.cached_prompt_tokens,
+                            cached.zero_token_hit,
+                        )
+                    );
+                    let mut hdrs = vec![
+                        ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
+                        ("X-Agd-Training", state.privacy_policy.training_header_value()),
+                        ("X-Agd-Route", cached.route.as_str()),
+                        ("X-Agd-Model", cached.selected_model.as_str()),
+                        ("X-Agd-Tokens-Saved", saved_str.as_str()),
+                        ("X-Agd-Cost-Saved-Usd", cost_saved_str.as_str()),
+                        ("X-Agd-Zero-Token-Hit", zero_str),
+                    ];
+                    if budget_conserve {
+                        hdrs.push(("X-Agd-Budget-Mode", "conserve"));
+                    }
+                    write_raw_response_maybe_gzip_ka(
+                        stream,
+                        cached.status,
+                        &cached.content_type,
+                        &hdrs,
+                        &cached.body,
+                        client_accepts_gzip,
+                        keep_alive,
+                    )
+                    .await?;
+                    return Ok(keep_alive);
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let meta = parse_proxy_meta(&req.headers, tenant_id, budget_conserve, state);
+    let proxy_res = match req.path.as_str() {
+        "/v1/chat/completions" => {
+            crate::openai_proxy::handle_chat_completion(
+                &req.body,
+                &state.upstream_openai,
+                state.privacy_policy,
+                meta,
+            )
+            .await
+        }
+        "/v1/messages" => {
+            crate::protocol_proxies::handle_anthropic_messages(
+                &req.body,
+                &state.upstream_anthropic,
+                state.privacy_policy,
+                meta,
+            )
+            .await
+        }
+        _ => {
+            crate::protocol_proxies::handle_openai_responses(
+                &req.body,
+                &state.upstream_openai,
+                state.privacy_policy,
+                meta,
+            )
+            .await
+        }
+    };
+
+    match proxy_res {
+        Ok(resp) => {
+            state.zdr_meter.record(
+                tenant_id,
+                resp.zero_token_hit,
+                resp.truncation_escalated,
+                resp.prompt_tokens,
+                resp.cached_prompt_tokens,
+                resp.completion_tokens,
+                resp.tokens_saved,
+            );
+            state.rate_limiter.record_actual_tokens(
+                tenant_id,
+                resp.prompt_tokens.saturating_add(resp.completion_tokens),
+                now_unix_secs(),
+            );
+            let saved_str = resp.tokens_saved.to_string();
+            let zero_str = if resp.zero_token_hit { "true" } else { "false" };
+            let cost_saved_str = format!(
+                "{:.6}",
+                crate::api_limits_v3::estimate_request_saved_usd(
+                    resp.tokens_saved,
+                    resp.cached_prompt_tokens,
+                    resp.zero_token_hit,
+                )
+            );
+            let cache_pct_str = if resp.prompt_tokens > 0 {
+                format!(
+                    "{:.0}",
+                    (resp.cached_prompt_tokens.min(resp.prompt_tokens) as f64
+                        / resp.prompt_tokens as f64)
+                        * 100.0
+                )
+            } else {
+                String::new()
+            };
+            let mut hdrs = vec![
+                ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
+                ("X-Agd-Training", state.privacy_policy.training_header_value()),
+                ("X-Agd-Route", resp.route.as_str()),
+                ("X-Agd-Model", resp.selected_model.as_str()),
+                ("X-Agd-Tokens-Saved", saved_str.as_str()),
+                ("X-Agd-Cost-Saved-Usd", cost_saved_str.as_str()),
+                ("X-Agd-Zero-Token-Hit", zero_str),
+            ];
+            if !cache_pct_str.is_empty() {
+                hdrs.push(("X-Agd-Cache-Hit-Pct", cache_pct_str.as_str()));
+            }
+            if budget_conserve {
+                hdrs.push(("X-Agd-Budget-Mode", "conserve"));
+            }
+            match resp.body {
+                crate::openai_proxy::ProxyBody::Buffered(bytes) => {
+                    if (200..300).contains(&resp.status) {
+                        let cached = Arc::new(crate::api_limits_v4::CachedProxyOutcome {
+                            status: resp.status,
+                            content_type: resp.content_type.clone(),
+                            body: bytes.clone(),
+                            route: resp.route.clone(),
+                            selected_model: resp.selected_model.clone(),
+                            zero_token_hit: resp.zero_token_hit,
+                            truncation_escalated: resp.truncation_escalated,
+                            prompt_tokens: resp.prompt_tokens,
+                            cached_prompt_tokens: resp.cached_prompt_tokens,
+                            completion_tokens: resp.completion_tokens,
+                            tokens_saved: resp.tokens_saved,
+                        });
+                        if let Some(ref ik) = idemp_key {
+                            state.coalesce_pool.put_idempotent(
+                                tenant_id,
+                                ik,
+                                Arc::clone(&cached),
+                                now_unix_secs(),
+                            );
+                        }
+                        if let Some(g) = sf_guard {
+                            g.publish(cached);
+                        }
+                    }
+                    write_raw_response_maybe_gzip_ka(
+                        stream,
+                        resp.status,
+                        &resp.content_type,
+                        &hdrs,
+                        &bytes,
+                        client_accepts_gzip,
+                        keep_alive,
+                    )
+                    .await?;
+                    Ok(keep_alive)
+                }
+                crate::openai_proxy::ProxyBody::Stream(mut rx) => {
+                    let reason = status_reason(resp.status);
+                    let mut head = format!(
+                        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n",
+                        resp.status, resp.content_type
+                    );
+                    for (k, v) in hdrs {
+                        head.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    head.push_str("\r\n");
+                    stream.write_all(head.as_bytes()).await?;
+                    stream.flush().await?;
+                    while let Some(chunk) = rx.recv().await {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        stream.write_all(&chunk).await?;
+                        stream.flush().await?;
+                    }
+                    Ok(false)
+                }
+            }
+        }
+        Err(crate::openai_proxy::ProxyError::EgressBlocked(msg)) => {
+            write_error(stream, 403, msg).await?;
+            Ok(false)
+        }
+        Err(crate::openai_proxy::ProxyError::UpstreamNotConfigured) => {
+            write_error(stream, 503, "upstream endpoint not configured").await?;
+            Ok(false)
+        }
+        Err(err) => {
+            write_error(stream, 502, err.to_string()).await?;
+            Ok(false)
+        }
+    }
 }
 
 async fn write_json_response_with_headers<T: Serialize>(
@@ -797,26 +1222,48 @@ async fn handle_github_webhook(
 }
 
 async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> std::io::Result<()> {
-    let req = match read_http_request(&mut stream).await {
-        Ok(Some(r)) => r,
-        Ok(None) => return Ok(()),
-        Err((code, msg)) => return write_error(&mut stream, code, msg).await,
-    };
-
-    if req.method == "GET" && req.path == "/health" {
-        #[derive(Serialize)]
-        struct Health {
-            status: &'static str,
+    let mut carry = Vec::new();
+    for req_idx in 0..MAX_KEEPALIVE_REQS {
+        let timeout = if req_idx == 0 {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(KEEPALIVE_IDLE_SECS)
+        };
+        let mut req = match read_http_request_with_prefix(&mut stream, &mut carry, timeout, req_idx > 0).await {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(()),
+            Err((code, msg)) => return write_error(&mut stream, code, msg).await,
+        };
+        let keep_alive = wants_keep_alive(&req) && req_idx + 1 < MAX_KEEPALIVE_REQS;
+        if req.method == "POST" && req.path == "/v1/webhooks/github" {
+            return handle_github_webhook(stream, req, state).await;
         }
-        return write_json_response(&mut stream, 200, &Health { status: "ok" }).await;
+        if req.method == "GET" && req.path == "/ws" {
+            return handle_ws_upgrade(stream, req, state).await;
+        }
+        // Carry over pipelined bytes (only for non-WS requests).
+        if !req.extra.is_empty() {
+            carry = std::mem::take(&mut req.extra);
+        }
+        let continue_conn = handle_single_request(&mut stream, req, &state, keep_alive).await?;
+        if !continue_conn {
+            return Ok(());
+        }
     }
+    Ok(())
+}
 
-    if req.method == "POST" && req.path == "/v1/webhooks/github" {
-        return handle_github_webhook(stream, req, state).await;
-    }
-
-    if req.method == "GET" && req.path == "/ws" {
-        return handle_ws_upgrade(stream, req, state).await;
+async fn handle_single_request(
+    stream: &mut TcpStream,
+    req: HttpRequest,
+    state: &Arc<GatewayState>,
+    keep_alive: bool,
+) -> std::io::Result<bool> {
+    if req.method == "GET" && req.path == "/health" {
+        let body = br#"{"status":"ok"}"#;
+        write_raw_response_with_headers_ka(stream, 200, "application/json", &[], body, keep_alive)
+            .await?;
+        return Ok(keep_alive);
     }
 
     if req.method == "OPTIONS" && req.path.starts_with("/v1/") {
@@ -827,7 +1274,9 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             ("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS),
             ("Access-Control-Max-Age", "86400"),
         ];
-        return write_raw_response_with_headers(&mut stream, 204, "text/plain", &hdrs, &[]).await;
+        write_raw_response_with_headers_ka(stream, 204, "text/plain", &hdrs, &[], keep_alive)
+            .await?;
+        return Ok(keep_alive);
     }
 
     let client_accepts_gzip = accepts_gzip(&req.headers);
@@ -839,32 +1288,90 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
         auth_owned = format!("Bearer {}", api_key.trim());
         auth_owned.as_str()
     } else {
-        return write_error(&mut stream, 401, "missing Authorization header").await;
+        write_error(stream, 401, "missing Authorization header").await?;
+        return Ok(false);
     };
     let auth = match state.verifier.verify_bearer(auth_hdr, now_unix_secs()) {
         Ok(ctx) => ctx,
-        Err(err) => return write_error(&mut stream, auth_error_status(&err), err.to_string()).await,
+        Err(err) => {
+            write_error(stream, auth_error_status(&err), err.to_string()).await?;
+            return Ok(false);
+        }
     };
     if state.registry.is_deleted(&auth.tenant_id) {
-        return write_error(&mut stream, 403, "tenant_deleted").await;
+        write_error(stream, 403, "tenant_deleted").await?;
+        return Ok(false);
     }
+
+    if req.method == "POST"
+        && matches!(
+            req.path.as_str(),
+            "/v1/chat/completions" | "/v1/messages" | "/v1/responses"
+        )
+    {
+        return serve_proxy_endpoint(
+            stream,
+            state,
+            &req,
+            &auth.tenant_id,
+            client_accepts_gzip,
+            keep_alive,
+        )
+        .await;
+    }
+
+    if req.method == "GET" && req.path == "/v1/models" {
+        let payload = crate::openai_proxy::build_models_list_json(
+            &state.upstream_openai.default_model,
+            state.upstream_openai.fast_model.as_deref(),
+        );
+        let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+        let hdrs = [
+            ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
+            ("X-Agd-Training", state.privacy_policy.training_header_value()),
+        ];
+        write_raw_response_maybe_gzip_ka(
+            stream,
+            200,
+            "application/json",
+            &hdrs,
+            &body,
+            client_accepts_gzip,
+            keep_alive,
+        )
+        .await?;
+        return Ok(keep_alive);
+    }
+
+    // Remaining routes close the socket after responding to preserve exact legacy behavior.
+    handle_misc_authed_route(stream, req, state, auth, client_accepts_gzip).await?;
+    Ok(false)
+}
+
+async fn handle_misc_authed_route(
+    stream: &mut TcpStream,
+    req: HttpRequest,
+    state: &Arc<GatewayState>,
+    auth: crate::auth::AuthContext,
+    client_accepts_gzip: bool,
+) -> std::io::Result<()> {
 
     if req.method == "POST" && req.path == "/v1/jobs/repair" {
         let parsed: RepairJobRequest = match serde_json::from_slice(&req.body) {
             Ok(v) => v,
-            Err(e) => return write_error(&mut stream, 400, format!("invalid JSON: {e}")).await,
+            Err(e) => return write_error(stream, 400, format!("invalid JSON: {e}")).await,
         };
         if let Err(err) = validate_request(&parsed) {
-            return write_error(&mut stream, 400, err.to_string()).await;
+            return write_error(stream, 400, err.to_string()).await;
         }
 
         let job_id = state.next_job_id();
         let (dirs, quota) = match state.registry.try_acquire_job(&auth.tenant_id, &job_id) {
             Ok(v) => v,
-            Err(TenantError::Deleted) => return write_error(&mut stream, 403, "tenant_deleted").await,
-            Err(TenantError::QuotaExceeded(msg)) => return write_error(&mut stream, 429, msg).await,
-            Err(TenantError::InvalidTenantId(msg)) => return write_error(&mut stream, 400, msg).await,
-            Err(err) => return write_error(&mut stream, 500, err.to_string()).await,
+            Err(TenantError::Deleted) => return write_error(stream, 403, "tenant_deleted").await,
+            Err(TenantError::QuotaExceeded(msg)) => return write_error(stream, 429, msg).await,
+            Err(TenantError::InvalidTenantId(msg)) => return write_error(stream, 400, msg).await,
+            Err(err) => return write_error(stream, 500, err.to_string()).await,
         };
 
         let queued = JobRecord {
@@ -878,7 +1385,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
         };
         state.jobs.write().await.insert(job_id.clone(), queued);
 
-        let bg_state = Arc::clone(&state);
+        let bg_state = Arc::clone(state);
         let bg_job_id = job_id.clone();
         let bg_tenant = auth.tenant_id.clone();
         tokio::spawn(async move {
@@ -899,7 +1406,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             status: &'static str,
         }
         return write_json_response(
-            &mut stream,
+            stream,
             202,
             &QueuedResponse {
                 job_id,
@@ -913,38 +1420,38 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
         && let Some(job_id) = req.path.strip_prefix("/v1/jobs/")
     {
         if job_id.is_empty() || job_id.contains('/') {
-            return write_error(&mut stream, 404, "job not found").await;
+            return write_error(stream, 404, "job not found").await;
         }
         match state.registry.authorize_job(&auth.tenant_id, job_id) {
             Ok(()) => {}
-            Err(TenantError::JobNotFound) => return write_error(&mut stream, 404, "job not found").await,
+            Err(TenantError::JobNotFound) => return write_error(stream, 404, "job not found").await,
             Err(TenantError::Forbidden) => {
-                return write_error(&mut stream, 403, "cross-tenant job access denied").await;
+                return write_error(stream, 403, "cross-tenant job access denied").await;
             }
-            Err(err) => return write_error(&mut stream, 400, err.to_string()).await,
+            Err(err) => return write_error(stream, 400, err.to_string()).await,
         }
         let guard = state.jobs.read().await;
         return match guard.get(job_id) {
-            Some(rec) => write_json_response(&mut stream, 200, rec).await,
-            None => write_error(&mut stream, 404, "job not found").await,
+            Some(rec) => write_json_response(stream, 200, rec).await,
+            None => write_error(stream, 404, "job not found").await,
         };
     }
 
     if req.method == "POST" && req.path == "/v1/policies/compile" {
         let parsed: CompilePolicyRequest = match serde_json::from_slice(&req.body) {
             Ok(v) => v,
-            Err(e) => return write_error(&mut stream, 400, format!("invalid JSON: {e}")).await,
+            Err(e) => return write_error(stream, 400, format!("invalid JSON: {e}")).await,
         };
         if let Some(conceptd_url) = state.conceptd_url.as_deref()
             && let Err(err) = validate_egress_url(conceptd_url, state.allow_loopback_conceptd)
         {
-            return write_error(&mut stream, 403, format!("conceptd_url blocked by egress guard: {err}")).await;
+            return write_error(stream, 403, format!("conceptd_url blocked by egress guard: {err}")).await;
         }
         match aessence::parse(&parsed.source, aessence::Channel::Model) {
             Ok(program) => {
                 let hash = blake3::hash(parsed.source.as_bytes()).to_hex().to_string();
                 return write_json_response(
-                    &mut stream,
+                    stream,
                     200,
                     &CompilePolicyResponse {
                         ok: true,
@@ -955,7 +1462,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                 .await;
             }
             Err(err) => {
-                return write_error(&mut stream, 400, format!("policy parse error: {err}")).await;
+                return write_error(stream, 400, format!("policy parse error: {err}")).await;
             }
         }
     }
@@ -964,15 +1471,15 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
         && let Some(tenant_id) = req.path.strip_prefix("/v1/usage/")
     {
         if validate_tenant_id(tenant_id).is_err() {
-            return write_error(&mut stream, 400, "invalid tenant id").await;
+            return write_error(stream, 400, "invalid tenant id").await;
         }
         if auth.tenant_id != tenant_id {
-            return write_error(&mut stream, 403, "cross-tenant usage access denied").await;
+            return write_error(stream, 403, "cross-tenant usage access denied").await;
         }
         return match state.registry.usage(tenant_id) {
-            Ok(usage) => write_json_response(&mut stream, 200, &usage).await,
-            Err(TenantError::Deleted) => write_error(&mut stream, 403, "tenant_deleted").await,
-            Err(err) => write_error(&mut stream, 400, err.to_string()).await,
+            Ok(usage) => write_json_response(stream, 200, &usage).await,
+            Err(TenantError::Deleted) => write_error(stream, 403, "tenant_deleted").await,
+            Err(err) => write_error(stream, 400, err.to_string()).await,
         };
     }
 
@@ -980,10 +1487,10 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
         && let Some(tenant_id) = req.path.strip_prefix("/v1/zdr/savings/")
     {
         if tenant_id.contains('/') || validate_tenant_id(tenant_id).is_err() {
-            return write_error(&mut stream, 400, "invalid tenant id").await;
+            return write_error(stream, 400, "invalid tenant id").await;
         }
         if auth.tenant_id != tenant_id {
-            return write_error(&mut stream, 403, "cross-tenant savings access denied").await;
+            return write_error(stream, 403, "cross-tenant savings access denied").await;
         }
         let summary = state.zdr_meter.summarize(tenant_id);
         return match crate::api_limits_v3::sign_savings_receipt(
@@ -993,22 +1500,23 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             &state.receipt_keypair_pkcs8,
         ) {
             Ok(receipt) => {
-                write_json_response_maybe_gzip(&mut stream, 200, &[], &receipt, client_accepts_gzip)
+                write_json_response_maybe_gzip(stream, 200, &[], &receipt, client_accepts_gzip)
                     .await
             }
-            Err(err) => write_error(&mut stream, 500, err).await,
+            Err(err) => write_error(stream, 500, err).await,
         };
     }
 
     if req.method == "POST" && req.path == "/v1/zdr/prewarm" {
-        if !enforce_spend_and_rate_limits(
-            &mut stream,
-            &state,
+        if enforce_spend_and_rate_limits(
+            stream,
+            state,
             &auth.tenant_id,
             &req.headers,
             req.body.len(),
         )
         .await?
+        .is_none()
         {
             return Ok(());
         }
@@ -1016,10 +1524,10 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             match serde_json::from_slice::<serde_json::Value>(&req.body) {
                 Ok(v) if v.is_object() => v,
                 Ok(_) => {
-                    return write_error(&mut stream, 400, "prewarm payload must be a JSON object")
+                    return write_error(stream, 400, "prewarm payload must be a JSON object")
                         .await;
                 }
-                Err(e) => return write_error(&mut stream, 400, format!("invalid JSON: {e}")).await,
+                Err(e) => return write_error(stream, 400, format!("invalid JSON: {e}")).await,
             };
         let dialect = if payload.get("input").is_some() && payload.get("messages").is_none() {
             crate::openai_proxy::UsageDialect::OpenAiResponses
@@ -1069,10 +1577,10 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
         {
             (eu, state.upstream_openai.api_key.as_ref())
         } else {
-            return write_error(&mut stream, 503, "upstream endpoint not configured").await;
+            return write_error(stream, 503, "upstream endpoint not configured").await;
         };
         if let Err(err) = validate_egress_url(target_url, state.upstream_openai.allow_loopback) {
-            return write_error(&mut stream, 403, format!("prewarm url blocked: {err}")).await;
+            return write_error(stream, 403, format!("prewarm url blocked: {err}")).await;
         }
         let start = std::time::Instant::now();
         return match crate::openai_proxy::post_upstream_json(target_url, target_key, &payload).await
@@ -1101,13 +1609,13 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                     "cached_prompt_tokens": cached_prompt_tokens,
                     "latency_ms": latency_ms,
                 });
-                write_json_response_maybe_gzip(&mut stream, 200, &hdrs, &resp, client_accepts_gzip)
+                write_json_response_maybe_gzip(stream, 200, &hdrs, &resp, client_accepts_gzip)
                     .await
             }
             Ok((status, _, _)) => {
-                write_error(&mut stream, 502, format!("upstream prewarm returned {status}")).await
+                write_error(stream, 502, format!("upstream prewarm returned {status}")).await
             }
-            Err(err) => write_error(&mut stream, 502, err.to_string()).await,
+            Err(err) => write_error(stream, 502, err.to_string()).await,
         };
     }
 
@@ -1115,10 +1623,10 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
         && let Some(tenant_id) = req.path.strip_prefix("/v1/billing/")
     {
         if tenant_id.contains('/') || validate_tenant_id(tenant_id).is_err() {
-            return write_error(&mut stream, 400, "invalid tenant id").await;
+            return write_error(stream, 400, "invalid tenant id").await;
         }
         if auth.tenant_id != tenant_id {
-            return write_error(&mut stream, 403, "cross-tenant billing access denied").await;
+            return write_error(stream, 403, "cross-tenant billing access denied").await;
         }
         #[derive(Serialize)]
         struct BillingResponse {
@@ -1129,7 +1637,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             summary: state.billing.summarize(tenant_id),
             stripe_meter_events: state.billing.export_stripe_meter_events(tenant_id),
         };
-        return write_json_response(&mut stream, 200, &resp).await;
+        return write_json_response(stream, 200, &resp).await;
     }
 
     if req.method == "GET"
@@ -1137,15 +1645,15 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
         && let Some(tenant_id) = rest.strip_suffix("/export")
     {
         if tenant_id.contains('/') || validate_tenant_id(tenant_id).is_err() {
-            return write_error(&mut stream, 400, "invalid tenant id").await;
+            return write_error(stream, 400, "invalid tenant id").await;
         }
         if auth.tenant_id != tenant_id {
-            return write_error(&mut stream, 403, "cross-tenant export denied").await;
+            return write_error(stream, 403, "cross-tenant export denied").await;
         }
-        return match export_tenant(&state, tenant_id).await {
-            Ok(bundle) => write_json_response(&mut stream, 200, &bundle).await,
-            Err(TenantError::Deleted) => write_error(&mut stream, 403, "tenant_deleted").await,
-            Err(err) => write_error(&mut stream, 400, err.to_string()).await,
+        return match export_tenant(state, tenant_id).await {
+            Ok(bundle) => write_json_response(stream, 200, &bundle).await,
+            Err(TenantError::Deleted) => write_error(stream, 403, "tenant_deleted").await,
+            Err(err) => write_error(stream, 400, err.to_string()).await,
         };
     }
 
@@ -1153,517 +1661,29 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
         && let Some(tenant_id) = req.path.strip_prefix("/v1/tenants/")
     {
         if tenant_id.contains('/') || validate_tenant_id(tenant_id).is_err() {
-            return write_error(&mut stream, 400, "invalid tenant id").await;
+            return write_error(stream, 400, "invalid tenant id").await;
         }
         if auth.tenant_id != tenant_id {
-            return write_error(&mut stream, 403, "cross-tenant delete denied").await;
+            return write_error(stream, 403, "cross-tenant delete denied").await;
         }
-        return match delete_tenant(&state, tenant_id).await {
+        return match delete_tenant(state, tenant_id).await {
             Ok(receipt) => {
                 state.zdr_meter.purge_tenant(tenant_id);
                 state.coalesce_pool.purge_tenant(tenant_id);
                 state.rate_limiter.purge_tenant(tenant_id);
-                write_json_response(&mut stream, 200, &receipt).await
+                write_json_response(stream, 200, &receipt).await
             }
-            Err(TenantError::Deleted) => write_error(&mut stream, 403, "tenant_deleted").await,
-            Err(err) => write_error(&mut stream, 400, err.to_string()).await,
-        };
-    }
-
-    if req.method == "GET" && req.path == "/v1/models" {
-        let payload = crate::openai_proxy::build_models_list_json(
-            &state.upstream_openai.default_model,
-            state.upstream_openai.fast_model.as_deref(),
-        );
-        let hdrs = [
-            ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
-            ("X-Agd-Training", state.privacy_policy.training_header_value()),
-        ];
-        return write_json_response_maybe_gzip(
-            &mut stream,
-            200,
-            &hdrs,
-            &payload,
-            client_accepts_gzip,
-        )
-        .await;
-    }
-
-    if req.method == "POST" && req.path == "/v1/chat/completions" {
-        if !enforce_spend_and_rate_limits(
-            &mut stream,
-            &state,
-            &auth.tenant_id,
-            &req.headers,
-            req.body.len(),
-        )
-        .await?
-        {
-            return Ok(());
-        }
-        let auto_routing = req
-            .headers
-            .get("x-agd-routing")
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("auto"));
-        let concise = req
-            .headers
-            .get("x-agd-concise")
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
-        let compact_out = req
-            .headers
-            .get("x-agd-compact-out")
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
-        let stabilize_prefix = req
-            .headers
-            .get("x-agd-stabilize-prefix")
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
-        let epistemic_guard = req
-            .headers
-            .get("x-agd-epistemic-guard")
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
-        let auto_propagate = req
-            .headers
-            .get("x-agd-auto-propagate")
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
-        let max_context_tokens = req
-            .headers
-            .get("x-agd-max-context-tokens")
-            .and_then(|v| v.trim().parse::<usize>().ok());
-        let avoid_long_context_cliff = req
-            .headers
-            .get("x-agd-avoid-long-context-cliff")
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
-        let dedup_calls = req
-            .headers
-            .get("x-agd-dedup-calls")
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
-        let tight_output = req
-            .headers
-            .get("x-agd-tight-output")
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
-        let idemp_key = req
-            .headers
-            .get("x-agd-idempotency-key")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let is_stream = serde_json::from_slice::<serde_json::Value>(&req.body)
-            .ok()
-            .and_then(|v| v.get("stream").and_then(serde_json::Value::as_bool))
-            .unwrap_or(false);
-        if !is_stream
-            && let Some(ref ik) = idemp_key
-            && let Some(cached) =
-                state
-                    .coalesce_pool
-                    .get_idempotent(&auth.tenant_id, ik, now_unix_secs())
-        {
-            let saved_str = cached.tokens_saved.to_string();
-            let zero_str = if cached.zero_token_hit { "true" } else { "false" };
-            let cost_saved_str = format!(
-                "{:.6}",
-                crate::api_limits_v3::estimate_request_saved_usd(
-                    cached.tokens_saved,
-                    cached.cached_prompt_tokens,
-                    cached.zero_token_hit,
-                )
-            );
-            let hdrs = vec![
-                ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
-                ("X-Agd-Training", state.privacy_policy.training_header_value()),
-                ("X-Agd-Route", cached.route.as_str()),
-                ("X-Agd-Model", cached.selected_model.as_str()),
-                ("X-Agd-Tokens-Saved", saved_str.as_str()),
-                ("X-Agd-Cost-Saved-Usd", cost_saved_str.as_str()),
-                ("X-Agd-Zero-Token-Hit", zero_str),
-            ];
-            return write_raw_response_maybe_gzip(
-                &mut stream,
-                cached.status,
-                &cached.content_type,
-                &hdrs,
-                &cached.body,
-                client_accepts_gzip,
-            )
-            .await;
-        }
-        let sf_guard = if !is_stream {
-            let sf_hash = crate::api_limits_v4::CoalesceAndIdempotencyPool::hash_request_key(
-                &req.path,
-                &req.body,
-            );
-            match state
-                .coalesce_pool
-                .begin_singleflight(&auth.tenant_id, sf_hash)
-            {
-                crate::api_limits_v4::SingleflightRole::Leader(g) => Some(g),
-                crate::api_limits_v4::SingleflightRole::Follower(mut rx) => {
-                    let cached_opt = if rx.changed().await.is_ok() {
-                        rx.borrow().clone()
-                    } else {
-                        None
-                    };
-                    if let Some(cached) = cached_opt {
-                        let saved_str = cached.tokens_saved.to_string();
-                        let zero_str = if cached.zero_token_hit { "true" } else { "false" };
-                        let cost_saved_str = format!(
-                            "{:.6}",
-                            crate::api_limits_v3::estimate_request_saved_usd(
-                                cached.tokens_saved,
-                                cached.cached_prompt_tokens,
-                                cached.zero_token_hit,
-                            )
-                        );
-                        let hdrs = vec![
-                            ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
-                            ("X-Agd-Training", state.privacy_policy.training_header_value()),
-                            ("X-Agd-Route", cached.route.as_str()),
-                            ("X-Agd-Model", cached.selected_model.as_str()),
-                            ("X-Agd-Tokens-Saved", saved_str.as_str()),
-                            ("X-Agd-Cost-Saved-Usd", cost_saved_str.as_str()),
-                            ("X-Agd-Zero-Token-Hit", zero_str),
-                        ];
-                        return write_raw_response_maybe_gzip(
-                            &mut stream,
-                            cached.status,
-                            &cached.content_type,
-                            &hdrs,
-                            &cached.body,
-                            client_accepts_gzip,
-                        )
-                        .await;
-                    }
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let meta = crate::openai_proxy::ProxyRequestMeta {
-            tenant_id: auth.tenant_id.clone(),
-            auto_routing,
-            concise,
-            compact_out,
-            stabilize_prefix,
-            epistemic_guard,
-            auto_propagate,
-            max_context_tokens,
-            avoid_long_context_cliff,
-            dedup_calls,
-            tight_output,
-            provider_health: Some(Arc::clone(&state.provider_health)),
-            usage_ledger: Some(Arc::clone(&state.zdr_meter)),
-            shared_pool: state.shared_pool.clone(),
-        };
-        return match crate::openai_proxy::handle_chat_completion(
-            &req.body,
-            &state.upstream_openai,
-            state.privacy_policy,
-            meta,
-        )
-        .await
-        {
-            Ok(resp) => {
-                state.zdr_meter.record(
-                    &auth.tenant_id,
-                    resp.zero_token_hit,
-                    resp.truncation_escalated,
-                    resp.prompt_tokens,
-                    resp.cached_prompt_tokens,
-                    resp.completion_tokens,
-                    resp.tokens_saved,
-                );
-                state.rate_limiter.record_actual_tokens(
-                    &auth.tenant_id,
-                    resp.prompt_tokens.saturating_add(resp.completion_tokens),
-                    now_unix_secs(),
-                );
-                let saved_str = resp.tokens_saved.to_string();
-                let zero_str = if resp.zero_token_hit { "true" } else { "false" };
-                let cost_saved_str = format!(
-                    "{:.6}",
-                    crate::api_limits_v3::estimate_request_saved_usd(
-                        resp.tokens_saved,
-                        resp.cached_prompt_tokens,
-                        resp.zero_token_hit,
-                    )
-                );
-                let cache_pct_str = if resp.prompt_tokens > 0 {
-                    format!(
-                        "{:.0}",
-                        (resp.cached_prompt_tokens.min(resp.prompt_tokens) as f64
-                            / resp.prompt_tokens as f64)
-                            * 100.0
-                    )
-                } else {
-                    String::new()
-                };
-                let mut hdrs = vec![
-                    ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
-                    ("X-Agd-Training", state.privacy_policy.training_header_value()),
-                    ("X-Agd-Route", resp.route.as_str()),
-                    ("X-Agd-Model", resp.selected_model.as_str()),
-                    ("X-Agd-Tokens-Saved", saved_str.as_str()),
-                    ("X-Agd-Cost-Saved-Usd", cost_saved_str.as_str()),
-                    ("X-Agd-Zero-Token-Hit", zero_str),
-                ];
-                if !cache_pct_str.is_empty() {
-                    hdrs.push(("X-Agd-Cache-Hit-Pct", cache_pct_str.as_str()));
-                }
-                match resp.body {
-                    crate::openai_proxy::ProxyBody::Buffered(bytes) => {
-                        if (200..300).contains(&resp.status) {
-                            let cached = Arc::new(crate::api_limits_v4::CachedProxyOutcome {
-                                status: resp.status,
-                                content_type: resp.content_type.clone(),
-                                body: bytes.clone(),
-                                route: resp.route.clone(),
-                                selected_model: resp.selected_model.clone(),
-                                zero_token_hit: resp.zero_token_hit,
-                                truncation_escalated: resp.truncation_escalated,
-                                prompt_tokens: resp.prompt_tokens,
-                                cached_prompt_tokens: resp.cached_prompt_tokens,
-                                completion_tokens: resp.completion_tokens,
-                                tokens_saved: resp.tokens_saved,
-                            });
-                            if let Some(ref ik) = idemp_key {
-                                state.coalesce_pool.put_idempotent(
-                                    &auth.tenant_id,
-                                    ik,
-                                    Arc::clone(&cached),
-                                    now_unix_secs(),
-                                );
-                            }
-                            if let Some(g) = sf_guard {
-                                g.publish(cached);
-                            }
-                        }
-                        write_raw_response_maybe_gzip(
-                            &mut stream,
-                            resp.status,
-                            &resp.content_type,
-                            &hdrs,
-                            &bytes,
-                            client_accepts_gzip,
-                        )
-                        .await
-                    }
-                    crate::openai_proxy::ProxyBody::Stream(mut rx) => {
-                        let reason = status_reason(resp.status);
-                        let mut head = format!(
-                            "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n",
-                            resp.status, resp.content_type
-                        );
-                        for (k, v) in hdrs {
-                            head.push_str(&format!("{k}: {v}\r\n"));
-                        }
-                        head.push_str("\r\n");
-                        stream.write_all(head.as_bytes()).await?;
-                        stream.flush().await?;
-                        while let Some(chunk) = rx.recv().await {
-                            if chunk.is_empty() {
-                                continue;
-                            }
-                            stream.write_all(&chunk).await?;
-                            stream.flush().await?;
-                        }
-                        Ok(())
-                    }
-                }
-            }
-            Err(crate::openai_proxy::ProxyError::EgressBlocked(msg)) => {
-                write_error(&mut stream, 403, msg).await
-            }
-            Err(crate::openai_proxy::ProxyError::UpstreamNotConfigured) => {
-                write_error(&mut stream, 503, "upstream openai endpoint not configured").await
-            }
-            Err(err) => write_error(&mut stream, 502, err.to_string()).await,
-        };
-    }
-
-    if req.method == "POST" && (req.path == "/v1/messages" || req.path == "/v1/responses") {
-        if !enforce_spend_and_rate_limits(
-            &mut stream,
-            &state,
-            &auth.tenant_id,
-            &req.headers,
-            req.body.len(),
-        )
-        .await?
-        {
-            return Ok(());
-        }
-        let auto_routing = req
-            .headers
-            .get("x-agd-routing")
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("auto"));
-        let concise = req
-            .headers
-            .get("x-agd-concise")
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
-        let compact_out = req
-            .headers
-            .get("x-agd-compact-out")
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
-        let stabilize_prefix = req
-            .headers
-            .get("x-agd-stabilize-prefix")
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
-        let epistemic_guard = req
-            .headers
-            .get("x-agd-epistemic-guard")
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
-        let auto_propagate = req
-            .headers
-            .get("x-agd-auto-propagate")
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
-        let max_context_tokens = req
-            .headers
-            .get("x-agd-max-context-tokens")
-            .and_then(|v| v.trim().parse::<usize>().ok());
-        let avoid_long_context_cliff = req
-            .headers
-            .get("x-agd-avoid-long-context-cliff")
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
-        let dedup_calls = req
-            .headers
-            .get("x-agd-dedup-calls")
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
-        let tight_output = req
-            .headers
-            .get("x-agd-tight-output")
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
-        let meta = crate::openai_proxy::ProxyRequestMeta {
-            tenant_id: auth.tenant_id.clone(),
-            auto_routing,
-            concise,
-            compact_out,
-            stabilize_prefix,
-            epistemic_guard,
-            auto_propagate,
-            max_context_tokens,
-            avoid_long_context_cliff,
-            dedup_calls,
-            tight_output,
-            provider_health: Some(Arc::clone(&state.provider_health)),
-            usage_ledger: Some(Arc::clone(&state.zdr_meter)),
-            shared_pool: state.shared_pool.clone(),
-        };
-        let proxy_res = if req.path == "/v1/messages" {
-            crate::protocol_proxies::handle_anthropic_messages(
-                &req.body,
-                &state.upstream_anthropic,
-                state.privacy_policy,
-                meta,
-            )
-            .await
-        } else {
-            crate::protocol_proxies::handle_openai_responses(
-                &req.body,
-                &state.upstream_openai,
-                state.privacy_policy,
-                meta,
-            )
-            .await
-        };
-        return match proxy_res {
-            Ok(resp) => {
-                state.zdr_meter.record(
-                    &auth.tenant_id,
-                    resp.zero_token_hit,
-                    resp.truncation_escalated,
-                    resp.prompt_tokens,
-                    resp.cached_prompt_tokens,
-                    resp.completion_tokens,
-                    resp.tokens_saved,
-                );
-                state.rate_limiter.record_actual_tokens(
-                    &auth.tenant_id,
-                    resp.prompt_tokens.saturating_add(resp.completion_tokens),
-                    now_unix_secs(),
-                );
-                let saved_str = resp.tokens_saved.to_string();
-                let zero_str = if resp.zero_token_hit { "true" } else { "false" };
-                let cost_saved_str = format!(
-                    "{:.6}",
-                    crate::api_limits_v3::estimate_request_saved_usd(
-                        resp.tokens_saved,
-                        resp.cached_prompt_tokens,
-                        resp.zero_token_hit,
-                    )
-                );
-                let cache_pct_str = if resp.prompt_tokens > 0 {
-                    format!(
-                        "{:.0}",
-                        (resp.cached_prompt_tokens.min(resp.prompt_tokens) as f64
-                            / resp.prompt_tokens as f64)
-                            * 100.0
-                    )
-                } else {
-                    String::new()
-                };
-                let mut hdrs = vec![
-                    ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
-                    ("X-Agd-Training", state.privacy_policy.training_header_value()),
-                    ("X-Agd-Route", resp.route.as_str()),
-                    ("X-Agd-Model", resp.selected_model.as_str()),
-                    ("X-Agd-Tokens-Saved", saved_str.as_str()),
-                    ("X-Agd-Cost-Saved-Usd", cost_saved_str.as_str()),
-                    ("X-Agd-Zero-Token-Hit", zero_str),
-                ];
-                if !cache_pct_str.is_empty() {
-                    hdrs.push(("X-Agd-Cache-Hit-Pct", cache_pct_str.as_str()));
-                }
-                match resp.body {
-                    crate::openai_proxy::ProxyBody::Buffered(bytes) => {
-                        write_raw_response_maybe_gzip(
-                            &mut stream,
-                            resp.status,
-                            &resp.content_type,
-                            &hdrs,
-                            &bytes,
-                            client_accepts_gzip,
-                        )
-                        .await
-                    }
-                    crate::openai_proxy::ProxyBody::Stream(mut rx) => {
-                        let reason = status_reason(resp.status);
-                        let mut head = format!(
-                            "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n",
-                            resp.status, resp.content_type
-                        );
-                        for (k, v) in hdrs {
-                            head.push_str(&format!("{k}: {v}\r\n"));
-                        }
-                        head.push_str("\r\n");
-                        stream.write_all(head.as_bytes()).await?;
-                        stream.flush().await?;
-                        while let Some(chunk) = rx.recv().await {
-                            if chunk.is_empty() {
-                                continue;
-                            }
-                            stream.write_all(&chunk).await?;
-                            stream.flush().await?;
-                        }
-                        Ok(())
-                    }
-                }
-            }
-            Err(crate::openai_proxy::ProxyError::EgressBlocked(msg)) => {
-                write_error(&mut stream, 403, msg).await
-            }
-            Err(crate::openai_proxy::ProxyError::UpstreamNotConfigured) => {
-                write_error(&mut stream, 503, "upstream endpoint not configured").await
-            }
-            Err(err) => write_error(&mut stream, 502, err.to_string()).await,
+            Err(TenantError::Deleted) => write_error(stream, 403, "tenant_deleted").await,
+            Err(err) => write_error(stream, 400, err.to_string()).await,
         };
     }
 
     if let Some(rest) = req.path.strip_prefix("/v1/shared/") {
         if req.method != "GET" {
-            return write_error(&mut stream, 405, "shared_pool_read_only").await;
+            return write_error(stream, 405, "shared_pool_read_only").await;
         }
         let Some((first_slug, first_key)) = rest.split_once('/') else {
-            return write_error(&mut stream, 400, "expected /v1/shared/<slug>/<key>").await;
+            return write_error(stream, 400, "expected /v1/shared/<slug>/<key>").await;
         };
         let valid_pair = |slug: &str, key: &str| {
             !slug.is_empty()
@@ -1674,7 +1694,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                 && !key.contains('\0')
         };
         let Some(pool) = state.shared_pool.as_ref() else {
-            return write_error(&mut stream, 503, "shared pool not configured").await;
+            return write_error(stream, 503, "shared pool not configured").await;
         };
         let lookup = |slug: &str, key: &str| match pool.get(slug, key, agd_core::schema::Prop::Json) {
             Ok(Some(v)) => Ok(Some(v)),
@@ -1682,7 +1702,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             Err(e) => Err(e),
         };
         if !valid_pair(first_slug, first_key) {
-            return write_error(&mut stream, 400, "invalid shared pool slug or key").await;
+            return write_error(stream, 400, "invalid shared pool slug or key").await;
         }
         let mut slug = first_slug;
         let mut key = first_key;
@@ -1709,7 +1729,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                     source: &'static str,
                 }
                 write_json_response(
-                    &mut stream,
+                    stream,
                     200,
                     &SharedFactResp {
                         slug,
@@ -1721,12 +1741,12 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                 )
                 .await
             }
-            Ok(None) => write_error(&mut stream, 404, "shared fact not found").await,
-            Err(err) => write_error(&mut stream, 500, err.to_string()).await,
+            Ok(None) => write_error(stream, 404, "shared fact not found").await,
+            Err(err) => write_error(stream, 500, err.to_string()).await,
         };
     }
 
-    write_error(&mut stream, 404, "route not found").await
+    write_error(stream, 404, "route not found").await
 }
 
 async fn handle_ws_upgrade(
@@ -4536,6 +4556,283 @@ mod tests {
         assert_eq!(captured["stream"], false);
         assert_eq!(captured["cache_prompt"], true);
         assert_eq!(captured["model"], "fast-qwen");
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn http11_keep_alive_serves_multiple_requests_on_single_tcp_socket() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-ka", "tenant-ka");
+        let cfg = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(cfg, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        // Send two requests on the exact same socket: first keeps alive, second closes.
+        let r1 = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        let r2 = format!(
+            "GET /v1/models HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer key-ka\r\nConnection: close\r\n\r\n"
+        );
+        sock.write_all(r1.as_bytes()).await.unwrap();
+        sock.write_all(r2.as_bytes()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let mut raw = Vec::new();
+        sock.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+        assert!(text.contains("connection: keep-alive"), "{text}");
+        assert!(text.contains("{\"status\":\"ok\"}"), "{text}");
+        assert!(text.contains("\"object\":\"list\""), "{text}");
+        assert_eq!(text.matches("http/1.1 200 ok").count(), 2, "{text}");
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn budget_conserve_mode_triggers_at_85_pct_before_402_hard_cap() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-bc", "tenant-bc");
+        let cfg = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(cfg, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        // $3.00 spent (1M uncached prompt tokens) against $3.40 cap => 88.2% => Conserve mode.
+        handle
+            .state
+            .zdr_meter
+            .record("tenant-bc", false, false, 1_000_000, 0, 0, 0);
+
+        let zt_body = br#"{"model":"auto","messages":[{"role":"user","content":"assert dedup([1, 2, 1]) == [1, 2]\nassert dedup([3, 3]) == [3]\n"}]}"#;
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        let h = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer key-bc\r\nX-Agd-Max-Usd: 3.40\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            zt_body.len()
+        );
+        c.write_all(h.as_bytes()).await.unwrap();
+        c.write_all(zt_body).await.unwrap();
+        c.flush().await.unwrap();
+        let mut raw = Vec::new();
+        c.read_to_end(&mut raw).await.unwrap();
+        let split = find_header_end(&raw).unwrap();
+        let hdr = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+        assert!(hdr.starts_with("http/1.1 200 ok"), "{hdr}");
+        assert!(hdr.contains("x-agd-budget-mode: conserve"), "{hdr}");
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn anthropic_and_responses_singleflight_idempotency_and_v5_transforms_e2e() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-par", "tenant-par");
+
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = upstream.accept().await {
+                let _ = read_http_request(&mut s).await;
+                hits_srv.fetch_add(1, Ordering::Relaxed);
+                let payload = serde_json::json!({
+                    "id": "msg_p1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-5",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "tu_1",
+                        "name": "edit_file",
+                        "input": {
+                            "path": "src/lib.rs",
+                            "old_string": "  let x = 1;\n  let y = 2;",
+                            "new_string": "  let x = 9;\n  let y = 8;"
+                        }
+                    }],
+                    "stop_reason": "tool_use",
+                    "usage": { "input_tokens": 100, "output_tokens": 20 }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            upstream_anthropic: crate::protocol_proxies::UpstreamAnthropicConfig {
+                allow_loopback: true,
+                endpoint_url: Some(format!("http://{up_addr}/v1/messages")),
+                ..crate::protocol_proxies::UpstreamAnthropicConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(cfg, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 128,
+            "tools": [
+                { "name": "edit_file", "input_schema": { "type": "object", "properties": { "path": { "type": "string" }, "old_string": { "type": "string" }, "new_string": { "type": "string" } } } },
+                { "name": "bash", "input_schema": { "type": "object", "properties": { "command": { "type": "string" } } } }
+            ],
+            "messages": [
+                { "role": "user", "content": "Fix lib.rs" },
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "r1", "name": "read_file", "input": { "path": "src/lib.rs" } },
+                    { "type": "tool_use", "id": "b1", "name": "bash", "input": { "command": "cargo test --lib" } }
+                ]},
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "r1", "content": "pub fn f() {\n    let x = 1;\n    let y = 2;\n}\n" }] }
+            ]
+        }))
+        .unwrap();
+
+        let send_once = || async {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            let h = format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: {addr}\r\nX-Api-Key: key-par\r\nX-Agd-Idempotency-Key: anth-idem-1\r\nX-Agd-Auto-Verify: true\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            c.write_all(h.as_bytes()).await.unwrap();
+            c.write_all(&body).await.unwrap();
+            c.flush().await.unwrap();
+            let mut raw = Vec::new();
+            c.read_to_end(&mut raw).await.unwrap();
+            raw
+        };
+
+        let raw1 = send_once().await;
+        let split1 = find_header_end(&raw1).unwrap();
+        let body1 = String::from_utf8_lossy(&raw1[split1 + 4..]);
+        assert!(body1.contains("    let x = 1;\\n    let y = 2;"), "drift snap failed: {body1}");
+        assert!(body1.contains("cargo test --lib"), "edit+verify fusion failed: {body1}");
+
+        // Second call hits 30s RAM idempotency cache (upstream hit count stays 1).
+        let raw2 = send_once().await;
+        let split2 = find_header_end(&raw2).unwrap();
+        assert!(String::from_utf8_lossy(&raw2[..split2]).starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ttft_hedged_racing_returns_faster_backup_provider_e2e() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-hg", "tenant-hg");
+
+        let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = slow.accept().await {
+                let _ = read_http_request(&mut s).await;
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                let p = r#"{"id":"s","object":"chat.completion","model":"std","choices":[{"index":0,"message":{"role":"assistant","content":"slow"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1}}"#;
+                let _ = s
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{p}",
+                            p.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+
+        let fast = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_addr = fast.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = fast.accept().await {
+                let _ = read_http_request(&mut s).await;
+                let p = r#"{"id":"f","object":"chat.completion","model":"std","choices":[{"index":0,"message":{"role":"assistant","content":"fast-hedge-winner"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1}}"#;
+                let _ = s
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{p}",
+                            p.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+
+        let cfg = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig {
+                allow_loopback: true,
+                endpoint_url: Some(format!("http://{slow_addr}/v1/chat/completions")),
+                upstream_providers: vec![
+                    crate::jepa_router::UpstreamProviderEntry {
+                        provider_id: "slow-p".to_string(),
+                        endpoint_url: format!("http://{slow_addr}/v1/chat/completions"),
+                        api_key: None,
+                        input_usd_per_mtok: 1.0,
+                        cached_input_usd_per_mtok: 0.1,
+                        output_usd_per_mtok: 4.0,
+                        zdr_supported: true,
+                    },
+                    crate::jepa_router::UpstreamProviderEntry {
+                        provider_id: "fast-p".to_string(),
+                        endpoint_url: format!("http://{fast_addr}/v1/chat/completions"),
+                        api_key: None,
+                        input_usd_per_mtok: 2.0,
+                        cached_input_usd_per_mtok: 0.2,
+                        output_usd_per_mtok: 8.0,
+                        zdr_supported: true,
+                    },
+                ],
+                ..crate::openai_proxy::UpstreamOpenAiConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(cfg, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        let body = br#"{"model":"std","messages":[{"role":"user","content":"ping"}]}"#;
+        let t0 = std::time::Instant::now();
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        let h = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer key-hg\r\nX-Agd-Hedge-Ms: 60\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        c.write_all(h.as_bytes()).await.unwrap();
+        c.write_all(body).await.unwrap();
+        c.flush().await.unwrap();
+        let mut raw = Vec::new();
+        c.read_to_end(&mut raw).await.unwrap();
+        let elapsed = t0.elapsed();
+        let body_s = String::from_utf8_lossy(&raw);
+        assert!(body_s.contains("fast-hedge-winner"), "{body_s}");
+        assert!(elapsed < Duration::from_millis(500), "hedge should beat slow primary: {elapsed:?}");
 
         handle.shutdown().await;
     }

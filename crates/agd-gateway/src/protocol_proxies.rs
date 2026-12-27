@@ -27,6 +27,9 @@ pub struct UpstreamAnthropicConfig {
     pub anthropic_version: String,
     pub default_model: String,
     pub fast_model: Option<String>,
+    pub fast_endpoint_url: Option<String>,
+    pub fast_api_key: Option<Zeroizing<String>>,
+    pub upstream_providers: Vec<crate::jepa_router::UpstreamProviderEntry>,
     pub enable_speculative_cascade: bool,
     pub allow_loopback: bool,
     pub inject_cache_breakpoints: bool,
@@ -40,6 +43,9 @@ impl Default for UpstreamAnthropicConfig {
             anthropic_version: DEFAULT_ANTHROPIC_VERSION.to_string(),
             default_model: DEFAULT_ANTHROPIC_MODEL.to_string(),
             fast_model: None,
+            fast_endpoint_url: None,
+            fast_api_key: None,
+            upstream_providers: Vec::new(),
             enable_speculative_cascade: true,
             allow_loopback: false,
             inject_cache_breakpoints: true,
@@ -385,7 +391,7 @@ fn try_zero_token_non_tool_synth(req_json: &Value, dialect: UsageDialect) -> Opt
 pub async fn handle_anthropic_messages(
     req_body: &[u8],
     cfg: &UpstreamAnthropicConfig,
-    _privacy: PrivacyPolicy,
+    privacy: PrivacyPolicy,
     meta: ProxyRequestMeta,
 ) -> Result<ProxyResponse, ProxyError> {
     let mut req_json: Value =
@@ -685,10 +691,66 @@ pub async fn handle_anthropic_messages(
         inject_anthropic_cache_breakpoints_with_ttl(&mut req_json, ttl);
     }
 
-    let endpoint_url = cfg
-        .endpoint_url
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if meta.adaptive_triage {
+        crate::api_limits_v5::append_adaptive_triage_hint(&mut req_json, UsageDialect::Anthropic);
+    }
+    let (cache_hit_ratio, out_to_in_ratio) = meta
+        .usage_ledger
         .as_deref()
-        .ok_or(ProxyError::UpstreamNotConfigured)?;
+        .map(|l| l.tenant_ema_ratios(&meta.tenant_id))
+        .unwrap_or((0.0, 0.05));
+    let ranked_providers: Vec<&crate::jepa_router::UpstreamProviderEntry> =
+        if !cfg.upstream_providers.is_empty() {
+            if let Some(h) = meta.provider_health.as_deref() {
+                h.rank_providers(
+                    &cfg.upstream_providers,
+                    cache_hit_ratio,
+                    out_to_in_ratio,
+                    privacy.zero_data_retention,
+                    now_secs,
+                )
+            } else {
+                crate::jepa_router::select_best_upstream_provider(
+                    &cfg.upstream_providers,
+                    cache_hit_ratio,
+                    out_to_in_ratio,
+                    privacy.zero_data_retention,
+                )
+                .map(|(p, _)| vec![p])
+                .unwrap_or_default()
+            }
+        } else {
+            Vec::new()
+        };
+    let use_hosted_fast = tier_route == "fast"
+        && cfg
+            .fast_endpoint_url
+            .as_deref()
+            .is_some_and(|u| !u.is_empty());
+    let primary_provider = if use_hosted_fast {
+        None
+    } else {
+        ranked_providers.first().copied()
+    };
+    let endpoint_url = if use_hosted_fast {
+        cfg.fast_endpoint_url.as_deref()
+    } else {
+        primary_provider
+            .map(|p| p.endpoint_url.as_str())
+            .or(cfg.endpoint_url.as_deref())
+    }
+    .ok_or(ProxyError::UpstreamNotConfigured)?;
+    let active_api_key = if use_hosted_fast {
+        cfg.fast_api_key.as_ref().or(cfg.api_key.as_ref())
+    } else {
+        primary_provider
+            .and_then(|p| p.api_key.as_ref())
+            .or(cfg.api_key.as_ref())
+    };
     crate::egress::validate_egress_url(endpoint_url, cfg.allow_loopback)
         .map_err(|e| ProxyError::EgressBlocked(e.to_string()))?;
 
@@ -696,7 +758,7 @@ pub async fn handle_anthropic_messages(
         "anthropic-version".to_string(),
         cfg.anthropic_version.clone(),
     )];
-    if let Some(k) = cfg.api_key.as_ref() {
+    if let Some(k) = active_api_key {
         hdrs.push(("x-api-key".to_string(), k.as_str().to_string()));
     }
 
@@ -712,6 +774,8 @@ pub async fn handle_anthropic_messages(
             compact_out: meta.compact_out,
             auto_propagate: meta.auto_propagate,
             enable_parallel_read_batch: meta.compact_out || meta.auto_propagate,
+            auto_verify: meta.auto_verify,
+            repair_drift: true,
         };
         let rx_out = crate::api_limits_v2::wrap_anthropic_sse_tool_transform(
             req_json.clone(),
@@ -733,8 +797,76 @@ pub async fn handle_anthropic_messages(
         });
     }
 
+    let t_req0 = std::time::Instant::now();
     let (mut status, mut ct, mut body) =
-        post_upstream_json_with_headers(endpoint_url, &hdrs, &req_json).await?;
+        match post_upstream_json_with_headers(endpoint_url, &hdrs, &req_json).await {
+            Ok((st, c, b)) => {
+                if let Some(p) = primary_provider
+                    && let Some(h) = meta.provider_health.as_deref()
+                {
+                    if matches!(st, 429 | 529 | 500..=599) {
+                        h.record_failure(&p.provider_id, now_secs);
+                    } else {
+                        h.record_success(&p.provider_id, t_req0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                (st, c, b)
+            }
+            Err(e) => {
+                if let Some(p) = primary_provider
+                    && let Some(h) = meta.provider_health.as_deref()
+                {
+                    h.record_failure(&p.provider_id, now_secs);
+                }
+                if !use_hosted_fast && ranked_providers.len() > 1 {
+                    let backup = ranked_providers[1];
+                    crate::egress::validate_egress_url(&backup.endpoint_url, cfg.allow_loopback)
+                        .map_err(|ee| ProxyError::EgressBlocked(ee.to_string()))?;
+                    let mut bh = vec![(
+                        "anthropic-version".to_string(),
+                        cfg.anthropic_version.clone(),
+                    )];
+                    if let Some(k) = backup.api_key.as_ref().or(cfg.api_key.as_ref()) {
+                        bh.push(("x-api-key".to_string(), k.as_str().to_string()));
+                    }
+                    post_upstream_json_with_headers(&backup.endpoint_url, &bh, &req_json).await?
+                } else {
+                    return Err(e);
+                }
+            }
+        };
+    if !use_hosted_fast
+        && ranked_providers.len() > 1
+        && matches!(status, 429 | 529 | 500..=599)
+    {
+        let backup = ranked_providers[1];
+        if crate::egress::validate_egress_url(&backup.endpoint_url, cfg.allow_loopback).is_ok() {
+            let mut bh = vec![(
+                "anthropic-version".to_string(),
+                cfg.anthropic_version.clone(),
+            )];
+            if let Some(k) = backup.api_key.as_ref().or(cfg.api_key.as_ref()) {
+                bh.push(("x-api-key".to_string(), k.as_str().to_string()));
+            }
+            if let Ok((st_b, ct_b, body_b)) =
+                post_upstream_json_with_headers(&backup.endpoint_url, &bh, &req_json).await
+            {
+                if let Some(h) = meta.provider_health.as_deref() {
+                    if matches!(st_b, 429 | 529 | 500..=599) {
+                        h.record_failure(&backup.provider_id, now_secs);
+                    } else {
+                        h.record_success(
+                            &backup.provider_id,
+                            t_req0.elapsed().as_secs_f64() * 1000.0,
+                        );
+                    }
+                }
+                status = st_b;
+                ct = ct_b;
+                body = body_b;
+            }
+        }
+    }
     let mut selected_model = selected_model;
     let mut route = tier_route.to_string();
     let mut truncation_escalated = false;
@@ -750,6 +882,18 @@ pub async fn handle_anthropic_messages(
                 UsageDialect::Anthropic,
             );
         }
+        if meta.plan_batch {
+            modified += crate::api_limits_v5::unroll_plan_ir_in_response(
+                &req_json,
+                &mut parsed,
+                UsageDialect::Anthropic,
+            );
+        }
+        modified += crate::api_limits_v5::repair_edit_target_drift(
+            &req_json,
+            &mut parsed,
+            UsageDialect::Anthropic,
+        );
         modified += crate::api_limits::maybe_batch_parallel_reads(
             &req_json,
             &mut parsed,
@@ -757,6 +901,13 @@ pub async fn handle_anthropic_messages(
         );
         if meta.auto_propagate {
             modified += crate::api_limits_v2::propagate_symbol_rename_edits(
+                &req_json,
+                &mut parsed,
+                UsageDialect::Anthropic,
+            );
+        }
+        if meta.auto_verify {
+            modified += crate::api_limits_v5::maybe_fuse_edit_and_verify(
                 &req_json,
                 &mut parsed,
                 UsageDialect::Anthropic,
@@ -1163,13 +1314,73 @@ pub async fn handle_openai_responses(
         }
     }
 
-    let endpoint_url =
-        resolve_responses_endpoint(cfg).ok_or(ProxyError::UpstreamNotConfigured)?;
+    if meta.adaptive_triage {
+        crate::api_limits_v5::append_adaptive_triage_hint(
+            &mut req_json,
+            UsageDialect::OpenAiResponses,
+        );
+    }
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (cache_hit_ratio, out_to_in_ratio) = meta
+        .usage_ledger
+        .as_deref()
+        .map(|l| l.tenant_ema_ratios(&meta.tenant_id))
+        .unwrap_or((0.0, 0.05));
+    let ranked_providers: Vec<&crate::jepa_router::UpstreamProviderEntry> =
+        if !cfg.upstream_providers.is_empty() {
+            if let Some(h) = meta.provider_health.as_deref() {
+                h.rank_providers(
+                    &cfg.upstream_providers,
+                    cache_hit_ratio,
+                    out_to_in_ratio,
+                    privacy.zero_data_retention,
+                    now_secs,
+                )
+            } else {
+                crate::jepa_router::select_best_upstream_provider(
+                    &cfg.upstream_providers,
+                    cache_hit_ratio,
+                    out_to_in_ratio,
+                    privacy.zero_data_retention,
+                )
+                .map(|(p, _)| vec![p])
+                .unwrap_or_default()
+            }
+        } else {
+            Vec::new()
+        };
+    let use_hosted_fast = tier_route == "fast"
+        && cfg
+            .fast_endpoint_url
+            .as_deref()
+            .is_some_and(|u| !u.is_empty());
+    let primary_provider = if use_hosted_fast {
+        None
+    } else {
+        ranked_providers.first().copied()
+    };
+    let endpoint_url = if use_hosted_fast {
+        cfg.fast_endpoint_url.clone().unwrap()
+    } else {
+        resolve_responses_endpoint(cfg)
+            .or_else(|| primary_provider.map(|p| p.endpoint_url.clone()))
+            .ok_or(ProxyError::UpstreamNotConfigured)?
+    };
+    let active_api_key = if use_hosted_fast {
+        cfg.fast_api_key.as_ref().or(cfg.api_key.as_ref())
+    } else {
+        cfg.api_key
+            .as_ref()
+            .or_else(|| primary_provider.and_then(|p| p.api_key.as_ref()))
+    };
     crate::egress::validate_egress_url(&endpoint_url, cfg.allow_loopback)
         .map_err(|e| ProxyError::EgressBlocked(e.to_string()))?;
 
     let mut hdrs = Vec::new();
-    if let Some(k) = cfg.api_key.as_ref() {
+    if let Some(k) = active_api_key {
         hdrs.push(("Authorization".to_string(), format!("Bearer {}", k.as_str())));
     }
 
@@ -1185,6 +1396,8 @@ pub async fn handle_openai_responses(
             compact_out: meta.compact_out,
             auto_propagate: meta.auto_propagate,
             enable_parallel_read_batch: meta.compact_out || meta.auto_propagate,
+            auto_verify: meta.auto_verify,
+            repair_drift: true,
         };
         let rx_out = crate::api_limits_v2::wrap_responses_sse_tool_transform(
             req_json.clone(),
@@ -1206,8 +1419,70 @@ pub async fn handle_openai_responses(
         });
     }
 
+    let t_req0 = std::time::Instant::now();
     let (mut status, mut ct, mut body) =
-        post_upstream_json_with_headers(&endpoint_url, &hdrs, &req_json).await?;
+        match post_upstream_json_with_headers(&endpoint_url, &hdrs, &req_json).await {
+            Ok((st, c, b)) => {
+                if let Some(p) = primary_provider
+                    && let Some(h) = meta.provider_health.as_deref()
+                {
+                    if matches!(st, 429 | 529 | 500..=599) {
+                        h.record_failure(&p.provider_id, now_secs);
+                    } else {
+                        h.record_success(&p.provider_id, t_req0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                (st, c, b)
+            }
+            Err(e) => {
+                if let Some(p) = primary_provider
+                    && let Some(h) = meta.provider_health.as_deref()
+                {
+                    h.record_failure(&p.provider_id, now_secs);
+                }
+                if !use_hosted_fast && ranked_providers.len() > 1 {
+                    let backup = ranked_providers[1];
+                    crate::egress::validate_egress_url(&backup.endpoint_url, cfg.allow_loopback)
+                        .map_err(|ee| ProxyError::EgressBlocked(ee.to_string()))?;
+                    let mut bh = Vec::new();
+                    if let Some(k) = backup.api_key.as_ref().or(cfg.api_key.as_ref()) {
+                        bh.push(("Authorization".to_string(), format!("Bearer {}", k.as_str())));
+                    }
+                    post_upstream_json_with_headers(&backup.endpoint_url, &bh, &req_json).await?
+                } else {
+                    return Err(e);
+                }
+            }
+        };
+    if !use_hosted_fast
+        && ranked_providers.len() > 1
+        && matches!(status, 429 | 529 | 500..=599)
+    {
+        let backup = ranked_providers[1];
+        if crate::egress::validate_egress_url(&backup.endpoint_url, cfg.allow_loopback).is_ok() {
+            let mut bh = Vec::new();
+            if let Some(k) = backup.api_key.as_ref().or(cfg.api_key.as_ref()) {
+                bh.push(("Authorization".to_string(), format!("Bearer {}", k.as_str())));
+            }
+            if let Ok((st_b, ct_b, body_b)) =
+                post_upstream_json_with_headers(&backup.endpoint_url, &bh, &req_json).await
+            {
+                if let Some(h) = meta.provider_health.as_deref() {
+                    if matches!(st_b, 429 | 529 | 500..=599) {
+                        h.record_failure(&backup.provider_id, now_secs);
+                    } else {
+                        h.record_success(
+                            &backup.provider_id,
+                            t_req0.elapsed().as_secs_f64() * 1000.0,
+                        );
+                    }
+                }
+                status = st_b;
+                ct = ct_b;
+                body = body_b;
+            }
+        }
+    }
     let mut route = tier_route.to_string();
     let mut truncation_escalated = false;
     let (mut pt, mut cached_pt, mut ct_tok) = (0u64, 0u64, 0u64);
@@ -1280,6 +1555,18 @@ pub async fn handle_openai_responses(
                 fc_valid = valid1;
             }
         }
+        if meta.plan_batch {
+            repairs += crate::api_limits_v5::unroll_plan_ir_in_response(
+                &req_json,
+                &mut parsed,
+                UsageDialect::OpenAiResponses,
+            );
+        }
+        repairs += crate::api_limits_v5::repair_edit_target_drift(
+            &req_json,
+            &mut parsed,
+            UsageDialect::OpenAiResponses,
+        );
         repairs += crate::api_limits::maybe_batch_parallel_reads(
             &req_json,
             &mut parsed,
@@ -1287,6 +1574,13 @@ pub async fn handle_openai_responses(
         );
         if meta.auto_propagate {
             repairs += crate::api_limits_v2::propagate_symbol_rename_edits(
+                &req_json,
+                &mut parsed,
+                UsageDialect::OpenAiResponses,
+            );
+        }
+        if meta.auto_verify {
+            repairs += crate::api_limits_v5::maybe_fuse_edit_and_verify(
                 &req_json,
                 &mut parsed,
                 UsageDialect::OpenAiResponses,

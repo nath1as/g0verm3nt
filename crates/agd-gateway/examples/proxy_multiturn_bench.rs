@@ -858,6 +858,8 @@ async fn main() {
             compact_out: true,
             auto_propagate: false,
             enable_parallel_read_batch: false,
+            auto_verify: false,
+            repair_drift: false,
         },
     );
     let schunk = s_out.recv().await.unwrap();
@@ -1015,6 +1017,109 @@ async fn main() {
     println!("  requisite_variety    : PASS ({} protected error/path tokens)", rv_toks.len());
     println!("  disturbance_model    : PASS (5 modes, Internal Model Principle active)");
     println!("  energy_relax_steps   : PASS (steps={r_steps}, E={r_e:.4})");
+
+    // --- 12. v5 Physical-Limit Upgrades ---
+    let mut triage_req = json!({
+        "messages": [
+            { "role": "system", "content": "Helper.\n<git_status>\nM src/lib.rs\n</git_status>" },
+            { "role": "user", "content": "Diagnose" },
+            { "role": "tool", "content": "FAILED src/a.rs:10 in f_a\nerror[E0308] src/b.rs:20 in f_b\nerror[E0308] src/b.rs:30 in f_c\n" }
+        ]
+    });
+    assert!(agd_gateway::api_limits_v2::stabilize_kv_prefix(
+        &mut triage_req,
+        agd_gateway::openai_proxy::UsageDialect::OpenAi,
+    ));
+    assert!(!triage_req["messages"][0]["content"].as_str().unwrap().contains("<git_status>"));
+    assert!(agd_gateway::api_limits_v5::append_adaptive_triage_hint(
+        &mut triage_req,
+        agd_gateway::openai_proxy::UsageDialect::OpenAi,
+    ));
+
+    let plan_req = json!({
+        "tools": [
+            { "type": "function", "function": { "name": "read_file", "parameters": { "properties": { "path": { "type": "string" } } } } },
+            { "type": "function", "function": { "name": "edit_file", "parameters": { "properties": { "path": { "type": "string" }, "old_string": { "type": "string" }, "new_string": { "type": "string" } } } } },
+            { "type": "function", "function": { "name": "bash", "parameters": { "properties": { "command": { "type": "string" } } } } }
+        ],
+        "messages": [
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    { "id": "r0", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"src/x.rs\"}" } },
+                    { "id": "b0", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"cargo test --lib\"}" } }
+                ]
+            },
+            { "role": "tool", "content": "pub fn run() {\n    let v = 1;\n    let w = 2;\n}\n" }
+        ]
+    });
+    let mut plan_resp = json!({
+        "choices": [{ "message": { "role": "assistant", "content": "```plan\nreplace \"src/x.rs\" \"let v = 1;\" \"let v = 2;\"\ncheck \"cargo test --lib\"\n```" } }]
+    });
+    assert_eq!(
+        agd_gateway::api_limits_v5::unroll_plan_ir_in_response(
+            &plan_req,
+            &mut plan_resp,
+            agd_gateway::openai_proxy::UsageDialect::OpenAi,
+        ),
+        2
+    );
+
+    let mut drift_resp = json!({
+        "choices": [{
+            "message": {
+                "tool_calls": [{
+                    "id": "e1",
+                    "type": "function",
+                    "function": {
+                        "name": "edit_file",
+                        "arguments": "{\"path\":\"src/x.rs\",\"old_string\":\"  let v = 1;\\n  let w = 2;\",\"new_string\":\"  let v = 2;\\n  let w = 3;\"}"
+                    }
+                }]
+            }
+        }]
+    });
+    assert_eq!(
+        agd_gateway::api_limits_v5::repair_edit_target_drift(
+            &plan_req,
+            &mut drift_resp,
+            agd_gateway::openai_proxy::UsageDialect::OpenAi,
+        ),
+        1
+    );
+    assert_eq!(
+        agd_gateway::api_limits_v5::maybe_fuse_edit_and_verify(
+            &plan_req,
+            &mut drift_resp,
+            agd_gateway::openai_proxy::UsageDialect::OpenAi,
+        ),
+        1
+    );
+
+    let mcp_raw = serde_json::to_string(&json!({
+        "items": (0..10).map(|i| json!({
+            "issue_id": i, "service": "gateway", "severity": "warn", "status": "open"
+        })).collect::<Vec<_>>()
+    }))
+    .unwrap();
+    let mcp_tab = agd_gateway::api_limits_v5::try_tabular_compact_json(&mcp_raw).unwrap();
+    let mcp_pct = (1.0 - (mcp_tab.len() as f64 / mcp_raw.len() as f64)) * 100.0;
+    let bc = agd_gateway::api_limits_v5::evaluate_budget_action(
+        &agd_gateway::openai_proxy::ZdrMeterSummary {
+            prompt_tokens: 1_000_000,
+            ..Default::default()
+        },
+        3.40,
+    );
+    assert_eq!(bc, agd_gateway::api_limits_v5::BudgetAction::Conserve);
+
+    println!("  minimax_triage       : PASS (aessence::decision::DecisionTable::next_work)");
+    println!("  plan_ir_unroll       : PASS (2 native tool calls from ```plan)");
+    println!("  existence_drift_snap : PASS (unique indent mismatch repaired, 0 tokens)");
+    println!("  edit_verify_fusion   : PASS (auto-appended cargo test --lib)");
+    println!("  mcp_tabular_factor   : PASS ({} B -> {} B, -{mcp_pct:.1}%)", mcp_raw.len(), mcp_tab.len());
+    println!("  volatile_ide_hoist   : PASS (<git_status> hoisted out of prefix)");
+    println!("  budget_conserve_85p  : PASS (Conserve mode before 402 hard cap)");
     println!("  canary_on_disk       : {canary_on_disk}");
 
     handle.shutdown().await;

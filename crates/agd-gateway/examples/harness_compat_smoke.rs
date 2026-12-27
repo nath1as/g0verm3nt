@@ -503,6 +503,60 @@ async fn main() {
         receipt.estimated_saved_usd
     );
 
+    // 5. Persistent HTTP/1.1 keep-alive + Anthropic idempotency parity check.
+    let mut ka = TcpStream::connect(addr).await.unwrap();
+    let p1 = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+    let p2 = format!(
+        "GET /v1/models HTTP/1.1\r\nHost: {addr}\r\nX-Api-Key: smoke-key\r\nConnection: close\r\n\r\n"
+    );
+    ka.write_all(p1.as_bytes()).await.unwrap();
+    ka.write_all(p2.as_bytes()).await.unwrap();
+    ka.flush().await.unwrap();
+    let mut ka_raw = Vec::new();
+    ka.read_to_end(&mut ka_raw).await.unwrap();
+    let ka_s = String::from_utf8_lossy(&ka_raw).to_ascii_lowercase();
+    assert!(ka_s.contains("connection: keep-alive"));
+    assert_eq!(ka_s.matches("http/1.1 200 ok").count(), 2);
+
+    let anth_idem = serde_json::to_vec(&json!({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 64,
+        "messages": [{ "role": "user", "content": "Idempotent check" }]
+    }))
+    .unwrap();
+    let before_hits = anthropic_seen.lock().await.len();
+    let (s_i1, _, _) = http_send(
+        addr,
+        "POST",
+        "/v1/messages",
+        &[
+            ("X-Api-Key", "smoke-key"),
+            ("Anthropic-Version", "2023-06-01"),
+            ("X-Agd-Idempotency-Key", "smoke-anth-idem"),
+            ("Content-Type", "application/json"),
+        ],
+        &anth_idem,
+    )
+    .await;
+    let (s_i2, _, _) = http_send(
+        addr,
+        "POST",
+        "/v1/messages",
+        &[
+            ("X-Api-Key", "smoke-key"),
+            ("Anthropic-Version", "2023-06-01"),
+            ("X-Agd-Idempotency-Key", "smoke-anth-idem"),
+            ("Content-Type", "application/json"),
+        ],
+        &anth_idem,
+    )
+    .await;
+    assert_eq!(s_i1, 200);
+    assert_eq!(s_i2, 200);
+    let after_hits = anthropic_seen.lock().await.len();
+    assert_eq!(after_hits, before_hits + 1, "Anthropic idempotency must suppress duplicate upstream hit");
+    println!("PASS keep_alive_and_v4_parity: HTTP/1.1 keep-alive (2 reqs/1 socket) + Anthropic idempotency");
+
     handle.shutdown().await;
     println!("ALL_HARNESS_COMPAT_CHECKS_PASS");
 }

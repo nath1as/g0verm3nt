@@ -159,6 +159,11 @@ pub struct ProxyRequestMeta {
     pub avoid_long_context_cliff: bool,
     pub dedup_calls: bool,
     pub tight_output: bool,
+    pub adaptive_triage: bool,
+    pub auto_verify: bool,
+    pub plan_batch: bool,
+    pub hedge_ms: Option<u64>,
+    pub budget_conserve: bool,
     pub provider_health: Option<Arc<crate::api_limits_v4::ProviderHealthTracker>>,
     pub usage_ledger: Option<Arc<ZdrMeterLedger>>,
     pub shared_pool: Option<Arc<agd_aex::SharedPool>>,
@@ -545,19 +550,22 @@ fn fold_long_json_arrays(v: &mut Value) {
     }
 }
 
-/// Minify pretty-printed JSON payloads and fold arrays longer than 20 items.
+/// Minify pretty-printed JSON payloads, factor homogeneous object arrays losslessly,
+/// and fold arrays longer than 20 items.
 pub fn try_compact_json_tool_output(s: &str) -> Option<String> {
-    if s.len() < JSON_COMPACT_MIN_CHARS {
-        return None;
-    }
     let trimmed = s.trim();
     if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
         return None;
     }
+    if s.len() < JSON_COMPACT_MIN_CHARS && s.len() < 240 {
+        return None;
+    }
     let mut parsed: Value = serde_json::from_str(trimmed).ok()?;
+    let factored = crate::api_limits_v5::factor_homogeneous_json_arrays(&mut parsed);
     fold_long_json_arrays(&mut parsed);
     let compact = serde_json::to_string(&parsed).ok()?;
-    if compact.len() * 100 < s.len() * 75 {
+    let threshold = if factored { 85 } else { 75 };
+    if compact.len() * 100 < s.len() * threshold {
         Some(compact)
     } else {
         None
@@ -2651,6 +2659,9 @@ pub async fn handle_chat_completion(
             decision.reasoning_band,
         );
     }
+    if meta.adaptive_triage {
+        crate::api_limits_v5::append_adaptive_triage_hint(&mut req_json, UsageDialect::OpenAi);
+    }
 
     let prompt_chars_total: usize = req_json
         .get("messages")
@@ -2812,6 +2823,8 @@ pub async fn handle_chat_completion(
             compact_out: meta.compact_out,
             auto_propagate: meta.auto_propagate,
             enable_parallel_read_batch: true,
+            auto_verify: meta.auto_verify,
+            repair_drift: true,
         };
         let has_req_tools = req_json
             .get("tools")
@@ -2851,7 +2864,7 @@ pub async fn handle_chat_completion(
                 tokens_saved,
             });
         }
-        let rx_wrapped = if meta.compact_out || meta.auto_propagate {
+        let rx_wrapped = if meta.compact_out || meta.auto_propagate || meta.auto_verify || has_req_tools {
             crate::proxy_accel::wrap_openai_sse_tool_transform(
                 req_json.clone(),
                 selected_model.clone(),
@@ -2877,8 +2890,53 @@ pub async fn handle_chat_completion(
     }
 
     let t_req0 = std::time::Instant::now();
-    let (mut status, mut ct, mut body) =
-        match post_upstream_json(endpoint_url, active_api_key, &req_json).await {
+    let hedge_backup = if !use_hosted_fast
+        && ranked_providers.len() >= 2
+        && let Some(ms) = meta.hedge_ms.filter(|&m| m >= 50)
+        && crate::egress::validate_egress_url(&ranked_providers[1].endpoint_url, cfg.allow_loopback)
+            .is_ok()
+    {
+        Some((ranked_providers[1], ms))
+    } else {
+        None
+    };
+    let primary_res = if let Some((backup, hedge_ms)) = hedge_backup {
+        let req_p = req_json.clone();
+        let req_b = req_json.clone();
+        let url_p = endpoint_url.to_string();
+        let key_p = active_api_key.cloned();
+        let url_b = backup.endpoint_url.clone();
+        let key_b = backup.api_key.clone();
+        let p_fut = async move { post_upstream_json(&url_p, key_p.as_ref(), &req_p).await };
+        let b_fut = async move {
+            tokio::time::sleep(Duration::from_millis(hedge_ms)).await;
+            post_upstream_json(&url_b, key_b.as_ref(), &req_b).await
+        };
+        tokio::pin!(p_fut);
+        tokio::pin!(b_fut);
+        tokio::select! {
+            r1 = &mut p_fut => {
+                if matches!(&r1, Ok((st, _, _)) if (200..300).contains(st)) {
+                    r1
+                } else {
+                    match b_fut.await {
+                        Ok((st_b, ct_b, body_b)) if (200..300).contains(&st_b) => Ok((st_b, ct_b, body_b)),
+                        _ => r1,
+                    }
+                }
+            }
+            r2 = &mut b_fut => {
+                if matches!(&r2, Ok((st, _, _)) if (200..300).contains(st)) {
+                    r2
+                } else {
+                    p_fut.await
+                }
+            }
+        }
+    } else {
+        post_upstream_json(endpoint_url, active_api_key, &req_json).await
+    };
+    let (mut status, mut ct, mut body) = match primary_res {
             Ok((st, c, b)) => {
                 if let Some(p) = primary_provider
                     && let Some(h) = meta.provider_health.as_deref()
@@ -3000,6 +3058,18 @@ pub async fn handle_chat_completion(
                 tc_valid = valid1;
             }
         }
+        if meta.plan_batch {
+            tc_repaired += crate::api_limits_v5::unroll_plan_ir_in_response(
+                &req_json,
+                &mut parsed,
+                UsageDialect::OpenAi,
+            );
+        }
+        tc_repaired += crate::api_limits_v5::repair_edit_target_drift(
+            &req_json,
+            &mut parsed,
+            UsageDialect::OpenAi,
+        );
         tc_repaired += crate::api_limits::maybe_batch_parallel_reads(
             &req_json,
             &mut parsed,
@@ -3007,6 +3077,13 @@ pub async fn handle_chat_completion(
         );
         if meta.auto_propagate {
             tc_repaired += crate::api_limits_v2::propagate_symbol_rename_edits(
+                &req_json,
+                &mut parsed,
+                UsageDialect::OpenAi,
+            );
+        }
+        if meta.auto_verify {
+            tc_repaired += crate::api_limits_v5::maybe_fuse_edit_and_verify(
                 &req_json,
                 &mut parsed,
                 UsageDialect::OpenAi,
