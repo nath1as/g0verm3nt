@@ -1044,17 +1044,36 @@ pub async fn handle_openai_responses(
         pt = p0;
         cached_pt = c0;
         ct_tok = o0;
-        let (mut repairs, fc_valid) = crate::proxy_accel::repair_nonstream_tool_calls(
-            &req_json,
-            &mut parsed,
-            UsageDialect::OpenAiResponses,
-        );
+        let mut repairs = 0usize;
         if meta.compact_out {
             repairs += crate::api_limits::rehydrate_compact_edit_tool_calls(
                 &req_json,
                 &mut parsed,
                 UsageDialect::OpenAiResponses,
             );
+        }
+        let (rep0, mut fc_valid) = crate::proxy_accel::repair_nonstream_tool_calls(
+            &req_json,
+            &mut parsed,
+            UsageDialect::OpenAiResponses,
+        );
+        repairs += rep0;
+        if meta.compact_out && rep0 > 0 && !fc_valid {
+            let re2 = crate::api_limits::rehydrate_compact_edit_tool_calls(
+                &req_json,
+                &mut parsed,
+                UsageDialect::OpenAiResponses,
+            );
+            if re2 > 0 {
+                repairs += re2;
+                let (rep1, valid1) = crate::proxy_accel::repair_nonstream_tool_calls(
+                    &req_json,
+                    &mut parsed,
+                    UsageDialect::OpenAiResponses,
+                );
+                repairs += rep1;
+                fc_valid = valid1;
+            }
         }
         repairs += crate::api_limits::maybe_batch_parallel_reads(
             &req_json,

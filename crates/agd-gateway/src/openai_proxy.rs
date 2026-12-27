@@ -2651,17 +2651,36 @@ pub async fn handle_chat_completion(
         pt = p0;
         cached_pt = c0;
         ct_tok = o0;
-        let (mut tc_repaired, tc_valid) = crate::proxy_accel::repair_nonstream_tool_calls(
-            &req_json,
-            &mut parsed,
-            UsageDialect::OpenAi,
-        );
+        let mut tc_repaired = 0usize;
         if meta.compact_out {
             tc_repaired += crate::api_limits::rehydrate_compact_edit_tool_calls(
                 &req_json,
                 &mut parsed,
                 UsageDialect::OpenAi,
             );
+        }
+        let (rep0, mut tc_valid) = crate::proxy_accel::repair_nonstream_tool_calls(
+            &req_json,
+            &mut parsed,
+            UsageDialect::OpenAi,
+        );
+        tc_repaired += rep0;
+        if meta.compact_out && rep0 > 0 && !tc_valid {
+            let re2 = crate::api_limits::rehydrate_compact_edit_tool_calls(
+                &req_json,
+                &mut parsed,
+                UsageDialect::OpenAi,
+            );
+            if re2 > 0 {
+                tc_repaired += re2;
+                let (rep1, valid1) = crate::proxy_accel::repair_nonstream_tool_calls(
+                    &req_json,
+                    &mut parsed,
+                    UsageDialect::OpenAi,
+                );
+                tc_repaired += rep1;
+                tc_valid = valid1;
+            }
         }
         tc_repaired += crate::api_limits::maybe_batch_parallel_reads(
             &req_json,

@@ -1267,4 +1267,70 @@ mod tests {
         assert_eq!(tc.arguments["old_string"], "    while i < n:");
         assert_eq!(tc.arguments["new_string"], "    while i <= n:");
     }
+
+    #[test]
+    fn rehydrate_multiline_range_passes_tool_call_verification() {
+        let mut lines: Vec<String> = (1..=14).map(|i| format!("let v{i} = {i};")).collect();
+        lines.insert(0, "pub fn calc() -> i32 {".to_string());
+        lines.push("v10 + v11 + v12".to_string());
+        lines.push("}".to_string());
+        let file = lines.join("\n");
+
+        let req = json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "old_string": { "type": "string" },
+                            "new_string": { "type": "string" }
+                        }
+                    }
+                }
+            }],
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "function": { "name": "read_file", "arguments": "{\"path\":\"src/calc.rs\"}" } }] },
+                { "role": "tool", "content": file }
+            ]
+        });
+
+        let mut resp = json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [{
+                        "id": "e1",
+                        "type": "function",
+                        "function": {
+                            "name": "edit_file",
+                            "arguments": "{\"path\":\"src/calc.rs\",\"old_string\":\"@L10-L12\",\"new_string\":\"let v9 = 90;\\nlet v10 = 100;\\nlet v11 = 110;\"}"
+                        }
+                    }]
+                }
+            }]
+        });
+
+        // Before re-hydration, "@L10-L12" (len == 8) fails corpus verification.
+        let mut unhydrated = resp.clone();
+        let (_, valid_before) = crate::proxy_accel::repair_nonstream_tool_calls(
+            &req,
+            &mut unhydrated,
+            UsageDialect::OpenAi,
+        );
+        assert!(!valid_before);
+
+        // Re-hydrating before verification makes the tool call pass with all_valid == true.
+        assert_eq!(
+            rehydrate_compact_edit_tool_calls(&req, &mut resp, UsageDialect::OpenAi),
+            1
+        );
+        let (_, valid_after) = crate::proxy_accel::repair_nonstream_tool_calls(
+            &req,
+            &mut resp,
+            UsageDialect::OpenAi,
+        );
+        assert!(valid_after);
+    }
 }
