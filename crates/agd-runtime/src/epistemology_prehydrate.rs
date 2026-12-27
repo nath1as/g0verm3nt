@@ -3,7 +3,9 @@
 
 use std::path::Path;
 
-use aessence::code_epistemology::{check_belnap_contracts, extract_minimal_ground_slice};
+use aessence::code_epistemology::{
+    check_belnap_contracts, extract_minimal_ground_slice, select_minimal_ground_turns,
+};
 
 const MAX_SCAN_FILES: usize = 64;
 const MAX_SCAN_BYTES: usize = 512 * 1024;
@@ -95,6 +97,16 @@ pub fn build_epistemology_pre_turn_blocks(
     (minimal, belnap)
 }
 
+/// Select the minimal-grounds subset of conversation turns needed to answer `query`
+/// (retaining objective, latest diagnostic, final turn, and covering/defining turns).
+pub fn prune_turns_by_minimal_grounds(
+    turns: &[(&str, &str)],
+    query: &str,
+    max_turns: usize,
+) -> Vec<usize> {
+    select_minimal_ground_turns(turns, query, max_turns)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,5 +131,23 @@ mod tests {
         let bel_s = belnap_blk.expect("should flag Both and Neither");
         assert!(bel_s.contains("Both `compute`"), "{bel_s}");
         assert!(bel_s.contains("Neither `missing_sym`"), "{bel_s}");
+    }
+
+    #[test]
+    fn prunes_unrelated_turns_using_minimal_grounds() {
+        let turns = vec![
+            ("user", "Fix computeTax rounding"),
+            ("tool", "ls: README.md Cargo.toml"),
+            ("tool", "pub fn computeTax(x: i32) -> i32 { x + 1 }"),
+            ("tool", "random chatter unrelated to anything"),
+            ("tool", "error[E0308]: mismatched types in computeTax"),
+            ("assistant", "reviewing patch"),
+        ];
+        let keep = prune_turns_by_minimal_grounds(&turns, "computeTax", 4);
+        assert!(keep.contains(&0));
+        assert!(keep.contains(&2));
+        assert!(keep.contains(&4));
+        assert!(keep.contains(&5));
+        assert!(!keep.contains(&3));
     }
 }

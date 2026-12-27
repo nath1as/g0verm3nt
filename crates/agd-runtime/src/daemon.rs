@@ -5179,6 +5179,10 @@ impl DaemonHost {
             Arc::new(crate::refactor::CodeRefactorTool::new(cfg.workspace_root.clone()))
                 .deferred_tool_spec(),
         );
+        registry.register_deferred_tool(
+            Arc::new(crate::plan_exec::AessPlanTool::new(cfg.workspace_root.clone()))
+                .deferred_tool_spec(),
+        );
 
         if !client_mode {
             let desktop = Arc::new(DesktopController::with_defaults(

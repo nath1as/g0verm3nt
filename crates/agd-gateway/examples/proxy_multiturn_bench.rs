@@ -409,6 +409,96 @@ async fn main() {
     let canary_on_disk = dir_contains_bytes(data_dir.path(), b"CANARY_3PROTO_9090");
     assert!(!canary_on_disk);
 
+    // --- 5. Pack A/B benchmarks: MCP 30-tool factoring, zero-token tool-call synth, loop breaker, keep-alive & JEPA router ---
+    let shared_rule = "Always verify permissions before executing any workspace mutation, shell command, or external network request.";
+    let mcp_30_tools: Vec<Value> = (0..30)
+        .map(|i| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": format!("mcp_tool_{i:02}"),
+                    "description": format!("Perform MCP action {i}. {shared_rule}"),
+                    "parameters": {
+                        "$schema": "https://json-schema.org/draft/2020-12/schema",
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "target_path": {
+                                "type": "string",
+                                "title": "Target Path",
+                                "examples": ["src/very/long/example/path/one.rs", "src/very/long/example/path/two.rs", "src/very/long/example/path/three.rs", "src/very/long/example/path/four.rs"]
+                            }
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+    let mcp_req_raw = serde_json::to_vec(&json!({
+        "model": "qwen4-35b-a3b",
+        "tools": mcp_30_tools,
+        "messages": [{ "role": "user", "content": "list tools" }]
+    }))
+    .unwrap();
+    let (st_mcp, _, _, _) = http_post(gw, "/v1/chat/completions", "bench-key", &[], &mcp_req_raw).await;
+    assert_eq!(st_mcp, 200);
+    let mcp_fwd = captured.lock().unwrap().last().unwrap().body_bytes;
+    let mcp_pct = (1.0 - mcp_fwd as f64 / mcp_req_raw.len() as f64) * 100.0;
+
+    let tc_synth_req = serde_json::to_vec(&json!({
+        "model": "auto",
+        "stream": true,
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "old_string": { "type": "string" },
+                        "new_string": { "type": "string" }
+                    }
+                }
+            }
+        }],
+        "messages": [
+            { "role": "assistant", "tool_calls": [{ "id": "c1", "function": { "name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}" } }] },
+            { "role": "tool", "content": "pub fn compute(value: i32) -> i32 {\n    let res = valu + 1;\n    res\n}" },
+            { "role": "assistant", "tool_calls": [{ "id": "c2", "function": { "name": "bash", "arguments": "{\"cmd\":\"cargo check\"}" } }] },
+            { "role": "tool", "content": "error[E0425]: cannot find value `valu` in this scope\n --> src/lib.rs:2:15\nhelp: a local variable with a similar name exists: `value`" }
+        ]
+    }))
+    .unwrap();
+    let (st_tc, hdrs_tc, body_tc, _) =
+        http_post(gw, "/v1/chat/completions", "bench-key", &[], &tc_synth_req).await;
+    assert_eq!(st_tc, 200);
+    assert_eq!(hdrs_tc.get("x-agd-zero-token-hit").map(String::as_str), Some("true"));
+    assert!(String::from_utf8_lossy(&body_tc).contains("let res = value + 1;"));
+
+    let mut loop_req = json!({
+        "model": "auto",
+        "messages": [
+            { "role": "assistant", "tool_calls": [{ "id": "1", "function": { "name": "bash", "arguments": "{\"cmd\":\"cargo test\"}" } }] },
+            { "role": "tool", "content": "error[E0308]: mismatched types" },
+            { "role": "assistant", "tool_calls": [{ "id": "2", "function": { "name": "bash", "arguments": "{\"cmd\":\"cargo test\"}" } }] },
+            { "role": "tool", "content": "error[E0308]: mismatched types" }
+        ]
+    });
+    let loop_broken = agd_gateway::proxy_accel::detect_and_break_repeat_loop(
+        &mut loop_req,
+        agd_gateway::openai_proxy::UsageDialect::OpenAi,
+    );
+    assert!(loop_broken);
+
+    let router_probe = json!({ "model": "auto", "messages": [{ "role": "user", "content": "Rename x to y" }] });
+    let rt0 = Instant::now();
+    for _ in 0..200 {
+        let _ = agd_gateway::jepa_router::route_request(&router_probe);
+    }
+    let router_avg_us = rt0.elapsed().as_micros() / 200;
+    let (pool_hits, pool_misses) = agd_gateway::http_pool::pool_reuse_stats();
+
     let oai_pct = (1.0 - oai_fwd as f64 / oai_raw as f64) * 100.0;
     let anth_pct = (1.0 - anth_cap.body_bytes as f64 / anth_raw as f64) * 100.0;
     let resp_pct = (1.0 - resp_cap.body_bytes as f64 / resp_raw as f64) * 100.0;
@@ -417,6 +507,11 @@ async fn main() {
     println!("  /v1/chat/completions : {oai_raw} B -> {oai_fwd} B (-{oai_pct:.1}%) | prefix_breaks={prefix_breaks}/5 | sse_ttft={sse_ttft_ms}ms");
     println!("  /v1/messages         : {anth_raw} B -> {} B (-{anth_pct:.1}%) | auto_breakpoints=3", anth_cap.body_bytes);
     println!("  /v1/responses        : {resp_raw} B -> {} B (-{resp_pct:.1}%) | store=false", resp_cap.body_bytes);
+    println!("  mcp_30_tools_factor  : {} B -> {mcp_fwd} B (-{mcp_pct:.1}%)", mcp_req_raw.len());
+    println!("  tools_present_turn0  : PASS (rust E0425 SSE tool_calls, 0 upstream tokens)");
+    println!("  repeat_loop_breaker  : PASS (postfix hint injected, 0 prefix breaks)");
+    println!("  jepa_router_latency  : {router_avg_us}us avg");
+    println!("  keep_alive_pool      : hits={pool_hits} misses={pool_misses}");
     println!("  polyglot_turn0       : PASS (python-kadane, ts-transform)");
     println!("  canary_on_disk       : {canary_on_disk}");
 

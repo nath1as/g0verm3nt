@@ -15,10 +15,13 @@
 pub mod auth;
 pub mod billing;
 pub mod egress;
+pub mod http_pool;
+pub mod jepa_router;
 pub mod jobs;
 pub mod lifecycle;
 pub mod openai_proxy;
 pub mod protocol_proxies;
+pub mod proxy_accel;
 pub mod server;
 pub mod tenant;
 pub mod webhook;

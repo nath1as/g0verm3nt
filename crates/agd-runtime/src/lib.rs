@@ -35,6 +35,7 @@ pub mod mcp;
 pub mod model_state;
 pub(crate) mod operation_result;
 pub mod orchestration_tools;
+pub mod plan_exec;
 pub mod polyglot_repair;
 pub mod prices;
 pub mod providers;

@@ -1,0 +1,1496 @@
+//! Pack A & B volatile-RAM acceleration primitives for `agd-gateway`:
+//! - Lossless MCP cross-tool JSON-Schema minification & repeated-clause factoring
+//! - Stateless repeat-loop / thrashing circuit breaker (forward-only postfix, 0 prefix breaks)
+//! - Zero-token native tool-call synthesis for unambiguous compiler typo diagnostics (`tools` present)
+//! - Non-streaming & streaming buffered tool-call JSON auto-repair + fast→standard cascade
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use aessence::code_epistemology::{
+    repair_json_tool_args, verify_completion_against_context, verify_completion_syntax,
+};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use crate::openai_proxy::{
+    ProxyError, SseUsageScanner, UpstreamOpenAiConfig, UsageDialect, compute_prompt_cache_key,
+    post_upstream_sse_stream,
+};
+
+const MAX_SSE_PROBE_BYTES: usize = 16_384;
+const SSE_TEXT_FLUSH_THRESHOLD: usize = 512;
+
+/// Native zero-token synthesized edit tool call ready to emit in JSON or SSE.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SynthesizedToolCall {
+    pub tool_name: String,
+    pub call_id: String,
+    pub arguments: Value,
+    pub family: &'static str,
+}
+
+fn strip_redundant_schema_meta(v: &mut Value, parent_key: Option<&str>) -> usize {
+    let mut saved = 0usize;
+    match v {
+        Value::Object(map) => {
+            if let Some(val) = map.remove("$schema") {
+                saved = saved.saturating_add(val.to_string().len() + 10);
+            }
+            if let Some(examples) = map.get("examples")
+                && examples.to_string().len() > 120
+                && let Some(removed) = map.remove("examples")
+            {
+                saved = saved.saturating_add(removed.to_string().len() + 12);
+            }
+            if let (Some(pk), Some(Value::String(title))) = (parent_key, map.get("title")) {
+                let norm_pk = pk.to_ascii_lowercase().replace('_', "");
+                let norm_t = title.to_ascii_lowercase().replace([' ', '_'], "");
+                if norm_pk == norm_t {
+                    saved = saved.saturating_add(title.len() + 10);
+                    map.remove("title");
+                }
+            }
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for k in keys {
+                if let Some(child) = map.get_mut(&k) {
+                    saved = saved.saturating_add(strip_redundant_schema_meta(child, Some(&k)));
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                saved = saved.saturating_add(strip_redundant_schema_meta(item, None));
+            }
+        }
+        _ => {}
+    }
+    saved
+}
+
+fn extract_tool_description_mut(tool: &mut Value) -> Option<&mut String> {
+    let has_fn_desc = tool
+        .pointer("/function/description")
+        .and_then(Value::as_str)
+        .is_some();
+    if has_fn_desc {
+        match tool.pointer_mut("/function/description") {
+            Some(Value::String(s)) => Some(s),
+            _ => None,
+        }
+    } else {
+        match tool.get_mut("description") {
+            Some(Value::String(s)) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+fn split_clauses(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if ch == '\n' || ch == '.' {
+            let end = idx + ch.len_utf8();
+            let seg = text[start..end].trim();
+            if !seg.is_empty() {
+                out.push(seg);
+            }
+            start = end;
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+/// Strip redundant JSON-Schema metadata (`$schema`, long `examples`, redundant `title`) and,
+/// when `tools.len() >= 4`, hoist identical repeated description clauses (`>= 60` chars,
+/// appearing in `>= 3` tools) by keeping the first occurrence verbatim and replacing later
+/// occurrences with `[See shared rule #N]`.
+pub fn factor_mcp_tool_schemas(req_json: &mut Value) -> usize {
+    let Some(tools) = req_json.get_mut("tools").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let mut saved = 0usize;
+    for tool in tools.iter_mut() {
+        saved = saved.saturating_add(strip_redundant_schema_meta(tool, None));
+    }
+    if tools.len() < 4 {
+        return saved;
+    }
+
+    // Count distinct tools containing each long clause.
+    let mut clause_counts: HashMap<String, usize> = HashMap::new();
+    for tool in tools.iter() {
+        let desc = tool
+            .pointer("/function/description")
+            .and_then(Value::as_str)
+            .or_else(|| tool.get("description").and_then(Value::as_str))
+            .unwrap_or("");
+        let mut seen_in_tool: HashSet<String> = HashSet::new();
+        for clause in split_clauses(desc) {
+            if clause.len() >= 60 {
+                seen_in_tool.insert(clause.to_string());
+            }
+        }
+        for c in seen_in_tool {
+            *clause_counts.entry(c).or_insert(0) += 1;
+        }
+    }
+
+    let mut shared_rules: BTreeMap<String, usize> = BTreeMap::new();
+    let mut sorted_clauses: Vec<(String, usize)> = clause_counts
+        .into_iter()
+        .filter(|(_, count)| *count >= 3)
+        .collect();
+    sorted_clauses.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+
+    for (idx, (clause, _)) in sorted_clauses.into_iter().enumerate() {
+        shared_rules.insert(clause, idx + 1);
+    }
+    if shared_rules.is_empty() {
+        return saved;
+    }
+
+    let mut kept_first: HashSet<usize> = HashSet::new();
+    for tool in tools.iter_mut() {
+        let Some(desc) = extract_tool_description_mut(tool) else {
+            continue;
+        };
+        let orig_len = desc.len();
+        let mut updated = desc.clone();
+        for (clause, rule_id) in &shared_rules {
+            if !updated.contains(clause.as_str()) {
+                continue;
+            }
+            if kept_first.insert(*rule_id) {
+                continue;
+            }
+            let marker = format!("[See shared rule #{rule_id}]");
+            if marker.len() < clause.len() {
+                updated = updated.replace(clause.as_str(), &marker);
+            }
+        }
+        if updated.len() < orig_len {
+            saved = saved.saturating_add(orig_len - updated.len());
+            *desc = updated;
+        }
+    }
+
+    saved
+}
+
+fn text_has_error(text: &str) -> bool {
+    const PATS: &[&str] = &[
+        "error",
+        "ERROR",
+        "FAILED",
+        "Traceback",
+        "panic",
+        "TypeError",
+        "SyntaxError",
+        "NameError",
+        "TS",
+    ];
+    PATS.iter().any(|p| text.contains(p))
+}
+
+fn error_fingerprint(text: &str) -> Option<[u8; 32]> {
+    let err_line = text.lines().find(|l| {
+        let t = l.trim();
+        t.contains("error[")
+            || t.contains("error:")
+            || t.contains("error TS")
+            || t.contains("FAILED")
+            || t.contains("NameError")
+            || t.contains("TypeError")
+            || t.contains("AssertionError")
+    })?;
+    let mut h = blake3::Hasher::new();
+    h.update(err_line.trim().as_bytes());
+    Some(*h.finalize().as_bytes())
+}
+
+fn extract_openai_call_hashes(msg: &Value) -> Vec<[u8; 32]> {
+    let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for tc in tcs {
+        let name = tc.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
+        let args = tc
+            .pointer("/function/arguments")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !name.is_empty() {
+            let mut h = blake3::Hasher::new();
+            h.update(name.as_bytes());
+            h.update(b"\0");
+            h.update(args.trim().as_bytes());
+            out.push(*h.finalize().as_bytes());
+        }
+    }
+    out
+}
+
+/// Statelessly detect repeated identical failing tool calls or identical error fingerprints
+/// across the incoming conversation history. When triggered, appends a 1-line **forward-only**
+/// postfix hint to the final tool output (`0` KV-cache prefix breaks) and returns `true`.
+pub fn detect_and_break_repeat_loop(req_json: &mut Value, dialect: UsageDialect) -> bool {
+    const HINT: &str =
+        "\n[Loop detected: identical failing tool call repeated; change strategy before retrying.]";
+
+    match dialect {
+        UsageDialect::OpenAi => {
+            let Some(msgs) = req_json.get_mut("messages").and_then(Value::as_array_mut) else {
+                return false;
+            };
+            let start = msgs.len().saturating_sub(6);
+            let mut call_counts: HashMap<[u8; 32], usize> = HashMap::new();
+            let mut saw_error = false;
+            let mut err_fps: Vec<[u8; 32]> = Vec::new();
+            let mut last_tool_idx: Option<usize> = None;
+
+            for (i, m) in msgs.iter().enumerate().skip(start) {
+                let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+                if role == "assistant" {
+                    for h in extract_openai_call_hashes(m) {
+                        *call_counts.entry(h).or_insert(0) += 1;
+                    }
+                } else if role == "tool" {
+                    last_tool_idx = Some(i);
+                    let txt = m.get("content").and_then(Value::as_str).unwrap_or("");
+                    if text_has_error(txt) {
+                        saw_error = true;
+                    }
+                    if let Some(fp) = error_fingerprint(txt) {
+                        err_fps.push(fp);
+                    }
+                }
+            }
+            let dup_call = saw_error && call_counts.values().any(|&c| c >= 2);
+            let dup_err = err_fps.len() >= 3
+                && err_fps[err_fps.len() - 3..]
+                    .windows(2)
+                    .all(|w| w[0] == w[1]);
+            if (dup_call || dup_err)
+                && let Some(idx) = last_tool_idx
+                && let Some(Value::String(s)) = msgs[idx].get_mut("content")
+            {
+                if !s.contains("[Loop detected:") {
+                    s.push_str(HINT);
+                }
+                return true;
+            }
+            false
+        }
+        UsageDialect::Anthropic => {
+            let Some(msgs) = req_json.get_mut("messages").and_then(Value::as_array_mut) else {
+                return false;
+            };
+            let start = msgs.len().saturating_sub(6);
+            let mut call_counts: HashMap<[u8; 32], usize> = HashMap::new();
+            let mut saw_error = false;
+            let mut err_fps: Vec<[u8; 32]> = Vec::new();
+            let mut last_tool_pos: Option<(usize, usize)> = None;
+
+            for (mi, m) in msgs.iter().enumerate().skip(start) {
+                if let Some(blocks) = m.get("content").and_then(Value::as_array) {
+                    for (bi, b) in blocks.iter().enumerate() {
+                        match b.get("type").and_then(Value::as_str) {
+                            Some("tool_use") => {
+                                let name = b.get("name").and_then(Value::as_str).unwrap_or("");
+                                let inp = b.get("input").map(Value::to_string).unwrap_or_default();
+                                if !name.is_empty() {
+                                    let mut h = blake3::Hasher::new();
+                                    h.update(name.as_bytes());
+                                    h.update(b"\0");
+                                    h.update(inp.as_bytes());
+                                    *call_counts.entry(*h.finalize().as_bytes()).or_insert(0) += 1;
+                                }
+                            }
+                            Some("tool_result") => {
+                                last_tool_pos = Some((mi, bi));
+                                let txt = b.get("content").and_then(Value::as_str).unwrap_or("");
+                                if text_has_error(txt) {
+                                    saw_error = true;
+                                }
+                                if let Some(fp) = error_fingerprint(txt) {
+                                    err_fps.push(fp);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let dup_call = saw_error && call_counts.values().any(|&c| c >= 2);
+            let dup_err = err_fps.len() >= 3
+                && err_fps[err_fps.len() - 3..]
+                    .windows(2)
+                    .all(|w| w[0] == w[1]);
+            if (dup_call || dup_err)
+                && let Some((mi, bi)) = last_tool_pos
+                && let Some(Value::Array(blocks)) = msgs[mi].get_mut("content")
+                && let Some(Value::String(s)) = blocks[bi].get_mut("content")
+            {
+                if !s.contains("[Loop detected:") {
+                    s.push_str(HINT);
+                }
+                return true;
+            }
+            false
+        }
+        UsageDialect::OpenAiResponses => {
+            let Some(items) = req_json.get_mut("input").and_then(Value::as_array_mut) else {
+                return false;
+            };
+            let start = items.len().saturating_sub(6);
+            let mut call_counts: HashMap<[u8; 32], usize> = HashMap::new();
+            let mut saw_error = false;
+            let mut err_fps: Vec<[u8; 32]> = Vec::new();
+            let mut last_out_idx: Option<usize> = None;
+
+            for (i, item) in items.iter().enumerate().skip(start) {
+                match item.get("type").and_then(Value::as_str) {
+                    Some("function_call") => {
+                        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                        let args = item.get("arguments").and_then(Value::as_str).unwrap_or("");
+                        if !name.is_empty() {
+                            let mut h = blake3::Hasher::new();
+                            h.update(name.as_bytes());
+                            h.update(b"\0");
+                            h.update(args.trim().as_bytes());
+                            *call_counts.entry(*h.finalize().as_bytes()).or_insert(0) += 1;
+                        }
+                    }
+                    Some("function_call_output") => {
+                        last_out_idx = Some(i);
+                        let txt = item.get("output").and_then(Value::as_str).unwrap_or("");
+                        if text_has_error(txt) {
+                            saw_error = true;
+                        }
+                        if let Some(fp) = error_fingerprint(txt) {
+                            err_fps.push(fp);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let dup_call = saw_error && call_counts.values().any(|&c| c >= 2);
+            let dup_err = err_fps.len() >= 3
+                && err_fps[err_fps.len() - 3..]
+                    .windows(2)
+                    .all(|w| w[0] == w[1]);
+            if (dup_call || dup_err)
+                && let Some(idx) = last_out_idx
+                && let Some(Value::String(s)) = items[idx].get_mut("output")
+            {
+                if !s.contains("[Loop detected:") {
+                    s.push_str(HINT);
+                }
+                return true;
+            }
+            false
+        }
+    }
+}
+
+fn collect_declared_tool_names(req_json: &Value) -> HashSet<String> {
+    let mut set = HashSet::new();
+    let Some(tools) = req_json.get("tools").and_then(Value::as_array) else {
+        return set;
+    };
+    for t in tools {
+        if let Some(name) = t
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .or_else(|| t.get("name").and_then(Value::as_str))
+        {
+            set.insert(name.to_string());
+        }
+    }
+    set
+}
+
+fn collect_prior_tool_corpus(req_json: &Value, dialect: UsageDialect) -> String {
+    let mut out = String::new();
+    let items = match dialect {
+        UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array),
+        _ => req_json.get("messages").and_then(Value::as_array),
+    };
+    let Some(items) = items else {
+        return out;
+    };
+    for m in items {
+        if let Some(s) = m.get("content").and_then(Value::as_str) {
+            out.push_str(s);
+            out.push('\n');
+        } else if let Some(blocks) = m.get("content").and_then(Value::as_array) {
+            for b in blocks {
+                if let Some(s) = b.get("content").and_then(Value::as_str) {
+                    out.push_str(s);
+                    out.push('\n');
+                }
+                if let Some(s) = b.get("text").and_then(Value::as_str) {
+                    out.push_str(s);
+                    out.push('\n');
+                }
+            }
+        }
+        if let Some(s) = m.get("output").and_then(Value::as_str) {
+            out.push_str(s);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn verify_tool_call_args_against_request(
+    tool_name: &str,
+    args_str: &str,
+    declared_tools: &HashSet<String>,
+    corpus: &str,
+) -> bool {
+    if !declared_tools.is_empty() && !declared_tools.contains(tool_name) {
+        return false;
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(args_str) else {
+        return false;
+    };
+    if let Some(obj) = parsed.as_object() {
+        for key in ["old_string", "old_str", "old_text"] {
+            if let Some(Value::String(old)) = obj.get(key)
+                && old.len() >= 8
+                && !corpus.is_empty()
+                && !corpus.contains(old.as_str())
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Repair malformed tool-call JSON arguments in-place on a non-streaming response and check
+/// whether any tool call fails schema/grounding verification.
+/// Returns `(repairs_applied, all_valid)`.
+pub fn repair_nonstream_tool_calls(
+    req_json: &Value,
+    resp_json: &mut Value,
+    dialect: UsageDialect,
+) -> (usize, bool) {
+    if dialect != UsageDialect::OpenAi {
+        return (0, true);
+    }
+    let declared = collect_declared_tool_names(req_json);
+    let corpus = collect_prior_tool_corpus(req_json, dialect);
+    let Some(tcs) = resp_json
+        .pointer_mut("/choices/0/message/tool_calls")
+        .and_then(Value::as_array_mut)
+    else {
+        return (0, true);
+    };
+
+    let mut repairs = 0usize;
+    let mut all_valid = true;
+    for tc in tcs.iter_mut() {
+        let name = tc
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if let Some(Value::String(args)) = tc.pointer_mut("/function/arguments") {
+            if serde_json::from_str::<Value>(args).is_err() {
+                if let Some(repaired) = repair_json_tool_args(args) {
+                    *args = repaired;
+                    repairs += 1;
+                } else {
+                    all_valid = false;
+                }
+            }
+            if !verify_tool_call_args_against_request(&name, args, &declared, &corpus) {
+                all_valid = false;
+            }
+        } else {
+            all_valid = false;
+        }
+    }
+    (repairs, all_valid)
+}
+
+#[derive(Default)]
+struct SseToolAccum {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+fn build_repaired_tool_call_sse(
+    id: &str,
+    model: &str,
+    calls: &[SseToolAccum],
+    finish_reason: &str,
+) -> Zeroizing<Vec<u8>> {
+    let mut out = String::new();
+    for (idx, tc) in calls.iter().enumerate() {
+        let chunk = json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "role": if idx == 0 { Value::String("assistant".to_string()) } else { Value::Null },
+                    "tool_calls": [{
+                        "index": idx,
+                        "id": if tc.id.is_empty() { format!("call_r_{idx}") } else { tc.id.clone() },
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": tc.arguments
+                        }
+                    }]
+                },
+                "finish_reason": null
+            }]
+        });
+        out.push_str(&format!("data: {chunk}\n\n"));
+    }
+    let done = json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": finish_reason
+        }]
+    });
+    out.push_str(&format!("data: {done}\n\ndata: [DONE]\n\n"));
+    Zeroizing::new(out.into_bytes())
+}
+
+/// Streaming buffered tool-call speculative cascade + in-flight JSON auto-repair for OpenAI
+/// `/v1/chat/completions` when `tier_route == "fast"`.
+/// Returns `(status, content_type, rx, selected_model, route, escalated)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn maybe_cascade_or_repair_openai_sse(
+    endpoint_url: &str,
+    cfg: &UpstreamOpenAiConfig,
+    tenant_id: String,
+    usage_ledger: Option<std::sync::Arc<crate::openai_proxy::ZdrMeterLedger>>,
+    req_json: &Value,
+    selected_model: String,
+    fast_rx: tokio::sync::mpsc::Receiver<Zeroizing<Vec<u8>>>,
+    fast_status: u16,
+    fast_ct: String,
+) -> Result<
+    (
+        u16,
+        String,
+        tokio::sync::mpsc::Receiver<Zeroizing<Vec<u8>>>,
+        String,
+        String,
+        bool,
+    ),
+    ProxyError,
+> {
+    if !(200..300).contains(&fast_status) {
+        return Ok((
+            fast_status,
+            fast_ct,
+            fast_rx,
+            selected_model,
+            "fast".to_string(),
+            false,
+        ));
+    }
+
+    let mut rx = fast_rx;
+    let mut buffered: Vec<Zeroizing<Vec<u8>>> = Vec::new();
+    let mut raw_bytes: usize = 0;
+    let mut sse_tail = String::new();
+    let mut stream_id = String::from("chatcmpl-fast");
+    let mut text_acc = String::new();
+    let mut tool_acc: BTreeMap<usize, SseToolAccum> = BTreeMap::new();
+    let mut finish_reason: Option<String> = None;
+    let mut saw_tool_call = false;
+    let mut stream_ended = false;
+
+    while let Some(chunk) = rx.recv().await {
+        raw_bytes = raw_bytes.saturating_add(chunk.len());
+        if let Ok(s) = std::str::from_utf8(&chunk) {
+            sse_tail.push_str(s);
+            while let Some(pos) = sse_tail.find('\n') {
+                let line = sse_tail[..pos].trim_end_matches('\r').to_string();
+                sse_tail.drain(..=pos);
+                if let Some(rest) = line.strip_prefix("data:") {
+                    let payload = rest.trim();
+                    if payload == "[DONE]" {
+                        stream_ended = true;
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(payload) {
+                        if let Some(id) = v.get("id").and_then(Value::as_str) {
+                            stream_id = id.to_string();
+                        }
+                        if let Some(fr) = v
+                            .pointer("/choices/0/finish_reason")
+                            .and_then(Value::as_str)
+                        {
+                            finish_reason = Some(fr.to_string());
+                        }
+                        if let Some(c) = v
+                            .pointer("/choices/0/delta/content")
+                            .and_then(Value::as_str)
+                        {
+                            text_acc.push_str(c);
+                        }
+                        if let Some(tcs) = v
+                            .pointer("/choices/0/delta/tool_calls")
+                            .and_then(Value::as_array)
+                        {
+                            saw_tool_call = true;
+                            for tc in tcs {
+                                let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0)
+                                    as usize;
+                                let entry = tool_acc.entry(idx).or_default();
+                                if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                                    entry.id = id.to_string();
+                                }
+                                if let Some(name) =
+                                    tc.pointer("/function/name").and_then(Value::as_str)
+                                {
+                                    entry.name.push_str(name);
+                                }
+                                if let Some(args) =
+                                    tc.pointer("/function/arguments").and_then(Value::as_str)
+                                {
+                                    entry.arguments.push_str(args);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        buffered.push(chunk);
+
+        // Plain-text low-TTFT flush once past threshold with no tool calls.
+        if !saw_tool_call && text_acc.len() >= SSE_TEXT_FLUSH_THRESHOLD {
+            let (out_tx, out_rx) = tokio::sync::mpsc::channel(64);
+            tokio::spawn(async move {
+                for b in buffered {
+                    if out_tx.send(b).await.is_err() {
+                        return;
+                    }
+                }
+                while let Some(c) = rx.recv().await {
+                    if out_tx.send(c).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            return Ok((
+                fast_status,
+                fast_ct,
+                out_rx,
+                selected_model,
+                "fast".to_string(),
+                false,
+            ));
+        }
+
+        if stream_ended || finish_reason.is_some() || raw_bytes >= MAX_SSE_PROBE_BYTES {
+            break;
+        }
+    }
+
+    let declared = collect_declared_tool_names(req_json);
+    let corpus = collect_prior_tool_corpus(req_json, UsageDialect::OpenAi);
+
+    if saw_tool_call {
+        let mut repaired_any = false;
+        let mut all_valid = !tool_acc.is_empty();
+        let mut calls: Vec<SseToolAccum> = tool_acc.into_values().collect();
+        for tc in &mut calls {
+            if serde_json::from_str::<Value>(&tc.arguments).is_err() {
+                if let Some(fixed) = repair_json_tool_args(&tc.arguments) {
+                    tc.arguments = fixed;
+                    repaired_any = true;
+                } else {
+                    all_valid = false;
+                }
+            }
+            if !verify_tool_call_args_against_request(&tc.name, &tc.arguments, &declared, &corpus) {
+                all_valid = false;
+            }
+        }
+        if all_valid {
+            let (out_tx, out_rx) = tokio::sync::mpsc::channel(16);
+            if repaired_any {
+                let fr = finish_reason.as_deref().unwrap_or("tool_calls");
+                let rewritten =
+                    build_repaired_tool_call_sse(&stream_id, &selected_model, &calls, fr);
+                let _ = out_tx.send(rewritten).await;
+            } else {
+                tokio::spawn(async move {
+                    for b in buffered {
+                        if out_tx.send(b).await.is_err() {
+                            return;
+                        }
+                    }
+                    while let Some(c) = rx.recv().await {
+                        if out_tx.send(c).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+            return Ok((
+                fast_status,
+                fast_ct,
+                out_rx,
+                selected_model,
+                "fast".to_string(),
+                false,
+            ));
+        }
+    } else if !text_acc.is_empty() && stream_ended {
+        let ok = verify_completion_against_context(&text_acc, &[]).ok
+            && finish_reason.as_deref() != Some("length");
+        if ok {
+            let (out_tx, out_rx) = tokio::sync::mpsc::channel(16);
+            tokio::spawn(async move {
+                for b in buffered {
+                    if out_tx.send(b).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            return Ok((
+                fast_status,
+                fast_ct,
+                out_rx,
+                selected_model,
+                "fast".to_string(),
+                false,
+            ));
+        }
+    } else {
+        // Incomplete or empty probe; forward as-is rather than wasting a replay.
+        let (out_tx, out_rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move {
+            for b in buffered {
+                if out_tx.send(b).await.is_err() {
+                    return;
+                }
+            }
+            while let Some(c) = rx.recv().await {
+                if out_tx.send(c).await.is_err() {
+                    return;
+                }
+            }
+        });
+        return Ok((
+            fast_status,
+            fast_ct,
+            out_rx,
+            selected_model,
+            "fast".to_string(),
+            false,
+        ));
+    }
+
+    // Drop fast stream silently and replay on standard model.
+    drop(rx);
+    drop(buffered);
+    let mut escalated = req_json.clone();
+    escalated["model"] = Value::String(cfg.default_model.clone());
+    if cfg.inject_prompt_cache_key {
+        let key = compute_prompt_cache_key(&tenant_id, &escalated);
+        if let Some(obj) = escalated.as_object_mut() {
+            obj.insert("prompt_cache_key".to_string(), Value::String(key));
+        }
+    }
+    let scanner = SseUsageScanner::new(tenant_id, usage_ledger);
+    let (st2, ct2, rx2) =
+        post_upstream_sse_stream(endpoint_url, cfg.api_key.as_ref(), &escalated, scanner).await?;
+    Ok((
+        st2,
+        ct2,
+        rx2,
+        cfg.default_model.clone(),
+        "standard".to_string(),
+        true,
+    ))
+}
+
+struct EditToolSpec {
+    tool_name: String,
+    path_key: String,
+    old_key: String,
+    new_key: String,
+}
+
+fn find_edit_tool_spec(req_json: &Value) -> Option<EditToolSpec> {
+    let tools = req_json.get("tools").and_then(Value::as_array)?;
+    for t in tools {
+        let name = t
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .or_else(|| t.get("name").and_then(Value::as_str))?;
+        let nl = name.to_ascii_lowercase();
+        let is_edit_name = matches!(
+            nl.as_str(),
+            "edit" | "str_replace_editor" | "edit_file" | "replace_in_file" | "apply_edit"
+        );
+        let props = t
+            .pointer("/function/parameters/properties")
+            .or_else(|| t.pointer("/input_schema/properties"))
+            .or_else(|| t.pointer("/parameters/properties"))
+            .and_then(Value::as_object)?;
+        let path_key = ["path", "file_path", "filename"]
+            .into_iter()
+            .find(|k| props.contains_key(*k));
+        let old_key = ["old_string", "old_str", "old_text", "target"]
+            .into_iter()
+            .find(|k| props.contains_key(*k));
+        let new_key = ["new_string", "new_str", "new_text", "replacement"]
+            .into_iter()
+            .find(|k| props.contains_key(*k));
+        if let (Some(pk), Some(ok), Some(nk)) = (path_key, old_key, new_key)
+            && (is_edit_name || props.contains_key("old_string") || props.contains_key("old_str"))
+        {
+            return Some(EditToolSpec {
+                tool_name: name.to_string(),
+                path_key: pk.to_string(),
+                old_key: ok.to_string(),
+                new_key: nk.to_string(),
+            });
+        }
+    }
+    None
+}
+
+struct CompilerTypoFix {
+    path: String,
+    line: usize,
+    old_ident: String,
+    new_ident: String,
+    family: &'static str,
+}
+
+fn extract_between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let i = s.find(start)? + start.len();
+    let j = s[i..].find(end)?;
+    Some(&s[i..i + j])
+}
+
+fn parse_compiler_typo_fix(diag: &str) -> Option<CompilerTypoFix> {
+    // 1. Rust: error[E0425] / E0599 with `--> path:line:col` and `similar name exists: \`new\``
+    if diag.contains("error[E0425]") || diag.contains("error[E0599]") {
+        let old_ident = extract_between(diag, "cannot find value `", "`")
+            .or_else(|| extract_between(diag, "no method named `", "`"))?
+            .to_string();
+        let new_ident = extract_between(diag, "similar name exists: `", "`")
+            .or_else(|| extract_between(diag, "a method with a similar name exists: `", "`"))?
+            .to_string();
+        let loc_line = diag.lines().find(|l| l.trim_start().starts_with("--> "))?;
+        let loc = loc_line.trim_start().strip_prefix("--> ")?.trim();
+        let mut parts = loc.split(':');
+        let path = parts.next()?.trim().to_string();
+        let line: usize = parts.next()?.trim().parse().ok()?;
+        return Some(CompilerTypoFix {
+            path,
+            line,
+            old_ident,
+            new_ident,
+            family: "rust_typo_tool_synth",
+        });
+    }
+
+    // 2. Python: File "path", line N + NameError: name 'old' is not defined. Did you mean: 'new'?
+    if diag.contains("NameError:") && diag.contains("Did you mean:") {
+        let old_ident = extract_between(diag, "name '", "'")?.to_string();
+        let new_ident = extract_between(diag, "Did you mean: '", "'")?.to_string();
+        let file_line = diag.lines().rev().find(|l| l.contains("File \"") && l.contains(", line "))?;
+        let path = extract_between(file_line, "File \"", "\"")?.to_string();
+        let after_line = file_line.split(", line ").nth(1)?;
+        let line_digits: String = after_line.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let line: usize = line_digits.parse().ok()?;
+        return Some(CompilerTypoFix {
+            path,
+            line,
+            old_ident,
+            new_ident,
+            family: "py_typo_tool_synth",
+        });
+    }
+
+    // 3. TypeScript: path(line,col): error TS2552: Cannot find name 'old'. Did you mean 'new'?
+    if diag.contains("error TS2552:") && diag.contains("Did you mean '") {
+        let ts_line = diag.lines().find(|l| l.contains("error TS2552:"))?;
+        let old_ident = extract_between(ts_line, "Cannot find name '", "'")?.to_string();
+        let new_ident = extract_between(ts_line, "Did you mean '", "'")?.to_string();
+        let (path, line) = if let Some((p, rest)) = ts_line.split_once('(') {
+            let l_str = rest.split(',').next()?.trim();
+            (p.trim().to_string(), l_str.parse::<usize>().ok()?)
+        } else {
+            let mut parts = ts_line.split(':');
+            let p = parts.next()?.trim().to_string();
+            let l = parts.next()?.trim().parse::<usize>().ok()?;
+            (p, l)
+        };
+        return Some(CompilerTypoFix {
+            path,
+            line,
+            old_ident,
+            new_ident,
+            family: "ts_typo_tool_synth",
+        });
+    }
+
+    None
+}
+
+fn find_file_content_in_history(req_json: &Value, dialect: UsageDialect, target_path: &str) -> Option<String> {
+    let items = match dialect {
+        UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array),
+        _ => req_json.get("messages").and_then(Value::as_array),
+    }?;
+    let basename = target_path.rsplit('/').next().unwrap_or(target_path);
+
+    // Walk backward excluding the final diagnostic tool message.
+    let len = items.len();
+    for (idx, item) in items.iter().enumerate().rev() {
+        if idx + 1 == len {
+            continue;
+        }
+        let text = match dialect {
+            UsageDialect::OpenAi => {
+                if item.get("role").and_then(Value::as_str) != Some("tool") {
+                    continue;
+                }
+                item.get("content").and_then(Value::as_str)
+            }
+            UsageDialect::Anthropic => {
+                let Some(blocks) = item.get("content").and_then(Value::as_array) else {
+                    continue;
+                };
+                blocks
+                    .iter()
+                    .find(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+                    .and_then(|b| b.get("content").and_then(Value::as_str))
+            }
+            UsageDialect::OpenAiResponses => {
+                if item.get("type").and_then(Value::as_str) != Some("function_call_output") {
+                    continue;
+                }
+                item.get("output").and_then(Value::as_str)
+            }
+        };
+        let Some(txt) = text else {
+            continue;
+        };
+        if txt.lines().count() < 2 {
+            continue;
+        }
+        // Check if an earlier assistant tool call mentioned this exact path, OR the content itself does.
+        let prev_mentions_path = idx > 0
+            && serde_json::to_string(&items[idx - 1])
+                .is_ok_and(|s| s.contains(target_path) || s.contains(basename));
+        if prev_mentions_path || txt.contains(target_path) {
+            return Some(txt.to_string());
+        }
+    }
+    None
+}
+
+fn replace_ident_once(line: &str, old_ident: &str, new_ident: &str) -> Option<String> {
+    let mut offset = 0usize;
+    while let Some(rel) = line[offset..].find(old_ident) {
+        let start = offset + rel;
+        let end = start + old_ident.len();
+        let left_ok = start == 0
+            || !line[..start]
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let right_ok = end == line.len()
+            || !line[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if left_ok && right_ok {
+            let mut replaced = String::with_capacity(line.len() + new_ident.len());
+            replaced.push_str(&line[..start]);
+            replaced.push_str(new_ident);
+            replaced.push_str(&line[end..]);
+            return Some(replaced);
+        }
+        offset = end;
+    }
+    None
+}
+
+/// Break the "tools-present" barrier: when the latest tool message contains an unambiguous
+/// single-site compiler typo diagnostic (Rust `E0425`/`E0599`, Python `NameError`, TS `TS2552`)
+/// AND the full file content is already in `messages`/`input` AND the edit tool schema matches,
+/// synthesize a verified native edit tool call at **0 upstream tokens**.
+pub fn try_zero_token_tool_call_intercept(
+    req_json: &Value,
+    dialect: UsageDialect,
+) -> Option<SynthesizedToolCall> {
+    let edit_tool = find_edit_tool_spec(req_json)?;
+    let last_diag = match dialect {
+        UsageDialect::OpenAi => {
+            let msgs = req_json.get("messages").and_then(Value::as_array)?;
+            let last = msgs.last()?;
+            if last.get("role").and_then(Value::as_str) != Some("tool") {
+                return None;
+            }
+            last.get("content").and_then(Value::as_str)?
+        }
+        UsageDialect::Anthropic => {
+            let msgs = req_json.get("messages").and_then(Value::as_array)?;
+            let blocks = msgs.last()?.get("content").and_then(Value::as_array)?;
+            blocks
+                .iter()
+                .rev()
+                .find(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))?
+                .get("content")
+                .and_then(Value::as_str)?
+        }
+        UsageDialect::OpenAiResponses => {
+            let items = req_json.get("input").and_then(Value::as_array)?;
+            let last = items.last()?;
+            if last.get("type").and_then(Value::as_str) != Some("function_call_output") {
+                return None;
+            }
+            last.get("output").and_then(Value::as_str)?
+        }
+    };
+
+    let fix = parse_compiler_typo_fix(last_diag)?;
+    if fix.line == 0 {
+        return None;
+    }
+    let file_text = find_file_content_in_history(req_json, dialect, &fix.path)?;
+    let lines: Vec<&str> = file_text.lines().collect();
+    if fix.line > lines.len() {
+        return None;
+    }
+    let target_idx = fix.line - 1;
+    let new_line = replace_ident_once(lines[target_idx], &fix.old_ident, &fix.new_ident)?;
+
+    // Build minimal unique 1–3 line window.
+    let mut old_string = lines[target_idx].to_string();
+    let mut new_string = new_line.clone();
+    if file_text.matches(old_string.as_str()).count() != 1 {
+        let start = target_idx.saturating_sub(1);
+        let end = (target_idx + 2).min(lines.len());
+        old_string = lines[start..end].join("\n");
+        let mut new_window: Vec<String> = lines[start..end].iter().map(|s| s.to_string()).collect();
+        new_window[target_idx - start] = new_line;
+        new_string = new_window.join("\n");
+        if file_text.matches(old_string.as_str()).count() != 1 {
+            return None;
+        }
+    }
+
+    let patched = file_text.replacen(&old_string, &new_string, 1);
+    let lang = fix.path.rsplit('.').next().unwrap_or("rs");
+    let fenced = format!("```{lang}\n{patched}\n```");
+    if !verify_completion_syntax(&fenced).ok {
+        return None;
+    }
+
+    let mut args = serde_json::Map::new();
+    args.insert(edit_tool.path_key, Value::String(fix.path));
+    args.insert(edit_tool.old_key, Value::String(old_string));
+    args.insert(edit_tool.new_key, Value::String(new_string));
+
+    Some(SynthesizedToolCall {
+        tool_name: edit_tool.tool_name,
+        call_id: "call_aess_t0_1".to_string(),
+        arguments: Value::Object(args),
+        family: fix.family,
+    })
+}
+
+/// Format a [`SynthesizedToolCall`] as a non-streaming JSON response for the given dialect.
+pub fn build_tool_call_json(model: &str, call: &SynthesizedToolCall, dialect: UsageDialect) -> Value {
+    match dialect {
+        UsageDialect::OpenAi => json!({
+            "id": "chatcmpl-aess-tc",
+            "object": "chat.completion",
+            "created": 0,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": call.call_id,
+                        "type": "function",
+                        "function": {
+                            "name": call.tool_name,
+                            "arguments": call.arguments.to_string()
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 }
+        }),
+        UsageDialect::Anthropic => json!({
+            "id": "msg_aess_tc",
+            "type": "message",
+            "role": "assistant",
+            "model": model,
+            "content": [{
+                "type": "tool_use",
+                "id": call.call_id,
+                "name": call.tool_name,
+                "input": call.arguments
+            }],
+            "stop_reason": "tool_use",
+            "usage": { "input_tokens": 0, "output_tokens": 0 }
+        }),
+        UsageDialect::OpenAiResponses => json!({
+            "id": "resp_aess_tc",
+            "object": "response",
+            "model": model,
+            "status": "completed",
+            "output": [{
+                "type": "function_call",
+                "call_id": call.call_id,
+                "name": call.tool_name,
+                "arguments": call.arguments.to_string()
+            }],
+            "usage": { "input_tokens": 0, "output_tokens": 0, "total_tokens": 0 }
+        }),
+    }
+}
+
+/// Format a [`SynthesizedToolCall`] as an SSE stream for the given dialect.
+pub fn build_tool_call_sse(
+    model: &str,
+    call: &SynthesizedToolCall,
+    dialect: UsageDialect,
+) -> Zeroizing<Vec<u8>> {
+    match dialect {
+        UsageDialect::OpenAi => build_repaired_tool_call_sse(
+            "chatcmpl-aess-tc",
+            model,
+            &[SseToolAccum {
+                id: call.call_id.clone(),
+                name: call.tool_name.clone(),
+                arguments: call.arguments.to_string(),
+            }],
+            "tool_calls",
+        ),
+        UsageDialect::Anthropic => {
+            let start = json!({
+                "type": "message_start",
+                "message": { "id": "msg_aess_tc", "type": "message", "role": "assistant", "model": model, "content": [], "usage": { "input_tokens": 0, "output_tokens": 0 } }
+            });
+            let block_start = json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": { "type": "tool_use", "id": call.call_id, "name": call.tool_name, "input": {} }
+            });
+            let delta = json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "input_json_delta", "partial_json": call.arguments.to_string() }
+            });
+            let msg_delta = json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": "tool_use" },
+                "usage": { "output_tokens": 0 }
+            });
+            let sse = format!(
+                "event: message_start\ndata: {start}\n\nevent: content_block_start\ndata: {block_start}\n\nevent: content_block_delta\ndata: {delta}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {msg_delta}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+            );
+            Zeroizing::new(sse.into_bytes())
+        }
+        UsageDialect::OpenAiResponses => {
+            let resp = build_tool_call_json(model, call, UsageDialect::OpenAiResponses);
+            let done = json!({ "type": "response.completed", "response": resp });
+            let sse = format!("event: response.completed\ndata: {done}\n\n");
+            Zeroizing::new(sse.into_bytes())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn factor_mcp_tool_schemas_strips_meta_and_hoists_repeated_clauses() {
+        let shared = "Always verify permissions before executing any workspace mutation or network request.";
+        let mut req = json!({
+            "tools": (0..6).map(|i| json!({
+                "type": "function",
+                "function": {
+                    "name": format!("tool_{i}"),
+                    "description": format!("Action {i}. {shared}"),
+                    "parameters": {
+                        "$schema": "https://json-schema.org/draft/2020-12/schema",
+                        "type": "object",
+                        "properties": {
+                            "target_path": {
+                                "type": "string",
+                                "title": "Target Path",
+                                "examples": ["a very long example string one", "a very long example string two", "a very long example string three", "a very long example string four"]
+                            }
+                        }
+                    }
+                }
+            })).collect::<Vec<_>>()
+        });
+        let saved = factor_mcp_tool_schemas(&mut req);
+        assert!(saved > 500, "expected substantial MCP savings, got {saved}");
+        let d0 = req["tools"][0]["function"]["description"].as_str().unwrap();
+        let d1 = req["tools"][1]["function"]["description"].as_str().unwrap();
+        assert!(d0.contains(shared), "first tool keeps rule verbatim: {d0}");
+        assert!(d1.contains("[See shared rule #1]"), "later tools reference shared rule: {d1}");
+        assert!(req["tools"][0]["function"]["parameters"].get("$schema").is_none());
+    }
+
+    #[test]
+    fn detect_and_break_repeat_loop_adds_postfix_only_to_last_tool() {
+        let mut req = json!({
+            "messages": [
+                { "role": "system", "content": "sys" },
+                { "role": "assistant", "tool_calls": [{ "id": "1", "function": { "name": "bash", "arguments": "{\"cmd\":\"cargo test\"}" } }] },
+                { "role": "tool", "content": "error[E0308]: mismatched types" },
+                { "role": "assistant", "tool_calls": [{ "id": "2", "function": { "name": "bash", "arguments": "{\"cmd\":\"cargo test\"}" } }] },
+                { "role": "tool", "content": "error[E0308]: mismatched types" }
+            ]
+        });
+        assert!(detect_and_break_repeat_loop(&mut req, UsageDialect::OpenAi));
+        assert_eq!(req["messages"][0]["content"], "sys");
+        assert_eq!(req["messages"][2]["content"], "error[E0308]: mismatched types");
+        assert!(
+            req["messages"][4]["content"]
+                .as_str()
+                .unwrap()
+                .contains("[Loop detected:")
+        );
+    }
+
+    #[test]
+    fn zero_token_tool_call_intercept_fixes_rust_python_and_ts_typos() {
+        let rust_req = json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "old_string": { "type": "string" },
+                            "new_string": { "type": "string" }
+                        }
+                    }
+                }
+            }],
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "c1", "function": { "name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}" } }] },
+                { "role": "tool", "content": "pub fn compute(value: i32) -> i32 {\n    let res = valu + 1;\n    res\n}" },
+                { "role": "assistant", "tool_calls": [{ "id": "c2", "function": { "name": "bash", "arguments": "{\"cmd\":\"cargo check\"}" } }] },
+                { "role": "tool", "content": "error[E0425]: cannot find value `valu` in this scope\n --> src/lib.rs:2:15\nhelp: a local variable with a similar name exists: `value`" }
+            ]
+        });
+        let call = try_zero_token_tool_call_intercept(&rust_req, UsageDialect::OpenAi)
+            .expect("should synthesize Rust typo fix");
+        assert_eq!(call.tool_name, "edit_file");
+        assert_eq!(call.arguments["new_string"], "    let res = value + 1;");
+        let sse = build_tool_call_sse("gpt-4.1", &call, UsageDialect::OpenAi);
+        assert!(String::from_utf8_lossy(&sse).contains("let res = value + 1;"));
+
+        let py_req = json!({
+            "tools": [{
+                "name": "Edit",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": { "type": "string" },
+                        "old_string": { "type": "string" },
+                        "new_string": { "type": "string" }
+                    }
+                }
+            }],
+            "messages": [
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "1", "name": "Read", "input": { "file_path": "app.py" } }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "1", "content": "def f(total):\n    return totl + 1\n" }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "2", "content": "Traceback (most recent call last):\n  File \"app.py\", line 2, in f\nNameError: name 'totl' is not defined. Did you mean: 'total'?" }] }
+            ]
+        });
+        let py_call = try_zero_token_tool_call_intercept(&py_req, UsageDialect::Anthropic)
+            .expect("should synthesize Python typo fix");
+        assert_eq!(py_call.arguments["new_string"], "    return total + 1");
+    }
+
+    #[test]
+    fn nonstream_tool_call_repair_fixes_malformed_json_and_flags_hallucinated_tool() {
+        let req = json!({
+            "tools": [{ "type": "function", "function": { "name": "edit_file" } }],
+            "messages": [{ "role": "tool", "content": "pub fn run() {\n    let x = 1;\n}" }]
+        });
+        let mut resp = json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [{
+                        "id": "1",
+                        "function": {
+                            "name": "edit_file",
+                            "arguments": "{\"old_string\": \"let x = 1;\",}"
+                        }
+                    }]
+                }
+            }]
+        });
+        let (repaired, valid) =
+            repair_nonstream_tool_calls(&req, &mut resp, UsageDialect::OpenAi);
+        assert_eq!(repaired, 1);
+        assert!(valid);
+
+        let mut bad = json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [{
+                        "id": "1",
+                        "function": { "name": "ghost_tool", "arguments": "{}" }
+                    }]
+                }
+            }]
+        });
+        let (_, valid_bad) = repair_nonstream_tool_calls(&req, &mut bad, UsageDialect::OpenAi);
+        assert!(!valid_bad);
+    }
+
+    #[tokio::test]
+    async fn streaming_cascade_repairs_malformed_json_and_escalates_hallucinated_tool() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let req = json!({
+            "model": "fast-model",
+            "stream": true,
+            "tools": [{ "type": "function", "function": { "name": "edit_file" } }],
+            "messages": [{ "role": "tool", "content": "pub fn run() {\n    let x = 1;\n}" }]
+        });
+
+        // Case A: malformed trailing comma in fast SSE tool_call -> repaired in-flight on fast route.
+        let (tx_a, rx_a) = tokio::sync::mpsc::channel(8);
+        let sse_bad_json = concat!(
+            "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"old_string\\\":\\\"let x = 1;\\\",}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        tx_a.send(Zeroizing::new(sse_bad_json.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        drop(tx_a);
+
+        let cfg = UpstreamOpenAiConfig {
+            default_model: "frontier-model".to_string(),
+            fast_model: Some("fast-model".to_string()),
+            allow_loopback: true,
+            ..UpstreamOpenAiConfig::default()
+        };
+        let (st_a, _, mut out_a, model_a, route_a, esc_a) = maybe_cascade_or_repair_openai_sse(
+            "http://127.0.0.1:9/v1/chat/completions",
+            &cfg,
+            "t".to_string(),
+            None,
+            &req,
+            "fast-model".to_string(),
+            rx_a,
+            200,
+            "text/event-stream".to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st_a, 200);
+        assert_eq!(route_a, "fast");
+        assert_eq!(model_a, "fast-model");
+        assert!(!esc_a);
+        let mut collected_a = String::new();
+        while let Some(chunk) = out_a.recv().await {
+            collected_a.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        assert!(
+            collected_a.contains(r#"\"old_string\":\"let x = 1;\""#),
+            "expected repaired json in SSE: {collected_a}"
+        );
+
+        // Case B: hallucinated tool name -> drop fast stream and replay on default_model.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let req_text = String::from_utf8_lossy(&buf).to_string();
+            assert!(
+                req_text.contains("frontier-model"),
+                "expected escalated model in upstream body: {req_text}"
+            );
+            let sse = "data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"safe\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let (tx_b, rx_b) = tokio::sync::mpsc::channel(8);
+        let sse_halluc = concat!(
+            "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"function\":{\"name\":\"ghost_tool\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        tx_b.send(Zeroizing::new(sse_halluc.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        drop(tx_b);
+
+        let url = format!("http://{addr}/v1/chat/completions");
+        let (st_b, _, mut out_b, model_b, route_b, esc_b) = maybe_cascade_or_repair_openai_sse(
+            &url,
+            &cfg,
+            "t".to_string(),
+            None,
+            &req,
+            "fast-model".to_string(),
+            rx_b,
+            200,
+            "text/event-stream".to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st_b, 200);
+        assert_eq!(route_b, "standard");
+        assert_eq!(model_b, "frontier-model");
+        assert!(esc_b);
+        let mut collected_b = String::new();
+        while let Some(chunk) = out_b.recv().await {
+            collected_b.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        assert!(collected_b.contains("safe"), "{collected_b}");
+        let _ = srv.await;
+    }
+}

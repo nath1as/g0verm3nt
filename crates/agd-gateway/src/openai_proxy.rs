@@ -1032,78 +1032,16 @@ pub fn select_model_tier(
         return (model, "standard");
     }
 
-    let Some(msgs) = req_json.get("messages").and_then(Value::as_array) else {
-        return (fast_model.to_string(), "fast");
-    };
-    if msgs.len() >= 10 {
-        return (cfg.default_model.clone(), "standard");
+    let decision = crate::jepa_router::route_request(req_json);
+    if decision.use_fast {
+        (fast_model.to_string(), "fast")
+    } else {
+        (cfg.default_model.clone(), "standard")
     }
-
-    let total_chars: usize = msgs
-        .iter()
-        .filter_map(|m| m.get("content"))
-        .map(value_text_len)
-        .sum();
-    if total_chars > 24_000 {
-        return (cfg.default_model.clone(), "standard");
-    }
-
-    let mut latest_user = String::new();
-    if let Some(u) = msgs
-        .iter()
-        .rev()
-        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
-        .and_then(|m| m.get("content"))
-    {
-        collect_latest_text(u, &mut latest_user);
-    }
-
-    let mut latest_tool = String::new();
-    if let Some(t) = msgs
-        .iter()
-        .rev()
-        .find(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
-        .and_then(|m| m.get("content"))
-    {
-        collect_latest_text(t, &mut latest_tool);
-    }
-
-    const ERROR_MARKERS: &[&str] = &[
-        "error[",
-        "Traceback",
-        "FAILED",
-        "panic",
-        "TypeError",
-        "SyntaxError",
-        "assert",
-    ];
-    if ERROR_MARKERS
-        .iter()
-        .any(|pat| latest_user.contains(pat) || latest_tool.contains(pat))
-    {
-        return (cfg.default_model.clone(), "standard");
-    }
-
-    let user_lower = latest_user.to_ascii_lowercase();
-    const DEEP_CUES: &[&str] = &[
-        "architect",
-        "refactor",
-        "migrate",
-        "security",
-        "audit",
-        "proof",
-        "design",
-        "debug",
-    ];
-    if DEEP_CUES.iter().any(|cue| user_lower.contains(cue)) {
-        return (cfg.default_model.clone(), "standard");
-    }
-
-    (fast_model.to_string(), "fast")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UsageDialect {
+pub enum UsageDialect {
     OpenAi,
     OpenAiResponses,
     Anthropic,
@@ -1654,6 +1592,7 @@ struct ParsedUpstreamHeaders {
     content_type: String,
     is_chunked: bool,
     content_length: Option<usize>,
+    keep_alive: bool,
 }
 
 fn parse_response_headers(
@@ -1670,6 +1609,7 @@ fn parse_response_headers(
     let mut is_chunked = false;
     let mut content_type = default_ct.to_string();
     let mut content_length = None;
+    let mut keep_alive = true;
     for line in hdr_str.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
@@ -1682,6 +1622,8 @@ fn parse_response_headers(
                 && let Ok(cl) = vl.parse::<usize>()
             {
                 content_length = Some(cl);
+            } else if kl == "connection" && vl.to_ascii_lowercase().contains("close") {
+                keep_alive = false;
             }
         }
     }
@@ -1690,6 +1632,7 @@ fn parse_response_headers(
         content_type,
         is_chunked,
         content_length,
+        keep_alive,
     })
 }
 
@@ -1730,16 +1673,16 @@ impl StreamFraming {
     }
 }
 
-fn decode_chunked_body(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, ProxyError> {
+fn decode_chunked_body_checked(raw: &[u8]) -> Result<(Zeroizing<Vec<u8>>, bool), ProxyError> {
     let mut dec = ChunkedDecoder::new();
-    let (out, _) = dec.feed(raw)?;
+    let (out, done) = dec.feed(raw)?;
     if !matches!(
         dec.state,
         ChunkDecodeState::ReadingTrailers | ChunkDecodeState::Done
     ) {
         return Err(ProxyError::InvalidResponse);
     }
-    Ok(out)
+    Ok((out, done && dec.state == ChunkDecodeState::Done))
 }
 
 fn build_upstream_http_request(
@@ -1780,7 +1723,7 @@ pub(crate) fn build_upstream_http_request_with_headers(
         req_bytes.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
     }
     req_bytes.extend_from_slice(
-        format!("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes(),
+        format!("Content-Length: {}\r\nConnection: keep-alive\r\n\r\n", body.len()).as_bytes(),
     );
     req_bytes.extend_from_slice(&body);
     Ok(req_bytes)
@@ -1848,7 +1791,37 @@ fn connect_tls_blocking(
     host: &str,
     port: u16,
     req_bytes: &[u8],
-) -> Result<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>, ProxyError> {
+) -> Result<(crate::http_pool::TlsStream, bool), ProxyError> {
+    if let Some(mut pooled) = crate::http_pool::take_tls(host, port)
+        && pooled.write_all(req_bytes).is_ok()
+        && pooled.flush().is_ok()
+    {
+        return Ok((pooled, true));
+    }
+    let tls_cfg = build_tls_client_config()?;
+    let server_name = resolve_server_name(host)?;
+    let addr = format!("{host}:{port}");
+    let timeout = Duration::from_secs(UPSTREAM_TIMEOUT_SECS);
+    let tcp = connect_tcp_blocking_timeout(&addr, timeout)?;
+    tcp.set_read_timeout(Some(timeout))
+        .map_err(|e| ProxyError::Transport(format!("set_read_timeout failed: {e}")))?;
+    tcp.set_write_timeout(Some(timeout))
+        .map_err(|e| ProxyError::Transport(format!("set_write_timeout failed: {e}")))?;
+    let conn = rustls::ClientConnection::new(tls_cfg, server_name)
+        .map_err(|e| ProxyError::Transport(format!("tls init failed: {e}")))?;
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    tls.write_all(req_bytes)
+        .map_err(|e| ProxyError::Transport(format!("tls write failed: {e}")))?;
+    tls.flush()
+        .map_err(|e| ProxyError::Transport(format!("tls flush failed: {e}")))?;
+    Ok((tls, false))
+}
+
+fn connect_tls_fresh_blocking(
+    host: &str,
+    port: u16,
+    req_bytes: &[u8],
+) -> Result<crate::http_pool::TlsStream, ProxyError> {
     let tls_cfg = build_tls_client_config()?;
     let server_name = resolve_server_name(host)?;
     let addr = format!("{host}:{port}");
@@ -1866,6 +1839,49 @@ fn connect_tls_blocking(
     tls.flush()
         .map_err(|e| ProxyError::Transport(format!("tls flush failed: {e}")))?;
     Ok(tls)
+}
+
+async fn connect_tcp_async_pooled(
+    host: &str,
+    port: u16,
+    req_bytes: &[u8],
+) -> Result<(TcpStream, bool), ProxyError> {
+    if let Some(mut pooled) = crate::http_pool::take_tcp(host, port) {
+        let wrote = tokio::time::timeout(Duration::from_secs(UPSTREAM_TIMEOUT_SECS), async {
+            pooled.write_all(req_bytes).await?;
+            pooled.flush().await
+        })
+        .await;
+        if matches!(wrote, Ok(Ok(()))) {
+            return Ok((pooled, true));
+        }
+    }
+    let stream = connect_tcp_fresh_async(host, port, req_bytes).await?;
+    Ok((stream, false))
+}
+
+async fn connect_tcp_fresh_async(
+    host: &str,
+    port: u16,
+    req_bytes: &[u8],
+) -> Result<TcpStream, ProxyError> {
+    let addr = format!("{host}:{port}");
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(UPSTREAM_TIMEOUT_SECS),
+        TcpStream::connect(&addr),
+    )
+    .await
+    .map_err(|_| ProxyError::Transport("connect timeout".to_string()))?
+    .map_err(|e| ProxyError::Transport(format!("connect failed: {e}")))?;
+
+    tokio::time::timeout(Duration::from_secs(UPSTREAM_TIMEOUT_SECS), async {
+        stream.write_all(req_bytes).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| ProxyError::Transport("write timeout".to_string()))?
+    .map_err(|e| ProxyError::Transport(format!("write failed: {e}")))?;
+    Ok(stream)
 }
 
 async fn read_headers_async(
@@ -1924,7 +1940,7 @@ fn read_headers_blocking<R: std::io::Read>(
     Ok((parsed, leftover))
 }
 
-async fn post_upstream_json(
+pub(crate) async fn post_upstream_json(
     endpoint_url: &str,
     api_key: Option<&Zeroizing<String>>,
     payload: &Value,
@@ -1940,15 +1956,22 @@ async fn post_upstream_json_raw(
     port: u16,
     req_bytes: Zeroizing<Vec<u8>>,
 ) -> Result<(u16, String, Zeroizing<Vec<u8>>), ProxyError> {
-
     if is_https {
         return tokio::time::timeout(
             Duration::from_secs(UPSTREAM_TIMEOUT_SECS),
             tokio::task::spawn_blocking(move || {
-                let mut tls = connect_tls_blocking(&host, port, &req_bytes)?;
-                let (hdrs, leftover) = read_headers_blocking(&mut tls, "application/json")?;
+                let (mut tls, was_reused) = connect_tls_blocking(&host, port, &req_bytes)?;
+                let (hdrs, leftover) = match read_headers_blocking(&mut tls, "application/json") {
+                    Ok(v) => v,
+                    Err(_) if was_reused => {
+                        tls = connect_tls_fresh_blocking(&host, port, &req_bytes)?;
+                        read_headers_blocking(&mut tls, "application/json")?
+                    }
+                    Err(e) => return Err(e),
+                };
                 let mut body_raw = leftover;
                 let mut buf = Zeroizing::new([0u8; 8192]);
+                let mut hit_eof = false;
                 if hdrs.is_chunked || hdrs.content_length.is_none_or(|cl| body_raw.len() < cl) {
                     loop {
                         if let Some(cl) = hdrs.content_length
@@ -1961,6 +1984,7 @@ async fn post_upstream_json_raw(
                             .read(&mut buf[..])
                             .map_err(|e| ProxyError::Transport(format!("tls read failed: {e}")))?;
                         if n == 0 {
+                            hit_eof = true;
                             break;
                         }
                         if body_raw.len().saturating_add(n) > MAX_UPSTREAM_RESPONSE_BYTES {
@@ -1969,16 +1993,27 @@ async fn post_upstream_json_raw(
                             ));
                         }
                         body_raw.extend_from_slice(&buf[..n]);
+                        if hdrs.is_chunked && body_raw.windows(5).any(|w| w == b"0\r\n\r\n") {
+                            break;
+                        }
                     }
                 }
-                let body_out = if hdrs.is_chunked {
-                    decode_chunked_body(&body_raw)?
+                let (body_out, clean_for_pool) = if hdrs.is_chunked {
+                    let (decoded, done) = decode_chunked_body_checked(&body_raw)?;
+                    (decoded, hdrs.keep_alive && !hit_eof && done)
                 } else if let Some(cl) = hdrs.content_length {
+                    let exact = body_raw.len() == cl;
                     let end = cl.min(body_raw.len());
-                    Zeroizing::new(body_raw[..end].to_vec())
+                    (
+                        Zeroizing::new(body_raw[..end].to_vec()),
+                        hdrs.keep_alive && !hit_eof && exact,
+                    )
                 } else {
-                    body_raw
+                    (body_raw, false)
                 };
+                if clean_for_pool {
+                    crate::http_pool::put_tls(host, port, tls);
+                }
                 Ok((hdrs.status, hdrs.content_type, body_out))
             }),
         )
@@ -1987,29 +2022,18 @@ async fn post_upstream_json_raw(
         .map_err(|e| ProxyError::Transport(format!("https task join failed: {e}")))?;
     }
 
-    let addr = format!("{host}:{port}");
-    let mut stream = tokio::time::timeout(
-        Duration::from_secs(UPSTREAM_TIMEOUT_SECS),
-        TcpStream::connect(&addr),
-    )
-    .await
-    .map_err(|_| ProxyError::Transport("connect timeout".to_string()))?
-    .map_err(|e| ProxyError::Transport(format!("connect failed: {e}")))?;
-
-    tokio::time::timeout(
-        Duration::from_secs(UPSTREAM_TIMEOUT_SECS),
-        async {
-            stream.write_all(&req_bytes).await?;
-            stream.flush().await
-        },
-    )
-    .await
-    .map_err(|_| ProxyError::Transport("write timeout".to_string()))?
-    .map_err(|e| ProxyError::Transport(format!("write failed: {e}")))?;
-
-    let (hdrs, leftover) = read_headers_async(&mut stream, "application/json").await?;
+    let (mut stream, was_reused) = connect_tcp_async_pooled(&host, port, &req_bytes).await?;
+    let (hdrs, leftover) = match read_headers_async(&mut stream, "application/json").await {
+        Ok(v) => v,
+        Err(_) if was_reused => {
+            stream = connect_tcp_fresh_async(&host, port, &req_bytes).await?;
+            read_headers_async(&mut stream, "application/json").await?
+        }
+        Err(e) => return Err(e),
+    };
     let mut body_raw = leftover;
     let mut buf = Zeroizing::new([0u8; 8192]);
+    let mut hit_eof = false;
     if hdrs.is_chunked || hdrs.content_length.is_none_or(|cl| body_raw.len() < cl) {
         loop {
             if let Some(cl) = hdrs.content_length
@@ -2026,26 +2050,38 @@ async fn post_upstream_json_raw(
             .map_err(|_| ProxyError::Transport("read timeout".to_string()))?
             .map_err(|e| ProxyError::Transport(format!("read failed: {e}")))?;
             if n == 0 {
+                hit_eof = true;
                 break;
             }
             if body_raw.len().saturating_add(n) > MAX_UPSTREAM_RESPONSE_BYTES {
                 return Err(ProxyError::Transport("upstream response too large".to_string()));
             }
             body_raw.extend_from_slice(&buf[..n]);
+            if hdrs.is_chunked && body_raw.windows(5).any(|w| w == b"0\r\n\r\n") {
+                break;
+            }
         }
     }
-    let body_out = if hdrs.is_chunked {
-        decode_chunked_body(&body_raw)?
+    let (body_out, clean_for_pool) = if hdrs.is_chunked {
+        let (decoded, done) = decode_chunked_body_checked(&body_raw)?;
+        (decoded, hdrs.keep_alive && !hit_eof && done)
     } else if let Some(cl) = hdrs.content_length {
+        let exact = body_raw.len() == cl;
         let end = cl.min(body_raw.len());
-        Zeroizing::new(body_raw[..end].to_vec())
+        (
+            Zeroizing::new(body_raw[..end].to_vec()),
+            hdrs.keep_alive && !hit_eof && exact,
+        )
     } else {
-        body_raw
+        (body_raw, false)
     };
+    if clean_for_pool {
+        crate::http_pool::put_tcp(host, port, stream);
+    }
     Ok((hdrs.status, hdrs.content_type, body_out))
 }
 
-async fn post_upstream_sse_stream(
+pub(crate) async fn post_upstream_sse_stream(
     endpoint_url: &str,
     api_key: Option<&Zeroizing<String>>,
     payload: &Value,
@@ -2069,7 +2105,7 @@ async fn post_upstream_sse_stream_raw(
         let (head_tx, head_rx) =
             tokio::sync::oneshot::channel::<Result<(u16, String), ProxyError>>();
         tokio::task::spawn_blocking(move || {
-            let mut tls = match connect_tls_blocking(&host, port, &req_bytes) {
+            let (mut tls, was_reused) = match connect_tls_blocking(&host, port, &req_bytes) {
                 Ok(t) => t,
                 Err(e) => {
                     let _ = head_tx.send(Err(e));
@@ -2078,6 +2114,22 @@ async fn post_upstream_sse_stream_raw(
             };
             let (hdrs, leftover) = match read_headers_blocking(&mut tls, "text/event-stream") {
                 Ok(v) => v,
+                Err(_) if was_reused => match connect_tls_fresh_blocking(&host, port, &req_bytes) {
+                    Ok(fresh) => {
+                        tls = fresh;
+                        match read_headers_blocking(&mut tls, "text/event-stream") {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let _ = head_tx.send(Err(e));
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = head_tx.send(Err(e));
+                        return;
+                    }
+                },
                 Err(e) => {
                     let _ = head_tx.send(Err(e));
                     return;
@@ -2089,6 +2141,8 @@ async fn post_upstream_sse_stream_raw(
             {
                 return;
             }
+            let can_pool = hdrs.keep_alive && (hdrs.is_chunked || hdrs.content_length.is_some());
+            let mut finished_cleanly = false;
             let mut framing = StreamFraming::from_headers(&hdrs);
             if !leftover.is_empty() {
                 match framing.process(&leftover) {
@@ -2099,8 +2153,7 @@ async fn post_upstream_sse_stream_raw(
                             return;
                         }
                         if done {
-                            usage_scanner.flush();
-                            return;
+                            finished_cleanly = true;
                         }
                     }
                     Err(_) => {
@@ -2109,30 +2162,35 @@ async fn post_upstream_sse_stream_raw(
                     }
                 }
             }
-            if framing.is_finished_before_read() {
-                usage_scanner.flush();
-                return;
+            if !finished_cleanly && framing.is_finished_before_read() {
+                finished_cleanly = true;
             }
-            let mut buf = Zeroizing::new([0u8; 8192]);
-            loop {
-                let n = match tls.read(&mut buf[..]) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => n,
-                };
-                match framing.process(&buf[..n]) {
-                    Ok((out, done)) => {
-                        usage_scanner.feed(&out);
-                        if !out.is_empty() && chunk_tx.blocking_send(out).is_err() {
-                            break;
+            if !finished_cleanly {
+                let mut buf = Zeroizing::new([0u8; 8192]);
+                loop {
+                    let n = match tls.read(&mut buf[..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    match framing.process(&buf[..n]) {
+                        Ok((out, done)) => {
+                            usage_scanner.feed(&out);
+                            if !out.is_empty() && chunk_tx.blocking_send(out).is_err() {
+                                break;
+                            }
+                            if done {
+                                finished_cleanly = true;
+                                break;
+                            }
                         }
-                        if done {
-                            break;
-                        }
+                        Err(_) => break,
                     }
-                    Err(_) => break,
                 }
             }
             usage_scanner.flush();
+            if can_pool && finished_cleanly {
+                crate::http_pool::put_tls(host, port, tls);
+            }
         });
 
         let (status, content_type) = tokio::time::timeout(
@@ -2146,32 +2204,22 @@ async fn post_upstream_sse_stream_raw(
         return Ok((status, content_type, chunk_rx));
     }
 
-    let addr = format!("{host}:{port}");
-    let mut stream = tokio::time::timeout(
-        Duration::from_secs(UPSTREAM_TIMEOUT_SECS),
-        TcpStream::connect(&addr),
-    )
-    .await
-    .map_err(|_| ProxyError::Transport("connect timeout".to_string()))?
-    .map_err(|e| ProxyError::Transport(format!("connect failed: {e}")))?;
-
-    tokio::time::timeout(
-        Duration::from_secs(UPSTREAM_TIMEOUT_SECS),
-        async {
-            stream.write_all(&req_bytes).await?;
-            stream.flush().await
-        },
-    )
-    .await
-    .map_err(|_| ProxyError::Transport("write timeout".to_string()))?
-    .map_err(|e| ProxyError::Transport(format!("write failed: {e}")))?;
-
-    let (hdrs, leftover) = read_headers_async(&mut stream, "text/event-stream").await?;
+    let (mut stream, was_reused) = connect_tcp_async_pooled(&host, port, &req_bytes).await?;
+    let (hdrs, leftover) = match read_headers_async(&mut stream, "text/event-stream").await {
+        Ok(v) => v,
+        Err(_) if was_reused => {
+            stream = connect_tcp_fresh_async(&host, port, &req_bytes).await?;
+            read_headers_async(&mut stream, "text/event-stream").await?
+        }
+        Err(e) => return Err(e),
+    };
     let status = hdrs.status;
     let content_type = hdrs.content_type.clone();
+    let can_pool = hdrs.keep_alive && (hdrs.is_chunked || hdrs.content_length.is_some());
     let mut framing = StreamFraming::from_headers(&hdrs);
 
     tokio::spawn(async move {
+        let mut finished_cleanly = false;
         if !leftover.is_empty() {
             match framing.process(&leftover) {
                 Ok((out, done)) => {
@@ -2181,8 +2229,7 @@ async fn post_upstream_sse_stream_raw(
                         return;
                     }
                     if done {
-                        usage_scanner.flush();
-                        return;
+                        finished_cleanly = true;
                     }
                 }
                 Err(_) => {
@@ -2191,35 +2238,40 @@ async fn post_upstream_sse_stream_raw(
                 }
             }
         }
-        if framing.is_finished_before_read() {
-            usage_scanner.flush();
-            return;
+        if !finished_cleanly && framing.is_finished_before_read() {
+            finished_cleanly = true;
         }
-        let mut buf = Zeroizing::new([0u8; 8192]);
-        loop {
-            let read_res = tokio::time::timeout(
-                Duration::from_secs(UPSTREAM_TIMEOUT_SECS),
-                stream.read(&mut buf[..]),
-            )
-            .await;
-            let n = match read_res {
-                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                Ok(Ok(n)) => n,
-            };
-            match framing.process(&buf[..n]) {
-                Ok((out, done)) => {
-                    usage_scanner.feed(&out);
-                    if !out.is_empty() && chunk_tx.send(out).await.is_err() {
-                        break;
+        if !finished_cleanly {
+            let mut buf = Zeroizing::new([0u8; 8192]);
+            loop {
+                let read_res = tokio::time::timeout(
+                    Duration::from_secs(UPSTREAM_TIMEOUT_SECS),
+                    stream.read(&mut buf[..]),
+                )
+                .await;
+                let n = match read_res {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                    Ok(Ok(n)) => n,
+                };
+                match framing.process(&buf[..n]) {
+                    Ok((out, done)) => {
+                        usage_scanner.feed(&out);
+                        if !out.is_empty() && chunk_tx.send(out).await.is_err() {
+                            break;
+                        }
+                        if done {
+                            finished_cleanly = true;
+                            break;
+                        }
                     }
-                    if done {
-                        break;
-                    }
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
         }
         usage_scanner.flush();
+        if can_pool && finished_cleanly {
+            crate::http_pool::put_tcp(host, port, stream);
+        }
     });
 
     Ok((status, content_type, chunk_rx))
@@ -2245,11 +2297,19 @@ pub async fn handle_chat_completion(
         .and_then(Value::as_array_mut)
         .map(|msgs| compact_openai_messages(msgs))
         .unwrap_or(0);
-    let tool_chars_saved = compact_tool_definitions(&mut req_json);
+    let tool_chars_saved = compact_tool_definitions(&mut req_json)
+        .saturating_add(crate::proxy_accel::factor_mcp_tool_schemas(&mut req_json));
+    let loop_detected =
+        crate::proxy_accel::detect_and_break_repeat_loop(&mut req_json, UsageDialect::OpenAi);
     let tokens_saved = ((msg_chars_saved.saturating_add(tool_chars_saved)) / 4) as u64;
 
     // 2. Explicit transparent auto-tiering (never downgrades a user-pinned model name).
-    let (selected_model, tier_route) = select_model_tier(&req_json, cfg, meta.auto_routing);
+    let (mut selected_model, mut tier_route) =
+        select_model_tier(&req_json, cfg, meta.auto_routing);
+    if loop_detected && tier_route == "fast" {
+        selected_model = cfg.default_model.clone();
+        tier_route = "standard";
+    }
     req_json["model"] = Value::String(selected_model.clone());
 
     // 2b. Output & reasoning token controls (prefix-stable concise directive + `auto` low reasoning).
@@ -2322,6 +2382,47 @@ pub async fn handle_chat_completion(
         });
     }
 
+    // 3b. Turn-0 verified native tool-call synthesis when `tools` IS present.
+    if let Some(tc) =
+        crate::proxy_accel::try_zero_token_tool_call_intercept(&req_json, UsageDialect::OpenAi)
+    {
+        let est_saved = tokens_saved.saturating_add((tc.arguments.to_string().len() / 4).max(1) as u64);
+        if stream {
+            let sse =
+                crate::proxy_accel::build_tool_call_sse(&selected_model, &tc, UsageDialect::OpenAi);
+            return Ok(ProxyResponse {
+                status: 200,
+                content_type: "text/event-stream".to_string(),
+                body: ProxyBody::Buffered(sse),
+                route: "fast".to_string(),
+                selected_model,
+                zero_token_hit: true,
+                truncation_escalated: false,
+                prompt_tokens: 0,
+                cached_prompt_tokens: 0,
+                completion_tokens: 0,
+                tokens_saved: est_saved,
+            });
+        }
+        let payload =
+            crate::proxy_accel::build_tool_call_json(&selected_model, &tc, UsageDialect::OpenAi);
+        let body =
+            Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| ProxyError::InvalidResponse)?);
+        return Ok(ProxyResponse {
+            status: 200,
+            content_type: "application/json".to_string(),
+            body: ProxyBody::Buffered(body),
+            route: "fast".to_string(),
+            selected_model,
+            zero_token_hit: true,
+            truncation_escalated: false,
+            prompt_tokens: 0,
+            cached_prompt_tokens: 0,
+            completion_tokens: 0,
+            tokens_saved: est_saved,
+        });
+    }
+
     // 4. Validate upstream URL against T4 SSRF egress guard.
     let endpoint_url = cfg
         .endpoint_url
@@ -2360,10 +2461,41 @@ pub async fn handle_chat_completion(
         {
             obj.insert("stream_options".to_string(), json!({ "include_usage": true }));
         }
-        let scanner = SseUsageScanner::new(meta.tenant_id, meta.usage_ledger);
+        let scanner = SseUsageScanner::new(meta.tenant_id.clone(), meta.usage_ledger.clone());
         let (status, ct, rx) =
             post_upstream_sse_stream(endpoint_url, cfg.api_key.as_ref(), &req_json, scanner)
                 .await?;
+        if tier_route == "fast"
+            && cfg.enable_speculative_cascade
+            && selected_model != cfg.default_model
+        {
+            let (st_out, ct_out, rx_out, model_out, route_out, escalated) =
+                crate::proxy_accel::maybe_cascade_or_repair_openai_sse(
+                    endpoint_url,
+                    cfg,
+                    meta.tenant_id,
+                    meta.usage_ledger,
+                    &req_json,
+                    selected_model,
+                    rx,
+                    status,
+                    ct,
+                )
+                .await?;
+            return Ok(ProxyResponse {
+                status: st_out,
+                content_type: ct_out,
+                body: ProxyBody::Stream(rx_out),
+                route: route_out,
+                selected_model: model_out,
+                zero_token_hit: false,
+                truncation_escalated: escalated,
+                prompt_tokens: 0,
+                cached_prompt_tokens: 0,
+                completion_tokens: 0,
+                tokens_saved,
+            });
+        }
         return Ok(ProxyResponse {
             status,
             content_type: ct,
@@ -2381,18 +2513,27 @@ pub async fn handle_chat_completion(
 
     let (mut status, mut ct, mut body) =
         post_upstream_json(endpoint_url, cfg.api_key.as_ref(), &req_json).await?;
-    let mut selected_model = selected_model;
     let mut route = tier_route.to_string();
     let mut truncation_escalated = false;
     let (mut pt, mut cached_pt, mut ct_tok) = (0u64, 0u64, 0u64);
 
     if (200..300).contains(&status)
-        && let Ok(parsed) = serde_json::from_slice::<Value>(&body)
+        && let Ok(mut parsed) = serde_json::from_slice::<Value>(&body)
     {
         let (p0, c0, o0) = extract_usage_counts(&parsed);
         pt = p0;
         cached_pt = c0;
         ct_tok = o0;
+        let (tc_repaired, tc_valid) = crate::proxy_accel::repair_nonstream_tool_calls(
+            &req_json,
+            &mut parsed,
+            UsageDialect::OpenAi,
+        );
+        if tc_repaired > 0
+            && let Ok(fixed_bytes) = serde_json::to_vec(&parsed)
+        {
+            body = Zeroizing::new(fixed_bytes);
+        }
         let finish_reason = parsed
             .pointer("/choices/0/finish_reason")
             .and_then(Value::as_str)
@@ -2428,13 +2569,16 @@ pub async fn handle_chat_completion(
         let fast_syntax_failed = tier_route == "fast"
             && cfg.enable_speculative_cascade
             && selected_model != cfg.default_model
-            && !has_tool_calls
-            && (finish_reason == "length"
-                || !aessence::code_epistemology::verify_completion_against_context(
-                    assistant_text,
-                    &prior_snippet_refs,
-                )
-                .ok);
+            && (if has_tool_calls {
+                !tc_valid
+            } else {
+                finish_reason == "length"
+                    || !aessence::code_epistemology::verify_completion_against_context(
+                        assistant_text,
+                        &prior_snippet_refs,
+                    )
+                    .ok
+            });
 
         if fast_syntax_failed {
             req_json["model"] = Value::String(cfg.default_model.clone());
