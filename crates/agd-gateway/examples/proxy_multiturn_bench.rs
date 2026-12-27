@@ -870,6 +870,88 @@ async fn main() {
     println!("  belnap_conflict_gate : PASS (conflicts={conflicts}, opaque <contract_conflict>)");
     println!("  multi_site_propagate : PASS (propagated={propagated} sibling edit)");
     println!("  live_provider_arb    : PASS (winner={} @ ${live_eff:.3}/1M eff)", live_w.provider_id);
+
+    // --- 9. v3 Physical-Limit Breakthroughs ---
+    let sem_ok = agd_gateway::api_limits_v3::verify_semantic_draft(
+        &json!({
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "function": { "name": "read_file", "arguments": "{\"path\":\"src/m.rs\"}" } }] },
+                { "role": "tool", "content": "pub fn add(a: i32, b: i32) -> i32 { a - b }\n" }
+            ]
+        }),
+        &json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [{
+                        "id": "e1",
+                        "function": {
+                            "name": "edit_file",
+                            "arguments": "{\"path\":\"src/m.rs\",\"old_string\":\"a - b\",\"new_string\":\"a + b\"}"
+                        }
+                    }]
+                }
+            }]
+        }),
+        agd_gateway::openai_proxy::UsageDialect::OpenAi,
+    );
+    assert!(sem_ok.ok);
+
+    let mut cliff_req = json!({
+        "messages": [
+            { "role": "system", "content": "Be concise." },
+            { "role": "user", "content": "Fix target_fn" },
+            { "role": "tool", "content": "z".repeat(400) },
+            { "role": "tool", "content": "z".repeat(400) },
+            { "role": "tool", "content": "pub fn target_fn(x: i32) -> i32 { x + 1 }" },
+            { "role": "tool", "content": "z".repeat(400) },
+            { "role": "user", "content": "Apply fix to target_fn" }
+        ]
+    });
+    let cliff_saved = agd_gateway::api_limits_v3::evict_to_context_cliff(
+        &mut cliff_req,
+        200,
+        agd_gateway::openai_proxy::UsageDialect::OpenAi,
+    );
+    assert!(cliff_saved > 100);
+
+    assert_eq!(
+        agd_gateway::api_limits_v3::choose_anthropic_cache_ttl(420.0),
+        Some("1h")
+    );
+    let dedup_hit = agd_gateway::api_limits_v3::detect_redundant_read_call(
+        &json!({
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "function": { "name": "read_file", "arguments": "{\"path\":\"src/foo.rs\"}" } }] },
+                { "role": "tool", "content": "pub fn foo() {}" }
+            ]
+        }),
+        &json!({
+            "choices": [{ "message": { "tool_calls": [{ "id": "r2", "function": { "name": "read_file", "arguments": "{\"path\":\"src/foo.rs\"}" } }] } }]
+        }),
+        agd_gateway::openai_proxy::UsageDialect::OpenAi,
+    );
+    assert!(dedup_hit.is_some());
+
+    let mut gs = TcpStream::connect(gw).await.unwrap();
+    let greq = format!(
+        "GET /v1/zdr/savings/bench-tenant HTTP/1.1\r\nHost: {gw}\r\nAuthorization: Bearer bench-key\r\nConnection: close\r\n\r\n"
+    );
+    gs.write_all(greq.as_bytes()).await.unwrap();
+    gs.flush().await.unwrap();
+    let mut graw = Vec::new();
+    gs.read_to_end(&mut graw).await.unwrap();
+    let gsplit = graw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    assert!(String::from_utf8_lossy(&graw[..gsplit]).starts_with("HTTP/1.1 200 OK"));
+    let body_rec = &graw[gsplit + 4..];
+    let receipt: agd_gateway::api_limits_v3::SavingsReceipt =
+        serde_json::from_slice(body_rec).unwrap();
+    assert!(agd_gateway::api_limits_v3::verify_savings_receipt(&receipt));
+
+    println!("  semantic_spec_check  : PASS (edit verified, opaque counterexample)");
+    println!("  cliff_minimal_evict  : PASS (saved={cliff_saved} B, ground kept)");
+    println!("  anthropic_1h_ttl_arb : PASS (420s gap -> ttl=1h)");
+    println!("  redundant_read_dedup : PASS (suppressed duplicate read_file)");
+    println!("  signed_zdr_receipt   : PASS (Ed25519 verified, saved=${:.6}, retained=0)", receipt.estimated_saved_usd);
     println!("  canary_on_disk       : {canary_on_disk}");
 
     handle.shutdown().await;

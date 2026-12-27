@@ -151,6 +151,9 @@ pub struct ProxyRequestMeta {
     pub stabilize_prefix: bool,
     pub epistemic_guard: bool,
     pub auto_propagate: bool,
+    pub max_context_tokens: Option<usize>,
+    pub avoid_long_context_cliff: bool,
+    pub dedup_calls: bool,
     pub usage_ledger: Option<Arc<ZdrMeterLedger>>,
     pub shared_pool: Option<Arc<agd_aex::SharedPool>>,
 }
@@ -172,6 +175,8 @@ pub struct ZdrMeterSummary {
 pub struct ZdrMeterLedger {
     tenants: Mutex<BTreeMap<String, ZdrMeterSummary>>,
     chars_per_token: Mutex<BTreeMap<String, f64>>,
+    last_request_unix_secs: Mutex<BTreeMap<String, u64>>,
+    gap_ema_secs: Mutex<BTreeMap<String, f64>>,
 }
 
 impl ZdrMeterLedger {
@@ -255,9 +260,33 @@ impl ZdrMeterLedger {
         (cache_hit.clamp(0.0, 1.0), out_to_in.clamp(0.0, 4.0))
     }
 
+    /// Observe a content-free request timestamp and return the tenant's EMA inter-turn gap in seconds.
+    pub fn observe_arrival_and_gap_ema(&self, tenant_id: &str, now_secs: u64) -> f64 {
+        let mut last = self
+            .last_request_unix_secs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ema = self.gap_ema_secs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = last.insert(tenant_id.to_string(), now_secs) {
+            let delta = now_secs.saturating_sub(prev) as f64;
+            let entry = ema.entry(tenant_id.to_string()).or_insert(delta);
+            *entry = *entry * 0.7 + delta * 0.3;
+            *entry
+        } else {
+            ema.get(tenant_id).copied().unwrap_or(0.0)
+        }
+    }
+
     pub fn purge_tenant(&self, tenant_id: &str) {
         let mut map = self.tenants.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(tenant_id);
+        let mut last = self
+            .last_request_unix_secs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        last.remove(tenant_id);
+        let mut ema = self.gap_ema_secs.lock().unwrap_or_else(|e| e.into_inner());
+        ema.remove(tenant_id);
     }
 }
 
@@ -2424,7 +2453,16 @@ pub async fn handle_chat_completion(
     if meta.epistemic_guard {
         crate::api_limits_v2::inject_contract_conflict_warning(&mut req_json, UsageDialect::OpenAi);
     }
-    let tokens_saved = ((msg_chars_saved.saturating_add(tool_chars_saved)) / 4) as u64;
+    let cliff_saved = if let Some(limit) = meta
+        .max_context_tokens
+        .or_else(|| meta.avoid_long_context_cliff.then_some(190_000))
+    {
+        crate::api_limits_v3::evict_to_context_cliff(&mut req_json, limit, UsageDialect::OpenAi)
+    } else {
+        0
+    };
+    let tokens_saved =
+        ((msg_chars_saved.saturating_add(tool_chars_saved).saturating_add(cliff_saved)) / 4) as u64;
 
     // 2. Explicit transparent auto-tiering (never downgrades a user-pinned model name).
     let decision = crate::jepa_router::route_request(&req_json);
@@ -2718,6 +2756,35 @@ pub async fn handle_chat_completion(
         pt = p0;
         cached_pt = c0;
         ct_tok = o0;
+        if meta.dedup_calls
+            && let Some((dup_path, dup_turn)) = crate::api_limits_v3::detect_redundant_read_call(
+                &req_json,
+                &parsed,
+                UsageDialect::OpenAi,
+            )
+        {
+            let mut retry_req = req_json.clone();
+            crate::api_limits_v3::append_redundant_read_reminder(
+                &mut retry_req,
+                &dup_path,
+                dup_turn,
+                UsageDialect::OpenAi,
+            );
+            if let Ok((st_r, ct_r, body_r)) =
+                post_upstream_json(endpoint_url, active_api_key, &retry_req).await
+                && (200..300).contains(&st_r)
+                && let Ok(parsed_r) = serde_json::from_slice::<Value>(&body_r)
+            {
+                status = st_r;
+                ct = ct_r;
+                body = body_r;
+                parsed = parsed_r;
+                let (pr, cr, or) = extract_usage_counts(&parsed);
+                pt = pt.saturating_add(pr);
+                cached_pt = cached_pt.saturating_add(cr);
+                ct_tok = ct_tok.saturating_add(or);
+            }
+        }
         let mut tc_repaired = 0usize;
         if meta.compact_out {
             tc_repaired += crate::api_limits::rehydrate_compact_edit_tool_calls(
@@ -2798,21 +2865,41 @@ pub async fn handle_chat_completion(
             .iter()
             .map(|(h, s)| (*h, s.as_str()))
             .collect();
+        let sem_check = if tier_route == "fast"
+            && cfg.enable_speculative_cascade
+            && selected_model != cfg.default_model
+        {
+            Some(crate::api_limits_v3::verify_semantic_draft(
+                &req_json,
+                &parsed,
+                UsageDialect::OpenAi,
+            ))
+        } else {
+            None
+        };
         let fast_syntax_failed = tier_route == "fast"
             && cfg.enable_speculative_cascade
             && selected_model != cfg.default_model
-            && (if has_tool_calls {
-                !tc_valid
-            } else {
-                finish_reason == "length"
-                    || !aessence::code_epistemology::verify_completion_against_context(
-                        assistant_text,
-                        &prior_snippet_refs,
-                    )
-                    .ok
-            });
+            && (sem_check.as_ref().is_some_and(|c| !c.ok)
+                || (if has_tool_calls {
+                    !tc_valid
+                } else {
+                    finish_reason == "length"
+                        || !aessence::code_epistemology::verify_completion_against_context(
+                            assistant_text,
+                            &prior_snippet_refs,
+                        )
+                        .ok
+                }));
 
         if fast_syntax_failed {
+            if let Some(ce) = sem_check.and_then(|c| c.counterexample) {
+                crate::api_limits_v3::append_counterexample_hint(
+                    &mut req_json,
+                    &ce,
+                    UsageDialect::OpenAi,
+                );
+            }
             req_json["model"] = Value::String(cfg.default_model.clone());
             if cfg.inject_prompt_cache_key {
                 let escalated_key = compute_prompt_cache_key(&meta.tenant_id, &req_json);
@@ -2821,7 +2908,7 @@ pub async fn handle_chat_completion(
                 }
             }
             let (st2, ct2, body2) =
-                post_upstream_json(endpoint_url, cfg.api_key.as_ref(), &req_json).await?;
+                post_upstream_json(endpoint_url, active_api_key, &req_json).await?;
             status = st2;
             ct = ct2;
             body = body2;

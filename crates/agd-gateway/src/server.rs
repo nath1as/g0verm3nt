@@ -77,6 +77,7 @@ pub struct GatewayState {
     pub jobs: RwLock<BTreeMap<String, JobRecord>>,
     pub billing: BillingLedger,
     pub zdr_meter: Arc<crate::openai_proxy::ZdrMeterLedger>,
+    pub receipt_keypair_pkcs8: zeroize::Zeroizing<Vec<u8>>,
     pub webhook_deduper: WebhookDeduper,
     pub github_webhook_secret: Option<Vec<u8>>,
     pub shared_pool: Option<Arc<agd_aex::SharedPool>>,
@@ -97,12 +98,15 @@ impl GatewayState {
             .as_deref()
             .and_then(|dir| agd_aex::SharedPool::open_local(dir).ok())
             .map(Arc::new);
+        let (receipt_pkcs8, _) = crate::auth::generate_ed25519_keypair_pkcs8()
+            .expect("failed to generate Ed25519 receipt keypair");
         Self {
             verifier,
             registry: TenantRegistry::new(&config.data_dir, config.default_quota),
             jobs: RwLock::new(BTreeMap::new()),
             billing: BillingLedger::new(),
             zdr_meter: Arc::new(crate::openai_proxy::ZdrMeterLedger::new()),
+            receipt_keypair_pkcs8: zeroize::Zeroizing::new(receipt_pkcs8),
             webhook_deduper: WebhookDeduper::new(),
             github_webhook_secret: config.github_webhook_secret.clone(),
             shared_pool,
@@ -839,6 +843,27 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
     }
 
     if req.method == "GET"
+        && let Some(tenant_id) = req.path.strip_prefix("/v1/zdr/savings/")
+    {
+        if tenant_id.contains('/') || validate_tenant_id(tenant_id).is_err() {
+            return write_error(&mut stream, 400, "invalid tenant id").await;
+        }
+        if auth.tenant_id != tenant_id {
+            return write_error(&mut stream, 403, "cross-tenant savings access denied").await;
+        }
+        let summary = state.zdr_meter.summarize(tenant_id);
+        return match crate::api_limits_v3::sign_savings_receipt(
+            tenant_id,
+            &summary,
+            now_unix_secs(),
+            &state.receipt_keypair_pkcs8,
+        ) {
+            Ok(receipt) => write_json_response(&mut stream, 200, &receipt).await,
+            Err(err) => write_error(&mut stream, 500, err).await,
+        };
+    }
+
+    if req.method == "GET"
         && let Some(tenant_id) = req.path.strip_prefix("/v1/billing/")
     {
         if tenant_id.contains('/') || validate_tenant_id(tenant_id).is_err() {
@@ -932,6 +957,18 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             .headers
             .get("x-agd-auto-propagate")
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+        let max_context_tokens = req
+            .headers
+            .get("x-agd-max-context-tokens")
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        let avoid_long_context_cliff = req
+            .headers
+            .get("x-agd-avoid-long-context-cliff")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+        let dedup_calls = req
+            .headers
+            .get("x-agd-dedup-calls")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
         let meta = crate::openai_proxy::ProxyRequestMeta {
             tenant_id: auth.tenant_id.clone(),
             auto_routing,
@@ -940,6 +977,9 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             stabilize_prefix,
             epistemic_guard,
             auto_propagate,
+            max_context_tokens,
+            avoid_long_context_cliff,
+            dedup_calls,
             usage_ledger: Some(Arc::clone(&state.zdr_meter)),
             shared_pool: state.shared_pool.clone(),
         };
@@ -963,6 +1003,14 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                 );
                 let saved_str = resp.tokens_saved.to_string();
                 let zero_str = if resp.zero_token_hit { "true" } else { "false" };
+                let cost_saved_str = format!(
+                    "{:.6}",
+                    crate::api_limits_v3::estimate_request_saved_usd(
+                        resp.tokens_saved,
+                        resp.cached_prompt_tokens,
+                        resp.zero_token_hit,
+                    )
+                );
                 let cache_pct_str = if resp.prompt_tokens > 0 {
                     format!(
                         "{:.0}",
@@ -979,6 +1027,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                     ("X-Agd-Route", resp.route.as_str()),
                     ("X-Agd-Model", resp.selected_model.as_str()),
                     ("X-Agd-Tokens-Saved", saved_str.as_str()),
+                    ("X-Agd-Cost-Saved-Usd", cost_saved_str.as_str()),
                     ("X-Agd-Zero-Token-Hit", zero_str),
                 ];
                 if !cache_pct_str.is_empty() {
@@ -1053,6 +1102,18 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             .headers
             .get("x-agd-auto-propagate")
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+        let max_context_tokens = req
+            .headers
+            .get("x-agd-max-context-tokens")
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        let avoid_long_context_cliff = req
+            .headers
+            .get("x-agd-avoid-long-context-cliff")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+        let dedup_calls = req
+            .headers
+            .get("x-agd-dedup-calls")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
         let meta = crate::openai_proxy::ProxyRequestMeta {
             tenant_id: auth.tenant_id.clone(),
             auto_routing,
@@ -1061,6 +1122,9 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             stabilize_prefix,
             epistemic_guard,
             auto_propagate,
+            max_context_tokens,
+            avoid_long_context_cliff,
+            dedup_calls,
             usage_ledger: Some(Arc::clone(&state.zdr_meter)),
             shared_pool: state.shared_pool.clone(),
         };
@@ -1094,6 +1158,14 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                 );
                 let saved_str = resp.tokens_saved.to_string();
                 let zero_str = if resp.zero_token_hit { "true" } else { "false" };
+                let cost_saved_str = format!(
+                    "{:.6}",
+                    crate::api_limits_v3::estimate_request_saved_usd(
+                        resp.tokens_saved,
+                        resp.cached_prompt_tokens,
+                        resp.zero_token_hit,
+                    )
+                );
                 let cache_pct_str = if resp.prompt_tokens > 0 {
                     format!(
                         "{:.0}",
@@ -1110,6 +1182,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                     ("X-Agd-Route", resp.route.as_str()),
                     ("X-Agd-Model", resp.selected_model.as_str()),
                     ("X-Agd-Tokens-Saved", saved_str.as_str()),
+                    ("X-Agd-Cost-Saved-Usd", cost_saved_str.as_str()),
                     ("X-Agd-Zero-Token-Hit", zero_str),
                 ];
                 if !cache_pct_str.is_empty() {
@@ -3609,6 +3682,69 @@ mod tests {
         assert!(hdr_str.starts_with("http/1.1 200 ok"), "{hdr_str}");
         assert!(hdr_str.contains("x-agd-zero-token-hit: true"), "{hdr_str}");
         assert!(body_str.contains("seen = set()"), "{body_str}");
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn zdr_savings_receipt_endpoint_signs_verifies_and_emits_cost_header() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-rec", "tenant-rec");
+        let cfg = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(cfg, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        // Trigger one 0-token Turn-0 hit so meter has non-zero savings.
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "auto",
+            "messages": [{ "role": "user", "content": "assert dedup([1, 2, 1]) == [1, 2]\nassert dedup([3, 3]) == [3]\n" }]
+        }))
+        .unwrap();
+        let (st, hdrs, _) = http_call_raw(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some("Bearer key-rec"),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert!(hdrs.contains_key("x-agd-cost-saved-usd"));
+
+        // Fetch signed receipt for own tenant.
+        let (st_r, _, body_r) = http_call_raw(
+            addr,
+            "GET",
+            "/v1/zdr/savings/tenant-rec",
+            Some("Bearer key-rec"),
+            None,
+        )
+        .await;
+        assert_eq!(st_r, 200);
+        let receipt: crate::api_limits_v3::SavingsReceipt =
+            serde_json::from_slice(&body_r).unwrap();
+        assert!(crate::api_limits_v3::verify_savings_receipt(&receipt));
+        assert!(receipt.zdr_enforced);
+        assert_eq!(receipt.bytes_retained, 0);
+        assert!(receipt.zero_token_hits >= 1);
+
+        // Cross-tenant receipt access must be forbidden.
+        let (st_x, _, _) = http_call_raw(
+            addr,
+            "GET",
+            "/v1/zdr/savings/other-tenant",
+            Some("Bearer key-rec"),
+            None,
+        )
+        .await;
+        assert_eq!(st_x, 403);
 
         handle.shutdown().await;
     }

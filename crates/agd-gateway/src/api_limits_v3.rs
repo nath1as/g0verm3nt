@@ -1,0 +1,845 @@
+//! v3 physical-limit API primitives (strictly volatile RAM, `#![forbid(unsafe_code)]`):
+//! 1. Verifier-guided semantic speculative decoding (`verify_semantic_draft` + opaque counterexample)
+//! 2. Cliff-aware minimal-grounds eviction (`evict_to_context_cliff` via `select_minimal_ground_turns`)
+//! 3. Dynamic Anthropic 5-minute vs 1-hour cache TTL arbitrage (`choose_anthropic_cache_ttl`)
+//! 4. Proxy-side redundant-read suppression (`detect_redundant_read_call` + transient reminder)
+//! 5. Signed zero-data Ed25519 savings receipts (`SavingsReceipt`, `sign_savings_receipt`, `verify_savings_receipt`)
+
+use std::collections::BTreeSet;
+
+use aessence::code_epistemology::{
+    ContractStatus, check_belnap_contracts, select_minimal_ground_turns,
+    verify_completion_against_context, verify_completion_syntax,
+};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::openai_proxy::{UsageDialect, ZdrMeterSummary};
+use crate::proxy_accel::find_all_file_contents_in_history_with_last;
+
+/// Reference rates (USD per 1M tokens) for conservative ZDR savings receipts.
+const REF_UNCACHED_USD_PER_MTOK: f64 = 3.00;
+const REF_CACHED_USD_PER_MTOK: f64 = 0.30;
+const REF_OUTPUT_USD_PER_MTOK: f64 = 15.00;
+
+/// Result of verifying a fast-tier draft before accepting it at 0 frontier tokens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SemanticDraftCheck {
+    pub ok: bool,
+    pub counterexample: Option<String>,
+}
+
+fn is_read_tool(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "read_file" | "read" | "view_file" | "get_file" | "open_file"
+    )
+}
+
+fn is_mutating_or_exec_tool(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "edit_file"
+            | "write_file"
+            | "apply_patch"
+            | "str_replace_editor"
+            | "edit"
+            | "write"
+            | "replace_in_file"
+            | "bash"
+            | "shell"
+            | "run_command"
+    )
+}
+
+fn extract_edit_triple(args: &serde_json::Map<String, Value>) -> Option<(String, String, String)> {
+    let path = ["path", "file_path", "filename"]
+        .into_iter()
+        .find_map(|k| args.get(k).and_then(Value::as_str))?
+        .to_string();
+    let old_s = ["old_string", "old_str", "old_text", "target"]
+        .into_iter()
+        .find_map(|k| args.get(k).and_then(Value::as_str))?
+        .to_string();
+    let new_s = ["new_string", "new_str", "new_text", "replacement"]
+        .into_iter()
+        .find_map(|k| args.get(k).and_then(Value::as_str))?
+        .to_string();
+    Some((path, old_s, new_s))
+}
+
+fn check_single_edit_draft(
+    req_json: &Value,
+    dialect: UsageDialect,
+    path: &str,
+    old_s: &str,
+    new_s: &str,
+) -> Option<String> {
+    let copies = find_all_file_contents_in_history_with_last(req_json, dialect, path, true);
+    let file_text = copies.first()?;
+    if !old_s.is_empty() && !file_text.contains(old_s) {
+        return Some(format!(
+            "draft check failed: target snippet not found in latest copy of {path}"
+        ));
+    }
+    let patched = if old_s.is_empty() {
+        new_s.to_string()
+    } else {
+        file_text.replacen(old_s, new_s, 1)
+    };
+    let lang = path.rsplit('.').next().unwrap_or("txt");
+    if matches!(
+        lang,
+        "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "go" | "java" | "c" | "h" | "cpp"
+    ) {
+        let syn = verify_completion_syntax(&format!("```{lang}\n{patched}\n```"));
+        if !syn.ok {
+            return Some(format!(
+                "draft check failed: syntax issue introduced in {path}"
+            ));
+        }
+        let before_conflicts = check_belnap_contracts(&[(path, file_text.as_str())])
+            .findings
+            .iter()
+            .filter(|f| f.status == ContractStatus::Contradiction)
+            .count();
+        let after_report = check_belnap_contracts(&[(path, patched.as_str())]);
+        let after_contradictions: Vec<_> = after_report
+            .findings
+            .iter()
+            .filter(|f| f.status == ContractStatus::Contradiction)
+            .collect();
+        if after_contradictions.len() > before_conflicts {
+            let sym = after_contradictions[0].symbol.as_str();
+            return Some(format!(
+                "draft check failed: conflicting definition introduced on `{sym}` in {path}"
+            ));
+        }
+    }
+    None
+}
+
+/// 1. Verifier-guided semantic speculative decoding gate.
+///
+/// Validates fast-tier edit tool calls (existence of `old_string`, post-patch syntax, and no new
+/// duplicate/conflicting symbol definitions) or plain text completions. On failure, returns an
+/// opaque 1-line counterexample suitable for forwarding to the standard model.
+pub fn verify_semantic_draft(
+    req_json: &Value,
+    resp_json: &Value,
+    dialect: UsageDialect,
+) -> SemanticDraftCheck {
+    let mut saw_tool = false;
+    match dialect {
+        UsageDialect::OpenAi => {
+            if let Some(tcs) = resp_json
+                .pointer("/choices/0/message/tool_calls")
+                .and_then(Value::as_array)
+                && !tcs.is_empty()
+            {
+                saw_tool = true;
+                for tc in tcs {
+                    if let Some(raw_args) = tc.pointer("/function/arguments").and_then(Value::as_str)
+                        && let Ok(parsed) = serde_json::from_str::<Value>(raw_args)
+                        && let Some(obj) = parsed.as_object()
+                        && let Some((path, old_s, new_s)) = extract_edit_triple(obj)
+                        && let Some(ce) =
+                            check_single_edit_draft(req_json, dialect, &path, &old_s, &new_s)
+                    {
+                        return SemanticDraftCheck {
+                            ok: false,
+                            counterexample: Some(ce),
+                        };
+                    }
+                }
+            }
+            if !saw_tool {
+                let txt = resp_json
+                    .pointer("/choices/0/message/content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !txt.is_empty() && !verify_completion_against_context(txt, &[]).ok {
+                    return SemanticDraftCheck {
+                        ok: false,
+                        counterexample: Some(
+                            "draft check failed: incomplete or syntactically invalid code block"
+                                .to_string(),
+                        ),
+                    };
+                }
+            }
+        }
+        UsageDialect::Anthropic => {
+            if let Some(blocks) = resp_json.get("content").and_then(Value::as_array) {
+                for b in blocks {
+                    if b.get("type").and_then(Value::as_str) == Some("tool_use") {
+                        saw_tool = true;
+                        if let Some(obj) = b.get("input").and_then(Value::as_object)
+                            && let Some((path, old_s, new_s)) = extract_edit_triple(obj)
+                            && let Some(ce) =
+                                check_single_edit_draft(req_json, dialect, &path, &old_s, &new_s)
+                        {
+                            return SemanticDraftCheck {
+                                ok: false,
+                                counterexample: Some(ce),
+                            };
+                        }
+                    }
+                }
+                if !saw_tool {
+                    let txt = blocks
+                        .iter()
+                        .find(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                        .and_then(|b| b.get("text").and_then(Value::as_str))
+                        .unwrap_or("");
+                    if !txt.is_empty() && !verify_completion_against_context(txt, &[]).ok {
+                        return SemanticDraftCheck {
+                            ok: false,
+                            counterexample: Some(
+                                "draft check failed: incomplete or syntactically invalid code block"
+                                    .to_string(),
+                            ),
+                        };
+                    }
+                }
+            }
+        }
+        UsageDialect::OpenAiResponses => {
+            if let Some(items) = resp_json.get("output").and_then(Value::as_array) {
+                for it in items {
+                    if it.get("type").and_then(Value::as_str) == Some("function_call") {
+                        saw_tool = true;
+                        if let Some(raw_args) = it.get("arguments").and_then(Value::as_str)
+                            && let Ok(parsed) = serde_json::from_str::<Value>(raw_args)
+                            && let Some(obj) = parsed.as_object()
+                            && let Some((path, old_s, new_s)) = extract_edit_triple(obj)
+                            && let Some(ce) =
+                                check_single_edit_draft(req_json, dialect, &path, &old_s, &new_s)
+                        {
+                            return SemanticDraftCheck {
+                                ok: false,
+                                counterexample: Some(ce),
+                            };
+                        }
+                    }
+                }
+                if !saw_tool {
+                    let txt = items
+                        .iter()
+                        .find(|i| i.get("type").and_then(Value::as_str) == Some("message"))
+                        .and_then(|m| m.get("content").and_then(Value::as_array))
+                        .and_then(|c| c.first())
+                        .and_then(|b| b.get("text").and_then(Value::as_str))
+                        .unwrap_or("");
+                    if !txt.is_empty() && !verify_completion_against_context(txt, &[]).ok {
+                        return SemanticDraftCheck {
+                            ok: false,
+                            counterexample: Some(
+                                "draft check failed: incomplete or syntactically invalid code block"
+                                    .to_string(),
+                            ),
+                        };
+                    }
+                }
+            }
+        }
+    }
+    SemanticDraftCheck {
+        ok: true,
+        counterexample: None,
+    }
+}
+
+/// Append a 1-line opaque counterexample hint before escalating a rejected fast draft.
+pub fn append_counterexample_hint(
+    req_json: &mut Value,
+    counterexample: &str,
+    dialect: UsageDialect,
+) {
+    let hint = format!("\n[{counterexample}; produce a corrected response.]");
+    match dialect {
+        UsageDialect::OpenAi => {
+            if let Some(Value::Array(msgs)) = req_json.get_mut("messages") {
+                msgs.push(json!({ "role": "user", "content": hint.trim_start() }));
+            }
+        }
+        UsageDialect::Anthropic => {
+            if let Some(Value::Array(msgs)) = req_json.get_mut("messages") {
+                msgs.push(json!({ "role": "user", "content": hint.trim_start() }));
+            }
+        }
+        UsageDialect::OpenAiResponses => {
+            if let Some(Value::Array(items)) = req_json.get_mut("input") {
+                items.push(json!({ "role": "user", "content": hint.trim_start() }));
+            }
+        }
+    }
+}
+
+fn item_text_for_eviction(item: &Value) -> String {
+    if let Some(s) = item.get("content").and_then(Value::as_str) {
+        return s.to_string();
+    }
+    if let Some(s) = item.get("output").and_then(Value::as_str) {
+        return s.to_string();
+    }
+    if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+        let mut out = String::new();
+        for b in blocks {
+            if let Some(t) = b.get("text").and_then(Value::as_str) {
+                out.push_str(t);
+                out.push('\n');
+            }
+            if let Some(c) = b.get("content").and_then(Value::as_str) {
+                out.push_str(c);
+                out.push('\n');
+            }
+        }
+        return out;
+    }
+    String::new()
+}
+
+/// 2. Cliff-aware minimal-grounds eviction.
+///
+/// Leaves requests untouched (`0` prefix breaks) until estimated prompt tokens exceed 90% of
+/// `max_context_tokens`. Once over the threshold, replaces non-ground older turns with compact
+/// `"[evicted turn #k]"` tombstones while retaining all minimal ground turns selected by
+/// `aessence::code_epistemology::select_minimal_ground_turns`.
+/// Returns characters saved.
+pub fn evict_to_context_cliff(
+    req_json: &mut Value,
+    max_context_tokens: usize,
+    dialect: UsageDialect,
+) -> usize {
+    if max_context_tokens == 0 {
+        return 0;
+    }
+    let threshold_chars = ((max_context_tokens.saturating_mul(9)) / 10).saturating_mul(4);
+    let items_key = if dialect == UsageDialect::OpenAiResponses {
+        "input"
+    } else {
+        "messages"
+    };
+    let Some(items) = req_json.get(items_key).and_then(Value::as_array) else {
+        return 0;
+    };
+    if items.len() <= 4 {
+        return 0;
+    }
+
+    let texts: Vec<(String, String)> = items
+        .iter()
+        .map(|m| {
+            let role = m
+                .get("role")
+                .or_else(|| m.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("user")
+                .to_string();
+            (role, item_text_for_eviction(m))
+        })
+        .collect();
+    let total_chars: usize = texts.iter().map(|(_, t)| t.len()).sum();
+    if total_chars <= threshold_chars {
+        return 0;
+    }
+
+    let query = texts
+        .iter()
+        .rev()
+        .find(|(r, t)| r == "user" && !t.is_empty())
+        .map(|(_, t)| t.clone())
+        .unwrap_or_default();
+    let avg_turn_chars = (total_chars / texts.len()).max(1);
+    let max_turns = (threshold_chars / avg_turn_chars).clamp(4, texts.len().saturating_sub(1));
+
+    let turn_refs: Vec<(&str, &str)> = texts
+        .iter()
+        .map(|(r, t)| (r.as_str(), t.as_str()))
+        .collect();
+    let kept: BTreeSet<usize> = select_minimal_ground_turns(&turn_refs, &query, max_turns)
+        .into_iter()
+        .collect();
+
+    let Some(items_mut) = req_json.get_mut(items_key).and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let last_idx = items_mut.len() - 1;
+    let mut saved = 0usize;
+    for (idx, item) in items_mut.iter_mut().enumerate() {
+        if idx == 0 || idx >= last_idx.saturating_sub(1) || kept.contains(&idx) {
+            continue;
+        }
+        let role = item.get("role").and_then(Value::as_str).unwrap_or("");
+        if matches!(role, "system" | "developer") {
+            continue;
+        }
+        let tombstone = format!("[evicted turn #{idx}]");
+        if let Some(Value::String(s)) = item.get_mut("content") {
+            if s.len() > tombstone.len() + 16 {
+                saved = saved.saturating_add(s.len() - tombstone.len());
+                *s = tombstone;
+            }
+        } else if let Some(Value::String(s)) = item.get_mut("output") {
+            if s.len() > tombstone.len() + 16 {
+                saved = saved.saturating_add(s.len() - tombstone.len());
+                *s = tombstone;
+            }
+        } else if let Some(Value::Array(blocks)) = item.get_mut("content") {
+            for b in blocks.iter_mut() {
+                if b.get("type").and_then(Value::as_str) == Some("tool_result")
+                    && let Some(Value::String(s)) = b.get_mut("content")
+                    && s.len() > tombstone.len() + 16
+                {
+                    saved = saved.saturating_add(s.len() - tombstone.len());
+                    *s = tombstone.clone();
+                }
+            }
+        }
+    }
+    saved
+}
+
+/// 3. Dynamic Anthropic 5-minute vs 1-hour cache TTL arbitrage.
+///
+/// Uses only the tenant's numeric inter-turn arrival EMA (`gap_ema_secs`):
+/// - `< 240s` (fast autonomous loop): default 5-minute ephemeral cache (`None`).
+/// - `240s..3000s` (human-paced coding pauses): upgrade to `"1h"` cache TTL.
+/// - `>= 3000s` (cold session): default 5-minute ephemeral cache (`None`).
+pub fn choose_anthropic_cache_ttl(gap_ema_secs: f64) -> Option<&'static str> {
+    if gap_ema_secs.is_finite() && (240.0..3000.0).contains(&gap_ema_secs) {
+        Some("1h")
+    } else {
+        None
+    }
+}
+
+fn extract_read_path_from_item(item: &Value) -> Option<String> {
+    // OpenAI Chat
+    if let Some(tcs) = item.get("tool_calls").and_then(Value::as_array) {
+        for tc in tcs {
+            let name = tc.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
+            if is_read_tool(name)
+                && let Some(args) = tc.pointer("/function/arguments").and_then(Value::as_str)
+                && let Ok(v) = serde_json::from_str::<Value>(args)
+                && let Some(p) = ["path", "file_path", "filename"]
+                    .into_iter()
+                    .find_map(|k| v.get(k).and_then(Value::as_str))
+            {
+                return Some(p.to_string());
+            }
+        }
+    }
+    // Anthropic
+    if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+        for b in blocks {
+            if b.get("type").and_then(Value::as_str) == Some("tool_use")
+                && is_read_tool(b.get("name").and_then(Value::as_str).unwrap_or(""))
+                && let Some(p) = ["path", "file_path", "filename"]
+                    .into_iter()
+                    .find_map(|k| b.pointer(&format!("/input/{k}")).and_then(Value::as_str))
+            {
+                return Some(p.to_string());
+            }
+        }
+    }
+    // Responses
+    if item.get("type").and_then(Value::as_str) == Some("function_call")
+        && is_read_tool(item.get("name").and_then(Value::as_str).unwrap_or(""))
+        && let Some(args) = item.get("arguments").and_then(Value::as_str)
+        && let Ok(v) = serde_json::from_str::<Value>(args)
+        && let Some(p) = ["path", "file_path", "filename"]
+            .into_iter()
+            .find_map(|k| v.get(k).and_then(Value::as_str))
+    {
+        return Some(p.to_string());
+    }
+    None
+}
+
+fn item_has_mutating_call(item: &Value) -> bool {
+    if let Some(tcs) = item.get("tool_calls").and_then(Value::as_array)
+        && tcs.iter().any(|tc| {
+            is_mutating_or_exec_tool(tc.pointer("/function/name").and_then(Value::as_str).unwrap_or(""))
+        })
+    {
+        return true;
+    }
+    if let Some(blocks) = item.get("content").and_then(Value::as_array)
+        && blocks.iter().any(|b| {
+            b.get("type").and_then(Value::as_str) == Some("tool_use")
+                && is_mutating_or_exec_tool(b.get("name").and_then(Value::as_str).unwrap_or(""))
+        })
+    {
+        return true;
+    }
+    item.get("type").and_then(Value::as_str) == Some("function_call")
+        && is_mutating_or_exec_tool(item.get("name").and_then(Value::as_str).unwrap_or(""))
+}
+
+/// 4. Proxy-side redundant-read suppression.
+///
+/// Detects when the model emits a single read-only tool call for a path that is already present
+/// in history with no intervening edit/write/exec tool call since that read.
+/// Returns `Some((path, read_turn_index))`.
+pub fn detect_redundant_read_call(
+    req_json: &Value,
+    resp_json: &Value,
+    dialect: UsageDialect,
+) -> Option<(String, usize)> {
+    let target_path = match dialect {
+        UsageDialect::OpenAi => {
+            let tcs = resp_json
+                .pointer("/choices/0/message/tool_calls")
+                .and_then(Value::as_array)?;
+            if tcs.len() != 1 {
+                return None;
+            }
+            let name = tcs[0].pointer("/function/name").and_then(Value::as_str)?;
+            if !is_read_tool(name) {
+                return None;
+            }
+            let args: Value = serde_json::from_str(
+                tcs[0].pointer("/function/arguments").and_then(Value::as_str)?,
+            )
+            .ok()?;
+            ["path", "file_path", "filename"]
+                .into_iter()
+                .find_map(|k| args.get(k).and_then(Value::as_str))?
+                .to_string()
+        }
+        UsageDialect::Anthropic => {
+            let blocks = resp_json.get("content").and_then(Value::as_array)?;
+            let tus: Vec<&Value> = blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+                .collect();
+            if tus.len() != 1 {
+                return None;
+            }
+            if !is_read_tool(tus[0].get("name").and_then(Value::as_str)?) {
+                return None;
+            }
+            let inp = tus[0].get("input")?;
+            ["path", "file_path", "filename"]
+                .into_iter()
+                .find_map(|k| inp.get(k).and_then(Value::as_str))?
+                .to_string()
+        }
+        UsageDialect::OpenAiResponses => {
+            let items = resp_json.get("output").and_then(Value::as_array)?;
+            let fcs: Vec<&Value> = items
+                .iter()
+                .filter(|i| i.get("type").and_then(Value::as_str) == Some("function_call"))
+                .collect();
+            if fcs.len() != 1 {
+                return None;
+            }
+            if !is_read_tool(fcs[0].get("name").and_then(Value::as_str)?) {
+                return None;
+            }
+            let args: Value =
+                serde_json::from_str(fcs[0].get("arguments").and_then(Value::as_str)?).ok()?;
+            ["path", "file_path", "filename"]
+                .into_iter()
+                .find_map(|k| args.get(k).and_then(Value::as_str))?
+                .to_string()
+        }
+    };
+
+    let items = match dialect {
+        UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array)?,
+        _ => req_json.get("messages").and_then(Value::as_array)?,
+    };
+    let target_norm = target_path.strip_prefix("./").unwrap_or(&target_path);
+
+    let mut last_read_idx: Option<usize> = None;
+    let mut last_mut_idx: Option<usize> = None;
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(p) = extract_read_path_from_item(item)
+            && p.strip_prefix("./").unwrap_or(&p) == target_norm
+        {
+            last_read_idx = Some(idx);
+        }
+        if item_has_mutating_call(item) {
+            last_mut_idx = Some(idx);
+        }
+    }
+
+    let read_idx = last_read_idx?;
+    if last_mut_idx.is_some_and(|m| m > read_idx) {
+        return None;
+    }
+    Some((target_path, read_idx))
+}
+
+/// Append a 1-line transient reminder when suppressing a redundant read-only tool call.
+pub fn append_redundant_read_reminder(
+    req_json: &mut Value,
+    path: &str,
+    turn_idx: usize,
+    dialect: UsageDialect,
+) {
+    let note = format!(
+        "{path} is already verbatim in turn #{turn_idx} and unmodified since; emit the next edit or check directly."
+    );
+    match dialect {
+        UsageDialect::OpenAiResponses => {
+            if let Some(Value::Array(items)) = req_json.get_mut("input") {
+                items.push(json!({ "role": "user", "content": note }));
+            }
+        }
+        _ => {
+            if let Some(Value::Array(msgs)) = req_json.get_mut("messages") {
+                msgs.push(json!({ "role": "user", "content": note }));
+            }
+        }
+    }
+}
+
+/// Estimate conservative USD saved for a single request from numeric counters only.
+pub fn estimate_request_saved_usd(
+    tokens_saved: u64,
+    cached_prompt_tokens: u64,
+    zero_token_hit: bool,
+) -> f64 {
+    let compacted_usd = (tokens_saved as f64 / 1_000_000.0) * REF_UNCACHED_USD_PER_MTOK;
+    let cache_usd = (cached_prompt_tokens as f64 / 1_000_000.0)
+        * (REF_UNCACHED_USD_PER_MTOK - REF_CACHED_USD_PER_MTOK);
+    let zero_bonus = if zero_token_hit {
+        (64.0 / 1_000_000.0) * REF_OUTPUT_USD_PER_MTOK
+    } else {
+        0.0
+    };
+    compacted_usd + cache_usd + zero_bonus
+}
+
+/// 5. Signed zero-data ROI savings receipt containing strictly numeric counters and zero content.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavingsReceipt {
+    pub tenant_id: String,
+    pub issued_at_unix: u64,
+    pub requests_total: u64,
+    pub zero_token_hits: u64,
+    pub prompt_tokens: u64,
+    pub cached_prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub estimated_tokens_saved: u64,
+    pub estimated_direct_usd: f64,
+    pub estimated_actual_usd: f64,
+    pub estimated_saved_usd: f64,
+    pub savings_pct: f64,
+    pub zdr_enforced: bool,
+    pub bytes_retained: u64,
+    pub public_key_b64: String,
+    pub signature_b64: String,
+}
+
+fn canonical_receipt_payload(r: &SavingsReceipt) -> Vec<u8> {
+    format!(
+        "agd-savings-v1|{}|{}|{}|{}|{}|{}|{}|{}|{:.6}|{:.6}|{:.6}|{:.2}|{}|{}",
+        r.tenant_id,
+        r.issued_at_unix,
+        r.requests_total,
+        r.zero_token_hits,
+        r.prompt_tokens,
+        r.cached_prompt_tokens,
+        r.completion_tokens,
+        r.estimated_tokens_saved,
+        r.estimated_direct_usd,
+        r.estimated_actual_usd,
+        r.estimated_saved_usd,
+        r.savings_pct,
+        r.zdr_enforced,
+        r.bytes_retained
+    )
+    .into_bytes()
+}
+
+/// Sign a strictly content-free [`SavingsReceipt`] using the gateway's Ed25519 PKCS#8 keypair.
+pub fn sign_savings_receipt(
+    tenant_id: &str,
+    summary: &ZdrMeterSummary,
+    now_unix: u64,
+    keypair_pkcs8: &[u8],
+) -> Result<SavingsReceipt, String> {
+    let kp = Ed25519KeyPair::from_pkcs8(keypair_pkcs8)
+        .map_err(|_| "invalid Ed25519 PKCS#8 keypair".to_string())?;
+    let direct_prompt = summary
+        .prompt_tokens
+        .saturating_add(summary.estimated_tokens_saved);
+    let direct_usd = (direct_prompt as f64 / 1_000_000.0) * REF_UNCACHED_USD_PER_MTOK
+        + (summary.completion_tokens as f64 / 1_000_000.0) * REF_OUTPUT_USD_PER_MTOK;
+    let uncached = summary
+        .prompt_tokens
+        .saturating_sub(summary.cached_prompt_tokens);
+    let actual_usd = (uncached as f64 / 1_000_000.0) * REF_UNCACHED_USD_PER_MTOK
+        + (summary.cached_prompt_tokens as f64 / 1_000_000.0) * REF_CACHED_USD_PER_MTOK
+        + (summary.completion_tokens as f64 / 1_000_000.0) * REF_OUTPUT_USD_PER_MTOK;
+    let saved_usd = (direct_usd - actual_usd).max(0.0);
+    let savings_pct = if direct_usd > 0.0 {
+        ((saved_usd / direct_usd) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+
+    let mut receipt = SavingsReceipt {
+        tenant_id: tenant_id.to_string(),
+        issued_at_unix: now_unix,
+        requests_total: summary.requests_total,
+        zero_token_hits: summary.zero_token_hits,
+        prompt_tokens: summary.prompt_tokens,
+        cached_prompt_tokens: summary.cached_prompt_tokens,
+        completion_tokens: summary.completion_tokens,
+        estimated_tokens_saved: summary.estimated_tokens_saved,
+        estimated_direct_usd: direct_usd,
+        estimated_actual_usd: actual_usd,
+        estimated_saved_usd: saved_usd,
+        savings_pct,
+        zdr_enforced: true,
+        bytes_retained: 0,
+        public_key_b64: STANDARD.encode(kp.public_key().as_ref()),
+        signature_b64: String::new(),
+    };
+    let payload = canonical_receipt_payload(&receipt);
+    let sig = kp.sign(&payload);
+    receipt.signature_b64 = STANDARD.encode(sig.as_ref());
+    Ok(receipt)
+}
+
+/// Independently verify a signed [`SavingsReceipt`] against its embedded Ed25519 public key.
+pub fn verify_savings_receipt(receipt: &SavingsReceipt) -> bool {
+    let Ok(pub_bytes) = STANDARD.decode(receipt.public_key_b64.as_bytes()) else {
+        return false;
+    };
+    let Ok(sig_bytes) = STANDARD.decode(receipt.signature_b64.as_bytes()) else {
+        return false;
+    };
+    let payload = canonical_receipt_payload(receipt);
+    UnparsedPublicKey::new(&ED25519, &pub_bytes)
+        .verify(&payload, &sig_bytes)
+        .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::generate_ed25519_keypair_pkcs8;
+
+    #[test]
+    fn semantic_draft_verifier_accepts_clean_and_rejects_broken_edit() {
+        let req = json!({
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "function": { "name": "read_file", "arguments": "{\"path\":\"src/m.rs\"}" } }] },
+                { "role": "tool", "content": "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n" }
+            ]
+        });
+        let good = json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [{
+                        "id": "e1",
+                        "function": {
+                            "name": "edit_file",
+                            "arguments": "{\"path\":\"src/m.rs\",\"old_string\":\"    a - b\",\"new_string\":\"    a + b\"}"
+                        }
+                    }]
+                }
+            }]
+        });
+        assert!(verify_semantic_draft(&req, &good, UsageDialect::OpenAi).ok);
+
+        let bad_missing = json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [{
+                        "id": "e2",
+                        "function": {
+                            "name": "edit_file",
+                            "arguments": "{\"path\":\"src/m.rs\",\"old_string\":\"nonexistent line\",\"new_string\":\"x\"}"
+                        }
+                    }]
+                }
+            }]
+        });
+        let chk = verify_semantic_draft(&req, &bad_missing, UsageDialect::OpenAi);
+        assert!(!chk.ok);
+        let ce = chk.counterexample.unwrap();
+        assert!(!ce.to_ascii_lowercase().contains("belnap"));
+        assert!(!ce.to_ascii_lowercase().contains("aessence"));
+    }
+
+    #[test]
+    fn cliff_eviction_trims_only_when_over_threshold_and_keeps_ground() {
+        let filler = "x".repeat(400);
+        let mut req = json!({
+            "messages": [
+                { "role": "system", "content": "Be concise." },
+                { "role": "user", "content": "Fix target_fn" },
+                { "role": "tool", "content": filler.clone() },
+                { "role": "tool", "content": filler.clone() },
+                { "role": "tool", "content": "pub fn target_fn(x: i32) -> i32 { x + 1 }" },
+                { "role": "tool", "content": filler },
+                { "role": "user", "content": "Apply fix to target_fn" }
+            ]
+        });
+        assert_eq!(evict_to_context_cliff(&mut req, 10_000, UsageDialect::OpenAi), 0);
+        let saved = evict_to_context_cliff(&mut req, 200, UsageDialect::OpenAi);
+        assert!(saved > 100, "expected cliff eviction savings, got {saved}");
+        let joined = req.to_string();
+        assert!(joined.contains("[evicted turn #"));
+        assert!(joined.contains("target_fn"));
+    }
+
+    #[test]
+    fn ttl_arbitrage_and_redundant_read_suppression_work() {
+        assert_eq!(choose_anthropic_cache_ttl(30.0), None);
+        assert_eq!(choose_anthropic_cache_ttl(420.0), Some("1h"));
+        assert_eq!(choose_anthropic_cache_ttl(4_000.0), None);
+
+        let req = json!({
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "function": { "name": "read_file", "arguments": "{\"path\":\"src/foo.rs\"}" } }] },
+                { "role": "tool", "content": "pub fn foo() {}" }
+            ]
+        });
+        let dup_resp = json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [{
+                        "id": "r2",
+                        "function": { "name": "read_file", "arguments": "{\"path\":\"src/foo.rs\"}" }
+                    }]
+                }
+            }]
+        });
+        assert_eq!(
+            detect_redundant_read_call(&req, &dup_resp, UsageDialect::OpenAi),
+            Some(("src/foo.rs".to_string(), 0))
+        );
+    }
+
+    #[test]
+    fn signed_savings_receipt_verifies_and_detects_tampering() {
+        let (pkcs8, _) = generate_ed25519_keypair_pkcs8().unwrap();
+        let summary = ZdrMeterSummary {
+            requests_total: 10,
+            zero_token_hits: 2,
+            truncation_escalations: 0,
+            prompt_tokens: 100_000,
+            cached_prompt_tokens: 80_000,
+            completion_tokens: 5_000,
+            estimated_tokens_saved: 400_000,
+        };
+        let mut r = sign_savings_receipt("tenant-a", &summary, 1_766_835_000, &pkcs8).unwrap();
+        assert!(verify_savings_receipt(&r));
+        assert!(r.savings_pct > 70.0);
+        assert_eq!(r.bytes_retained, 0);
+        r.estimated_saved_usd += 1.0;
+        assert!(!verify_savings_receipt(&r));
+    }
+}

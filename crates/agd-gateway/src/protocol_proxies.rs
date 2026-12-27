@@ -107,15 +107,22 @@ fn mark_message_ephemeral(msg: &mut Value, cc: &Value) -> bool {
     }
 }
 
-/// Automatically inject up to 4 rolling Anthropic `cache_control: { "type": "ephemeral" }`
-/// breakpoints (`tools[-1]`, `system[-1]`, `messages[len - 2]`, and for long sessions
-/// `messages[len - 4]` when `len >= 6 && total_chars >= 16_000`) when the client supplied none.
-pub fn inject_anthropic_cache_breakpoints(req_json: &mut Value) -> usize {
+/// Automatically inject up to 4 rolling Anthropic `cache_control` breakpoints
+/// (`tools[-1]`, `system[-1]`, `messages[len - 2]`, and for long sessions `messages[len - 4]`)
+/// with an optional `ttl` (e.g. `Some("1h")` for human-paced sessions).
+pub fn inject_anthropic_cache_breakpoints_with_ttl(
+    req_json: &mut Value,
+    ttl: Option<&str>,
+) -> usize {
     if value_contains_cache_control(req_json) {
         return 0;
     }
     let mut injected = 0usize;
-    let cc = json!({ "type": "ephemeral" });
+    let cc = if let Some(t) = ttl {
+        json!({ "type": "ephemeral", "ttl": t })
+    } else {
+        json!({ "type": "ephemeral" })
+    };
 
     if let Some(Value::Array(tools)) = req_json.get_mut("tools")
         && let Some(Value::Object(last)) = tools.last_mut()
@@ -162,6 +169,11 @@ pub fn inject_anthropic_cache_breakpoints(req_json: &mut Value) -> usize {
     }
 
     injected
+}
+
+/// Automatically inject up to 4 rolling Anthropic 5-minute ephemeral breakpoints.
+pub fn inject_anthropic_cache_breakpoints(req_json: &mut Value) -> usize {
+    inject_anthropic_cache_breakpoints_with_ttl(req_json, None)
 }
 
 /// Forward-only KV-cache-safe compaction of Anthropic `messages`.
@@ -455,7 +467,16 @@ pub async fn handle_anthropic_messages(
             UsageDialect::Anthropic,
         );
     }
-    let tokens_saved = ((msg_saved.saturating_add(tool_saved)) / 4) as u64;
+    let cliff_saved = if let Some(limit) = meta
+        .max_context_tokens
+        .or_else(|| meta.avoid_long_context_cliff.then_some(190_000))
+    {
+        crate::api_limits_v3::evict_to_context_cliff(&mut req_json, limit, UsageDialect::Anthropic)
+    } else {
+        0
+    };
+    let tokens_saved =
+        ((msg_saved.saturating_add(tool_saved).saturating_add(cliff_saved)) / 4) as u64;
 
     let (selected_model, tier_route) =
         select_anthropic_model_tier(&req_json, cfg, meta.auto_routing, loop_detected);
@@ -643,7 +664,17 @@ pub async fn handle_anthropic_messages(
         crate::api_limits::append_compact_out_directive(&mut req_json, UsageDialect::Anthropic);
     }
     if cfg.inject_cache_breakpoints {
-        inject_anthropic_cache_breakpoints(&mut req_json);
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let gap_ema = meta
+            .usage_ledger
+            .as_deref()
+            .map(|l| l.observe_arrival_and_gap_ema(&meta.tenant_id, now_secs))
+            .unwrap_or(0.0);
+        let ttl = crate::api_limits_v3::choose_anthropic_cache_ttl(gap_ema);
+        inject_anthropic_cache_breakpoints_with_ttl(&mut req_json, ttl);
     }
 
     let endpoint_url = cfg
@@ -732,6 +763,36 @@ pub async fn handle_anthropic_messages(
         pt = p0;
         cached_pt = c0;
         ct_tok = o0;
+        if meta.dedup_calls
+            && let Some((dup_path, dup_turn)) = crate::api_limits_v3::detect_redundant_read_call(
+                &req_json,
+                &parsed,
+                UsageDialect::Anthropic,
+            )
+        {
+            let mut retry_req = req_json.clone();
+            crate::api_limits_v3::append_redundant_read_reminder(
+                &mut retry_req,
+                &dup_path,
+                dup_turn,
+                UsageDialect::Anthropic,
+            );
+            if let Ok((st_r, ct_r, b_r)) =
+                post_upstream_json_with_headers(endpoint_url, &hdrs, &retry_req).await
+                && (200..300).contains(&st_r)
+                && let Ok(p_r) = serde_json::from_slice::<Value>(&b_r)
+            {
+                status = st_r;
+                ct = ct_r;
+                body = b_r;
+                parsed = p_r;
+                let (pr, cr, or) =
+                    extract_usage_counts_for_dialect(&parsed, UsageDialect::Anthropic);
+                pt = pt.saturating_add(pr);
+                cached_pt = cached_pt.saturating_add(cr);
+                ct_tok = ct_tok.saturating_add(or);
+            }
+        }
         let stop_reason = parsed
             .get("stop_reason")
             .and_then(Value::as_str)
@@ -746,13 +807,34 @@ pub async fn handle_anthropic_messages(
             .and_then(|arr| arr.iter().find(|b| b.get("type").and_then(Value::as_str) == Some("text")))
             .and_then(|b| b.get("text").and_then(Value::as_str))
             .unwrap_or("");
+        let sem_check = if tier_route == "fast"
+            && cfg.enable_speculative_cascade
+            && selected_model != cfg.default_model
+        {
+            Some(crate::api_limits_v3::verify_semantic_draft(
+                &req_json,
+                &parsed,
+                UsageDialect::Anthropic,
+            ))
+        } else {
+            None
+        };
         if tier_route == "fast"
             && cfg.enable_speculative_cascade
             && selected_model != cfg.default_model
-            && !has_tool_use
-            && (stop_reason == "max_tokens"
-                || !aessence::code_epistemology::verify_completion_against_context(txt, &[]).ok)
+            && (sem_check.as_ref().is_some_and(|c| !c.ok)
+                || (!has_tool_use
+                    && (stop_reason == "max_tokens"
+                        || !aessence::code_epistemology::verify_completion_against_context(txt, &[])
+                            .ok)))
         {
+            if let Some(ce) = sem_check.and_then(|c| c.counterexample) {
+                crate::api_limits_v3::append_counterexample_hint(
+                    &mut req_json,
+                    &ce,
+                    UsageDialect::Anthropic,
+                );
+            }
             req_json["model"] = Value::String(cfg.default_model.clone());
             let (st2, ct2, b2) =
                 post_upstream_json_with_headers(endpoint_url, &hdrs, &req_json).await?;
@@ -878,7 +960,20 @@ pub async fn handle_openai_responses(
             UsageDialect::OpenAiResponses,
         );
     }
-    let tokens_saved = ((input_saved.saturating_add(tool_saved)) / 4) as u64;
+    let cliff_saved = if let Some(limit) = meta
+        .max_context_tokens
+        .or_else(|| meta.avoid_long_context_cliff.then_some(190_000))
+    {
+        crate::api_limits_v3::evict_to_context_cliff(
+            &mut req_json,
+            limit,
+            UsageDialect::OpenAiResponses,
+        )
+    } else {
+        0
+    };
+    let tokens_saved =
+        ((input_saved.saturating_add(tool_saved).saturating_add(cliff_saved)) / 4) as u64;
 
     let (mut selected_model, mut tier_route) =
         crate::openai_proxy::select_model_tier(&req_json, cfg, meta.auto_routing);
@@ -1108,6 +1203,36 @@ pub async fn handle_openai_responses(
         pt = p0;
         cached_pt = c0;
         ct_tok = o0;
+        if meta.dedup_calls
+            && let Some((dup_path, dup_turn)) = crate::api_limits_v3::detect_redundant_read_call(
+                &req_json,
+                &parsed,
+                UsageDialect::OpenAiResponses,
+            )
+        {
+            let mut retry_req = req_json.clone();
+            crate::api_limits_v3::append_redundant_read_reminder(
+                &mut retry_req,
+                &dup_path,
+                dup_turn,
+                UsageDialect::OpenAiResponses,
+            );
+            if let Ok((st_r, ct_r, b_r)) =
+                post_upstream_json_with_headers(&endpoint_url, &hdrs, &retry_req).await
+                && (200..300).contains(&st_r)
+                && let Ok(p_r) = serde_json::from_slice::<Value>(&b_r)
+            {
+                status = st_r;
+                ct = ct_r;
+                body = b_r;
+                parsed = p_r;
+                let (pr, cr, or) =
+                    extract_usage_counts_for_dialect(&parsed, UsageDialect::OpenAiResponses);
+                pt = pt.saturating_add(pr);
+                cached_pt = cached_pt.saturating_add(cr);
+                ct_tok = ct_tok.saturating_add(or);
+            }
+        }
         let mut repairs = 0usize;
         if meta.compact_out {
             repairs += crate::api_limits::rehydrate_compact_edit_tool_calls(
@@ -1169,15 +1294,35 @@ pub async fn handle_openai_responses(
             .get("output")
             .and_then(Value::as_array)
             .is_some_and(|arr| arr.iter().any(|i| i.get("type").and_then(Value::as_str) == Some("function_call")));
+        let sem_check = if tier_route == "fast"
+            && cfg.enable_speculative_cascade
+            && selected_model != cfg.default_model
+        {
+            Some(crate::api_limits_v3::verify_semantic_draft(
+                &req_json,
+                &parsed,
+                UsageDialect::OpenAiResponses,
+            ))
+        } else {
+            None
+        };
         if tier_route == "fast"
             && cfg.enable_speculative_cascade
             && selected_model != cfg.default_model
-            && (incomplete
+            && (sem_check.as_ref().is_some_and(|c| !c.ok)
+                || incomplete
                 || (has_fc && !fc_valid)
                 || (!has_fc
                     && !aessence::code_epistemology::verify_completion_against_context(out_txt, &[])
                         .ok))
         {
+            if let Some(ce) = sem_check.and_then(|c| c.counterexample) {
+                crate::api_limits_v3::append_counterexample_hint(
+                    &mut req_json,
+                    &ce,
+                    UsageDialect::OpenAiResponses,
+                );
+            }
             req_json["model"] = Value::String(cfg.default_model.clone());
             let (st2, ct2, b2) =
                 post_upstream_json_with_headers(&endpoint_url, &hdrs, &req_json).await?;
