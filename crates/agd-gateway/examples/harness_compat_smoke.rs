@@ -557,6 +557,38 @@ async fn main() {
     assert_eq!(after_hits, before_hits + 1, "Anthropic idempotency must suppress duplicate upstream hit");
     println!("PASS keep_alive_and_v4_parity: HTTP/1.1 keep-alive (2 reqs/1 socket) + Anthropic idempotency");
 
+    // 6. v6 Turn-0 MCP prune + Coherence Gate smoke check.
+    let prune_body = serde_json::to_vec(&json!({
+        "model": "qwen4-35b-a3b",
+        "tools": [
+            { "type": "function", "function": { "name": "read_file", "description": "Read file" } },
+            { "type": "function", "function": { "name": "edit_file", "description": "Edit file" } },
+            { "type": "function", "function": { "name": "sentry_issues", "description": "Sentry issues" } },
+            { "type": "function", "function": { "name": "jira_sprint", "description": "Jira" } },
+            { "type": "function", "function": { "name": "slack_emoji", "description": "Slack" } },
+            { "type": "function", "function": { "name": "notion_page", "description": "Notion" } },
+            { "type": "function", "function": { "name": "linear_cycle", "description": "Linear" } },
+            { "type": "function", "function": { "name": "cal_room", "description": "Calendar" } }
+        ],
+        "messages": [{ "role": "user", "content": "Check Sentry issues" }]
+    }))
+    .unwrap();
+    let (st_p, _, _) = http_send(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &[
+            ("Authorization", "Bearer smoke-key"),
+            ("X-Agd-Prune-Tools", "true"),
+            ("X-Agd-Coherence-Gate", "true"),
+            ("Content-Type", "application/json"),
+        ],
+        &prune_body,
+    )
+    .await;
+    assert_eq!(st_p, 200);
+    println!("PASS v6_headers: X-Agd-Prune-Tools + X-Agd-Coherence-Gate");
+
     handle.shutdown().await;
     println!("ALL_HARNESS_COMPAT_CHECKS_PASS");
 }

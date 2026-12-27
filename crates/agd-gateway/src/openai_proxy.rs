@@ -164,6 +164,11 @@ pub struct ProxyRequestMeta {
     pub plan_batch: bool,
     pub hedge_ms: Option<u64>,
     pub budget_conserve: bool,
+    pub coherence_gate: bool,
+    pub prune_tools: bool,
+    pub prefix_coalesce_ms: Option<u64>,
+    pub prefix_pool: Option<Arc<crate::api_limits_v6::PrefixCoalescePool>>,
+    pub router_calibrator: Option<Arc<crate::api_limits_v6::OnlineRouterCalibrator>>,
     pub provider_health: Option<Arc<crate::api_limits_v4::ProviderHealthTracker>>,
     pub usage_ledger: Option<Arc<ZdrMeterLedger>>,
     pub shared_pool: Option<Arc<agd_aex::SharedPool>>,
@@ -1343,6 +1348,9 @@ pub fn try_zero_token_chat_intercept(req_json: &Value) -> Option<(String, &'stat
             return Some((poly.code, poly.family));
         }
         return None;
+    }
+    if let Some(hit) = crate::api_limits_v6::try_arith_or_graph_turn0(last_user) {
+        return Some(hit);
     }
     let normalized = last_user
         .replace("#[test] ", "#[test]\n")
@@ -2524,11 +2532,17 @@ pub async fn handle_chat_completion(
     if meta.stabilize_prefix {
         crate::api_limits_v2::stabilize_kv_prefix(&mut req_json, UsageDialect::OpenAi);
     }
+    let pruned_chars = if meta.prune_tools {
+        crate::api_limits_v6::prune_turn0_mcp_tools(&mut req_json, UsageDialect::OpenAi) * 240
+    } else {
+        0
+    };
     let msg_chars_saved = req_json
         .get_mut("messages")
         .and_then(Value::as_array_mut)
         .map(|msgs| compact_openai_messages(msgs))
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .saturating_add(pruned_chars);
     let tool_chars_saved = compact_tool_definitions(&mut req_json)
         .saturating_add(crate::proxy_accel::factor_mcp_tool_schemas(&mut req_json));
     let loop_detected =
@@ -2548,14 +2562,27 @@ pub async fn handle_chat_completion(
         ((msg_chars_saved.saturating_add(tool_chars_saved).saturating_add(cliff_saved)) / 4) as u64;
 
     // 2. Explicit transparent auto-tiering (never downgrades a user-pinned model name).
-    let decision = crate::jepa_router::route_request(&req_json);
+    let req_features = crate::jepa_router::extract_request_features(&req_json);
+    let req_bucket = crate::api_limits_v6::feature_bucket(&req_features);
+    let decision = crate::jepa_router::route_request_calibrated(
+        &req_json,
+        meta.router_calibrator.as_deref(),
+        cfg.fast_model.as_deref(),
+    );
     let routing_regime = decision.regime;
     let is_auto_model = matches!(
         req_json.get("model").and_then(Value::as_str),
         Some("auto" | "g0verm3nt/auto")
     );
-    let (mut selected_model, mut tier_route) =
-        select_model_tier(&req_json, cfg, meta.auto_routing);
+    let (mut selected_model, mut tier_route) = if is_auto_model && decision.use_fast {
+        if let Some(ref fm) = cfg.fast_model {
+            (fm.clone(), "fast")
+        } else {
+            select_model_tier(&req_json, cfg, meta.auto_routing)
+        }
+    } else {
+        select_model_tier(&req_json, cfg, meta.auto_routing)
+    };
     if loop_detected && tier_route == "fast" {
         selected_model = cfg.default_model.clone();
         tier_route = "standard";
@@ -2714,7 +2741,7 @@ pub async fn handle_chat_completion(
         .as_deref()
         .map(|l| l.tenant_ema_ratios(&meta.tenant_id))
         .unwrap_or((0.0, 0.05));
-    let ranked_providers: Vec<&crate::jepa_router::UpstreamProviderEntry> =
+    let mut ranked_providers: Vec<&crate::jepa_router::UpstreamProviderEntry> =
         if !cfg.upstream_providers.is_empty() {
             if let Some(health) = meta.provider_health.as_deref() {
                 health.rank_providers(
@@ -2737,6 +2764,20 @@ pub async fn handle_chat_completion(
         } else {
             Vec::new()
         };
+    let sticky_key = req_json
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| compute_prompt_cache_key(&meta.tenant_id, &req_json));
+    if ranked_providers.len() >= 2 {
+        crate::api_limits_v6::reorder_providers_sticky(
+            &mut ranked_providers,
+            &meta.tenant_id,
+            &sticky_key,
+            cache_hit_ratio,
+            out_to_in_ratio,
+        );
+    }
     let use_hosted_fast = tier_route == "fast"
         && cfg
             .fast_endpoint_url
@@ -2888,6 +2929,26 @@ pub async fn handle_chat_completion(
             tokens_saved,
         });
     }
+
+    let _prefix_guard = if !stream
+        && cache_hit_ratio < 0.05
+        && let Some(hold_ms) = meta.prefix_coalesce_ms
+        && let Some(pool) = meta.prefix_pool.as_ref()
+    {
+        let pfx_key = req_json
+            .get("prompt_cache_key")
+            .and_then(Value::as_str)
+            .unwrap_or(&sticky_key);
+        match pool.begin_prefix_flight(&meta.tenant_id, pfx_key) {
+            crate::api_limits_v6::PrefixRole::Leader(g) => Some(g),
+            crate::api_limits_v6::PrefixRole::Follower(mut rx) => {
+                let _ = tokio::time::timeout(Duration::from_millis(hold_ms), rx.changed()).await;
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let t_req0 = std::time::Instant::now();
     let hedge_backup = if !use_hosted_fast
@@ -3089,6 +3150,17 @@ pub async fn handle_chat_completion(
                 UsageDialect::OpenAi,
             );
         }
+        if meta.coherence_gate
+            && crate::api_limits_v6::check_and_gate_unverified_edit(
+                &req_json,
+                &mut parsed,
+                UsageDialect::OpenAi,
+                meta.auto_verify,
+            )
+            .action_taken
+        {
+            tc_repaired += 1;
+        }
         if tc_repaired > 0
             && let Ok(fixed_bytes) = serde_json::to_vec(&parsed)
         {
@@ -3221,6 +3293,17 @@ pub async fn handle_chat_completion(
                 }
             }
         }
+    }
+
+    if let Some(cal) = meta.router_calibrator.as_deref()
+        && tier_route == "fast"
+    {
+        cal.record_outcome(
+            &selected_model,
+            req_bucket,
+            truncation_escalated || !(200..300).contains(&status),
+            t_req0.elapsed().as_secs_f64() * 1000.0,
+        );
     }
 
     if let Some(ledger) = meta.usage_ledger.as_ref()

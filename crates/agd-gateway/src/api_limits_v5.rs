@@ -332,9 +332,9 @@ pub fn append_adaptive_triage_hint(req_json: &mut Value, dialect: UsageDialect) 
     false
 }
 
-struct SimpleToolSpec {
-    name: String,
-    arg_key: String,
+pub(crate) struct SimpleToolSpec {
+    pub(crate) name: String,
+    pub(crate) arg_key: String,
 }
 
 fn find_read_tool_spec(req_json: &Value) -> Option<SimpleToolSpec> {
@@ -369,7 +369,7 @@ fn find_read_tool_spec(req_json: &Value) -> Option<SimpleToolSpec> {
     None
 }
 
-fn find_exec_tool_spec(req_json: &Value) -> Option<SimpleToolSpec> {
+pub(crate) fn find_exec_tool_spec(req_json: &Value) -> Option<SimpleToolSpec> {
     let tools = req_json.get("tools").and_then(Value::as_array)?;
     for t in tools {
         let name = t
@@ -453,7 +453,7 @@ fn extract_response_text(resp_json: &Value, dialect: UsageDialect) -> Option<Str
     }
 }
 
-fn append_native_tool_call(
+pub(crate) fn append_native_tool_call(
     resp_json: &mut Value,
     dialect: UsageDialect,
     call_id: &str,
@@ -623,7 +623,7 @@ fn is_safe_readonly_check_cmd(cmd: &str) -> bool {
     SAFE_PREFIXES.iter().any(|p| t.starts_with(p))
 }
 
-fn find_previous_check_command(
+pub(crate) fn find_previous_check_command(
     req_json: &Value,
     dialect: UsageDialect,
     exec_name: &str,
@@ -632,70 +632,75 @@ fn find_previous_check_command(
         UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array)?,
         _ => req_json.get("messages").and_then(Value::as_array)?,
     };
+    let mut seen_assistant = 0usize;
     for item in items.iter().rev() {
         match dialect {
             UsageDialect::OpenAi => {
                 if item.get("role").and_then(Value::as_str) != Some("assistant") {
                     continue;
                 }
-                let Some(tcs) = item.get("tool_calls").and_then(Value::as_array) else {
-                    continue;
-                };
-                for tc in tcs {
-                    let name = tc.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
-                    if !name.eq_ignore_ascii_case(exec_name) {
-                        continue;
-                    }
-                    if let Some(raw_args) = tc.pointer("/function/arguments").and_then(Value::as_str)
-                        && let Ok(v) = serde_json::from_str::<Value>(raw_args)
-                    {
-                        for k in ["command", "cmd", "command_line", "CommandLine"] {
-                            if let Some(cmd) = v.get(k).and_then(Value::as_str)
-                                && is_safe_readonly_check_cmd(cmd)
-                            {
-                                return Some(cmd.to_string());
+                seen_assistant += 1;
+                if let Some(tcs) = item.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tcs {
+                        let name = tc.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
+                        if !name.eq_ignore_ascii_case(exec_name) {
+                            continue;
+                        }
+                        if let Some(raw_args) =
+                            tc.pointer("/function/arguments").and_then(Value::as_str)
+                            && let Ok(v) = serde_json::from_str::<Value>(raw_args)
+                        {
+                            for k in ["command", "cmd", "command_line", "CommandLine"] {
+                                if let Some(cmd) = v.get(k).and_then(Value::as_str)
+                                    && is_safe_readonly_check_cmd(cmd)
+                                {
+                                    return Some(cmd.to_string());
+                                }
                             }
                         }
                     }
                 }
-                return None;
+                if seen_assistant >= 4 {
+                    return None;
+                }
             }
             UsageDialect::Anthropic => {
                 if item.get("role").and_then(Value::as_str) != Some("assistant") {
                     continue;
                 }
-                let Some(blocks) = item.get("content").and_then(Value::as_array) else {
-                    continue;
-                };
-                for b in blocks {
-                    if b.get("type").and_then(Value::as_str) != Some("tool_use") {
-                        continue;
-                    }
-                    let name = b.get("name").and_then(Value::as_str).unwrap_or("");
-                    if !name.eq_ignore_ascii_case(exec_name) {
-                        continue;
-                    }
-                    if let Some(inp) = b.get("input") {
-                        for k in ["command", "cmd", "command_line", "CommandLine"] {
-                            if let Some(cmd) = inp.get(k).and_then(Value::as_str)
-                                && is_safe_readonly_check_cmd(cmd)
-                            {
-                                return Some(cmd.to_string());
+                seen_assistant += 1;
+                if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+                    for b in blocks {
+                        if b.get("type").and_then(Value::as_str) != Some("tool_use") {
+                            continue;
+                        }
+                        let name = b.get("name").and_then(Value::as_str).unwrap_or("");
+                        if !name.eq_ignore_ascii_case(exec_name) {
+                            continue;
+                        }
+                        if let Some(inp) = b.get("input") {
+                            for k in ["command", "cmd", "command_line", "CommandLine"] {
+                                if let Some(cmd) = inp.get(k).and_then(Value::as_str)
+                                    && is_safe_readonly_check_cmd(cmd)
+                                {
+                                    return Some(cmd.to_string());
+                                }
                             }
                         }
                     }
                 }
-                return None;
+                if seen_assistant >= 4 {
+                    return None;
+                }
             }
             UsageDialect::OpenAiResponses => {
                 if item.get("type").and_then(Value::as_str) != Some("function_call") {
                     continue;
                 }
+                seen_assistant += 1;
                 let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-                if !name.eq_ignore_ascii_case(exec_name) {
-                    continue;
-                }
-                if let Some(raw_args) = item.get("arguments").and_then(Value::as_str)
+                if name.eq_ignore_ascii_case(exec_name)
+                    && let Some(raw_args) = item.get("arguments").and_then(Value::as_str)
                     && let Ok(v) = serde_json::from_str::<Value>(raw_args)
                 {
                     for k in ["command", "cmd", "command_line", "CommandLine"] {
@@ -706,7 +711,9 @@ fn find_previous_check_command(
                         }
                     }
                 }
-                return None;
+                if seen_assistant >= 4 {
+                    return None;
+                }
             }
         }
     }

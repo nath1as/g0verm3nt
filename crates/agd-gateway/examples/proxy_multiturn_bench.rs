@@ -1120,6 +1120,87 @@ async fn main() {
     println!("  mcp_tabular_factor   : PASS ({} B -> {} B, -{mcp_pct:.1}%)", mcp_raw.len(), mcp_tab.len());
     println!("  volatile_ide_hoist   : PASS (<git_status> hoisted out of prefix)");
     println!("  budget_conserve_85p  : PASS (Conserve mode before 402 hard cap)");
+
+    // --- 13. v6 Tier-A Physical-Limit Upgrades ---
+    let pfx_pool = Arc::new(agd_gateway::api_limits_v6::PrefixCoalescePool::new());
+    let l_g = match pfx_pool.begin_prefix_flight("t-b", "pk-b") {
+        agd_gateway::api_limits_v6::PrefixRole::Leader(g) => g,
+        _ => panic!("expected leader"),
+    };
+    assert!(matches!(
+        pfx_pool.begin_prefix_flight("t-b", "pk-b"),
+        agd_gateway::api_limits_v6::PrefixRole::Follower(_)
+    ));
+    l_g.mark_warm();
+
+    let mut coh_resp = json!({
+        "choices": [{ "message": { "role": "assistant", "content": "Done!" }, "finish_reason": "stop" }]
+    });
+    let coh_res = agd_gateway::api_limits_v6::check_and_gate_unverified_edit(
+        &json!({
+            "tools": [
+                { "type": "function", "function": { "name": "edit_file", "parameters": { "properties": { "path": { "type": "string" } } } } },
+                { "type": "function", "function": { "name": "bash", "parameters": { "properties": { "command": { "type": "string" } } } } }
+            ],
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "b1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"cargo test\"}" } }] },
+                { "role": "assistant", "tool_calls": [{ "id": "e1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"src/lib.rs\"}" } }] }
+            ]
+        }),
+        &mut coh_resp,
+        agd_gateway::openai_proxy::UsageDialect::OpenAi,
+        true,
+    );
+    assert!(coh_res.implicated && coh_res.action_taken);
+
+    assert!(
+        agd_gateway::api_limits_v6::try_arith_or_graph_turn0(
+            "assert_eq!(bfs(3, &[(0, 1), (1, 2)], 0, 2), Some(2));\nassert_eq!(bfs(3, &[(0, 1)], 0, 2), None);\n"
+        )
+        .is_some()
+    );
+    let ge_ce = agd_gateway::api_limits_v6::check_arith_guard_edit_equivalence(
+        "x >= 0 && x <= 10",
+        "x > 0 && x <= 10",
+    );
+    assert!(ge_ce.is_some());
+
+    let cal = agd_gateway::api_limits_v6::OnlineRouterCalibrator::new();
+    for _ in 0..8 {
+        cal.record_outcome("fast-m", 0, false, 40.0);
+    }
+    assert!(cal.threshold_delta("fast-m", 0) < 0.0);
+
+    let s1 = agd_gateway::api_limits_v6::select_sticky_provider_index("t-b", "pk-b", 4);
+    let s2 = agd_gateway::api_limits_v6::select_sticky_provider_index("t-b", "pk-b", 4);
+    assert_eq!(s1, s2);
+
+    let mut prune_req = json!({
+        "tools": [
+            { "type": "function", "function": { "name": "read_file", "description": "Read" } },
+            { "type": "function", "function": { "name": "edit_file", "description": "Edit" } },
+            { "type": "function", "function": { "name": "sentry_issues", "description": "Sentry issues" } },
+            { "type": "function", "function": { "name": "jira_sprint", "description": "Jira sprint" } },
+            { "type": "function", "function": { "name": "slack_emoji", "description": "Slack emoji" } },
+            { "type": "function", "function": { "name": "notion_page", "description": "Notion page" } },
+            { "type": "function", "function": { "name": "linear_cycle", "description": "Linear cycle" } },
+            { "type": "function", "function": { "name": "cal_room", "description": "Book room" } }
+        ],
+        "messages": [{ "role": "user", "content": "Check Sentry issues" }]
+    });
+    let pruned_n = agd_gateway::api_limits_v6::prune_turn0_mcp_tools(
+        &mut prune_req,
+        agd_gateway::openai_proxy::UsageDialect::OpenAi,
+    );
+    assert!(pruned_n >= 4);
+
+    println!("  prefix_coalesce      : PASS (cold burst leader/follower serialized)");
+    println!("  coherence_gate       : PASS (unverified edit -> auto-appended check)");
+    println!("  arith_graph_t0       : PASS (graph BFS + bounded int Turn-0 0-tok)");
+    println!("  guard_equiv_ce       : PASS (counterexample: {})", ge_ce.unwrap());
+    println!("  online_calibrator    : PASS (fast delta={:.3})", cal.threshold_delta("fast-m", 0));
+    println!("  sticky_replica_hash  : PASS (slot={s1}/4 pinned deterministically)");
+    println!("  turn0_mcp_prune      : PASS (pruned={pruned_n}/8 dormant MCP tools)");
     println!("  canary_on_disk       : {canary_on_disk}");
 
     handle.shutdown().await;

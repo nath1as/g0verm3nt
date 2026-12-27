@@ -82,6 +82,8 @@ pub struct GatewayState {
     pub billing: BillingLedger,
     pub zdr_meter: Arc<crate::openai_proxy::ZdrMeterLedger>,
     pub coalesce_pool: Arc<crate::api_limits_v4::CoalesceAndIdempotencyPool>,
+    pub prefix_pool: Arc<crate::api_limits_v6::PrefixCoalescePool>,
+    pub router_calibrator: Arc<crate::api_limits_v6::OnlineRouterCalibrator>,
     pub provider_health: Arc<crate::api_limits_v4::ProviderHealthTracker>,
     pub rate_limiter: Arc<crate::api_limits_v4::TenantRateLimiter>,
     pub receipt_keypair_pkcs8: zeroize::Zeroizing<Vec<u8>>,
@@ -114,6 +116,8 @@ impl GatewayState {
             billing: BillingLedger::new(),
             zdr_meter: Arc::new(crate::openai_proxy::ZdrMeterLedger::new()),
             coalesce_pool: Arc::new(crate::api_limits_v4::CoalesceAndIdempotencyPool::new()),
+            prefix_pool: Arc::new(crate::api_limits_v6::PrefixCoalescePool::new()),
+            router_calibrator: Arc::new(crate::api_limits_v6::OnlineRouterCalibrator::new()),
             provider_health: Arc::new(crate::api_limits_v4::ProviderHealthTracker::new()),
             rate_limiter: Arc::new(crate::api_limits_v4::TenantRateLimiter::new(
                 config.rate_limit,
@@ -461,7 +465,7 @@ fn accepts_gzip(headers: &BTreeMap<String, String>) -> bool {
         .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"))
 }
 
-const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, Content-Encoding, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-Agd-Routing, X-Agd-Concise, X-Agd-Compact-Out, X-Agd-Stabilize-Prefix, X-Agd-Epistemic-Guard, X-Agd-Auto-Propagate, X-Agd-Max-Context-Tokens, X-Agd-Avoid-Long-Context-Cliff, X-Agd-Dedup-Calls, X-Agd-Tight-Output, X-Agd-Idempotency-Key, X-Agd-Max-Usd, X-Agd-Adaptive-Triage, X-Agd-Auto-Verify, X-Agd-Plan-Batch, X-Agd-Hedge-Ms";
+const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, Content-Encoding, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-Agd-Routing, X-Agd-Concise, X-Agd-Compact-Out, X-Agd-Stabilize-Prefix, X-Agd-Epistemic-Guard, X-Agd-Auto-Propagate, X-Agd-Max-Context-Tokens, X-Agd-Avoid-Long-Context-Cliff, X-Agd-Dedup-Calls, X-Agd-Tight-Output, X-Agd-Idempotency-Key, X-Agd-Max-Usd, X-Agd-Adaptive-Triage, X-Agd-Auto-Verify, X-Agd-Plan-Batch, X-Agd-Hedge-Ms, X-Agd-Coherence-Gate, X-Agd-Prune-Tools, X-Agd-Prefix-Coalesce";
 const CORS_EXPOSE_HEADERS: &str = "X-Agd-Zdr, X-Agd-Training, X-Agd-Route, X-Agd-Model, X-Agd-Tokens-Saved, X-Agd-Cost-Saved-Usd, X-Agd-Zero-Token-Hit, X-Agd-Cache-Hit-Pct, X-Agd-Budget-Mode, Retry-After";
 
 async fn write_raw_response_maybe_gzip(
@@ -658,6 +662,16 @@ fn parse_proxy_meta(
         .get("x-agd-hedge-ms")
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&ms| ms >= 50);
+    let coherence_gate = header_bool(headers, "x-agd-coherence-gate");
+    let prune_tools = header_bool(headers, "x-agd-prune-tools");
+    let prefix_coalesce_ms = headers.get("x-agd-prefix-coalesce").and_then(|v| {
+        let t = v.trim();
+        if matches!(t.to_ascii_lowercase().as_str(), "true" | "1" | "yes") {
+            Some(350u64)
+        } else {
+            t.parse::<u64>().ok().map(|ms| ms.clamp(50, 1500))
+        }
+    });
     crate::openai_proxy::ProxyRequestMeta {
         tenant_id: tenant_id.to_string(),
         auto_routing,
@@ -675,6 +689,11 @@ fn parse_proxy_meta(
         plan_batch,
         hedge_ms,
         budget_conserve,
+        coherence_gate,
+        prune_tools,
+        prefix_coalesce_ms,
+        prefix_pool: Some(Arc::clone(&state.prefix_pool)),
+        router_calibrator: Some(Arc::clone(&state.router_calibrator)),
         provider_health: Some(Arc::clone(&state.provider_health)),
         usage_ledger: Some(Arc::clone(&state.zdr_meter)),
         shared_pool: state.shared_pool.clone(),
@@ -1670,6 +1689,7 @@ async fn handle_misc_authed_route(
             Ok(receipt) => {
                 state.zdr_meter.purge_tenant(tenant_id);
                 state.coalesce_pool.purge_tenant(tenant_id);
+                state.prefix_pool.purge_tenant(tenant_id);
                 state.rate_limiter.purge_tenant(tenant_id);
                 write_json_response(stream, 200, &receipt).await
             }
@@ -4833,6 +4853,176 @@ mod tests {
         let body_s = String::from_utf8_lossy(&raw);
         assert!(body_s.contains("fast-hedge-winner"), "{body_s}");
         assert!(elapsed < Duration::from_millis(500), "hedge should beat slow primary: {elapsed:?}");
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn v6_prefix_coalesce_serializes_cold_burst_and_coherence_gates_unverified_edit_e2e() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-v6", "tenant-v6");
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = upstream.accept().await {
+                let _ = read_http_request(&mut s).await;
+                let p = r#"{"id":"v6","object":"chat.completion","model":"std","choices":[{"index":0,"message":{"role":"assistant","content":"All done!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3}}"#;
+                let _ = s
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{p}",
+                            p.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+
+        let cfg = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig {
+                allow_loopback: true,
+                endpoint_url: Some(format!("http://{up_addr}/v1/chat/completions")),
+                ..crate::openai_proxy::UpstreamOpenAiConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(cfg, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "std",
+            "prompt_cache_key": "shared-cold-pfx",
+            "tools": [
+                { "type": "function", "function": { "name": "edit_file", "parameters": { "properties": { "path": { "type": "string" } } } } },
+                { "type": "function", "function": { "name": "bash", "parameters": { "properties": { "command": { "type": "string" } } } } }
+            ],
+            "messages": [
+                { "role": "user", "content": "Fix src/main.rs" },
+                { "role": "assistant", "tool_calls": [{ "id": "b1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"cargo test --lib\"}" } }] },
+                { "role": "tool", "content": "FAILED" },
+                { "role": "assistant", "tool_calls": [{ "id": "e1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"src/main.rs\"}" } }] },
+                { "role": "tool", "content": "ok" }
+            ]
+        }))
+        .unwrap();
+
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        let h = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer key-v6\r\nX-Agd-Prefix-Coalesce: true\r\nX-Agd-Coherence-Gate: true\r\nX-Agd-Auto-Verify: true\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        c.write_all(h.as_bytes()).await.unwrap();
+        c.write_all(&body).await.unwrap();
+        c.flush().await.unwrap();
+        let mut raw = Vec::new();
+        c.read_to_end(&mut raw).await.unwrap();
+        let s = String::from_utf8_lossy(&raw);
+        assert!(s.contains("HTTP/1.1 200 OK"), "{s}");
+        assert!(s.contains("cargo test --lib"), "coherence gate should auto-append check: {s}");
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn v6_turn0_mcp_tool_pruning_and_arith_graph_zero_token_e2e() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-v6b", "tenant-v6b");
+
+        let seen = Arc::new(tokio::sync::Mutex::new(None::<serde_json::Value>));
+        let seen_srv = Arc::clone(&seen);
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = upstream.accept().await {
+                if let Ok(Some(req)) = read_http_request(&mut s).await {
+                    *seen_srv.lock().await = serde_json::from_slice(&req.body).ok();
+                }
+                let p = r#"{"id":"v6b","object":"chat.completion","model":"std","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1}}"#;
+                let _ = s
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{p}",
+                            p.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+
+        let cfg = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig {
+                allow_loopback: true,
+                endpoint_url: Some(format!("http://{up_addr}/v1/chat/completions")),
+                ..crate::openai_proxy::UpstreamOpenAiConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(cfg, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        // 1. Turn-0 graph BFS zero-token hit (no upstream call).
+        let graph_body = serde_json::to_vec(&serde_json::json!({
+            "model": "auto",
+            "messages": [{
+                "role": "user",
+                "content": "assert_eq!(shortest(3, &[(0, 1), (1, 2)], 0, 2), Some(2));\nassert_eq!(shortest(3, &[(0, 1)], 0, 2), None);\n"
+            }]
+        }))
+        .unwrap();
+        let (st_g, hdrs_g, body_g) = http_call_raw(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some("Bearer key-v6b"),
+            Some(&graph_body),
+        )
+        .await;
+        assert_eq!(st_g, 200);
+        assert_eq!(hdrs_g.get("x-agd-zero-token-hit").map(String::as_str), Some("true"));
+        assert!(String::from_utf8_lossy(&body_g).contains("pub fn shortest"));
+
+        // 2. Turn-0 MCP tool pruning reduces 8 tools to core + lexical matches.
+        let prune_body = serde_json::to_vec(&serde_json::json!({
+            "model": "std",
+            "tools": [
+                { "type": "function", "function": { "name": "read_file", "description": "Read file" } },
+                { "type": "function", "function": { "name": "edit_file", "description": "Edit file" } },
+                { "type": "function", "function": { "name": "sentry_issues", "description": "Fetch Sentry issues" } },
+                { "type": "function", "function": { "name": "slack_emoji", "description": "Post emoji" } },
+                { "type": "function", "function": { "name": "jira_sprint", "description": "Sprint board" } },
+                { "type": "function", "function": { "name": "notion_page", "description": "Wiki page" } },
+                { "type": "function", "function": { "name": "linear_cycle", "description": "Cycle tracker" } },
+                { "type": "function", "function": { "name": "cal_booking", "description": "Book room" } }
+            ],
+            "messages": [{ "role": "user", "content": "Inspect Sentry issues and edit the file" }]
+        }))
+        .unwrap();
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        let h = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer key-v6b\r\nX-Agd-Prune-Tools: true\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            prune_body.len()
+        );
+        c.write_all(h.as_bytes()).await.unwrap();
+        c.write_all(&prune_body).await.unwrap();
+        c.flush().await.unwrap();
+        let mut raw = Vec::new();
+        c.read_to_end(&mut raw).await.unwrap();
+        assert!(String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 200 OK"));
+        let cap = seen.lock().await.clone().unwrap();
+        assert!(cap["tools"].as_array().unwrap().len() <= 4, "{cap}");
 
         handle.shutdown().await;
     }

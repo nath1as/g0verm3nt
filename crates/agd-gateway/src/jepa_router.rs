@@ -421,6 +421,17 @@ pub fn extract_request_features(req_json: &Value) -> RequestFeatures {
 
 /// Evaluate whether `req_json` can be safely routed to the faster/cheaper model tier.
 pub fn route_request(req_json: &Value) -> RouterDecision {
+    route_request_calibrated(req_json, None, None)
+}
+
+/// Evaluate routing with optional content-free online self-calibration (`OnlineRouterCalibrator`).
+/// Hard safety gates (`repeat_loop`, `turn_count >= 10`, `total_chars > 24_000`, `error_severity >= 1.0`,
+/// `deep_cue_score >= 0.5`, `belnap_both_count > 0`) are never relaxed.
+pub fn route_request_calibrated(
+    req_json: &Value,
+    calibrator: Option<&crate::api_limits_v6::OnlineRouterCalibrator>,
+    fast_model: Option<&str>,
+) -> RouterDecision {
     let f = extract_request_features(req_json);
 
     let state = CodeStateFeatures {
@@ -491,9 +502,16 @@ pub fn route_request(req_json: &Value) -> RouterDecision {
         + top_energy.clamp(0.0, 0.5) * 0.10;
     let fast_confidence = (1.0 - blast_penalty).clamp(0.0, 0.99);
 
-    let regime = if fast_confidence >= 0.65 {
+    let delta = match (calibrator, fast_model) {
+        (Some(cal), Some(m)) => cal.threshold_delta(m, crate::api_limits_v6::feature_bucket(&f)),
+        _ => 0.0,
+    };
+    let pure_thr = (0.65 + delta).clamp(0.50, 0.90);
+    let draft_thr = (0.35 + delta).clamp(0.20, 0.65);
+
+    let regime = if fast_confidence >= pure_thr {
         RoutingRegime::PureFast
-    } else if fast_confidence >= 0.35 {
+    } else if fast_confidence >= draft_thr {
         RoutingRegime::SpeculativeDraft
     } else {
         RoutingRegime::DirectStandard

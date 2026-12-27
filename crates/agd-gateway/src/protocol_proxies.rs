@@ -624,6 +624,9 @@ pub async fn handle_anthropic_messages(
         });
     }
 
+    if meta.prune_tools {
+        crate::api_limits_v6::prune_turn0_mcp_tools(&mut req_json, UsageDialect::Anthropic);
+    }
     if meta.concise
         && let Some(obj) = req_json.as_object_mut()
     {
@@ -703,7 +706,7 @@ pub async fn handle_anthropic_messages(
         .as_deref()
         .map(|l| l.tenant_ema_ratios(&meta.tenant_id))
         .unwrap_or((0.0, 0.05));
-    let ranked_providers: Vec<&crate::jepa_router::UpstreamProviderEntry> =
+    let mut ranked_providers: Vec<&crate::jepa_router::UpstreamProviderEntry> =
         if !cfg.upstream_providers.is_empty() {
             if let Some(h) = meta.provider_health.as_deref() {
                 h.rank_providers(
@@ -726,6 +729,16 @@ pub async fn handle_anthropic_messages(
         } else {
             Vec::new()
         };
+    if ranked_providers.len() >= 2 {
+        let sk = compute_responses_cache_key(&meta.tenant_id, &req_json);
+        crate::api_limits_v6::reorder_providers_sticky(
+            &mut ranked_providers,
+            &meta.tenant_id,
+            &sk,
+            cache_hit_ratio,
+            out_to_in_ratio,
+        );
+    }
     let use_hosted_fast = tier_route == "fast"
         && cfg
             .fast_endpoint_url
@@ -912,6 +925,17 @@ pub async fn handle_anthropic_messages(
                 &mut parsed,
                 UsageDialect::Anthropic,
             );
+        }
+        if meta.coherence_gate
+            && crate::api_limits_v6::check_and_gate_unverified_edit(
+                &req_json,
+                &mut parsed,
+                UsageDialect::Anthropic,
+                meta.auto_verify,
+            )
+            .action_taken
+        {
+            modified += 1;
         }
         if modified > 0
             && let Ok(fixed) = serde_json::to_vec(&parsed)
@@ -1259,10 +1283,16 @@ pub async fn handle_openai_responses(
         });
     }
 
+    if meta.prune_tools {
+        crate::api_limits_v6::prune_turn0_mcp_tools(&mut req_json, UsageDialect::OpenAiResponses);
+    }
     if privacy.zero_data_retention
         && let Some(obj) = req_json.as_object_mut()
     {
         obj.insert("store".to_string(), json!(false));
+    }
+    if meta.prune_tools {
+        crate::api_limits_v6::prune_turn0_mcp_tools(&mut req_json, UsageDialect::Anthropic);
     }
     if meta.concise
         && let Some(obj) = req_json.as_object_mut()
@@ -1329,7 +1359,7 @@ pub async fn handle_openai_responses(
         .as_deref()
         .map(|l| l.tenant_ema_ratios(&meta.tenant_id))
         .unwrap_or((0.0, 0.05));
-    let ranked_providers: Vec<&crate::jepa_router::UpstreamProviderEntry> =
+    let mut ranked_providers: Vec<&crate::jepa_router::UpstreamProviderEntry> =
         if !cfg.upstream_providers.is_empty() {
             if let Some(h) = meta.provider_health.as_deref() {
                 h.rank_providers(
@@ -1352,6 +1382,16 @@ pub async fn handle_openai_responses(
         } else {
             Vec::new()
         };
+    if ranked_providers.len() >= 2 {
+        let sk = compute_responses_cache_key(&meta.tenant_id, &req_json);
+        crate::api_limits_v6::reorder_providers_sticky(
+            &mut ranked_providers,
+            &meta.tenant_id,
+            &sk,
+            cache_hit_ratio,
+            out_to_in_ratio,
+        );
+    }
     let use_hosted_fast = tier_route == "fast"
         && cfg
             .fast_endpoint_url
@@ -1585,6 +1625,17 @@ pub async fn handle_openai_responses(
                 &mut parsed,
                 UsageDialect::OpenAiResponses,
             );
+        }
+        if meta.coherence_gate
+            && crate::api_limits_v6::check_and_gate_unverified_edit(
+                &req_json,
+                &mut parsed,
+                UsageDialect::OpenAiResponses,
+                meta.auto_verify,
+            )
+            .action_taken
+        {
+            repairs += 1;
         }
         if repairs > 0
             && let Ok(fixed) = serde_json::to_vec(&parsed)

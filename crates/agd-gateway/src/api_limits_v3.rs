@@ -118,6 +118,18 @@ fn check_single_edit_draft(
                 "draft check failed: conflicting definition introduced on `{sym}` in {path}"
             ));
         }
+        // Only run pure-guard equivalence when no failing test assertion is in context,
+        // so intentional off-by-one bug fixes are never rejected as regressions.
+        let req_str = req_json.to_string();
+        let is_bug_fix = req_str.contains("FAILED")
+            || req_str.contains("AssertionError")
+            || req_str.contains("assert_eq!");
+        if !is_bug_fix
+            && let Some(ce) =
+                crate::api_limits_v6::check_arith_guard_edit_equivalence(old_s, new_s)
+        {
+            return Some(format!("draft check failed: {ce} in {path}"));
+        }
     }
     None
 }
