@@ -5026,4 +5026,74 @@ mod tests {
 
         handle.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn reasoning_effort_400_retries_without_effort_e2e() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-re", "tenant-re");
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let attempt = Arc::new(AtomicU64::new(0));
+        let attempt_srv = Arc::clone(&attempt);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = upstream.accept().await {
+                if let Ok(Some(req)) = read_http_request(&mut s).await {
+                    let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                    let n = attempt_srv.fetch_add(1, Ordering::Relaxed);
+                    if n == 0 && v.get("reasoning_effort").is_some() {
+                        let err = r#"{"error":{"code":400,"message":"reasoning_effort \"medium\" is not supported by the chat template, supported levels: low, high, xhigh"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                            err.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        assert!(v.get("reasoning_effort").is_none(), "expected stripped reasoning_effort on retry");
+                        let ok = r#"{"id":"re1","object":"chat.completion","model":"custom-m","choices":[{"index":0,"message":{"role":"assistant","content":"recovered ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":2}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok}",
+                            ok.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                }
+            }
+        });
+
+        let cfg = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig {
+                allow_loopback: true,
+                endpoint_url: Some(format!("http://{up_addr}/v1/chat/completions")),
+                default_model: "custom-m".to_string(),
+                ..crate::openai_proxy::UpstreamOpenAiConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(cfg, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        let body = br#"{"model":"custom-m","messages":[{"role":"user","content":"Hello"}]}"#;
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        let h = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer key-re\r\nX-Agd-Routing: auto\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        c.write_all(h.as_bytes()).await.unwrap();
+        c.write_all(body).await.unwrap();
+        c.flush().await.unwrap();
+        let mut raw = Vec::new();
+        c.read_to_end(&mut raw).await.unwrap();
+        let s = String::from_utf8_lossy(&raw);
+        assert!(s.starts_with("HTTP/1.1 200 OK"), "{s}");
+        assert!(s.contains("recovered ok"), "{s}");
+        assert_eq!(attempt.load(Ordering::Relaxed), 2);
+
+        handle.shutdown().await;
+    }
 }

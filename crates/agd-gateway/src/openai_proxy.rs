@@ -2669,15 +2669,20 @@ pub async fn handle_chat_completion(
             );
         }
     }
+    let mut injected_reasoning_effort = false;
     if (meta.auto_routing || is_auto_model)
         && !loop_detected
         && req_json.get("reasoning_effort").is_none()
         && let Some(obj) = req_json.as_object_mut()
     {
-        obj.insert(
-            "reasoning_effort".to_string(),
-            json!(decision.reasoning_band.openai_effort()),
-        );
+        let mut effort = decision.reasoning_band.openai_effort();
+        if selected_model.to_ascii_lowercase().contains("qwen4")
+            && matches!(effort, "minimal" | "medium")
+        {
+            effort = "low";
+        }
+        obj.insert("reasoning_effort".to_string(), json!(effort));
+        injected_reasoning_effort = true;
     }
     if meta.tight_output {
         crate::api_limits_v4::apply_tight_output_controls(
@@ -3046,6 +3051,25 @@ pub async fn handle_chat_completion(
             status = st_b;
             ct = ct_b;
             body = body_b;
+        }
+    }
+    if status == 400 && injected_reasoning_effort {
+        let lower_err = String::from_utf8_lossy(&body).to_ascii_lowercase();
+        if lower_err.contains("reasoning_effort")
+            && (lower_err.contains("not supported")
+                || lower_err.contains("supported levels")
+                || lower_err.contains("invalid"))
+        {
+            if let Some(obj) = req_json.as_object_mut() {
+                obj.remove("reasoning_effort");
+            }
+            if let Ok((st_r, ct_r, body_r)) =
+                post_upstream_json(endpoint_url, active_api_key, &req_json).await
+            {
+                status = st_r;
+                ct = ct_r;
+                body = body_r;
+            }
         }
     }
     let mut route = tier_route.to_string();
