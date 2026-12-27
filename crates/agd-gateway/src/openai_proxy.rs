@@ -99,6 +99,7 @@ pub struct UpstreamOpenAiConfig {
     pub enable_truncation_escalation: bool,
     pub enable_speculative_cascade: bool,
     pub max_output_tokens_cap: u32,
+    pub upstream_providers: Vec<crate::jepa_router::UpstreamProviderEntry>,
 }
 
 impl Default for UpstreamOpenAiConfig {
@@ -115,6 +116,7 @@ impl Default for UpstreamOpenAiConfig {
             enable_truncation_escalation: true,
             enable_speculative_cascade: true,
             max_output_tokens_cap: DEFAULT_MAX_OUTPUT_TOKENS_CAP,
+            upstream_providers: Vec::new(),
         }
     }
 }
@@ -146,6 +148,9 @@ pub struct ProxyRequestMeta {
     pub auto_routing: bool,
     pub concise: bool,
     pub compact_out: bool,
+    pub stabilize_prefix: bool,
+    pub epistemic_guard: bool,
+    pub auto_propagate: bool,
     pub usage_ledger: Option<Arc<ZdrMeterLedger>>,
     pub shared_pool: Option<Arc<agd_aex::SharedPool>>,
 }
@@ -236,6 +241,18 @@ impl ZdrMeterLedger {
     pub fn summarize(&self, tenant_id: &str) -> ZdrMeterSummary {
         let map = self.tenants.lock().unwrap_or_else(|e| e.into_inner());
         map.get(tenant_id).cloned().unwrap_or_default()
+    }
+
+    /// Return content-free `(cache_hit_ratio, out_to_in_ratio)` for live provider arbitrage.
+    pub fn tenant_ema_ratios(&self, tenant_id: &str) -> (f64, f64) {
+        let s = self.summarize(tenant_id);
+        if s.prompt_tokens == 0 {
+            return (0.0, 0.05);
+        }
+        let cache_hit = (s.cached_prompt_tokens.min(s.prompt_tokens) as f64)
+            / (s.prompt_tokens as f64);
+        let out_to_in = (s.completion_tokens as f64) / (s.prompt_tokens as f64);
+        (cache_hit.clamp(0.0, 1.0), out_to_in.clamp(0.0, 4.0))
     }
 
     pub fn purge_tenant(&self, tenant_id: &str) {
@@ -2392,6 +2409,9 @@ pub async fn handle_chat_completion(
     }
 
     // 1. Prefix-stable KV-cache-safe tool output compaction + lossless tool schema whitespace normalization.
+    if meta.stabilize_prefix {
+        crate::api_limits_v2::stabilize_kv_prefix(&mut req_json, UsageDialect::OpenAi);
+    }
     let msg_chars_saved = req_json
         .get_mut("messages")
         .and_then(Value::as_array_mut)
@@ -2401,10 +2421,18 @@ pub async fn handle_chat_completion(
         .saturating_add(crate::proxy_accel::factor_mcp_tool_schemas(&mut req_json));
     let loop_detected =
         crate::proxy_accel::detect_and_break_repeat_loop(&mut req_json, UsageDialect::OpenAi);
+    if meta.epistemic_guard {
+        crate::api_limits_v2::inject_contract_conflict_warning(&mut req_json, UsageDialect::OpenAi);
+    }
     let tokens_saved = ((msg_chars_saved.saturating_add(tool_chars_saved)) / 4) as u64;
 
     // 2. Explicit transparent auto-tiering (never downgrades a user-pinned model name).
-    let routing_regime = crate::jepa_router::route_request(&req_json).regime;
+    let decision = crate::jepa_router::route_request(&req_json);
+    let routing_regime = decision.regime;
+    let is_auto_model = matches!(
+        req_json.get("model").and_then(Value::as_str),
+        Some("auto" | "g0verm3nt/auto")
+    );
     let (mut selected_model, mut tier_route) =
         select_model_tier(&req_json, cfg, meta.auto_routing);
     if loop_detected && tier_route == "fast" {
@@ -2493,11 +2521,15 @@ pub async fn handle_chat_completion(
             );
         }
     }
-    if tier_route == "fast"
+    if (meta.auto_routing || is_auto_model)
+        && !loop_detected
         && req_json.get("reasoning_effort").is_none()
         && let Some(obj) = req_json.as_object_mut()
     {
-        obj.insert("reasoning_effort".to_string(), json!("low"));
+        obj.insert(
+            "reasoning_effort".to_string(),
+            json!(decision.reasoning_band.openai_effort()),
+        );
     }
 
     let prompt_chars_total: usize = req_json
@@ -2544,11 +2576,30 @@ pub async fn handle_chat_completion(
         });
     }
 
-    // 4. Validate upstream URL against T4 SSRF egress guard.
-    let endpoint_url = cfg
-        .endpoint_url
+    // 4. Select live upstream (cache-aware ZDR arbitrage if configured) & validate against T4 SSRF guard.
+    let (cache_hit_ratio, out_to_in_ratio) = meta
+        .usage_ledger
         .as_deref()
+        .map(|l| l.tenant_ema_ratios(&meta.tenant_id))
+        .unwrap_or((0.0, 0.05));
+    let chosen_provider = if !cfg.upstream_providers.is_empty() {
+        crate::jepa_router::select_best_upstream_provider(
+            &cfg.upstream_providers,
+            cache_hit_ratio,
+            out_to_in_ratio,
+            privacy.zero_data_retention,
+        )
+        .map(|(p, _)| p)
+    } else {
+        None
+    };
+    let endpoint_url = chosen_provider
+        .map(|p| p.endpoint_url.as_str())
+        .or(cfg.endpoint_url.as_deref())
         .ok_or(ProxyError::UpstreamNotConfigured)?;
+    let active_api_key = chosen_provider
+        .and_then(|p| p.api_key.as_ref())
+        .or(cfg.api_key.as_ref());
     crate::egress::validate_egress_url(endpoint_url, cfg.allow_loopback)
         .map_err(|e| ProxyError::EgressBlocked(e.to_string()))?;
 
@@ -2584,8 +2635,13 @@ pub async fn handle_chat_completion(
         }
         let scanner = SseUsageScanner::new(meta.tenant_id.clone(), meta.usage_ledger.clone());
         let (status, ct, rx) =
-            post_upstream_sse_stream(endpoint_url, cfg.api_key.as_ref(), &req_json, scanner)
+            post_upstream_sse_stream(endpoint_url, active_api_key, &req_json, scanner)
                 .await?;
+        let sse_flags = crate::api_limits_v2::SseTransformFlags {
+            compact_out: meta.compact_out,
+            auto_propagate: meta.auto_propagate,
+            enable_parallel_read_batch: true,
+        };
         let has_req_tools = req_json
             .get("tools")
             .and_then(Value::as_array)
@@ -2597,7 +2653,7 @@ pub async fn handle_chat_completion(
                 || routing_regime == crate::jepa_router::RoutingRegime::SpeculativeDraft);
         if should_speculate_sse {
             let (st_out, ct_out, rx_out, model_out, route_out, escalated) =
-                crate::proxy_accel::maybe_cascade_or_repair_openai_sse(
+                crate::proxy_accel::maybe_cascade_or_transform_openai_sse(
                     endpoint_url,
                     cfg,
                     meta.tenant_id,
@@ -2607,6 +2663,7 @@ pub async fn handle_chat_completion(
                     rx,
                     status,
                     ct,
+                    sse_flags,
                 )
                 .await?;
             return Ok(ProxyResponse {
@@ -2623,10 +2680,20 @@ pub async fn handle_chat_completion(
                 tokens_saved,
             });
         }
+        let rx_wrapped = if meta.compact_out || meta.auto_propagate {
+            crate::proxy_accel::wrap_openai_sse_tool_transform(
+                req_json.clone(),
+                selected_model.clone(),
+                rx,
+                sse_flags,
+            )
+        } else {
+            rx
+        };
         return Ok(ProxyResponse {
             status,
             content_type: ct,
-            body: ProxyBody::Stream(rx),
+            body: ProxyBody::Stream(rx_wrapped),
             route: tier_route.to_string(),
             selected_model,
             zero_token_hit: false,
@@ -2639,7 +2706,7 @@ pub async fn handle_chat_completion(
     }
 
     let (mut status, mut ct, mut body) =
-        post_upstream_json(endpoint_url, cfg.api_key.as_ref(), &req_json).await?;
+        post_upstream_json(endpoint_url, active_api_key, &req_json).await?;
     let mut route = tier_route.to_string();
     let mut truncation_escalated = false;
     let (mut pt, mut cached_pt, mut ct_tok) = (0u64, 0u64, 0u64);
@@ -2687,6 +2754,13 @@ pub async fn handle_chat_completion(
             &mut parsed,
             UsageDialect::OpenAi,
         );
+        if meta.auto_propagate {
+            tc_repaired += crate::api_limits_v2::propagate_symbol_rename_edits(
+                &req_json,
+                &mut parsed,
+                UsageDialect::OpenAi,
+            );
+        }
         if tc_repaired > 0
             && let Ok(fixed_bytes) = serde_json::to_vec(&parsed)
         {

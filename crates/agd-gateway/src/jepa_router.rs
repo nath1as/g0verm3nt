@@ -70,11 +70,93 @@ pub fn select_cheapest_provider<'a>(
     best
 }
 
+/// Continuous reasoning-effort band mapped from `voe_score`, turn depth, and contract state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReasoningBand {
+    Minimal,
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningBand {
+    /// OpenAI `reasoning_effort` / Responses `reasoning.effort` wire value.
+    pub fn openai_effort(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    /// Anthropic extended thinking budget: `Some(0)` disables thinking (`type: "disabled"`),
+    /// `Some(n)` caps `budget_tokens`, `None` keeps caller's full budget.
+    pub fn anthropic_budget_tokens(self) -> Option<u64> {
+        match self {
+            Self::Minimal => Some(0),
+            Self::Low => Some(1_024),
+            Self::Medium => Some(4_096),
+            Self::High => None,
+        }
+    }
+}
+
+/// Live multi-upstream provider entry for cache-hit-aware ZDR arbitrage.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UpstreamProviderEntry {
+    pub provider_id: String,
+    pub endpoint_url: String,
+    pub api_key: Option<zeroize::Zeroizing<String>>,
+    pub input_usd_per_mtok: f64,
+    pub cached_input_usd_per_mtok: f64,
+    pub output_usd_per_mtok: f64,
+    pub zdr_supported: bool,
+}
+
+/// Select the cheapest eligible live upstream endpoint for the tenant's EMA cache hit ratio.
+pub fn select_best_upstream_provider<'a>(
+    providers: &'a [UpstreamProviderEntry],
+    cache_hit_ratio: f64,
+    out_to_in_ratio: f64,
+    require_zdr: bool,
+) -> Option<(&'a UpstreamProviderEntry, f64)> {
+    let h = cache_hit_ratio.clamp(0.0, 1.0);
+    let r = if out_to_in_ratio.is_finite() && out_to_in_ratio >= 0.0 {
+        out_to_in_ratio
+    } else {
+        0.0
+    };
+    let mut best: Option<(&'a UpstreamProviderEntry, f64)> = None;
+    for p in providers {
+        if require_zdr && !p.zdr_supported {
+            continue;
+        }
+        if !p.input_usd_per_mtok.is_finite()
+            || !p.cached_input_usd_per_mtok.is_finite()
+            || !p.output_usd_per_mtok.is_finite()
+            || p.input_usd_per_mtok < 0.0
+            || p.cached_input_usd_per_mtok < 0.0
+            || p.output_usd_per_mtok < 0.0
+        {
+            continue;
+        }
+        let eff = (1.0 - h) * p.input_usd_per_mtok
+            + h * p.cached_input_usd_per_mtok
+            + r * p.output_usd_per_mtok;
+        if best.is_none_or(|(_, best_eff)| eff < best_eff) {
+            best = Some((p, eff));
+        }
+    }
+    best
+}
+
 /// Routing decision produced in `< 0.2 ms` strictly in volatile RAM.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RouterDecision {
     pub use_fast: bool,
     pub regime: RoutingRegime,
+    pub reasoning_band: ReasoningBand,
     pub confidence: f32,
     pub voe_score: f32,
 }
@@ -358,6 +440,7 @@ pub fn route_request(req_json: &Value) -> RouterDecision {
         return RouterDecision {
             use_fast: false,
             regime: RoutingRegime::DirectStandard,
+            reasoning_band: ReasoningBand::High,
             confidence: (0.85 + (0.14 * (1.0 - (-voe_score).exp()))).clamp(0.0, 0.99),
             voe_score,
         };
@@ -380,9 +463,20 @@ pub fn route_request(req_json: &Value) -> RouterDecision {
         RoutingRegime::DirectStandard
     };
 
+    let reasoning_band = if f.error_severity >= 1.0 || f.deep_cue_score >= 0.5 || f.repeat_loop {
+        ReasoningBand::High
+    } else if f.turn_count >= 6 || f.error_severity > 0.0 || f.total_chars > 12_000 {
+        ReasoningBand::Medium
+    } else if voe_score >= 0.15 || f.code_snippet_count > 0 {
+        ReasoningBand::Low
+    } else {
+        ReasoningBand::Minimal
+    };
+
     RouterDecision {
         use_fast: regime != RoutingRegime::DirectStandard,
         regime,
+        reasoning_band,
         confidence: fast_confidence,
         voe_score,
     }
@@ -477,5 +571,45 @@ mod tests {
 
         let (no_zdr, _) = select_cheapest_provider(&providers, 0.85, 0.05, false).unwrap();
         assert_eq!(no_zdr.provider_id, "non-zdr-cheap");
+
+        let live = [
+            UpstreamProviderEntry {
+                provider_id: "cold-p".to_string(),
+                endpoint_url: "https://cold.example.com/v1/chat/completions".to_string(),
+                api_key: None,
+                input_usd_per_mtok: 2.0,
+                cached_input_usd_per_mtok: 1.5,
+                output_usd_per_mtok: 8.0,
+                zdr_supported: true,
+            },
+            UpstreamProviderEntry {
+                provider_id: "warm-p".to_string(),
+                endpoint_url: "https://warm.example.com/v1/chat/completions".to_string(),
+                api_key: None,
+                input_usd_per_mtok: 3.0,
+                cached_input_usd_per_mtok: 0.30,
+                output_usd_per_mtok: 8.0,
+                zdr_supported: true,
+            },
+        ];
+        assert_eq!(
+            select_best_upstream_provider(&live, 0.1, 0.05, true)
+                .unwrap()
+                .0
+                .provider_id,
+            "cold-p"
+        );
+        assert_eq!(
+            select_best_upstream_provider(&live, 0.9, 0.05, true)
+                .unwrap()
+                .0
+                .provider_id,
+            "warm-p"
+        );
+        assert_eq!(ReasoningBand::Minimal.openai_effort(), "minimal");
+        assert_eq!(ReasoningBand::Minimal.anthropic_budget_tokens(), Some(0));
+        assert_eq!(ReasoningBand::Low.anthropic_budget_tokens(), Some(1_024));
+        assert_eq!(ReasoningBand::Medium.anthropic_budget_tokens(), Some(4_096));
+        assert_eq!(ReasoningBand::High.anthropic_budget_tokens(), None);
     }
 }

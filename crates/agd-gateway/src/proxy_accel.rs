@@ -633,6 +633,181 @@ pub async fn maybe_cascade_or_repair_openai_sse(
     ),
     ProxyError,
 > {
+    maybe_cascade_or_transform_openai_sse(
+        endpoint_url,
+        cfg,
+        tenant_id,
+        usage_ledger,
+        req_json,
+        selected_model,
+        fast_rx,
+        fast_status,
+        fast_ct,
+        crate::api_limits_v2::SseTransformFlags::default(),
+    )
+    .await
+}
+
+fn transform_openai_calls(
+    req_json: &Value,
+    stream_id: &str,
+    model: &str,
+    calls: &mut Vec<SseToolAccum>,
+    flags: crate::api_limits_v2::SseTransformFlags,
+    declared: &HashSet<String>,
+    corpus: &str,
+) -> (bool, bool) {
+    let mut synthetic = json!({
+        "id": stream_id,
+        "model": model,
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "tool_calls": calls.iter().enumerate().map(|(i, tc)| json!({
+                    "id": if tc.id.is_empty() { format!("call_r_{i}") } else { tc.id.clone() },
+                    "type": "function",
+                    "function": {
+                        "name": tc.name,
+                        "arguments": tc.arguments
+                    }
+                })).collect::<Vec<_>>()
+            }
+        }]
+    });
+    let mut changed = 0usize;
+    if flags.compact_out {
+        changed += crate::api_limits::rehydrate_compact_edit_tool_calls(
+            req_json,
+            &mut synthetic,
+            UsageDialect::OpenAi,
+        );
+    }
+    let mut all_valid = !calls.is_empty();
+    if let Some(tcs) = synthetic
+        .pointer_mut("/choices/0/message/tool_calls")
+        .and_then(Value::as_array_mut)
+    {
+        for tc in tcs.iter_mut() {
+            let name = tc
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if let Some(Value::String(args)) = tc.pointer_mut("/function/arguments") {
+                if serde_json::from_str::<Value>(args).is_err() {
+                    if let Some(fixed) = repair_json_tool_args(args) {
+                        *args = fixed;
+                        changed += 1;
+                    } else {
+                        all_valid = false;
+                    }
+                }
+            } else {
+                all_valid = false;
+            }
+            if !declared.is_empty() && !declared.contains(&name) {
+                all_valid = false;
+            }
+        }
+    }
+    if flags.compact_out && changed > 0 && !all_valid {
+        changed += crate::api_limits::rehydrate_compact_edit_tool_calls(
+            req_json,
+            &mut synthetic,
+            UsageDialect::OpenAi,
+        );
+    }
+    // Verify after re-hydration so `@L<start>-L<end>` never triggers false escalation.
+    if let Some(tcs) = synthetic
+        .pointer("/choices/0/message/tool_calls")
+        .and_then(Value::as_array)
+    {
+        all_valid = !tcs.is_empty();
+        for tc in tcs {
+            let name = tc
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let args = tc
+                .pointer("/function/arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !verify_tool_call_args_against_request(name, args, declared, corpus) {
+                all_valid = false;
+            }
+        }
+    }
+    if all_valid {
+        if flags.enable_parallel_read_batch {
+            changed += crate::api_limits::maybe_batch_parallel_reads(
+                req_json,
+                &mut synthetic,
+                UsageDialect::OpenAi,
+            );
+        }
+        if flags.auto_propagate {
+            changed += crate::api_limits_v2::propagate_symbol_rename_edits(
+                req_json,
+                &mut synthetic,
+                UsageDialect::OpenAi,
+            );
+        }
+    }
+    if changed > 0
+        && let Some(tcs) = synthetic
+            .pointer("/choices/0/message/tool_calls")
+            .and_then(Value::as_array)
+    {
+        *calls = tcs
+            .iter()
+            .map(|tc| SseToolAccum {
+                id: tc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                name: tc
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                arguments: tc
+                    .pointer("/function/arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            })
+            .collect();
+    }
+    (changed > 0, all_valid)
+}
+
+/// Streaming speculative cascade with **mid-stream early-abort** (hallucinated tool name
+/// or degenerate repetition loop) and live SSE tool-call transforms (`@L` re-hydration,
+/// JSON repair, parallel read-batching, multi-site rename propagation).
+#[allow(clippy::too_many_arguments)]
+pub async fn maybe_cascade_or_transform_openai_sse(
+    endpoint_url: &str,
+    cfg: &UpstreamOpenAiConfig,
+    tenant_id: String,
+    usage_ledger: Option<std::sync::Arc<crate::openai_proxy::ZdrMeterLedger>>,
+    req_json: &Value,
+    selected_model: String,
+    fast_rx: tokio::sync::mpsc::Receiver<Zeroizing<Vec<u8>>>,
+    fast_status: u16,
+    fast_ct: String,
+    flags: crate::api_limits_v2::SseTransformFlags,
+) -> Result<
+    (
+        u16,
+        String,
+        tokio::sync::mpsc::Receiver<Zeroizing<Vec<u8>>>,
+        String,
+        String,
+        bool,
+    ),
+    ProxyError,
+> {
     if !(200..300).contains(&fast_status) {
         return Ok((
             fast_status,
@@ -644,6 +819,9 @@ pub async fn maybe_cascade_or_repair_openai_sse(
         ));
     }
 
+    let declared = collect_declared_tool_names(req_json);
+    let corpus = collect_prior_tool_corpus(req_json, UsageDialect::OpenAi);
+
     let mut rx = fast_rx;
     let mut buffered: Vec<Zeroizing<Vec<u8>>> = Vec::new();
     let mut raw_bytes: usize = 0;
@@ -654,6 +832,7 @@ pub async fn maybe_cascade_or_repair_openai_sse(
     let mut finish_reason: Option<String> = None;
     let mut saw_tool_call = false;
     let mut stream_ended = false;
+    let mut early_abort = false;
 
     while let Some(chunk) = rx.recv().await {
         raw_bytes = raw_bytes.saturating_add(chunk.len());
@@ -705,6 +884,13 @@ pub async fn maybe_cascade_or_repair_openai_sse(
                                     tc.pointer("/function/arguments").and_then(Value::as_str)
                                 {
                                     entry.arguments.push_str(args);
+                                    // Early-abort as soon as a hallucinated tool name is complete.
+                                    if !entry.name.is_empty()
+                                        && !declared.is_empty()
+                                        && !declared.contains(&entry.name)
+                                    {
+                                        early_abort = true;
+                                    }
                                 }
                             }
                         }
@@ -713,6 +899,13 @@ pub async fn maybe_cascade_or_repair_openai_sse(
             }
         }
         buffered.push(chunk);
+
+        if early_abort
+            || (!saw_tool_call && crate::api_limits_v2::has_degenerate_repetition(&text_acc))
+        {
+            early_abort = true;
+            break;
+        }
 
         // Plain-text low-TTFT flush once past threshold with no tool calls.
         if !saw_tool_call && text_acc.len() >= SSE_TEXT_FLUSH_THRESHOLD {
@@ -744,26 +937,43 @@ pub async fn maybe_cascade_or_repair_openai_sse(
         }
     }
 
-    let declared = collect_declared_tool_names(req_json);
-    let corpus = collect_prior_tool_corpus(req_json, UsageDialect::OpenAi);
-
-    if saw_tool_call {
-        let mut repaired_any = false;
-        let mut all_valid = !tool_acc.is_empty();
-        let mut calls: Vec<SseToolAccum> = tool_acc.into_values().collect();
-        for tc in &mut calls {
-            if serde_json::from_str::<Value>(&tc.arguments).is_err() {
-                if let Some(fixed) = repair_json_tool_args(&tc.arguments) {
-                    tc.arguments = fixed;
-                    repaired_any = true;
-                } else {
-                    all_valid = false;
-                }
-            }
-            if !verify_tool_call_args_against_request(&tc.name, &tc.arguments, &declared, &corpus) {
-                all_valid = false;
+    if early_abort {
+        // Close upstream fast socket immediately and replay on standard model.
+        drop(rx);
+        drop(buffered);
+        let mut escalated = req_json.clone();
+        escalated["model"] = Value::String(cfg.default_model.clone());
+        if cfg.inject_prompt_cache_key {
+            let key = compute_prompt_cache_key(&tenant_id, &escalated);
+            if let Some(obj) = escalated.as_object_mut() {
+                obj.insert("prompt_cache_key".to_string(), Value::String(key));
             }
         }
+        let scanner = SseUsageScanner::new(tenant_id, usage_ledger);
+        let (st2, ct2, rx2) =
+            post_upstream_sse_stream(endpoint_url, cfg.api_key.as_ref(), &escalated, scanner)
+                .await?;
+        return Ok((
+            st2,
+            ct2,
+            rx2,
+            cfg.default_model.clone(),
+            "standard".to_string(),
+            true,
+        ));
+    }
+
+    if saw_tool_call {
+        let mut calls: Vec<SseToolAccum> = tool_acc.into_values().collect();
+        let (repaired_any, all_valid) = transform_openai_calls(
+            req_json,
+            &stream_id,
+            &selected_model,
+            &mut calls,
+            flags,
+            &declared,
+            &corpus,
+        );
         if all_valid {
             let (out_tx, out_rx) = tokio::sync::mpsc::channel(16);
             if repaired_any {
@@ -862,6 +1072,120 @@ pub async fn maybe_cascade_or_repair_openai_sse(
         "standard".to_string(),
         true,
     ))
+}
+
+/// Zero-extra-TTFT OpenAI Chat SSE wrapper for non-cascade streams (`PureFast` / `standard`).
+/// Plain-text chunks flush immediately; only `tool_calls` deltas are buffered for transforms.
+pub fn wrap_openai_sse_tool_transform(
+    req_json: Value,
+    model: String,
+    mut upstream_rx: tokio::sync::mpsc::Receiver<Zeroizing<Vec<u8>>>,
+    flags: crate::api_limits_v2::SseTransformFlags,
+) -> tokio::sync::mpsc::Receiver<Zeroizing<Vec<u8>>> {
+    if !flags.any() {
+        return upstream_rx;
+    }
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Zeroizing<Vec<u8>>>(64);
+    let declared = collect_declared_tool_names(&req_json);
+    let corpus = collect_prior_tool_corpus(&req_json, UsageDialect::OpenAi);
+
+    tokio::spawn(async move {
+        let mut buffering_tools = false;
+        let mut buffered: Vec<Zeroizing<Vec<u8>>> = Vec::new();
+        let mut tail = String::new();
+        let mut stream_id = String::from("chatcmpl-agd");
+        let mut tool_acc: BTreeMap<usize, SseToolAccum> = BTreeMap::new();
+        let mut finish_reason: Option<String> = None;
+
+        while let Some(chunk) = upstream_rx.recv().await {
+            if !buffering_tools {
+                let text = String::from_utf8_lossy(&chunk);
+                if text.contains("\"tool_calls\"") {
+                    buffering_tools = true;
+                } else {
+                    if out_tx.send(chunk).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            if let Ok(s) = std::str::from_utf8(&chunk) {
+                tail.push_str(s);
+                while let Some(pos) = tail.find('\n') {
+                    let line = tail[..pos].trim_end_matches('\r').to_string();
+                    tail.drain(..=pos);
+                    if let Some(rest) = line.strip_prefix("data:") {
+                        let p = rest.trim();
+                        if p == "[DONE]" {
+                            continue;
+                        }
+                        if let Ok(v) = serde_json::from_str::<Value>(p) {
+                            if let Some(id) = v.get("id").and_then(Value::as_str) {
+                                stream_id = id.to_string();
+                            }
+                            if let Some(fr) = v
+                                .pointer("/choices/0/finish_reason")
+                                .and_then(Value::as_str)
+                            {
+                                finish_reason = Some(fr.to_string());
+                            }
+                            if let Some(tcs) = v
+                                .pointer("/choices/0/delta/tool_calls")
+                                .and_then(Value::as_array)
+                            {
+                                for tc in tcs {
+                                    let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0)
+                                        as usize;
+                                    let entry = tool_acc.entry(idx).or_default();
+                                    if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                                        entry.id = id.to_string();
+                                    }
+                                    if let Some(name) =
+                                        tc.pointer("/function/name").and_then(Value::as_str)
+                                    {
+                                        entry.name.push_str(name);
+                                    }
+                                    if let Some(args) =
+                                        tc.pointer("/function/arguments").and_then(Value::as_str)
+                                    {
+                                        entry.arguments.push_str(args);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            buffered.push(chunk);
+        }
+
+        if !buffering_tools {
+            return;
+        }
+        let mut calls: Vec<SseToolAccum> = tool_acc.into_values().collect();
+        let (changed, all_valid) = transform_openai_calls(
+            &req_json,
+            &stream_id,
+            &model,
+            &mut calls,
+            flags,
+            &declared,
+            &corpus,
+        );
+        if changed && all_valid {
+            let fr = finish_reason.as_deref().unwrap_or("tool_calls");
+            let rewritten = build_repaired_tool_call_sse(&stream_id, &model, &calls, fr);
+            let _ = out_tx.send(rewritten).await;
+        } else {
+            for b in buffered {
+                if out_tx.send(b).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    out_rx
 }
 
 pub(crate) struct EditToolSpec {
@@ -1896,5 +2220,112 @@ mod tests {
         .unwrap();
         assert!(resp.zero_token_hit, "expected 0-token hit before AST fold");
         assert_eq!(resp.status, 200);
+    }
+
+    #[tokio::test]
+    async fn sse_early_abort_triggers_on_repetition_and_wrapper_rehydrates_compact_out() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await;
+                let body = "data: {\"id\":\"ok2\",\"choices\":[{\"delta\":{\"content\":\"clean standard\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let cfg = UpstreamOpenAiConfig {
+            default_model: "std".to_string(),
+            fast_model: Some("fast".to_string()),
+            allow_loopback: true,
+            ..UpstreamOpenAiConfig::default()
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let loop_text = "Stuck repeating output phrase here! ".repeat(5);
+        tx.send(Zeroizing::new(
+            format!("data: {{\"id\":\"bad\",\"choices\":[{{\"delta\":{{\"content\":\"{loop_text}\"}}}}]}}\n\n")
+                .into_bytes(),
+        ))
+        .await
+        .unwrap();
+        // Deliberately keep tx open? No, close after sending so test never hangs if not aborted.
+        drop(tx);
+        let (_, _, mut out_rx, model, route, escalated) = maybe_cascade_or_transform_openai_sse(
+            &format!("http://{addr}/v1/chat/completions"),
+            &cfg,
+            "t".to_string(),
+            None,
+            &json!({ "model": "fast", "messages": [{ "role": "user", "content": "hi" }] }),
+            "fast".to_string(),
+            rx,
+            200,
+            "text/event-stream".to_string(),
+            crate::api_limits_v2::SseTransformFlags::default(),
+        )
+        .await
+        .unwrap();
+        assert!(escalated);
+        assert_eq!(model, "std");
+        assert_eq!(route, "standard");
+        let chunk = out_rx.recv().await.unwrap();
+        assert!(String::from_utf8_lossy(&chunk).contains("clean standard"));
+
+        // Non-cascade SSE wrapper re-hydrates @L2 compact edit & batches unread sibling read.
+        let req = json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "old_string": { "type": "string" },
+                            "new_string": { "type": "string" }
+                        }
+                    }
+                }
+            }],
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "function": { "name": "read_file", "arguments": "{\"path\":\"src/m.rs\"}" } }] },
+                { "role": "tool", "content": "pub fn add(a: i32, b: i32) -> i32 {\n    let s = a - b;\n    s\n}" }
+            ]
+        });
+        let (tx2, rx2) = tokio::sync::mpsc::channel(4);
+        let delta = json!({
+            "id": "w1",
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "e1",
+                        "type": "function",
+                        "function": {
+                            "name": "edit_file",
+                            "arguments": "{\"path\":\"src/m.rs\",\"old_string\":\"@L2\",\"new_string\":\"    let s = a + b;\"}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        tx2.send(Zeroizing::new(format!("data: {delta}\n\ndata: [DONE]\n\n").into_bytes()))
+            .await
+            .unwrap();
+        drop(tx2);
+        let mut wrx = wrap_openai_sse_tool_transform(
+            req,
+            "std".to_string(),
+            rx2,
+            crate::api_limits_v2::SseTransformFlags {
+                compact_out: true,
+                auto_propagate: false,
+                enable_parallel_read_batch: false,
+            },
+        );
+        let wchunk = wrx.recv().await.unwrap();
+        assert!(String::from_utf8_lossy(&wchunk).contains("let s = a - b;"));
     }
 }

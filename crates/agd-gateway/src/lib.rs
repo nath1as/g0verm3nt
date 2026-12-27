@@ -13,6 +13,7 @@
 //! - [`server`] — Pure `tokio::net::TcpListener` HTTP/1.1 + RFC 6455 WebSocket-to-UDS relay server.
 
 pub mod api_limits;
+pub mod api_limits_v2;
 pub mod auth;
 pub mod billing;
 pub mod egress;

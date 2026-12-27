@@ -437,6 +437,9 @@ pub async fn handle_anthropic_messages(
         });
     }
 
+    if meta.stabilize_prefix {
+        crate::api_limits_v2::stabilize_kv_prefix(&mut req_json, UsageDialect::Anthropic);
+    }
     let msg_saved = req_json
         .get_mut("messages")
         .and_then(Value::as_array_mut)
@@ -446,6 +449,12 @@ pub async fn handle_anthropic_messages(
         .saturating_add(crate::proxy_accel::factor_mcp_tool_schemas(&mut req_json));
     let loop_detected =
         crate::proxy_accel::detect_and_break_repeat_loop(&mut req_json, UsageDialect::Anthropic);
+    if meta.epistemic_guard {
+        crate::api_limits_v2::inject_contract_conflict_warning(
+            &mut req_json,
+            UsageDialect::Anthropic,
+        );
+    }
     let tokens_saved = ((msg_saved.saturating_add(tool_saved)) / 4) as u64;
 
     let (selected_model, tier_route) =
@@ -607,12 +616,28 @@ pub async fn handle_anthropic_messages(
     }
     if meta.auto_routing
         && !loop_detected
-        && let Some(budget) = req_json.pointer("/thinking/budget_tokens").and_then(Value::as_u64)
-        && budget > 2_048
-        && crate::jepa_router::route_request(&req_json).use_fast
-        && let Some(thinking) = req_json.get_mut("thinking").and_then(Value::as_object_mut)
+        && req_json.get("thinking").is_some()
     {
-        thinking.insert("budget_tokens".to_string(), json!(1_024));
+        let band = crate::jepa_router::route_request(&req_json).reasoning_band;
+        match band.anthropic_budget_tokens() {
+            Some(0) => {
+                if let Some(thinking) = req_json.get_mut("thinking").and_then(Value::as_object_mut) {
+                    thinking.insert("type".to_string(), json!("disabled"));
+                    thinking.remove("budget_tokens");
+                }
+            }
+            Some(cap) => {
+                if let Some(budget) =
+                    req_json.pointer("/thinking/budget_tokens").and_then(Value::as_u64)
+                    && budget > cap
+                    && let Some(thinking) =
+                        req_json.get_mut("thinking").and_then(Value::as_object_mut)
+                {
+                    thinking.insert("budget_tokens".to_string(), json!(cap));
+                }
+            }
+            None => {}
+        }
     }
     if meta.compact_out {
         crate::api_limits::append_compact_out_directive(&mut req_json, UsageDialect::Anthropic);
@@ -644,10 +669,20 @@ pub async fn handle_anthropic_messages(
         );
         let (status, ct, rx) =
             post_upstream_sse_stream_with_headers(endpoint_url, &hdrs, &req_json, scanner).await?;
+        let sse_flags = crate::api_limits_v2::SseTransformFlags {
+            compact_out: meta.compact_out,
+            auto_propagate: meta.auto_propagate,
+            enable_parallel_read_batch: meta.compact_out || meta.auto_propagate,
+        };
+        let rx_out = crate::api_limits_v2::wrap_anthropic_sse_tool_transform(
+            req_json.clone(),
+            rx,
+            sse_flags,
+        );
         return Ok(ProxyResponse {
             status,
             content_type: ct,
-            body: ProxyBody::Stream(rx),
+            body: ProxyBody::Stream(rx_out),
             route: tier_route.to_string(),
             selected_model,
             zero_token_hit: false,
@@ -681,6 +716,13 @@ pub async fn handle_anthropic_messages(
             &mut parsed,
             UsageDialect::Anthropic,
         );
+        if meta.auto_propagate {
+            modified += crate::api_limits_v2::propagate_symbol_rename_edits(
+                &req_json,
+                &mut parsed,
+                UsageDialect::Anthropic,
+            );
+        }
         if modified > 0
             && let Ok(fixed) = serde_json::to_vec(&parsed)
         {
@@ -817,6 +859,9 @@ pub async fn handle_openai_responses(
         });
     }
 
+    if meta.stabilize_prefix {
+        crate::api_limits_v2::stabilize_kv_prefix(&mut req_json, UsageDialect::OpenAiResponses);
+    }
     let input_saved = match req_json.get_mut("input") {
         Some(Value::Array(items)) => compact_responses_input(items),
         _ => 0,
@@ -827,6 +872,12 @@ pub async fn handle_openai_responses(
         &mut req_json,
         UsageDialect::OpenAiResponses,
     );
+    if meta.epistemic_guard {
+        crate::api_limits_v2::inject_contract_conflict_warning(
+            &mut req_json,
+            UsageDialect::OpenAiResponses,
+        );
+    }
     let tokens_saved = ((input_saved.saturating_add(tool_saved)) / 4) as u64;
 
     let (mut selected_model, mut tier_route) =
@@ -979,10 +1030,13 @@ pub async fn handle_openai_responses(
     if meta.auto_routing
         && !loop_detected
         && req_json.get("reasoning").is_none()
-        && crate::jepa_router::route_request(&req_json).use_fast
-        && let Some(obj) = req_json.as_object_mut()
     {
-        obj.insert("reasoning".to_string(), json!({ "effort": "low" }));
+        let effort = crate::jepa_router::route_request(&req_json)
+            .reasoning_band
+            .openai_effort();
+        if let Some(obj) = req_json.as_object_mut() {
+            obj.insert("reasoning".to_string(), json!({ "effort": effort }));
+        }
     }
 
     if meta.compact_out {
@@ -1016,10 +1070,20 @@ pub async fn handle_openai_responses(
         );
         let (status, ct, rx) =
             post_upstream_sse_stream_with_headers(&endpoint_url, &hdrs, &req_json, scanner).await?;
+        let sse_flags = crate::api_limits_v2::SseTransformFlags {
+            compact_out: meta.compact_out,
+            auto_propagate: meta.auto_propagate,
+            enable_parallel_read_batch: meta.compact_out || meta.auto_propagate,
+        };
+        let rx_out = crate::api_limits_v2::wrap_responses_sse_tool_transform(
+            req_json.clone(),
+            rx,
+            sse_flags,
+        );
         return Ok(ProxyResponse {
             status,
             content_type: ct,
-            body: ProxyBody::Stream(rx),
+            body: ProxyBody::Stream(rx_out),
             route: tier_route.to_string(),
             selected_model,
             zero_token_hit: false,
@@ -1080,6 +1144,13 @@ pub async fn handle_openai_responses(
             &mut parsed,
             UsageDialect::OpenAiResponses,
         );
+        if meta.auto_propagate {
+            repairs += crate::api_limits_v2::propagate_symbol_rename_edits(
+                &req_json,
+                &mut parsed,
+                UsageDialect::OpenAiResponses,
+            );
+        }
         if repairs > 0
             && let Ok(fixed) = serde_json::to_vec(&parsed)
         {

@@ -1,0 +1,1361 @@
+//! Next-generation physical-limit API primitives (strictly volatile RAM, `#![forbid(unsafe_code)]`):
+//! 1. Automatic KV-Prefix Stabilizer (`X-Agd-Stabilize-Prefix: true`)
+//! 2. Pre-flight cross-file contract conflict gate (`X-Agd-Epistemic-Guard: true`, opaque `<contract_conflict>`)
+//! 3. Deterministic multi-site symbol-rename propagation (`X-Agd-Auto-Propagate: true`)
+//! 4. Streaming SSE parity (`tool_use` / `function_call` transforms) & mid-stream repetition detector
+
+use std::collections::BTreeMap;
+
+use aessence::code_epistemology::{
+    ContractStatus, check_belnap_contracts, verify_completion_syntax,
+};
+use serde_json::{Value, json};
+use tokio::sync::mpsc::Receiver;
+use zeroize::Zeroizing;
+
+use crate::api_limits::{maybe_batch_parallel_reads, rehydrate_compact_edit_tool_calls};
+use crate::openai_proxy::UsageDialect;
+
+const MAX_VOLATILE_LINE_LEN: usize = 160;
+const MAX_SNIPPET_COUNT: usize = 8;
+const MAX_SNIPPET_TOTAL_CHARS: usize = 48_000;
+const MAX_CONFLICT_FINDINGS: usize = 3;
+const MAX_PROPAGATED_FILES: usize = 3;
+const MAX_MATCH_LINES_PER_FILE: usize = 3;
+const REPETITION_WINDOW_CHARS: usize = 32;
+
+/// Controls which zero-extra-TTFT tool-call transforms run on streaming SSE responses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SseTransformFlags {
+    pub compact_out: bool,
+    pub auto_propagate: bool,
+    pub enable_parallel_read_batch: bool,
+}
+
+impl SseTransformFlags {
+    pub fn any(self) -> bool {
+        self.compact_out || self.auto_propagate || self.enable_parallel_read_batch
+    }
+}
+
+fn contains_iso_datetime(line: &str) -> bool {
+    let b = line.as_bytes();
+    if b.len() < 16 {
+        return false;
+    }
+    for i in 0..=b.len() - 16 {
+        // Match YYYY-MM-DDTHH:MM (or space separator).
+        let is_digit = |idx: usize| b[idx].is_ascii_digit();
+        if is_digit(i)
+            && is_digit(i + 1)
+            && is_digit(i + 2)
+            && is_digit(i + 3)
+            && b[i + 4] == b'-'
+            && is_digit(i + 5)
+            && is_digit(i + 6)
+            && b[i + 7] == b'-'
+            && is_digit(i + 8)
+            && is_digit(i + 9)
+            && matches!(b[i + 10], b'T' | b't' | b' ')
+            && is_digit(i + 11)
+            && is_digit(i + 12)
+            && b[i + 13] == b':'
+            && is_digit(i + 14)
+            && is_digit(i + 15)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_volatile_meta_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() || t.len() > MAX_VOLATILE_LINE_LEN {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "current time:",
+        "current date:",
+        "timestamp:",
+        "date:",
+        "request id:",
+        "session id:",
+    ];
+    PREFIXES.iter().any(|p| lower.starts_with(p)) || contains_iso_datetime(t)
+}
+
+fn sort_required_arrays(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            if let Some(Value::Array(req)) = map.get_mut("required")
+                && req.iter().all(Value::is_string)
+            {
+                req.sort_by(|a, b| a.as_str().unwrap_or("").cmp(b.as_str().unwrap_or("")));
+            }
+            for child in map.values_mut() {
+                sort_required_arrays(child);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                sort_required_arrays(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn tool_name_of(tool: &Value) -> &str {
+    tool.pointer("/function/name")
+        .and_then(Value::as_str)
+        .or_else(|| tool.get("name").and_then(Value::as_str))
+        .unwrap_or("")
+}
+
+fn extract_volatile_lines(text: &mut String, extracted: &mut Vec<String>) -> bool {
+    let mut kept = Vec::new();
+    let mut changed = false;
+    for line in text.lines() {
+        if is_volatile_meta_line(line) {
+            extracted.push(line.trim().to_string());
+            changed = true;
+        } else {
+            kept.push(line);
+        }
+    }
+    if changed {
+        *text = kept.join("\n");
+    }
+    changed
+}
+
+fn append_to_last_user_message(req_json: &mut Value, block: &str, marker: &str, dialect: UsageDialect) {
+    let items = match dialect {
+        UsageDialect::OpenAiResponses => req_json.get_mut("input").and_then(Value::as_array_mut),
+        _ => req_json.get_mut("messages").and_then(Value::as_array_mut),
+    };
+    let Some(items) = items else {
+        return;
+    };
+    let Some(last_user) = items
+        .iter_mut()
+        .rev()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+    else {
+        return;
+    };
+    match last_user.get_mut("content") {
+        Some(Value::String(s)) => {
+            if !s.contains(marker) {
+                if !s.is_empty() {
+                    s.push_str("\n\n");
+                }
+                s.push_str(block);
+            }
+        }
+        Some(Value::Array(blocks)) => {
+            let already = blocks.iter().any(|b| {
+                b.get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.contains(marker))
+            });
+            if !already {
+                let kind = if dialect == UsageDialect::OpenAiResponses {
+                    "input_text"
+                } else {
+                    "text"
+                };
+                blocks.push(json!({ "type": kind, "text": block }));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 1. Automatic KV-Prefix Stabilizer:
+///    - Deterministically sorts `tools[]` by name and any nested `required` string arrays.
+///    - Hoists volatile single-line timestamps / request IDs / session IDs out of `system` /
+///      `instructions` into a trailing `[session_meta]` block on the final `user` message.
+///
+/// Returns `true` if the request was modified.
+pub fn stabilize_kv_prefix(req_json: &mut Value, dialect: UsageDialect) -> bool {
+    let mut modified = false;
+
+    if let Some(Value::Array(tools)) = req_json.get_mut("tools") {
+        let orig_order: Vec<String> = tools.iter().map(|t| tool_name_of(t).to_string()).collect();
+        tools.sort_by(|a, b| tool_name_of(a).cmp(tool_name_of(b)));
+        let new_order: Vec<String> = tools.iter().map(|t| tool_name_of(t).to_string()).collect();
+        if orig_order != new_order {
+            modified = true;
+        }
+        for tool in tools.iter_mut() {
+            let before = tool.clone();
+            sort_required_arrays(tool);
+            if *tool != before {
+                modified = true;
+            }
+        }
+    }
+
+    let already_has_meta = {
+        let items = match dialect {
+            UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array),
+            _ => req_json.get("messages").and_then(Value::as_array),
+        };
+        items.is_some_and(|arr| {
+            arr.iter()
+                .rev()
+                .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                .is_some_and(|m| m.to_string().contains("[session_meta]"))
+        })
+    };
+
+    if !already_has_meta {
+        let mut volatile = Vec::new();
+        match dialect {
+            UsageDialect::OpenAi => {
+                if let Some(Value::Array(msgs)) = req_json.get_mut("messages") {
+                    for m in msgs.iter_mut() {
+                        if !matches!(
+                            m.get("role").and_then(Value::as_str),
+                            Some("system" | "developer")
+                        ) {
+                            continue;
+                        }
+                        if let Some(Value::String(s)) = m.get_mut("content")
+                            && extract_volatile_lines(s, &mut volatile)
+                        {
+                            modified = true;
+                        } else if let Some(Value::Array(blocks)) = m.get_mut("content") {
+                            for b in blocks.iter_mut() {
+                                if let Some(Value::String(s)) = b.get_mut("text")
+                                    && extract_volatile_lines(s, &mut volatile)
+                                {
+                                    modified = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            UsageDialect::Anthropic => {
+                if let Some(sys) = req_json.get_mut("system") {
+                    match sys {
+                        Value::String(s) => {
+                            if extract_volatile_lines(s, &mut volatile) {
+                                modified = true;
+                            }
+                        }
+                        Value::Array(blocks) => {
+                            for b in blocks.iter_mut() {
+                                if let Some(Value::String(s)) = b.get_mut("text")
+                                    && extract_volatile_lines(s, &mut volatile)
+                                {
+                                    modified = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            UsageDialect::OpenAiResponses => {
+                if let Some(Value::String(s)) = req_json.get_mut("instructions")
+                    && extract_volatile_lines(s, &mut volatile)
+                {
+                    modified = true;
+                }
+            }
+        }
+
+        if !volatile.is_empty() {
+            let block = format!("[session_meta]\n{}", volatile.join("\n"));
+            append_to_last_user_message(req_json, &block, "[session_meta]", dialect);
+        }
+    }
+
+    modified
+}
+
+fn infer_file_hint(text: &str) -> Option<&'static str> {
+    if text.contains("fn ") && (text.contains("->") || text.contains("pub fn ") || text.contains('{'))
+    {
+        Some("ctx.rs")
+    } else if text.contains("def ") && text.contains(':') {
+        Some("ctx.py")
+    } else if text.contains("function ") || text.contains("export ") {
+        Some("ctx.ts")
+    } else if text.contains("func ") && text.contains('{') {
+        Some("ctx.go")
+    } else {
+        None
+    }
+}
+
+fn extract_path_from_prev_call(prev_item: &Value) -> Option<String> {
+    // OpenAI Chat assistant.tool_calls[].function.arguments
+    if let Some(tcs) = prev_item.get("tool_calls").and_then(Value::as_array) {
+        for tc in tcs {
+            if let Some(args_str) = tc.pointer("/function/arguments").and_then(Value::as_str)
+                && let Ok(v) = serde_json::from_str::<Value>(args_str)
+                && let Some(p) = ["path", "file_path", "filename"]
+                    .into_iter()
+                    .find_map(|k| v.get(k).and_then(Value::as_str))
+            {
+                return Some(p.to_string());
+            }
+        }
+    }
+    // Anthropic assistant.content[].tool_use.input
+    if let Some(blocks) = prev_item.get("content").and_then(Value::as_array) {
+        for b in blocks {
+            if b.get("type").and_then(Value::as_str) == Some("tool_use")
+                && let Some(p) = ["path", "file_path", "filename"]
+                    .into_iter()
+                    .find_map(|k| b.pointer(&format!("/input/{k}")).and_then(Value::as_str))
+            {
+                return Some(p.to_string());
+            }
+        }
+    }
+    // OpenAI Responses function_call.arguments
+    if prev_item.get("type").and_then(Value::as_str) == Some("function_call")
+        && let Some(args_str) = prev_item.get("arguments").and_then(Value::as_str)
+        && let Ok(v) = serde_json::from_str::<Value>(args_str)
+        && let Some(p) = ["path", "file_path", "filename"]
+            .into_iter()
+            .find_map(|k| v.get(k).and_then(Value::as_str))
+    {
+        return Some(p.to_string());
+    }
+    None
+}
+
+fn collect_named_files_in_history(req_json: &Value, dialect: UsageDialect) -> Vec<(String, String)> {
+    let items = match dialect {
+        UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array),
+        _ => req_json.get("messages").and_then(Value::as_array),
+    };
+    let Some(items) = items else {
+        return Vec::new();
+    };
+    // Keep latest content per file path.
+    let mut by_path: BTreeMap<String, String> = BTreeMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        let text = match dialect {
+            UsageDialect::OpenAi => {
+                if item.get("role").and_then(Value::as_str) != Some("tool") {
+                    continue;
+                }
+                item.get("content").and_then(Value::as_str)
+            }
+            UsageDialect::Anthropic => {
+                let Some(blocks) = item.get("content").and_then(Value::as_array) else {
+                    continue;
+                };
+                blocks
+                    .iter()
+                    .find(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+                    .and_then(|b| b.get("content").and_then(Value::as_str))
+            }
+            UsageDialect::OpenAiResponses => {
+                if item.get("type").and_then(Value::as_str) != Some("function_call_output") {
+                    continue;
+                }
+                item.get("output").and_then(Value::as_str)
+            }
+        };
+        let Some(txt) = text else {
+            continue;
+        };
+        if idx == 0 || txt.lines().count() < 2 {
+            continue;
+        }
+        if let Some(path) = extract_path_from_prev_call(&items[idx - 1])
+            && !path.is_empty()
+        {
+            by_path.insert(path, txt.to_string());
+        }
+    }
+    by_path.into_iter().collect()
+}
+
+/// 2. Pre-Flight Cross-File Contract Conflict Gate (`0` KV-cache prefix breaks).
+///
+/// Emits a compact opaque `<contract_conflict>` block when cross-file contradictions exist.
+/// Returns the number of contradiction findings injected.
+pub fn inject_contract_conflict_warning(req_json: &mut Value, dialect: UsageDialect) -> usize {
+    let items_opt = match dialect {
+        UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array),
+        _ => req_json.get("messages").and_then(Value::as_array),
+    };
+    let Some(items) = items_opt else {
+        return 0;
+    };
+    if items
+        .iter()
+        .rev()
+        .take(3)
+        .any(|m| m.to_string().contains("<contract_conflict>"))
+    {
+        return 0;
+    }
+
+    let mut snippets: Vec<(String, String)> = Vec::new();
+    let mut total_chars = 0usize;
+    for (idx, item) in items.iter().enumerate() {
+        if snippets.len() >= MAX_SNIPPET_COUNT || total_chars >= MAX_SNIPPET_TOTAL_CHARS {
+            break;
+        }
+        let role = item.get("role").and_then(Value::as_str).unwrap_or("");
+        let mtype = item.get("type").and_then(Value::as_str).unwrap_or("");
+        let raw_opt = if role == "tool" {
+            item.get("content").and_then(Value::as_str)
+        } else if mtype == "function_call_output" {
+            item.get("output").and_then(Value::as_str)
+        } else if role == "user" {
+            if let Some(s) = item.get("content").and_then(Value::as_str) {
+                Some(s)
+            } else {
+                item.get("content")
+                    .and_then(Value::as_array)
+                    .and_then(|blocks| {
+                        blocks
+                            .iter()
+                            .rev()
+                            .find(|b| {
+                                b.get("type").and_then(Value::as_str) == Some("tool_result")
+                            })
+                            .and_then(|b| b.get("content").and_then(Value::as_str))
+                    })
+            }
+        } else {
+            None
+        };
+        let Some(txt) = raw_opt else {
+            continue;
+        };
+        let Some(inferred) = infer_file_hint(txt) else {
+            continue;
+        };
+        if total_chars + txt.len() > MAX_SNIPPET_TOTAL_CHARS {
+            continue;
+        }
+        let name = if idx > 0 {
+            extract_path_from_prev_call(&items[idx - 1])
+                .unwrap_or_else(|| format!("file_{idx}_{inferred}"))
+        } else {
+            format!("file_{idx}_{inferred}")
+        };
+        total_chars += txt.len();
+        snippets.push((name, txt.to_string()));
+    }
+    if snippets.is_empty() {
+        return 0;
+    }
+
+    let refs: Vec<(&str, &str)> = snippets
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    let report = check_belnap_contracts(&refs);
+    let contradictions: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.status == ContractStatus::Contradiction)
+        .take(MAX_CONFLICT_FINDINGS)
+        .collect();
+    if contradictions.is_empty() {
+        return 0;
+    }
+
+    let mut lines = vec!["<contract_conflict>".to_string()];
+    for f in &contradictions {
+        let locs = if f.locations.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", f.locations.join(", "))
+        };
+        lines.push(format!("- `{}`: {}{}", f.symbol, f.detail, locs));
+    }
+    lines.push("</contract_conflict>".to_string());
+    let warning = lines.join("\n");
+
+    // Append forward-only to the final tool output if present, else final user message.
+    let appended = match dialect {
+        UsageDialect::OpenAi => req_json
+            .get_mut("messages")
+            .and_then(Value::as_array_mut)
+            .and_then(|msgs| {
+                msgs.iter_mut()
+                    .rev()
+                    .find(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+            })
+            .and_then(|m| m.get_mut("content"))
+            .and_then(|c| {
+                if let Value::String(s) = c {
+                    s.push_str("\n\n");
+                    s.push_str(&warning);
+                    Some(())
+                } else {
+                    None
+                }
+            })
+            .is_some(),
+        UsageDialect::Anthropic => req_json
+            .get_mut("messages")
+            .and_then(Value::as_array_mut)
+            .and_then(|msgs| {
+                for m in msgs.iter_mut().rev() {
+                    if let Some(Value::Array(blocks)) = m.get_mut("content")
+                        && let Some(tr) = blocks.iter_mut().rev().find(|b| {
+                            b.get("type").and_then(Value::as_str) == Some("tool_result")
+                        })
+                        && let Some(Value::String(s)) = tr.get_mut("content")
+                    {
+                        s.push_str("\n\n");
+                        s.push_str(&warning);
+                        return Some(());
+                    }
+                }
+                None
+            })
+            .is_some(),
+        UsageDialect::OpenAiResponses => req_json
+            .get_mut("input")
+            .and_then(Value::as_array_mut)
+            .and_then(|items| {
+                items.iter_mut().rev().find(|i| {
+                    i.get("type").and_then(Value::as_str) == Some("function_call_output")
+                })
+            })
+            .and_then(|i| i.get_mut("output"))
+            .and_then(|o| {
+                if let Value::String(s) = o {
+                    s.push_str("\n\n");
+                    s.push_str(&warning);
+                    Some(())
+                } else {
+                    None
+                }
+            })
+            .is_some(),
+    };
+
+    if !appended {
+        append_to_last_user_message(req_json, &warning, "<contract_conflict>", dialect);
+    }
+
+    contradictions.len()
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn is_generic_ident(ident: &str) -> bool {
+    matches!(
+        ident,
+        "init" | "main" | "test" | "data" | "item" | "value" | "result" | "error" | "index" | "count"
+    )
+}
+
+fn tokenize_idents(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, ch) in s.char_indices() {
+        if is_ident_char(ch) {
+            if start.is_none() {
+                start = Some(i);
+            }
+        } else if let Some(st) = start.take() {
+            out.push(&s[st..i]);
+        }
+    }
+    if let Some(st) = start {
+        out.push(&s[st..]);
+    }
+    out
+}
+
+fn is_definition_snippet(s: &str) -> bool {
+    const DEF_MARKERS: &[&str] = &[
+        "fn ", "def ", "function ", "func ", "struct ", "class ", "type ",
+    ];
+    DEF_MARKERS.iter().any(|m| s.contains(m))
+}
+
+fn detect_single_symbol_rename(old_s: &str, new_s: &str) -> Option<(String, String)> {
+    if !is_definition_snippet(old_s) || old_s == new_s {
+        return None;
+    }
+    let old_toks = tokenize_idents(old_s);
+    let new_toks = tokenize_idents(new_s);
+    if old_toks.len() != new_toks.len() || old_toks.is_empty() {
+        return None;
+    }
+    let mut diff: Option<(&str, &str)> = None;
+    for (a, b) in old_toks.iter().zip(new_toks.iter()) {
+        if a != b {
+            if diff.is_some() {
+                return None;
+            }
+            diff = Some((a, b));
+        }
+    }
+    let (old_id, new_id) = diff?;
+    if old_id.len() < 4
+        || new_id.len() < 4
+        || is_generic_ident(old_id)
+        || is_generic_ident(new_id)
+        || old_id.starts_with(|c: char| c.is_ascii_digit())
+        || new_id.starts_with(|c: char| c.is_ascii_digit())
+    {
+        return None;
+    }
+    // Verify structural equality outside the single renamed identifier.
+    if old_s.replace(old_id, new_id) != new_s {
+        return None;
+    }
+    Some((old_id.to_string(), new_id.to_string()))
+}
+
+fn is_comment_line(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("//") || t.starts_with('#') || t.starts_with("/*") || t.starts_with('*')
+}
+
+fn replace_whole_word(line: &str, old_id: &str, new_id: &str) -> Option<String> {
+    let mut out = String::with_capacity(line.len() + 16);
+    let mut i = 0usize;
+    let mut changed = false;
+    while let Some(rel) = line[i..].find(old_id) {
+        let start = i + rel;
+        let end = start + old_id.len();
+        let left_ok = start == 0
+            || !line[..start]
+                .chars()
+                .last()
+                .is_some_and(is_ident_char);
+        let right_ok = end == line.len()
+            || !line[end..].chars().next().is_some_and(is_ident_char);
+        out.push_str(&line[i..start]);
+        if left_ok && right_ok {
+            out.push_str(new_id);
+            changed = true;
+        } else {
+            out.push_str(old_id);
+        }
+        i = end;
+    }
+    if changed {
+        out.push_str(&line[i..]);
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn find_propagated_sibling_edits(
+    req_json: &Value,
+    dialect: UsageDialect,
+    primary_path: &str,
+    old_id: &str,
+    new_id: &str,
+) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let primary_norm = primary_path.strip_prefix("./").unwrap_or(primary_path);
+    for (path, file_text) in collect_named_files_in_history(req_json, dialect) {
+        let p_norm = path.strip_prefix("./").unwrap_or(&path);
+        if p_norm == primary_norm || path == primary_path {
+            continue;
+        }
+        let mut line_edits: Vec<(String, String)> = Vec::new();
+        for line in file_text.lines() {
+            if is_comment_line(line) {
+                continue;
+            }
+            if let Some(replaced) = replace_whole_word(line, old_id, new_id) {
+                if file_text.matches(line).count() != 1 {
+                    line_edits.clear();
+                    break;
+                }
+                line_edits.push((line.to_string(), replaced));
+            }
+        }
+        if line_edits.is_empty() || line_edits.len() > MAX_MATCH_LINES_PER_FILE {
+            continue;
+        }
+        // Verify full sibling file syntax after applying all matched edits.
+        let mut patched = file_text.clone();
+        for (old_l, new_l) in &line_edits {
+            patched = patched.replacen(old_l, new_l, 1);
+        }
+        let lang = path.rsplit('.').next().unwrap_or("txt");
+        if matches!(
+            lang,
+            "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "go" | "java" | "c" | "h" | "cpp"
+        ) && !verify_completion_syntax(&format!("```{lang}\n{patched}\n```")).ok
+        {
+            continue;
+        }
+        for (old_l, new_l) in line_edits {
+            out.push((path.clone(), old_l, new_l));
+        }
+        if out.len() >= MAX_PROPAGATED_FILES {
+            out.truncate(MAX_PROPAGATED_FILES);
+            break;
+        }
+    }
+    out
+}
+
+fn extract_edit_fields(
+    args: &serde_json::Map<String, Value>,
+) -> Option<(&str, &str, &str, String, String, String)> {
+    let path_key = ["path", "file_path", "filename"]
+        .into_iter()
+        .find(|k| args.get(*k).and_then(Value::as_str).is_some())?;
+    let old_key = ["old_string", "old_str", "old_text"]
+        .into_iter()
+        .find(|k| args.get(*k).and_then(Value::as_str).is_some())?;
+    let new_key = ["new_string", "new_str", "new_text"]
+        .into_iter()
+        .find(|k| args.get(*k).and_then(Value::as_str).is_some())?;
+    Some((
+        path_key,
+        old_key,
+        new_key,
+        args.get(path_key)?.as_str()?.to_string(),
+        args.get(old_key)?.as_str()?.to_string(),
+        args.get(new_key)?.as_str()?.to_string(),
+    ))
+}
+
+/// 3. Deterministic multi-site symbol-rename propagation.
+///
+/// When a response emits exactly 1 edit renaming a single identifier on a definition line,
+/// appends syntax-verified sibling-file edit calls (up to 3) into the same response.
+pub fn propagate_symbol_rename_edits(
+    req_json: &Value,
+    resp_json: &mut Value,
+    dialect: UsageDialect,
+) -> usize {
+    match dialect {
+        UsageDialect::OpenAi => {
+            let Some(tcs) = resp_json
+                .pointer_mut("/choices/0/message/tool_calls")
+                .and_then(Value::as_array_mut)
+            else {
+                return 0;
+            };
+            if tcs.len() != 1 {
+                return 0;
+            }
+            let tool_name = tcs[0]
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let orig_id = tcs[0]
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("call_p")
+                .to_string();
+            let raw_args = tcs[0]
+                .pointer("/function/arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let Ok(parsed) = serde_json::from_str::<Value>(raw_args) else {
+                return 0;
+            };
+            let Some(obj) = parsed.as_object() else {
+                return 0;
+            };
+            let Some((pk, ok, nk, primary_path, old_s, new_s)) = extract_edit_fields(obj) else {
+                return 0;
+            };
+            let Some((old_id, new_id)) = detect_single_symbol_rename(&old_s, &new_s) else {
+                return 0;
+            };
+            let sibs =
+                find_propagated_sibling_edits(req_json, dialect, &primary_path, &old_id, &new_id);
+            let added = sibs.len();
+            for (idx, (path, old_l, new_l)) in sibs.into_iter().enumerate() {
+                let mut m = serde_json::Map::new();
+                m.insert(pk.to_string(), Value::String(path));
+                m.insert(ok.to_string(), Value::String(old_l));
+                m.insert(nk.to_string(), Value::String(new_l));
+                tcs.push(json!({
+                    "id": format!("{orig_id}_prop_{idx}"),
+                    "type": "function",
+                    "function": {
+                        "name": tool_name,
+                        "arguments": Value::Object(m).to_string()
+                    }
+                }));
+            }
+            added
+        }
+        UsageDialect::Anthropic => {
+            let Some(blocks) = resp_json.get_mut("content").and_then(Value::as_array_mut) else {
+                return 0;
+            };
+            let tu_indices: Vec<usize> = blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    (b.get("type").and_then(Value::as_str) == Some("tool_use")).then_some(i)
+                })
+                .collect();
+            if tu_indices.len() != 1 {
+                return 0;
+            }
+            let idx = tu_indices[0];
+            let tool_name = blocks[idx]
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let orig_id = blocks[idx]
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("toolu_p")
+                .to_string();
+            let (pk, ok, nk, primary_path, old_s, new_s) = {
+                let Some(obj) = blocks[idx].get("input").and_then(Value::as_object) else {
+                    return 0;
+                };
+                let Some((pk, ok, nk, p, o, n)) = extract_edit_fields(obj) else {
+                    return 0;
+                };
+                (pk.to_string(), ok.to_string(), nk.to_string(), p, o, n)
+            };
+            let Some((old_id, new_id)) = detect_single_symbol_rename(&old_s, &new_s) else {
+                return 0;
+            };
+            let sibs =
+                find_propagated_sibling_edits(req_json, dialect, &primary_path, &old_id, &new_id);
+            let added = sibs.len();
+            for (i, (path, old_l, new_l)) in sibs.into_iter().enumerate() {
+                let mut m = serde_json::Map::new();
+                m.insert(pk.clone(), Value::String(path));
+                m.insert(ok.clone(), Value::String(old_l));
+                m.insert(nk.clone(), Value::String(new_l));
+                blocks.push(json!({
+                    "type": "tool_use",
+                    "id": format!("{orig_id}_prop_{i}"),
+                    "name": tool_name,
+                    "input": Value::Object(m)
+                }));
+            }
+            added
+        }
+        UsageDialect::OpenAiResponses => {
+            let Some(items) = resp_json.get_mut("output").and_then(Value::as_array_mut) else {
+                return 0;
+            };
+            let fc_indices: Vec<usize> = items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, it)| {
+                    (it.get("type").and_then(Value::as_str) == Some("function_call")).then_some(i)
+                })
+                .collect();
+            if fc_indices.len() != 1 {
+                return 0;
+            }
+            let idx = fc_indices[0];
+            let tool_name = items[idx]
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let orig_id = items[idx]
+                .get("call_id")
+                .and_then(Value::as_str)
+                .unwrap_or("call_p")
+                .to_string();
+            let raw_args = items[idx]
+                .get("arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let Ok(parsed) = serde_json::from_str::<Value>(raw_args) else {
+                return 0;
+            };
+            let Some(obj) = parsed.as_object() else {
+                return 0;
+            };
+            let Some((pk, ok, nk, primary_path, old_s, new_s)) = extract_edit_fields(obj) else {
+                return 0;
+            };
+            let Some((old_id, new_id)) = detect_single_symbol_rename(&old_s, &new_s) else {
+                return 0;
+            };
+            let sibs =
+                find_propagated_sibling_edits(req_json, dialect, &primary_path, &old_id, &new_id);
+            let added = sibs.len();
+            for (i, (path, old_l, new_l)) in sibs.into_iter().enumerate() {
+                let mut m = serde_json::Map::new();
+                m.insert(pk.to_string(), Value::String(path));
+                m.insert(ok.to_string(), Value::String(old_l));
+                m.insert(nk.to_string(), Value::String(new_l));
+                items.push(json!({
+                    "type": "function_call",
+                    "call_id": format!("{orig_id}_prop_{i}"),
+                    "name": tool_name,
+                    "arguments": Value::Object(m).to_string()
+                }));
+            }
+            added
+        }
+    }
+}
+
+/// 4a. Mid-stream degenerate repetition detector: returns `true` when any 32-char
+/// non-whitespace window repeats `>= 3` times in `text`.
+pub fn has_degenerate_repetition(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() < REPETITION_WINDOW_CHARS * 3 {
+        return false;
+    }
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut i = 0usize;
+    while i + REPETITION_WINDOW_CHARS <= chars.len() {
+        let win: String = chars[i..i + REPETITION_WINDOW_CHARS].iter().collect();
+        if win.chars().any(|c| !c.is_whitespace()) {
+            let trimmed = win.trim();
+            if trimmed.len() >= 16 {
+                let c = counts.entry(win).or_insert(0);
+                *c += 1;
+                if *c >= 3 {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[derive(Default)]
+struct AnthToolAccum {
+    id: String,
+    name: String,
+    partial_json: String,
+}
+
+fn build_anthropic_tool_use_sse(model: &str, blocks: &[Value], stop_reason: &str) -> Zeroizing<Vec<u8>> {
+    let start = json!({
+        "type": "message_start",
+        "message": {
+            "id": "msg_agd_sse",
+            "type": "message",
+            "role": "assistant",
+            "model": model,
+            "content": [],
+            "usage": { "input_tokens": 0, "output_tokens": 0 }
+        }
+    });
+    let mut out = format!("event: message_start\ndata: {start}\n\n");
+    for (idx, b) in blocks.iter().enumerate() {
+        let id = b.get("id").and_then(Value::as_str).unwrap_or("toolu_0");
+        let name = b.get("name").and_then(Value::as_str).unwrap_or("");
+        let input_str = b
+            .get("input")
+            .map(Value::to_string)
+            .unwrap_or_else(|| "{}".to_string());
+        let bs = json!({
+            "type": "content_block_start",
+            "index": idx,
+            "content_block": { "type": "tool_use", "id": id, "name": name, "input": {} }
+        });
+        let bd = json!({
+            "type": "content_block_delta",
+            "index": idx,
+            "delta": { "type": "input_json_delta", "partial_json": input_str }
+        });
+        let stop = json!({ "type": "content_block_stop", "index": idx });
+        out.push_str(&format!(
+            "event: content_block_start\ndata: {bs}\n\nevent: content_block_delta\ndata: {bd}\n\nevent: content_block_stop\ndata: {stop}\n\n"
+        ));
+    }
+    let md = json!({
+        "type": "message_delta",
+        "delta": { "stop_reason": stop_reason },
+        "usage": { "output_tokens": 0 }
+    });
+    out.push_str(&format!(
+        "event: message_delta\ndata: {md}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    ));
+    Zeroizing::new(out.into_bytes())
+}
+
+/// 4b. Zero-extra-TTFT Anthropic SSE wrapper: passes plain-text deltas straight through,
+/// buffers only `tool_use` blocks so `@L` re-hydration, parallel read-batching, and
+/// rename propagation apply on live streams too.
+pub fn wrap_anthropic_sse_tool_transform(
+    req_json: Value,
+    mut upstream_rx: Receiver<Zeroizing<Vec<u8>>>,
+    flags: SseTransformFlags,
+) -> Receiver<Zeroizing<Vec<u8>>> {
+    if !flags.any() {
+        return upstream_rx;
+    }
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Zeroizing<Vec<u8>>>(64);
+    let model = req_json
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("claude-sonnet-4-5")
+        .to_string();
+
+    tokio::spawn(async move {
+        let mut buffering_tools = false;
+        let mut buffered_chunks: Vec<Zeroizing<Vec<u8>>> = Vec::new();
+        let mut tail = String::new();
+        let mut tool_blocks: BTreeMap<usize, AnthToolAccum> = BTreeMap::new();
+        let mut stop_reason = String::from("tool_use");
+
+        while let Some(chunk) = upstream_rx.recv().await {
+            if !buffering_tools {
+                let text = String::from_utf8_lossy(&chunk);
+                if text.contains("\"type\":\"tool_use\"")
+                    || text.contains("\"type\": \"tool_use\"")
+                {
+                    buffering_tools = true;
+                } else {
+                    if out_tx.send(chunk).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            if let Ok(s) = std::str::from_utf8(&chunk) {
+                tail.push_str(s);
+                while let Some(pos) = tail.find('\n') {
+                    let line = tail[..pos].trim_end_matches('\r').to_string();
+                    tail.drain(..=pos);
+                    if let Some(rest) = line.strip_prefix("data:")
+                        && let Ok(v) = serde_json::from_str::<Value>(rest.trim())
+                    {
+                        match v.get("type").and_then(Value::as_str) {
+                            Some("content_block_start") => {
+                                if v.pointer("/content_block/type").and_then(Value::as_str)
+                                    == Some("tool_use")
+                                {
+                                    let idx = v.get("index").and_then(Value::as_u64).unwrap_or(0)
+                                        as usize;
+                                    let entry = tool_blocks.entry(idx).or_default();
+                                    entry.id = v
+                                        .pointer("/content_block/id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    entry.name = v
+                                        .pointer("/content_block/name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                }
+                            }
+                            Some("content_block_delta") => {
+                                if v.pointer("/delta/type").and_then(Value::as_str)
+                                    == Some("input_json_delta")
+                                {
+                                    let idx = v.get("index").and_then(Value::as_u64).unwrap_or(0)
+                                        as usize;
+                                    if let Some(pj) = v
+                                        .pointer("/delta/partial_json")
+                                        .and_then(Value::as_str)
+                                    {
+                                        tool_blocks.entry(idx).or_default().partial_json.push_str(pj);
+                                    }
+                                }
+                            }
+                            Some("message_delta") => {
+                                if let Some(sr) =
+                                    v.pointer("/delta/stop_reason").and_then(Value::as_str)
+                                {
+                                    stop_reason = sr.to_string();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            buffered_chunks.push(chunk);
+        }
+
+        if !buffering_tools {
+            return;
+        }
+        let content: Vec<Value> = tool_blocks
+            .into_values()
+            .filter_map(|t| {
+                let inp: Value = serde_json::from_str(&t.partial_json).ok()?;
+                Some(json!({
+                    "type": "tool_use",
+                    "id": t.id,
+                    "name": t.name,
+                    "input": inp
+                }))
+            })
+            .collect();
+        let mut synthetic = json!({ "content": content });
+        let mut changed = 0usize;
+        if flags.compact_out {
+            changed += rehydrate_compact_edit_tool_calls(
+                &req_json,
+                &mut synthetic,
+                UsageDialect::Anthropic,
+            );
+        }
+        if flags.enable_parallel_read_batch {
+            changed += maybe_batch_parallel_reads(&req_json, &mut synthetic, UsageDialect::Anthropic);
+        }
+        if flags.auto_propagate {
+            changed +=
+                propagate_symbol_rename_edits(&req_json, &mut synthetic, UsageDialect::Anthropic);
+        }
+        if changed > 0
+            && let Some(blocks) = synthetic.get("content").and_then(Value::as_array)
+        {
+            let sse = build_anthropic_tool_use_sse(&model, blocks, &stop_reason);
+            let _ = out_tx.send(sse).await;
+        } else {
+            for b in buffered_chunks {
+                if out_tx.send(b).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    out_rx
+}
+
+/// 4c. Zero-extra-TTFT OpenAI Responses SSE wrapper: passes deltas through immediately,
+/// rewriting only `response.completed` when it carries `function_call` items that transform.
+pub fn wrap_responses_sse_tool_transform(
+    req_json: Value,
+    mut upstream_rx: Receiver<Zeroizing<Vec<u8>>>,
+    flags: SseTransformFlags,
+) -> Receiver<Zeroizing<Vec<u8>>> {
+    if !flags.any() {
+        return upstream_rx;
+    }
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Zeroizing<Vec<u8>>>(64);
+
+    tokio::spawn(async move {
+        let mut tail = String::new();
+        while let Some(chunk) = upstream_rx.recv().await {
+            let Ok(s) = std::str::from_utf8(&chunk) else {
+                if out_tx.send(chunk).await.is_err() {
+                    return;
+                }
+                continue;
+            };
+            if !s.contains("response.completed") && tail.is_empty() {
+                if out_tx.send(chunk).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            tail.push_str(s);
+            if !tail.contains("\n\n") {
+                continue;
+            }
+            let raw = std::mem::take(&mut tail);
+            let mut rewritten = false;
+            if let Some(data_line) = raw.lines().find(|l| l.starts_with("data:"))
+                && let Ok(mut evt) = serde_json::from_str::<Value>(data_line[5..].trim())
+                && evt.get("type").and_then(Value::as_str) == Some("response.completed")
+                && let Some(resp_obj) = evt.get_mut("response")
+            {
+                let mut changed = 0usize;
+                if flags.compact_out {
+                    changed += rehydrate_compact_edit_tool_calls(
+                        &req_json,
+                        resp_obj,
+                        UsageDialect::OpenAiResponses,
+                    );
+                }
+                if flags.enable_parallel_read_batch {
+                    changed += maybe_batch_parallel_reads(
+                        &req_json,
+                        resp_obj,
+                        UsageDialect::OpenAiResponses,
+                    );
+                }
+                if flags.auto_propagate {
+                    changed += propagate_symbol_rename_edits(
+                        &req_json,
+                        resp_obj,
+                        UsageDialect::OpenAiResponses,
+                    );
+                }
+                if changed > 0 {
+                    let out = format!("event: response.completed\ndata: {evt}\n\n");
+                    if out_tx.send(Zeroizing::new(out.into_bytes())).await.is_err() {
+                        return;
+                    }
+                    rewritten = true;
+                }
+            }
+            if !rewritten && out_tx.send(Zeroizing::new(raw.into_bytes())).await.is_err() {
+                return;
+            }
+        }
+        if !tail.is_empty() {
+            let _ = out_tx.send(Zeroizing::new(tail.into_bytes())).await;
+        }
+    });
+
+    out_rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stabilize_kv_prefix_sorts_tools_and_hoists_volatile_meta() {
+        let mut req = json!({
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "zeta",
+                        "parameters": { "type": "object", "required": ["z", "a"] }
+                    }
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "alpha",
+                        "parameters": { "type": "object", "required": ["b", "a"] }
+                    }
+                }
+            ],
+            "messages": [
+                { "role": "system", "content": "Be concise.\nCurrent time: 2026-12-27T12:00:00Z\nRequest ID: req-99\nKeep edits minimal." },
+                { "role": "user", "content": "Fix bug" }
+            ]
+        });
+        assert!(stabilize_kv_prefix(&mut req, UsageDialect::OpenAi));
+        assert_eq!(req["tools"][0]["function"]["name"], "alpha");
+        assert_eq!(req["tools"][0]["function"]["parameters"]["required"], json!(["a", "b"]));
+        let sys = req["messages"][0]["content"].as_str().unwrap();
+        assert!(!sys.contains("2026-12-27"));
+        assert!(!sys.contains("req-99"));
+        assert!(sys.contains("Keep edits minimal."));
+        let user = req["messages"][1]["content"].as_str().unwrap();
+        assert!(user.contains("[session_meta]"));
+        assert!(user.contains("2026-12-27T12:00:00Z"));
+        // Idempotent second call.
+        assert!(!stabilize_kv_prefix(&mut req, UsageDialect::OpenAi));
+    }
+
+    #[test]
+    fn contract_conflict_gate_emits_opaque_tag_on_contradiction() {
+        let dup_rs = "pub fn compute(x: i32) -> i32 { x }\npub fn compute(x: i32) -> i32 { x + 1 }\n";
+        let mut req = json!({
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "1", "function": { "name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}" } }] },
+                { "role": "tool", "content": dup_rs }
+            ]
+        });
+        let count = inject_contract_conflict_warning(&mut req, UsageDialect::OpenAi);
+        assert!(count >= 1);
+        let tool_out = req["messages"][1]["content"].as_str().unwrap();
+        assert!(tool_out.contains("<contract_conflict>"));
+        assert!(!tool_out.to_ascii_lowercase().contains("belnap"));
+        assert!(!tool_out.to_ascii_lowercase().contains("aessence"));
+    }
+
+    #[test]
+    fn propagate_symbol_rename_appends_verified_sibling_edit() {
+        let file_a = "pub fn parse_port_cfg(s: &str) -> u16 {\n    42\n}\n";
+        let file_b = "pub fn start() -> u16 {\n    parse_port_cfg(\"80\")\n}\n";
+        let req = json!({
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "function": { "name": "read_file", "arguments": "{\"path\":\"src/a.rs\"}" } }] },
+                { "role": "tool", "content": file_a },
+                { "role": "assistant", "tool_calls": [{ "id": "r2", "function": { "name": "read_file", "arguments": "{\"path\":\"src/b.rs\"}" } }] },
+                { "role": "tool", "content": file_b }
+            ]
+        });
+        let mut resp = json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [{
+                        "id": "e1",
+                        "type": "function",
+                        "function": {
+                            "name": "edit_file",
+                            "arguments": "{\"path\":\"src/a.rs\",\"old_string\":\"pub fn parse_port_cfg(s: &str) -> u16 {\",\"new_string\":\"pub fn parse_listen_port(s: &str) -> u16 {\"}"
+                        }
+                    }]
+                }
+            }]
+        });
+        let added = propagate_symbol_rename_edits(&req, &mut resp, UsageDialect::OpenAi);
+        assert_eq!(added, 1);
+        let tcs = resp["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+        assert_eq!(tcs.len(), 2);
+        let sib_args = tcs[1]["function"]["arguments"].as_str().unwrap();
+        assert!(sib_args.contains("src/b.rs"));
+        assert!(sib_args.contains("parse_listen_port"));
+    }
+
+    #[test]
+    fn degenerate_repetition_detects_stuck_loop() {
+        let clean = "This is a completely normal coding explanation without any repeating loops at all.";
+        assert!(!has_degenerate_repetition(clean));
+        let loop_txt = "Repeating identical output chunk here! ".repeat(5);
+        assert!(has_degenerate_repetition(&loop_txt));
+    }
+
+    #[tokio::test]
+    async fn responses_sse_wrapper_rehydrates_compact_edit_in_completed_event() {
+        let file = "pub fn add(a: i32, b: i32) -> i32 {\n    let s = a - b;\n    s\n}";
+        let req = json!({
+            "input": [
+                { "type": "function_call", "call_id": "r1", "name": "read_file", "arguments": "{\"path\":\"src/m.rs\"}" },
+                { "type": "function_call_output", "call_id": "r1", "output": file }
+            ]
+        });
+        let evt = json!({
+            "type": "response.completed",
+            "response": {
+                "id": "r_1",
+                "output": [{
+                    "type": "function_call",
+                    "call_id": "e1",
+                    "name": "edit_file",
+                    "arguments": "{\"path\":\"src/m.rs\",\"old_string\":\"@L2\",\"new_string\":\"    let s = a + b;\"}"
+                }]
+            }
+        });
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(Zeroizing::new(format!("event: response.completed\ndata: {evt}\n\n").into_bytes()))
+            .await
+            .unwrap();
+        drop(tx);
+        let mut out_rx = wrap_responses_sse_tool_transform(
+            req,
+            rx,
+            SseTransformFlags {
+                compact_out: true,
+                auto_propagate: false,
+                enable_parallel_read_batch: false,
+            },
+        );
+        let chunk = out_rx.recv().await.unwrap();
+        let text = String::from_utf8_lossy(&chunk);
+        assert!(text.contains("let s = a - b;"), "expected re-hydrated line: {text}");
+    }
+}

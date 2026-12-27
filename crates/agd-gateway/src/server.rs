@@ -920,11 +920,26 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             .headers
             .get("x-agd-compact-out")
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+        let stabilize_prefix = req
+            .headers
+            .get("x-agd-stabilize-prefix")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+        let epistemic_guard = req
+            .headers
+            .get("x-agd-epistemic-guard")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+        let auto_propagate = req
+            .headers
+            .get("x-agd-auto-propagate")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
         let meta = crate::openai_proxy::ProxyRequestMeta {
             tenant_id: auth.tenant_id.clone(),
             auto_routing,
             concise,
             compact_out,
+            stabilize_prefix,
+            epistemic_guard,
+            auto_propagate,
             usage_ledger: Some(Arc::clone(&state.zdr_meter)),
             shared_pool: state.shared_pool.clone(),
         };
@@ -1026,11 +1041,26 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             .headers
             .get("x-agd-compact-out")
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+        let stabilize_prefix = req
+            .headers
+            .get("x-agd-stabilize-prefix")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+        let epistemic_guard = req
+            .headers
+            .get("x-agd-epistemic-guard")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+        let auto_propagate = req
+            .headers
+            .get("x-agd-auto-propagate")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
         let meta = crate::openai_proxy::ProxyRequestMeta {
             tenant_id: auth.tenant_id.clone(),
             auto_routing,
             concise,
             compact_out,
+            stabilize_prefix,
+            epistemic_guard,
+            auto_propagate,
             usage_ledger: Some(Arc::clone(&state.zdr_meter)),
             shared_pool: state.shared_pool.clone(),
         };

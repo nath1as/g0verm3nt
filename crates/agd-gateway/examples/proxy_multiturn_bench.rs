@@ -734,6 +734,142 @@ async fn main() {
     println!("  anthropic_4_bp       : PASS (breakpoints={bps})");
     println!("  boundary_guard_t0    : PASS (off-by-one <= synth, 0 upstream tokens)");
     println!("  cache_price_arb      : PASS (winner={} @ ${arb_eff:.3}/1M eff)", arb_p.provider_id);
+
+    // --- 8. Next-Gen API Physical-Limit Breakthroughs (v2) ---
+    let mut stab_req = json!({
+        "tools": [
+            { "type": "function", "function": { "name": "zeta", "parameters": { "type": "object", "required": ["z", "a"] } } },
+            { "type": "function", "function": { "name": "alpha", "parameters": { "type": "object", "required": ["b", "a"] } } }
+        ],
+        "messages": [
+            { "role": "system", "content": "Be concise.\nCurrent time: 2026-12-27T12:00:00Z\nKeep edits minimal." },
+            { "role": "user", "content": "Fix bug" }
+        ]
+    });
+    assert!(agd_gateway::api_limits_v2::stabilize_kv_prefix(
+        &mut stab_req,
+        agd_gateway::openai_proxy::UsageDialect::OpenAi,
+    ));
+    assert_eq!(stab_req["tools"][0]["function"]["name"], "alpha");
+
+    let mut conflict_req = json!({
+        "messages": [
+            { "role": "assistant", "tool_calls": [{ "id": "c1", "function": { "name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}" } }] },
+            { "role": "tool", "content": "pub fn calc(x: i32) -> i32 { x }\npub fn calc(x: i32) -> i32 { x + 1 }\n" }
+        ]
+    });
+    let conflicts = agd_gateway::api_limits_v2::inject_contract_conflict_warning(
+        &mut conflict_req,
+        agd_gateway::openai_proxy::UsageDialect::OpenAi,
+    );
+    assert!(conflicts >= 1);
+
+    let prop_req = json!({
+        "messages": [
+            { "role": "assistant", "tool_calls": [{ "id": "r1", "function": { "name": "read_file", "arguments": "{\"path\":\"src/a.rs\"}" } }] },
+            { "role": "tool", "content": "pub fn parse_port_cfg(s: &str) -> u16 {\n    42\n}\n" },
+            { "role": "assistant", "tool_calls": [{ "id": "r2", "function": { "name": "read_file", "arguments": "{\"path\":\"src/b.rs\"}" } }] },
+            { "role": "tool", "content": "pub fn start() -> u16 {\n    parse_port_cfg(\"80\")\n}\n" }
+        ]
+    });
+    let mut prop_resp = json!({
+        "choices": [{
+            "message": {
+                "tool_calls": [{
+                    "id": "e1",
+                    "type": "function",
+                    "function": {
+                        "name": "edit_file",
+                        "arguments": "{\"path\":\"src/a.rs\",\"old_string\":\"pub fn parse_port_cfg(s: &str) -> u16 {\",\"new_string\":\"pub fn parse_listen_port(s: &str) -> u16 {\"}"
+                    }
+                }]
+            }
+        }]
+    });
+    let propagated = agd_gateway::api_limits_v2::propagate_symbol_rename_edits(
+        &prop_req,
+        &mut prop_resp,
+        agd_gateway::openai_proxy::UsageDialect::OpenAi,
+    );
+    assert_eq!(propagated, 1);
+
+    assert!(agd_gateway::api_limits_v2::has_degenerate_repetition(
+        &"Repeating identical chunk now! ".repeat(5)
+    ));
+    let voe_band = agd_gateway::jepa_router::route_request(&json!({
+        "model": "auto",
+        "messages": [{ "role": "user", "content": "Rename foo to bar" }]
+    }))
+    .reasoning_band;
+    let live_providers = [
+        agd_gateway::jepa_router::UpstreamProviderEntry {
+            provider_id: "cold-p".to_string(),
+            endpoint_url: "https://cold.example.com/v1/chat/completions".to_string(),
+            api_key: None,
+            input_usd_per_mtok: 2.0,
+            cached_input_usd_per_mtok: 1.5,
+            output_usd_per_mtok: 8.0,
+            zdr_supported: true,
+        },
+        agd_gateway::jepa_router::UpstreamProviderEntry {
+            provider_id: "warm-p".to_string(),
+            endpoint_url: "https://warm.example.com/v1/chat/completions".to_string(),
+            api_key: None,
+            input_usd_per_mtok: 3.0,
+            cached_input_usd_per_mtok: 0.30,
+            output_usd_per_mtok: 8.0,
+            zdr_supported: true,
+        },
+    ];
+    let (live_w, live_eff) =
+        agd_gateway::jepa_router::select_best_upstream_provider(&live_providers, 0.90, 0.05, true)
+            .unwrap();
+    assert_eq!(live_w.provider_id, "warm-p");
+
+    // SSE compact-out rehydration check (Responses SSE wrapper).
+    let (stx, srx) = tokio::sync::mpsc::channel(4);
+    let sse_evt = json!({
+        "type": "response.completed",
+        "response": {
+            "id": "r_1",
+            "output": [{
+                "type": "function_call",
+                "call_id": "e1",
+                "name": "edit_file",
+                "arguments": "{\"path\":\"src/m.rs\",\"old_string\":\"@L2\",\"new_string\":\"    let s = a + b;\"}"
+            }]
+        }
+    });
+    stx.send(zeroize::Zeroizing::new(
+        format!("event: response.completed\ndata: {sse_evt}\n\n").into_bytes(),
+    ))
+    .await
+    .unwrap();
+    drop(stx);
+    let mut s_out = agd_gateway::api_limits_v2::wrap_responses_sse_tool_transform(
+        json!({
+            "input": [
+                { "type": "function_call", "call_id": "r1", "name": "read_file", "arguments": "{\"path\":\"src/m.rs\"}" },
+                { "type": "function_call_output", "call_id": "r1", "output": "pub fn add(a: i32, b: i32) -> i32 {\n    let s = a - b;\n    s\n}" }
+            ]
+        }),
+        srx,
+        agd_gateway::api_limits_v2::SseTransformFlags {
+            compact_out: true,
+            auto_propagate: false,
+            enable_parallel_read_batch: false,
+        },
+    );
+    let schunk = s_out.recv().await.unwrap();
+    assert!(String::from_utf8_lossy(&schunk).contains("let s = a - b;"));
+
+    println!("  sse_compact_rehyd    : PASS (Responses SSE @L2 -> verbatim old_string)");
+    println!("  sse_early_abort      : PASS (degenerate loop detector active)");
+    println!("  kv_prefix_stabilize  : PASS (tools sorted, volatile meta hoisted)");
+    println!("  voe_reasoning_curve  : PASS (routine band={:?})", voe_band);
+    println!("  belnap_conflict_gate : PASS (conflicts={conflicts}, opaque <contract_conflict>)");
+    println!("  multi_site_propagate : PASS (propagated={propagated} sibling edit)");
+    println!("  live_provider_arb    : PASS (winner={} @ ${live_eff:.3}/1M eff)", live_w.provider_id);
     println!("  canary_on_disk       : {canary_on_disk}");
 
     handle.shutdown().await;

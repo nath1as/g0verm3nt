@@ -61,6 +61,52 @@ struct Cli {
     upstream_anthropic_version: String,
     #[arg(long, default_value_t = false)]
     allow_loopback_upstream: bool,
+    /// Optional upstream provider pool for cache-aware arbitrage:
+    /// `id|url|in_usd|cached_usd|out_usd|zdr[|api_key_env]` (repeatable).
+    #[arg(long = "upstream-providers")]
+    upstream_providers: Vec<String>,
+}
+
+fn parse_upstream_providers(
+    specs: &[String],
+) -> Result<Vec<agd_gateway::jepa_router::UpstreamProviderEntry>, String> {
+    let mut out = Vec::new();
+    for raw in specs {
+        for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let parts: Vec<&str> = entry.split('|').collect();
+            if parts.len() < 6 || parts.len() > 7 {
+                return Err(format!(
+                    "invalid --upstream-providers entry '{entry}': expected id|url|in_usd|cached_usd|out_usd|zdr[|api_key_env]"
+                ));
+            }
+            let input_usd: f64 = parts[2]
+                .parse()
+                .map_err(|_| format!("invalid in_usd in '{entry}'"))?;
+            let cached_usd: f64 = parts[3]
+                .parse()
+                .map_err(|_| format!("invalid cached_usd in '{entry}'"))?;
+            let out_usd: f64 = parts[4]
+                .parse()
+                .map_err(|_| format!("invalid out_usd in '{entry}'"))?;
+            let zdr = matches!(parts[5].to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+            let api_key = parts
+                .get(6)
+                .filter(|s| !s.is_empty())
+                .and_then(|env_name| std::env::var(env_name).ok())
+                .filter(|v| !v.is_empty())
+                .map(Zeroizing::new);
+            out.push(agd_gateway::jepa_router::UpstreamProviderEntry {
+                provider_id: parts[0].to_string(),
+                endpoint_url: parts[1].to_string(),
+                api_key,
+                input_usd_per_mtok: input_usd,
+                cached_input_usd_per_mtok: cached_usd,
+                output_usd_per_mtok: out_usd,
+                zdr_supported: zdr,
+            });
+        }
+    }
+    Ok(out)
 }
 
 fn load_api_keys(path: &Path, verifier: &mut TokenVerifier) -> Result<(), String> {
@@ -125,6 +171,9 @@ async fn main() {
         .filter(|v| !v.is_empty())
         .map(Zeroizing::new);
 
+    let upstream_providers = parse_upstream_providers(&cli.upstream_providers)
+        .expect("failed to parse --upstream-providers");
+
     let config = GatewayConfig {
         listen_addr: cli.listen,
         data_dir: cli.data_dir,
@@ -140,6 +189,7 @@ async fn main() {
             default_model: cli.upstream_model,
             fast_model: cli.upstream_fast_model,
             allow_loopback: cli.allow_loopback_upstream,
+            upstream_providers,
             ..UpstreamOpenAiConfig::default()
         },
         upstream_anthropic: UpstreamAnthropicConfig {
