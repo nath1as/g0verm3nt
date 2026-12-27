@@ -151,12 +151,34 @@ pub fn select_best_upstream_provider<'a>(
     best
 }
 
+/// Internal Model Principle disturbance classifier mapping recurring runtime disturbances
+/// to minimum required reasoning effort (`Francis & Wonham, 1976`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisturbanceMode {
+    Nominal,
+    SyntaxDrift,
+    ContractFrustration,
+    LoopOscillation,
+    ContextPressure,
+}
+
+impl DisturbanceMode {
+    pub fn min_reasoning_band(self) -> ReasoningBand {
+        match self {
+            Self::Nominal => ReasoningBand::Minimal,
+            Self::SyntaxDrift | Self::ContextPressure => ReasoningBand::Medium,
+            Self::ContractFrustration | Self::LoopOscillation => ReasoningBand::High,
+        }
+    }
+}
+
 /// Routing decision produced in `< 0.2 ms` strictly in volatile RAM.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RouterDecision {
     pub use_fast: bool,
     pub regime: RoutingRegime,
     pub reasoning_band: ReasoningBand,
+    pub disturbance_mode: DisturbanceMode,
     pub confidence: f32,
     pub voe_score: f32,
 }
@@ -381,7 +403,8 @@ pub fn extract_request_features(req_json: &Value) -> RequestFeatures {
         (cue_hits as f32).min(2.0) * 0.5
     };
 
-    let repeat_loop = latest_tool.contains("[Loop detected:");
+    let repeat_loop =
+        latest_tool.contains("[Loop detected:") || latest_tool.contains("<conflict_oscillation>");
 
     RequestFeatures {
         turn_count,
@@ -428,6 +451,18 @@ pub fn route_request(req_json: &Value) -> RouterDecision {
     let top_energy = ranked.first().map_or(0.0, |(_, e)| *e);
     let voe_score = world_model().voe_score(&state, RepairAction::FindReplPatch, &goal);
 
+    let disturbance_mode = if f.repeat_loop {
+        DisturbanceMode::LoopOscillation
+    } else if f.belnap_both_count > 0 {
+        DisturbanceMode::ContractFrustration
+    } else if f.error_severity >= 1.0 {
+        DisturbanceMode::SyntaxDrift
+    } else if f.turn_count >= 10 || f.total_chars > 24_000 {
+        DisturbanceMode::ContextPressure
+    } else {
+        DisturbanceMode::Nominal
+    };
+
     // Hard safety gates for frontier/standard tier.
     let must_escalate = f.repeat_loop
         || f.turn_count >= 10
@@ -441,6 +476,7 @@ pub fn route_request(req_json: &Value) -> RouterDecision {
             use_fast: false,
             regime: RoutingRegime::DirectStandard,
             reasoning_band: ReasoningBand::High,
+            disturbance_mode,
             confidence: (0.85 + (0.14 * (1.0 - (-voe_score).exp()))).clamp(0.0, 0.99),
             voe_score,
         };
@@ -463,7 +499,7 @@ pub fn route_request(req_json: &Value) -> RouterDecision {
         RoutingRegime::DirectStandard
     };
 
-    let reasoning_band = if f.error_severity >= 1.0 || f.deep_cue_score >= 0.5 || f.repeat_loop {
+    let base_band = if f.error_severity >= 1.0 || f.deep_cue_score >= 0.5 || f.repeat_loop {
         ReasoningBand::High
     } else if f.turn_count >= 6 || f.error_severity > 0.0 || f.total_chars > 12_000 {
         ReasoningBand::Medium
@@ -472,11 +508,24 @@ pub fn route_request(req_json: &Value) -> RouterDecision {
     } else {
         ReasoningBand::Minimal
     };
+    let min_band = disturbance_mode.min_reasoning_band();
+    let band_rank = |b: ReasoningBand| match b {
+        ReasoningBand::Minimal => 0,
+        ReasoningBand::Low => 1,
+        ReasoningBand::Medium => 2,
+        ReasoningBand::High => 3,
+    };
+    let reasoning_band = if band_rank(min_band) > band_rank(base_band) {
+        min_band
+    } else {
+        base_band
+    };
 
     RouterDecision {
         use_fast: regime != RoutingRegime::DirectStandard,
         regime,
         reasoning_band,
+        disturbance_mode,
         confidence: fast_confidence,
         voe_score,
     }
@@ -611,5 +660,24 @@ mod tests {
         assert_eq!(ReasoningBand::Low.anthropic_budget_tokens(), Some(1_024));
         assert_eq!(ReasoningBand::Medium.anthropic_budget_tokens(), Some(4_096));
         assert_eq!(ReasoningBand::High.anthropic_budget_tokens(), None);
+
+        let osc = json!({
+            "messages": [{ "role": "tool", "content": "<conflict_oscillation>flip</conflict_oscillation>" }]
+        });
+        assert_eq!(route_request(&osc).disturbance_mode, DisturbanceMode::LoopOscillation);
+        let err = json!({
+            "messages": [{ "role": "tool", "content": "error[E0308]: mismatched types" }]
+        });
+        assert_eq!(route_request(&err).disturbance_mode, DisturbanceMode::SyntaxDrift);
+        let dup = json!({
+            "messages": [{ "role": "tool", "content": "pub fn dup(x: i32) -> i32 { x }\npub fn dup(x: i32) -> i32 { x + 1 }\n" }]
+        });
+        assert_eq!(route_request(&dup).disturbance_mode, DisturbanceMode::ContractFrustration);
+        let big = json!({
+            "messages": [{ "role": "user", "content": "a".repeat(25_000) }]
+        });
+        assert_eq!(route_request(&big).disturbance_mode, DisturbanceMode::ContextPressure);
+        let ok = json!({ "messages": [{ "role": "user", "content": "Rename x to y" }] });
+        assert_eq!(route_request(&ok).disturbance_mode, DisturbanceMode::Nominal);
     }
 }

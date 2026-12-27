@@ -5608,8 +5608,60 @@ fn recover_budget_exceeded(
             return Ok(p);
         }
     }
+    // Ashby requisite-variety floor: prefer dropping older non-current exchanges that do NOT
+    // contain salient error identifiers from the latest exchange.
+    let active_syms: Vec<String> = mat_input
+        .tier2_exchanges
+        .last()
+        .map(|ex| {
+            let mut syms = Vec::new();
+            for step in ex.steps.iter().rev().take(3) {
+                for tr in &step.tool_results {
+                    if tr.is_error
+                        || tr.content.contains("error")
+                        || tr.content.contains("FAILED")
+                        || tr.content.contains("AssertionError")
+                    {
+                        for tok in tr
+                            .content
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .filter(|t| t.len() >= 5 && t.len() <= 64)
+                        {
+                            if !syms.iter().any(|s: &String| s == tok) {
+                                syms.push(tok.to_string());
+                                if syms.len() >= 16 {
+                                    return syms;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            syms
+        })
+        .unwrap_or_default();
+
     while mat_input.tier2_exchanges.len() > 1 {
-        mat_input.tier2_exchanges.remove(0);
+        let last_i = mat_input.tier2_exchanges.len() - 1;
+        let drop_idx = if active_syms.is_empty() {
+            0
+        } else {
+            (0..last_i)
+                .find(|&i| {
+                    let ex = &mat_input.tier2_exchanges[i];
+                    let mentions = active_syms.iter().any(|sym| {
+                        ex.user_text.contains(sym.as_str())
+                            || ex.steps.iter().any(|st| {
+                                st.tool_results
+                                    .iter()
+                                    .any(|tr| tr.content.contains(sym.as_str()))
+                            })
+                    });
+                    !mentions
+                })
+                .unwrap_or(0)
+        };
+        mat_input.tier2_exchanges.remove(drop_idx);
         if let Ok(p) = resolve.materialize(mat_input) {
             return Ok(p);
         }

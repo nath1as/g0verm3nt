@@ -235,20 +235,29 @@ fn extract_openai_call_hashes(msg: &Value) -> Vec<[u8; 32]> {
     out
 }
 
-/// Statelessly detect repeated identical failing tool calls or identical error fingerprints
-/// across the incoming conversation history. When triggered, appends a 1-line **forward-only**
-/// postfix hint to the final tool output (`0` KV-cache prefix breaks) and returns `true`.
+fn has_two_cycle_oscillation(seq: &[[u8; 32]]) -> bool {
+    let n = seq.len();
+    n >= 3 && seq[n - 3] == seq[n - 1] && seq[n - 3] != seq[n - 2]
+}
+
+/// Statelessly detect repeated identical failing tool calls, identical error fingerprints,
+/// or 2-cycle spin-glass oscillation (`A -> B -> A`) across the incoming conversation history.
+/// When triggered, appends a 1-line **forward-only** postfix hint to the final tool output
+/// (`0` KV-cache prefix breaks) and returns `true`.
 pub fn detect_and_break_repeat_loop(req_json: &mut Value, dialect: UsageDialect) -> bool {
     const HINT: &str =
         "\n[Loop detected: identical failing tool call repeated; change strategy before retrying.]";
+    const OSC_HINT: &str =
+        "\n<conflict_oscillation>Oscillating between two conflicting states (A -> B -> A); address both constraints jointly before editing.</conflict_oscillation>";
 
     match dialect {
         UsageDialect::OpenAi => {
             let Some(msgs) = req_json.get_mut("messages").and_then(Value::as_array_mut) else {
                 return false;
             };
-            let start = msgs.len().saturating_sub(6);
+            let start = msgs.len().saturating_sub(8);
             let mut call_counts: HashMap<[u8; 32], usize> = HashMap::new();
+            let mut call_seq: Vec<[u8; 32]> = Vec::new();
             let mut saw_error = false;
             let mut err_fps: Vec<[u8; 32]> = Vec::new();
             let mut last_tool_idx: Option<usize> = None;
@@ -258,6 +267,7 @@ pub fn detect_and_break_repeat_loop(req_json: &mut Value, dialect: UsageDialect)
                 if role == "assistant" {
                     for h in extract_openai_call_hashes(m) {
                         *call_counts.entry(h).or_insert(0) += 1;
+                        call_seq.push(h);
                     }
                 } else if role == "tool" {
                     last_tool_idx = Some(i);
@@ -275,6 +285,8 @@ pub fn detect_and_break_repeat_loop(req_json: &mut Value, dialect: UsageDialect)
                 && err_fps[err_fps.len() - 3..]
                     .windows(2)
                     .all(|w| w[0] == w[1]);
+            let oscillated =
+                has_two_cycle_oscillation(&err_fps) || (saw_error && has_two_cycle_oscillation(&call_seq));
             if (dup_call || dup_err)
                 && let Some(idx) = last_tool_idx
                 && let Some(Value::String(s)) = msgs[idx].get_mut("content")
@@ -284,14 +296,24 @@ pub fn detect_and_break_repeat_loop(req_json: &mut Value, dialect: UsageDialect)
                 }
                 return true;
             }
+            if oscillated
+                && let Some(idx) = last_tool_idx
+                && let Some(Value::String(s)) = msgs[idx].get_mut("content")
+            {
+                if !s.contains("<conflict_oscillation>") {
+                    s.push_str(OSC_HINT);
+                }
+                return true;
+            }
             false
         }
         UsageDialect::Anthropic => {
             let Some(msgs) = req_json.get_mut("messages").and_then(Value::as_array_mut) else {
                 return false;
             };
-            let start = msgs.len().saturating_sub(6);
+            let start = msgs.len().saturating_sub(8);
             let mut call_counts: HashMap<[u8; 32], usize> = HashMap::new();
+            let mut call_seq: Vec<[u8; 32]> = Vec::new();
             let mut saw_error = false;
             let mut err_fps: Vec<[u8; 32]> = Vec::new();
             let mut last_tool_pos: Option<(usize, usize)> = None;
@@ -308,7 +330,9 @@ pub fn detect_and_break_repeat_loop(req_json: &mut Value, dialect: UsageDialect)
                                     h.update(name.as_bytes());
                                     h.update(b"\0");
                                     h.update(inp.as_bytes());
-                                    *call_counts.entry(*h.finalize().as_bytes()).or_insert(0) += 1;
+                                    let d = *h.finalize().as_bytes();
+                                    *call_counts.entry(d).or_insert(0) += 1;
+                                    call_seq.push(d);
                                 }
                             }
                             Some("tool_result") => {
@@ -331,6 +355,8 @@ pub fn detect_and_break_repeat_loop(req_json: &mut Value, dialect: UsageDialect)
                 && err_fps[err_fps.len() - 3..]
                     .windows(2)
                     .all(|w| w[0] == w[1]);
+            let oscillated =
+                has_two_cycle_oscillation(&err_fps) || (saw_error && has_two_cycle_oscillation(&call_seq));
             if (dup_call || dup_err)
                 && let Some((mi, bi)) = last_tool_pos
                 && let Some(Value::Array(blocks)) = msgs[mi].get_mut("content")
@@ -341,14 +367,25 @@ pub fn detect_and_break_repeat_loop(req_json: &mut Value, dialect: UsageDialect)
                 }
                 return true;
             }
+            if oscillated
+                && let Some((mi, bi)) = last_tool_pos
+                && let Some(Value::Array(blocks)) = msgs[mi].get_mut("content")
+                && let Some(Value::String(s)) = blocks[bi].get_mut("content")
+            {
+                if !s.contains("<conflict_oscillation>") {
+                    s.push_str(OSC_HINT);
+                }
+                return true;
+            }
             false
         }
         UsageDialect::OpenAiResponses => {
             let Some(items) = req_json.get_mut("input").and_then(Value::as_array_mut) else {
                 return false;
             };
-            let start = items.len().saturating_sub(6);
+            let start = items.len().saturating_sub(8);
             let mut call_counts: HashMap<[u8; 32], usize> = HashMap::new();
+            let mut call_seq: Vec<[u8; 32]> = Vec::new();
             let mut saw_error = false;
             let mut err_fps: Vec<[u8; 32]> = Vec::new();
             let mut last_out_idx: Option<usize> = None;
@@ -363,7 +400,9 @@ pub fn detect_and_break_repeat_loop(req_json: &mut Value, dialect: UsageDialect)
                             h.update(name.as_bytes());
                             h.update(b"\0");
                             h.update(args.trim().as_bytes());
-                            *call_counts.entry(*h.finalize().as_bytes()).or_insert(0) += 1;
+                            let d = *h.finalize().as_bytes();
+                            *call_counts.entry(d).or_insert(0) += 1;
+                            call_seq.push(d);
                         }
                     }
                     Some("function_call_output") => {
@@ -384,12 +423,23 @@ pub fn detect_and_break_repeat_loop(req_json: &mut Value, dialect: UsageDialect)
                 && err_fps[err_fps.len() - 3..]
                     .windows(2)
                     .all(|w| w[0] == w[1]);
+            let oscillated =
+                has_two_cycle_oscillation(&err_fps) || (saw_error && has_two_cycle_oscillation(&call_seq));
             if (dup_call || dup_err)
                 && let Some(idx) = last_out_idx
                 && let Some(Value::String(s)) = items[idx].get_mut("output")
             {
                 if !s.contains("[Loop detected:") {
                     s.push_str(HINT);
+                }
+                return true;
+            }
+            if oscillated
+                && let Some(idx) = last_out_idx
+                && let Some(Value::String(s)) = items[idx].get_mut("output")
+            {
+                if !s.contains("<conflict_oscillation>") {
+                    s.push_str(OSC_HINT);
                 }
                 return true;
             }
@@ -2670,5 +2720,24 @@ mod tests {
         .unwrap();
         assert_eq!(json_tc.family, "json_trailing_comma_synth");
         assert_eq!(json_tc.arguments["new_string"], "\n}");
+    }
+
+    #[test]
+    fn detect_and_break_repeat_loop_catches_two_cycle_oscillation() {
+        let mut req = json!({
+            "messages": [
+                { "role": "system", "content": "sys" },
+                { "role": "tool", "content": "error[E0308]: expected i32, found u32" },
+                { "role": "tool", "content": "error[E0308]: expected u32, found i32" },
+                { "role": "tool", "content": "error[E0308]: expected i32, found u32" }
+            ]
+        });
+        assert!(detect_and_break_repeat_loop(&mut req, UsageDialect::OpenAi));
+        assert_eq!(req["messages"][0]["content"], "sys");
+        assert_eq!(req["messages"][1]["content"], "error[E0308]: expected i32, found u32");
+        let last = req["messages"][3]["content"].as_str().unwrap();
+        assert!(last.contains("<conflict_oscillation>"), "{last}");
+        assert!(!last.to_ascii_lowercase().contains("belnap"));
+        assert!(!last.to_ascii_lowercase().contains("aessence"));
     }
 }

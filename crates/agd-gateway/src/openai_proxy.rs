@@ -745,6 +745,18 @@ fn compact_tool_text(
     };
 
     if !stripped.is_empty() {
+        if stripped.contains("error")
+            || stripped.contains("FAILED")
+            || stripped.contains("Traceback")
+            || stripped.contains("AssertionError")
+            || stripped.contains("panic")
+        {
+            for tok in crate::api_limits_v3::extract_requisite_variety_tokens(&stripped) {
+                if !prior_code_symbols.contains(&tok) && prior_code_symbols.len() < 128 {
+                    prior_code_symbols.push(tok);
+                }
+            }
+        }
         if infer_code_hint(&stripped).is_some() {
             harvest_code_symbols(&stripped, prior_code_symbols);
         }

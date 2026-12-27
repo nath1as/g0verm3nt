@@ -1112,6 +1112,43 @@ pub fn calibrate_from_eval_result_json(json_str: &str) -> Result<(CodeJepaWorldM
     Ok((model, count))
 }
 
+impl CodeJepaWorldModel {
+    /// Adaptive energy-based relaxation loop (Modern Hopfield / Spinformer-style damping):
+    /// iteratively relaxes latent `z` toward the predicted next state and halts early once
+    /// `|E_cur - E_prev| < eps`. Returns `(steps_taken, final_energy)`.
+    pub fn energy_relax_steps(
+        &self,
+        state: &CodeStateFeatures,
+        goal: &CodeStateFeatures,
+        action: RepairAction,
+        max_steps: usize,
+        eps: f32,
+    ) -> (usize, f32) {
+        if max_steps == 0 {
+            return (0, 0.0);
+        }
+        let mut z = self.online_encoder.encode(&state.to_vec());
+        let z_target = self.predict_next_latent(state, action);
+        let z_goal = self.target_encoder.encode(&goal.to_vec());
+        let mse = |a: &[f32], b: &[f32]| -> f32 {
+            let n = a.len().min(b.len()).max(1);
+            a.iter().zip(b.iter()).map(|(x, y)| (x - y) * (x - y)).sum::<f32>() / (n as f32)
+        };
+        let mut prev_e = mse(&z, &z_goal);
+        for step in 1..=max_steps {
+            for (zi, &zt) in z.iter_mut().zip(z_target.iter()) {
+                *zi += 0.5 * (zt - *zi);
+            }
+            let cur_e = mse(&z, &z_goal);
+            if (cur_e - prev_e).abs() < eps {
+                return (step, cur_e);
+            }
+            prev_e = cur_e;
+        }
+        (max_steps, prev_e)
+    }
+}
+
 /// Log-scaled inverse-temperature attention sharpness (`beta = base_beta * max(1, ln(max(N, 2)))`)
 /// inspired by Geshkovski et al. (`arXiv:2312.10794`) to keep long contexts inside the productive
 /// metastable multi-cluster regime instead of collapsing into a single cluster.
@@ -1350,5 +1387,11 @@ mod tests {
 
         let orthogonal = vec![vec![1.0, 0.0, 0.0], vec![0.0, 1.0, 0.0], vec![0.0, 0.0, 1.0]];
         assert!((latent_cluster_dispersion(&orthogonal) - 1.0).abs() < 1e-4);
+
+        let model = CodeJepaWorldModel::pretrained_default();
+        let goal = CodeStateFeatures::green_goal();
+        let (steps, energy) =
+            model.energy_relax_steps(&goal, &goal, RepairAction::ZeroTokenCompile, 12, 1e-3);
+        assert!((1..=12).contains(&steps) && energy.is_finite());
     }
 }

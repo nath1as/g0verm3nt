@@ -303,6 +303,47 @@ fn item_text_for_eviction(item: &Value) -> String {
     String::new()
 }
 
+/// Extract Ashby requisite-variety tokens (identifiers `>= 4` chars and source paths) from
+/// active error, assertion, and location lines so compaction/eviction never strips them.
+pub fn extract_requisite_variety_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for line in text.lines() {
+        let t = line.trim();
+        let is_err_line = t.contains("error")
+            || t.contains("FAILED")
+            || t.contains("AssertionError")
+            || t.contains("panic")
+            || t.contains("Traceback")
+            || t.starts_with("--> ")
+            || t.contains("File \"")
+            || t.contains("assert");
+        if !is_err_line {
+            continue;
+        }
+        for tok in t.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '.'))) {
+            if tok.len() < 4 || tok.len() > 80 {
+                continue;
+            }
+            if matches!(
+                tok,
+                "error" | "FAILED" | "assert" | "AssertionError" | "Traceback" | "File" | "line"
+                    | "with" | "from" | "this" | "that" | "expected" | "found" | "type" | "value"
+                    | "name" | "none" | "true" | "false" | "panic" | "cannot" | "scope"
+            ) {
+                continue;
+            }
+            if seen.insert(tok.to_string()) {
+                out.push(tok.to_string());
+                if out.len() >= 24 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 2. Cliff-aware minimal-grounds eviction.
 ///
 /// Leaves requests untouched (`0` prefix breaks) until estimated prompt tokens exceed 90% of
@@ -375,6 +416,27 @@ pub fn evict_to_context_cliff(
     ranked_novelty.sort_by(|a, b| b.1.total_cmp(&a.1));
     for (idx, _) in ranked_novelty.into_iter().take(2) {
         kept.insert(idx);
+    }
+    // Ashby requisite-variety floor: never evict the latest turn mentioning an active error token.
+    let active_err_src = texts
+        .iter()
+        .rev()
+        .take(3)
+        .map(|(_, t)| t.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let req_tokens = extract_requisite_variety_tokens(&active_err_src);
+    let last_idx_preview = texts.len().saturating_sub(1);
+    for tok in &req_tokens {
+        if let Some((hit_idx, _)) = texts
+            .iter()
+            .enumerate()
+            .take(last_idx_preview)
+            .rev()
+            .find(|(_, (_, t))| t.contains(tok.as_str()))
+        {
+            kept.insert(hit_idx);
+        }
     }
 
     let Some(items_mut) = req_json.get_mut(items_key).and_then(Value::as_array_mut) else {
@@ -805,6 +867,7 @@ mod tests {
         let joined = req.to_string();
         assert!(joined.contains("[evicted turn #"));
         assert!(joined.contains("target_fn"));
+        assert!(!extract_requisite_variety_tokens("error[E0425]: cannot find `my_critical_fn` in src/core.rs").is_empty());
     }
 
     #[test]
