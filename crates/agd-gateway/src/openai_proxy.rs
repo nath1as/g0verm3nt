@@ -2335,6 +2335,55 @@ pub async fn handle_chat_completion(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    // 0. Check verified zero-token native tool-call synthesis BEFORE compaction/AST-folding
+    //    mutates file line numbers or replaces re-reads with stubs/deltas.
+    if let Some(tc) =
+        crate::proxy_accel::try_zero_token_tool_call_intercept(&req_json, UsageDialect::OpenAi)
+    {
+        let model_label = req_json
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cfg.default_model)
+            .to_string();
+        let est_saved = ((req_body.len() / 4) as u64)
+            .saturating_add((tc.arguments.to_string().len() / 4).max(1) as u64);
+        if stream {
+            let sse =
+                crate::proxy_accel::build_tool_call_sse(&model_label, &tc, UsageDialect::OpenAi);
+            return Ok(ProxyResponse {
+                status: 200,
+                content_type: "text/event-stream".to_string(),
+                body: ProxyBody::Buffered(sse),
+                route: "fast".to_string(),
+                selected_model: model_label,
+                zero_token_hit: true,
+                truncation_escalated: false,
+                prompt_tokens: 0,
+                cached_prompt_tokens: 0,
+                completion_tokens: 0,
+                tokens_saved: est_saved,
+            });
+        }
+        let payload =
+            crate::proxy_accel::build_tool_call_json(&model_label, &tc, UsageDialect::OpenAi);
+        let body =
+            Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| ProxyError::InvalidResponse)?);
+        return Ok(ProxyResponse {
+            status: 200,
+            content_type: "application/json".to_string(),
+            body: ProxyBody::Buffered(body),
+            route: "fast".to_string(),
+            selected_model: model_label,
+            zero_token_hit: true,
+            truncation_escalated: false,
+            prompt_tokens: 0,
+            cached_prompt_tokens: 0,
+            completion_tokens: 0,
+            tokens_saved: est_saved,
+        });
+    }
+
     // 1. Prefix-stable KV-cache-safe tool output compaction + lossless tool schema whitespace normalization.
     let msg_chars_saved = req_json
         .get_mut("messages")
@@ -2416,47 +2465,6 @@ pub async fn handle_chat_completion(
             content_type: "application/json".to_string(),
             body: ProxyBody::Buffered(body),
             route,
-            selected_model,
-            zero_token_hit: true,
-            truncation_escalated: false,
-            prompt_tokens: 0,
-            cached_prompt_tokens: 0,
-            completion_tokens: 0,
-            tokens_saved: est_saved,
-        });
-    }
-
-    // 3b. Turn-0 verified native tool-call synthesis when `tools` IS present.
-    if let Some(tc) =
-        crate::proxy_accel::try_zero_token_tool_call_intercept(&req_json, UsageDialect::OpenAi)
-    {
-        let est_saved = tokens_saved.saturating_add((tc.arguments.to_string().len() / 4).max(1) as u64);
-        if stream {
-            let sse =
-                crate::proxy_accel::build_tool_call_sse(&selected_model, &tc, UsageDialect::OpenAi);
-            return Ok(ProxyResponse {
-                status: 200,
-                content_type: "text/event-stream".to_string(),
-                body: ProxyBody::Buffered(sse),
-                route: "fast".to_string(),
-                selected_model,
-                zero_token_hit: true,
-                truncation_escalated: false,
-                prompt_tokens: 0,
-                cached_prompt_tokens: 0,
-                completion_tokens: 0,
-                tokens_saved: est_saved,
-            });
-        }
-        let payload =
-            crate::proxy_accel::build_tool_call_json(&selected_model, &tc, UsageDialect::OpenAi);
-        let body =
-            Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| ProxyError::InvalidResponse)?);
-        return Ok(ProxyResponse {
-            status: 200,
-            content_type: "application/json".to_string(),
-            body: ProxyBody::Buffered(body),
-            route: "fast".to_string(),
             selected_model,
             zero_token_hit: true,
             truncation_escalated: false,
@@ -2646,7 +2654,13 @@ pub async fn handle_chat_completion(
                 cached_pt = cached_pt.saturating_add(c1);
                 ct_tok = ct_tok.saturating_add(o1);
             }
-        } else if finish_reason == "length" && cfg.enable_truncation_escalation {
+        } else if finish_reason == "length"
+            && cfg.enable_truncation_escalation
+            && req_json
+                .get("max_tokens")
+                .and_then(Value::as_u64)
+                .is_none_or(|m| m >= 256)
+        {
             let cur_max = req_json
                 .get("max_tokens")
                 .and_then(Value::as_u64)
@@ -3198,5 +3212,62 @@ mod tests {
         ];
         compact_openai_messages(&mut t2_raw);
         assert_eq!(t1[0..5], t2_raw[0..5]);
+    }
+
+    #[tokio::test]
+    async fn respects_explicit_small_max_tokens_without_truncation_escalation() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"id":"m1","object":"chat.completion","model":"qwen4-35b-a3b","choices":[{"index":0,"message":{"role":"assistant","content":"cut"},"finish_reason":"length"}],"usage":{"prompt_tokens":10,"completion_tokens":96}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = UpstreamOpenAiConfig {
+            endpoint_url: Some(format!("http://{addr}/v1/chat/completions")),
+            allow_loopback: true,
+            enable_truncation_escalation: true,
+            ..UpstreamOpenAiConfig::default()
+        };
+        let req = serde_json::to_vec(&json!({
+            "model": "qwen4-35b-a3b",
+            "max_tokens": 96,
+            "messages": [{ "role": "user", "content": "Reply briefly" }]
+        }))
+        .unwrap();
+        let resp = handle_chat_completion(
+            &req,
+            &cfg,
+            PrivacyPolicy::strict_zdr(),
+            ProxyRequestMeta {
+                tenant_id: "t".to_string(),
+                usage_ledger: None,
+                auto_routing: false,
+                concise: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(!resp.truncation_escalated);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let _ = srv.await;
     }
 }

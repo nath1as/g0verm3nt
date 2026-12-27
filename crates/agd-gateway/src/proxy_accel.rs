@@ -992,14 +992,20 @@ fn parse_compiler_typo_fix(diag: &str) -> Option<CompilerTypoFix> {
     None
 }
 
-fn find_file_content_in_history(req_json: &Value, dialect: UsageDialect, target_path: &str) -> Option<String> {
-    let items = match dialect {
+fn find_all_file_contents_in_history(
+    req_json: &Value,
+    dialect: UsageDialect,
+    target_path: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(items) = (match dialect {
         UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array),
         _ => req_json.get("messages").and_then(Value::as_array),
-    }?;
+    }) else {
+        return out;
+    };
     let basename = target_path.rsplit('/').next().unwrap_or(target_path);
 
-    // Walk backward excluding the final diagnostic tool message.
     let len = items.len();
     for (idx, item) in items.iter().enumerate().rev() {
         if idx + 1 == len {
@@ -1034,15 +1040,20 @@ fn find_file_content_in_history(req_json: &Value, dialect: UsageDialect, target_
         if txt.lines().count() < 2 {
             continue;
         }
-        // Check if an earlier assistant tool call mentioned this exact path, OR the content itself does.
         let prev_mentions_path = idx > 0
             && serde_json::to_string(&items[idx - 1])
                 .is_ok_and(|s| s.contains(target_path) || s.contains(basename));
         if prev_mentions_path || txt.contains(target_path) {
-            return Some(txt.to_string());
+            out.push(txt.to_string());
         }
     }
-    None
+    out
+}
+
+fn find_file_content_in_history(req_json: &Value, dialect: UsageDialect, target_path: &str) -> Option<String> {
+    find_all_file_contents_in_history(req_json, dialect, target_path)
+        .into_iter()
+        .next()
 }
 
 fn replace_ident_once(line: &str, old_ident: &str, new_ident: &str) -> Option<String> {
@@ -1307,47 +1318,53 @@ pub fn try_zero_token_tool_call_intercept(
     if fix.line == 0 {
         return None;
     }
-    let file_text = find_file_content_in_history(req_json, dialect, &fix.path)?;
-    let lines: Vec<&str> = file_text.lines().collect();
-    if fix.line > lines.len() {
-        return None;
-    }
-    let target_idx = fix.line - 1;
-    let new_line = replace_ident_once(lines[target_idx], &fix.old_ident, &fix.new_ident)?;
-
-    // Build minimal unique 1–3 line window.
-    let mut old_string = lines[target_idx].to_string();
-    let mut new_string = new_line.clone();
-    if file_text.matches(old_string.as_str()).count() != 1 {
-        let start = target_idx.saturating_sub(1);
-        let end = (target_idx + 2).min(lines.len());
-        old_string = lines[start..end].join("\n");
-        let mut new_window: Vec<String> = lines[start..end].iter().map(|s| s.to_string()).collect();
-        new_window[target_idx - start] = new_line;
-        new_string = new_window.join("\n");
-        if file_text.matches(old_string.as_str()).count() != 1 {
-            return None;
+    for file_text in find_all_file_contents_in_history(req_json, dialect, &fix.path) {
+        let lines: Vec<&str> = file_text.lines().collect();
+        if fix.line > lines.len() {
+            continue;
         }
+        let target_idx = fix.line - 1;
+        let Some(new_line) = replace_ident_once(lines[target_idx], &fix.old_ident, &fix.new_ident)
+        else {
+            continue;
+        };
+
+        // Build minimal unique 1–3 line window.
+        let mut old_string = lines[target_idx].to_string();
+        let mut new_string = new_line.clone();
+        if file_text.matches(old_string.as_str()).count() != 1 {
+            let start = target_idx.saturating_sub(1);
+            let end = (target_idx + 2).min(lines.len());
+            old_string = lines[start..end].join("\n");
+            let mut new_window: Vec<String> =
+                lines[start..end].iter().map(|s| s.to_string()).collect();
+            new_window[target_idx - start] = new_line;
+            new_string = new_window.join("\n");
+            if file_text.matches(old_string.as_str()).count() != 1 {
+                continue;
+            }
+        }
+
+        let patched = file_text.replacen(&old_string, &new_string, 1);
+        let lang = fix.path.rsplit('.').next().unwrap_or("rs");
+        let fenced = format!("```{lang}\n{patched}\n```");
+        if !verify_completion_syntax(&fenced).ok {
+            continue;
+        }
+
+        let mut args = serde_json::Map::new();
+        args.insert(edit_tool.path_key, Value::String(fix.path));
+        args.insert(edit_tool.old_key, Value::String(old_string));
+        args.insert(edit_tool.new_key, Value::String(new_string));
+
+        return Some(SynthesizedToolCall {
+            tool_name: edit_tool.tool_name,
+            call_id: "call_aess_t0_1".to_string(),
+            arguments: Value::Object(args),
+            family: fix.family,
+        });
     }
-
-    let patched = file_text.replacen(&old_string, &new_string, 1);
-    let lang = fix.path.rsplit('.').next().unwrap_or("rs");
-    let fenced = format!("```{lang}\n{patched}\n```");
-    if !verify_completion_syntax(&fenced).ok {
-        return None;
-    }
-
-    let mut args = serde_json::Map::new();
-    args.insert(edit_tool.path_key, Value::String(fix.path));
-    args.insert(edit_tool.old_key, Value::String(old_string));
-    args.insert(edit_tool.new_key, Value::String(new_string));
-
-    Some(SynthesizedToolCall {
-        tool_name: edit_tool.tool_name,
-        call_id: "call_aess_t0_1".to_string(),
-        arguments: Value::Object(args),
-        family: fix.family,
-    })
+    None
 }
 
 /// Format a [`SynthesizedToolCall`] as a non-streaming JSON response for the given dialect.
@@ -1804,5 +1821,69 @@ mod tests {
         let (rep, ok) = repair_nonstream_tool_calls(&resp_req, &mut resp_out, UsageDialect::OpenAiResponses);
         assert_eq!(rep, 1);
         assert!(ok);
+    }
+
+    #[tokio::test]
+    async fn large_rust_file_e0425_hits_zero_token_before_ast_folding() {
+        let mut rust_src = String::from("// header\nuse std::fmt;\n\n");
+        for i in 0..8 {
+            rust_src.push_str(&format!("pub fn unrelated_{i}(x: i32) -> i32 {{\n"));
+            for j in 0..10 {
+                rust_src.push_str(&format!("    let _u{j} = x + {j};\n"));
+            }
+            rust_src.push_str("    x\n}\n\n");
+        }
+        rust_src.push_str("pub fn compute(value: i32) -> i32 {\n    let res = valu + 1;\n    res\n}\n");
+        let err_line = rust_src
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains("valu + 1"))
+            .unwrap()
+            .0
+            + 1;
+        let rust_edited = rust_src.replace("let res = valu + 1;", "let res = value + 1;");
+
+        let req = serde_json::to_vec(&json!({
+            "model": "qwen4-35b-a3b",
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "old_string": { "type": "string" },
+                            "new_string": { "type": "string" }
+                        }
+                    }
+                }
+            }],
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "c1", "function": { "name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}" } }] },
+                { "role": "tool", "content": rust_src },
+                { "role": "assistant", "tool_calls": [{ "id": "c2", "function": { "name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}" } }] },
+                { "role": "tool", "content": rust_edited },
+                { "role": "assistant", "tool_calls": [{ "id": "c3", "function": { "name": "bash", "arguments": "{\"cmd\":\"cargo check\"}" } }] },
+                { "role": "tool", "content": format!("error[E0425]: cannot find value `valu` in this scope\n --> src/lib.rs:{err_line}:15\nhelp: a local variable with a similar name exists: `value`") }
+            ]
+        }))
+        .unwrap();
+
+        let resp = crate::openai_proxy::handle_chat_completion(
+            &req,
+            &UpstreamOpenAiConfig::default(),
+            crate::openai_proxy::PrivacyPolicy::strict_zdr(),
+            crate::openai_proxy::ProxyRequestMeta {
+                tenant_id: "t".to_string(),
+                usage_ledger: None,
+                auto_routing: true,
+                concise: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(resp.zero_token_hit, "expected 0-token hit before AST fold");
+        assert_eq!(resp.status, 200);
     }
 }

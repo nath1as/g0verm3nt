@@ -346,6 +346,60 @@ pub async fn handle_anthropic_messages(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    // Check zero-token tool-call synthesis BEFORE compaction/AST-folding mutates line numbers.
+    if let Some(tc) =
+        crate::proxy_accel::try_zero_token_tool_call_intercept(&req_json, UsageDialect::Anthropic)
+    {
+        let model_label = req_json
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cfg.default_model)
+            .to_string();
+        let est_saved = ((req_body.len() / 4) as u64)
+            .saturating_add((tc.arguments.to_string().len() / 4).max(1) as u64);
+        if stream {
+            let sse = crate::proxy_accel::build_tool_call_sse(
+                &model_label,
+                &tc,
+                UsageDialect::Anthropic,
+            );
+            return Ok(ProxyResponse {
+                status: 200,
+                content_type: "text/event-stream".to_string(),
+                body: ProxyBody::Buffered(sse),
+                route: "fast".to_string(),
+                selected_model: model_label,
+                zero_token_hit: true,
+                truncation_escalated: false,
+                prompt_tokens: 0,
+                cached_prompt_tokens: 0,
+                completion_tokens: 0,
+                tokens_saved: est_saved,
+            });
+        }
+        let payload = crate::proxy_accel::build_tool_call_json(
+            &model_label,
+            &tc,
+            UsageDialect::Anthropic,
+        );
+        let body =
+            Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| ProxyError::InvalidResponse)?);
+        return Ok(ProxyResponse {
+            status: 200,
+            content_type: "application/json".to_string(),
+            body: ProxyBody::Buffered(body),
+            route: "fast".to_string(),
+            selected_model: model_label,
+            zero_token_hit: true,
+            truncation_escalated: false,
+            prompt_tokens: 0,
+            cached_prompt_tokens: 0,
+            completion_tokens: 0,
+            tokens_saved: est_saved,
+        });
+    }
+
     let msg_saved = req_json
         .get_mut("messages")
         .and_then(Value::as_array_mut)
@@ -404,53 +458,6 @@ pub async fn handle_anthropic_messages(
             "stop_reason": "end_turn",
             "usage": { "input_tokens": 0, "output_tokens": 0 }
         });
-        let body =
-            Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| ProxyError::InvalidResponse)?);
-        return Ok(ProxyResponse {
-            status: 200,
-            content_type: "application/json".to_string(),
-            body: ProxyBody::Buffered(body),
-            route: "fast".to_string(),
-            selected_model,
-            zero_token_hit: true,
-            truncation_escalated: false,
-            prompt_tokens: 0,
-            cached_prompt_tokens: 0,
-            completion_tokens: 0,
-            tokens_saved: est_saved,
-        });
-    }
-
-    if let Some(tc) =
-        crate::proxy_accel::try_zero_token_tool_call_intercept(&req_json, UsageDialect::Anthropic)
-    {
-        let est_saved =
-            tokens_saved.saturating_add((tc.arguments.to_string().len() / 4).max(1) as u64);
-        if stream {
-            let sse = crate::proxy_accel::build_tool_call_sse(
-                &selected_model,
-                &tc,
-                UsageDialect::Anthropic,
-            );
-            return Ok(ProxyResponse {
-                status: 200,
-                content_type: "text/event-stream".to_string(),
-                body: ProxyBody::Buffered(sse),
-                route: "fast".to_string(),
-                selected_model,
-                zero_token_hit: true,
-                truncation_escalated: false,
-                prompt_tokens: 0,
-                cached_prompt_tokens: 0,
-                completion_tokens: 0,
-                tokens_saved: est_saved,
-            });
-        }
-        let payload = crate::proxy_accel::build_tool_call_json(
-            &selected_model,
-            &tc,
-            UsageDialect::Anthropic,
-        );
         let body =
             Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| ProxyError::InvalidResponse)?);
         return Ok(ProxyResponse {
@@ -621,6 +628,61 @@ pub async fn handle_openai_responses(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    // Check zero-token tool-call synthesis BEFORE compaction/AST-folding mutates line numbers.
+    if let Some(tc) = crate::proxy_accel::try_zero_token_tool_call_intercept(
+        &req_json,
+        UsageDialect::OpenAiResponses,
+    ) {
+        let model_label = req_json
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cfg.default_model)
+            .to_string();
+        let est_saved = ((req_body.len() / 4) as u64)
+            .saturating_add((tc.arguments.to_string().len() / 4).max(1) as u64);
+        if stream {
+            let sse = crate::proxy_accel::build_tool_call_sse(
+                &model_label,
+                &tc,
+                UsageDialect::OpenAiResponses,
+            );
+            return Ok(ProxyResponse {
+                status: 200,
+                content_type: "text/event-stream".to_string(),
+                body: ProxyBody::Buffered(sse),
+                route: "fast".to_string(),
+                selected_model: model_label,
+                zero_token_hit: true,
+                truncation_escalated: false,
+                prompt_tokens: 0,
+                cached_prompt_tokens: 0,
+                completion_tokens: 0,
+                tokens_saved: est_saved,
+            });
+        }
+        let payload = crate::proxy_accel::build_tool_call_json(
+            &model_label,
+            &tc,
+            UsageDialect::OpenAiResponses,
+        );
+        let body =
+            Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| ProxyError::InvalidResponse)?);
+        return Ok(ProxyResponse {
+            status: 200,
+            content_type: "application/json".to_string(),
+            body: ProxyBody::Buffered(body),
+            route: "fast".to_string(),
+            selected_model: model_label,
+            zero_token_hit: true,
+            truncation_escalated: false,
+            prompt_tokens: 0,
+            cached_prompt_tokens: 0,
+            completion_tokens: 0,
+            tokens_saved: est_saved,
+        });
+    }
+
     let input_saved = match req_json.get_mut("input") {
         Some(Value::Array(items)) => compact_responses_input(items),
         _ => 0,
@@ -677,54 +739,6 @@ pub async fn handle_openai_responses(
         let body = Zeroizing::new(
             serde_json::to_vec(&resp_json).map_err(|_| ProxyError::InvalidResponse)?,
         );
-        return Ok(ProxyResponse {
-            status: 200,
-            content_type: "application/json".to_string(),
-            body: ProxyBody::Buffered(body),
-            route: "fast".to_string(),
-            selected_model,
-            zero_token_hit: true,
-            truncation_escalated: false,
-            prompt_tokens: 0,
-            cached_prompt_tokens: 0,
-            completion_tokens: 0,
-            tokens_saved: est_saved,
-        });
-    }
-
-    if let Some(tc) = crate::proxy_accel::try_zero_token_tool_call_intercept(
-        &req_json,
-        UsageDialect::OpenAiResponses,
-    ) {
-        let est_saved =
-            tokens_saved.saturating_add((tc.arguments.to_string().len() / 4).max(1) as u64);
-        if stream {
-            let sse = crate::proxy_accel::build_tool_call_sse(
-                &selected_model,
-                &tc,
-                UsageDialect::OpenAiResponses,
-            );
-            return Ok(ProxyResponse {
-                status: 200,
-                content_type: "text/event-stream".to_string(),
-                body: ProxyBody::Buffered(sse),
-                route: "fast".to_string(),
-                selected_model,
-                zero_token_hit: true,
-                truncation_escalated: false,
-                prompt_tokens: 0,
-                cached_prompt_tokens: 0,
-                completion_tokens: 0,
-                tokens_saved: est_saved,
-            });
-        }
-        let payload = crate::proxy_accel::build_tool_call_json(
-            &selected_model,
-            &tc,
-            UsageDialect::OpenAiResponses,
-        );
-        let body =
-            Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| ProxyError::InvalidResponse)?);
         return Ok(ProxyResponse {
             status: 200,
             content_type: "application/json".to_string(),
