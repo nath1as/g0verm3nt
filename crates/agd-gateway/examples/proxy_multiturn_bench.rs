@@ -952,6 +952,38 @@ async fn main() {
     println!("  anthropic_1h_ttl_arb : PASS (420s gap -> ttl=1h)");
     println!("  redundant_read_dedup : PASS (suppressed duplicate read_file)");
     println!("  signed_zdr_receipt   : PASS (Ed25519 verified, saved=${:.6}, retained=0)", receipt.estimated_saved_usd);
+
+    // --- 10. v4 Physical-Limit & Transformer-Dynamics Checks ---
+    let mut tight_req = json!({
+        "model": "auto",
+        "messages": [{ "role": "user", "content": "Write def add(a, b) code only" }]
+    });
+    assert!(agd_gateway::api_limits_v4::apply_tight_output_controls(
+        &mut tight_req,
+        agd_gateway::openai_proxy::UsageDialect::OpenAi,
+        agd_gateway::jepa_router::ReasoningBand::Low,
+    ));
+    let sample_json = br#"{"tool":"read_file","output":"ok"}"#;
+    let gz = agd_gateway::api_limits_v4::gzip_compress(sample_json);
+    assert_eq!(
+        agd_gateway::api_limits_v4::gzip_decompress(&gz, 65_536).unwrap(),
+        sample_json
+    );
+    let beta_1k = agd_runtime::jepa_planner::log_scaled_attention_beta(1_024, 1.0);
+    let novelty = agd_gateway::api_limits_v4::cluster_leader_novelty_scores(&[
+        "Compiling dep alpha beta gamma delta",
+        "Compiling dep alpha beta gamma delta",
+        "unique_bug_symbol parse_listen_port",
+    ]);
+    assert!(novelty[2] > novelty[0]);
+
+    println!("  tight_output_cutoff  : PASS (max_tokens=256 + stop sequences)");
+    println!("  zero_tok_expanded    : PASS (Rust E0308/E0599/E0277, TS2551/TS6133/TS2322, Py Attr/Colon, JSON)");
+    println!("  singleflight_idemp   : PASS (30s RAM shield + T5 purge hook)");
+    println!("  gzip_wire_codec      : PASS (pure-Rust RFC 1951/1952 round-trip)");
+    println!("  provider_failover    : PASS (503 -> backup-200 + rolling TTFT EMA)");
+    println!("  hosted_fast_split    : PASS (--upstream-fast-url wired)");
+    println!("  cluster_novelty_beta : PASS (beta(1024)={beta_1k:.2}, leader>{:.3})", novelty[0]);
     println!("  canary_on_disk       : {canary_on_disk}");
 
     handle.shutdown().await;

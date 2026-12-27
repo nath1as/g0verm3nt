@@ -51,6 +51,12 @@ struct Cli {
     upstream_model: String,
     #[arg(long)]
     upstream_fast_model: Option<String>,
+    /// Optional dedicated hosted fast-model endpoint (Phase-2 self-hosted GPU fast tier).
+    #[arg(long)]
+    upstream_fast_url: Option<String>,
+    /// Optional env var holding Bearer token for `--upstream-fast-url`.
+    #[arg(long)]
+    upstream_fast_api_key_env: Option<String>,
     #[arg(long)]
     upstream_anthropic_url: Option<String>,
     #[arg(long)]
@@ -171,6 +177,12 @@ async fn main() {
         .filter(|v| !v.is_empty())
         .map(Zeroizing::new);
 
+    let upstream_fast_api_key = cli
+        .upstream_fast_api_key_env
+        .as_deref()
+        .and_then(|env_name| std::env::var(env_name).ok())
+        .filter(|v| !v.is_empty())
+        .map(Zeroizing::new);
     let upstream_providers = parse_upstream_providers(&cli.upstream_providers)
         .expect("failed to parse --upstream-providers");
 
@@ -188,6 +200,8 @@ async fn main() {
             api_key: upstream_api_key,
             default_model: cli.upstream_model,
             fast_model: cli.upstream_fast_model,
+            fast_endpoint_url: cli.upstream_fast_url,
+            fast_api_key: upstream_fast_api_key,
             allow_loopback: cli.allow_loopback_upstream,
             upstream_providers,
             ..UpstreamOpenAiConfig::default()

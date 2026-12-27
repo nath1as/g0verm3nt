@@ -3881,7 +3881,13 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             params.secret_index.as_ref(),
             params.folder_index.as_ref(),
         );
-            plan = resolve.materialize(&mat_input)?;
+            plan = match resolve.materialize(&mat_input) {
+                Ok(p) => p,
+                Err(CoreError::BudgetExceeded { .. }) => {
+                    recover_budget_exceeded(resolve, &mut mat_input)?
+                }
+                Err(e) => return Err(e.into()),
+            };
         }
 
         // Mid-turn compaction: within one turn nothing else enforces the context budget. Past
@@ -3915,23 +3921,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                         plan = match resolve.materialize(&mat_input) {
                             Ok(p) => p,
                             Err(CoreError::BudgetExceeded { .. }) => {
-                                let mut recovered = None;
-                                for keep_tail in [8usize, 4, 2] {
-                                    if let Some(last) = mat_input.tier2_exchanges.last_mut()
-                                        && trim_oldest_masked_steps(last, keep_tail)
-                                        && let Ok(p) = resolve.materialize(&mat_input)
-                                    {
-                                        recovered = Some(p);
-                                        break;
-                                    }
-                                }
-                                match recovered {
-                                    Some(p) => p,
-                                    None => return Err(CoreError::BudgetExceeded {
-                                        needed: 0,
-                                        budget: config.budget_tokens,
-                                    }.into()),
-                                }
+                                recover_budget_exceeded(resolve, &mut mat_input)?
                             }
                             Err(e) => return Err(e.into()),
                         };
@@ -4191,20 +4181,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
                         // Still above the shrunk budget with only the latest step verbatim: trim
                         // oldest masked steps progressively before letting the retry decide.
                         Err(CoreError::BudgetExceeded { .. }) if compacted => {
-                            let mut recovered = None;
-                            for keep_tail in [8usize, 4, 2] {
-                                if let Some(last) = mat_input.tier2_exchanges.last_mut()
-                                    && trim_oldest_masked_steps(last, keep_tail)
-                                    && let Ok(p) = resolve.materialize(&mat_input)
-                                {
-                                    recovered = Some(p);
-                                    break;
-                                }
-                            }
-                            match recovered {
-                                Some(p) => p,
-                                None => resolve.materialize(&mat_input)?,
-                            }
+                            recover_budget_exceeded(resolve, &mut mat_input)?
                         }
                         Err(e) => return Err(e.into()),
                     };
@@ -5619,8 +5596,29 @@ fn compact_steps_for_view(
 
 /// Drop oldest mid-turn steps beyond `keep_tail` (always preserving at least `keep_tail.max(2)`
 /// latest steps) strictly on a rendered view copy so long turns never crash with `BudgetExceeded`.
+fn recover_budget_exceeded(
+    resolve: &Resolve,
+    mat_input: &mut agd_core::resolve::MaterializeInput,
+) -> std::result::Result<agd_core::resolve::PromptPlan, CoreError> {
+    for keep_tail in [8usize, 4, 2, 1] {
+        if let Some(last) = mat_input.tier2_exchanges.last_mut()
+            && trim_oldest_masked_steps(last, keep_tail)
+            && let Ok(p) = resolve.materialize(mat_input)
+        {
+            return Ok(p);
+        }
+    }
+    while mat_input.tier2_exchanges.len() > 1 {
+        mat_input.tier2_exchanges.remove(0);
+        if let Ok(p) = resolve.materialize(mat_input) {
+            return Ok(p);
+        }
+    }
+    resolve.materialize(mat_input)
+}
+
 fn trim_oldest_masked_steps(ex: &mut StreamExchange, keep_tail: usize) -> bool {
-    let keep = keep_tail.max(2);
+    let keep = keep_tail.max(1);
     if ex.steps.len() <= keep {
         return false;
     }
@@ -10346,5 +10344,7 @@ mod tests {
         assert_eq!(ex.steps.len(), 4);
         assert!(ex.steps[0].post_tool_notices[0].contains("trimmed"));
         assert!(!trim_oldest_masked_steps(&mut ex, 4));
+        assert!(trim_oldest_masked_steps(&mut ex, 1));
+        assert_eq!(ex.steps.len(), 1);
     }
 }

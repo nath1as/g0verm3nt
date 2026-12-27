@@ -77,6 +77,8 @@ pub struct GatewayState {
     pub jobs: RwLock<BTreeMap<String, JobRecord>>,
     pub billing: BillingLedger,
     pub zdr_meter: Arc<crate::openai_proxy::ZdrMeterLedger>,
+    pub coalesce_pool: Arc<crate::api_limits_v4::CoalesceAndIdempotencyPool>,
+    pub provider_health: Arc<crate::api_limits_v4::ProviderHealthTracker>,
     pub receipt_keypair_pkcs8: zeroize::Zeroizing<Vec<u8>>,
     pub webhook_deduper: WebhookDeduper,
     pub github_webhook_secret: Option<Vec<u8>>,
@@ -106,6 +108,8 @@ impl GatewayState {
             jobs: RwLock::new(BTreeMap::new()),
             billing: BillingLedger::new(),
             zdr_meter: Arc::new(crate::openai_proxy::ZdrMeterLedger::new()),
+            coalesce_pool: Arc::new(crate::api_limits_v4::CoalesceAndIdempotencyPool::new()),
+            provider_health: Arc::new(crate::api_limits_v4::ProviderHealthTracker::new()),
             receipt_keypair_pkcs8: zeroize::Zeroizing::new(receipt_pkcs8),
             webhook_deduper: WebhookDeduper::new(),
             github_webhook_secret: config.github_webhook_secret.clone(),
@@ -324,6 +328,15 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>
                 .map_err(|e| (400, format!("failed reading request body: {e}")))?;
             body.extend_from_slice(&rest);
         }
+    }
+
+    if headers
+        .get("content-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"))
+        && !body.is_empty()
+    {
+        body = crate::api_limits_v4::gzip_decompress(&body, MAX_BODY_BYTES)
+            .map_err(|e| (400, format!("invalid gzip request body: {e}")))?;
     }
 
     Ok(Some(HttpRequest {
@@ -913,6 +926,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
         return match delete_tenant(&state, tenant_id).await {
             Ok(receipt) => {
                 state.zdr_meter.purge_tenant(tenant_id);
+                state.coalesce_pool.purge_tenant(tenant_id);
                 write_json_response(&mut stream, 200, &receipt).await
             }
             Err(TenantError::Deleted) => write_error(&mut stream, 403, "tenant_deleted").await,
@@ -969,6 +983,105 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             .headers
             .get("x-agd-dedup-calls")
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+        let tight_output = req
+            .headers
+            .get("x-agd-tight-output")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+        let idemp_key = req
+            .headers
+            .get("x-agd-idempotency-key")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let is_stream = serde_json::from_slice::<serde_json::Value>(&req.body)
+            .ok()
+            .and_then(|v| v.get("stream").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false);
+        if !is_stream
+            && let Some(ref ik) = idemp_key
+            && let Some(cached) =
+                state
+                    .coalesce_pool
+                    .get_idempotent(&auth.tenant_id, ik, now_unix_secs())
+        {
+            let saved_str = cached.tokens_saved.to_string();
+            let zero_str = if cached.zero_token_hit { "true" } else { "false" };
+            let cost_saved_str = format!(
+                "{:.6}",
+                crate::api_limits_v3::estimate_request_saved_usd(
+                    cached.tokens_saved,
+                    cached.cached_prompt_tokens,
+                    cached.zero_token_hit,
+                )
+            );
+            let hdrs = vec![
+                ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
+                ("X-Agd-Training", state.privacy_policy.training_header_value()),
+                ("X-Agd-Route", cached.route.as_str()),
+                ("X-Agd-Model", cached.selected_model.as_str()),
+                ("X-Agd-Tokens-Saved", saved_str.as_str()),
+                ("X-Agd-Cost-Saved-Usd", cost_saved_str.as_str()),
+                ("X-Agd-Zero-Token-Hit", zero_str),
+            ];
+            return write_raw_response_with_headers(
+                &mut stream,
+                cached.status,
+                &cached.content_type,
+                &hdrs,
+                &cached.body,
+            )
+            .await;
+        }
+        let sf_guard = if !is_stream {
+            let sf_hash = crate::api_limits_v4::CoalesceAndIdempotencyPool::hash_request_key(
+                &req.path,
+                &req.body,
+            );
+            match state
+                .coalesce_pool
+                .begin_singleflight(&auth.tenant_id, sf_hash)
+            {
+                crate::api_limits_v4::SingleflightRole::Leader(g) => Some(g),
+                crate::api_limits_v4::SingleflightRole::Follower(mut rx) => {
+                    let cached_opt = if rx.changed().await.is_ok() {
+                        rx.borrow().clone()
+                    } else {
+                        None
+                    };
+                    if let Some(cached) = cached_opt {
+                        let saved_str = cached.tokens_saved.to_string();
+                        let zero_str = if cached.zero_token_hit { "true" } else { "false" };
+                        let cost_saved_str = format!(
+                            "{:.6}",
+                            crate::api_limits_v3::estimate_request_saved_usd(
+                                cached.tokens_saved,
+                                cached.cached_prompt_tokens,
+                                cached.zero_token_hit,
+                            )
+                        );
+                        let hdrs = vec![
+                            ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
+                            ("X-Agd-Training", state.privacy_policy.training_header_value()),
+                            ("X-Agd-Route", cached.route.as_str()),
+                            ("X-Agd-Model", cached.selected_model.as_str()),
+                            ("X-Agd-Tokens-Saved", saved_str.as_str()),
+                            ("X-Agd-Cost-Saved-Usd", cost_saved_str.as_str()),
+                            ("X-Agd-Zero-Token-Hit", zero_str),
+                        ];
+                        return write_raw_response_with_headers(
+                            &mut stream,
+                            cached.status,
+                            &cached.content_type,
+                            &hdrs,
+                            &cached.body,
+                        )
+                        .await;
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let meta = crate::openai_proxy::ProxyRequestMeta {
             tenant_id: auth.tenant_id.clone(),
             auto_routing,
@@ -980,6 +1093,8 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             max_context_tokens,
             avoid_long_context_cliff,
             dedup_calls,
+            tight_output,
+            provider_health: Some(Arc::clone(&state.provider_health)),
             usage_ledger: Some(Arc::clone(&state.zdr_meter)),
             shared_pool: state.shared_pool.clone(),
         };
@@ -1035,6 +1150,32 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                 }
                 match resp.body {
                     crate::openai_proxy::ProxyBody::Buffered(bytes) => {
+                        if (200..300).contains(&resp.status) {
+                            let cached = Arc::new(crate::api_limits_v4::CachedProxyOutcome {
+                                status: resp.status,
+                                content_type: resp.content_type.clone(),
+                                body: bytes.clone(),
+                                route: resp.route.clone(),
+                                selected_model: resp.selected_model.clone(),
+                                zero_token_hit: resp.zero_token_hit,
+                                truncation_escalated: resp.truncation_escalated,
+                                prompt_tokens: resp.prompt_tokens,
+                                cached_prompt_tokens: resp.cached_prompt_tokens,
+                                completion_tokens: resp.completion_tokens,
+                                tokens_saved: resp.tokens_saved,
+                            });
+                            if let Some(ref ik) = idemp_key {
+                                state.coalesce_pool.put_idempotent(
+                                    &auth.tenant_id,
+                                    ik,
+                                    Arc::clone(&cached),
+                                    now_unix_secs(),
+                                );
+                            }
+                            if let Some(g) = sf_guard {
+                                g.publish(cached);
+                            }
+                        }
                         write_raw_response_with_headers(
                             &mut stream,
                             resp.status,
@@ -1114,6 +1255,10 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             .headers
             .get("x-agd-dedup-calls")
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+        let tight_output = req
+            .headers
+            .get("x-agd-tight-output")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
         let meta = crate::openai_proxy::ProxyRequestMeta {
             tenant_id: auth.tenant_id.clone(),
             auto_routing,
@@ -1125,6 +1270,8 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             max_context_tokens,
             avoid_long_context_cliff,
             dedup_calls,
+            tight_output,
+            provider_health: Some(Arc::clone(&state.provider_health)),
             usage_ledger: Some(Arc::clone(&state.zdr_meter)),
             shared_pool: state.shared_pool.clone(),
         };
@@ -3745,6 +3892,108 @@ mod tests {
         )
         .await;
         assert_eq!(st_x, 403);
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn v4_gzip_idempotency_failover_and_hosted_fast_split_e2e() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-v4", "tenant-v4");
+
+        // Mock failing primary (503) + healthy backup (200) for failover test.
+        let bad_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_addr = bad_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = bad_listener.accept().await {
+                let _ = read_http_request(&mut s).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            }
+        });
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = ok_listener.accept().await {
+                let _ = read_http_request(&mut s).await;
+                let payload = r#"{"id":"b1","object":"chat.completion","model":"std","choices":[{"index":0,"message":{"role":"assistant","content":"backup ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig {
+                allow_loopback: true,
+                endpoint_url: Some(format!("http://{bad_addr}/v1/chat/completions")),
+                upstream_providers: vec![
+                    crate::jepa_router::UpstreamProviderEntry {
+                        provider_id: "primary-503".to_string(),
+                        endpoint_url: format!("http://{bad_addr}/v1/chat/completions"),
+                        api_key: None,
+                        input_usd_per_mtok: 1.0,
+                        cached_input_usd_per_mtok: 0.1,
+                        output_usd_per_mtok: 4.0,
+                        zdr_supported: true,
+                    },
+                    crate::jepa_router::UpstreamProviderEntry {
+                        provider_id: "backup-200".to_string(),
+                        endpoint_url: format!("http://{ok_addr}/v1/chat/completions"),
+                        api_key: None,
+                        input_usd_per_mtok: 2.0,
+                        cached_input_usd_per_mtok: 0.2,
+                        output_usd_per_mtok: 8.0,
+                        zdr_supported: true,
+                    },
+                ],
+                ..crate::openai_proxy::UpstreamOpenAiConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(cfg, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        // 1. Gzip request body + X-Agd-Idempotency-Key + failover to backup-200.
+        let plain = br#"{"model":"std","messages":[{"role":"user","content":"ping"}]}"#;
+        let gz = crate::api_limits_v4::gzip_compress(plain);
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer key-v4\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nX-Agd-Idempotency-Key: idem-42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            gz.len()
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(&gz).await.unwrap();
+        client.flush().await.unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        let split = find_header_end(&raw).unwrap();
+        let body_str = String::from_utf8_lossy(&raw[split + 4..]);
+        assert!(String::from_utf8_lossy(&raw[..split]).starts_with("HTTP/1.1 200 OK"));
+        assert!(body_str.contains("backup ok"), "{body_str}");
+
+        // 2. Second request with same idempotency key returns cached response without hitting upstream.
+        let mut c2 = TcpStream::connect(addr).await.unwrap();
+        let h2 = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer key-v4\r\nContent-Type: application/json\r\nX-Agd-Idempotency-Key: idem-42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            plain.len()
+        );
+        c2.write_all(h2.as_bytes()).await.unwrap();
+        c2.write_all(plain).await.unwrap();
+        c2.flush().await.unwrap();
+        let mut raw2 = Vec::new();
+        c2.read_to_end(&mut raw2).await.unwrap();
+        let split2 = find_header_end(&raw2).unwrap();
+        assert!(String::from_utf8_lossy(&raw2[..split2]).starts_with("HTTP/1.1 200 OK"));
+        assert!(String::from_utf8_lossy(&raw2[split2 + 4..]).contains("backup ok"));
 
         handle.shutdown().await;
     }

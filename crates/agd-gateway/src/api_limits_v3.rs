@@ -361,9 +361,21 @@ pub fn evict_to_context_cliff(
         .iter()
         .map(|(r, t)| (r.as_str(), t.as_str()))
         .collect();
-    let kept: BTreeSet<usize> = select_minimal_ground_turns(&turn_refs, &query, max_turns)
+    let mut kept: BTreeSet<usize> = select_minimal_ground_turns(&turn_refs, &query, max_turns)
         .into_iter()
         .collect();
+    // Protect top-2 metastable cluster-leader turns (arXiv:2312.10794) alongside minimal grounds.
+    let plain_texts: Vec<&str> = texts.iter().map(|(_, t)| t.as_str()).collect();
+    let novelty = crate::api_limits_v4::cluster_leader_novelty_scores(&plain_texts);
+    let mut ranked_novelty: Vec<(usize, f32)> = novelty
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| *i > 0 && *i < texts.len().saturating_sub(2))
+        .collect();
+    ranked_novelty.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for (idx, _) in ranked_novelty.into_iter().take(2) {
+        kept.insert(idx);
+    }
 
     let Some(items_mut) = req_json.get_mut(items_key).and_then(Value::as_array_mut) else {
         return 0;

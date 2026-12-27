@@ -93,6 +93,8 @@ pub struct UpstreamOpenAiConfig {
     pub api_key: Option<Zeroizing<String>>,
     pub default_model: String,
     pub fast_model: Option<String>,
+    pub fast_endpoint_url: Option<String>,
+    pub fast_api_key: Option<Zeroizing<String>>,
     pub allow_loopback: bool,
     pub inject_zdr_provider_prefs: bool,
     pub inject_prompt_cache_key: bool,
@@ -110,6 +112,8 @@ impl Default for UpstreamOpenAiConfig {
             api_key: None,
             default_model: "qwen4-35b-a3b".to_string(),
             fast_model: None,
+            fast_endpoint_url: None,
+            fast_api_key: None,
             allow_loopback: false,
             inject_zdr_provider_prefs: true,
             inject_prompt_cache_key: true,
@@ -154,6 +158,8 @@ pub struct ProxyRequestMeta {
     pub max_context_tokens: Option<usize>,
     pub avoid_long_context_cliff: bool,
     pub dedup_calls: bool,
+    pub tight_output: bool,
+    pub provider_health: Option<Arc<crate::api_limits_v4::ProviderHealthTracker>>,
     pub usage_ledger: Option<Arc<ZdrMeterLedger>>,
     pub shared_pool: Option<Arc<agd_aex::SharedPool>>,
 }
@@ -1690,6 +1696,7 @@ struct ParsedUpstreamHeaders {
     is_chunked: bool,
     content_length: Option<usize>,
     keep_alive: bool,
+    is_gzip: bool,
 }
 
 fn parse_response_headers(
@@ -1707,6 +1714,7 @@ fn parse_response_headers(
     let mut content_type = default_ct.to_string();
     let mut content_length = None;
     let mut keep_alive = true;
+    let mut is_gzip = false;
     for line in hdr_str.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
@@ -1721,6 +1729,8 @@ fn parse_response_headers(
                 content_length = Some(cl);
             } else if kl == "connection" && vl.to_ascii_lowercase().contains("close") {
                 keep_alive = false;
+            } else if kl == "content-encoding" && vl.to_ascii_lowercase().contains("gzip") {
+                is_gzip = true;
             }
         }
     }
@@ -1730,6 +1740,7 @@ fn parse_response_headers(
         is_chunked,
         content_length,
         keep_alive,
+        is_gzip,
     })
 }
 
@@ -1797,13 +1808,14 @@ fn build_upstream_http_request(
     build_upstream_http_request_with_headers(is_https, host, port, path, &hdrs, payload)
 }
 
-pub(crate) fn build_upstream_http_request_with_headers(
+fn build_upstream_http_request_with_encoding(
     is_https: bool,
     host: &str,
     port: u16,
     path: &str,
     extra_headers: &[(String, String)],
     payload: &Value,
+    accept_gzip: bool,
 ) -> Result<Zeroizing<Vec<u8>>, ProxyError> {
     let body = Zeroizing::new(serde_json::to_vec(payload).map_err(|_| ProxyError::InvalidResponse)?);
     let host_header = if (is_https && port == 443) || (!is_https && port == 80) {
@@ -1816,6 +1828,9 @@ pub(crate) fn build_upstream_http_request_with_headers(
         format!("POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\n")
             .as_bytes(),
     );
+    if accept_gzip {
+        req_bytes.extend_from_slice(b"Accept-Encoding: gzip\r\n");
+    }
     for (k, v) in extra_headers {
         req_bytes.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
     }
@@ -1826,14 +1841,32 @@ pub(crate) fn build_upstream_http_request_with_headers(
     Ok(req_bytes)
 }
 
+pub(crate) fn build_upstream_http_request_with_headers(
+    is_https: bool,
+    host: &str,
+    port: u16,
+    path: &str,
+    extra_headers: &[(String, String)],
+    payload: &Value,
+) -> Result<Zeroizing<Vec<u8>>, ProxyError> {
+    build_upstream_http_request_with_encoding(is_https, host, port, path, extra_headers, payload, false)
+}
+
 pub(crate) async fn post_upstream_json_with_headers(
     endpoint_url: &str,
     extra_headers: &[(String, String)],
     payload: &Value,
 ) -> Result<(u16, String, Zeroizing<Vec<u8>>), ProxyError> {
     let (is_https, host, port, path) = parse_upstream_url(endpoint_url)?;
-    let req_bytes =
-        build_upstream_http_request_with_headers(is_https, &host, port, &path, extra_headers, payload)?;
+    let req_bytes = build_upstream_http_request_with_encoding(
+        is_https,
+        &host,
+        port,
+        &path,
+        extra_headers,
+        payload,
+        true,
+    )?;
     post_upstream_json_raw(is_https, host, port, req_bytes).await
 }
 
@@ -2043,7 +2076,13 @@ pub(crate) async fn post_upstream_json(
     payload: &Value,
 ) -> Result<(u16, String, Zeroizing<Vec<u8>>), ProxyError> {
     let (is_https, host, port, path) = parse_upstream_url(endpoint_url)?;
-    let req_bytes = build_upstream_http_request(is_https, &host, port, &path, api_key, payload)?;
+    let mut hdrs = Vec::new();
+    if let Some(k) = api_key {
+        hdrs.push(("Authorization".to_string(), format!("Bearer {}", k.as_str())));
+    }
+    let req_bytes = build_upstream_http_request_with_encoding(
+        is_https, &host, port, &path, &hdrs, payload, true,
+    )?;
     post_upstream_json_raw(is_https, host, port, req_bytes).await
 }
 
@@ -2111,7 +2150,15 @@ async fn post_upstream_json_raw(
                 if clean_for_pool {
                     crate::http_pool::put_tls(host, port, tls);
                 }
-                Ok((hdrs.status, hdrs.content_type, body_out))
+                let final_body = if hdrs.is_gzip {
+                    Zeroizing::new(
+                        crate::api_limits_v4::gzip_decompress(&body_out, MAX_UPSTREAM_RESPONSE_BYTES)
+                            .map_err(|_| ProxyError::InvalidResponse)?,
+                    )
+                } else {
+                    body_out
+                };
+                Ok((hdrs.status, hdrs.content_type, final_body))
             }),
         )
         .await
@@ -2175,7 +2222,15 @@ async fn post_upstream_json_raw(
     if clean_for_pool {
         crate::http_pool::put_tcp(host, port, stream);
     }
-    Ok((hdrs.status, hdrs.content_type, body_out))
+    let final_body = if hdrs.is_gzip {
+        Zeroizing::new(
+            crate::api_limits_v4::gzip_decompress(&body_out, MAX_UPSTREAM_RESPONSE_BYTES)
+                .map_err(|_| ProxyError::InvalidResponse)?,
+        )
+    } else {
+        body_out
+    };
+    Ok((hdrs.status, hdrs.content_type, final_body))
 }
 
 pub(crate) async fn post_upstream_sse_stream(
@@ -2569,6 +2624,13 @@ pub async fn handle_chat_completion(
             json!(decision.reasoning_band.openai_effort()),
         );
     }
+    if meta.tight_output {
+        crate::api_limits_v4::apply_tight_output_controls(
+            &mut req_json,
+            UsageDialect::OpenAi,
+            decision.reasoning_band,
+        );
+    }
 
     let prompt_chars_total: usize = req_json
         .get("messages")
@@ -2614,32 +2676,76 @@ pub async fn handle_chat_completion(
         });
     }
 
-    // 4. Select live upstream (cache-aware ZDR arbitrage if configured) & validate against T4 SSRF guard.
+    // 4. Select live upstream (Phase-2 hosted fast-model URL split, or cache-aware health-ranked
+    //    ZDR arbitrage pool) & validate against T4 SSRF egress guard.
     let (cache_hit_ratio, out_to_in_ratio) = meta
         .usage_ledger
         .as_deref()
         .map(|l| l.tenant_ema_ratios(&meta.tenant_id))
         .unwrap_or((0.0, 0.05));
-    let chosen_provider = if !cfg.upstream_providers.is_empty() {
-        crate::jepa_router::select_best_upstream_provider(
-            &cfg.upstream_providers,
-            cache_hit_ratio,
-            out_to_in_ratio,
-            privacy.zero_data_retention,
-        )
-        .map(|(p, _)| p)
-    } else {
+    let ranked_providers: Vec<&crate::jepa_router::UpstreamProviderEntry> =
+        if !cfg.upstream_providers.is_empty() {
+            if let Some(health) = meta.provider_health.as_deref() {
+                health.rank_providers(
+                    &cfg.upstream_providers,
+                    cache_hit_ratio,
+                    out_to_in_ratio,
+                    privacy.zero_data_retention,
+                    now_unix_secs(),
+                )
+            } else {
+                crate::jepa_router::select_best_upstream_provider(
+                    &cfg.upstream_providers,
+                    cache_hit_ratio,
+                    out_to_in_ratio,
+                    privacy.zero_data_retention,
+                )
+                .map(|(p, _)| vec![p])
+                .unwrap_or_default()
+            }
+        } else {
+            Vec::new()
+        };
+    let use_hosted_fast = tier_route == "fast"
+        && cfg
+            .fast_endpoint_url
+            .as_deref()
+            .is_some_and(|u| !u.is_empty());
+    let primary_provider = if use_hosted_fast {
         None
+    } else {
+        ranked_providers.first().copied()
     };
-    let endpoint_url = chosen_provider
-        .map(|p| p.endpoint_url.as_str())
-        .or(cfg.endpoint_url.as_deref())
-        .ok_or(ProxyError::UpstreamNotConfigured)?;
-    let active_api_key = chosen_provider
-        .and_then(|p| p.api_key.as_ref())
-        .or(cfg.api_key.as_ref());
+    let endpoint_url = if use_hosted_fast {
+        cfg.fast_endpoint_url.as_deref()
+    } else {
+        primary_provider
+            .map(|p| p.endpoint_url.as_str())
+            .or(cfg.endpoint_url.as_deref())
+    }
+    .ok_or(ProxyError::UpstreamNotConfigured)?;
+    let active_api_key = if use_hosted_fast {
+        cfg.fast_api_key.as_ref().or(cfg.api_key.as_ref())
+    } else {
+        primary_provider
+            .and_then(|p| p.api_key.as_ref())
+            .or(cfg.api_key.as_ref())
+    };
+    let escalate_url = cfg
+        .endpoint_url
+        .as_deref()
+        .or_else(|| ranked_providers.first().map(|p| p.endpoint_url.as_str()))
+        .unwrap_or(endpoint_url);
+    let escalate_api_key = cfg
+        .api_key
+        .as_ref()
+        .or_else(|| ranked_providers.first().and_then(|p| p.api_key.as_ref()));
     crate::egress::validate_egress_url(endpoint_url, cfg.allow_loopback)
         .map_err(|e| ProxyError::EgressBlocked(e.to_string()))?;
+    if escalate_url != endpoint_url {
+        crate::egress::validate_egress_url(escalate_url, cfg.allow_loopback)
+            .map_err(|e| ProxyError::EgressBlocked(e.to_string()))?;
+    }
 
     // 5. Inject content-free tenant-isolated `prompt_cache_key` when not supplied by caller.
     if cfg.inject_prompt_cache_key && req_json.get("prompt_cache_key").is_none() {
@@ -2743,8 +2849,59 @@ pub async fn handle_chat_completion(
         });
     }
 
+    let t_req0 = std::time::Instant::now();
     let (mut status, mut ct, mut body) =
-        post_upstream_json(endpoint_url, active_api_key, &req_json).await?;
+        match post_upstream_json(endpoint_url, active_api_key, &req_json).await {
+            Ok((st, c, b)) => {
+                if let Some(p) = primary_provider
+                    && let Some(h) = meta.provider_health.as_deref()
+                {
+                    if matches!(st, 429 | 529 | 500..=599) {
+                        h.record_failure(&p.provider_id, now_unix_secs());
+                    } else {
+                        h.record_success(&p.provider_id, t_req0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                (st, c, b)
+            }
+            Err(e) => {
+                if let Some(p) = primary_provider
+                    && let Some(h) = meta.provider_health.as_deref()
+                {
+                    h.record_failure(&p.provider_id, now_unix_secs());
+                }
+                if !use_hosted_fast && ranked_providers.len() > 1 {
+                    let backup = ranked_providers[1];
+                    crate::egress::validate_egress_url(&backup.endpoint_url, cfg.allow_loopback)
+                        .map_err(|ee| ProxyError::EgressBlocked(ee.to_string()))?;
+                    post_upstream_json(&backup.endpoint_url, backup.api_key.as_ref(), &req_json)
+                        .await?
+                } else {
+                    return Err(e);
+                }
+            }
+        };
+    if !use_hosted_fast
+        && ranked_providers.len() > 1
+        && matches!(status, 429 | 529 | 500..=599)
+    {
+        let backup = ranked_providers[1];
+        if crate::egress::validate_egress_url(&backup.endpoint_url, cfg.allow_loopback).is_ok()
+            && let Ok((st_b, ct_b, body_b)) =
+                post_upstream_json(&backup.endpoint_url, backup.api_key.as_ref(), &req_json).await
+        {
+            if let Some(h) = meta.provider_health.as_deref() {
+                if matches!(st_b, 429 | 529 | 500..=599) {
+                    h.record_failure(&backup.provider_id, now_unix_secs());
+                } else {
+                    h.record_success(&backup.provider_id, t_req0.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            status = st_b;
+            ct = ct_b;
+            body = body_b;
+        }
+    }
     let mut route = tier_route.to_string();
     let mut truncation_escalated = false;
     let (mut pt, mut cached_pt, mut ct_tok) = (0u64, 0u64, 0u64);
@@ -2908,7 +3065,7 @@ pub async fn handle_chat_completion(
                 }
             }
             let (st2, ct2, body2) =
-                post_upstream_json(endpoint_url, active_api_key, &req_json).await?;
+                post_upstream_json(escalate_url, escalate_api_key, &req_json).await?;
             status = st2;
             ct = ct2;
             body = body2;

@@ -663,6 +663,14 @@ pub async fn handle_anthropic_messages(
     if meta.compact_out {
         crate::api_limits::append_compact_out_directive(&mut req_json, UsageDialect::Anthropic);
     }
+    if meta.tight_output {
+        let band = crate::jepa_router::route_request(&req_json).reasoning_band;
+        crate::api_limits_v4::apply_tight_output_controls(
+            &mut req_json,
+            UsageDialect::Anthropic,
+            band,
+        );
+    }
     if cfg.inject_cache_breakpoints {
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1138,6 +1146,14 @@ pub async fn handle_openai_responses(
         crate::api_limits::append_compact_out_directive(
             &mut req_json,
             UsageDialect::OpenAiResponses,
+        );
+    }
+    if meta.tight_output {
+        let band = crate::jepa_router::route_request(&req_json).reasoning_band;
+        crate::api_limits_v4::apply_tight_output_controls(
+            &mut req_json,
+            UsageDialect::OpenAiResponses,
+            band,
         );
     }
     if cfg.inject_prompt_cache_key && req_json.get("prompt_cache_key").is_none() {

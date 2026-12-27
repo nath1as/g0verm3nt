@@ -1112,6 +1112,54 @@ pub fn calibrate_from_eval_result_json(json_str: &str) -> Result<(CodeJepaWorldM
     Ok((model, count))
 }
 
+/// Log-scaled inverse-temperature attention sharpness (`beta = base_beta * max(1, ln(max(N, 2)))`)
+/// inspired by Geshkovski et al. (`arXiv:2312.10794`) to keep long contexts inside the productive
+/// metastable multi-cluster regime instead of collapsing into a single cluster.
+pub fn log_scaled_attention_beta(seq_len: usize, base_beta: f32) -> f32 {
+    let base = if base_beta.is_finite() && base_beta > 0.0 {
+        base_beta
+    } else {
+        1.0
+    };
+    base * ((seq_len.max(2) as f32).ln().max(1.0))
+}
+
+/// Mean pairwise angular distance `1 - <z_i, z_j>` on the unit sphere `S^{d-1}` (`arXiv:2312.10794`).
+/// Returns `0.0` under complete rank collapse and `~1.0` when latent clusters remain well separated.
+pub fn latent_cluster_dispersion(embeddings: &[Vec<f32>]) -> f32 {
+    let n = embeddings.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let norm_vec = |v: &[f32]| -> Vec<f32> {
+        let len = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if len > 1e-6 {
+            v.iter().map(|x| x / len).collect()
+        } else {
+            vec![0.0; v.len()]
+        }
+    };
+    let normed: Vec<Vec<f32>> = embeddings.iter().map(|e| norm_vec(e)).collect();
+    let mut sum_dist = 0.0f32;
+    let mut pairs = 0usize;
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let d = normed[i].len().min(normed[j].len());
+            if d == 0 {
+                continue;
+            }
+            let dot: f32 = (0..d).map(|k| normed[i][k] * normed[j][k]).sum();
+            sum_dist += (1.0 - dot.clamp(-1.0, 1.0)).max(0.0);
+            pairs += 1;
+        }
+    }
+    if pairs == 0 {
+        0.0
+    } else {
+        sum_dist / (pairs as f32)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1289,5 +1337,18 @@ mod tests {
         let (min_std, _) = compute_stats(&z, 1, z.len(), 1e-4);
         assert!(min_std.is_finite());
         assert!(calibrate_from_eval_result_json("{}").is_err());
+    }
+
+    #[test]
+    fn transformer_dynamics_beta_scaling_and_dispersion_detect_collapse() {
+        let b_small = log_scaled_attention_beta(4, 1.0);
+        let b_large = log_scaled_attention_beta(1_024, 1.0);
+        assert!(b_large > b_small * 4.0);
+
+        let collapsed = vec![vec![1.0, 0.0, 0.0], vec![2.0, 0.0, 0.0], vec![3.0, 0.0, 0.0]];
+        assert!(latent_cluster_dispersion(&collapsed) < 1e-4);
+
+        let orthogonal = vec![vec![1.0, 0.0, 0.0], vec![0.0, 1.0, 0.0], vec![0.0, 0.0, 1.0]];
+        assert!((latent_cluster_dispersion(&orthogonal) - 1.0).abs() < 1e-4);
     }
 }

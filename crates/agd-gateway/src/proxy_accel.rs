@@ -1313,6 +1313,53 @@ fn parse_compiler_typo_fix(diag: &str) -> Option<CompilerTypoFix> {
         });
     }
 
+    // 4. TypeScript TS2551 property typo: `path(line,col): error TS2551: Property 'old' does not exist ... Did you mean 'new'?`
+    if diag.contains("error TS2551:") && diag.contains("Did you mean '") {
+        let ts_line = diag.lines().find(|l| l.contains("error TS2551:"))?;
+        let old_ident = extract_between(ts_line, "Property '", "'")?.to_string();
+        let new_ident = extract_between(ts_line, "Did you mean '", "'")?.to_string();
+        let (path, line) = if let Some((p, rest)) = ts_line.split_once('(') {
+            let l_str = rest.split(',').next()?.trim();
+            (p.trim().to_string(), l_str.parse::<usize>().ok()?)
+        } else {
+            let mut parts = ts_line.split(':');
+            let p = parts.next()?.trim().to_string();
+            let l = parts.next()?.trim().parse::<usize>().ok()?;
+            (p, l)
+        };
+        return Some(CompilerTypoFix {
+            path,
+            line,
+            old_ident,
+            new_ident,
+            family: "ts_prop_typo_synth",
+        });
+    }
+
+    // 5. Python AttributeError typo: `AttributeError: '...' object has no attribute 'old'. Did you mean: 'new'?`
+    if diag.contains("AttributeError:") && diag.contains("Did you mean:") {
+        let old_ident = extract_between(diag, "has no attribute '", "'")?.to_string();
+        let new_ident = extract_between(diag, "Did you mean: '", "'")?.to_string();
+        let file_line = diag
+            .lines()
+            .rev()
+            .find(|l| l.contains("File \"") && l.contains(", line "))?;
+        let path = extract_between(file_line, "File \"", "\"")?.to_string();
+        let after_line = file_line.split(", line ").nth(1)?;
+        let line_digits: String = after_line
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let line: usize = line_digits.parse().ok()?;
+        return Some(CompilerTypoFix {
+            path,
+            line,
+            old_ident,
+            new_ident,
+            family: "py_attr_typo_synth",
+        });
+    }
+
     None
 }
 
@@ -1585,6 +1632,213 @@ fn parse_direct_compiler_patch(
         }
     }
 
+    // 6. Rust E0308 extra semicolon: `help: remove this semicolon to return this value`
+    if diag.contains("error[E0308]")
+        && diag.contains("remove this semicolon")
+        && let Some(loc_line) = diag.lines().find(|l| l.trim_start().starts_with("--> "))
+    {
+        let loc = loc_line.trim_start().strip_prefix("--> ")?.trim();
+        let mut parts = loc.split(':');
+        let path = parts.next()?.trim().to_string();
+        let line_no: usize = parts.next()?.trim().parse().ok()?;
+        let file_text = find_file_content_in_history(req_json, dialect, &path)?;
+        let lines: Vec<&str> = file_text.lines().collect();
+        if line_no >= 1 && line_no <= lines.len() {
+            let target = lines[line_no - 1];
+            if let Some(stripped) = target.trim_end().strip_suffix(';')
+                && file_text.matches(target).count() == 1
+            {
+                return Some(DirectPatchFix {
+                    path,
+                    old_string: target.to_string(),
+                    new_string: stripped.to_string(),
+                    family: "rust_remove_semicolon_synth",
+                });
+            }
+        }
+    }
+
+    // 7. Rust E0599 trait-in-scope import: `the following trait is implemented` + `use <path>;`
+    if diag.contains("error[E0599]")
+        && diag.contains("the following trait is implemented")
+        && let Some(use_stmt) = extract_between(diag, "use ", ";")
+    {
+        let use_line = format!("use {};", use_stmt.trim());
+        let loc_line = diag.lines().find(|l| l.trim_start().starts_with("--> "))?;
+        let path = loc_line
+            .trim_start()
+            .strip_prefix("--> ")?
+            .split(':')
+            .next()?
+            .trim()
+            .to_string();
+        let file_text = find_file_content_in_history(req_json, dialect, &path)?;
+        if !file_text.contains(&use_line)
+            && let Some(anchor) = file_text.lines().find(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.starts_with("//") && !t.starts_with("#!")
+            })
+            && file_text.matches(anchor).count() == 1
+        {
+            return Some(DirectPatchFix {
+                path,
+                old_string: anchor.to_string(),
+                new_string: format!("{use_line}\n{anchor}"),
+                family: "rust_trait_import_synth",
+            });
+        }
+    }
+
+    // 8. Rust E0277 compiler-suggested derive: `consider annotating \`<Type>\` with \`#[derive(...)]\``
+    if diag.contains("error[E0277]")
+        && diag.contains("consider annotating `")
+        && let Some(type_name) = extract_between(diag, "consider annotating `", "`")
+        && let Some(derive_attr) = extract_between(diag, "with `#[derive(", ")]`")
+    {
+        let loc_line = diag.lines().find(|l| l.trim_start().starts_with("--> "))?;
+        let path = loc_line
+            .trim_start()
+            .strip_prefix("--> ")?
+            .split(':')
+            .next()?
+            .trim()
+            .to_string();
+        let file_text = find_file_content_in_history(req_json, dialect, &path)?;
+        let derive_line = format!("#[derive({derive_attr})]");
+        if let Some(decl_line) = file_text.lines().find(|l| {
+            let t = l.trim();
+            t.contains(&format!("struct {type_name}")) || t.contains(&format!("enum {type_name}"))
+        }) && file_text.matches(decl_line).count() == 1
+            && !file_text.contains(&derive_line)
+        {
+            return Some(DirectPatchFix {
+                path,
+                old_string: decl_line.to_string(),
+                new_string: format!("{derive_line}\n{decl_line}"),
+                family: "rust_derive_synth",
+            });
+        }
+    }
+
+    // 9. TypeScript TS6133 unused import line.
+    if diag.contains("error TS6133:")
+        && diag.contains("is declared but its value is never read")
+        && let Some(ts_line) = diag.lines().find(|l| l.contains("error TS6133:"))
+    {
+        let (path, line_no) = if let Some((p, rest)) = ts_line.split_once('(') {
+            (p.trim().to_string(), rest.split(',').next()?.trim().parse::<usize>().ok()?)
+        } else {
+            let mut parts = ts_line.split(':');
+            (parts.next()?.trim().to_string(), parts.next()?.trim().parse::<usize>().ok()?)
+        };
+        let file_text = find_file_content_in_history(req_json, dialect, &path)?;
+        let lines: Vec<&str> = file_text.lines().collect();
+        if line_no >= 1 && line_no <= lines.len() {
+            let target = lines[line_no - 1];
+            if target.trim_start().starts_with("import ")
+                && file_text.matches(target).count() == 1
+            {
+                return Some(DirectPatchFix {
+                    path,
+                    old_string: format!("{target}\n"),
+                    new_string: String::new(),
+                    family: "ts_unused_import_synth",
+                });
+            }
+        }
+    }
+
+    // 10. TypeScript TS2322 missing `await` (`Type 'Promise<` ... `is not assignable to type`).
+    if diag.contains("error TS2322:")
+        && diag.contains("Type 'Promise<")
+        && diag.contains("is not assignable to type")
+        && let Some(ts_line) = diag.lines().find(|l| l.contains("error TS2322:"))
+    {
+        let (path, line_no) = if let Some((p, rest)) = ts_line.split_once('(') {
+            (p.trim().to_string(), rest.split(',').next()?.trim().parse::<usize>().ok()?)
+        } else {
+            let mut parts = ts_line.split(':');
+            (parts.next()?.trim().to_string(), parts.next()?.trim().parse::<usize>().ok()?)
+        };
+        let file_text = find_file_content_in_history(req_json, dialect, &path)?;
+        let lines: Vec<&str> = file_text.lines().collect();
+        if line_no >= 1 && line_no <= lines.len() {
+            let target = lines[line_no - 1];
+            if !target.contains("await ") && file_text.matches(target).count() == 1 {
+                let fixed = if let Some(idx) = target.find("= ") {
+                    format!("{}await {}", &target[..idx + 2], &target[idx + 2..])
+                } else {
+                    let idx = target.find("return ")?;
+                    format!("{}await {}", &target[..idx + 7], &target[idx + 7..])
+                };
+                return Some(DirectPatchFix {
+                    path,
+                    old_string: target.to_string(),
+                    new_string: fixed,
+                    family: "ts_missing_await_synth",
+                });
+            }
+        }
+    }
+
+    // 11. Python SyntaxError: expected ':' on header line.
+    if diag.contains("SyntaxError: expected ':'")
+        && let Some(file_line) = diag
+            .lines()
+            .rev()
+            .find(|l| l.contains("File \"") && l.contains(", line "))
+    {
+        let path = extract_between(file_line, "File \"", "\"")?.to_string();
+        let after_line = file_line.split(", line ").nth(1)?;
+        let line_digits: String = after_line
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let line_no: usize = line_digits.parse().ok()?;
+        let file_text = find_file_content_in_history(req_json, dialect, &path)?;
+        let lines: Vec<&str> = file_text.lines().collect();
+        if line_no >= 1 && line_no <= lines.len() {
+            let target = lines[line_no - 1];
+            let trimmed = target.trim_start();
+            let is_header = ["def ", "if ", "elif ", "else", "for ", "while ", "class "]
+                .iter()
+                .any(|p| trimmed.starts_with(p));
+            if is_header
+                && !target.trim_end().ends_with(':')
+                && file_text.matches(target).count() == 1
+            {
+                return Some(DirectPatchFix {
+                    path,
+                    old_string: target.to_string(),
+                    new_string: format!("{}:", target.trim_end()),
+                    family: "py_missing_colon_synth",
+                });
+            }
+        }
+    }
+
+    // 12. JSON trailing comma before `}` or `]` on `.json` files.
+    if diag.to_ascii_lowercase().contains("trailing comma")
+        && let Some(path) = diag
+            .split_whitespace()
+            .map(|t| t.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';' | ':' | '(' | ')')))
+            .find(|t| t.ends_with(".json"))
+    {
+        let path = path.to_string();
+        let file_text = find_file_content_in_history(req_json, dialect, &path)?;
+        if let Some(idx) = file_text.find(",\n}")
+            && serde_json::from_str::<Value>(&file_text.replacen(",\n}", "\n}", 1)).is_ok()
+            && file_text[idx..].starts_with(",\n}")
+        {
+            return Some(DirectPatchFix {
+                path,
+                old_string: ",\n}".to_string(),
+                new_string: "\n}".to_string(),
+                family: "json_trailing_comma_synth",
+            });
+        }
+    }
+
     None
 }
 
@@ -1633,7 +1887,12 @@ pub fn try_zero_token_tool_call_intercept(
     {
         let patched = file_text.replacen(&dp.old_string, &dp.new_string, 1);
         let lang = dp.path.rsplit('.').next().unwrap_or("rs");
-        if verify_completion_syntax(&format!("```{lang}\n{patched}\n```")).ok {
+        let syntax_ok = if lang == "json" {
+            serde_json::from_str::<Value>(&patched).is_ok()
+        } else {
+            verify_completion_syntax(&format!("```{lang}\n{patched}\n```")).ok
+        };
+        if syntax_ok {
             let mut args = serde_json::Map::new();
             args.insert(edit_tool.path_key, Value::String(dp.path));
             args.insert(edit_tool.old_key, Value::String(dp.old_string));
@@ -2327,5 +2586,89 @@ mod tests {
         );
         let wchunk = wrx.recv().await.unwrap();
         assert!(String::from_utf8_lossy(&wchunk).contains("let s = a - b;"));
+    }
+
+    #[test]
+    fn expanded_v4_zero_token_fixers_cover_rust_ts_python_and_json() {
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "old_string": { "type": "string" },
+                        "new_string": { "type": "string" }
+                    }
+                }
+            }
+        }]);
+        let run_case = |path: &str, file: &str, diag: &str| {
+            let req = json!({
+                "tools": tools,
+                "messages": [
+                    { "role": "assistant", "tool_calls": [{ "id": "r1", "function": { "name": "read_file", "arguments": json!({ "path": path }).to_string() } }] },
+                    { "role": "tool", "content": file },
+                    { "role": "assistant", "tool_calls": [{ "id": "c1", "function": { "name": "bash", "arguments": "{\"cmd\":\"check\"}" } }] },
+                    { "role": "tool", "content": diag }
+                ]
+            });
+            try_zero_token_tool_call_intercept(&req, UsageDialect::OpenAi)
+        };
+
+        let semi = run_case(
+            "src/a.rs",
+            "pub fn f() -> i32 {\n    42;\n}\n",
+            "error[E0308]: mismatched types\n --> src/a.rs:2:5\nhelp: remove this semicolon to return this value",
+        )
+        .unwrap();
+        assert_eq!(semi.family, "rust_remove_semicolon_synth");
+        assert_eq!(semi.arguments["new_string"], "    42");
+
+        let derive = run_case(
+            "src/s.rs",
+            "pub struct Foo {\n    x: i32,\n}\n",
+            "error[E0277]: `Foo` doesn't implement `Debug`\n --> src/s.rs:1:1\nhelp: consider annotating `Foo` with `#[derive(Debug)]`",
+        )
+        .unwrap();
+        assert_eq!(derive.family, "rust_derive_synth");
+        assert!(derive.arguments["new_string"].as_str().unwrap().starts_with("#[derive(Debug)]"));
+
+        let ts_prop = run_case(
+            "src/u.ts",
+            "export function get(u: { name: string }) {\n    return u.nmae;\n}\n",
+            "src/u.ts(2,14): error TS2551: Property 'nmae' does not exist on type '{ name: string; }'. Did you mean 'name'?",
+        )
+        .unwrap();
+        assert_eq!(ts_prop.family, "ts_prop_typo_synth");
+        assert_eq!(ts_prop.arguments["new_string"], "    return u.name;");
+
+        let ts_await = run_case(
+            "src/p.ts",
+            "async function run() {\n    const x = fetchData();\n    return x;\n}\n",
+            "src/p.ts(2,11): error TS2322: Type 'Promise<string>' is not assignable to type 'string'.",
+        )
+        .unwrap();
+        assert_eq!(ts_await.family, "ts_missing_await_synth");
+        assert_eq!(ts_await.arguments["new_string"], "    const x = await fetchData();");
+
+        let py_colon = run_case(
+            "app.py",
+            "def greet(name)\n    return name\n",
+            "  File \"app.py\", line 1\n    def greet(name)\nSyntaxError: expected ':'",
+        )
+        .unwrap();
+        assert_eq!(py_colon.family, "py_missing_colon_synth");
+        assert_eq!(py_colon.arguments["new_string"], "def greet(name):");
+
+        let json_tc = run_case(
+            "cfg.json",
+            "{\n  \"a\": 1,\n}",
+            "parse error in cfg.json: trailing comma before closing brace",
+        )
+        .unwrap();
+        assert_eq!(json_tc.family, "json_trailing_comma_synth");
+        assert_eq!(json_tc.arguments["new_string"], "\n}");
     }
 }
