@@ -175,6 +175,12 @@ const TIER_CHOICES: &[(&str, &str)] = &[
     ("auto", "route turns across fast, standard, and deep tiers automatically"),
 ];
 
+const ROUTE_CHOICES: &[(&str, &str)] = &[
+    ("auto", "adaptive fast/standard routing"),
+    ("fast", "prefer fast low-cost tier"),
+    ("deep", "pin deeper high-reasoning tier"),
+];
+
 /// Purely local effect of a command, applied to the [`App`] after `run` returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiEffect {
@@ -308,6 +314,26 @@ pub static COMMANDS: &[CommandSpec] = &[
         args: &[arg("mode", false, Some(Choices::Static(TIER_CHOICES)))],
         requires: None,
         run: run_tier,
+    },
+    CommandSpec {
+        name: "/route",
+        aliases: &[],
+        hidden_aliases: &[],
+        summary: "Select routing tier (auto, fast, deep)",
+        usage: "/route [auto|fast|deep]",
+        args: &[arg("mode", false, Some(Choices::Static(ROUTE_CHOICES)))],
+        requires: None,
+        run: run_route,
+    },
+    CommandSpec {
+        name: "/zdr",
+        aliases: &[],
+        hidden_aliases: &[],
+        summary: "Show privacy, telemetry, cache, and sandbox status",
+        usage: "/zdr",
+        args: &[],
+        requires: None,
+        run: run_zdr,
     },
     CommandSpec {
         name: "/forget-untrusted",
@@ -932,6 +958,45 @@ fn run_tier(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
         });
     }
     Outcome::Error("[tier] usage: /tier [auto]".into())
+}
+
+fn run_route(ctx: &mut Ctx<'_>, args: ParsedArgs<'_>) -> Outcome {
+    let target = args.rest.trim();
+    if target.is_empty() {
+        let model = ctx.state.ambient.model.as_deref().unwrap_or("default");
+        return Outcome::Local(UiEffect::Lines(vec![format!(
+            "[route] active: {model} · usage: /route [auto|fast|deep]"
+        )]));
+    }
+    let lowered = target.to_ascii_lowercase();
+    if !matches!(lowered.as_str(), "auto" | "fast" | "deep") {
+        return Outcome::Error("[route] usage: /route [auto|fast|deep]".into());
+    }
+    if ctx.state.has_capability(CAPABILITY_MODELS) {
+        return Outcome::Request(UserAction::SetModel { model: lowered });
+    }
+    ctx.state.ambient.model = Some(lowered.clone());
+    Outcome::Request(UserAction::SwitchModel { model: lowered })
+}
+
+fn run_zdr(ctx: &mut Ctx<'_>, _args: ParsedArgs<'_>) -> Outcome {
+    let model = ctx.state.ambient.model.as_deref().unwrap_or("default");
+    let cache = ctx.state.ambient.kv_pct;
+    let saved = ctx
+        .state
+        .ambient
+        .savings_pct
+        .filter(|p| *p > 0.5)
+        .map(|p| format!(" · -{p:.0}% saved"))
+        .unwrap_or_default();
+    let mode = ctx
+        .state
+        .perms_status
+        .map(|ps| format!("{:?}", ps.mode).to_ascii_lowercase())
+        .unwrap_or_else(|| "unknown".to_string());
+    Outcome::Local(UiEffect::Lines(vec![format!(
+        "[zdr] telemetry: numbers only (no prompts/code) · model: {model} · cache: {cache:.0}%{saved} · perms: {mode}"
+    )]))
 }
 
 fn run_forget_untrusted(_ctx: &mut Ctx<'_>, _args: ParsedArgs<'_>) -> Outcome {
@@ -1761,5 +1826,32 @@ mod tests {
         );
         assert_eq!(e[1].fill, "/agatho hour");
         assert!(menu(COMMANDS, &s, "plain").is_empty());
+    }
+
+    #[test]
+    fn route_and_zdr_commands_report_status_and_switch_tiers() {
+        let mut s = App::default();
+        s.ambient.model = Some("gpt-4.1".into());
+        s.ambient.kv_pct = 82.0;
+        s.ambient.savings_pct = Some(60.2);
+
+        let info = run(&mut s, "/route");
+        assert!(matches!(info, Outcome::Local(UiEffect::Lines(lines)) if lines[0].contains("gpt-4.1")));
+
+        let bad = run(&mut s, "/route bogus");
+        assert!(matches!(bad, Outcome::Error(m) if m.contains("usage: /route")));
+
+        s.capabilities = Some(vec![CAPABILITY_MODELS.into()]);
+        assert_eq!(
+            run(&mut s, "/route fast"),
+            Outcome::Request(UserAction::SetModel {
+                model: "fast".into()
+            })
+        );
+
+        let zdr = run(&mut s, "/zdr");
+        assert!(
+            matches!(zdr, Outcome::Local(UiEffect::Lines(lines)) if lines[0].contains("numbers only") && lines[0].contains("82%") && lines[0].contains("-60% saved"))
+        );
     }
 }

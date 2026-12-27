@@ -82,6 +82,13 @@ curl -H "Authorization: Bearer $XENOSYNTHESIS_API_KEY" ${baseUrl}/models`;
 	In your editor or CLI provider settings, enable an OpenAI-compatible custom endpoint and enter:
 </p>
 <pre><code>{cursorClineSnippet}</code></pre>
+<p>
+	Native protocol endpoints are also available on the same ZDR gateway:
+	<code>POST /v1/messages</code> (Anthropic / Claude Code, preserving prompt-cache breakpoints) and
+	<code>POST /v1/responses</code> (OpenAI Responses / Codex CLI, enforcing <code>store: false</code>).
+	Pass <code>"model": "auto"</code> to opt in to automatic tiering; every response echoes the chosen model in
+	<code>X-Agd-Model</code>.
+</p>
 
 <h3>4. <code>golem</code> (persistent coding workspace)</h3>
 <p>

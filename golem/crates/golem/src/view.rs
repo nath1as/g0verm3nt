@@ -236,6 +236,14 @@ fn usage_line(app: &App, width: usize, theme: &Theme) -> Line<'static> {
             meter.push_str(&cache);
         }
     }
+    if let Some(pct) = app.ambient.savings_pct
+        && pct > 0.5
+    {
+        let pill = format!(" · -{pct:.0}% saved");
+        if text_width(&meter) + text_width(&pill) <= width {
+            meter.push_str(&pill);
+        }
+    }
     Line::styled(meter.replace('·', theme.glyphs.sep), theme.dim())
 }
 

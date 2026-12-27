@@ -478,7 +478,161 @@ pub fn rename_symbol(
     })
 }
 
-/// Deferred runtime tool wrapping [`move_symbol`] and [`rename_symbol`].
+fn find_matching_paren_idx(s: &str, open_idx: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut in_str: Option<char> = None;
+    let mut escaped = false;
+    for (rel, ch) in s[open_idx..].char_indices() {
+        if let Some(q) = in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_str = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_str = Some(ch),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open_idx + rel);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn append_arg_to_calls(line: &str, sym: &str, arg: &str) -> (String, usize) {
+    let is_id = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let needle = format!("{sym}(");
+    let mut out = String::with_capacity(line.len() + arg.len() + 4);
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    while let Some(rel) = line[pos..].find(&needle) {
+        let abs = pos + rel;
+        let before_ok = line[..abs].chars().next_back().is_none_or(|c| !is_id(c));
+        let open_paren = abs + sym.len();
+        if before_ok
+            && let Some(close_paren) = find_matching_paren_idx(line, open_paren)
+        {
+            out.push_str(&line[pos..close_paren]);
+            let inner = line[open_paren + 1..close_paren].trim();
+            if inner.is_empty() {
+                out.push_str(arg);
+            } else {
+                out.push_str(", ");
+                out.push_str(arg);
+            }
+            out.push(')');
+            pos = close_paren + 1;
+            count += 1;
+        } else {
+            out.push_str(&line[pos..open_paren + 1]);
+            pos = open_paren + 1;
+        }
+    }
+    out.push_str(&line[pos..]);
+    (out, count)
+}
+
+/// Transactional multi-file signature migration: updates `symbol`'s definition line in
+/// `file_rel` to `new_signature`, optionally appends `append_arg` to every call site across
+/// workspace source files, and rolls back atomically on error or failed `verify_cmd`.
+pub fn change_signature(
+    workspace_root: &Path,
+    file_rel: &str,
+    symbol: &str,
+    new_signature: &str,
+    append_arg: Option<&str>,
+    verify_cmd: Option<&str>,
+) -> Result<RefactorSummary, String> {
+    let def_abs = validate_rel_path(workspace_root, file_rel)?;
+    if !def_abs.exists() {
+        return Err(format!("file '{file_rel}' not found"));
+    }
+    let sym_tail = symbol_tail(symbol);
+    let def_src =
+        std::fs::read_to_string(&def_abs).map_err(|e| format!("read '{file_rel}': {e}"))?;
+    let model = extract_polyglot_model(&[(file_rel, &def_src)]);
+    let found = model
+        .functions
+        .iter()
+        .find(|f| f.symbol == symbol || symbol_tail(&f.symbol) == sym_tail)
+        .ok_or_else(|| format!("symbol '{symbol}' not found in '{file_rel}'"))?;
+    let def_line_idx = found.start_line.saturating_sub(1);
+
+    let mut guard = SnapshotGuard::new();
+    let mut touched = Vec::new();
+    let mut replacements = 0usize;
+
+    let arg_trimmed = append_arg.map(str::trim).filter(|s| !s.is_empty());
+    let mut files = vec![def_abs.clone()];
+    if arg_trimmed.is_some() {
+        walk_source_files(workspace_root, &mut files);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for path in files {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut changed = false;
+        let mut new_lines = Vec::new();
+        for (idx, line) in content.lines().enumerate() {
+            if path == def_abs && idx == def_line_idx {
+                let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+                new_lines.push(format!("{indent}{}", new_signature.trim()));
+                changed = true;
+                replacements += 1;
+                continue;
+            }
+            if let Some(arg) = arg_trimmed {
+                let (updated, c) = append_arg_to_calls(line, sym_tail, arg);
+                if c > 0 {
+                    changed = true;
+                    replacements += c;
+                }
+                new_lines.push(updated);
+            } else {
+                new_lines.push(line.to_string());
+            }
+        }
+        if changed {
+            guard.record(&path)?;
+            let mut out = new_lines.join("\n");
+            if content.ends_with('\n') {
+                out.push('\n');
+            }
+            std::fs::write(&path, &out)
+                .map_err(|e| format!("write '{}': {e}", path.display()))?;
+            let rel = path
+                .strip_prefix(workspace_root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .to_string();
+            touched.push(rel);
+        }
+    }
+
+    let verify_output = run_optional_verify(workspace_root, verify_cmd)?;
+    guard.commit();
+    Ok(RefactorSummary {
+        op: format!("change_signature({sym_tail} in {file_rel})"),
+        touched_files: touched,
+        replacements,
+        verify_output,
+    })
+}
+
+/// Deferred runtime tool wrapping [`move_symbol`], [`rename_symbol`], and [`change_signature`].
 pub struct CodeRefactorTool {
     workspace_root: PathBuf,
 }
@@ -491,16 +645,19 @@ impl CodeRefactorTool {
     pub fn deferred_tool_spec(self: Arc<Self>) -> DeferredToolSpec {
         let def = ToolDef {
             name: "code_refactor".to_string(),
-            description: "Transactional symbolic refactor (move_symbol or rename_symbol) with import updates and optional verify_cmd rollback.".to_string(),
+            description: "Transactional symbolic refactor (move_symbol, rename_symbol, or change_signature) with import/call-site updates and optional verify_cmd rollback.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "op": { "type": "string", "enum": ["move_symbol", "rename_symbol"] },
+                    "op": { "type": "string", "enum": ["move_symbol", "rename_symbol", "change_signature"] },
                     "from": { "type": "string" },
                     "to": { "type": "string" },
+                    "file": { "type": "string" },
                     "symbol": { "type": "string" },
                     "old_name": { "type": "string" },
                     "new_name": { "type": "string" },
+                    "new_signature": { "type": "string" },
+                    "append_arg": { "type": "string" },
                     "path_filter": { "type": "string" },
                     "verify_cmd": { "type": "string" }
                 },
@@ -536,6 +693,13 @@ impl ToolExecutor for CodeRefactorTool {
                     let new_n = args.get("new_name").and_then(Value::as_str).unwrap_or("");
                     let filter = args.get("path_filter").and_then(Value::as_str);
                     rename_symbol(&root, old_n, new_n, filter, verify_cmd)
+                }
+                "change_signature" => {
+                    let file = args.get("file").and_then(Value::as_str).unwrap_or("");
+                    let sym = args.get("symbol").and_then(Value::as_str).unwrap_or("");
+                    let sig = args.get("new_signature").and_then(Value::as_str).unwrap_or("");
+                    let append = args.get("append_arg").and_then(Value::as_str);
+                    change_signature(&root, file, sym, sig, append, verify_cmd)
                 }
                 _ => Err(format!("unsupported code_refactor op '{op}'")),
             };
@@ -603,5 +767,42 @@ mod tests {
         let updated = std::fs::read_to_string(dir.path().join("src/lib.rs")).unwrap();
         assert!(updated.contains("pub fn quota()"));
         assert!(updated.contains("rate_limit"));
+    }
+
+    #[test]
+    fn change_signature_migrates_definition_and_call_sites_with_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let lib_orig = "pub fn fetch(id: u64) -> u64 {\n    id\n}\n";
+        let main_orig = "fn run() -> u64 {\n    fetch(1) + fetch(2)\n}\n";
+        std::fs::write(dir.path().join("src/lib.rs"), lib_orig).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), main_orig).unwrap();
+
+        let err = change_signature(
+            dir.path(),
+            "src/lib.rs",
+            "fetch",
+            "pub fn fetch(id: u64, timeout_ms: u64) -> u64 {",
+            Some("500"),
+            Some("false"),
+        );
+        assert!(err.is_err());
+        assert_eq!(std::fs::read_to_string(dir.path().join("src/lib.rs")).unwrap(), lib_orig);
+        assert_eq!(std::fs::read_to_string(dir.path().join("src/main.rs")).unwrap(), main_orig);
+
+        let sum = change_signature(
+            dir.path(),
+            "src/lib.rs",
+            "fetch",
+            "pub fn fetch(id: u64, timeout_ms: u64) -> u64 {",
+            Some("500"),
+            Some("true"),
+        )
+        .unwrap();
+        assert_eq!(sum.replacements, 3);
+        let lib_new = std::fs::read_to_string(dir.path().join("src/lib.rs")).unwrap();
+        let main_new = std::fs::read_to_string(dir.path().join("src/main.rs")).unwrap();
+        assert!(lib_new.contains("timeout_ms: u64"));
+        assert!(main_new.contains("fetch(1, 500) + fetch(2, 500)"));
     }
 }

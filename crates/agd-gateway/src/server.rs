@@ -48,6 +48,7 @@ pub struct GatewayConfig {
     pub github_webhook_secret: Option<Vec<u8>>,
     pub shared_pool_dir: Option<PathBuf>,
     pub upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig,
+    pub upstream_anthropic: crate::protocol_proxies::UpstreamAnthropicConfig,
     pub privacy_policy: crate::openai_proxy::PrivacyPolicy,
 }
 
@@ -64,6 +65,7 @@ impl Default for GatewayConfig {
             github_webhook_secret: None,
             shared_pool_dir: None,
             upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig::default(),
+            upstream_anthropic: crate::protocol_proxies::UpstreamAnthropicConfig::default(),
             privacy_policy: crate::openai_proxy::PrivacyPolicy::strict_zdr(),
         }
     }
@@ -79,6 +81,7 @@ pub struct GatewayState {
     pub github_webhook_secret: Option<Vec<u8>>,
     pub shared_pool: Option<Arc<agd_aex::SharedPool>>,
     pub upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig,
+    pub upstream_anthropic: crate::protocol_proxies::UpstreamAnthropicConfig,
     pub privacy_policy: crate::openai_proxy::PrivacyPolicy,
     pub uds_dir: PathBuf,
     pub conceptd_url: Option<String>,
@@ -104,6 +107,7 @@ impl GatewayState {
             github_webhook_secret: config.github_webhook_secret.clone(),
             shared_pool,
             upstream_openai: config.upstream_openai.clone(),
+            upstream_anthropic: config.upstream_anthropic.clone(),
             privacy_policy: config.privacy_policy,
             uds_dir: config.uds_dir.clone(),
             conceptd_url: config.conceptd_url.clone(),
@@ -917,29 +921,132 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
         };
     }
 
+    if req.method == "POST" && (req.path == "/v1/messages" || req.path == "/v1/responses") {
+        let meta = crate::openai_proxy::ProxyRequestMeta {
+            tenant_id: auth.tenant_id.clone(),
+            auto_routing: false,
+            usage_ledger: Some(Arc::clone(&state.zdr_meter)),
+        };
+        let proxy_res = if req.path == "/v1/messages" {
+            crate::protocol_proxies::handle_anthropic_messages(
+                &req.body,
+                &state.upstream_anthropic,
+                state.privacy_policy,
+                meta,
+            )
+            .await
+        } else {
+            crate::protocol_proxies::handle_openai_responses(
+                &req.body,
+                &state.upstream_openai,
+                state.privacy_policy,
+                meta,
+            )
+            .await
+        };
+        return match proxy_res {
+            Ok(resp) => {
+                state.zdr_meter.record(
+                    &auth.tenant_id,
+                    resp.zero_token_hit,
+                    resp.truncation_escalated,
+                    resp.prompt_tokens,
+                    resp.cached_prompt_tokens,
+                    resp.completion_tokens,
+                    resp.tokens_saved,
+                );
+                let saved_str = resp.tokens_saved.to_string();
+                let zero_str = if resp.zero_token_hit { "true" } else { "false" };
+                let hdrs = [
+                    ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
+                    ("X-Agd-Training", state.privacy_policy.training_header_value()),
+                    ("X-Agd-Route", resp.route.as_str()),
+                    ("X-Agd-Model", resp.selected_model.as_str()),
+                    ("X-Agd-Tokens-Saved", saved_str.as_str()),
+                    ("X-Agd-Zero-Token-Hit", zero_str),
+                ];
+                match resp.body {
+                    crate::openai_proxy::ProxyBody::Buffered(bytes) => {
+                        write_raw_response_with_headers(
+                            &mut stream,
+                            resp.status,
+                            &resp.content_type,
+                            &hdrs,
+                            &bytes,
+                        )
+                        .await
+                    }
+                    crate::openai_proxy::ProxyBody::Stream(mut rx) => {
+                        let reason = status_reason(resp.status);
+                        let mut head = format!(
+                            "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n",
+                            resp.status, resp.content_type
+                        );
+                        for (k, v) in hdrs {
+                            head.push_str(&format!("{k}: {v}\r\n"));
+                        }
+                        head.push_str("\r\n");
+                        stream.write_all(head.as_bytes()).await?;
+                        stream.flush().await?;
+                        while let Some(chunk) = rx.recv().await {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            stream.write_all(&chunk).await?;
+                            stream.flush().await?;
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            Err(crate::openai_proxy::ProxyError::EgressBlocked(msg)) => {
+                write_error(&mut stream, 403, msg).await
+            }
+            Err(crate::openai_proxy::ProxyError::UpstreamNotConfigured) => {
+                write_error(&mut stream, 503, "upstream endpoint not configured").await
+            }
+            Err(err) => write_error(&mut stream, 502, err.to_string()).await,
+        };
+    }
+
     if let Some(rest) = req.path.strip_prefix("/v1/shared/") {
         if req.method != "GET" {
             return write_error(&mut stream, 405, "shared_pool_read_only").await;
         }
-        let Some((slug, key)) = rest.split_once('/') else {
+        let Some((first_slug, first_key)) = rest.split_once('/') else {
             return write_error(&mut stream, 400, "expected /v1/shared/<slug>/<key>").await;
         };
-        if validate_tenant_id(slug).is_err()
-            || key.is_empty()
-            || key.contains("..")
-            || key.contains('\\')
-            || key.contains('\0')
-        {
-            return write_error(&mut stream, 400, "invalid shared pool slug or key").await;
-        }
+        let valid_pair = |slug: &str, key: &str| {
+            !slug.is_empty()
+                && slug.split('/').all(|seg| validate_tenant_id(seg).is_ok())
+                && !key.is_empty()
+                && !key.contains("..")
+                && !key.contains('\\')
+                && !key.contains('\0')
+        };
         let Some(pool) = state.shared_pool.as_ref() else {
             return write_error(&mut stream, 503, "shared pool not configured").await;
         };
-        let found = match pool.get(slug, key, agd_core::schema::Prop::Json) {
+        let lookup = |slug: &str, key: &str| match pool.get(slug, key, agd_core::schema::Prop::Json) {
             Ok(Some(v)) => Ok(Some(v)),
             Ok(None) => pool.get(slug, key, agd_core::schema::Prop::Text),
             Err(e) => Err(e),
         };
+        if !valid_pair(first_slug, first_key) {
+            return write_error(&mut stream, 400, "invalid shared pool slug or key").await;
+        }
+        let mut slug = first_slug;
+        let mut key = first_key;
+        let mut found = lookup(slug, key);
+        if matches!(found, Ok(None))
+            && let Some((alt_slug, alt_key)) = rest.rsplit_once('/')
+            && (alt_slug != first_slug || alt_key != first_key)
+            && valid_pair(alt_slug, alt_key)
+        {
+            slug = alt_slug;
+            key = alt_key;
+            found = lookup(slug, key);
+        }
         return match found {
             Ok(Some(bytes)) => {
                 let hash = blake3::hash(&bytes).to_hex().to_string();
@@ -3055,6 +3162,149 @@ mod tests {
         assert_eq!(hdrs.get("x-agd-model").map(String::as_str), Some("gpt-4.1"));
         let resp: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(resp["choices"][0]["message"]["content"].as_str().unwrap().contains("pub fn fixed()"));
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn zdr_anthropic_messages_and_openai_responses_and_seeded_shared_pool_e2e() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let shared_dir = tempfile::tempdir().unwrap();
+        {
+            let mut curator = agd_aex::SharedPoolCurator::open_local(shared_dir.path()).unwrap();
+            let seeded = curator.seed_builtin_public_scopes().unwrap();
+            assert!(seeded >= 5);
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        let mock = tokio::spawn(async move {
+            // Call 1: Anthropic /v1/messages JSON
+            {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut s).await.unwrap().unwrap();
+                assert_eq!(req.headers.get("anthropic-version").map(String::as_str), Some("2023-06-01"));
+                assert_eq!(req.headers.get("x-api-key").map(String::as_str), Some("sk-ant-test"));
+                let payload = serde_json::json!({
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": "fixed anth" }],
+                    "usage": { "input_tokens": 50, "cache_read_input_tokens": 30, "output_tokens": 7 }
+                });
+                let b = serde_json::to_vec(&payload).unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    b.len()
+                );
+                s.write_all(head.as_bytes()).await.unwrap();
+                s.write_all(&b).await.unwrap();
+                s.flush().await.unwrap();
+            }
+            // Call 2: OpenAI /v1/responses JSON (verifies store: false + prompt_cache_key)
+            {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut s).await.unwrap().unwrap();
+                let bv: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(bv["store"], serde_json::json!(false));
+                assert!(bv["prompt_cache_key"].as_str().unwrap_or("").starts_with("agd-"));
+                let payload = serde_json::json!({
+                    "id": "resp_1",
+                    "object": "response",
+                    "output": [{ "type": "message", "content": [{ "type": "output_text", "text": "fixed resp" }] }],
+                    "usage": { "input_tokens": 40, "input_tokens_details": { "cached_tokens": 20 }, "output_tokens": 5 }
+                });
+                let b = serde_json::to_vec(&payload).unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    b.len()
+                );
+                s.write_all(head.as_bytes()).await.unwrap();
+                s.write_all(&b).await.unwrap();
+                s.flush().await.unwrap();
+            }
+        });
+
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-proto", "tenant-proto");
+        let config = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            shared_pool_dir: Some(shared_dir.path().to_path_buf()),
+            upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig {
+                endpoint_url: Some(format!("http://{upstream_addr}/v1/chat/completions")),
+                allow_loopback: true,
+                ..crate::openai_proxy::UpstreamOpenAiConfig::default()
+            },
+            upstream_anthropic: crate::protocol_proxies::UpstreamAnthropicConfig {
+                endpoint_url: Some(format!("http://{upstream_addr}/v1/messages")),
+                api_key: Some(zeroize::Zeroizing::new("sk-ant-test".to_string())),
+                allow_loopback: true,
+                ..crate::protocol_proxies::UpstreamAnthropicConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(config, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        let anth_req = serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 128,
+            "messages": [{ "role": "user", "content": "CANARY_PROTO_ANTH_711" }]
+        });
+        let (st, hdrs, _) = http_call_raw(
+            addr,
+            "POST",
+            "/v1/messages",
+            Some("Bearer key-proto"),
+            Some(&serde_json::to_vec(&anth_req).unwrap()),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(hdrs.get("x-agd-zdr").map(String::as_str), Some("enforced"));
+
+        let resp_req = serde_json::json!({
+            "model": "gpt-4.1",
+            "store": true,
+            "input": [{ "role": "user", "content": "CANARY_PROTO_RESP_822" }]
+        });
+        let (st, hdrs, _) = http_call_raw(
+            addr,
+            "POST",
+            "/v1/responses",
+            Some("Bearer key-proto"),
+            Some(&serde_json::to_vec(&resp_req).unwrap()),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(hdrs.get("x-agd-zdr").map(String::as_str), Some("enforced"));
+
+        mock.await.unwrap();
+
+        let meter = handle.state.zdr_meter.summarize("tenant-proto");
+        assert_eq!(meter.requests_total, 2);
+        assert_eq!(meter.prompt_tokens, 90);
+        assert_eq!(meter.cached_prompt_tokens, 50);
+        assert_eq!(meter.completion_tokens, 12);
+        assert!(!dir_contains_bytes(data_dir.path(), b"CANARY_PROTO_ANTH_711"));
+        assert!(!dir_contains_bytes(data_dir.path(), b"CANARY_PROTO_RESP_822"));
+
+        // Verify multi-segment seeded shared pool lookup: stdlib/tokio/spawn_cancel_safety
+        let (st, _, body) = http_call_raw(
+            addr,
+            "GET",
+            "/v1/shared/stdlib/tokio/spawn_cancel_safety",
+            Some("Bearer key-proto"),
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let sv: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(sv["slug"], "stdlib/tokio");
+        assert_eq!(sv["key"], "spawn_cancel_safety");
+        assert!(sv["value_utf8"].as_str().unwrap().contains("cancel-safe"));
+
         handle.shutdown().await;
     }
 }

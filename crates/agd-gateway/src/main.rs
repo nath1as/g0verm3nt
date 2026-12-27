@@ -12,6 +12,7 @@ use clap::Parser;
 
 use agd_gateway::auth::TokenVerifier;
 use agd_gateway::openai_proxy::UpstreamOpenAiConfig;
+use agd_gateway::protocol_proxies::UpstreamAnthropicConfig;
 use agd_gateway::server::{GatewayConfig, run_gateway};
 use zeroize::Zeroizing;
 
@@ -38,14 +39,24 @@ struct Cli {
     github_webhook_secret: Option<String>,
     #[arg(long)]
     shared_pool_dir: Option<PathBuf>,
+    #[arg(long, default_value_t = false)]
+    seed_public_scopes: bool,
     #[arg(long)]
     upstream_openai_url: Option<String>,
+    #[arg(long)]
+    upstream_openai_responses_url: Option<String>,
     #[arg(long)]
     upstream_api_key_env: Option<String>,
     #[arg(long, default_value = "qwen4-35b-a3b")]
     upstream_model: String,
     #[arg(long)]
     upstream_fast_model: Option<String>,
+    #[arg(long)]
+    upstream_anthropic_url: Option<String>,
+    #[arg(long)]
+    upstream_anthropic_api_key_env: Option<String>,
+    #[arg(long, default_value = "2023-06-01")]
+    upstream_anthropic_version: String,
     #[arg(long, default_value_t = false)]
     allow_loopback_upstream: bool,
 }
@@ -94,6 +105,24 @@ async fn main() {
         .filter(|v| !v.is_empty())
         .map(Zeroizing::new);
 
+    if cli.seed_public_scopes
+        && let Some(pool_dir) = cli.shared_pool_dir.as_deref()
+    {
+        let mut curator = agd_aex::SharedPoolCurator::open_local(pool_dir)
+            .expect("failed to open --shared-pool-dir for seeding");
+        let n = curator
+            .seed_builtin_public_scopes()
+            .expect("failed to seed built-in public scopes");
+        eprintln!("seeded {n} public scopes into {}", pool_dir.display());
+    }
+
+    let upstream_anthropic_api_key = cli
+        .upstream_anthropic_api_key_env
+        .as_deref()
+        .and_then(|env_name| std::env::var(env_name).ok())
+        .filter(|v| !v.is_empty())
+        .map(Zeroizing::new);
+
     let config = GatewayConfig {
         listen_addr: cli.listen,
         data_dir: cli.data_dir,
@@ -104,11 +133,19 @@ async fn main() {
         shared_pool_dir: cli.shared_pool_dir,
         upstream_openai: UpstreamOpenAiConfig {
             endpoint_url: cli.upstream_openai_url,
+            responses_endpoint_url: cli.upstream_openai_responses_url,
             api_key: upstream_api_key,
             default_model: cli.upstream_model,
             fast_model: cli.upstream_fast_model,
             allow_loopback: cli.allow_loopback_upstream,
             ..UpstreamOpenAiConfig::default()
+        },
+        upstream_anthropic: UpstreamAnthropicConfig {
+            endpoint_url: cli.upstream_anthropic_url,
+            api_key: upstream_anthropic_api_key,
+            anthropic_version: cli.upstream_anthropic_version,
+            allow_loopback: cli.allow_loopback_upstream,
+            ..UpstreamAnthropicConfig::default()
         },
         ..GatewayConfig::default()
     };

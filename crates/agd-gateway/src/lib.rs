@@ -18,6 +18,7 @@ pub mod egress;
 pub mod jobs;
 pub mod lifecycle;
 pub mod openai_proxy;
+pub mod protocol_proxies;
 pub mod server;
 pub mod tenant;
 pub mod webhook;

@@ -437,6 +437,7 @@ pub struct Ambient {
     pub total_usage: Option<agd_proto::UsageReport>,
     pub kv_pct: f64,
     pub billed_usd: f64,
+    pub savings_pct: Option<f64>,
     pub workers: usize,
     pub worker_activity: Vec<agd_proto::WorkerActivity>,
     pub recent_workers: Vec<agd_proto::WorkerActivity>,
@@ -1785,6 +1786,19 @@ impl App {
     /// The daemon's report arrived. Dropped when the overlay was closed or has moved on to
     /// another window since the request.
     pub fn agatho_loaded(&mut self, report: AgathoReport) {
+        self.ambient.savings_pct = report
+            .savings
+            .figures
+            .iter()
+            .find(|f| f.name == "cost")
+            .or_else(|| {
+                report
+                    .savings
+                    .figures
+                    .iter()
+                    .find(|f| f.name == "input_tokens")
+            })
+            .map(|f| f.percent);
         if let Some(view) = self.agatho.as_mut()
             && view.window == report.window
             && matches!(view.state, AgathoState::Loading)

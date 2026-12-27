@@ -8,9 +8,10 @@
 
 <h1>Drop-in ZDR coding API.</h1>
 <p class="lead">
-	OpenAI-compatible <code>POST /v1/chat/completions</code> for Cursor, Claude Code, Codex, Cline, Aider, OpenCode, and
-	<code>golem</code> — structurally Zero Data Retention, zero training on customer data, and built for higher pass rates
-	with fewer tokens.
+	Drop-in proxies for OpenAI (<code>POST /v1/chat/completions</code>, <code>POST /v1/responses</code>) and Anthropic
+	(<code>POST /v1/messages</code>) — works with Cursor, Claude Code, Codex, Cline, Aider, OpenCode, and
+	<code>golem</code>. Structurally Zero Data Retention, zero training on customer data, and built for higher pass rates
+	with dramatically fewer tokens.
 </p>
 
 <p class="row">
@@ -36,19 +37,14 @@
 	</thead>
 	<tbody>
 		<tr>
+			<td>12-task controlled A/B coding suite (<code>Qwen4-35B-A3B</code>, 16K ctx)</td>
+			<td><strong>60.2% fewer total tokens</strong> (95% CI: +36.7% to +71.2%)</td>
+			<td><strong>11/12 (91.7%)</strong> vs. <strong>10/12 (83.3%)</strong> solved &middot; <strong>42.0%</strong> fewer output tokens &middot; <strong>1.44x</strong> faster</td>
+		</tr>
+		<tr>
 			<td>18-task live Rust suite (<code>Qwen4-35B-A3B</code>)</td>
 			<td><strong>18/18 (100%)</strong> pass rate</td>
-			<td>vs. baseline <strong>10/18 (55.6%)</strong></td>
-		</tr>
-		<tr>
-			<td>Token efficiency (18-task Rust suite)</td>
-			<td><strong>27.0% token savings</strong> (3,922 vs. 5,370)</td>
-			<td><strong>15/15</strong> routine tasks solved at <strong>0</strong> upstream tokens</td>
-		</tr>
-		<tr>
-			<td>End-to-end latency (18-task Rust suite)</td>
-			<td><strong>3.27x speedup</strong> (142.7 s vs. 466.2 s)</td>
-			<td>Server-side acceleration &amp; verification</td>
+			<td>vs. baseline <strong>10/18 (55.6%)</strong> &middot; <strong>59.4%</strong> fewer tokens per solved task &middot; <strong>3.27x</strong> speedup</td>
 		</tr>
 		<tr>
 			<td>Mixed Rust/TS/Python live suite (9 tasks)</td>

@@ -89,6 +89,7 @@ impl Default for PrivacyPolicy {
 #[derive(Clone)]
 pub struct UpstreamOpenAiConfig {
     pub endpoint_url: Option<String>,
+    pub responses_endpoint_url: Option<String>,
     pub api_key: Option<Zeroizing<String>>,
     pub default_model: String,
     pub fast_model: Option<String>,
@@ -104,6 +105,7 @@ impl Default for UpstreamOpenAiConfig {
     fn default() -> Self {
         Self {
             endpoint_url: None,
+            responses_endpoint_url: None,
             api_key: None,
             default_model: "qwen4-35b-a3b".to_string(),
             fast_model: None,
@@ -121,6 +123,7 @@ impl std::fmt::Debug for UpstreamOpenAiConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UpstreamOpenAiConfig")
             .field("endpoint_url", &self.endpoint_url)
+            .field("responses_endpoint_url", &self.responses_endpoint_url)
             .field("has_api_key", &self.api_key.is_some())
             .field("default_model", &self.default_model)
             .field("fast_model", &self.fast_model)
@@ -563,6 +566,56 @@ pub fn compact_openai_messages(messages: &mut [Value]) -> usize {
     chars_saved
 }
 
+/// Reusable forward-only KV-cache-safe tool compaction state shared across OpenAI Chat,
+/// OpenAI Responses, and Anthropic Messages proxies.
+pub(crate) struct ToolCompactState {
+    cfg: ElisionConfig,
+    seen_hashes: HashMap<[u8; 32], (usize, usize)>,
+    recent_tools: Vec<String>,
+    prior_large_tools: Vec<(usize, Vec<String>)>,
+}
+
+impl ToolCompactState {
+    pub(crate) fn new() -> Self {
+        Self {
+            cfg: ElisionConfig::local_compact(),
+            seen_hashes: HashMap::new(),
+            recent_tools: Vec::with_capacity(RECENT_TOOL_WINDOW),
+            prior_large_tools: Vec::with_capacity(NEAR_DUP_WINDOW),
+        }
+    }
+
+    pub(crate) fn compact_text(&mut self, raw: &str, msg_idx: usize) -> (Option<String>, usize) {
+        compact_tool_text(
+            raw,
+            msg_idx,
+            &self.cfg,
+            &mut self.seen_hashes,
+            &mut self.recent_tools,
+            &mut self.prior_large_tools,
+        )
+    }
+
+    pub(crate) fn compact_content_value(&mut self, content_val: &mut Value, msg_idx: usize) -> usize {
+        compact_content_value(
+            content_val,
+            msg_idx,
+            &self.cfg,
+            &mut self.seen_hashes,
+            &mut self.recent_tools,
+            &mut self.prior_large_tools,
+        )
+    }
+}
+
+pub(crate) fn compact_schema_value_pub(v: &mut Value) -> usize {
+    compact_schema_value(v)
+}
+
+pub(crate) fn to_hex_pub(bytes: &[u8]) -> String {
+    to_hex(bytes)
+}
+
 fn compact_schema_value(v: &mut Value) -> usize {
     let mut saved = 0usize;
     match v {
@@ -827,26 +880,73 @@ pub fn select_model_tier(
     (fast_model.to_string(), "fast")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UsageDialect {
+    OpenAi,
+    OpenAiResponses,
+    Anthropic,
+}
+
+/// Extract `(prompt_tokens, cached_prompt_tokens, completion_tokens)` for the given wire dialect.
+pub(crate) fn extract_usage_counts_for_dialect(v: &Value, dialect: UsageDialect) -> (u64, u64, u64) {
+    match dialect {
+        UsageDialect::OpenAi => {
+            let pt = v
+                .pointer("/usage/prompt_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cached = v
+                .pointer("/usage/prompt_tokens_details/cached_tokens")
+                .and_then(Value::as_u64)
+                .or_else(|| v.pointer("/timings/cache_n").and_then(Value::as_u64))
+                .unwrap_or(0);
+            let ct = v
+                .pointer("/usage/completion_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            (pt, cached, ct)
+        }
+        UsageDialect::OpenAiResponses => {
+            let root = v.get("response").unwrap_or(v);
+            let pt = root
+                .pointer("/usage/input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cached = root
+                .pointer("/usage/input_tokens_details/cached_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let ct = root
+                .pointer("/usage/output_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            (pt, cached, ct)
+        }
+        UsageDialect::Anthropic => {
+            let msg_usage = v.pointer("/message/usage");
+            let usage = msg_usage.or_else(|| v.get("usage"));
+            let Some(u) = usage else {
+                return (0, 0, 0);
+            };
+            let pt = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let cached = u
+                .get("cache_read_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let ct = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+            (pt, cached, ct)
+        }
+    }
+}
+
 /// Extract `(prompt_tokens, cached_prompt_tokens, completion_tokens)` from an OpenAI or llama.cpp
 /// JSON response or SSE chunk.
 fn extract_usage_counts(v: &Value) -> (u64, u64, u64) {
-    let pt = v
-        .pointer("/usage/prompt_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cached = v
-        .pointer("/usage/prompt_tokens_details/cached_tokens")
-        .and_then(Value::as_u64)
-        .or_else(|| v.pointer("/timings/cache_n").and_then(Value::as_u64))
-        .unwrap_or(0);
-    let ct = v
-        .pointer("/usage/completion_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    (pt, cached, ct)
+    extract_usage_counts_for_dialect(v, UsageDialect::OpenAi)
 }
 
-struct SseUsageScanner {
+pub(crate) struct SseUsageScanner {
+    dialect: UsageDialect,
     tail: Zeroizing<Vec<u8>>,
     prompt_tokens: u64,
     cached_prompt_tokens: u64,
@@ -856,8 +956,17 @@ struct SseUsageScanner {
 }
 
 impl SseUsageScanner {
-    fn new(tenant_id: String, ledger: Option<Arc<ZdrMeterLedger>>) -> Self {
+    pub(crate) fn new(tenant_id: String, ledger: Option<Arc<ZdrMeterLedger>>) -> Self {
+        Self::with_dialect(tenant_id, ledger, UsageDialect::OpenAi)
+    }
+
+    pub(crate) fn with_dialect(
+        tenant_id: String,
+        ledger: Option<Arc<ZdrMeterLedger>>,
+        dialect: UsageDialect,
+    ) -> Self {
         Self {
+            dialect,
             tail: Zeroizing::new(Vec::new()),
             prompt_tokens: 0,
             cached_prompt_tokens: 0,
@@ -867,7 +976,7 @@ impl SseUsageScanner {
         }
     }
 
-    fn feed(&mut self, bytes: &[u8]) {
+    pub(crate) fn feed(&mut self, bytes: &[u8]) {
         if self.ledger.is_none() || bytes.is_empty() {
             return;
         }
@@ -889,7 +998,8 @@ impl SseUsageScanner {
                             || payload.windows(9).any(|w| w == b"\"timings\""))
                         && let Ok(v) = serde_json::from_slice::<Value>(payload)
                     {
-                        let (pt, cached, ct) = extract_usage_counts(&v);
+                        let (pt, cached, ct) =
+                            extract_usage_counts_for_dialect(&v, self.dialect);
                         if pt > 0 {
                             self.prompt_tokens = pt;
                         }
@@ -906,7 +1016,7 @@ impl SseUsageScanner {
         }
     }
 
-    fn flush(mut self) {
+    pub(crate) fn flush(mut self) {
         if self.ledger.is_none() {
             return;
         }
@@ -1418,26 +1528,63 @@ fn build_upstream_http_request(
     api_key: Option<&Zeroizing<String>>,
     payload: &Value,
 ) -> Result<Zeroizing<Vec<u8>>, ProxyError> {
+    let mut hdrs = Vec::new();
+    if let Some(k) = api_key {
+        hdrs.push(("Authorization".to_string(), format!("Bearer {}", k.as_str())));
+    }
+    build_upstream_http_request_with_headers(is_https, host, port, path, &hdrs, payload)
+}
+
+pub(crate) fn build_upstream_http_request_with_headers(
+    is_https: bool,
+    host: &str,
+    port: u16,
+    path: &str,
+    extra_headers: &[(String, String)],
+    payload: &Value,
+) -> Result<Zeroizing<Vec<u8>>, ProxyError> {
     let body = Zeroizing::new(serde_json::to_vec(payload).map_err(|_| ProxyError::InvalidResponse)?);
     let host_header = if (is_https && port == 443) || (!is_https && port == 80) {
         host.to_string()
     } else {
         format!("{host}:{port}")
     };
-    let mut req_bytes = Zeroizing::new(Vec::with_capacity(body.len() + 256));
-    let auth_line = match api_key {
-        Some(k) => format!("Authorization: Bearer {}\r\n", k.as_str()),
-        None => String::new(),
-    };
+    let mut req_bytes = Zeroizing::new(Vec::with_capacity(body.len() + 384));
     req_bytes.extend_from_slice(
-        format!(
-            "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\n{auth_line}Content-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        )
-        .as_bytes(),
+        format!("POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\n")
+            .as_bytes(),
+    );
+    for (k, v) in extra_headers {
+        req_bytes.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+    }
+    req_bytes.extend_from_slice(
+        format!("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes(),
     );
     req_bytes.extend_from_slice(&body);
     Ok(req_bytes)
+}
+
+pub(crate) async fn post_upstream_json_with_headers(
+    endpoint_url: &str,
+    extra_headers: &[(String, String)],
+    payload: &Value,
+) -> Result<(u16, String, Zeroizing<Vec<u8>>), ProxyError> {
+    let (is_https, host, port, path) = parse_upstream_url(endpoint_url)?;
+    let req_bytes =
+        build_upstream_http_request_with_headers(is_https, &host, port, &path, extra_headers, payload)?;
+    post_upstream_json_raw(is_https, host, port, req_bytes).await
+}
+
+pub(crate) async fn post_upstream_sse_stream_with_headers(
+    endpoint_url: &str,
+    extra_headers: &[(String, String)],
+    payload: &Value,
+    usage_scanner: SseUsageScanner,
+) -> Result<(u16, String, tokio::sync::mpsc::Receiver<Zeroizing<Vec<u8>>>), ProxyError> {
+    let (is_https, host, port, path) = parse_upstream_url(endpoint_url)?;
+    let req_bytes =
+        build_upstream_http_request_with_headers(is_https, &host, port, &path, extra_headers, payload)?;
+    post_upstream_sse_stream_raw(is_https, host, port, req_bytes, usage_scanner).await
 }
 
 fn resolve_server_name(host: &str) -> Result<rustls::pki_types::ServerName<'static>, ProxyError> {
@@ -1562,6 +1709,15 @@ async fn post_upstream_json(
 ) -> Result<(u16, String, Zeroizing<Vec<u8>>), ProxyError> {
     let (is_https, host, port, path) = parse_upstream_url(endpoint_url)?;
     let req_bytes = build_upstream_http_request(is_https, &host, port, &path, api_key, payload)?;
+    post_upstream_json_raw(is_https, host, port, req_bytes).await
+}
+
+async fn post_upstream_json_raw(
+    is_https: bool,
+    host: String,
+    port: u16,
+    req_bytes: Zeroizing<Vec<u8>>,
+) -> Result<(u16, String, Zeroizing<Vec<u8>>), ProxyError> {
 
     if is_https {
         return tokio::time::timeout(
@@ -1671,10 +1827,20 @@ async fn post_upstream_sse_stream(
     endpoint_url: &str,
     api_key: Option<&Zeroizing<String>>,
     payload: &Value,
-    mut usage_scanner: SseUsageScanner,
+    usage_scanner: SseUsageScanner,
 ) -> Result<(u16, String, tokio::sync::mpsc::Receiver<Zeroizing<Vec<u8>>>), ProxyError> {
     let (is_https, host, port, path) = parse_upstream_url(endpoint_url)?;
     let req_bytes = build_upstream_http_request(is_https, &host, port, &path, api_key, payload)?;
+    post_upstream_sse_stream_raw(is_https, host, port, req_bytes, usage_scanner).await
+}
+
+async fn post_upstream_sse_stream_raw(
+    is_https: bool,
+    host: String,
+    port: u16,
+    req_bytes: Zeroizing<Vec<u8>>,
+    mut usage_scanner: SseUsageScanner,
+) -> Result<(u16, String, tokio::sync::mpsc::Receiver<Zeroizing<Vec<u8>>>), ProxyError> {
     let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Zeroizing<Vec<u8>>>(64);
 
     if is_https {

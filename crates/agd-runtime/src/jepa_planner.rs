@@ -1046,6 +1046,72 @@ impl CodeJepaWorldModel {
     }
 }
 
+/// Owner-side offline calibration of [`CodeJepaWorldModel`] from an `agd eval` result JSON.
+/// Never touches customer ZDR traffic; operates solely on local benchmark JSON records.
+pub fn calibrate_from_eval_result_json(json_str: &str) -> Result<(CodeJepaWorldModel, usize), String> {
+    let v: serde_json::Value =
+        serde_json::from_str(json_str).map_err(|e| format!("invalid eval JSON: {e}"))?;
+    let runs = v
+        .get("runs")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "eval JSON missing `runs` array".to_string())?;
+
+    let mut transitions = Vec::new();
+    for (idx, run) in runs.iter().enumerate() {
+        let solved = run.get("solved").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        let calls = run.get("calls").and_then(serde_json::Value::as_u64).unwrap_or(1) as f32;
+        let tool_errors = run
+            .get("tool_errors")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as f32;
+        let outcome = run
+            .get("outcome")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let is_truncated = if outcome == "step_limit" { 1.0 } else { 0.0 };
+        let label = run.get("label").and_then(serde_json::Value::as_str).unwrap_or("");
+
+        let before = CodeStateFeatures {
+            num_fns: (calls / 2.0).clamp(1.0, 16.0),
+            num_sites: calls.clamp(1.0, 24.0),
+            failing_tests: if solved { 1.0 } else { 2.0 },
+            compile_errors: tool_errors.clamp(0.0, 8.0),
+            truncated: is_truncated,
+            repeated_fp: if tool_errors >= 2.0 { 1.0 } else { 0.0 },
+            diag_bucket: (idx % 8) + 1,
+        };
+        let after = if solved {
+            CodeStateFeatures::green_goal()
+        } else {
+            CodeStateFeatures {
+                failing_tests: 1.0,
+                compile_errors: (tool_errors * 0.5).clamp(0.0, 4.0),
+                truncated: is_truncated,
+                repeated_fp: 1.0,
+                ..before.clone()
+            }
+        };
+        let action = if label.starts_with('a') && solved {
+            RepairAction::ZeroTokenCompile
+        } else if is_truncated > 0.5 {
+            RepairAction::TruncationEscalate
+        } else if tool_errors > 0.0 {
+            RepairAction::FindReplPatch
+        } else {
+            RepairAction::GuardMutation
+        };
+        transitions.push(CodeTransition { before, action, after });
+    }
+    if transitions.is_empty() {
+        return Err("eval JSON contained zero runs".to_string());
+    }
+
+    let mut model = CodeJepaWorldModel::pretrained_default();
+    let count = transitions.len();
+    model.train_transitions(&transitions, 20, 0.005, 0.99, &VicRegConfig::default());
+    Ok((model, count))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1205,5 +1271,23 @@ mod tests {
         std::fs::write(&invalid_path, "{ not valid json").expect("write corrupt");
         let fallback = CodeJepaWorldModel::load_or_default(&invalid_path);
         assert_eq!(fallback.online_encoder.d_in, CodeStateFeatures::DIM);
+    }
+
+    #[test]
+    fn calibrate_from_eval_result_json_trains_healthy_latents() {
+        let sample = r#"{
+            "runs": [
+                { "label": "a@100", "outcome": "solved", "solved": true, "calls": 4, "tool_errors": 0 },
+                { "label": "b", "outcome": "step_limit", "solved": false, "calls": 16, "tool_errors": 3 },
+                { "label": "a@100", "outcome": "solved", "solved": true, "calls": 5, "tool_errors": 1 },
+                { "label": "b", "outcome": "check_failed", "solved": false, "calls": 8, "tool_errors": 2 }
+            ]
+        }"#;
+        let (model, count) = calibrate_from_eval_result_json(sample).expect("calibrate");
+        assert_eq!(count, 4);
+        let z = model.online_encoder.encode(&CodeStateFeatures::green_goal().to_vec());
+        let (min_std, _) = compute_stats(&z, 1, z.len(), 1e-4);
+        assert!(min_std.is_finite());
+        assert!(calibrate_from_eval_result_json("{}").is_err());
     }
 }
