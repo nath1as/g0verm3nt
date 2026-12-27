@@ -439,6 +439,7 @@ pub async fn handle_anthropic_messages(
                 cached_prompt_tokens: 0,
                 completion_tokens: 0,
                 tokens_saved: est_saved,
+                virtual_tool_hops: 0,
             });
         }
         let payload = crate::proxy_accel::build_tool_call_json(
@@ -460,6 +461,7 @@ pub async fn handle_anthropic_messages(
             cached_prompt_tokens: 0,
             completion_tokens: 0,
             tokens_saved: est_saved,
+            virtual_tool_hops: 0,
         });
     }
 
@@ -534,6 +536,7 @@ pub async fn handle_anthropic_messages(
                         cached_prompt_tokens: 0,
                         completion_tokens: 0,
                         tokens_saved: est_saved,
+                        virtual_tool_hops: 0,
                     });
                 }
                 let payload = json!({
@@ -560,6 +563,7 @@ pub async fn handle_anthropic_messages(
                     cached_prompt_tokens: 0,
                     completion_tokens: 0,
                     tokens_saved: est_saved,
+                    virtual_tool_hops: 0,
                 });
             }
             crate::api_limits::PublicScopeHit::GroundBlock(block) => {
@@ -604,6 +608,7 @@ pub async fn handle_anthropic_messages(
                 cached_prompt_tokens: 0,
                 completion_tokens: 0,
                 tokens_saved: est_saved,
+                virtual_tool_hops: 0,
             });
         }
         let payload = json!({
@@ -629,6 +634,7 @@ pub async fn handle_anthropic_messages(
             cached_prompt_tokens: 0,
             completion_tokens: 0,
             tokens_saved: est_saved,
+            virtual_tool_hops: 0,
         });
     }
 
@@ -790,6 +796,14 @@ pub async fn handle_anthropic_messages(
         hdrs.push(("x-api-key".to_string(), k.as_str().to_string()));
     }
 
+    let orig_tools_anth = req_json.get("tools").cloned();
+    let tightened_anth = (use_hosted_fast || meta.enforce_compact_schema)
+        && meta.compact_out
+        && crate::api_limits_v8::enforce_fast_compact_edit_schema(
+            &mut req_json,
+            UsageDialect::Anthropic,
+        ) > 0;
+
     if stream {
         let scanner = SseUsageScanner::with_dialect(
             meta.tenant_id,
@@ -822,6 +836,7 @@ pub async fn handle_anthropic_messages(
             cached_prompt_tokens: 0,
             completion_tokens: 0,
             tokens_saved,
+            virtual_tool_hops: 0,
         });
     }
 
@@ -895,13 +910,63 @@ pub async fn handle_anthropic_messages(
             }
         }
     }
+    if status == 400 && tightened_anth {
+        if let Some(ref ot) = orig_tools_anth {
+            req_json["tools"] = ot.clone();
+        }
+        if let Ok((st_r, ct_r, body_r)) =
+            post_upstream_json_with_headers(endpoint_url, &hdrs, &req_json).await
+        {
+            status = st_r;
+            ct = ct_r;
+            body = body_r;
+        }
+    }
     let mut selected_model = selected_model;
     let mut route = tier_route.to_string();
     let mut truncation_escalated = false;
+    let mut virtual_tool_hops: u8 = 0;
     let (mut pt, mut cached_pt, mut ct_tok) = (0u64, 0u64, 0u64);
     if (200..300).contains(&status)
         && let Ok(mut parsed) = serde_json::from_slice::<Value>(&body)
     {
+        if meta.virtual_tools {
+            for _hop in 0..crate::api_limits_v8::MAX_VIRTUAL_TOOL_HOPS {
+                let Some(v_results) = crate::api_limits_v8::try_execute_virtual_tool_calls(
+                    &req_json,
+                    &parsed,
+                    UsageDialect::Anthropic,
+                ) else {
+                    break;
+                };
+                if !crate::api_limits_v8::append_virtual_tool_exchange(
+                    &mut req_json,
+                    &parsed,
+                    &v_results,
+                    UsageDialect::Anthropic,
+                ) {
+                    break;
+                }
+                if let Ok((st_v, ct_v, body_v)) =
+                    post_upstream_json_with_headers(endpoint_url, &hdrs, &req_json).await
+                    && (200..300).contains(&st_v)
+                    && let Ok(p_v) = serde_json::from_slice::<Value>(&body_v)
+                {
+                    status = st_v;
+                    ct = ct_v;
+                    body = body_v;
+                    parsed = p_v;
+                    virtual_tool_hops = virtual_tool_hops.saturating_add(1);
+                    let (pv, cv, ov) =
+                        extract_usage_counts_for_dialect(&parsed, UsageDialect::Anthropic);
+                    pt = pt.saturating_add(pv);
+                    cached_pt = cached_pt.saturating_add(cv);
+                    ct_tok = ct_tok.saturating_add(ov);
+                } else {
+                    break;
+                }
+            }
+        }
         let mut modified = 0usize;
         if meta.compact_out {
             modified += crate::api_limits::rehydrate_compact_edit_tool_calls(
@@ -1034,6 +1099,11 @@ pub async fn handle_anthropic_messages(
                 );
             }
             req_json["model"] = Value::String(cfg.default_model.clone());
+            if tightened_anth
+                && let Some(ref ot) = orig_tools_anth
+            {
+                req_json["tools"] = ot.clone();
+            }
             let (st2, ct2, b2) =
                 post_upstream_json_with_headers(endpoint_url, &hdrs, &req_json).await?;
             status = st2;
@@ -1067,6 +1137,7 @@ pub async fn handle_anthropic_messages(
         cached_prompt_tokens: cached_pt,
         completion_tokens: ct_tok,
         tokens_saved,
+        virtual_tool_hops,
     })
 }
 
@@ -1115,6 +1186,7 @@ pub async fn handle_openai_responses(
                 cached_prompt_tokens: 0,
                 completion_tokens: 0,
                 tokens_saved: est_saved,
+                virtual_tool_hops: 0,
             });
         }
         let payload = crate::proxy_accel::build_tool_call_json(
@@ -1136,6 +1208,7 @@ pub async fn handle_openai_responses(
             cached_prompt_tokens: 0,
             completion_tokens: 0,
             tokens_saved: est_saved,
+            virtual_tool_hops: 0,
         });
     }
 
@@ -1218,6 +1291,7 @@ pub async fn handle_openai_responses(
                         cached_prompt_tokens: 0,
                         completion_tokens: 0,
                         tokens_saved: est_saved,
+                        virtual_tool_hops: 0,
                     });
                 }
                 let body = Zeroizing::new(
@@ -1235,6 +1309,7 @@ pub async fn handle_openai_responses(
                     cached_prompt_tokens: 0,
                     completion_tokens: 0,
                     tokens_saved: est_saved,
+                    virtual_tool_hops: 0,
                 });
             }
             crate::api_limits::PublicScopeHit::GroundBlock(block) => {
@@ -1278,6 +1353,7 @@ pub async fn handle_openai_responses(
                 cached_prompt_tokens: 0,
                 completion_tokens: 0,
                 tokens_saved: est_saved,
+                virtual_tool_hops: 0,
             });
         }
         let body = Zeroizing::new(
@@ -1295,6 +1371,7 @@ pub async fn handle_openai_responses(
             cached_prompt_tokens: 0,
             completion_tokens: 0,
             tokens_saved: est_saved,
+            virtual_tool_hops: 0,
         });
     }
 
@@ -1463,6 +1540,14 @@ pub async fn handle_openai_responses(
         hdrs.push(("Authorization".to_string(), format!("Bearer {}", k.as_str())));
     }
 
+    let orig_tools_resp = req_json.get("tools").cloned();
+    let tightened_resp = (use_hosted_fast || meta.enforce_compact_schema)
+        && meta.compact_out
+        && crate::api_limits_v8::enforce_fast_compact_edit_schema(
+            &mut req_json,
+            UsageDialect::OpenAiResponses,
+        ) > 0;
+
     if stream {
         let scanner = SseUsageScanner::with_dialect(
             meta.tenant_id,
@@ -1495,6 +1580,7 @@ pub async fn handle_openai_responses(
             cached_prompt_tokens: 0,
             completion_tokens: 0,
             tokens_saved,
+            virtual_tool_hops: 0,
         });
     }
 
@@ -1562,8 +1648,21 @@ pub async fn handle_openai_responses(
             }
         }
     }
+    if status == 400 && tightened_resp {
+        if let Some(ref ot) = orig_tools_resp {
+            req_json["tools"] = ot.clone();
+        }
+        if let Ok((st_r, ct_r, body_r)) =
+            post_upstream_json_with_headers(&endpoint_url, &hdrs, &req_json).await
+        {
+            status = st_r;
+            ct = ct_r;
+            body = body_r;
+        }
+    }
     let mut route = tier_route.to_string();
     let mut truncation_escalated = false;
+    let mut virtual_tool_hops: u8 = 0;
     let (mut pt, mut cached_pt, mut ct_tok) = (0u64, 0u64, 0u64);
     if (200..300).contains(&status)
         && let Ok(mut parsed) = serde_json::from_slice::<Value>(&body)
@@ -1573,6 +1672,43 @@ pub async fn handle_openai_responses(
         pt = p0;
         cached_pt = c0;
         ct_tok = o0;
+        if meta.virtual_tools {
+            for _hop in 0..crate::api_limits_v8::MAX_VIRTUAL_TOOL_HOPS {
+                let Some(v_results) = crate::api_limits_v8::try_execute_virtual_tool_calls(
+                    &req_json,
+                    &parsed,
+                    UsageDialect::OpenAiResponses,
+                ) else {
+                    break;
+                };
+                if !crate::api_limits_v8::append_virtual_tool_exchange(
+                    &mut req_json,
+                    &parsed,
+                    &v_results,
+                    UsageDialect::OpenAiResponses,
+                ) {
+                    break;
+                }
+                if let Ok((st_v, ct_v, body_v)) =
+                    post_upstream_json_with_headers(&endpoint_url, &hdrs, &req_json).await
+                    && (200..300).contains(&st_v)
+                    && let Ok(p_v) = serde_json::from_slice::<Value>(&body_v)
+                {
+                    status = st_v;
+                    ct = ct_v;
+                    body = body_v;
+                    parsed = p_v;
+                    virtual_tool_hops = virtual_tool_hops.saturating_add(1);
+                    let (pv, cv, ov) =
+                        extract_usage_counts_for_dialect(&parsed, UsageDialect::OpenAiResponses);
+                    pt = pt.saturating_add(pv);
+                    cached_pt = cached_pt.saturating_add(cv);
+                    ct_tok = ct_tok.saturating_add(ov);
+                } else {
+                    break;
+                }
+            }
+        }
         if meta.dedup_calls
             && let Some((dup_path, dup_turn)) = crate::api_limits_v3::detect_redundant_read_call(
                 &req_json,
@@ -1724,6 +1860,11 @@ pub async fn handle_openai_responses(
                 );
             }
             req_json["model"] = Value::String(cfg.default_model.clone());
+            if tightened_resp
+                && let Some(ref ot) = orig_tools_resp
+            {
+                req_json["tools"] = ot.clone();
+            }
             let (st2, ct2, b2) =
                 post_upstream_json_with_headers(&endpoint_url, &hdrs, &req_json).await?;
             status = st2;
@@ -1758,6 +1899,7 @@ pub async fn handle_openai_responses(
         cached_prompt_tokens: cached_pt,
         completion_tokens: ct_tok,
         tokens_saved,
+        virtual_tool_hops,
     })
 }
 

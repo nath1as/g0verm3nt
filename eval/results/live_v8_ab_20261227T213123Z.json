@@ -1,0 +1,364 @@
+{
+  "timestamp_utc": "2026-12-27T21:32:57.268285+00:00",
+  "model": "Qwen4-35B-A3B-UD-IQ4_XS",
+  "arm_b_direct": {
+    "arm": "direct_llama",
+    "prompt_tokens": 29036,
+    "cached_prompt_tokens": 22377,
+    "uncached_prompt_tokens": 6659,
+    "completion_tokens": 1082,
+    "total_tokens": 30118,
+    "wall_ms": 46955.2,
+    "wire_bytes_in": 98247,
+    "wire_bytes_out": 27405,
+    "zero_token_hits": 0,
+    "sse_ttft_ms": 996.8,
+    "implied_usd_gpt41mini": 0.006633,
+    "implied_usd_claude_sonnet": 0.04292,
+    "turns": [
+      {
+        "id": "t1_turn0_mcp_prune",
+        "status": 200,
+        "prompt_tokens": 2830,
+        "cached_prompt_tokens": 2314,
+        "completion_tokens": 96,
+        "wall_ms": 4940.4,
+        "zero_token_hit": false,
+        "route": "direct",
+        "virtual_hops": 0
+      },
+      {
+        "id": "t2_noisy_test_output",
+        "status": 200,
+        "prompt_tokens": 7302,
+        "cached_prompt_tokens": 2314,
+        "completion_tokens": 87,
+        "wall_ms": 14005.9,
+        "zero_token_hit": false,
+        "route": "direct",
+        "virtual_hops": 0
+      },
+      {
+        "id": "t3_mcp_tabular_json",
+        "status": 200,
+        "prompt_tokens": 5862,
+        "cached_prompt_tokens": 5858,
+        "completion_tokens": 25,
+        "wall_ms": 745.9,
+        "zero_token_hit": false,
+        "route": "direct",
+        "virtual_hops": 0
+      },
+      {
+        "id": "t4_repeated_file_read",
+        "status": 200,
+        "prompt_tokens": 6976,
+        "cached_prompt_tokens": 6972,
+        "completion_tokens": 10,
+        "wall_ms": 370.8,
+        "zero_token_hit": false,
+        "route": "direct",
+        "virtual_hops": 0
+      },
+      {
+        "id": "t5_coherence_gate_check",
+        "status": 200,
+        "prompt_tokens": 2927,
+        "cached_prompt_tokens": 2923,
+        "completion_tokens": 30,
+        "wall_ms": 867.3,
+        "zero_token_hit": false,
+        "route": "direct",
+        "virtual_hops": 0
+      },
+      {
+        "id": "t6_rust_e0425_0tok",
+        "status": 200,
+        "prompt_tokens": 470,
+        "cached_prompt_tokens": 0,
+        "completion_tokens": 56,
+        "wall_ms": 2681.9,
+        "zero_token_hit": false,
+        "route": "direct",
+        "virtual_hops": 0
+      },
+      {
+        "id": "t7_py_off_by_one_0tok",
+        "status": 200,
+        "prompt_tokens": 457,
+        "cached_prompt_tokens": 0,
+        "completion_tokens": 74,
+        "wall_ms": 3043.1,
+        "zero_token_hit": false,
+        "route": "direct",
+        "virtual_hops": 0
+      },
+      {
+        "id": "t8_graph_bfs_0tok",
+        "status": 200,
+        "prompt_tokens": 87,
+        "cached_prompt_tokens": 83,
+        "completion_tokens": 256,
+        "wall_ms": 6979.1,
+        "zero_token_hit": false,
+        "route": "direct",
+        "virtual_hops": 0
+      },
+      {
+        "id": "t9_live_sse_stream",
+        "status": 200,
+        "prompt_tokens": 137,
+        "cached_prompt_tokens": 13,
+        "completion_tokens": 64,
+        "wall_ms": 2965.7,
+        "ttft_ms": 996.8,
+        "chunks": 66,
+        "zero_token_hit": false
+      },
+      {
+        "id": "t11_historical_think_strip",
+        "status": 200,
+        "prompt_tokens": 1154,
+        "cached_prompt_tokens": 1150,
+        "completion_tokens": 64,
+        "wall_ms": 2105.8,
+        "zero_token_hit": false,
+        "route": "direct",
+        "virtual_hops": 0
+      },
+      {
+        "id": "t12_adt_minstack_0tok",
+        "status": 200,
+        "prompt_tokens": 82,
+        "cached_prompt_tokens": 0,
+        "completion_tokens": 256,
+        "wall_ms": 7288.2,
+        "zero_token_hit": false,
+        "route": "direct",
+        "virtual_hops": 0
+      },
+      {
+        "id": "t10_parallel_cold_burst",
+        "status": 200,
+        "prompt_tokens": 752,
+        "cached_prompt_tokens": 750,
+        "completion_tokens": 64,
+        "wall_ms": 959.7,
+        "zero_token_hit": false
+      }
+    ]
+  },
+  "arm_a_gateway_v8": {
+    "arm": "agd_gateway_v8",
+    "prompt_tokens": 8160,
+    "cached_prompt_tokens": 7206,
+    "uncached_prompt_tokens": 954,
+    "completion_tokens": 506,
+    "total_tokens": 8666,
+    "wall_ms": 17682.9,
+    "wire_bytes_in": 10652,
+    "wire_bytes_out": 23662,
+    "zero_token_hits": 4,
+    "sse_ttft_ms": 89.6,
+    "implied_usd_gpt41mini": 0.001912,
+    "implied_usd_claude_sonnet": 0.012614,
+    "turns": [
+      {
+        "id": "t1_turn0_mcp_prune",
+        "status": 200,
+        "prompt_tokens": 1189,
+        "cached_prompt_tokens": 994,
+        "completion_tokens": 96,
+        "wall_ms": 3246.3,
+        "zero_token_hit": false,
+        "route": "fast",
+        "virtual_hops": 0
+      },
+      {
+        "id": "t2_noisy_test_output",
+        "status": 200,
+        "prompt_tokens": 1676,
+        "cached_prompt_tokens": 1672,
+        "completion_tokens": 87,
+        "wall_ms": 2101.5,
+        "zero_token_hit": false,
+        "route": "standard",
+        "virtual_hops": 0
+      },
+      {
+        "id": "t3_mcp_tabular_json",
+        "status": 200,
+        "prompt_tokens": 1527,
+        "cached_prompt_tokens": 994,
+        "completion_tokens": 51,
+        "wall_ms": 3136.5,
+        "zero_token_hit": false,
+        "route": "fast",
+        "virtual_hops": 0
+      },
+      {
+        "id": "t4_repeated_file_read",
+        "status": 200,
+        "prompt_tokens": 1544,
+        "cached_prompt_tokens": 1540,
+        "completion_tokens": 50,
+        "wall_ms": 1229.5,
+        "zero_token_hit": false,
+        "route": "fast",
+        "virtual_hops": 0
+      },
+      {
+        "id": "t5_coherence_gate_check",
+        "status": 200,
+        "prompt_tokens": 1196,
+        "cached_prompt_tokens": 994,
+        "completion_tokens": 30,
+        "wall_ms": 1644.5,
+        "zero_token_hit": false,
+        "route": "fast",
+        "virtual_hops": 0
+      },
+      {
+        "id": "t6_rust_e0425_0tok",
+        "status": 200,
+        "prompt_tokens": 0,
+        "cached_prompt_tokens": 0,
+        "completion_tokens": 0,
+        "wall_ms": 41.8,
+        "zero_token_hit": true,
+        "route": "fast",
+        "virtual_hops": 0
+      },
+      {
+        "id": "t7_py_off_by_one_0tok",
+        "status": 200,
+        "prompt_tokens": 0,
+        "cached_prompt_tokens": 0,
+        "completion_tokens": 0,
+        "wall_ms": 40.9,
+        "zero_token_hit": true,
+        "route": "fast",
+        "virtual_hops": 0
+      },
+      {
+        "id": "t8_graph_bfs_0tok",
+        "status": 200,
+        "prompt_tokens": 0,
+        "cached_prompt_tokens": 0,
+        "completion_tokens": 0,
+        "wall_ms": 40.9,
+        "zero_token_hit": true,
+        "route": "fast",
+        "virtual_hops": 0
+      },
+      {
+        "id": "t9_live_sse_stream",
+        "status": 200,
+        "prompt_tokens": 170,
+        "cached_prompt_tokens": 166,
+        "completion_tokens": 64,
+        "wall_ms": 1523.1,
+        "ttft_ms": 89.6,
+        "chunks": 67,
+        "zero_token_hit": false
+      },
+      {
+        "id": "t11_historical_think_strip",
+        "status": 200,
+        "prompt_tokens": 98,
+        "cached_prompt_tokens": 94,
+        "completion_tokens": 64,
+        "wall_ms": 3361.3,
+        "zero_token_hit": false,
+        "route": "standard",
+        "virtual_hops": 0
+      },
+      {
+        "id": "t12_adt_minstack_0tok",
+        "status": 200,
+        "prompt_tokens": 0,
+        "cached_prompt_tokens": 0,
+        "completion_tokens": 0,
+        "wall_ms": 41.4,
+        "zero_token_hit": true,
+        "route": "fast",
+        "virtual_hops": 0
+      },
+      {
+        "id": "t10_parallel_cold_burst",
+        "status": 200,
+        "prompt_tokens": 760,
+        "cached_prompt_tokens": 752,
+        "completion_tokens": 64,
+        "wall_ms": 1272.5,
+        "zero_token_hit": false
+      }
+    ]
+  },
+  "deltas": {
+    "prompt_tokens_pct": -71.9,
+    "uncached_prompt_tokens_pct": -85.7,
+    "completion_tokens_pct": -53.2,
+    "total_tokens_pct": -71.2,
+    "wall_ms_pct": -62.3,
+    "wire_bytes_in_pct": -89.2,
+    "implied_usd_gpt41mini_pct": -71.2,
+    "implied_usd_claude_sonnet_pct": -70.6
+  },
+  "v8_probes": {
+    "delta_wire": {
+      "seed_status": 200,
+      "seed_bytes": 17324,
+      "wrong_key_status": 403,
+      "delta_statuses": [
+        200,
+        200,
+        200
+      ],
+      "full_upload_bytes_3turns": 52602,
+      "delta_upload_bytes_3turns": 281,
+      "upload_bytes_pct": -99.5
+    },
+    "compact_schema": {
+      "direct_status": 200,
+      "direct_completion_tokens": 92,
+      "gateway_status": 200,
+      "gateway_completion_tokens": 89,
+      "completion_tokens_pct": -3.3,
+      "rehydrated_ok": true
+    },
+    "virtual_tools": {
+      "status": 200,
+      "virtual_hops": 1
+    },
+    "shadow_equivalence": {
+      "status": 200,
+      "shadow_checks_total": 1,
+      "shadow_matches_total": 1,
+      "verified_equivalence_pct": 100.0
+    },
+    "receipt": {
+      "requests_total": 18,
+      "zero_token_hits": 4,
+      "estimated_saved_usd": 0.08995260000000001,
+      "savings_pct": 80.96616531201902,
+      "zdr_enforced": true,
+      "bytes_retained": 0,
+      "shadow_checks_total": 1,
+      "verified_equivalence_pct": 100.0,
+      "has_signature": true
+    }
+  },
+  "receipt": {
+    "requests_total": 18,
+    "zero_token_hits": 4,
+    "estimated_saved_usd": 0.08995260000000001,
+    "savings_pct": 80.96616531201902,
+    "zdr_enforced": true,
+    "bytes_retained": 0,
+    "shadow_checks_total": 1,
+    "verified_equivalence_pct": 100.0,
+    "has_signature": true
+  },
+  "canary_on_disk": false
+}

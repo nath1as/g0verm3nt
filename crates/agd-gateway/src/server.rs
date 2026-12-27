@@ -85,6 +85,8 @@ pub struct GatewayState {
     pub prefix_pool: Arc<crate::api_limits_v6::PrefixCoalescePool>,
     pub session_tools: Arc<crate::api_limits_v7::SessionToolState>,
     pub router_calibrator: Arc<crate::api_limits_v6::OnlineRouterCalibrator>,
+    pub shadow_tracker: Arc<crate::api_limits_v8::ShadowEquivalenceTracker>,
+    pub delta_store: Arc<crate::api_limits_v8::EncryptedDeltaStore>,
     pub provider_health: Arc<crate::api_limits_v4::ProviderHealthTracker>,
     pub rate_limiter: Arc<crate::api_limits_v4::TenantRateLimiter>,
     pub receipt_keypair_pkcs8: zeroize::Zeroizing<Vec<u8>>,
@@ -120,6 +122,8 @@ impl GatewayState {
             prefix_pool: Arc::new(crate::api_limits_v6::PrefixCoalescePool::new()),
             session_tools: Arc::new(crate::api_limits_v7::SessionToolState::new()),
             router_calibrator: Arc::new(crate::api_limits_v6::OnlineRouterCalibrator::new()),
+            shadow_tracker: Arc::new(crate::api_limits_v8::ShadowEquivalenceTracker::new()),
+            delta_store: Arc::new(crate::api_limits_v8::EncryptedDeltaStore::new()),
             provider_health: Arc::new(crate::api_limits_v4::ProviderHealthTracker::new()),
             rate_limiter: Arc::new(crate::api_limits_v4::TenantRateLimiter::new(
                 config.rate_limit,
@@ -451,6 +455,7 @@ fn status_reason(code: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
+        409 => "Conflict",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
@@ -467,8 +472,8 @@ fn accepts_gzip(headers: &BTreeMap<String, String>) -> bool {
         .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"))
 }
 
-const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, Content-Encoding, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-Agd-Routing, X-Agd-Concise, X-Agd-Compact-Out, X-Agd-Stabilize-Prefix, X-Agd-Epistemic-Guard, X-Agd-Auto-Propagate, X-Agd-Max-Context-Tokens, X-Agd-Avoid-Long-Context-Cliff, X-Agd-Dedup-Calls, X-Agd-Tight-Output, X-Agd-Idempotency-Key, X-Agd-Max-Usd, X-Agd-Adaptive-Triage, X-Agd-Auto-Verify, X-Agd-Plan-Batch, X-Agd-Hedge-Ms, X-Agd-Coherence-Gate, X-Agd-Prune-Tools, X-Agd-Prefix-Coalesce, X-Agd-Clarify-Ambiguous";
-const CORS_EXPOSE_HEADERS: &str = "X-Agd-Zdr, X-Agd-Training, X-Agd-Route, X-Agd-Model, X-Agd-Tokens-Saved, X-Agd-Cost-Saved-Usd, X-Agd-Zero-Token-Hit, X-Agd-Cache-Hit-Pct, X-Agd-Budget-Mode, Retry-After";
+const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, Content-Encoding, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-Agd-Routing, X-Agd-Concise, X-Agd-Compact-Out, X-Agd-Stabilize-Prefix, X-Agd-Epistemic-Guard, X-Agd-Auto-Propagate, X-Agd-Max-Context-Tokens, X-Agd-Avoid-Long-Context-Cliff, X-Agd-Dedup-Calls, X-Agd-Tight-Output, X-Agd-Idempotency-Key, X-Agd-Max-Usd, X-Agd-Adaptive-Triage, X-Agd-Auto-Verify, X-Agd-Plan-Batch, X-Agd-Hedge-Ms, X-Agd-Coherence-Gate, X-Agd-Prune-Tools, X-Agd-Prefix-Coalesce, X-Agd-Clarify-Ambiguous, X-Agd-Virtual-Tools, X-Agd-Enforce-Compact-Schema, X-Agd-Shadow-Sample, X-Agd-Delta-Base, X-Agd-Session-Key";
+const CORS_EXPOSE_HEADERS: &str = "X-Agd-Zdr, X-Agd-Training, X-Agd-Route, X-Agd-Model, X-Agd-Tokens-Saved, X-Agd-Cost-Saved-Usd, X-Agd-Zero-Token-Hit, X-Agd-Cache-Hit-Pct, X-Agd-Budget-Mode, X-Agd-Virtual-Hops, X-Agd-Delta-Digest, Retry-After";
 
 async fn write_raw_response_maybe_gzip(
     stream: &mut TcpStream,
@@ -675,6 +680,14 @@ fn parse_proxy_meta(
             t.parse::<u64>().ok().map(|ms| ms.clamp(50, 4000))
         }
     });
+    let virtual_tools = header_bool(headers, "x-agd-virtual-tools");
+    let enforce_compact_schema = header_bool(headers, "x-agd-enforce-compact-schema");
+    let shadow_sample_rate = headers
+        .get("x-agd-shadow-sample")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|r| r.is_finite())
+        .map(|r| r.clamp(0.0, 1.0))
+        .unwrap_or(0.0);
     crate::openai_proxy::ProxyRequestMeta {
         tenant_id: tenant_id.to_string(),
         auto_routing,
@@ -696,9 +709,13 @@ fn parse_proxy_meta(
         prune_tools,
         clarify_ambiguous,
         prefix_coalesce_ms,
+        virtual_tools,
+        enforce_compact_schema,
+        shadow_sample_rate,
         prefix_pool: Some(Arc::clone(&state.prefix_pool)),
         session_tools: Some(Arc::clone(&state.session_tools)),
         router_calibrator: Some(Arc::clone(&state.router_calibrator)),
+        shadow_tracker: Some(Arc::clone(&state.shadow_tracker)),
         provider_health: Some(Arc::clone(&state.provider_health)),
         usage_ledger: Some(Arc::clone(&state.zdr_meter)),
         shared_pool: state.shared_pool.clone(),
@@ -714,8 +731,76 @@ async fn serve_proxy_endpoint(
     client_accepts_gzip: bool,
     keep_alive: bool,
 ) -> std::io::Result<bool> {
+    // v8 #4: Expand zero-knowledge encrypted delta wire payload BEFORE stream/singleflight checks.
+    let mut delta_next_digest: Option<String> = None;
+    let expanded_body: Option<zeroize::Zeroizing<Vec<u8>>> = if let Some(base_digest) = req
+        .headers
+        .get("x-agd-delta-base")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let Some(session_key) = req
+            .headers
+            .get("x-agd-session-key")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        else {
+            write_error(stream, 400, "missing X-Agd-Session-Key header").await?;
+            return Ok(false);
+        };
+        let delta_val: serde_json::Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => {
+                write_error(stream, 400, format!("invalid delta JSON: {e}")).await?;
+                return Ok(false);
+            }
+        };
+        match state.delta_store.expand_and_advance(
+            tenant_id,
+            session_key,
+            base_digest,
+            &delta_val,
+            now_unix_secs(),
+        ) {
+            Ok((merged, next_digest)) => {
+                let bytes = match serde_json::to_vec(&merged) {
+                    Ok(b) => zeroize::Zeroizing::new(b),
+                    Err(e) => {
+                        write_error(stream, 500, format!("delta serialize error: {e}")).await?;
+                        return Ok(false);
+                    }
+                };
+                delta_next_digest = Some(next_digest);
+                Some(bytes)
+            }
+            Err(crate::api_limits_v8::DeltaError::InvalidSessionKey) => {
+                write_error(stream, 400, "invalid X-Agd-Session-Key").await?;
+                return Ok(false);
+            }
+            Err(crate::api_limits_v8::DeltaError::InvalidPayload(msg)) => {
+                write_error(stream, 400, msg).await?;
+                return Ok(false);
+            }
+            Err(crate::api_limits_v8::DeltaError::AuthFailed) => {
+                write_error(stream, 403, "invalid session key or delta authentication failed")
+                    .await?;
+                return Ok(false);
+            }
+            Err(crate::api_limits_v8::DeltaError::BaseNotFoundOrExpired) => {
+                write_error(stream, 409, "delta_base_expired: resend full context").await?;
+                return Ok(false);
+            }
+        }
+    } else {
+        None
+    };
+    let effective_body: &[u8] = expanded_body
+        .as_deref()
+        .map(Vec::as_slice)
+        .unwrap_or(&req.body);
+
     let Some(budget_conserve) =
-        enforce_spend_and_rate_limits(stream, state, tenant_id, &req.headers, req.body.len())
+        enforce_spend_and_rate_limits(stream, state, tenant_id, &req.headers, effective_body.len())
             .await?
     else {
         return Ok(false);
@@ -725,7 +810,7 @@ async fn serve_proxy_endpoint(
         .get("x-agd-idempotency-key")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let is_stream = serde_json::from_slice::<serde_json::Value>(&req.body)
+    let is_stream = serde_json::from_slice::<serde_json::Value>(effective_body)
         .ok()
         .and_then(|v| v.get("stream").and_then(serde_json::Value::as_bool))
         .unwrap_or(false);
@@ -773,7 +858,7 @@ async fn serve_proxy_endpoint(
     let sf_guard = if !is_stream {
         let sf_hash = crate::api_limits_v4::CoalesceAndIdempotencyPool::hash_request_key(
             &req.path,
-            &req.body,
+            effective_body,
         );
         match state.coalesce_pool.begin_singleflight(tenant_id, sf_hash) {
             crate::api_limits_v4::SingleflightRole::Leader(g) => Some(g),
@@ -829,7 +914,7 @@ async fn serve_proxy_endpoint(
     let proxy_res = match req.path.as_str() {
         "/v1/chat/completions" => {
             crate::openai_proxy::handle_chat_completion(
-                &req.body,
+                effective_body,
                 &state.upstream_openai,
                 state.privacy_policy,
                 meta,
@@ -838,7 +923,7 @@ async fn serve_proxy_endpoint(
         }
         "/v1/messages" => {
             crate::protocol_proxies::handle_anthropic_messages(
-                &req.body,
+                effective_body,
                 &state.upstream_anthropic,
                 state.privacy_policy,
                 meta,
@@ -847,7 +932,7 @@ async fn serve_proxy_endpoint(
         }
         _ => {
             crate::protocol_proxies::handle_openai_responses(
-                &req.body,
+                effective_body,
                 &state.upstream_openai,
                 state.privacy_policy,
                 meta,
@@ -892,6 +977,7 @@ async fn serve_proxy_endpoint(
             } else {
                 String::new()
             };
+            let vhops_str = resp.virtual_tool_hops.to_string();
             let mut hdrs = vec![
                 ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
                 ("X-Agd-Training", state.privacy_policy.training_header_value()),
@@ -906,6 +992,12 @@ async fn serve_proxy_endpoint(
             }
             if budget_conserve {
                 hdrs.push(("X-Agd-Budget-Mode", "conserve"));
+            }
+            if resp.virtual_tool_hops > 0 {
+                hdrs.push(("X-Agd-Virtual-Hops", vhops_str.as_str()));
+            }
+            if let Some(ref nd) = delta_next_digest {
+                hdrs.push(("X-Agd-Delta-Digest", nd.as_str()));
             }
             match resp.body {
                 crate::openai_proxy::ProxyBody::Buffered(bytes) => {
@@ -1517,9 +1609,12 @@ async fn handle_misc_authed_route(
             return write_error(stream, 403, "cross-tenant savings access denied").await;
         }
         let summary = state.zdr_meter.summarize(tenant_id);
-        return match crate::api_limits_v3::sign_savings_receipt(
+        let (shadow_checks, shadow_matches) = state.shadow_tracker.summarize(tenant_id);
+        return match crate::api_limits_v3::sign_savings_receipt_with_shadow(
             tenant_id,
             &summary,
+            shadow_checks,
+            shadow_matches,
             now_unix_secs(),
             &state.receipt_keypair_pkcs8,
         ) {
@@ -1528,6 +1623,61 @@ async fn handle_misc_authed_route(
                     .await
             }
             Err(err) => write_error(stream, 500, err).await,
+        };
+    }
+
+    if req.method == "POST" && req.path == "/v1/zdr/session" {
+        if enforce_spend_and_rate_limits(
+            stream,
+            state,
+            &auth.tenant_id,
+            &req.headers,
+            req.body.len(),
+        )
+        .await?
+        .is_none()
+        {
+            return Ok(());
+        }
+        let Some(session_key) = req
+            .headers
+            .get("x-agd-session-key")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        else {
+            return write_error(stream, 400, "missing X-Agd-Session-Key header").await;
+        };
+        let payload: serde_json::Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => return write_error(stream, 400, format!("invalid JSON: {e}")).await,
+        };
+        return match state.delta_store.put_session(
+            &auth.tenant_id,
+            session_key,
+            &payload,
+            now_unix_secs(),
+        ) {
+            Ok((digest, bytes_stored_encrypted)) => {
+                let hdrs = [
+                    ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
+                    ("X-Agd-Training", state.privacy_policy.training_header_value()),
+                    ("X-Agd-Delta-Digest", digest.as_str()),
+                ];
+                let resp = serde_json::json!({
+                    "session_digest": digest,
+                    "ttl_secs": crate::api_limits_v8::DELTA_TTL_SECS,
+                    "bytes_stored_encrypted": bytes_stored_encrypted,
+                });
+                write_json_response_maybe_gzip(stream, 200, &hdrs, &resp, client_accepts_gzip)
+                    .await
+            }
+            Err(crate::api_limits_v8::DeltaError::InvalidSessionKey) => {
+                write_error(stream, 400, "invalid X-Agd-Session-Key").await
+            }
+            Err(crate::api_limits_v8::DeltaError::InvalidPayload(msg)) => {
+                write_error(stream, 400, msg).await
+            }
+            Err(err) => write_error(stream, 400, format!("{err:?}")).await,
         };
     }
 
@@ -1696,6 +1846,8 @@ async fn handle_misc_authed_route(
                 state.coalesce_pool.purge_tenant(tenant_id);
                 state.prefix_pool.purge_tenant(tenant_id);
                 state.session_tools.purge_tenant(tenant_id);
+                state.shadow_tracker.purge_tenant(tenant_id);
+                state.delta_store.purge_tenant(tenant_id);
                 state.rate_limiter.purge_tenant(tenant_id);
                 write_json_response(stream, 200, &receipt).await
             }
@@ -5221,6 +5373,270 @@ mod tests {
         let t1_asst = &caps[1]["messages"][2];
         assert!(t1_asst.get("reasoning_content").is_none());
         assert_eq!(t1_asst["content"], "Done checking.");
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn v8_virtual_tools_delta_wire_and_shadow_receipt_e2e() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-v8", "tenant-v8");
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = upstream.accept().await {
+                if let Ok(Some(req)) = read_http_request(&mut s).await
+                    && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req.body)
+                {
+                    let msgs = v["messages"].as_array().cloned().unwrap_or_default();
+                    let last_content = msgs
+                        .last()
+                        .and_then(|m| m.get("content"))
+                        .and_then(|c| c.as_str())
+                        .unwrap_or("");
+                    let payload = if last_content.contains("VIRTUAL_CHECK") {
+                        serde_json::json!({
+                            "id": "v8_hop0",
+                            "object": "chat.completion",
+                            "model": "qwen4-fast",
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "tool_calls": [{
+                                        "id": "vr1",
+                                        "type": "function",
+                                        "function": { "name": "read_file", "arguments": "{\"path\":\"src/app.rs\",\"start\":1,\"end\":3}" }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": { "prompt_tokens": 20, "completion_tokens": 8 }
+                        })
+                    } else if msgs.iter().any(|m| m.get("tool_call_id").and_then(|x| x.as_str()) == Some("vr1")) {
+                        serde_json::json!({
+                            "id": "v8_hop1",
+                            "object": "chat.completion",
+                            "model": "qwen4-fast",
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "tool_calls": [{
+                                        "id": "ve1",
+                                        "type": "function",
+                                        "function": { "name": "edit_file", "arguments": "{\"path\":\"src/app.rs\",\"old_string\":\"a - b\",\"new_string\":\"a + b\"}" }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": { "prompt_tokens": 24, "completion_tokens": 10 }
+                        })
+                    } else {
+                        let has_base = msgs.iter().any(|m| {
+                            m.get("content")
+                                .and_then(|c| c.as_str())
+                                .is_some_and(|s| s.contains("BASE_DELTA_MARKER"))
+                        });
+                        serde_json::json!({
+                            "id": "v8_ok",
+                            "object": "chat.completion",
+                            "model": "qwen4-fast",
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": if has_base { "delta-merged-ok" } else { "plain-ok" } },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 16, "completion_tokens": 4 }
+                        })
+                    };
+                    let body = payload.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let cfg = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig {
+                allow_loopback: true,
+                endpoint_url: Some(format!("http://{up_addr}/v1/chat/completions")),
+                fast_endpoint_url: Some(format!("http://{up_addr}/v1/chat/completions")),
+                default_model: "qwen4-std".to_string(),
+                fast_model: Some("qwen4-fast".to_string()),
+                ..crate::openai_proxy::UpstreamOpenAiConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(cfg, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        // Helper for custom headers.
+        async fn send_h(
+            addr: SocketAddr,
+            method: &str,
+            path: &str,
+            headers: &[(&str, &str)],
+            body: &[u8],
+        ) -> (u16, BTreeMap<String, String>, Vec<u8>) {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            let mut h = format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer key-v8\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            for (k, v) in headers {
+                h.push_str(&format!("{k}: {v}\r\n"));
+            }
+            h.push_str("\r\n");
+            c.write_all(h.as_bytes()).await.unwrap();
+            c.write_all(body).await.unwrap();
+            c.flush().await.unwrap();
+            let mut raw = Vec::new();
+            c.read_to_end(&mut raw).await.unwrap();
+            let split = find_header_end(&raw).unwrap();
+            let hs = String::from_utf8_lossy(&raw[..split]);
+            let mut lines = hs.split("\r\n");
+            let code = lines
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap();
+            let mut map = BTreeMap::new();
+            for l in lines {
+                if let Some((k, v)) = l.split_once(':') {
+                    map.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                }
+            }
+            (code, map, raw[split + 4..].to_vec())
+        }
+
+        // 1. Virtual tool execution resolves read_file in RAM in 1 round-trip.
+        let v_body = serde_json::to_vec(&serde_json::json!({
+            "model": "auto",
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r0", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"src/app.rs\"}" } }] },
+                { "role": "tool", "tool_call_id": "r0", "content": "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n" },
+                { "role": "user", "content": "VIRTUAL_CHECK" }
+            ]
+        }))
+        .unwrap();
+        let (st_v, hdrs_v, body_v) = send_h(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("X-Agd-Routing", "auto"), ("X-Agd-Virtual-Tools", "true")],
+            &v_body,
+        )
+        .await;
+        assert_eq!(st_v, 200);
+        assert_eq!(hdrs_v.get("x-agd-virtual-hops").map(String::as_str), Some("1"));
+        assert!(String::from_utf8_lossy(&body_v).contains("edit_file"));
+
+        // 2. Shadow equivalence verification feeds Ed25519 savings receipt.
+        let sh_body = serde_json::to_vec(&serde_json::json!({
+            "model": "auto",
+            "messages": [{ "role": "user", "content": "Simple greeting" }]
+        }))
+        .unwrap();
+        let (st_s, _, _) = send_h(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("X-Agd-Routing", "auto"), ("X-Agd-Shadow-Sample", "1.0")],
+            &sh_body,
+        )
+        .await;
+        assert_eq!(st_s, 200);
+        let mut got_shadow = false;
+        for _ in 0..30 {
+            let (st_r, _, body_r) = send_h(addr, "GET", "/v1/zdr/savings/tenant-v8", &[], &[]).await;
+            assert_eq!(st_r, 200);
+            let receipt: crate::api_limits_v3::SavingsReceipt =
+                serde_json::from_slice(&body_r).unwrap();
+            assert!(crate::api_limits_v3::verify_savings_receipt(&receipt));
+            if receipt.shadow_checks_total >= 1 {
+                assert_eq!(receipt.verified_equivalence_pct, Some(100.0));
+                got_shadow = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(got_shadow, "expected async shadow equivalence counter on Ed25519 receipt");
+
+        // 3. Zero-knowledge delta wire: seed -> expand -> wrong key 403 -> T5 delete -> 409.
+        let skey = "v8-client-secret-session-key-0123456789";
+        let base_body = serde_json::to_vec(&serde_json::json!({
+            "model": "qwen4-std",
+            "messages": [{ "role": "user", "content": "BASE_DELTA_MARKER long initial context" }]
+        }))
+        .unwrap();
+        let (st_init, _, body_init) = send_h(
+            addr,
+            "POST",
+            "/v1/zdr/session",
+            &[("X-Agd-Session-Key", skey)],
+            &base_body,
+        )
+        .await;
+        assert_eq!(st_init, 200);
+        let init_v: serde_json::Value = serde_json::from_slice(&body_init).unwrap();
+        let d0 = init_v["session_digest"].as_str().unwrap().to_string();
+
+        let delta_body = serde_json::to_vec(&serde_json::json!({
+            "messages": [{ "role": "user", "content": "Tiny follow-up" }]
+        }))
+        .unwrap();
+        let (st_bad, _, _) = send_h(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[
+                ("X-Agd-Delta-Base", d0.as_str()),
+                ("X-Agd-Session-Key", "wrong-secret-session-key-9876543210"),
+            ],
+            &delta_body,
+        )
+        .await;
+        assert_eq!(st_bad, 403);
+
+        let (st_d, hdrs_d, body_d) = send_h(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[
+                ("X-Agd-Delta-Base", d0.as_str()),
+                ("X-Agd-Session-Key", skey),
+            ],
+            &delta_body,
+        )
+        .await;
+        assert_eq!(st_d, 200);
+        assert!(hdrs_d.contains_key("x-agd-delta-digest"));
+        assert!(String::from_utf8_lossy(&body_d).contains("delta-merged-ok"));
+
+        let (st_del, _, _) = send_h(addr, "DELETE", "/v1/tenants/tenant-v8", &[], &[]).await;
+        assert_eq!(st_del, 200);
+        let (st_after, _, _) = send_h(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[
+                ("X-Agd-Delta-Base", d0.as_str()),
+                ("X-Agd-Session-Key", skey),
+            ],
+            &delta_body,
+        )
+        .await;
+        assert_eq!(st_after, 403);
 
         handle.shutdown().await;
     }

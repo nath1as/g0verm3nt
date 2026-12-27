@@ -602,6 +602,60 @@ async fn main() {
     assert_eq!(st_c, 200);
     println!("PASS v6_v7_headers: X-Agd-Prune-Tools + X-Agd-Coherence-Gate + X-Agd-Clarify-Ambiguous");
 
+    // 7. v8 Zero-Knowledge Delta Wire + Virtual Tools + SavingsReceipt shadow fields check.
+    let skey = "smoke-zk-session-key-0123456789abcdef";
+    let sess_body = serde_json::to_vec(&json!({
+        "model": "qwen4-35b-a3b",
+        "messages": [{ "role": "user", "content": format!("Seed context {CANARY}") }]
+    }))
+    .unwrap();
+    let (st_sess, _, body_sess) = http_send(
+        addr,
+        "POST",
+        "/v1/zdr/session",
+        &[
+            ("Authorization", "Bearer smoke-key"),
+            ("X-Agd-Session-Key", skey),
+            ("Content-Type", "application/json"),
+        ],
+        &sess_body,
+    )
+    .await;
+    assert_eq!(st_sess, 200);
+    let sess_v: Value = serde_json::from_slice(&body_sess).unwrap();
+    let d0 = sess_v["session_digest"].as_str().unwrap();
+    let delta_body = br#"{"messages":[{"role":"user","content":"delta turn"}]}"#;
+    let (st_delta, hdrs_delta, _) = http_send(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &[
+            ("Authorization", "Bearer smoke-key"),
+            ("X-Agd-Delta-Base", d0),
+            ("X-Agd-Session-Key", skey),
+            ("X-Agd-Virtual-Tools", "true"),
+            ("Content-Type", "application/json"),
+        ],
+        delta_body,
+    )
+    .await;
+    assert_eq!(st_delta, 200);
+    assert!(hdrs_delta.contains_key("x-agd-delta-digest"));
+    let (st_rcpt, _, body_rcpt) = http_send(
+        addr,
+        "GET",
+        "/v1/zdr/savings/smoke-tenant",
+        &[("Authorization", "Bearer smoke-key")],
+        &[],
+    )
+    .await;
+    if st_rcpt == 200 {
+        let r: SavingsReceipt = serde_json::from_slice(&body_rcpt).unwrap();
+        assert!(verify_savings_receipt(&r));
+    }
+    assert!(!dir_contains_bytes(data_dir.path(), CANARY.as_bytes()));
+    println!("PASS v8_headers: POST /v1/zdr/session + X-Agd-Delta-Base + X-Agd-Virtual-Tools");
+
     handle.shutdown().await;
     println!("ALL_HARNESS_COMPAT_CHECKS_PASS");
 }

@@ -1017,11 +1017,8 @@ pub fn cluster_leader_novelty_scores(texts: &[&str]) -> Vec<f32> {
     let mut scores = Vec::with_capacity(n);
     for i in 0..n {
         let mut density = 0.0f32;
-        for j in 0..n {
-            let mut dot = 0.0f32;
-            for d in 0..DIM {
-                dot += vecs[i][d] * vecs[j][d];
-            }
+        for vj in &vecs {
+            let dot: f32 = vecs[i].iter().zip(vj.iter()).map(|(a, b)| a * b).sum();
             density += (beta * dot).exp();
         }
         scores.push(if density > 0.0 { 1.0 / density } else { 0.0 });

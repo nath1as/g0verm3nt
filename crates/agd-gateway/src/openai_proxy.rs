@@ -168,9 +168,13 @@ pub struct ProxyRequestMeta {
     pub prune_tools: bool,
     pub clarify_ambiguous: bool,
     pub prefix_coalesce_ms: Option<u64>,
+    pub virtual_tools: bool,
+    pub enforce_compact_schema: bool,
+    pub shadow_sample_rate: f64,
     pub prefix_pool: Option<Arc<crate::api_limits_v6::PrefixCoalescePool>>,
     pub session_tools: Option<Arc<crate::api_limits_v7::SessionToolState>>,
     pub router_calibrator: Option<Arc<crate::api_limits_v6::OnlineRouterCalibrator>>,
+    pub shadow_tracker: Option<Arc<crate::api_limits_v8::ShadowEquivalenceTracker>>,
     pub provider_health: Option<Arc<crate::api_limits_v4::ProviderHealthTracker>>,
     pub usage_ledger: Option<Arc<ZdrMeterLedger>>,
     pub shared_pool: Option<Arc<agd_aex::SharedPool>>,
@@ -341,6 +345,7 @@ pub struct ProxyResponse {
     pub cached_prompt_tokens: u64,
     pub completion_tokens: u64,
     pub tokens_saved: u64,
+    pub virtual_tool_hops: u8,
 }
 
 const DUP_TOOL_MIN_CHARS: usize = 256;
@@ -2516,6 +2521,7 @@ pub async fn handle_chat_completion(
                 cached_prompt_tokens: 0,
                 completion_tokens: 0,
                 tokens_saved: est_saved,
+                virtual_tool_hops: 0,
             });
         }
         let payload =
@@ -2534,6 +2540,7 @@ pub async fn handle_chat_completion(
             cached_prompt_tokens: 0,
             completion_tokens: 0,
             tokens_saved: est_saved,
+            virtual_tool_hops: 0,
         });
     }
 
@@ -2636,6 +2643,7 @@ pub async fn handle_chat_completion(
                         cached_prompt_tokens: 0,
                         completion_tokens: 0,
                         tokens_saved: est_saved,
+                        virtual_tool_hops: 0,
                     });
                 }
                 let payload =
@@ -2655,6 +2663,7 @@ pub async fn handle_chat_completion(
                     cached_prompt_tokens: 0,
                     completion_tokens: 0,
                     tokens_saved: est_saved,
+                    virtual_tool_hops: 0,
                 });
             }
             crate::api_limits::PublicScopeHit::GroundBlock(block) => {
@@ -2741,6 +2750,7 @@ pub async fn handle_chat_completion(
                 cached_prompt_tokens: 0,
                 completion_tokens: 0,
                 tokens_saved: est_saved,
+                virtual_tool_hops: 0,
             });
         }
         let payload = build_openai_completion_json(&id, &selected_model, &code, 0, 0, "stop");
@@ -2757,6 +2767,7 @@ pub async fn handle_chat_completion(
             cached_prompt_tokens: 0,
             completion_tokens: 0,
             tokens_saved: est_saved,
+            virtual_tool_hops: 0,
         });
     }
 
@@ -2860,6 +2871,15 @@ pub async fn handle_chat_completion(
         obj.insert("cache_prompt".to_string(), Value::Bool(true));
     }
 
+    // 5c. v8 #2: Sampler-enforced `@L` compact edit schema on fast/opt-in endpoints.
+    let orig_tools = req_json.get("tools").cloned();
+    let tightened_compact_schema = (use_hosted_fast || meta.enforce_compact_schema)
+        && meta.compact_out
+        && crate::api_limits_v8::enforce_fast_compact_edit_schema(
+            &mut req_json,
+            UsageDialect::OpenAi,
+        ) > 0;
+
     // 6. Inject ZDR / anti-data-collection provider preferences when strict privacy is active.
     if cfg.inject_zdr_provider_prefs && !privacy.allow_upstream_data_collection {
         let obj = req_json
@@ -2929,6 +2949,7 @@ pub async fn handle_chat_completion(
                 cached_prompt_tokens: 0,
                 completion_tokens: 0,
                 tokens_saved,
+                virtual_tool_hops: 0,
             });
         }
         let rx_wrapped = if meta.compact_out || meta.auto_propagate || meta.auto_verify || has_req_tools {
@@ -2953,6 +2974,7 @@ pub async fn handle_chat_completion(
             cached_prompt_tokens: 0,
             completion_tokens: 0,
             tokens_saved,
+            virtual_tool_hops: 0,
         });
     }
 
@@ -3082,6 +3104,18 @@ pub async fn handle_chat_completion(
             body = body_b;
         }
     }
+    if status == 400 && tightened_compact_schema {
+        if let Some(ref ot) = orig_tools {
+            req_json["tools"] = ot.clone();
+        }
+        if let Ok((st_r, ct_r, body_r)) =
+            post_upstream_json(endpoint_url, active_api_key, &req_json).await
+        {
+            status = st_r;
+            ct = ct_r;
+            body = body_r;
+        }
+    }
     if status == 400 && injected_reasoning_effort {
         let lower_err = String::from_utf8_lossy(&body).to_ascii_lowercase();
         if lower_err.contains("reasoning_effort")
@@ -3103,6 +3137,7 @@ pub async fn handle_chat_completion(
     }
     let mut route = tier_route.to_string();
     let mut truncation_escalated = false;
+    let mut virtual_tool_hops: u8 = 0;
     let (mut pt, mut cached_pt, mut ct_tok) = (0u64, 0u64, 0u64);
 
     if (200..300).contains(&status)
@@ -3112,6 +3147,43 @@ pub async fn handle_chat_completion(
         pt = p0;
         cached_pt = c0;
         ct_tok = o0;
+        // v8 #1: In-RAM virtual tool execution for read-only calls against unmodified history files.
+        if meta.virtual_tools {
+            for _hop in 0..crate::api_limits_v8::MAX_VIRTUAL_TOOL_HOPS {
+                let Some(v_results) = crate::api_limits_v8::try_execute_virtual_tool_calls(
+                    &req_json,
+                    &parsed,
+                    UsageDialect::OpenAi,
+                ) else {
+                    break;
+                };
+                if !crate::api_limits_v8::append_virtual_tool_exchange(
+                    &mut req_json,
+                    &parsed,
+                    &v_results,
+                    UsageDialect::OpenAi,
+                ) {
+                    break;
+                }
+                if let Ok((st_v, ct_v, body_v)) =
+                    post_upstream_json(endpoint_url, active_api_key, &req_json).await
+                    && (200..300).contains(&st_v)
+                    && let Ok(parsed_v) = serde_json::from_slice::<Value>(&body_v)
+                {
+                    status = st_v;
+                    ct = ct_v;
+                    body = body_v;
+                    parsed = parsed_v;
+                    virtual_tool_hops = virtual_tool_hops.saturating_add(1);
+                    let (pv, cv, ov) = extract_usage_counts(&parsed);
+                    pt = pt.saturating_add(pv);
+                    cached_pt = cached_pt.saturating_add(cv);
+                    ct_tok = ct_tok.saturating_add(ov);
+                } else {
+                    break;
+                }
+            }
+        }
         if meta.dedup_calls
             && let Some((dup_path, dup_turn)) = crate::api_limits_v3::detect_redundant_read_call(
                 &req_json,
@@ -3287,6 +3359,11 @@ pub async fn handle_chat_completion(
                 );
             }
             req_json["model"] = Value::String(cfg.default_model.clone());
+            if tightened_compact_schema
+                && let Some(ref ot) = orig_tools
+            {
+                req_json["tools"] = ot.clone();
+            }
             if cfg.inject_prompt_cache_key {
                 let escalated_key = compute_prompt_cache_key(&meta.tenant_id, &req_json);
                 if let Some(obj) = req_json.as_object_mut() {
@@ -3348,6 +3425,54 @@ pub async fn handle_chat_completion(
         }
     }
 
+    // v8 #3: Opt-in async shadow equivalence verification on PureFast buffered responses.
+    if tier_route == "fast"
+        && !truncation_escalated
+        && (200..300).contains(&status)
+        && meta.shadow_sample_rate > 0.0
+        && (selected_model != cfg.default_model || escalate_url != endpoint_url)
+        && let Some(tracker) = meta.shadow_tracker.as_ref().map(Arc::clone)
+    {
+        let req_hash = *blake3::hash(req_body).as_bytes();
+        if crate::api_limits_v8::should_shadow_sample(
+            &meta.tenant_id,
+            &req_hash,
+            meta.shadow_sample_rate,
+        ) && let Ok(fast_parsed_clone) = serde_json::from_slice::<Value>(&body)
+        {
+            let mut shadow_req = req_json.clone();
+            shadow_req["model"] = Value::String(cfg.default_model.clone());
+            if tightened_compact_schema
+                && let Some(ref ot) = orig_tools
+            {
+                shadow_req["tools"] = ot.clone();
+            }
+            let esc_url = escalate_url.to_string();
+            let esc_key = escalate_api_key.cloned();
+            let cal_opt = meta.router_calibrator.clone();
+            let tid = meta.tenant_id.clone();
+            let sel_m = selected_model.clone();
+            tokio::spawn(async move {
+                if let Ok((st_s, _, body_s)) =
+                    post_upstream_json(&esc_url, esc_key.as_ref(), &shadow_req).await
+                    && (200..300).contains(&st_s)
+                    && let Ok(std_parsed) = serde_json::from_slice::<Value>(&body_s)
+                {
+                    let equiv = crate::api_limits_v8::are_responses_observationally_equivalent(
+                        &shadow_req,
+                        &fast_parsed_clone,
+                        &std_parsed,
+                        UsageDialect::OpenAi,
+                    );
+                    tracker.record(&tid, equiv);
+                    if let Some(cal) = cal_opt {
+                        cal.record_outcome(&sel_m, req_bucket, !equiv, 0.0);
+                    }
+                }
+            });
+        }
+    }
+
     if let Some(cal) = meta.router_calibrator.as_deref()
         && tier_route == "fast"
     {
@@ -3385,6 +3510,7 @@ pub async fn handle_chat_completion(
         cached_prompt_tokens: cached_pt,
         completion_tokens: ct_tok,
         tokens_saved,
+        virtual_tool_hops,
     })
 }
 

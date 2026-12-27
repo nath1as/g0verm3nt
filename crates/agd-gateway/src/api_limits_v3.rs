@@ -721,13 +721,23 @@ pub struct SavingsReceipt {
     pub savings_pct: f64,
     pub zdr_enforced: bool,
     pub bytes_retained: u64,
+    #[serde(default)]
+    pub shadow_checks_total: u64,
+    #[serde(default)]
+    pub shadow_matches_total: u64,
+    #[serde(default)]
+    pub verified_equivalence_pct: Option<f64>,
     pub public_key_b64: String,
     pub signature_b64: String,
 }
 
 fn canonical_receipt_payload(r: &SavingsReceipt) -> Vec<u8> {
+    let equiv_str = r
+        .verified_equivalence_pct
+        .map(|v| format!("{v:.2}"))
+        .unwrap_or_else(|| "none".to_string());
     format!(
-        "agd-savings-v1|{}|{}|{}|{}|{}|{}|{}|{}|{:.6}|{:.6}|{:.6}|{:.2}|{}|{}",
+        "agd-savings-v1|{}|{}|{}|{}|{}|{}|{}|{}|{:.6}|{:.6}|{:.6}|{:.2}|{}|{}|{}|{}|{}",
         r.tenant_id,
         r.issued_at_unix,
         r.requests_total,
@@ -741,15 +751,20 @@ fn canonical_receipt_payload(r: &SavingsReceipt) -> Vec<u8> {
         r.estimated_saved_usd,
         r.savings_pct,
         r.zdr_enforced,
-        r.bytes_retained
+        r.bytes_retained,
+        r.shadow_checks_total,
+        r.shadow_matches_total,
+        equiv_str,
     )
     .into_bytes()
 }
 
-/// Sign a strictly content-free [`SavingsReceipt`] using the gateway's Ed25519 PKCS#8 keypair.
-pub fn sign_savings_receipt(
+/// Sign a strictly content-free [`SavingsReceipt`] including shadow equivalence verification stats.
+pub fn sign_savings_receipt_with_shadow(
     tenant_id: &str,
     summary: &ZdrMeterSummary,
+    shadow_checks_total: u64,
+    shadow_matches_total: u64,
     now_unix: u64,
     keypair_pkcs8: &[u8],
 ) -> Result<SavingsReceipt, String> {
@@ -772,6 +787,9 @@ pub fn sign_savings_receipt(
     } else {
         0.0
     };
+    let matches_clamped = shadow_matches_total.min(shadow_checks_total);
+    let verified_equivalence_pct = (shadow_checks_total > 0)
+        .then(|| ((matches_clamped as f64 / shadow_checks_total as f64) * 100.0).clamp(0.0, 100.0));
 
     let mut receipt = SavingsReceipt {
         tenant_id: tenant_id.to_string(),
@@ -788,6 +806,9 @@ pub fn sign_savings_receipt(
         savings_pct,
         zdr_enforced: true,
         bytes_retained: 0,
+        shadow_checks_total,
+        shadow_matches_total: matches_clamped,
+        verified_equivalence_pct,
         public_key_b64: STANDARD.encode(kp.public_key().as_ref()),
         signature_b64: String::new(),
     };
@@ -795,6 +816,16 @@ pub fn sign_savings_receipt(
     let sig = kp.sign(&payload);
     receipt.signature_b64 = STANDARD.encode(sig.as_ref());
     Ok(receipt)
+}
+
+/// Sign a strictly content-free [`SavingsReceipt`] using the gateway's Ed25519 PKCS#8 keypair.
+pub fn sign_savings_receipt(
+    tenant_id: &str,
+    summary: &ZdrMeterSummary,
+    now_unix: u64,
+    keypair_pkcs8: &[u8],
+) -> Result<SavingsReceipt, String> {
+    sign_savings_receipt_with_shadow(tenant_id, summary, 0, 0, now_unix, keypair_pkcs8)
 }
 
 /// Independently verify a signed [`SavingsReceipt`] against its embedded Ed25519 public key.
@@ -926,7 +957,19 @@ mod tests {
         assert!(verify_savings_receipt(&r));
         assert!(r.savings_pct > 70.0);
         assert_eq!(r.bytes_retained, 0);
+        assert_eq!(r.shadow_checks_total, 0);
+        assert_eq!(r.verified_equivalence_pct, None);
         r.estimated_saved_usd += 1.0;
         assert!(!verify_savings_receipt(&r));
+
+        let mut rs =
+            sign_savings_receipt_with_shadow("tenant-a", &summary, 4, 3, 1_766_835_001, &pkcs8)
+                .unwrap();
+        assert!(verify_savings_receipt(&rs));
+        assert_eq!(rs.shadow_checks_total, 4);
+        assert_eq!(rs.shadow_matches_total, 3);
+        assert_eq!(rs.verified_equivalence_pct, Some(75.0));
+        rs.verified_equivalence_pct = Some(100.0);
+        assert!(!verify_savings_receipt(&rs));
     }
 }
