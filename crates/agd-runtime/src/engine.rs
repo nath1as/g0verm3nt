@@ -3777,6 +3777,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
     let mut repeated_failed_batch_count: usize = 0;
     let mut consecutive_failed_verify_no_edit: usize = 0;
     let mut consecutive_failed_same_edit_path: Option<(String, usize)> = None;
+    let mut consecutive_hashline_errors: usize = 0;
     let _ = params.adaptive_reasoning;
     let mut last_effective_taint = TaintLevel::TrustedUser;
     let mut last_stop_reason_truncated = false;
@@ -4450,6 +4451,21 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             if outcome.security_ejection_pending {
                 epoch_state.security_ejection_pending = true;
             }
+        }
+        for (call, tr) in tool_calls.iter().zip(&step_results) {
+            if call.name == "fs_edit_hashline" && tr.is_error {
+                consecutive_hashline_errors = consecutive_hashline_errors.saturating_add(1);
+            } else if matches!(call.name.as_str(), "fs_edit_hashline" | "fs_read" | "fs_write")
+                && !tr.is_error
+            {
+                consecutive_hashline_errors = 0;
+            }
+        }
+        if consecutive_hashline_errors >= 2 {
+            step_notices.push(
+                "fs_edit_hashline failed consecutively; call fs_read on the target line range to refresh line hashes, or use fs_write for small files."
+                    .to_string(),
+            );
         }
         let steered = batch.pending_steer.is_some();
         if let Some(steer_msg) = batch.pending_steer {

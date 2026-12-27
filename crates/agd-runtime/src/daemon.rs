@@ -3158,6 +3158,57 @@ Step 2-3: Output a compact brief (<= 350 words) immediately once you have the fa
 /// patches, desktop). Otherwise the epoch gets the configured `always_on` tools, plus the
 /// `interactive` ones when a user typed the turn: `ask_user` and `task_update` need someone to
 /// answer. Everything else stays reachable through `tool_search`.
+fn edited_without_post_edit_verification(exchanges: &[StreamExchange]) -> Option<bool> {
+    let mut saw_relevant = false;
+    let mut needs_verify = false;
+    for ex in exchanges {
+        for step in &ex.steps {
+            let calls: Vec<&agd_core::schema::ToolCall> = step
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::ToolUse(tc) => Some(tc),
+                    _ => None,
+                })
+                .collect();
+            for tc in calls {
+                let res_opt = step.tool_results.iter().find(|r| r.tool_call_id == tc.id);
+                let is_ok = res_opt.is_some_and(|r| !r.is_error);
+                if !is_ok {
+                    continue;
+                }
+                match tc.name.as_str() {
+                    "bash" => {
+                        saw_relevant = true;
+                        needs_verify = false;
+                    }
+                    "fs_edit_hashline" | "fs_write" | "code_refactor" => {
+                        saw_relevant = true;
+                        let has_verify_cmd = tc
+                            .arguments
+                            .get("verify_cmd")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty());
+                        needs_verify = !has_verify_cmd;
+                    }
+                    "apply_patch" => {
+                        saw_relevant = true;
+                        needs_verify = true;
+                    }
+                    "aess_plan" => {
+                        saw_relevant = true;
+                        let ran_check = res_opt
+                            .is_some_and(|r| r.content.contains("check `") && r.content.contains("exit=0"));
+                        needs_verify = !ran_check;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    saw_relevant.then_some(needs_verify)
+}
+
 fn epoch_tool_names(
     decided: Option<Vec<String>>,
     decider_enabled: bool,
@@ -3905,12 +3956,34 @@ async fn execute_queued_turn(
             );
         if !has_prehydrated_any
             && let Some(mg) = min_ground_opt
+            && mg.len() <= 2_400
         {
             pre_turn_parts.push(mg);
-            has_prehydrated_any = true;
         }
         if let Some(bc) = belnap_opt {
             pre_turn_parts.push(bc);
+        }
+    }
+    if matches!(turn.source, InputSource::InteractiveUser)
+        && effective_taint <= TaintLevel::LocalRepo
+        && !res.plain_tier0
+    {
+        let u_low = turn.user_text.to_ascii_lowercase();
+        let multi_file_cue = [
+            "migrate",
+            "all callers",
+            "every module",
+            "signature",
+            "across",
+            "rename",
+        ]
+        .iter()
+        .any(|cue| u_low.contains(cue));
+        if multi_file_cue {
+            pre_turn_parts.push(
+                "Tip: for multi-file signature or rename migrations, call tool_search for code_refactor (change_signature / rename_symbol) or aess_plan instead of editing files one by one."
+                    .to_string(),
+            );
         }
     }
     if let Some(hook_ctx_str) = pre_turn_context {
@@ -3980,7 +4053,7 @@ async fn execute_queued_turn(
         let local_max_out = Some(if has_speculative_replay {
             128
         } else if has_prehydrated_any {
-            768
+            1_536
         } else {
             2_048
         });
@@ -4008,7 +4081,10 @@ async fn execute_queued_turn(
     }
 
     let mut stop_retry_count: usize = 0;
+    let mut truncation_retries: usize = 0;
+    let mut post_edit_verify_nudged = false;
     let mut any_rebased = false;
+    let mut needs_post_edit_verify = false;
     let mut final_outcome = TurnOutcome::Completed;
     let mut final_reply_for_post_yield: Option<String> = None;
 
@@ -4375,6 +4451,32 @@ async fn execute_queued_turn(
                 .iter()
                 .any(|b| matches!(b, ContentBlock::ToolUse(_)))
         });
+        for rep in &reports {
+            if let Some(state) = edited_without_post_edit_verification(std::slice::from_ref(&rep.exchange)) {
+                needs_post_edit_verify = state;
+            }
+        }
+
+        if last_report.truncated
+            && !has_tool_use
+            && matches!(last_report.outcome, TurnOutcome::Completed)
+            && truncation_retries < 2
+        {
+            truncation_retries += 1;
+            current_req = TurnRequest::new(
+                active_turn_model.clone(),
+                "Your previous response was cut off at max_tokens before emitting a tool call or final edit. Emit the next tool call directly now without repeating reasoning.".to_string(),
+            )
+            .with_source(InputSource::HookRetry)
+            .with_now_ms(now_epoch_ms())
+            .with_extra_tier0(harness_tier0.clone());
+            if is_local_turn {
+                current_req = current_req
+                    .with_adaptive_reasoning(None, false)
+                    .with_local_execution_caps(true, None, Some(4_096));
+            }
+            continue;
+        }
 
         if can_fire_stop(has_tool_use, &last_report.outcome) {
             match res
@@ -4451,6 +4553,31 @@ async fn execute_queued_turn(
                     );
                 }
             }
+        }
+
+        if can_fire_stop(has_tool_use, &last_report.outcome)
+            && !res.plain_tier0
+            && !post_edit_verify_nudged
+            && stop_retry_count == 0
+            && needs_post_edit_verify
+            && matches!(original_source, InputSource::InteractiveUser)
+        {
+            post_edit_verify_nudged = true;
+            needs_post_edit_verify = false;
+            stop_retry_count += 1;
+            current_req = TurnRequest::new(
+                active_turn_model.clone(),
+                "You modified files without running tests after your last edit. Run the test suite once via bash to verify your changes before finishing.".to_string(),
+            )
+            .with_source(InputSource::HookRetry)
+            .with_now_ms(now_epoch_ms())
+            .with_extra_tier0(harness_tier0.clone());
+            if is_local_turn {
+                current_req = current_req
+                    .with_adaptive_reasoning(None, false)
+                    .with_local_execution_caps(true, None, Some(2_048));
+            }
+            continue;
         }
 
         final_reply_for_post_yield = Some(last_report.final_text.clone());
@@ -8493,5 +8620,62 @@ mod tests {
         assert_eq!(pick(None, true, true), None);
         assert_eq!(pick(None, true, false), Some(s(&["fs_read", "bash", "shard_write", "apply_patch"])));
         assert_eq!(pick(None, false, false), Some(s(&["fs_read", "bash"])));
+    }
+
+    #[test]
+    fn edited_without_post_edit_verification_tracks_edits_and_checks() {
+        use agd_core::schema::{AssistantStep, ToolCall, ToolResult};
+        let mk_ex = |name: &str, args: serde_json::Value, content: &str, is_err: bool| StreamExchange {
+            node: None,
+            seq: 1,
+            source: InputSource::InteractiveUser,
+            user_text: "fix".to_string(),
+            pre_turn_context: None,
+            images: Vec::new(),
+            taint: TaintLevel::LocalRepo,
+            steps: vec![AssistantStep {
+                model: ModelId::new(ProviderId::Local, "test"),
+                blocks: vec![ContentBlock::ToolUse(ToolCall {
+                    id: "c1".to_string(),
+                    name: name.to_string(),
+                    arguments: args,
+                    malformed: None,
+                    repaired: false,
+                })],
+                tool_results: vec![ToolResult {
+                    tool_call_id: "c1".to_string(),
+                    content: content.to_string(),
+                    is_error: is_err,
+                    taint: TaintLevel::LocalRepo,
+                }],
+                post_tool_notices: Vec::new(),
+            }],
+            outcome: TurnOutcome::Completed,
+            timestamp_ms: 1,
+        };
+
+        // Read-only turn -> None
+        assert_eq!(
+            edited_without_post_edit_verification(&[mk_ex("fs_read", serde_json::json!({"path":"a.py"}), "x", false)]),
+            None
+        );
+        // Edit without verify_cmd -> Some(true)
+        assert_eq!(
+            edited_without_post_edit_verification(&[mk_ex("fs_edit_hashline", serde_json::json!({"path":"a.py"}), "ok", false)]),
+            Some(true)
+        );
+        // Edit with verify_cmd -> Some(false)
+        assert_eq!(
+            edited_without_post_edit_verification(&[mk_ex("fs_edit_hashline", serde_json::json!({"path":"a.py","verify_cmd":"pytest"}), "ok", false)]),
+            Some(false)
+        );
+        // Edit followed by bash -> Some(false)
+        assert_eq!(
+            edited_without_post_edit_verification(&[
+                mk_ex("fs_edit_hashline", serde_json::json!({"path":"a.py"}), "ok", false),
+                mk_ex("bash", serde_json::json!({"command":"pytest"}), "OK", false),
+            ]),
+            Some(false)
+        );
     }
 }
