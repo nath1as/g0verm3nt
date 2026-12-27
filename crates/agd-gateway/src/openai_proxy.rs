@@ -1599,17 +1599,25 @@ pub fn parse_upstream_url(url: &str) -> Result<(bool, String, u16, String), Prox
     Ok((is_https, host, port, path.to_string()))
 }
 
-/// Build a `rustls` TLS client configuration backed by Mozilla `webpki-roots` and `ring`.
+/// Build (and cache globally for TLS 1.3 session resumption) a `rustls` TLS client configuration
+/// backed by Mozilla `webpki-roots` and `ring`.
 pub fn build_tls_client_config() -> Result<Arc<rustls::ClientConfig>, ProxyError> {
+    static TLS_CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    if let Some(cfg) = TLS_CONFIG.get() {
+        return Ok(Arc::clone(cfg));
+    }
     let root_store =
         rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| ProxyError::Transport(format!("tls config error: {e}")))?
         .with_root_certificates(root_store)
         .with_no_client_auth();
-    Ok(Arc::new(config))
+    config.resumption = rustls::client::Resumption::in_memory_sessions(256);
+    let arc = Arc::new(config);
+    let _ = TLS_CONFIG.set(Arc::clone(&arc));
+    Ok(arc)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2765,6 +2773,13 @@ pub async fn handle_chat_completion(
         if let Some(obj) = req_json.as_object_mut() {
             obj.insert("prompt_cache_key".to_string(), Value::String(cache_key));
         }
+    }
+
+    // 5b. Auto-enable KV-prefix reuse on self-hosted llama.cpp/vLLM fast endpoints when unset.
+    if use_hosted_fast && req_json.get("cache_prompt").is_none()
+        && let Some(obj) = req_json.as_object_mut()
+    {
+        obj.insert("cache_prompt".to_string(), Value::Bool(true));
     }
 
     // 6. Inject ZDR / anti-data-collection provider preferences when strict privacy is active.

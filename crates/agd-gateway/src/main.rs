@@ -71,6 +71,12 @@ struct Cli {
     /// `id|url|in_usd|cached_usd|out_usd|zdr[|api_key_env]` (repeatable).
     #[arg(long = "upstream-providers")]
     upstream_providers: Vec<String>,
+    /// Per-tenant sliding-window requests-per-minute limit (0 disables).
+    #[arg(long, default_value_t = 120)]
+    default_rpm: u32,
+    /// Per-tenant sliding-window tokens-per-minute limit (0 disables).
+    #[arg(long, default_value_t = 2_000_000)]
+    default_tpm: u64,
 }
 
 fn parse_upstream_providers(
@@ -213,6 +219,10 @@ async fn main() {
             anthropic_version: cli.upstream_anthropic_version,
             allow_loopback: cli.allow_loopback_upstream,
             ..UpstreamAnthropicConfig::default()
+        },
+        rate_limit: agd_gateway::api_limits_v4::RateLimitConfig {
+            default_rpm: cli.default_rpm,
+            default_tpm: cli.default_tpm,
         },
         ..GatewayConfig::default()
     };

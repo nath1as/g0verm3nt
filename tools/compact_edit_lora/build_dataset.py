@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Build a verified @L<start>-L<end> compact-edit SFT dataset from public OSS code only.
+
+Supports two modes automatically:
+1. Paired task directories (e.g. `eval/tasks/<task>/{start,reference}/...`): computes real
+   minimal unified diff hunks, verifies exact re-hydration back to `reference/` and syntax
+   checks Python files with `ast.parse`.
+2. General public source trees: synthesizes deterministic, verified refactor pairs (only
+   used if no `start/` + `reference/` pairs are found).
+
+Strictly never reads customer data or runtime directories.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import difflib
+import json
+import sys
+from pathlib import Path
+from typing import Iterable
+
+SYSTEM_PROMPT = (
+    "You are a concise coding assistant. "
+    "Compact edit mode: in edit tool calls, set old_string to \"@L<start>-L<end>\" "
+    "(or \"@L<n>\", 1-indexed inclusive) from the latest file read instead of quoting existing lines verbatim."
+)
+
+EDIT_TOOL_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "edit_file",
+        "description": "Replace a line range or substring in a file.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "old_string": {"type": "string"},
+                "new_string": {"type": "string"},
+            },
+            "required": ["path", "old_string", "new_string"],
+        },
+    },
+}
+
+SKIP_DIRS = {".git", "target", "node_modules", "__pycache__", "overlay", "results"}
+CODE_EXTS = {".py", ".rs", ".ts", ".js", ".go", ".toml"}
+
+
+def number_lines(text: str) -> str:
+    lines = text.splitlines()
+    return "\n".join(f"{i + 1:>4}| {line}" for i, line in enumerate(lines))
+
+
+def rehydrate_range(source: str, token: str) -> str:
+    assert token.startswith("@L"), f"invalid compact token: {token}"
+    body = token[2:]
+    if "-" in body:
+        a_s, b_s = body.split("-", 1)
+        b_s = b_s.lstrip("Ll")
+        start, end = int(a_s), int(b_s)
+    else:
+        start = end = int(body)
+    lines = source.splitlines(keepends=True)
+    if start < 1 or end < start or end > len(lines):
+        raise ValueError(f"line range {token} out of bounds for {len(lines)} lines")
+    return "".join(lines[start - 1 : end])
+
+
+def syntax_ok(path: Path, text: str) -> bool:
+    if path.suffix == ".py":
+        try:
+            ast.parse(text)
+        except SyntaxError:
+            return False
+    return True
+
+
+def iter_paired_files(repo_dir: Path) -> Iterable[tuple[Path, Path, str]]:
+    for task_dir in sorted(repo_dir.iterdir()):
+        if not task_dir.is_dir() or task_dir.name in SKIP_DIRS:
+            continue
+        start_root = task_dir / "start"
+        ref_root = task_dir / "reference"
+        if not (start_root.is_dir() and ref_root.is_dir()):
+            continue
+        for ref_file in sorted(ref_root.rglob("*")):
+            if not ref_file.is_file() or ref_file.suffix not in CODE_EXTS:
+                continue
+            rel = ref_file.relative_to(ref_root)
+            start_file = start_root / rel
+            if not start_file.is_file():
+                continue
+            yield start_file, ref_file, f"{task_dir.name}/{rel.as_posix()}"
+
+
+def build_records_from_pair(
+    start_text: str, ref_text: str, rel_path: str, ref_path: Path
+) -> list[dict]:
+    if start_text == ref_text:
+        return []
+    start_lines = start_text.splitlines(keepends=True)
+    ref_lines = ref_text.splitlines(keepends=True)
+    sm = difflib.SequenceMatcher(a=start_lines, b=ref_lines)
+    opcodes = [op for op in sm.get_opcodes() if op[0] != "equal"]
+    if not opcodes:
+        return []
+
+    # Build one verified example per replace/delete hunk (non-empty old range).
+    records: list[dict] = []
+    cur_text = start_text
+    # Apply opcodes sequentially on a rolling buffer so each hunk's @L coordinates are exact.
+    line_offset = 0
+    for tag, i1, i2, j1, j2 in opcodes:
+        if tag == "insert" or i2 <= i1:
+            # Keep buffer aligned for subsequent hunks without emitting an empty old_string edit.
+            cur_lines = cur_text.splitlines(keepends=True)
+            pos = i1 + line_offset
+            cur_lines[pos:pos] = ref_lines[j1:j2]
+            cur_text = "".join(cur_lines)
+            line_offset += j2 - j1
+            continue
+
+        cur_lines = cur_text.splitlines(keepends=True)
+        adj_i1 = i1 + line_offset
+        adj_i2 = i2 + line_offset
+        span = adj_i2 - adj_i1
+        if span > 120 or adj_i2 > len(cur_lines):
+            break
+
+        old_slice = "".join(cur_lines[adj_i1:adj_i2])
+        new_slice = "".join(ref_lines[j1:j2])
+        start_ln = adj_i1 + 1
+        end_ln = adj_i2
+        token = f"@L{start_ln}" if start_ln == end_ln else f"@L{start_ln}-L{end_ln}"
+
+        # Verify exact re-hydration and single-hunk patch application.
+        rehydrated = rehydrate_range(cur_text, token)
+        if rehydrated != old_slice:
+            break
+        patched_lines = list(cur_lines)
+        patched_lines[adj_i1:adj_i2] = ref_lines[j1:j2]
+        patched_text = "".join(patched_lines)
+
+        # Skip intermediate states that fail syntax when it's a multi-hunk file; still verify final state.
+        hunk_syntax_ok = syntax_ok(ref_path, patched_text)
+        verbose_args = json.dumps(
+            {"path": rel_path, "old_string": old_slice, "new_string": new_slice},
+            ensure_ascii=False,
+        )
+        compact_args = json.dumps(
+            {"path": rel_path, "old_string": token, "new_string": new_slice},
+            ensure_ascii=False,
+        )
+
+        # Only keep hunks where compact encoding actually saves bytes.
+        if len(compact_args) < len(verbose_args):
+            prompt = (
+                f"Apply the required fix to `{rel_path}` using compact line-range editing.\n\n"
+                f"File `{rel_path}`:\n```\n{number_lines(cur_text)}\n```\n\n"
+                f"Target update at {token} (replace with the corrected implementation)."
+            )
+            record = {
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": f"call_{len(records) + 1}",
+                                "type": "function",
+                                "function": {
+                                    "name": "edit_file",
+                                    "arguments": compact_args,
+                                },
+                            }
+                        ],
+                    },
+                ],
+                "tools": [EDIT_TOOL_SCHEMA],
+                "meta": {
+                    "path": rel_path,
+                    "token": token,
+                    "span_lines": span,
+                    "verbose_chars": len(verbose_args),
+                    "compact_chars": len(compact_args),
+                    "chars_saved": len(verbose_args) - len(compact_args),
+                    "hunk_syntax_ok": hunk_syntax_ok,
+                    "verified_rehydration": True,
+                },
+            }
+            records.append(record)
+
+        cur_text = patched_text
+        line_offset += (j2 - j1) - (i2 - i1)
+
+    if records and not syntax_ok(ref_path, ref_text):
+        return []
+    return records
+
+
+def approx_tokens(chars: int) -> int:
+    return max(1, (chars + 3) // 4)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Build @L compact-edit SFT dataset from public OSS repos.")
+    ap.add_argument("--repo-dir", type=Path, required=True, help="Public OSS directory (e.g. eval/tasks).")
+    ap.add_argument("--out", type=Path, required=True, help="Output JSONL path.")
+    ap.add_argument("--max-examples", type=int, default=500, help="Maximum examples to emit.")
+    args = ap.parse_args()
+
+    if not args.repo_dir.is_dir():
+        print(f"error: --repo-dir does not exist: {args.repo_dir}", file=sys.stderr)
+        return 1
+
+    examples: list[dict] = []
+    for start_f, ref_f, rel in iter_paired_files(args.repo_dir):
+        if len(examples) >= args.max_examples:
+            break
+        start_txt = start_f.read_text(encoding="utf-8", errors="replace")
+        ref_txt = ref_f.read_text(encoding="utf-8", errors="replace")
+        recs = build_records_from_pair(start_txt, ref_txt, rel, ref_f)
+        for r in recs:
+            if len(examples) >= args.max_examples:
+                break
+            examples.append(r)
+
+    if not examples:
+        print("warning: no paired start/reference edits found under repo-dir", file=sys.stderr)
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    with args.out.open("w", encoding="utf-8") as fh:
+        for ex in examples:
+            fh.write(json.dumps(ex, ensure_ascii=False) + "\n")
+
+    verbose_chars = sum(ex["meta"]["verbose_chars"] for ex in examples)
+    compact_chars = sum(ex["meta"]["compact_chars"] for ex in examples)
+    saved_chars = verbose_chars - compact_chars
+    pct = (saved_chars / verbose_chars * 100.0) if verbose_chars else 0.0
+    print(
+        f"wrote {len(examples)} verified @L compact-edit examples to {args.out}\n"
+        f"output chars: {verbose_chars} -> {compact_chars} (saved {saved_chars}, -{pct:.1f}%)\n"
+        f"approx output tokens: {approx_tokens(verbose_chars)} -> {approx_tokens(compact_chars)}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

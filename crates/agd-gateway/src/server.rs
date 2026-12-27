@@ -50,6 +50,7 @@ pub struct GatewayConfig {
     pub upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig,
     pub upstream_anthropic: crate::protocol_proxies::UpstreamAnthropicConfig,
     pub privacy_policy: crate::openai_proxy::PrivacyPolicy,
+    pub rate_limit: crate::api_limits_v4::RateLimitConfig,
 }
 
 impl Default for GatewayConfig {
@@ -67,6 +68,7 @@ impl Default for GatewayConfig {
             upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig::default(),
             upstream_anthropic: crate::protocol_proxies::UpstreamAnthropicConfig::default(),
             privacy_policy: crate::openai_proxy::PrivacyPolicy::strict_zdr(),
+            rate_limit: crate::api_limits_v4::RateLimitConfig::default(),
         }
     }
 }
@@ -79,6 +81,7 @@ pub struct GatewayState {
     pub zdr_meter: Arc<crate::openai_proxy::ZdrMeterLedger>,
     pub coalesce_pool: Arc<crate::api_limits_v4::CoalesceAndIdempotencyPool>,
     pub provider_health: Arc<crate::api_limits_v4::ProviderHealthTracker>,
+    pub rate_limiter: Arc<crate::api_limits_v4::TenantRateLimiter>,
     pub receipt_keypair_pkcs8: zeroize::Zeroizing<Vec<u8>>,
     pub webhook_deduper: WebhookDeduper,
     pub github_webhook_secret: Option<Vec<u8>>,
@@ -110,6 +113,9 @@ impl GatewayState {
             zdr_meter: Arc::new(crate::openai_proxy::ZdrMeterLedger::new()),
             coalesce_pool: Arc::new(crate::api_limits_v4::CoalesceAndIdempotencyPool::new()),
             provider_health: Arc::new(crate::api_limits_v4::ProviderHealthTracker::new()),
+            rate_limiter: Arc::new(crate::api_limits_v4::TenantRateLimiter::new(
+                config.rate_limit,
+            )),
             receipt_keypair_pkcs8: zeroize::Zeroizing::new(receipt_pkcs8),
             webhook_deduper: WebhookDeduper::new(),
             github_webhook_secret: config.github_webhook_secret.clone(),
@@ -397,8 +403,10 @@ fn status_reason(code: u16) -> &'static str {
     match code {
         200 => "OK",
         202 => "Accepted",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        402 => "Payment Required",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -411,6 +419,100 @@ fn status_reason(code: u16) -> &'static str {
         503 => "Service Unavailable",
         _ => "Error",
     }
+}
+
+fn accepts_gzip(headers: &BTreeMap<String, String>) -> bool {
+    headers
+        .get("accept-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"))
+}
+
+const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, Content-Encoding, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-Agd-Routing, X-Agd-Concise, X-Agd-Compact-Out, X-Agd-Stabilize-Prefix, X-Agd-Epistemic-Guard, X-Agd-Auto-Propagate, X-Agd-Max-Context-Tokens, X-Agd-Avoid-Long-Context-Cliff, X-Agd-Dedup-Calls, X-Agd-Tight-Output, X-Agd-Idempotency-Key, X-Agd-Max-Usd";
+const CORS_EXPOSE_HEADERS: &str = "X-Agd-Zdr, X-Agd-Training, X-Agd-Route, X-Agd-Model, X-Agd-Tokens-Saved, X-Agd-Cost-Saved-Usd, X-Agd-Zero-Token-Hit, X-Agd-Cache-Hit-Pct, Retry-After";
+
+async fn write_raw_response_maybe_gzip(
+    stream: &mut TcpStream,
+    code: u16,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+    client_accepts_gzip: bool,
+) -> std::io::Result<()> {
+    if client_accepts_gzip && body.len() >= 512 {
+        let gz = crate::api_limits_v4::gzip_compress(body);
+        if gz.len() < body.len() {
+            let mut hdrs = Vec::with_capacity(extra_headers.len() + 2);
+            hdrs.extend_from_slice(extra_headers);
+            hdrs.push(("Content-Encoding", "gzip"));
+            hdrs.push(("Vary", "Accept-Encoding"));
+            return write_raw_response_with_headers(stream, code, content_type, &hdrs, &gz).await;
+        }
+    }
+    write_raw_response_with_headers(stream, code, content_type, extra_headers, body).await
+}
+
+async fn write_json_response_maybe_gzip<T: Serialize>(
+    stream: &mut TcpStream,
+    code: u16,
+    extra_headers: &[(&str, &str)],
+    payload: &T,
+    client_accepts_gzip: bool,
+) -> std::io::Result<()> {
+    let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+    write_raw_response_maybe_gzip(
+        stream,
+        code,
+        "application/json",
+        extra_headers,
+        &body,
+        client_accepts_gzip,
+    )
+    .await
+}
+
+/// Enforce optional `X-Agd-Max-Usd` spend cap (`402`) and per-tenant sliding-window RPM/TPM (`429`).
+/// Returns `Ok(true)` if request may proceed, `Ok(false)` if an error response was already written.
+async fn enforce_spend_and_rate_limits(
+    stream: &mut TcpStream,
+    state: &GatewayState,
+    tenant_id: &str,
+    headers: &BTreeMap<String, String>,
+    body_len: usize,
+) -> std::io::Result<bool> {
+    if let Some(raw_cap) = headers.get("x-agd-max-usd")
+        && let Ok(max_usd) = raw_cap.trim().parse::<f64>()
+    {
+        let summary = state.zdr_meter.summarize(tenant_id);
+        if let Err((spent, cap)) = crate::api_limits_v4::check_spend_cap(&summary, max_usd) {
+            write_error(
+                stream,
+                402,
+                format!("spend cap exceeded: estimated ${spent:.6} >= limit ${cap:.6}"),
+            )
+            .await?;
+            return Ok(false);
+        }
+    }
+    let est_tokens = (body_len as u64 / 4).max(1);
+    if let Err(rej) =
+        state
+            .rate_limiter
+            .check_and_record_request(tenant_id, est_tokens, now_unix_secs())
+    {
+        let retry_s = rej.retry_after_secs.to_string();
+        let body = serde_json::to_vec(&serde_json::json!({ "error": rej.reason }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+        write_raw_response_with_headers(
+            stream,
+            429,
+            "application/json",
+            &[("Retry-After", retry_s.as_str())],
+            &body,
+        )
+        .await?;
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 async fn write_raw_response_with_headers(
@@ -717,7 +819,26 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
         return handle_ws_upgrade(stream, req, state).await;
     }
 
-    let Some(auth_hdr) = req.headers.get("authorization") else {
+    if req.method == "OPTIONS" && req.path.starts_with("/v1/") {
+        let hdrs = [
+            ("Access-Control-Allow-Origin", "*"),
+            ("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"),
+            ("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS),
+            ("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS),
+            ("Access-Control-Max-Age", "86400"),
+        ];
+        return write_raw_response_with_headers(&mut stream, 204, "text/plain", &hdrs, &[]).await;
+    }
+
+    let client_accepts_gzip = accepts_gzip(&req.headers);
+
+    let auth_owned;
+    let auth_hdr = if let Some(h) = req.headers.get("authorization") {
+        h.as_str()
+    } else if let Some(api_key) = req.headers.get("x-api-key").filter(|v| !v.trim().is_empty()) {
+        auth_owned = format!("Bearer {}", api_key.trim());
+        auth_owned.as_str()
+    } else {
         return write_error(&mut stream, 401, "missing Authorization header").await;
     };
     let auth = match state.verifier.verify_bearer(auth_hdr, now_unix_secs()) {
@@ -871,8 +992,122 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             now_unix_secs(),
             &state.receipt_keypair_pkcs8,
         ) {
-            Ok(receipt) => write_json_response(&mut stream, 200, &receipt).await,
+            Ok(receipt) => {
+                write_json_response_maybe_gzip(&mut stream, 200, &[], &receipt, client_accepts_gzip)
+                    .await
+            }
             Err(err) => write_error(&mut stream, 500, err).await,
+        };
+    }
+
+    if req.method == "POST" && req.path == "/v1/zdr/prewarm" {
+        if !enforce_spend_and_rate_limits(
+            &mut stream,
+            &state,
+            &auth.tenant_id,
+            &req.headers,
+            req.body.len(),
+        )
+        .await?
+        {
+            return Ok(());
+        }
+        let mut payload: serde_json::Value =
+            match serde_json::from_slice::<serde_json::Value>(&req.body) {
+                Ok(v) if v.is_object() => v,
+                Ok(_) => {
+                    return write_error(&mut stream, 400, "prewarm payload must be a JSON object")
+                        .await;
+                }
+                Err(e) => return write_error(&mut stream, 400, format!("invalid JSON: {e}")).await,
+            };
+        let dialect = if payload.get("input").is_some() && payload.get("messages").is_none() {
+            crate::openai_proxy::UsageDialect::OpenAiResponses
+        } else {
+            crate::openai_proxy::UsageDialect::OpenAi
+        };
+        crate::api_limits_v2::stabilize_kv_prefix(&mut payload, dialect);
+        if let Some(msgs) = payload
+            .get_mut("messages")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            let _ = crate::openai_proxy::compact_openai_messages(msgs);
+        }
+        let _ = crate::openai_proxy::compact_tool_definitions(&mut payload);
+        if let Some(obj) = payload.as_object_mut() {
+            if obj.get("model").and_then(serde_json::Value::as_str).is_none_or(str::is_empty) {
+                let model = state
+                    .upstream_openai
+                    .fast_model
+                    .as_deref()
+                    .unwrap_or(&state.upstream_openai.default_model);
+                obj.insert("model".to_string(), serde_json::json!(model));
+            }
+            obj.insert("max_tokens".to_string(), serde_json::json!(1));
+            obj.insert("stream".to_string(), serde_json::json!(false));
+            obj.insert("cache_prompt".to_string(), serde_json::json!(true));
+        }
+        let (target_url, target_key) = if let Some(fu) = state
+            .upstream_openai
+            .fast_endpoint_url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+        {
+            (
+                fu,
+                state
+                    .upstream_openai
+                    .fast_api_key
+                    .as_ref()
+                    .or(state.upstream_openai.api_key.as_ref()),
+            )
+        } else if let Some(eu) = state
+            .upstream_openai
+            .endpoint_url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+        {
+            (eu, state.upstream_openai.api_key.as_ref())
+        } else {
+            return write_error(&mut stream, 503, "upstream endpoint not configured").await;
+        };
+        if let Err(err) = validate_egress_url(target_url, state.upstream_openai.allow_loopback) {
+            return write_error(&mut stream, 403, format!("prewarm url blocked: {err}")).await;
+        }
+        let start = std::time::Instant::now();
+        return match crate::openai_proxy::post_upstream_json(target_url, target_key, &payload).await
+        {
+            Ok((status, _, bytes)) if (200..300).contains(&status) => {
+                let latency_ms = start.elapsed().as_millis() as u64;
+                let (prompt_tokens, cached_prompt_tokens, completion_tokens) =
+                    serde_json::from_slice::<serde_json::Value>(&bytes)
+                        .ok()
+                        .map(|v| {
+                            crate::openai_proxy::extract_usage_counts_for_dialect(&v, dialect)
+                        })
+                        .unwrap_or((0, 0, 0));
+                state.rate_limiter.record_actual_tokens(
+                    &auth.tenant_id,
+                    prompt_tokens.saturating_add(completion_tokens),
+                    now_unix_secs(),
+                );
+                let hdrs = [
+                    ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
+                    ("X-Agd-Training", state.privacy_policy.training_header_value()),
+                ];
+                let resp = serde_json::json!({
+                    "prewarmed": true,
+                    "prompt_tokens": prompt_tokens,
+                    "cached_prompt_tokens": cached_prompt_tokens,
+                    "latency_ms": latency_ms,
+                });
+                write_json_response_maybe_gzip(&mut stream, 200, &hdrs, &resp, client_accepts_gzip)
+                    .await
+            }
+            Ok((status, _, _)) => {
+                write_error(&mut stream, 502, format!("upstream prewarm returned {status}")).await
+            }
+            Err(err) => write_error(&mut stream, 502, err.to_string()).await,
         };
     }
 
@@ -927,6 +1162,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             Ok(receipt) => {
                 state.zdr_meter.purge_tenant(tenant_id);
                 state.coalesce_pool.purge_tenant(tenant_id);
+                state.rate_limiter.purge_tenant(tenant_id);
                 write_json_response(&mut stream, 200, &receipt).await
             }
             Err(TenantError::Deleted) => write_error(&mut stream, 403, "tenant_deleted").await,
@@ -943,10 +1179,28 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
             ("X-Agd-Training", state.privacy_policy.training_header_value()),
         ];
-        return write_json_response_with_headers(&mut stream, 200, &hdrs, &payload).await;
+        return write_json_response_maybe_gzip(
+            &mut stream,
+            200,
+            &hdrs,
+            &payload,
+            client_accepts_gzip,
+        )
+        .await;
     }
 
     if req.method == "POST" && req.path == "/v1/chat/completions" {
+        if !enforce_spend_and_rate_limits(
+            &mut stream,
+            &state,
+            &auth.tenant_id,
+            &req.headers,
+            req.body.len(),
+        )
+        .await?
+        {
+            return Ok(());
+        }
         let auto_routing = req
             .headers
             .get("x-agd-routing")
@@ -1022,12 +1276,13 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                 ("X-Agd-Cost-Saved-Usd", cost_saved_str.as_str()),
                 ("X-Agd-Zero-Token-Hit", zero_str),
             ];
-            return write_raw_response_with_headers(
+            return write_raw_response_maybe_gzip(
                 &mut stream,
                 cached.status,
                 &cached.content_type,
                 &hdrs,
                 &cached.body,
+                client_accepts_gzip,
             )
             .await;
         }
@@ -1067,12 +1322,13 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                             ("X-Agd-Cost-Saved-Usd", cost_saved_str.as_str()),
                             ("X-Agd-Zero-Token-Hit", zero_str),
                         ];
-                        return write_raw_response_with_headers(
+                        return write_raw_response_maybe_gzip(
                             &mut stream,
                             cached.status,
                             &cached.content_type,
                             &hdrs,
                             &cached.body,
+                            client_accepts_gzip,
                         )
                         .await;
                     }
@@ -1115,6 +1371,11 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                     resp.cached_prompt_tokens,
                     resp.completion_tokens,
                     resp.tokens_saved,
+                );
+                state.rate_limiter.record_actual_tokens(
+                    &auth.tenant_id,
+                    resp.prompt_tokens.saturating_add(resp.completion_tokens),
+                    now_unix_secs(),
                 );
                 let saved_str = resp.tokens_saved.to_string();
                 let zero_str = if resp.zero_token_hit { "true" } else { "false" };
@@ -1176,12 +1437,13 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                                 g.publish(cached);
                             }
                         }
-                        write_raw_response_with_headers(
+                        write_raw_response_maybe_gzip(
                             &mut stream,
                             resp.status,
                             &resp.content_type,
                             &hdrs,
                             &bytes,
+                            client_accepts_gzip,
                         )
                         .await
                     }
@@ -1219,6 +1481,17 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
     }
 
     if req.method == "POST" && (req.path == "/v1/messages" || req.path == "/v1/responses") {
+        if !enforce_spend_and_rate_limits(
+            &mut stream,
+            &state,
+            &auth.tenant_id,
+            &req.headers,
+            req.body.len(),
+        )
+        .await?
+        {
+            return Ok(());
+        }
         let auto_routing = req
             .headers
             .get("x-agd-routing")
@@ -1303,6 +1576,11 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                     resp.completion_tokens,
                     resp.tokens_saved,
                 );
+                state.rate_limiter.record_actual_tokens(
+                    &auth.tenant_id,
+                    resp.prompt_tokens.saturating_add(resp.completion_tokens),
+                    now_unix_secs(),
+                );
                 let saved_str = resp.tokens_saved.to_string();
                 let zero_str = if resp.zero_token_hit { "true" } else { "false" };
                 let cost_saved_str = format!(
@@ -1337,12 +1615,13 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                 }
                 match resp.body {
                     crate::openai_proxy::ProxyBody::Buffered(bytes) => {
-                        write_raw_response_with_headers(
+                        write_raw_response_maybe_gzip(
                             &mut stream,
                             resp.status,
                             &resp.content_type,
                             &hdrs,
                             &bytes,
+                            client_accepts_gzip,
                         )
                         .await
                     }
@@ -3994,6 +4273,269 @@ mod tests {
         let split2 = find_header_end(&raw2).unwrap();
         assert!(String::from_utf8_lossy(&raw2[..split2]).starts_with("HTTP/1.1 200 OK"));
         assert!(String::from_utf8_lossy(&raw2[split2 + 4..]).contains("backup ok"));
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn x_api_key_auth_and_cors_options_preflight_e2e() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("sk-claude-key", "tenant-claude");
+
+        let cfg = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(cfg, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        // 1. OPTIONS /v1/messages returns 204 with CORS headers (no auth required).
+        let mut c1 = TcpStream::connect(addr).await.unwrap();
+        let req1 = format!(
+            "OPTIONS /v1/messages HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        );
+        c1.write_all(req1.as_bytes()).await.unwrap();
+        c1.flush().await.unwrap();
+        let mut raw1 = Vec::new();
+        c1.read_to_end(&mut raw1).await.unwrap();
+        let hdr1 = String::from_utf8_lossy(&raw1).to_ascii_lowercase();
+        assert!(hdr1.starts_with("http/1.1 204 no content"), "{hdr1}");
+        assert!(hdr1.contains("access-control-allow-origin: *"), "{hdr1}");
+        assert!(hdr1.contains("x-api-key"), "{hdr1}");
+        assert!(hdr1.contains("anthropic-version"), "{hdr1}");
+        assert!(hdr1.contains("x-agd-max-usd"), "{hdr1}");
+
+        // 2. x-api-key fallback authenticates GET /v1/models without Authorization header.
+        let mut c2 = TcpStream::connect(addr).await.unwrap();
+        let req2 = format!(
+            "GET /v1/models HTTP/1.1\r\nHost: {addr}\r\nX-Api-Key: sk-claude-key\r\nAnthropic-Version: 2023-06-01\r\nConnection: close\r\n\r\n"
+        );
+        c2.write_all(req2.as_bytes()).await.unwrap();
+        c2.flush().await.unwrap();
+        let mut raw2 = Vec::new();
+        c2.read_to_end(&mut raw2).await.unwrap();
+        let split2 = find_header_end(&raw2).unwrap();
+        assert!(String::from_utf8_lossy(&raw2[..split2]).starts_with("HTTP/1.1 200 OK"));
+        assert!(String::from_utf8_lossy(&raw2[split2 + 4..]).contains("\"object\":\"list\""));
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn outbound_gzip_negotiation_on_chat_e2e() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-gz", "tenant-gz");
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let long_content = "pub fn helper(x: i32) -> i32 { x + 1 }\n".repeat(40);
+        let up_resp_body = serde_json::json!({
+            "id": "gz1",
+            "object": "chat.completion",
+            "model": "std",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": long_content },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 12, "completion_tokens": 120 }
+        })
+        .to_string();
+        let up_resp_body_clone = up_resp_body.clone();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = upstream.accept().await {
+                let _ = read_http_request(&mut s).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{up_resp_body_clone}",
+                    up_resp_body_clone.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig {
+                allow_loopback: true,
+                endpoint_url: Some(format!("http://{up_addr}/v1/chat/completions")),
+                ..crate::openai_proxy::UpstreamOpenAiConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(cfg, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        let body = br#"{"model":"std","messages":[{"role":"user","content":"generate helpers"}]}"#;
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer key-gz\r\nAccept-Encoding: gzip\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        c.write_all(head.as_bytes()).await.unwrap();
+        c.write_all(body).await.unwrap();
+        c.flush().await.unwrap();
+        let mut raw = Vec::new();
+        c.read_to_end(&mut raw).await.unwrap();
+        let split = find_header_end(&raw).unwrap();
+        let hdr = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+        assert!(hdr.starts_with("http/1.1 200 ok"), "{hdr}");
+        assert!(hdr.contains("content-encoding: gzip"), "{hdr}");
+        assert!(hdr.contains("vary: accept-encoding"), "{hdr}");
+        let compressed = &raw[split + 4..];
+        assert!(compressed.len() < up_resp_body.len());
+        let plain = crate::api_limits_v4::gzip_decompress(compressed, 1024 * 1024).unwrap();
+        let plain_s = String::from_utf8_lossy(&plain);
+        assert!(plain_s.contains("pub fn helper"), "{plain_s}");
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn spend_cap_402_and_rate_limit_429_retry_after_e2e() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-lim", "tenant-lim");
+
+        let cfg = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            rate_limit: crate::api_limits_v4::RateLimitConfig {
+                default_rpm: 1,
+                default_tpm: 100_000,
+            },
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(cfg, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        // Pre-seed spend above $0.50.
+        handle
+            .state
+            .zdr_meter
+            .record("tenant-lim", false, false, 1_000_000, 0, 0, 0);
+
+        let body = br#"{"model":"auto","messages":[{"role":"user","content":"hi"}]}"#;
+        // 1. Spend cap exceeded -> 402 Payment Required.
+        let mut c1 = TcpStream::connect(addr).await.unwrap();
+        let h1 = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer key-lim\r\nX-Agd-Max-Usd: 0.50\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        c1.write_all(h1.as_bytes()).await.unwrap();
+        c1.write_all(body).await.unwrap();
+        c1.flush().await.unwrap();
+        let mut raw1 = Vec::new();
+        c1.read_to_end(&mut raw1).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&raw1).starts_with("HTTP/1.1 402 Payment Required"),
+            "{}",
+            String::from_utf8_lossy(&raw1)
+        );
+
+        // 2. Two requests without cap -> 1st consumes RPM=1 slot, 2nd gets 429 + Retry-After.
+        let zt_body = br#"{"model":"auto","messages":[{"role":"user","content":"assert dedup([1, 2, 1]) == [1, 2]\nassert dedup([3, 3]) == [3]\n"}]}"#;
+        let (st1, _, _) = http_call_raw(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some("Bearer key-lim"),
+            Some(zt_body),
+        )
+        .await;
+        assert_eq!(st1, 200);
+        let (st2, hdrs2, _) = http_call_raw(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some("Bearer key-lim"),
+            Some(zt_body),
+        )
+        .await;
+        assert_eq!(st2, 429);
+        assert!(hdrs2.contains_key("retry-after"), "{hdrs2:?}");
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn zdr_prewarm_endpoint_compacts_and_returns_cache_metrics_e2e() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-pw", "tenant-pw");
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let seen_tx = Arc::new(tokio::sync::Mutex::new(None::<serde_json::Value>));
+        let seen_rx = Arc::clone(&seen_tx);
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = upstream.accept().await {
+                if let Ok(Some(req)) = read_http_request(&mut s).await {
+                    let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                    *seen_rx.lock().await = Some(v);
+                }
+                let payload = r#"{"id":"pw1","object":"chat.completion","model":"fast","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"length"}],"usage":{"prompt_tokens":1024,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":512}}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig {
+                allow_loopback: true,
+                fast_endpoint_url: Some(format!("http://{up_addr}/v1/chat/completions")),
+                fast_model: Some("fast-qwen".to_string()),
+                ..crate::openai_proxy::UpstreamOpenAiConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(cfg, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        let req_body = serde_json::to_vec(&serde_json::json!({
+            "messages": [
+                { "role": "system", "content": "You are a coding assistant. Current date: 2026-12-27" },
+                { "role": "user", "content": "Warm up prefix" }
+            ]
+        }))
+        .unwrap();
+        let (st, hdrs, body) = http_call_raw(
+            addr,
+            "POST",
+            "/v1/zdr/prewarm",
+            Some("Bearer key-pw"),
+            Some(&req_body),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(hdrs.get("x-agd-zdr").map(String::as_str), Some("enforced"));
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["prewarmed"], true);
+        assert_eq!(v["prompt_tokens"], 1024);
+        assert_eq!(v["cached_prompt_tokens"], 512);
+        assert!(v["latency_ms"].is_u64());
+
+        let captured = seen_tx.lock().await.clone().unwrap();
+        assert_eq!(captured["max_tokens"], 1);
+        assert_eq!(captured["stream"], false);
+        assert_eq!(captured["cache_prompt"], true);
+        assert_eq!(captured["model"], "fast-qwen");
 
         handle.shutdown().await;
     }

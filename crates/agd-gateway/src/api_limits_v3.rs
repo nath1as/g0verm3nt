@@ -21,9 +21,9 @@ use crate::openai_proxy::{UsageDialect, ZdrMeterSummary};
 use crate::proxy_accel::find_all_file_contents_in_history_with_last;
 
 /// Reference rates (USD per 1M tokens) for conservative ZDR savings receipts.
-const REF_UNCACHED_USD_PER_MTOK: f64 = 3.00;
-const REF_CACHED_USD_PER_MTOK: f64 = 0.30;
-const REF_OUTPUT_USD_PER_MTOK: f64 = 15.00;
+pub(crate) const REF_UNCACHED_USD_PER_MTOK: f64 = 3.00;
+pub(crate) const REF_CACHED_USD_PER_MTOK: f64 = 0.30;
+pub(crate) const REF_OUTPUT_USD_PER_MTOK: f64 = 15.00;
 
 /// Result of verifying a fast-tier draft before accepting it at 0 frontier tokens.
 #[derive(Clone, Debug, PartialEq, Eq)]

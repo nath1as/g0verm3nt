@@ -5,15 +5,18 @@
 //! 4. Rolling per-provider health/TTFT circuit-breaker & failover ranking (`ProviderHealthTracker`)
 //! 5. Metastable cluster-leader novelty scoring on `S^{63}` with log-scaled attention sharpness (`arXiv:2312.10794`)
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
+use crate::api_limits_v3::{
+    REF_CACHED_USD_PER_MTOK, REF_OUTPUT_USD_PER_MTOK, REF_UNCACHED_USD_PER_MTOK,
+};
 use crate::jepa_router::{ReasoningBand, UpstreamProviderEntry};
-use crate::openai_proxy::UsageDialect;
+use crate::openai_proxy::{UsageDialect, ZdrMeterSummary};
 
 const IDEMP_TTL_SECS: u64 = 30;
 const IDEMP_MAX_ENTRIES: usize = 256;
@@ -288,28 +291,244 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
-/// Compress `data` as a standards-compliant RFC 1952 gzip member using RFC 1951 stored blocks.
-/// Validated against both `gzip_decompress` and system/Python `gzip.decompress`.
-pub fn gzip_compress(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + 32);
-    // RFC 1952 fixed 10-byte header.
-    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]);
-    if data.is_empty() {
-        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
-    } else {
-        let mut offset = 0usize;
-        while offset < data.len() {
-            let take = (data.len() - offset).min(u16::MAX as usize);
-            let is_final = offset + take == data.len();
-            out.push(if is_final { 0x01 } else { 0x00 });
-            let len = take as u16;
-            let nlen = !len;
-            out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(&nlen.to_le_bytes());
-            out.extend_from_slice(&data[offset..offset + take]);
-            offset += take;
+const DEFLATE_LEN_BASE: [usize; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const DEFLATE_LEN_EXTRA: [u32; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DEFLATE_DIST_BASE: [usize; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DEFLATE_DIST_EXTRA: [u32; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+struct BitWriter {
+    out: Vec<u8>,
+    bit_buf: u64,
+    bit_len: u32,
+}
+
+impl BitWriter {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            out: Vec::with_capacity(cap),
+            bit_buf: 0,
+            bit_len: 0,
         }
     }
+
+    fn write_bits_lsb(&mut self, value: u32, n: u32) {
+        if n == 0 {
+            return;
+        }
+        self.bit_buf |= u64::from(value) << self.bit_len;
+        self.bit_len += n;
+        while self.bit_len >= 8 {
+            self.out.push((self.bit_buf & 0xff) as u8);
+            self.bit_buf >>= 8;
+            self.bit_len -= 8;
+        }
+    }
+
+    fn write_bits_msb(&mut self, value: u32, n: u32) {
+        let mut rev = 0u32;
+        let mut v = value;
+        for _ in 0..n {
+            rev = (rev << 1) | (v & 1);
+            v >>= 1;
+        }
+        self.write_bits_lsb(rev, n);
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.bit_len > 0 {
+            self.out.push((self.bit_buf & 0xff) as u8);
+            self.bit_buf = 0;
+            self.bit_len = 0;
+        }
+        self.out
+    }
+}
+
+fn write_fixed_litlen(bw: &mut BitWriter, sym: u16) {
+    if sym <= 143 {
+        bw.write_bits_msb(0x30 + u32::from(sym), 8);
+    } else if sym <= 255 {
+        bw.write_bits_msb(0x190 + u32::from(sym - 144), 9);
+    } else if sym <= 279 {
+        bw.write_bits_msb(u32::from(sym - 256), 7);
+    } else {
+        bw.write_bits_msb(0xC0 + u32::from(sym - 280), 8);
+    }
+}
+
+fn write_fixed_match(bw: &mut BitWriter, len: usize, dist: usize) {
+    let lidx = if len == 258 {
+        28
+    } else {
+        let mut idx = 0usize;
+        for (i, &base) in DEFLATE_LEN_BASE.iter().enumerate() {
+            if base <= len {
+                idx = i;
+            } else {
+                break;
+            }
+        }
+        idx
+    };
+    write_fixed_litlen(bw, 257 + lidx as u16);
+    let lextra = DEFLATE_LEN_EXTRA[lidx];
+    if lextra > 0 {
+        bw.write_bits_lsb((len - DEFLATE_LEN_BASE[lidx]) as u32, lextra);
+    }
+
+    let mut didx = 0usize;
+    for (i, &base) in DEFLATE_DIST_BASE.iter().enumerate() {
+        if base <= dist {
+            didx = i;
+        } else {
+            break;
+        }
+    }
+    bw.write_bits_msb(didx as u32, 5);
+    let dextra = DEFLATE_DIST_EXTRA[didx];
+    if dextra > 0 {
+        bw.write_bits_lsb((dist - DEFLATE_DIST_BASE[didx]) as u32, dextra);
+    }
+}
+
+#[inline]
+fn lz77_hash3(data: &[u8], pos: usize) -> usize {
+    (((data[pos] as usize) << 10) ^ ((data[pos + 1] as usize) << 5) ^ (data[pos + 2] as usize))
+        & 0x7FFF
+}
+
+fn deflate_fixed_lz77(data: &[u8]) -> Vec<u8> {
+    const WINDOW: usize = 32_768;
+    const WIN_MASK: usize = WINDOW - 1;
+    const MIN_MATCH: usize = 3;
+    const MAX_MATCH: usize = 258;
+    const MAX_CHAIN: usize = 64;
+
+    let mut bw = BitWriter::with_capacity(data.len().min(65_536) + 16);
+    // BFINAL = 1, BTYPE = 01 (fixed Huffman) written LSB-first.
+    bw.write_bits_lsb(0b011, 3);
+
+    let n = data.len();
+    let mut head = vec![-1i32; 32_768];
+    let mut prev = vec![-1i32; WINDOW];
+    let mut pos = 0usize;
+
+    while pos < n {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+
+        if pos + MIN_MATCH <= n {
+            let h = lz77_hash3(data, pos);
+            let mut candidate = head[h];
+            prev[pos & WIN_MASK] = candidate;
+            head[h] = pos as i32;
+
+            let max_len = (n - pos).min(MAX_MATCH);
+            let mut steps = 0usize;
+            while candidate >= 0 && steps < MAX_CHAIN {
+                let cpos = candidate as usize;
+                let dist = pos - cpos;
+                if dist == 0 || dist > WINDOW {
+                    break;
+                }
+                if data[cpos] == data[pos]
+                    && data[cpos + best_len.min(max_len - 1)]
+                        == data[pos + best_len.min(max_len - 1)]
+                {
+                    let mut mlen = 0usize;
+                    while mlen < max_len && data[cpos + mlen] == data[pos + mlen] {
+                        mlen += 1;
+                    }
+                    if mlen >= MIN_MATCH && mlen > best_len {
+                        best_len = mlen;
+                        best_dist = dist;
+                        if best_len == max_len {
+                            break;
+                        }
+                    }
+                }
+                let next = prev[cpos & WIN_MASK];
+                if next >= candidate {
+                    break;
+                }
+                candidate = next;
+                steps += 1;
+            }
+        }
+
+        if best_len >= MIN_MATCH {
+            write_fixed_match(&mut bw, best_len, best_dist);
+            let end = pos + best_len;
+            pos += 1;
+            while pos < end {
+                if pos + MIN_MATCH <= n {
+                    let h = lz77_hash3(data, pos);
+                    prev[pos & WIN_MASK] = head[h];
+                    head[h] = pos as i32;
+                }
+                pos += 1;
+            }
+        } else {
+            write_fixed_litlen(&mut bw, u16::from(data[pos]));
+            pos += 1;
+        }
+    }
+
+    // End-of-block symbol 256.
+    write_fixed_litlen(&mut bw, 256);
+    bw.finish()
+}
+
+fn deflate_stored(data: &[u8]) -> Vec<u8> {
+    if data.is_empty() {
+        return vec![0x01, 0x00, 0x00, 0xff, 0xff];
+    }
+    let mut out = Vec::with_capacity(data.len() + (data.len() / u16::MAX as usize + 1) * 5);
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let take = (data.len() - offset).min(u16::MAX as usize);
+        let is_final = offset + take == data.len();
+        out.push(if is_final { 0x01 } else { 0x00 });
+        let len = take as u16;
+        let nlen = !len;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(&data[offset..offset + take]);
+        offset += take;
+    }
+    out
+}
+
+/// Compress `data` as a standards-compliant RFC 1952 gzip member using pure-Rust RFC 1951
+/// hash-chained LZ77 + fixed Huffman coding (automatically falling back to stored blocks when
+/// incompressible). Validated against both `gzip_decompress` and Python `gzip.decompress`.
+pub fn gzip_compress(data: &[u8]) -> Vec<u8> {
+    let payload = if data.is_empty() {
+        deflate_stored(data)
+    } else {
+        let fixed = deflate_fixed_lz77(data);
+        let stored_len = data.len() + (data.len() / u16::MAX as usize + 1) * 5;
+        if fixed.len() < stored_len {
+            fixed
+        } else {
+            deflate_stored(data)
+        }
+    };
+    let mut out = Vec::with_capacity(payload.len() + 18);
+    // RFC 1952 fixed 10-byte header.
+    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]);
+    out.extend_from_slice(&payload);
     let crc = crc32_ieee(data);
     let isize_val = data.len() as u32;
     out.extend_from_slice(&crc.to_le_bytes());
@@ -527,22 +746,6 @@ fn decode_huffman_block(
     out: &mut Vec<u8>,
     max_out: usize,
 ) -> Result<(), String> {
-    const LEN_BASE: [usize; 29] = [
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
-        131, 163, 195, 227, 258,
-    ];
-    const LEN_EXTRA: [u32; 29] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-    ];
-    const DIST_BASE: [usize; 30] = [
-        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-    ];
-    const DIST_EXTRA: [u32; 30] = [
-        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
-        13, 13,
-    ];
-
     loop {
         let sym = lit_table.decode(br)? as usize;
         if sym < 256 {
@@ -554,12 +757,12 @@ fn decode_huffman_block(
             return Ok(());
         } else if sym <= 285 {
             let lidx = sym - 257;
-            let len = LEN_BASE[lidx] + br.read_bits(LEN_EXTRA[lidx])? as usize;
+            let len = DEFLATE_LEN_BASE[lidx] + br.read_bits(DEFLATE_LEN_EXTRA[lidx])? as usize;
             let dsym = dist_table.decode(br)? as usize;
             if dsym >= 30 {
                 return Err("invalid deflate distance symbol".to_string());
             }
-            let dist = DIST_BASE[dsym] + br.read_bits(DIST_EXTRA[dsym])? as usize;
+            let dist = DEFLATE_DIST_BASE[dsym] + br.read_bits(DEFLATE_DIST_EXTRA[dsym])? as usize;
             if dist == 0 || dist > out.len() {
                 return Err("invalid deflate back-reference distance".to_string());
             }
@@ -808,6 +1011,162 @@ pub fn cluster_leader_novelty_scores(texts: &[&str]) -> Vec<f32> {
     scores
 }
 
+/// 6. Per-tenant sliding-window RPM/TPM rate limiter (strictly volatile RAM, 60s window).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimitConfig {
+    pub default_rpm: u32,
+    pub default_tpm: u64,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            default_rpm: 120,
+            default_tpm: 2_000_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimitRejection {
+    pub reason: &'static str,
+    pub retry_after_secs: u64,
+}
+
+#[derive(Default)]
+struct TenantWindow {
+    reqs: VecDeque<u64>,
+    tokens: VecDeque<(u64, u64)>,
+}
+
+impl TenantWindow {
+    fn prune(&mut self, now_secs: u64) {
+        while let Some(&ts) = self.reqs.front() {
+            if now_secs.saturating_sub(ts) >= 60 {
+                self.reqs.pop_front();
+            } else {
+                break;
+            }
+        }
+        while let Some(&(ts, _)) = self.tokens.front() {
+            if now_secs.saturating_sub(ts) >= 60 {
+                self.tokens.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn used_tokens(&self) -> u64 {
+        self.tokens.iter().map(|(_, t)| *t).sum()
+    }
+}
+
+pub struct TenantRateLimiter {
+    config: RateLimitConfig,
+    windows: Mutex<HashMap<String, TenantWindow>>,
+}
+
+impl Default for TenantRateLimiter {
+    fn default() -> Self {
+        Self::new(RateLimitConfig::default())
+    }
+}
+
+impl TenantRateLimiter {
+    pub fn new(config: RateLimitConfig) -> Self {
+        Self {
+            config,
+            windows: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn config(&self) -> RateLimitConfig {
+        self.config
+    }
+
+    /// Check RPM and TPM headroom for `tenant_id`; on success records the request timestamp.
+    /// Call [`Self::record_actual_tokens`] after the response completes to charge exact tokens.
+    pub fn check_and_record_request(
+        &self,
+        tenant_id: &str,
+        est_tokens: u64,
+        now_secs: u64,
+    ) -> Result<(), RateLimitRejection> {
+        let mut map = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        let win = map.entry(tenant_id.to_string()).or_default();
+        win.prune(now_secs);
+
+        if self.config.default_rpm > 0 && win.reqs.len() >= self.config.default_rpm as usize {
+            let oldest = win.reqs.front().copied().unwrap_or(now_secs);
+            let retry = 60u64.saturating_sub(now_secs.saturating_sub(oldest)).max(1);
+            return Err(RateLimitRejection {
+                reason: "rate limit exceeded: requests per minute",
+                retry_after_secs: retry,
+            });
+        }
+
+        let used_tok = win.used_tokens();
+        if self.config.default_tpm > 0 && used_tok.saturating_add(est_tokens) > self.config.default_tpm
+        {
+            let oldest = win
+                .tokens
+                .front()
+                .map(|(ts, _)| *ts)
+                .unwrap_or(now_secs);
+            let retry = 60u64.saturating_sub(now_secs.saturating_sub(oldest)).max(1);
+            return Err(RateLimitRejection {
+                reason: "rate limit exceeded: tokens per minute",
+                retry_after_secs: retry,
+            });
+        }
+
+        win.reqs.push_back(now_secs);
+        Ok(())
+    }
+
+    /// Record exact tokens consumed by a completed request inside the tenant's 60s window.
+    pub fn record_actual_tokens(&self, tenant_id: &str, tokens: u64, now_secs: u64) {
+        if tokens == 0 {
+            return;
+        }
+        let mut map = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        let win = map.entry(tenant_id.to_string()).or_default();
+        win.prune(now_secs);
+        win.tokens.push_back((now_secs, tokens));
+    }
+
+    /// Cryptographically drop volatile rate-limit state for `tenant_id` (T5 delete hook).
+    pub fn purge_tenant(&self, tenant_id: &str) {
+        let mut map = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(tenant_id);
+    }
+}
+
+/// Estimate cumulative actual USD spend for a tenant from content-free counters only.
+pub fn estimate_actual_usd(summary: &ZdrMeterSummary) -> f64 {
+    let uncached = summary
+        .prompt_tokens
+        .saturating_sub(summary.cached_prompt_tokens);
+    (uncached as f64 / 1_000_000.0) * REF_UNCACHED_USD_PER_MTOK
+        + (summary.cached_prompt_tokens as f64 / 1_000_000.0) * REF_CACHED_USD_PER_MTOK
+        + (summary.completion_tokens as f64 / 1_000_000.0) * REF_OUTPUT_USD_PER_MTOK
+}
+
+/// Enforce an optional per-request hard spend cap (`X-Agd-Max-Usd`).
+/// Returns `Err((spent_usd, max_usd))` when `spent_usd >= max_usd`.
+pub fn check_spend_cap(summary: &ZdrMeterSummary, max_usd: f64) -> Result<(), (f64, f64)> {
+    if !max_usd.is_finite() || max_usd < 0.0 {
+        return Ok(());
+    }
+    let spent = estimate_actual_usd(summary);
+    if spent >= max_usd {
+        Err((spent, max_usd))
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -888,15 +1247,61 @@ mod tests {
     }
 
     #[test]
-    fn pure_rust_gzip_round_trips_and_decodes_python_dynamic_huffman() {
-        let payload = br#"{"message":"hello gzip world","items":[1,2,3,4,5,6,7,8,9,10]}"#;
-        let compressed = gzip_compress(payload);
-        let decompressed = gzip_decompress(&compressed, 1024 * 1024).unwrap();
-        assert_eq!(decompressed, payload);
+    fn pure_rust_gzip_lz77_fixed_huffman_ratios_and_python_parity() {
+        let empty = b"";
+        assert_eq!(gzip_decompress(&gzip_compress(empty), 1024).unwrap(), empty);
 
-        // Verify against Python's stdlib gzip (emits real RFC 1951 dynamic Huffman blocks).
-        let big = "repetitive json tool output entry for dynamic huffman check\n".repeat(40);
+        let tiny = b"hi";
+        assert_eq!(gzip_decompress(&gzip_compress(tiny), 1024).unwrap(), tiny);
+
+        let rep_json =
+            r#"{"role":"tool","name":"read_file","content":"pub fn alpha_beta(x: i32) -> i32 { x + 1 }\n"}"#
+                .repeat(60);
+        let compressed = gzip_compress(rep_json.as_bytes());
+        assert!(
+            compressed.len() * 3 <= rep_json.len(),
+            "expected >= 3x compression on repetitive JSON, got {} -> {}",
+            rep_json.len(),
+            compressed.len()
+        );
+        assert_eq!(
+            gzip_decompress(&compressed, 1024 * 1024).unwrap(),
+            rep_json.as_bytes()
+        );
+
+        // >64 KiB payload (exceeds single stored block & exercises 32 KiB LZ77 sliding window).
+        let big_payload = format!(
+            "{}\n{}",
+            "{\"event\":\"log\",\"message\":\"repeated compiler diagnostic line for gzip\"}\n"
+                .repeat(1000),
+            (0..256).map(|i| (i as u8) as char).collect::<String>()
+        );
+        let big_gz = gzip_compress(big_payload.as_bytes());
+        assert!(big_payload.len() > 65_536);
+        assert!(big_gz.len() * 3 <= big_payload.len());
+        assert_eq!(
+            gzip_decompress(&big_gz, 4 * 1024 * 1024).unwrap(),
+            big_payload.as_bytes()
+        );
+
+        // Verify parity with Python stdlib gzip (both directions).
         let out = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import gzip,sys; sys.stdout.buffer.write(gzip.decompress(sys.stdin.buffer.read()))",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn();
+        if let Ok(mut child) = out {
+            use std::io::Write;
+            child.stdin.take().unwrap().write_all(&big_gz).unwrap();
+            let res = child.wait_with_output().unwrap();
+            assert!(res.status.success(), "python3 gzip.decompress failed");
+            assert_eq!(res.stdout, big_payload.as_bytes());
+        }
+
+        let out_dyn = std::process::Command::new("python3")
             .args([
                 "-c",
                 "import gzip,sys; sys.stdout.buffer.write(gzip.compress(sys.stdin.buffer.read()))",
@@ -904,15 +1309,68 @@ mod tests {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn();
-        if let Ok(mut child) = out {
+        if let Ok(mut child) = out_dyn {
             use std::io::Write;
-            child.stdin.take().unwrap().write_all(big.as_bytes()).unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(rep_json.as_bytes())
+                .unwrap();
             let res = child.wait_with_output().unwrap();
             if res.status.success() {
-                let dec = gzip_decompress(&res.stdout, 1024 * 1024).unwrap();
-                assert_eq!(dec, big.as_bytes());
+                assert_eq!(
+                    gzip_decompress(&res.stdout, 1024 * 1024).unwrap(),
+                    rep_json.as_bytes()
+                );
             }
         }
+    }
+
+    #[test]
+    fn rate_limiter_enforces_rpm_tpm_window_purge_and_spend_cap() {
+        let rl = TenantRateLimiter::new(RateLimitConfig {
+            default_rpm: 2,
+            default_tpm: 100,
+        });
+        assert!(rl.check_and_record_request("t1", 40, 1_000).is_ok());
+        rl.record_actual_tokens("t1", 60, 1_000);
+        assert!(rl.check_and_record_request("t1", 30, 1_010).is_ok());
+        rl.record_actual_tokens("t1", 30, 1_010);
+        // 3rd request inside 60s window hits RPM.
+        let rej_rpm = rl.check_and_record_request("t1", 1, 1_020).unwrap_err();
+        assert!(rej_rpm.retry_after_secs >= 1);
+        assert!(rej_rpm.reason.contains("requests"));
+        // After 60s, window expires and tenant is allowed again.
+        assert!(rl.check_and_record_request("t1", 10, 1_061).is_ok());
+
+        // Check TPM rejection independently (existing 70 tokens + est 40 > 100).
+        let rl_tpm = TenantRateLimiter::new(RateLimitConfig {
+            default_rpm: 10,
+            default_tpm: 100,
+        });
+        assert!(rl_tpm.check_and_record_request("t1", 40, 1_000).is_ok());
+        rl_tpm.record_actual_tokens("t1", 70, 1_000);
+        let rej_tpm = rl_tpm.check_and_record_request("t1", 40, 1_010).unwrap_err();
+        assert!(rej_tpm.reason.contains("tokens"));
+        // Other tenant unaffected.
+        assert!(rl_tpm.check_and_record_request("t2", 50, 1_010).is_ok());
+        // T5 purge clears tenant window.
+        rl_tpm.purge_tenant("t1");
+        assert!(rl_tpm.check_and_record_request("t1", 90, 1_011).is_ok());
+
+        // Spend cap check.
+        let s = ZdrMeterSummary {
+            requests_total: 10,
+            prompt_tokens: 1_000_000,
+            cached_prompt_tokens: 0,
+            completion_tokens: 0,
+            ..ZdrMeterSummary::default()
+        };
+        assert!(check_spend_cap(&s, 5.0).is_ok());
+        let (spent, cap) = check_spend_cap(&s, 2.5).unwrap_err();
+        assert!((spent - 3.0).abs() < 1e-6);
+        assert!((cap - 2.5).abs() < 1e-6);
     }
 
     #[test]
