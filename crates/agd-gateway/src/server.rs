@@ -74,7 +74,7 @@ pub struct GatewayState {
     pub registry: TenantRegistry,
     pub jobs: RwLock<BTreeMap<String, JobRecord>>,
     pub billing: BillingLedger,
-    pub zdr_meter: crate::openai_proxy::ZdrMeterLedger,
+    pub zdr_meter: Arc<crate::openai_proxy::ZdrMeterLedger>,
     pub webhook_deduper: WebhookDeduper,
     pub github_webhook_secret: Option<Vec<u8>>,
     pub shared_pool: Option<Arc<agd_aex::SharedPool>>,
@@ -99,7 +99,7 @@ impl GatewayState {
             registry: TenantRegistry::new(&config.data_dir, config.default_quota),
             jobs: RwLock::new(BTreeMap::new()),
             billing: BillingLedger::new(),
-            zdr_meter: crate::openai_proxy::ZdrMeterLedger::new(),
+            zdr_meter: Arc::new(crate::openai_proxy::ZdrMeterLedger::new()),
             webhook_deduper: WebhookDeduper::new(),
             github_webhook_secret: config.github_webhook_secret.clone(),
             shared_pool,
@@ -824,8 +824,10 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
     }
 
     if req.method == "GET" && req.path == "/v1/models" {
-        let payload =
-            crate::openai_proxy::build_models_list_json(&state.upstream_openai.default_model);
+        let payload = crate::openai_proxy::build_models_list_json(
+            &state.upstream_openai.default_model,
+            state.upstream_openai.fast_model.as_deref(),
+        );
         let hdrs = [
             ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
             ("X-Agd-Training", state.privacy_policy.training_header_value()),
@@ -834,10 +836,20 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
     }
 
     if req.method == "POST" && req.path == "/v1/chat/completions" {
+        let auto_routing = req
+            .headers
+            .get("x-agd-routing")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("auto"));
+        let meta = crate::openai_proxy::ProxyRequestMeta {
+            tenant_id: auth.tenant_id.clone(),
+            auto_routing,
+            usage_ledger: Some(Arc::clone(&state.zdr_meter)),
+        };
         return match crate::openai_proxy::handle_chat_completion(
             &req.body,
             &state.upstream_openai,
             state.privacy_policy,
+            meta,
         )
         .await
         {
@@ -847,6 +859,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                     resp.zero_token_hit,
                     resp.truncation_escalated,
                     resp.prompt_tokens,
+                    resp.cached_prompt_tokens,
                     resp.completion_tokens,
                     resp.tokens_saved,
                 );
@@ -856,6 +869,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                     ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
                     ("X-Agd-Training", state.privacy_policy.training_header_value()),
                     ("X-Agd-Route", resp.route.as_str()),
+                    ("X-Agd-Model", resp.selected_model.as_str()),
                     ("X-Agd-Tokens-Saved", saved_str.as_str()),
                     ("X-Agd-Zero-Token-Hit", zero_str),
                 ];
@@ -2732,6 +2746,7 @@ mod tests {
             &serde_json::to_vec(&req_json).unwrap(),
             &meta_cfg,
             crate::openai_proxy::PrivacyPolicy::strict_zdr(),
+            crate::openai_proxy::ProxyRequestMeta::default(),
         )
         .await;
         assert!(matches!(
@@ -2764,7 +2779,7 @@ mod tests {
 
             tokio::time::sleep(Duration::from_millis(250)).await;
 
-            let chunk2_payload = b"data: {\"id\":\"sse1\",\"choices\":[{\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let chunk2_payload = b"data: {\"id\":\"sse1\",\"choices\":[{\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"sse1\",\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"prompt_tokens_details\":{\"cached_tokens\":80},\"completion_tokens\":25}}\n\ndata: [DONE]\n\n";
             let chunk2_frame = format!("{:x}\r\n", chunk2_payload.len());
             s.write_all(chunk2_frame.as_bytes()).await.unwrap();
             s.write_all(chunk2_payload).await.unwrap();
@@ -2836,6 +2851,7 @@ mod tests {
         assert!(hdr_lower.contains("content-type: text/event-stream"), "{hdr_str}");
         assert!(hdr_lower.contains("cache-control: no-cache"), "{hdr_str}");
         assert!(hdr_lower.contains("x-agd-route: standard"), "{hdr_str}");
+        assert!(hdr_lower.contains("x-agd-model: qwen4-35b-a3b"), "{hdr_str}");
         assert!(hdr_lower.contains("x-agd-zdr: enforced"), "{hdr_str}");
 
         let body_str = String::from_utf8_lossy(&raw[split + 4..]);
@@ -2844,7 +2860,201 @@ mod tests {
         assert!(body_str.contains("data: [DONE]"), "{body_str}");
         assert!(!dir_contains_bytes(data_dir.path(), b"CANARY_SSE_REALTIME_5512"));
 
+        // Allow spawned SSE usage scanner to flush delta into ZdrMeterLedger.
+        let mut meter = handle.state.zdr_meter.summarize("tenant-sse");
+        for _ in 0..20 {
+            if meter.prompt_tokens == 120 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            meter = handle.state.zdr_meter.summarize("tenant-sse");
+        }
+        assert_eq!(meter.requests_total, 1);
+        assert_eq!(meter.prompt_tokens, 120);
+        assert_eq!(meter.cached_prompt_tokens, 80);
+        assert_eq!(meter.completion_tokens, 25);
+
         mock_task.await.unwrap();
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn zdr_openai_proxy_auto_tiering_and_models_list_emit_x_agd_model() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let mock_task = tokio::spawn(async move {
+            let (mut s, _) = upstream_listener.accept().await.unwrap();
+            let req = read_http_request(&mut s).await.unwrap().unwrap();
+            let body_v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body_v["model"], serde_json::json!("gpt-4.1-mini"));
+            let cache_key = body_v["prompt_cache_key"].as_str().unwrap_or("");
+            assert!(cache_key.starts_with("agd-") && cache_key.len() <= 64, "{cache_key}");
+            let payload = serde_json::json!({
+                "id": "m1",
+                "object": "chat.completion",
+                "model": "gpt-4.1-mini",
+                "choices": [{ "index": 0, "message": { "role": "assistant", "content": "hi" }, "finish_reason": "stop" }],
+                "usage": { "prompt_tokens": 18, "prompt_tokens_details": { "cached_tokens": 10 }, "completion_tokens": 2 }
+            });
+            let b = serde_json::to_vec(&payload).unwrap();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                b.len()
+            );
+            s.write_all(head.as_bytes()).await.unwrap();
+            s.write_all(&b).await.unwrap();
+            s.flush().await.unwrap();
+        });
+
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-auto", "tenant-auto");
+        let config = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig {
+                endpoint_url: Some(format!("http://{upstream_addr}/v1/chat/completions")),
+                default_model: "gpt-4.1".to_string(),
+                fast_model: Some("gpt-4.1-mini".to_string()),
+                allow_loopback: true,
+                inject_prompt_cache_key: true,
+                ..crate::openai_proxy::UpstreamOpenAiConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(config, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        // GET /v1/models should advertise default, auto, and fast model.
+        let (st, _, models_body) =
+            http_call_raw(addr, "GET", "/v1/models", Some("Bearer key-auto"), None).await;
+        assert_eq!(st, 200);
+        let models_v: serde_json::Value = serde_json::from_slice(&models_body).unwrap();
+        let ids: Vec<&str> = models_v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["gpt-4.1", "auto", "gpt-4.1-mini"]);
+
+        let req_json = serde_json::json!({
+            "model": "auto",
+            "messages": [{ "role": "user", "content": "Say hi" }]
+        });
+        let (st, hdrs, _) = http_call_raw(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some("Bearer key-auto"),
+            Some(&serde_json::to_vec(&req_json).unwrap()),
+        )
+        .await;
+        mock_task.await.unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(hdrs.get("x-agd-route").map(String::as_str), Some("fast"));
+        assert_eq!(
+            hdrs.get("x-agd-model").map(String::as_str),
+            Some("gpt-4.1-mini")
+        );
+        let meter = handle.state.zdr_meter.summarize("tenant-auto");
+        assert_eq!(meter.cached_prompt_tokens, 10);
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn zdr_openai_proxy_speculative_cascade_escalates_broken_fast_output() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_c = Arc::clone(&calls);
+        let mock = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut s).await.unwrap().unwrap();
+                let body_v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let n = calls_c.fetch_add(1, Ordering::Relaxed);
+                let payload = if n == 0 {
+                    assert_eq!(body_v["model"], serde_json::json!("gpt-4.1-mini"));
+                    serde_json::json!({
+                        "id": "fast-bad",
+                        "object": "chat.completion",
+                        "model": "gpt-4.1-mini",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": "```rust\npub fn broken() { let x = 1;" },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 20, "completion_tokens": 12 }
+                    })
+                } else {
+                    assert_eq!(body_v["model"], serde_json::json!("gpt-4.1"));
+                    serde_json::json!({
+                        "id": "std-ok",
+                        "object": "chat.completion",
+                        "model": "gpt-4.1",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": "```rust\npub fn fixed() -> i32 { 1 }\n```" },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 22, "completion_tokens": 14 }
+                    })
+                };
+                let b = serde_json::to_vec(&payload).unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    b.len()
+                );
+                s.write_all(head.as_bytes()).await.unwrap();
+                s.write_all(&b).await.unwrap();
+                s.flush().await.unwrap();
+            }
+        });
+
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-cas", "tenant-cas");
+        let config = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig {
+                endpoint_url: Some(format!("http://{upstream_addr}/v1/chat/completions")),
+                default_model: "gpt-4.1".to_string(),
+                fast_model: Some("gpt-4.1-mini".to_string()),
+                allow_loopback: true,
+                enable_speculative_cascade: true,
+                ..crate::openai_proxy::UpstreamOpenAiConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(config, verifier).await.unwrap();
+        let req_json = serde_json::json!({
+            "model": "auto",
+            "messages": [{ "role": "user", "content": "Write a tiny function returning 1." }]
+        });
+        let (st, hdrs, body) = http_call_raw(
+            handle.local_addr,
+            "POST",
+            "/v1/chat/completions",
+            Some("Bearer key-cas"),
+            Some(&serde_json::to_vec(&req_json).unwrap()),
+        )
+        .await;
+        mock.await.unwrap();
+
+        assert_eq!(st, 200);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(hdrs.get("x-agd-route").map(String::as_str), Some("standard"));
+        assert_eq!(hdrs.get("x-agd-model").map(String::as_str), Some("gpt-4.1"));
+        let resp: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(resp["choices"][0]["message"]["content"].as_str().unwrap().contains("pub fn fixed()"));
         handle.shutdown().await;
     }
 }

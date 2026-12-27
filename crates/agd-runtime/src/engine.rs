@@ -3777,7 +3777,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
     let mut repeated_failed_batch_count: usize = 0;
     let mut consecutive_failed_verify_no_edit: usize = 0;
     let mut consecutive_failed_same_edit_path: Option<(String, usize)> = None;
-    let mut last_step_had_error = false;
+    let _ = params.adaptive_reasoning;
     let mut last_effective_taint = TaintLevel::TrustedUser;
     let mut last_stop_reason_truncated = false;
     let mut final_text = String::new();
@@ -3999,14 +3999,13 @@ async fn execute_turn_loop<B: ContinuumBackend>(
             };
 
             let mut step_gen_opts = params.generate_options.clone();
-            if params.adaptive_reasoning && step_gen_opts.reasoning_effort.is_none() {
-                if step_idx == 0 {
-                    step_gen_opts.reasoning_effort = params.initial_reasoning_effort.clone();
-                } else if !last_step_had_error
-                    && target_model.provider == agd_core::schema::ProviderId::Local
-                {
-                    step_gen_opts.reasoning_effort = Some("none".to_string());
-                }
+            // Keep `reasoning_effort` uniform across every step of the turn so
+            // provider prefix caches (and llama.cpp `enable_thinking`) never
+            // invalidate mid-turn.
+            if step_gen_opts.reasoning_effort.is_none()
+                && params.initial_reasoning_effort.is_some()
+            {
+                step_gen_opts.reasoning_effort = params.initial_reasoning_effort.clone();
             }
             if step_idx == 0
                 && !plan.tools.is_empty()
@@ -4568,7 +4567,7 @@ async fn execute_turn_loop<B: ContinuumBackend>(
         } else if step_has_non_bash_ok {
             consecutive_non_bash_errors = 0;
         }
-        last_step_had_error = step_has_bash_err || step_has_non_bash_err || step_has_verify_fail;
+        let _ = (step_has_bash_err, step_has_non_bash_err, step_has_verify_fail);
         if step_has_bash_err {
             consecutive_bash_errors += 1;
         } else if step_has_bash_ok {
@@ -6830,6 +6829,116 @@ mod tests {
         assert_eq!(report.outcome, TurnOutcome::Completed);
         assert!(report.final_text.contains("verify_cmd exit 0"), "{}", report.final_text);
         assert_eq!(transport.take_recorded().len(), 1, "must commit in exactly 1 LLM call");
+    }
+
+    #[tokio::test]
+    async fn local_turn_keeps_reasoning_effort_and_tool_choice_prefix_stable_across_steps() {
+        struct ToggleErrExec {
+            call_count: std::sync::atomic::AtomicUsize,
+        }
+        impl ToolExecutor for ToggleErrExec {
+            fn execute<'a>(
+                &'a self,
+                _name: &'a str,
+                _args: Value,
+                _ctx: &'a ToolExecutionContext,
+            ) -> EngineFuture<'a, Result<RawToolOutput>> {
+                let n = self
+                    .call_count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    if n == 1 {
+                        Ok(RawToolOutput::err("simulated tool failure"))
+                    } else {
+                        Ok(RawToolOutput::ok("ok"))
+                    }
+                })
+            }
+        }
+
+        let transport = Arc::new(MockTransport::new());
+        // Step 0: tool call (ok)
+        transport.push_sse_chunks([
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c0\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n",
+        ]);
+        // Step 1: tool call (returns error)
+        transport.push_sse_chunks([
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"false\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n",
+        ]);
+        // Step 2: final text
+        transport.push_sse_chunks([
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n",
+        ]);
+
+        let llama = Arc::new(ChatCompletionsDialect::new(
+            ChatCompletionsConfig::llama_cpp("http://127.0.0.1:8080"),
+        ));
+        let router = Arc::new(
+            ModelRouter::new(transport.clone())
+                .with_endpoint(EndpointProfile::new(
+                    "llama",
+                    ProviderId::Local,
+                    llama,
+                    LocalSlotPolicy::MultiSlot { n_parallel: 2 },
+                ))
+                .with_alias(
+                    "local",
+                    "llama",
+                    ModelId::new(ProviderId::Local, "qwen4-35b-a3b"),
+                ),
+        );
+        let mut registry = ToolRegistry::new();
+        registry.register_core_tool(CoreToolSpec::new(
+            ToolDef {
+                name: "bash".into(),
+                description: "run cmd".into(),
+                input_schema: json!({"type":"object"}),
+            },
+            ActionCategory::Read,
+            Arc::new(ToggleErrExec {
+                call_count: std::sync::atomic::AtomicUsize::new(0),
+            }),
+        ));
+        let mut engine = TurnEngine::new(
+            router,
+            registry,
+            PolicyConfig::default_personal(),
+            SecretRedactor::new(&[]),
+            ElisionConfig::default(),
+        );
+        let mut backend = InMemoryBackend::new();
+        let req = TurnRequest::new("local", "Check files")
+            .with_adaptive_reasoning(None, true)
+            .with_local_execution_caps(true, None, None);
+        let report = engine.run_turn(&mut backend, req, || None).await.unwrap();
+        assert_eq!(report.outcome, TurnOutcome::Completed);
+
+        let recorded = transport.take_recorded();
+        assert_eq!(recorded.len(), 3, "expected 3 LLM calls");
+        let parsed: Vec<Value> = recorded
+            .iter()
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        for (i, body) in parsed.iter().enumerate() {
+            assert_eq!(
+                body.get("chat_template_kwargs"),
+                parsed[0].get("chat_template_kwargs"),
+                "step {i} mutated chat_template_kwargs"
+            );
+            assert_eq!(
+                body.get("reasoning_effort"),
+                parsed[0].get("reasoning_effort"),
+                "step {i} mutated reasoning_effort"
+            );
+            assert_eq!(
+                body.get("tool_choice"),
+                parsed[0].get("tool_choice"),
+                "step {i} mutated tool_choice"
+            );
+        }
     }
 
     #[tokio::test]

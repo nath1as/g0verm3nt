@@ -14,7 +14,7 @@
 //!   synthesis intercept (only when `tools` is absent/empty), and M1 `finish_reason == "length"`
 //!   auto-escalation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read as _, Write as _};
 use std::net::ToSocketAddrs;
 use std::sync::{Arc, Mutex};
@@ -91,9 +91,12 @@ pub struct UpstreamOpenAiConfig {
     pub endpoint_url: Option<String>,
     pub api_key: Option<Zeroizing<String>>,
     pub default_model: String,
+    pub fast_model: Option<String>,
     pub allow_loopback: bool,
     pub inject_zdr_provider_prefs: bool,
+    pub inject_prompt_cache_key: bool,
     pub enable_truncation_escalation: bool,
+    pub enable_speculative_cascade: bool,
     pub max_output_tokens_cap: u32,
 }
 
@@ -103,9 +106,12 @@ impl Default for UpstreamOpenAiConfig {
             endpoint_url: None,
             api_key: None,
             default_model: "qwen4-35b-a3b".to_string(),
+            fast_model: None,
             allow_loopback: false,
             inject_zdr_provider_prefs: true,
+            inject_prompt_cache_key: true,
             enable_truncation_escalation: true,
+            enable_speculative_cascade: true,
             max_output_tokens_cap: DEFAULT_MAX_OUTPUT_TOKENS_CAP,
         }
     }
@@ -117,12 +123,23 @@ impl std::fmt::Debug for UpstreamOpenAiConfig {
             .field("endpoint_url", &self.endpoint_url)
             .field("has_api_key", &self.api_key.is_some())
             .field("default_model", &self.default_model)
+            .field("fast_model", &self.fast_model)
             .field("allow_loopback", &self.allow_loopback)
             .field("inject_zdr_provider_prefs", &self.inject_zdr_provider_prefs)
+            .field("inject_prompt_cache_key", &self.inject_prompt_cache_key)
             .field("enable_truncation_escalation", &self.enable_truncation_escalation)
+            .field("enable_speculative_cascade", &self.enable_speculative_cascade)
             .field("max_output_tokens_cap", &self.max_output_tokens_cap)
             .finish()
     }
+}
+
+/// Per-request routing/metering context (strictly content-free).
+#[derive(Clone, Default)]
+pub struct ProxyRequestMeta {
+    pub tenant_id: String,
+    pub auto_routing: bool,
+    pub usage_ledger: Option<Arc<ZdrMeterLedger>>,
 }
 
 /// Content-free per-tenant metering counters (zero prompts, zero completions, zero tool output).
@@ -132,6 +149,7 @@ pub struct ZdrMeterSummary {
     pub zero_token_hits: u64,
     pub truncation_escalations: u64,
     pub prompt_tokens: u64,
+    pub cached_prompt_tokens: u64,
     pub completion_tokens: u64,
     pub estimated_tokens_saved: u64,
 }
@@ -147,12 +165,14 @@ impl ZdrMeterLedger {
         Self::default()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record(
         &self,
         tenant_id: &str,
         zero_token_hit: bool,
         truncation_escalated: bool,
         prompt_tokens: u64,
+        cached_prompt_tokens: u64,
         completion_tokens: u64,
         tokens_saved: u64,
     ) {
@@ -166,8 +186,24 @@ impl ZdrMeterLedger {
             entry.truncation_escalations = entry.truncation_escalations.saturating_add(1);
         }
         entry.prompt_tokens = entry.prompt_tokens.saturating_add(prompt_tokens);
+        entry.cached_prompt_tokens = entry.cached_prompt_tokens.saturating_add(cached_prompt_tokens);
         entry.completion_tokens = entry.completion_tokens.saturating_add(completion_tokens);
         entry.estimated_tokens_saved = entry.estimated_tokens_saved.saturating_add(tokens_saved);
+    }
+
+    /// Add measured token counts after an SSE stream finishes (never increments request count).
+    pub fn record_usage_delta(
+        &self,
+        tenant_id: &str,
+        prompt_tokens: u64,
+        cached_prompt_tokens: u64,
+        completion_tokens: u64,
+    ) {
+        let mut map = self.tenants.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(tenant_id.to_string()).or_default();
+        entry.prompt_tokens = entry.prompt_tokens.saturating_add(prompt_tokens);
+        entry.cached_prompt_tokens = entry.cached_prompt_tokens.saturating_add(cached_prompt_tokens);
+        entry.completion_tokens = entry.completion_tokens.saturating_add(completion_tokens);
     }
 
     pub fn summarize(&self, tenant_id: &str) -> ZdrMeterSummary {
@@ -207,55 +243,689 @@ pub struct ProxyResponse {
     pub content_type: String,
     pub body: ProxyBody,
     pub route: String,
+    pub selected_model: String,
     pub zero_token_hit: bool,
     pub truncation_escalated: bool,
     pub prompt_tokens: u64,
+    pub cached_prompt_tokens: u64,
     pub completion_tokens: u64,
     pub tokens_saved: u64,
 }
 
-/// KV-cache-safe compaction of OpenAI `messages`:
-/// - Leaves `system` and `developer` messages untouched verbatim.
-/// - Compacts `tool` messages by stripping build noise, diffing repeated diagnostics against the
-///   prior tool message, and applying `ElisionConfig::local_compact()`.
-/// - Returns total characters saved across all messages.
+const DUP_TOOL_MIN_CHARS: usize = 256;
+const RECENT_TOOL_WINDOW: usize = 6;
+const SSE_USAGE_TAIL_CAP: usize = 16 * 1024;
+
+/// Strip ANSI CSI escape sequences (`ESC [ ... <final-byte>`) without external crates.
+fn strip_ansi_csi(s: &str) -> String {
+    if !s.contains('\x1b') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            i += 2;
+            while i < bytes.len() {
+                let b = bytes[i];
+                i += 1;
+                if (0x40..=0x7e).contains(&b) {
+                    break;
+                }
+            }
+            continue;
+        }
+        let rest = &s[i..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+const NEAR_DUP_MIN_LINES: usize = 12;
+const NEAR_DUP_WINDOW: usize = 12;
+
+fn try_near_duplicate_line_delta(
+    stripped: &str,
+    prior_large_tools: &[(usize, Vec<String>)],
+) -> Option<String> {
+    let curr_lines: Vec<&str> = stripped.lines().collect();
+    if curr_lines.len() < NEAR_DUP_MIN_LINES || prior_large_tools.is_empty() {
+        return None;
+    }
+
+    let mut curr_counts: HashMap<&str, usize> = HashMap::new();
+    for &line in &curr_lines {
+        *curr_counts.entry(line).or_insert(0) += 1;
+    }
+
+    let mut best: Option<(usize, &[String], usize)> = None;
+    for (first_idx, prev_lines) in prior_large_tools.iter().rev() {
+        if prev_lines.len() < NEAR_DUP_MIN_LINES {
+            continue;
+        }
+        let mut remaining = curr_counts.clone();
+        let mut common = 0usize;
+        for pl in prev_lines {
+            if let Some(cnt) = remaining.get_mut(pl.as_str())
+                && *cnt > 0
+            {
+                *cnt -= 1;
+                common += 1;
+            }
+        }
+        let denom = prev_lines.len().max(curr_lines.len());
+        if common * 100 >= denom * 70
+            && best.is_none_or(|(_, _, bc)| common > bc)
+        {
+            best = Some((*first_idx, prev_lines.as_slice(), common));
+        }
+    }
+
+    let (first_idx, prev_lines, _) = best?;
+
+    // Compute compact changed hunks (matching common prefix/suffix + 1-line context).
+    let mut prefix = 0usize;
+    while prefix < prev_lines.len()
+        && prefix < curr_lines.len()
+        && prev_lines[prefix] == curr_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut prev_end = prev_lines.len();
+    let mut curr_end = curr_lines.len();
+    while prev_end > prefix
+        && curr_end > prefix
+        && prev_lines[prev_end - 1] == curr_lines[curr_end - 1]
+    {
+        prev_end -= 1;
+        curr_end -= 1;
+    }
+
+    let unchanged = prefix + (curr_lines.len() - curr_end);
+    let mut hunks = String::new();
+    if prefix == prev_end && prefix == curr_end {
+        hunks.push_str("(no line changes)");
+    } else {
+        let ctx_start = prefix.saturating_sub(1);
+        let ctx_end = (curr_end + 1).min(curr_lines.len());
+        hunks.push_str(&format!(
+            "@@ -{},{} +{},{} @@\n",
+            prefix + 1,
+            prev_end - prefix,
+            prefix + 1,
+            curr_end - prefix
+        ));
+        if ctx_start < prefix {
+            hunks.push_str(&format!(" {}\n", curr_lines[ctx_start]));
+        }
+        for pl in &prev_lines[prefix..prev_end] {
+            hunks.push_str(&format!("-{pl}\n"));
+        }
+        for cl in &curr_lines[prefix..curr_end] {
+            hunks.push_str(&format!("+{cl}\n"));
+        }
+        if curr_end < ctx_end {
+            hunks.push_str(&format!(" {}\n", curr_lines[curr_end]));
+        }
+    }
+
+    let delta = format!(
+        "[delta vs earlier tool result #{first_idx}: {unchanged} lines unchanged; changed hunks:\n{}]",
+        hunks.trim_end()
+    );
+    if delta.len() * 100 < stripped.len() * 60 {
+        Some(delta)
+    } else {
+        None
+    }
+}
+
+fn compact_tool_text(
+    raw: &str,
+    msg_idx: usize,
+    cfg: &ElisionConfig,
+    seen_hashes: &mut HashMap<[u8; 32], (usize, usize)>,
+    recent_tools: &mut Vec<String>,
+    prior_large_tools: &mut Vec<(usize, Vec<String>)>,
+) -> (Option<String>, usize) {
+    let before = raw.len();
+    let no_ansi = strip_ansi_csi(raw);
+    let (stripped, _) = strip_build_progress_noise(&no_ansi);
+    let hash = *blake3::hash(stripped.as_bytes()).as_bytes();
+
+    if before >= DUP_TOOL_MIN_CHARS
+        && let Some(&(first_idx, _)) = seen_hashes.get(&hash)
+    {
+        let stub = format!(
+            "[unchanged: identical to earlier tool result #{first_idx} ({before} chars) — refer to prior output above]"
+        );
+        return if stub.len() < before {
+            let saved = before - stub.len();
+            (Some(stub), saved)
+        } else {
+            (None, 0)
+        };
+    }
+
+    if before >= DUP_TOOL_MIN_CHARS {
+        seen_hashes.insert(hash, (msg_idx, before));
+    }
+
+    // Check near-duplicate file-read delta before general retry diffing/elision.
+    let near_dup = try_near_duplicate_line_delta(&stripped, prior_large_tools);
+
+    let mut best_diff: Option<String> = None;
+    if near_dup.is_none() {
+        for prev in recent_tools.iter().rev() {
+            if let Some(d) = diff_diagnostic_retry(prev, &stripped)
+                && !d.is_empty()
+                && d.len() < stripped.len()
+                && best_diff.as_ref().is_none_or(|b| d.len() < b.len())
+            {
+                best_diff = Some(d);
+            }
+        }
+    }
+
+    let final_candidate = if let Some(nd) = near_dup {
+        nd
+    } else {
+        let candidate = best_diff.unwrap_or_else(|| stripped.clone());
+        elide_tool_output(&candidate, None, cfg).content
+    };
+
+    if !stripped.is_empty() {
+        let lines: Vec<String> = stripped.lines().map(str::to_string).collect();
+        if lines.len() >= NEAR_DUP_MIN_LINES {
+            if prior_large_tools.len() >= NEAR_DUP_WINDOW {
+                prior_large_tools.remove(0);
+            }
+            prior_large_tools.push((msg_idx, lines));
+        }
+        if recent_tools.len() >= RECENT_TOOL_WINDOW {
+            recent_tools.remove(0);
+        }
+        recent_tools.push(stripped);
+    }
+
+    if final_candidate.len() < before {
+        let saved = before - final_candidate.len();
+        (Some(final_candidate), saved)
+    } else {
+        (None, 0)
+    }
+}
+
+fn compact_content_value(
+    content_val: &mut Value,
+    msg_idx: usize,
+    cfg: &ElisionConfig,
+    seen_hashes: &mut HashMap<[u8; 32], (usize, usize)>,
+    recent_tools: &mut Vec<String>,
+    prior_large_tools: &mut Vec<(usize, Vec<String>)>,
+) -> usize {
+    let mut saved = 0usize;
+    match content_val {
+        Value::String(raw) => {
+            if let (Some(replacement), delta) = compact_tool_text(
+                raw,
+                msg_idx,
+                cfg,
+                seen_hashes,
+                recent_tools,
+                prior_large_tools,
+            ) {
+                *raw = replacement;
+                saved = saved.saturating_add(delta);
+            }
+        }
+        Value::Array(blocks) => {
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(text_val) = block.get("text").and_then(Value::as_str).map(str::to_string)
+                    && let (Some(replacement), delta) = compact_tool_text(
+                        &text_val,
+                        msg_idx,
+                        cfg,
+                        seen_hashes,
+                        recent_tools,
+                        prior_large_tools,
+                    )
+                {
+                    block["text"] = Value::String(replacement);
+                    saved = saved.saturating_add(delta);
+                }
+            }
+        }
+        _ => {}
+    }
+    saved
+}
+
+/// Forward-only KV-cache-safe compaction of OpenAI `messages`:
+/// - Every message `i` is transformed using ONLY messages `0..i`, guaranteeing byte-for-byte
+///   prefix invariance when turn `t+1` appends new messages.
+/// - Leaves `system`, `developer`, and plain `user` messages untouched verbatim.
+/// - Supports `role: "tool"` (string or text-block array) and `role: "user"` blocks with
+///   `type: "tool_result"`.
+/// - Applies ANSI stripping, build-progress noise stripping, cross-turn duplicate stubbing,
+///   near-duplicate file-read delta diffing (>= 70% overlap), interleaved retry diffing,
+///   and `ElisionConfig::local_compact()`.
 pub fn compact_openai_messages(messages: &mut [Value]) -> usize {
     let cfg = ElisionConfig::local_compact();
-    let mut prev_tool: Option<String> = None;
+    let mut seen_hashes: HashMap<[u8; 32], (usize, usize)> = HashMap::new();
+    let mut recent_tools: Vec<String> = Vec::with_capacity(RECENT_TOOL_WINDOW);
+    let mut prior_large_tools: Vec<(usize, Vec<String>)> = Vec::with_capacity(NEAR_DUP_WINDOW);
     let mut chars_saved = 0usize;
 
-    for msg in messages {
-        let role = msg
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if role == "system" || role == "developer" {
-            continue;
-        }
-        if role != "tool" {
-            continue;
-        }
-        let Some(content_val) = msg.get_mut("content") else {
-            continue;
-        };
-        let Some(raw) = content_val.as_str().map(str::to_string) else {
-            continue;
-        };
-        let before = raw.len();
-        let (stripped, _) = strip_build_progress_noise(&raw);
-        let diffed = prev_tool
-            .as_deref()
-            .and_then(|prev| diff_diagnostic_retry(prev, &stripped))
-            .unwrap_or_else(|| stripped.clone());
-        let elided = elide_tool_output(&diffed, None, &cfg);
-        prev_tool = Some(stripped);
-        if elided.content.len() < before {
-            chars_saved = chars_saved.saturating_add(before - elided.content.len());
-            *content_val = Value::String(elided.content);
+    for (msg_idx, msg) in messages.iter_mut().enumerate() {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        match role {
+            "tool" => {
+                if let Some(content_val) = msg.get_mut("content") {
+                    chars_saved = chars_saved.saturating_add(compact_content_value(
+                        content_val,
+                        msg_idx,
+                        &cfg,
+                        &mut seen_hashes,
+                        &mut recent_tools,
+                        &mut prior_large_tools,
+                    ));
+                }
+            }
+            "user" => {
+                if let Some(Value::Array(blocks)) = msg.get_mut("content") {
+                    for block in blocks {
+                        if block.get("type").and_then(Value::as_str) == Some("tool_result")
+                            && let Some(nested) = block.get_mut("content")
+                        {
+                            chars_saved = chars_saved.saturating_add(compact_content_value(
+                                nested,
+                                msg_idx,
+                                &cfg,
+                                &mut seen_hashes,
+                                &mut recent_tools,
+                                &mut prior_large_tools,
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
     chars_saved
+}
+
+fn compact_schema_value(v: &mut Value) -> usize {
+    let mut saved = 0usize;
+    match v {
+        Value::Object(map) => {
+            if let Some(Value::String(desc)) = map.get_mut("description") {
+                let norm = normalize_description_whitespace(desc);
+                if norm.is_empty() {
+                    saved = saved.saturating_add(desc.len() + 18);
+                    map.remove("description");
+                } else if norm.len() < desc.len() {
+                    saved = saved.saturating_add(desc.len() - norm.len());
+                    *desc = norm;
+                }
+            }
+            if map.get("additionalProperties") == Some(&Value::Bool(false)) {
+                map.remove("additionalProperties");
+                saved = saved.saturating_add(28);
+            }
+            if map.get("default") == Some(&Value::Null) {
+                map.remove("default");
+                saved = saved.saturating_add(16);
+            }
+            for val in map.values_mut() {
+                saved = saved.saturating_add(compact_schema_value(val));
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                saved = saved.saturating_add(compact_schema_value(item));
+            }
+        }
+        _ => {}
+    }
+    saved
+}
+
+fn normalize_description_whitespace(s: &str) -> String {
+    let trimmed = s.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut consecutive_empty = 0usize;
+    for (idx, line) in trimmed.lines().enumerate() {
+        let clean = line.trim_end();
+        if clean.is_empty() {
+            consecutive_empty += 1;
+            if consecutive_empty >= 2 {
+                continue;
+            }
+        } else {
+            consecutive_empty = 0;
+        }
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(clean);
+    }
+    out
+}
+
+/// Pure deterministic lossless whitespace + MCP schema normalization on tool definitions.
+/// Never alters tool names, parameter names, types, enums, or required fields.
+pub fn compact_tool_definitions(req_json: &mut Value) -> usize {
+    let Some(tools) = req_json.get_mut("tools").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let mut saved = 0usize;
+    for tool in tools {
+        saved = saved.saturating_add(compact_schema_value(tool));
+    }
+    saved
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+/// Compute a content-free, tenant-isolated `prompt_cache_key` (44 chars, <= OpenAI 64-char limit).
+pub fn compute_prompt_cache_key(tenant_id: &str, req_json: &Value) -> String {
+    let mut t_hasher = blake3::Hasher::new();
+    t_hasher.update(b"agd-tenant-v1:");
+    t_hasher.update(tenant_id.as_bytes());
+    let t_hex = to_hex(&t_hasher.finalize().as_bytes()[..8]);
+
+    let mut p_hasher = blake3::Hasher::new();
+    p_hasher.update(b"agd-prefix-v1:");
+    p_hasher.update(tenant_id.as_bytes());
+    p_hasher.update(b"\0");
+    if let Some(model) = req_json.get("model").and_then(Value::as_str) {
+        p_hasher.update(model.as_bytes());
+    }
+    p_hasher.update(b"\0");
+    if let Some(tools) = req_json.get("tools")
+        && let Ok(bytes) = serde_json::to_vec(tools)
+    {
+        p_hasher.update(&bytes);
+    }
+    p_hasher.update(b"\0");
+    if let Some(msgs) = req_json.get("messages").and_then(Value::as_array) {
+        let mut saw_first_user = false;
+        for m in msgs {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+            if role == "system" || role == "developer" {
+                if let Ok(bytes) = serde_json::to_vec(m) {
+                    p_hasher.update(&bytes);
+                    p_hasher.update(b"\0");
+                }
+            } else if role == "user" && !saw_first_user {
+                saw_first_user = true;
+                if let Ok(bytes) = serde_json::to_vec(m) {
+                    p_hasher.update(&bytes);
+                    p_hasher.update(b"\0");
+                }
+            }
+        }
+    }
+    let p_hex = to_hex(&p_hasher.finalize().as_bytes()[..12]);
+    format!("agd-{t_hex}-{p_hex}")
+}
+
+fn value_text_len(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.len(),
+        Value::Array(arr) => arr.iter().map(value_text_len).sum(),
+        Value::Object(obj) => obj
+            .get("text")
+            .and_then(Value::as_str)
+            .map_or(0, str::len)
+            + obj.get("content").map_or(0, value_text_len),
+        _ => 0,
+    }
+}
+
+fn collect_latest_text(v: &Value, out: &mut String) {
+    match v {
+        Value::String(s) => {
+            out.push_str(s);
+            out.push('\n');
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_latest_text(item, out);
+            }
+        }
+        Value::Object(obj) => {
+            if let Some(s) = obj.get("text").and_then(Value::as_str) {
+                out.push_str(s);
+                out.push('\n');
+            }
+            if let Some(c) = obj.get("content") {
+                collect_latest_text(c, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Explicit transparent auto-tiering. Never downgrades a user-pinned model name.
+/// Only routes when `cfg.fast_model` is configured AND (`model` is `"auto"` / `"g0verm3nt/auto"`
+/// OR `explicit_auto_header` is true).
+pub fn select_model_tier(
+    req_json: &Value,
+    cfg: &UpstreamOpenAiConfig,
+    explicit_auto_header: bool,
+) -> (String, &'static str) {
+    let req_model = req_json
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let is_auto_model = matches!(req_model, Some("auto" | "g0verm3nt/auto"));
+    let allow_auto = is_auto_model || explicit_auto_header;
+
+    let Some(fast_model) = cfg.fast_model.as_deref().filter(|s| !s.is_empty()) else {
+        let model = if is_auto_model {
+            cfg.default_model.clone()
+        } else {
+            req_model
+                .map(str::to_string)
+                .unwrap_or_else(|| cfg.default_model.clone())
+        };
+        return (model, "standard");
+    };
+
+    if !allow_auto {
+        let model = req_model
+            .map(str::to_string)
+            .unwrap_or_else(|| cfg.default_model.clone());
+        return (model, "standard");
+    }
+
+    let Some(msgs) = req_json.get("messages").and_then(Value::as_array) else {
+        return (fast_model.to_string(), "fast");
+    };
+    if msgs.len() >= 10 {
+        return (cfg.default_model.clone(), "standard");
+    }
+
+    let total_chars: usize = msgs
+        .iter()
+        .filter_map(|m| m.get("content"))
+        .map(value_text_len)
+        .sum();
+    if total_chars > 24_000 {
+        return (cfg.default_model.clone(), "standard");
+    }
+
+    let mut latest_user = String::new();
+    if let Some(u) = msgs
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .and_then(|m| m.get("content"))
+    {
+        collect_latest_text(u, &mut latest_user);
+    }
+
+    let mut latest_tool = String::new();
+    if let Some(t) = msgs
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+        .and_then(|m| m.get("content"))
+    {
+        collect_latest_text(t, &mut latest_tool);
+    }
+
+    const ERROR_MARKERS: &[&str] = &[
+        "error[",
+        "Traceback",
+        "FAILED",
+        "panic",
+        "TypeError",
+        "SyntaxError",
+        "assert",
+    ];
+    if ERROR_MARKERS
+        .iter()
+        .any(|pat| latest_user.contains(pat) || latest_tool.contains(pat))
+    {
+        return (cfg.default_model.clone(), "standard");
+    }
+
+    let user_lower = latest_user.to_ascii_lowercase();
+    const DEEP_CUES: &[&str] = &[
+        "architect",
+        "refactor",
+        "migrate",
+        "security",
+        "audit",
+        "proof",
+        "design",
+        "debug",
+    ];
+    if DEEP_CUES.iter().any(|cue| user_lower.contains(cue)) {
+        return (cfg.default_model.clone(), "standard");
+    }
+
+    (fast_model.to_string(), "fast")
+}
+
+/// Extract `(prompt_tokens, cached_prompt_tokens, completion_tokens)` from an OpenAI or llama.cpp
+/// JSON response or SSE chunk.
+fn extract_usage_counts(v: &Value) -> (u64, u64, u64) {
+    let pt = v
+        .pointer("/usage/prompt_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cached = v
+        .pointer("/usage/prompt_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| v.pointer("/timings/cache_n").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let ct = v
+        .pointer("/usage/completion_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    (pt, cached, ct)
+}
+
+struct SseUsageScanner {
+    tail: Zeroizing<Vec<u8>>,
+    prompt_tokens: u64,
+    cached_prompt_tokens: u64,
+    completion_tokens: u64,
+    tenant_id: String,
+    ledger: Option<Arc<ZdrMeterLedger>>,
+}
+
+impl SseUsageScanner {
+    fn new(tenant_id: String, ledger: Option<Arc<ZdrMeterLedger>>) -> Self {
+        Self {
+            tail: Zeroizing::new(Vec::new()),
+            prompt_tokens: 0,
+            cached_prompt_tokens: 0,
+            completion_tokens: 0,
+            tenant_id,
+            ledger,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        if self.ledger.is_none() || bytes.is_empty() {
+            return;
+        }
+        if self.tail.len().saturating_add(bytes.len()) > SSE_USAGE_TAIL_CAP {
+            self.tail.clear();
+            if bytes.len() > SSE_USAGE_TAIL_CAP {
+                return;
+            }
+        }
+        self.tail.extend_from_slice(bytes);
+        while let Some(pos) = self.tail.iter().position(|&b| b == b'\n') {
+            {
+                let line = &self.tail[..pos];
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                if let Some(rest) = line.strip_prefix(b"data:") {
+                    let payload = rest.trim_ascii();
+                    if payload != b"[DONE]"
+                        && (payload.windows(7).any(|w| w == b"\"usage\"")
+                            || payload.windows(9).any(|w| w == b"\"timings\""))
+                        && let Ok(v) = serde_json::from_slice::<Value>(payload)
+                    {
+                        let (pt, cached, ct) = extract_usage_counts(&v);
+                        if pt > 0 {
+                            self.prompt_tokens = pt;
+                        }
+                        if cached > 0 {
+                            self.cached_prompt_tokens = cached;
+                        }
+                        if ct > 0 {
+                            self.completion_tokens = ct;
+                        }
+                    }
+                }
+            }
+            self.tail.drain(..=pos);
+        }
+    }
+
+    fn flush(mut self) {
+        if self.ledger.is_none() {
+            return;
+        }
+        if !self.tail.is_empty() {
+            self.feed(b"\n");
+        }
+        if let Some(ledger) = self.ledger
+            && (self.prompt_tokens > 0
+                || self.cached_prompt_tokens > 0
+                || self.completion_tokens > 0)
+        {
+            ledger.record_usage_delta(
+                &self.tenant_id,
+                self.prompt_tokens,
+                self.cached_prompt_tokens,
+                self.completion_tokens,
+            );
+        }
+    }
 }
 
 /// Attempt Turn-0 deterministic Aessence synthesis for non-tool OpenAI chat requests containing
@@ -276,6 +946,9 @@ pub fn try_zero_token_chat_intercept(req_json: &Value) -> Option<(String, &'stat
         .and_then(Value::as_str)?;
 
     if !last_user.contains("assert_eq!") && !last_user.contains("assert!(") {
+        if let Some(poly) = aessence::code_epistemology::synthesize_polyglot_turn0(last_user) {
+            return Some((poly.code, poly.family));
+        }
         return None;
     }
     let normalized = last_user
@@ -392,19 +1065,39 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-pub fn build_models_list_json(default_model: &str) -> Value {
+pub fn build_models_list_json(default_model: &str, fast_model: Option<&str>) -> Value {
+    let created = now_unix_secs();
+    let mut data = vec![json!({
+        "id": default_model,
+        "object": "model",
+        "created": created,
+        "owned_by": "g0verm3nt",
+        "zdr": true,
+        "training": false
+    })];
+    if default_model != "auto" {
+        data.push(json!({
+            "id": "auto",
+            "object": "model",
+            "created": created,
+            "owned_by": "g0verm3nt",
+            "zdr": true,
+            "training": false
+        }));
+    }
+    if let Some(fast) = fast_model.filter(|s| !s.is_empty() && *s != default_model && *s != "auto") {
+        data.push(json!({
+            "id": fast,
+            "object": "model",
+            "created": created,
+            "owned_by": "g0verm3nt",
+            "zdr": true,
+            "training": false
+        }));
+    }
     json!({
         "object": "list",
-        "data": [
-            {
-                "id": default_model,
-                "object": "model",
-                "created": now_unix_secs(),
-                "owned_by": "g0verm3nt",
-                "zdr": true,
-                "training": false
-            }
-        ]
+        "data": data
     })
 }
 
@@ -978,6 +1671,7 @@ async fn post_upstream_sse_stream(
     endpoint_url: &str,
     api_key: Option<&Zeroizing<String>>,
     payload: &Value,
+    mut usage_scanner: SseUsageScanner,
 ) -> Result<(u16, String, tokio::sync::mpsc::Receiver<Zeroizing<Vec<u8>>>), ProxyError> {
     let (is_https, host, port, path) = parse_upstream_url(endpoint_url)?;
     let req_bytes = build_upstream_http_request(is_https, &host, port, &path, api_key, payload)?;
@@ -1011,17 +1705,24 @@ async fn post_upstream_sse_stream(
             if !leftover.is_empty() {
                 match framing.process(&leftover) {
                     Ok((out, done)) => {
+                        usage_scanner.feed(&out);
                         if !out.is_empty() && chunk_tx.blocking_send(out).is_err() {
+                            usage_scanner.flush();
                             return;
                         }
                         if done {
+                            usage_scanner.flush();
                             return;
                         }
                     }
-                    Err(_) => return,
+                    Err(_) => {
+                        usage_scanner.flush();
+                        return;
+                    }
                 }
             }
             if framing.is_finished_before_read() {
+                usage_scanner.flush();
                 return;
             }
             let mut buf = Zeroizing::new([0u8; 8192]);
@@ -1032,6 +1733,7 @@ async fn post_upstream_sse_stream(
                 };
                 match framing.process(&buf[..n]) {
                     Ok((out, done)) => {
+                        usage_scanner.feed(&out);
                         if !out.is_empty() && chunk_tx.blocking_send(out).is_err() {
                             break;
                         }
@@ -1042,6 +1744,7 @@ async fn post_upstream_sse_stream(
                     Err(_) => break,
                 }
             }
+            usage_scanner.flush();
         });
 
         let (status, content_type) = tokio::time::timeout(
@@ -1084,17 +1787,24 @@ async fn post_upstream_sse_stream(
         if !leftover.is_empty() {
             match framing.process(&leftover) {
                 Ok((out, done)) => {
+                    usage_scanner.feed(&out);
                     if !out.is_empty() && chunk_tx.send(out).await.is_err() {
+                        usage_scanner.flush();
                         return;
                     }
                     if done {
+                        usage_scanner.flush();
                         return;
                     }
                 }
-                Err(_) => return,
+                Err(_) => {
+                    usage_scanner.flush();
+                    return;
+                }
             }
         }
         if framing.is_finished_before_read() {
+            usage_scanner.flush();
             return;
         }
         let mut buf = Zeroizing::new([0u8; 8192]);
@@ -1110,6 +1820,7 @@ async fn post_upstream_sse_stream(
             };
             match framing.process(&buf[..n]) {
                 Ok((out, done)) => {
+                    usage_scanner.feed(&out);
                     if !out.is_empty() && chunk_tx.send(out).await.is_err() {
                         break;
                     }
@@ -1120,6 +1831,7 @@ async fn post_upstream_sse_stream(
                 Err(_) => break,
             }
         }
+        usage_scanner.flush();
     });
 
     Ok((status, content_type, chunk_rx))
@@ -1130,6 +1842,7 @@ pub async fn handle_chat_completion(
     req_body: &[u8],
     cfg: &UpstreamOpenAiConfig,
     privacy: PrivacyPolicy,
+    meta: ProxyRequestMeta,
 ) -> Result<ProxyResponse, ProxyError> {
     let mut req_json: Value =
         serde_json::from_slice(req_body).map_err(|_| ProxyError::InvalidResponse)?;
@@ -1137,56 +1850,59 @@ pub async fn handle_chat_completion(
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let model = req_json
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&cfg.default_model)
-        .to_string();
 
-    // 1. KV-cache-safe tool output compaction (preserves system/developer messages verbatim).
-    let chars_saved = req_json
+    // 1. Prefix-stable KV-cache-safe tool output compaction + lossless tool schema whitespace normalization.
+    let msg_chars_saved = req_json
         .get_mut("messages")
         .and_then(Value::as_array_mut)
         .map(|msgs| compact_openai_messages(msgs))
         .unwrap_or(0);
-    let tokens_saved = (chars_saved / 4) as u64;
+    let tool_chars_saved = compact_tool_definitions(&mut req_json);
+    let tokens_saved = ((msg_chars_saved.saturating_add(tool_chars_saved)) / 4) as u64;
 
-    // 2. Turn-0 deterministic Aessence 0-token synthesis intercept (non-tool requests only).
+    // 2. Explicit transparent auto-tiering (never downgrades a user-pinned model name).
+    let (selected_model, tier_route) = select_model_tier(&req_json, cfg, meta.auto_routing);
+    req_json["model"] = Value::String(selected_model.clone());
+
+    // 3. Turn-0 deterministic Aessence 0-token synthesis intercept (non-tool requests only).
     if let Some((code, _family)) = try_zero_token_chat_intercept(&req_json) {
         let id = format!("chatcmpl-aess-{}", now_unix_secs());
         let route = "fast".to_string();
         let est_saved = tokens_saved.saturating_add((code.len() / 4).max(1) as u64);
         if stream {
-            let sse = build_openai_sse_body(&id, &model, &code, "stop");
+            let sse = build_openai_sse_body(&id, &selected_model, &code, "stop");
             return Ok(ProxyResponse {
                 status: 200,
                 content_type: "text/event-stream".to_string(),
                 body: ProxyBody::Buffered(sse),
                 route,
+                selected_model,
                 zero_token_hit: true,
                 truncation_escalated: false,
                 prompt_tokens: 0,
+                cached_prompt_tokens: 0,
                 completion_tokens: 0,
                 tokens_saved: est_saved,
             });
         }
-        let payload = build_openai_completion_json(&id, &model, &code, 0, 0, "stop");
+        let payload = build_openai_completion_json(&id, &selected_model, &code, 0, 0, "stop");
         let body = Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| ProxyError::InvalidResponse)?);
         return Ok(ProxyResponse {
             status: 200,
             content_type: "application/json".to_string(),
             body: ProxyBody::Buffered(body),
             route,
+            selected_model,
             zero_token_hit: true,
             truncation_escalated: false,
             prompt_tokens: 0,
+            cached_prompt_tokens: 0,
             completion_tokens: 0,
             tokens_saved: est_saved,
         });
     }
 
-    // 3. Validate upstream URL against T4 SSRF egress guard.
+    // 4. Validate upstream URL against T4 SSRF egress guard.
     let endpoint_url = cfg
         .endpoint_url
         .as_deref()
@@ -1194,7 +1910,15 @@ pub async fn handle_chat_completion(
     crate::egress::validate_egress_url(endpoint_url, cfg.allow_loopback)
         .map_err(|e| ProxyError::EgressBlocked(e.to_string()))?;
 
-    // 4. Inject ZDR / anti-data-collection provider preferences when strict privacy is active.
+    // 5. Inject content-free tenant-isolated `prompt_cache_key` when not supplied by caller.
+    if cfg.inject_prompt_cache_key && req_json.get("prompt_cache_key").is_none() {
+        let cache_key = compute_prompt_cache_key(&meta.tenant_id, &req_json);
+        if let Some(obj) = req_json.as_object_mut() {
+            obj.insert("prompt_cache_key".to_string(), Value::String(cache_key));
+        }
+    }
+
+    // 6. Inject ZDR / anti-data-collection provider preferences when strict privacy is active.
     if cfg.inject_zdr_provider_prefs && !privacy.allow_upstream_data_collection {
         let obj = req_json
             .as_object_mut()
@@ -1211,16 +1935,25 @@ pub async fn handle_chat_completion(
     }
 
     if stream {
+        if req_json.get("stream_options").is_none()
+            && let Some(obj) = req_json.as_object_mut()
+        {
+            obj.insert("stream_options".to_string(), json!({ "include_usage": true }));
+        }
+        let scanner = SseUsageScanner::new(meta.tenant_id, meta.usage_ledger);
         let (status, ct, rx) =
-            post_upstream_sse_stream(endpoint_url, cfg.api_key.as_ref(), &req_json).await?;
+            post_upstream_sse_stream(endpoint_url, cfg.api_key.as_ref(), &req_json, scanner)
+                .await?;
         return Ok(ProxyResponse {
             status,
             content_type: ct,
             body: ProxyBody::Stream(rx),
-            route: "standard".to_string(),
+            route: tier_route.to_string(),
+            selected_model,
             zero_token_hit: false,
             truncation_escalated: false,
             prompt_tokens: 0,
+            cached_prompt_tokens: 0,
             completion_tokens: 0,
             tokens_saved,
         });
@@ -1228,26 +1961,60 @@ pub async fn handle_chat_completion(
 
     let (mut status, mut ct, mut body) =
         post_upstream_json(endpoint_url, cfg.api_key.as_ref(), &req_json).await?;
-    let mut route = "standard".to_string();
+    let mut selected_model = selected_model;
+    let mut route = tier_route.to_string();
     let mut truncation_escalated = false;
-    let (mut pt, mut ct_tok) = (0u64, 0u64);
+    let (mut pt, mut cached_pt, mut ct_tok) = (0u64, 0u64, 0u64);
 
     if (200..300).contains(&status)
         && let Ok(parsed) = serde_json::from_slice::<Value>(&body)
     {
-        pt = parsed
-            .pointer("/usage/prompt_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        ct_tok = parsed
-            .pointer("/usage/completion_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let (p0, c0, o0) = extract_usage_counts(&parsed);
+        pt = p0;
+        cached_pt = c0;
+        ct_tok = o0;
         let finish_reason = parsed
             .pointer("/choices/0/finish_reason")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if finish_reason == "length" && cfg.enable_truncation_escalation {
+        let has_tool_calls = parsed
+            .pointer("/choices/0/message/tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let assistant_text = parsed
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let fast_syntax_failed = tier_route == "fast"
+            && cfg.enable_speculative_cascade
+            && selected_model != cfg.default_model
+            && !has_tool_calls
+            && (finish_reason == "length"
+                || !aessence::code_epistemology::verify_completion_syntax(assistant_text).ok);
+
+        if fast_syntax_failed {
+            req_json["model"] = Value::String(cfg.default_model.clone());
+            if cfg.inject_prompt_cache_key {
+                let escalated_key = compute_prompt_cache_key(&meta.tenant_id, &req_json);
+                if let Some(obj) = req_json.as_object_mut() {
+                    obj.insert("prompt_cache_key".to_string(), Value::String(escalated_key));
+                }
+            }
+            let (st2, ct2, body2) =
+                post_upstream_json(endpoint_url, cfg.api_key.as_ref(), &req_json).await?;
+            status = st2;
+            ct = ct2;
+            body = body2;
+            selected_model = cfg.default_model.clone();
+            route = "standard".to_string();
+            truncation_escalated = true;
+            if let Ok(p2) = serde_json::from_slice::<Value>(&body) {
+                let (p1, c1, o1) = extract_usage_counts(&p2);
+                pt = pt.saturating_add(p1);
+                cached_pt = cached_pt.saturating_add(c1);
+                ct_tok = ct_tok.saturating_add(o1);
+            }
+        } else if finish_reason == "length" && cfg.enable_truncation_escalation {
             let cur_max = req_json
                 .get("max_tokens")
                 .and_then(Value::as_u64)
@@ -1273,16 +2040,10 @@ pub async fn handle_chat_completion(
                 route = "standard".to_string();
                 truncation_escalated = true;
                 if let Ok(p2) = serde_json::from_slice::<Value>(&body) {
-                    pt = pt.saturating_add(
-                        p2.pointer("/usage/prompt_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                    );
-                    ct_tok = ct_tok.saturating_add(
-                        p2.pointer("/usage/completion_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                    );
+                    let (p1, c1, o1) = extract_usage_counts(&p2);
+                    pt = pt.saturating_add(p1);
+                    cached_pt = cached_pt.saturating_add(c1);
+                    ct_tok = ct_tok.saturating_add(o1);
                 }
             }
         }
@@ -1301,9 +2062,11 @@ pub async fn handle_chat_completion(
         content_type: resp_ct,
         body: ProxyBody::Buffered(body),
         route,
+        selected_model,
         zero_token_hit: false,
         truncation_escalated,
         prompt_tokens: pt,
+        cached_prompt_tokens: cached_pt,
         completion_tokens: ct_tok,
         tokens_saved,
     })
@@ -1417,8 +2180,13 @@ mod tests {
             allow_loopback: false,
             ..UpstreamOpenAiConfig::default()
         };
-        let err_meta =
-            handle_chat_completion(&req_bytes, &meta_cfg, PrivacyPolicy::strict_zdr()).await;
+        let err_meta = handle_chat_completion(
+            &req_bytes,
+            &meta_cfg,
+            PrivacyPolicy::strict_zdr(),
+            ProxyRequestMeta::default(),
+        )
+        .await;
         assert!(matches!(err_meta, Err(ProxyError::EgressBlocked(_))));
 
         let loopback_cfg = UpstreamOpenAiConfig {
@@ -1426,8 +2194,250 @@ mod tests {
             allow_loopback: false,
             ..UpstreamOpenAiConfig::default()
         };
-        let err_loopback =
-            handle_chat_completion(&req_bytes, &loopback_cfg, PrivacyPolicy::strict_zdr()).await;
+        let err_loopback = handle_chat_completion(
+            &req_bytes,
+            &loopback_cfg,
+            PrivacyPolicy::strict_zdr(),
+            ProxyRequestMeta::default(),
+        )
+        .await;
         assert!(matches!(err_loopback, Err(ProxyError::EgressBlocked(_))));
+    }
+
+    #[test]
+    fn compact_messages_preserves_kv_prefix_invariance_and_dedups_tools() {
+        let big_file = (0..60)
+            .map(|i| format!("pub fn line_{i}(x: i32) -> i32 {{ x + {i} }}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let turn1_orig = vec![
+            json!({ "role": "system", "content": "sys prompt verbatim" }),
+            json!({ "role": "user", "content": "inspect src/lib.rs" }),
+            json!({ "role": "tool", "content": format!("\x1b[32m{big_file}\x1b[0m") }),
+            json!({ "role": "user", "content": "thanks, now check again" }),
+        ];
+        let mut turn1 = turn1_orig.clone();
+        compact_openai_messages(&mut turn1);
+
+        let mut turn2 = turn1_orig;
+        turn2.push(json!({ "role": "tool", "content": big_file }));
+        turn2.push(json!({ "role": "assistant", "content": "unchanged" }));
+        let saved2 = compact_openai_messages(&mut turn2);
+
+        // Mathematical prefix invariance: messages 0..=3 MUST be identical byte-for-byte.
+        assert_eq!(turn1[0..=3], turn2[0..=3]);
+        assert!(saved2 > 1000, "expected dedup savings on repeated read, got {saved2}");
+        assert_eq!(turn2[0]["content"], "sys prompt verbatim");
+        assert!(
+            turn2[4]["content"]
+                .as_str()
+                .unwrap()
+                .contains("[unchanged: identical to earlier tool result #2")
+        );
+    }
+
+    #[test]
+    fn compact_messages_handles_interleaved_retry_diff_and_content_arrays() {
+        let base_err = (0..40)
+            .map(|i| format!("   Compiling dep-{i} v0.1.0"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\nerror[E0308]: mismatched types\n  --> src/lib.rs:10:5\n";
+        let retry_err = format!("{base_err}error[E0425]: cannot find value `foo`\n");
+        let mut msgs = vec![
+            json!({ "role": "tool", "content": [{ "type": "text", "text": base_err }] }),
+            json!({ "role": "user", "content": [{ "type": "text", "text": "keep plain user text" }] }),
+            json!({ "role": "user", "content": [{ "type": "tool_result", "content": retry_err }] }),
+        ];
+        let saved = compact_openai_messages(&mut msgs);
+        assert!(saved > 500, "expected savings, got {saved}");
+        assert_eq!(msgs[1]["content"][0]["text"], "keep plain user text");
+        let retry_out = msgs[2]["content"][0]["content"].as_str().unwrap();
+        assert!(retry_out.contains("error[E0425]"), "{retry_out}");
+        assert!(!retry_out.contains("Compiling dep-20"), "{retry_out}");
+    }
+
+    #[test]
+    fn compact_tool_definitions_normalizes_whitespace_losslessly() {
+        let mut req = json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "description": "  Run command.   \n\n\n\nSecond line.   \n",
+                    "parameters": { "type": "object", "required": ["cmd"], "properties": { "cmd": { "type": "string" } } }
+                }
+            }]
+        });
+        let saved = compact_tool_definitions(&mut req);
+        assert!(saved > 0);
+        assert_eq!(
+            req["tools"][0]["function"]["description"],
+            "Run command.\n\nSecond line."
+        );
+        assert_eq!(req["tools"][0]["function"]["name"], "bash");
+        assert_eq!(req["tools"][0]["function"]["parameters"]["required"], json!(["cmd"]));
+    }
+
+    #[test]
+    fn prompt_cache_key_is_stable_across_turns_and_tenant_isolated() {
+        let t1 = json!({
+            "model": "gpt-4.1-mini",
+            "tools": [{ "name": "bash" }],
+            "messages": [
+                { "role": "system", "content": "SECRET_PROMPT_XYZ" },
+                { "role": "user", "content": "first ask" }
+            ]
+        });
+        let t2 = json!({
+            "model": "gpt-4.1-mini",
+            "tools": [{ "name": "bash" }],
+            "messages": [
+                { "role": "system", "content": "SECRET_PROMPT_XYZ" },
+                { "role": "user", "content": "first ask" },
+                { "role": "assistant", "content": "reply" },
+                { "role": "user", "content": "follow-up" }
+            ]
+        });
+        let k1 = compute_prompt_cache_key("tenant-a", &t1);
+        let k2 = compute_prompt_cache_key("tenant-a", &t2);
+        let kb = compute_prompt_cache_key("tenant-b", &t1);
+        assert_eq!(k1, k2);
+        assert_ne!(k1, kb);
+        assert!(k1.len() <= 64);
+        assert!(!k1.contains("SECRET"));
+        assert!(!k1.contains("tenant-a"));
+    }
+
+    #[test]
+    fn auto_tiering_routes_explicit_auto_and_never_downgrades_pinned_model() {
+        let cfg = UpstreamOpenAiConfig {
+            default_model: "gpt-4.1".to_string(),
+            fast_model: Some("gpt-4.1-mini".to_string()),
+            ..UpstreamOpenAiConfig::default()
+        };
+        let simple = json!({
+            "model": "auto",
+            "messages": [{ "role": "user", "content": "Summarize this function briefly." }]
+        });
+        assert_eq!(
+            select_model_tier(&simple, &cfg, false),
+            ("gpt-4.1-mini".to_string(), "fast")
+        );
+
+        let err_turn = json!({
+            "model": "auto",
+            "messages": [
+                { "role": "user", "content": "Fix it" },
+                { "role": "tool", "content": "error[E0308]: mismatched types" }
+            ]
+        });
+        assert_eq!(
+            select_model_tier(&err_turn, &cfg, false),
+            ("gpt-4.1".to_string(), "standard")
+        );
+
+        let deep_turn = json!({
+            "model": "auto",
+            "messages": [{ "role": "user", "content": "Please refactor the auth module." }]
+        });
+        assert_eq!(
+            select_model_tier(&deep_turn, &cfg, false),
+            ("gpt-4.1".to_string(), "standard")
+        );
+
+        // User-pinned model is NEVER downgraded even with simple text.
+        let pinned = json!({
+            "model": "gpt-4.1",
+            "messages": [{ "role": "user", "content": "Hi" }]
+        });
+        assert_eq!(
+            select_model_tier(&pinned, &cfg, false),
+            ("gpt-4.1".to_string(), "standard")
+        );
+
+        // Explicit X-Agd-Routing: auto header enables routing.
+        assert_eq!(
+            select_model_tier(&pinned, &cfg, true),
+            ("gpt-4.1-mini".to_string(), "fast")
+        );
+    }
+
+    #[test]
+    fn near_duplicate_file_reread_emits_compact_delta_and_preserves_prefix() {
+        let mut lines: Vec<String> = (0..80)
+            .map(|i| format!("pub fn step_{i:02}(v: u64) -> u64 {{ v + {i} }}"))
+            .collect();
+        let v1 = lines.join("\n");
+        lines[35] = "pub fn step_35(v: u64) -> u64 { v.saturating_add(35) }".to_string();
+        let v2 = lines.join("\n");
+
+        let mut turn1 = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "tool", "content": v1.clone() }),
+        ];
+        compact_openai_messages(&mut turn1);
+
+        let mut turn2 = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "tool", "content": v1 }),
+            json!({ "role": "assistant", "content": "edited line 36" }),
+            json!({ "role": "tool", "content": v2 }),
+        ];
+        let saved = compact_openai_messages(&mut turn2);
+        assert_eq!(turn1[0..=1], turn2[0..=1], "KV prefix must remain invariant");
+        let delta_msg = turn2[3]["content"].as_str().unwrap();
+        assert!(delta_msg.contains("[delta vs earlier tool result #1:"), "{delta_msg}");
+        assert!(delta_msg.contains("saturating_add(35)"), "{delta_msg}");
+        assert!(saved > 2_500, "expected huge near-dup delta saving, got {saved}");
+    }
+
+    #[test]
+    fn polyglot_turn0_intercept_and_mcp_schema_minification_work() {
+        let py_req = json!({
+            "model": "auto",
+            "messages": [{
+                "role": "user",
+                "content": "assert gcd(12, 18) == 6\nassert gcd(7, 5) == 1\nassert gcd(0, 9) == 9\n"
+            }]
+        });
+        let (py_code, _) = try_zero_token_chat_intercept(&py_req).expect("py turn0");
+        assert!(py_code.contains("def gcd("), "{py_code}");
+
+        let ts_req = json!({
+            "model": "auto",
+            "messages": [{
+                "role": "user",
+                "content": "expect(gcd(12, 18)).toBe(6);\nexpect(gcd(7, 5)).toBe(1);\nexpect(gcd(0, 9)).toBe(9);\n"
+            }]
+        });
+        let (ts_code, _) = try_zero_token_chat_intercept(&ts_req).expect("ts turn0");
+        assert!(ts_code.contains("export function gcd("), "{ts_code}");
+
+        let mut mcp_req = json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "query_db",
+                    "description": "  Run SQL.   \n\n\n\nRead-only.  ",
+                    "parameters": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "sql": { "type": "string", "description": "" },
+                            "limit": { "type": "integer", "default": null }
+                        },
+                        "required": ["sql"]
+                    }
+                }
+            }]
+        });
+        let saved = compact_tool_definitions(&mut mcp_req);
+        assert!(saved > 30, "expected mcp compaction savings, got {saved}");
+        let params = &mcp_req["tools"][0]["function"]["parameters"];
+        assert!(params.get("additionalProperties").is_none());
+        assert!(params["properties"]["sql"].get("description").is_none());
+        assert!(params["properties"]["limit"].get("default").is_none());
+        assert_eq!(params["required"], json!(["sql"]));
     }
 }

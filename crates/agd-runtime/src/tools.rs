@@ -3391,7 +3391,7 @@ fn fs_read_def() -> ToolDef {
 fn fs_write_def() -> ToolDef {
     ToolDef {
         name: TOOL_FS_WRITE.into(),
-        description: "Write a UTF-8 file in the workspace; runs verify_cmd if given.".into(),
+        description: "Write UTF-8 file; optional verify_cmd.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -3408,7 +3408,7 @@ fn fs_write_def() -> ToolDef {
 fn fs_edit_hashline_def() -> ToolDef {
     ToolDef {
         name: TOOL_FS_EDIT_HASHLINE.into(),
-        description: "Edit file or files[] by line:hash anchors.".into(),
+        description: "Edit file or files[] by line:hash; pass verify_cmd to auto-verify.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -3435,7 +3435,7 @@ fn fs_edit_hashline_def() -> ToolDef {
 fn apply_patch_def() -> ToolDef {
     ToolDef {
         name: TOOL_APPLY_PATCH.into(),
-        description: "Apply unified diff patch cleanly; runs optional verify_cmd.".into(),
+        description: "Apply unified diff; optional verify_cmd.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -3467,7 +3467,7 @@ fn search_code_def() -> ToolDef {
 fn bash_def() -> ToolDef {
     ToolDef {
         name: TOOL_BASH.into(),
-        description: "Run a shell command in the workspace (or cwd). Confined commands can use opened folders; `needs` asks for network or unconfined access.".into(),
+        description: "Run shell command in workspace or cwd.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -3477,16 +3477,16 @@ fn bash_def() -> ToolDef {
                 "needs": {
                     "type": "string",
                     "enum": ["network", "unconfined"],
-                    "description": "network: confined, network on. unconfined: no sandbox; unneeded for a folder the user mentioned."
+                    "description": "network or unconfined."
                 },
                 "secrets": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Secret-index names, set as env vars, never shown."
+                    "description": "Env secret names."
                 },
                 "full": {
                     "type": "boolean",
-                    "description": "true: whole output, not a delta."
+                    "description": "No delta."
                 }
             },
             "required": ["command"]
@@ -3497,11 +3497,11 @@ fn bash_def() -> ToolDef {
 fn folder_open_def() -> ToolDef {
     ToolDef {
         name: TOOL_FOLDER_OPEN.into(),
-        description: "Open another folder to work in; commands and file tools then work there. The user is asked unless they named the path.".into(),
+        description: "Open another folder for file/shell tools.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Folder to open; `~` allowed." }
+                "path": { "type": "string", "description": "Folder path (`~` allowed)." }
             },
             "required": ["path"]
         }),
@@ -6913,9 +6913,9 @@ mod effector_tests {
         // It sits in the cached prefix: changing it is a deliberate act (update both numbers).
         assert_eq!(
             text,
-            r#"{"name":"bash","description":"Run a shell command in the workspace (or cwd). Confined commands can use opened folders; `needs` asks for network or unconfined access.","input_schema":{"properties":{"command":{"type":"string"},"cwd":{"type":"string"},"full":{"description":"true: whole output, not a delta.","type":"boolean"},"needs":{"description":"network: confined, network on. unconfined: no sandbox; unneeded for a folder the user mentioned.","enum":["network","unconfined"],"type":"string"},"secrets":{"description":"Secret-index names, set as env vars, never shown.","items":{"type":"string"},"type":"array"},"timeout_ms":{"default":30000,"type":"integer"}},"required":["command"],"type":"object"}}"#
+            r#"{"name":"bash","description":"Run shell command in workspace or cwd.","input_schema":{"properties":{"command":{"type":"string"},"cwd":{"type":"string"},"full":{"description":"No delta.","type":"boolean"},"needs":{"description":"network or unconfined.","enum":["network","unconfined"],"type":"string"},"secrets":{"description":"Env secret names.","items":{"type":"string"},"type":"array"},"timeout_ms":{"default":30000,"type":"integer"}},"required":["command"],"type":"object"}}"#
         );
-        assert!(text.len() < 740, "{} bytes", text.len());
+        assert!(text.len() < 480, "{} bytes", text.len());
     }
 
     #[tokio::test]

@@ -319,6 +319,107 @@ impl SharedPoolCurator {
             }
         }
     }
+
+    /// Seed curated read-only public library analytic scopes (`stdlib/*`) so every tenant can
+    /// query common API invariants with zero cross-tenant leakage.
+    pub fn seed_builtin_public_scopes(&mut self) -> Result<usize> {
+        let entries: &[(&str, &str, &[u8])] = &[
+            (
+                "stdlib/tokio",
+                "spawn_cancel_safety",
+                br#"{"rule":"tokio::select! branches must be cancel-safe; avoid reading partial buffers across awaits","version":1}"#,
+            ),
+            (
+                "stdlib/serde",
+                "rename_all_tag",
+                br#"{"rule":"use #[serde(tag=\"type\", rename_all=\"snake_case\")] for stable wire enums; default missing fields explicitly","version":1}"#,
+            ),
+            (
+                "stdlib/rustls",
+                "crypto_provider",
+                br#"{"rule":"install or pass ring default_provider() explicitly when using rustls 0.23 with default-features=false","version":1}"#,
+            ),
+            (
+                "stdlib/pytest",
+                "fixture_scope",
+                br#"{"rule":"prefer function-scoped tmp_path fixtures for isolated tests; avoid module-level mutable state","version":1}"#,
+            ),
+            (
+                "stdlib/typescript",
+                "no_unused_locals",
+                br#"{"rule":"under tsconfig noUnusedLocals=true, TS6133 requires removing unused bindings or referencing them (void x;) rather than prefixing with _","version":1}"#,
+            ),
+        ];
+        for (slug, key, value) in entries {
+            self.publish(slug, key, Prop::Json, value)?;
+        }
+        Ok(entries.len())
+    }
+}
+
+/// Content-addressed analytic fact bound to exact BLAKE3 hashes of its origin files.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AnalyticFact {
+    pub claim: String,
+    pub origins: Vec<(String, String)>,
+    pub recorded_at_ms: u64,
+}
+
+/// Result of checking an [`AnalyticFact`] against the current workspace on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnalyticValidity {
+    Analytic,
+    Stale { changed_paths: Vec<String> },
+}
+
+/// Capture an analytic fact bound to the exact BLAKE3 hashes of `rel_paths` under `workspace_root`.
+pub fn capture_analytic_fact(
+    workspace_root: &Path,
+    claim: impl Into<String>,
+    rel_paths: &[&str],
+    recorded_at_ms: u64,
+) -> Result<AnalyticFact> {
+    let mut origins = Vec::with_capacity(rel_paths.len());
+    for &rel in rel_paths {
+        let abs = workspace_root.join(rel);
+        let bytes = std::fs::read(&abs).map_err(|e| {
+            CoreError::Backend(format!(
+                "capture_analytic_fact read '{}': {e}",
+                abs.display()
+            ))
+        })?;
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+        origins.push((rel.to_string(), digest));
+    }
+    Ok(AnalyticFact {
+        claim: claim.into(),
+        origins,
+        recorded_at_ms,
+    })
+}
+
+/// Validate whether every origin file of `fact` still matches its recorded BLAKE3 digest.
+pub fn validate_analytic_fact(workspace_root: &Path, fact: &AnalyticFact) -> AnalyticValidity {
+    let mut changed = Vec::new();
+    for (rel, expected_hex) in &fact.origins {
+        let abs = workspace_root.join(rel);
+        match std::fs::read(&abs) {
+            Ok(bytes) => {
+                let got = blake3::hash(&bytes).to_hex().to_string();
+                if got != *expected_hex {
+                    changed.push(rel.clone());
+                }
+            }
+            Err(_) => changed.push(rel.clone()),
+        }
+    }
+    if changed.is_empty() {
+        AnalyticValidity::Analytic
+    } else {
+        AnalyticValidity::Stale {
+            changed_paths: changed,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -519,5 +620,49 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].0, b"shared/clamp");
         assert_eq!(seen[0].1, b"x.clamp(lo, hi)");
+    }
+
+    #[test]
+    fn analytic_fact_validates_unchanged_and_invalidates_on_edit() {
+        let ws = tempfile::tempdir().unwrap();
+        let file = ws.path().join("lib.rs");
+        std::fs::write(&file, b"pub fn ok() -> u32 { 1 }\n").unwrap();
+        let fact = capture_analytic_fact(ws.path(), "ok returns 1", &["lib.rs"], 1000).unwrap();
+        assert_eq!(
+            validate_analytic_fact(ws.path(), &fact),
+            AnalyticValidity::Analytic
+        );
+        std::fs::write(&file, b"pub fn ok() -> u32 { 2 }\n").unwrap();
+        assert_eq!(
+            validate_analytic_fact(ws.path(), &fact),
+            AnalyticValidity::Stale {
+                changed_paths: vec!["lib.rs".to_string()]
+            }
+        );
+    }
+
+    #[test]
+    fn builtin_public_scopes_seed_and_are_readable_across_tenants() {
+        let shared_home = DynHome::new(MemHome::new());
+        let c_cache = tempfile::tempdir().unwrap();
+        let a_cache = tempfile::tempdir().unwrap();
+        let b_cache = tempfile::tempdir().unwrap();
+        let mut curator =
+            SharedPoolCurator::open_homed(shared_home.clone(), c_cache.path()).unwrap();
+        let count = curator.seed_builtin_public_scopes().unwrap();
+        assert!(count >= 5);
+
+        let pool_a = SharedPool::open_homed(shared_home.clone(), a_cache.path()).unwrap();
+        let pool_b = SharedPool::open_homed(shared_home, b_cache.path()).unwrap();
+        let v_a = pool_a
+            .get("stdlib/typescript", "no_unused_locals", Prop::Json)
+            .unwrap()
+            .expect("tenant A reads seeded TS scope");
+        let v_b = pool_b
+            .get("stdlib/rustls", "crypto_provider", Prop::Json)
+            .unwrap()
+            .expect("tenant B reads seeded rustls scope");
+        assert!(std::str::from_utf8(&v_a).unwrap().contains("TS6133"));
+        assert!(std::str::from_utf8(&v_b).unwrap().contains("default_provider"));
     }
 }

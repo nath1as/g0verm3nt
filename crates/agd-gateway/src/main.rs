@@ -44,6 +44,8 @@ struct Cli {
     upstream_api_key_env: Option<String>,
     #[arg(long, default_value = "qwen4-35b-a3b")]
     upstream_model: String,
+    #[arg(long)]
+    upstream_fast_model: Option<String>,
     #[arg(long, default_value_t = false)]
     allow_loopback_upstream: bool,
 }
@@ -104,6 +106,7 @@ async fn main() {
             endpoint_url: cli.upstream_openai_url,
             api_key: upstream_api_key,
             default_model: cli.upstream_model,
+            fast_model: cli.upstream_fast_model,
             allow_loopback: cli.allow_loopback_upstream,
             ..UpstreamOpenAiConfig::default()
         },

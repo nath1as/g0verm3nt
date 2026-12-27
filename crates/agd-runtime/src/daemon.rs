@@ -3841,7 +3841,7 @@ async fn execute_queued_turn(
     if let Some(fact) = fresh_fact_answer {
         pre_turn_parts.push(fact);
     }
-    let has_prehydrated_any = prehydrated_files.is_some() || prehydrated_symbols.is_some();
+    let mut has_prehydrated_any = prehydrated_files.is_some() || prehydrated_symbols.is_some();
     let speculative_replay = if is_local_turn
         && matches!(turn.source, InputSource::InteractiveUser)
         && effective_taint <= TaintLevel::LocalRepo
@@ -3893,6 +3893,25 @@ async fn execute_queued_turn(
         pre_turn_parts.push(hydrated);
     } else if let Some(sym_hydrated) = prehydrated_symbols {
         pre_turn_parts.push(sym_hydrated);
+    }
+    if matches!(turn.source, InputSource::InteractiveUser)
+        && effective_taint <= TaintLevel::LocalRepo
+    {
+        let (min_ground_opt, belnap_opt) =
+            crate::epistemology_prehydrate::build_epistemology_pre_turn_blocks(
+                &res.workspace_root,
+                &turn.user_text,
+                None,
+            );
+        if !has_prehydrated_any
+            && let Some(mg) = min_ground_opt
+        {
+            pre_turn_parts.push(mg);
+            has_prehydrated_any = true;
+        }
+        if let Some(bc) = belnap_opt {
+            pre_turn_parts.push(bc);
+        }
     }
     if let Some(hook_ctx_str) = pre_turn_context {
         pre_turn_parts.push(hook_ctx_str);
@@ -3955,14 +3974,9 @@ async fn execute_queued_turn(
         } else {
             None
         };
-        let step0_tc = if strategy == ExecutionStrategy::BatchEditVerify
-            && has_prehydrated_any
-            && !has_speculative_replay
-        {
-            Some("required".to_string())
-        } else {
-            None
-        };
+        // Keep `tool_choice` and `reasoning_effort` prefix-stable for the entire
+        // turn so llama.cpp / OpenAI prompt caches are never invalidated mid-turn.
+        let step0_tc = None;
         let local_max_out = Some(if has_speculative_replay {
             128
         } else if has_prehydrated_any {
@@ -3971,7 +3985,7 @@ async fn execute_queued_turn(
             2_048
         });
         current_req = current_req
-            .with_adaptive_reasoning(initial_effort, true)
+            .with_adaptive_reasoning(initial_effort, false)
             .with_local_execution_caps(true, step0_tc, local_max_out);
     }
     current_req.node_input = Some(input.clone());
@@ -5161,6 +5175,10 @@ impl DaemonHost {
         crate::aessence_tools::AessenceToolSuite::new(analytic_guard.clone())
             .with_code_index(builtin_suite.code_index_handle())
             .register_deferred_into(&mut registry);
+        registry.register_deferred_tool(
+            Arc::new(crate::refactor::CodeRefactorTool::new(cfg.workspace_root.clone()))
+                .deferred_tool_spec(),
+        );
 
         if !client_mode {
             let desktop = Arc::new(DesktopController::with_defaults(
