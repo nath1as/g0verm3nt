@@ -580,11 +580,37 @@ fn infer_code_hint(s: &str) -> Option<&'static str> {
         Some("file.py")
     } else if s.contains("export function ") || s.contains("\nfunction ") || s.starts_with("function ") {
         Some("file.ts")
+    } else if s.contains("package ") && s.contains("func ") {
+        Some("file.go")
+    } else if s.contains("public class ") || (s.contains("class ") && s.contains("public ")) {
+        Some("file.java")
+    } else if s.contains("#include ") || (s.contains("int ") && s.contains('{') && s.contains("return ")) {
+        Some("file.cpp")
     } else {
         None
     }
 }
 
+fn harvest_code_symbols(s: &str, out: &mut Vec<String>) {
+    if out.len() >= 128 {
+        return;
+    }
+    for tok in s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if out.len() >= 128 {
+            return;
+        }
+        if tok.len() >= 5
+            && tok.len() <= 48
+            && tok.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && (tok.contains('_') || tok.chars().skip(1).any(|c| c.is_ascii_uppercase()))
+            && !out.iter().any(|existing| existing == tok)
+        {
+            out.push(tok.to_string());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compact_tool_text(
     raw: &str,
     msg_idx: usize,
@@ -593,11 +619,13 @@ fn compact_tool_text(
     seen_hashes: &mut HashMap<[u8; 32], (usize, usize)>,
     recent_tools: &mut Vec<String>,
     prior_large_tools: &mut Vec<(usize, Vec<String>)>,
+    prior_code_symbols: &mut Vec<String>,
 ) -> (Option<String>, usize) {
     let before = raw.len();
     let no_ansi = strip_ansi_csi(raw);
     let no_lock = strip_lockfile_diffs(&no_ansi);
-    let (no_noise, _) = strip_build_progress_noise(&no_lock);
+    let distilled = aessence::distill::distill_tool_output(&no_lock);
+    let (no_noise, _) = strip_build_progress_noise(&distilled);
     let stripped = collapse_repeated_log_lines(&no_noise);
     let hash = *blake3::hash(stripped.as_bytes()).as_bytes();
 
@@ -641,10 +669,15 @@ fn compact_tool_text(
         let ast_folded = if candidate.lines().count() >= AST_FOLD_MIN_LINES
             && let Some(hint) = infer_code_hint(&candidate)
         {
+            let mut enriched_ctx = query_context.to_string();
+            if !prior_code_symbols.is_empty() {
+                enriched_ctx.push(' ');
+                enriched_ctx.push_str(&prior_code_symbols.join(" "));
+            }
             aessence::code_epistemology::fold_unrelated_code_symbols(
                 &candidate,
                 hint,
-                query_context,
+                &enriched_ctx,
                 AST_FOLD_MIN_LINES,
             )
         } else {
@@ -658,6 +691,9 @@ fn compact_tool_text(
     };
 
     if !stripped.is_empty() {
+        if infer_code_hint(&stripped).is_some() {
+            harvest_code_symbols(&stripped, prior_code_symbols);
+        }
         let lines: Vec<String> = stripped.lines().map(str::to_string).collect();
         if lines.len() >= NEAR_DUP_MIN_LINES {
             if prior_large_tools.len() >= NEAR_DUP_WINDOW {
@@ -679,6 +715,7 @@ fn compact_tool_text(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compact_content_value(
     content_val: &mut Value,
     msg_idx: usize,
@@ -687,6 +724,7 @@ fn compact_content_value(
     seen_hashes: &mut HashMap<[u8; 32], (usize, usize)>,
     recent_tools: &mut Vec<String>,
     prior_large_tools: &mut Vec<(usize, Vec<String>)>,
+    prior_code_symbols: &mut Vec<String>,
 ) -> usize {
     let mut saved = 0usize;
     match content_val {
@@ -699,6 +737,7 @@ fn compact_content_value(
                 seen_hashes,
                 recent_tools,
                 prior_large_tools,
+                prior_code_symbols,
             ) {
                 *raw = replacement;
                 saved = saved.saturating_add(delta);
@@ -716,6 +755,7 @@ fn compact_content_value(
                         seen_hashes,
                         recent_tools,
                         prior_large_tools,
+                        prior_code_symbols,
                     )
                 {
                     block["text"] = Value::String(replacement);
@@ -782,6 +822,7 @@ pub(crate) struct ToolCompactState {
     seen_hashes: HashMap<[u8; 32], (usize, usize)>,
     recent_tools: Vec<String>,
     prior_large_tools: Vec<(usize, Vec<String>)>,
+    prior_code_symbols: Vec<String>,
 }
 
 impl ToolCompactState {
@@ -792,6 +833,7 @@ impl ToolCompactState {
             seen_hashes: HashMap::new(),
             recent_tools: Vec::with_capacity(RECENT_TOOL_WINDOW),
             prior_large_tools: Vec::with_capacity(NEAR_DUP_WINDOW),
+            prior_code_symbols: Vec::with_capacity(64),
         }
     }
 
@@ -814,6 +856,7 @@ impl ToolCompactState {
             &mut self.seen_hashes,
             &mut self.recent_tools,
             &mut self.prior_large_tools,
+            &mut self.prior_code_symbols,
         )
     }
 
@@ -826,6 +869,7 @@ impl ToolCompactState {
             &mut self.seen_hashes,
             &mut self.recent_tools,
             &mut self.prior_large_tools,
+            &mut self.prior_code_symbols,
         )
     }
 }
@@ -3094,5 +3138,65 @@ mod tests {
         ];
         compact_openai_messages(&mut t2);
         assert_eq!(t1[0..=1], t2[0..=1], "first-time AST fold must preserve KV prefix");
+    }
+
+    #[test]
+    fn distillers_and_go_ast_fold_preserve_kv_prefix() {
+        let mut test_out = String::new();
+        for i in 0..35 {
+            test_out.push_str(&format!("test suite::case_{i} ... ok\n"));
+        }
+        test_out.push_str("test suite::broken ... FAILED\nassertion failed: 1 == 2\n");
+
+        let b64_line = format!("img: data:image/png;base64,{}\n", "A".repeat(700));
+        let mut listing = String::new();
+        for i in 0..30 {
+            listing.push_str(&format!("src/core/mod_{i:02}.rs\n"));
+        }
+        for i in 0..8 {
+            listing.push_str(&format!("node_modules/x/f_{i}.js\n"));
+        }
+
+        let mut go_src = String::from("package app\n\n");
+        for i in 0..8 {
+            go_src.push_str(&format!("func unused_{i}(x int) int {{\n"));
+            for j in 0..10 {
+                go_src.push_str(&format!("\tv{j} := x + {j}\n\t_ = v{j}\n"));
+            }
+            go_src.push_str("\treturn x\n}\n\n");
+        }
+        go_src.push_str("func targetGo(x int) int {\n");
+        for j in 0..10 {
+            go_src.push_str(&format!("\tw{j} := x * {j}\n\t_ = w{j}\n"));
+        }
+        go_src.push_str("\treturn x\n}\n");
+
+        let mut t1 = vec![
+            json!({ "role": "user", "content": "fix targetGo" }),
+            json!({ "role": "tool", "content": test_out.clone() }),
+            json!({ "role": "tool", "content": b64_line.clone() }),
+            json!({ "role": "tool", "content": listing.clone() }),
+            json!({ "role": "tool", "content": go_src.clone() }),
+        ];
+        let saved = compact_openai_messages(&mut t1);
+        assert!(saved > 2_500, "expected large combined savings, got {saved}");
+        assert!(t1[1]["content"].as_str().unwrap().contains("[35 passed tests elided]"));
+        assert!(t1[1]["content"].as_str().unwrap().contains("assertion failed: 1 == 2"));
+        assert!(t1[2]["content"].as_str().unwrap().contains("[blob omitted: 700 bytes]"));
+        assert!(t1[3]["content"].as_str().unwrap().contains("[8 vendor/build paths omitted]"));
+        assert!(t1[4]["content"].as_str().unwrap().contains("targetGo"));
+        assert!(t1[4]["content"].as_str().unwrap().contains("lines omitted"));
+
+        // Rebuild from raw to prove exact forward-only prefix invariance.
+        let mut t2_raw = vec![
+            json!({ "role": "user", "content": "fix targetGo" }),
+            json!({ "role": "tool", "content": test_out }),
+            json!({ "role": "tool", "content": b64_line }),
+            json!({ "role": "tool", "content": listing }),
+            json!({ "role": "tool", "content": go_src }),
+            json!({ "role": "user", "content": "next question" }),
+        ];
+        compact_openai_messages(&mut t2_raw);
+        assert_eq!(t1[0..5], t2_raw[0..5]);
     }
 }

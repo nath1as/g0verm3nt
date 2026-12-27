@@ -499,20 +499,95 @@ async fn main() {
     let router_avg_us = rt0.elapsed().as_micros() / 200;
     let (pool_hits, pool_misses) = agd_gateway::http_pool::pool_reuse_stats();
 
+    // --- 6. New Distiller, Go AST Fold, Expanded Turn-0 & Multi-Protocol Parity Benchmarks ---
+    let mut test_runner_raw = String::new();
+    for i in 0..120 {
+        test_runner_raw.push_str(&format!("test suite::case_{i:03} ... ok\n"));
+    }
+    test_runner_raw.push_str("test suite::broken ... FAILED\nassertion failed: left == right\n");
+    let test_runner_out = aessence::distill::distill_tool_output(&test_runner_raw);
+    let test_distill_pct = (1.0 - test_runner_out.len() as f64 / test_runner_raw.len() as f64) * 100.0;
+
+    let mut combo_raw = format!("img: data:image/png;base64,{}\n", "A".repeat(1_200));
+    combo_raw.push_str("Error: boom\n    at app (src/main.ts:1:1)\n");
+    for i in 0..10 {
+        combo_raw.push_str(&format!("    at fw_{i} (node_modules/pkg/f_{i}.js:1:1)\n"));
+    }
+    let mut tree_raw = String::new();
+    for i in 0..60 {
+        tree_raw.push_str(&format!("src/components/widget_{i:02}.ts\n"));
+    }
+    for i in 0..20 {
+        tree_raw.push_str(&format!("node_modules/dep/index_{i:02}.js\n"));
+    }
+    let combo_out = aessence::distill::distill_tool_output(&combo_raw);
+    let tree_out = aessence::distill::distill_tool_output(&tree_raw);
+    let combo_pct = (1.0 - (combo_out.len() + tree_out.len()) as f64 / (combo_raw.len() + tree_raw.len()) as f64) * 100.0;
+
+    let mut go_raw = String::from("package app\n\n");
+    for i in 0..8 {
+        go_raw.push_str(&format!("func unused_{i}(x int) int {{\n"));
+        for j in 0..10 {
+            go_raw.push_str(&format!("\tv{j} := x + {j}\n\t_ = v{j}\n"));
+        }
+        go_raw.push_str("\treturn x\n}\n\n");
+    }
+    go_raw.push_str("func targetGo(x int) int {\n\treturn x + 1\n}\n");
+    let go_folded = aessence::code_epistemology::fold_unrelated_code_symbols(&go_raw, "app.go", "fix targetGo", 40).unwrap();
+    let go_pct = (1.0 - go_folded.len() as f64 / go_raw.len() as f64) * 100.0;
+
+    // Multi-protocol Turn-0 synthesis (Anthropic + Responses)
+    let anth_t0_req = serde_json::to_vec(&json!({
+        "model": "auto",
+        "messages": [{ "role": "user", "content": "assert dedup([1, 2, 1]) == [1, 2]\nassert dedup([3, 3]) == [3]\n" }]
+    }))
+    .unwrap();
+    let (st_at0, h_at0, _, _) = http_post(gw, "/v1/messages", "bench-key", &[], &anth_t0_req).await;
+    assert_eq!(st_at0, 200);
+    assert_eq!(h_at0.get("x-agd-zero-token-hit").map(String::as_str), Some("true"));
+
+    let resp_t0_req = serde_json::to_vec(&json!({
+        "model": "auto",
+        "input": [{ "role": "user", "content": "expect(two_sum([2, 7, 11, 15], 9)).toEqual([0, 1]);\nexpect(two_sum([3, 2, 4], 6)).toEqual([1, 2]);\n" }]
+    }))
+    .unwrap();
+    let (st_rt0, h_rt0, _, _) = http_post(gw, "/v1/responses", "bench-key", &[], &resp_t0_req).await;
+    assert_eq!(st_rt0, 200);
+    assert_eq!(h_rt0.get("x-agd-zero-token-hit").map(String::as_str), Some("true"));
+
+    // Chunked client ingress check
+    let mut cs = TcpStream::connect(gw).await.unwrap();
+    let cb = resp_t0_req;
+    let chead = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: {gw}\r\nAuthorization: Bearer bench-key\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+        cb.len()
+    );
+    cs.write_all(chead.as_bytes()).await.unwrap();
+    cs.write_all(&cb).await.unwrap();
+    cs.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+    cs.flush().await.unwrap();
+    let mut craw = Vec::new();
+    cs.read_to_end(&mut craw).await.unwrap();
+    assert!(String::from_utf8_lossy(&craw).starts_with("HTTP/1.1 200 OK"));
+
     let oai_pct = (1.0 - oai_fwd as f64 / oai_raw as f64) * 100.0;
     let anth_pct = (1.0 - anth_cap.body_bytes as f64 / anth_raw as f64) * 100.0;
     let resp_pct = (1.0 - resp_cap.body_bytes as f64 / resp_raw as f64) * 100.0;
 
     println!("physical_limit_3proto_bench (mock-offline):");
     println!("  /v1/chat/completions : {oai_raw} B -> {oai_fwd} B (-{oai_pct:.1}%) | prefix_breaks={prefix_breaks}/5 | sse_ttft={sse_ttft_ms}ms");
-    println!("  /v1/messages         : {anth_raw} B -> {} B (-{anth_pct:.1}%) | auto_breakpoints=3", anth_cap.body_bytes);
-    println!("  /v1/responses        : {resp_raw} B -> {} B (-{resp_pct:.1}%) | store=false", resp_cap.body_bytes);
+    println!("  /v1/messages         : {anth_raw} B -> {} B (-{anth_pct:.1}%) | auto_breakpoints=3 | turn0=PASS", anth_cap.body_bytes);
+    println!("  /v1/responses        : {resp_raw} B -> {} B (-{resp_pct:.1}%) | store=false | turn0=PASS", resp_cap.body_bytes);
     println!("  mcp_30_tools_factor  : {} B -> {mcp_fwd} B (-{mcp_pct:.1}%)", mcp_req_raw.len());
+    println!("  test_runner_distill  : {} B -> {} B (-{test_distill_pct:.1}%)", test_runner_raw.len(), test_runner_out.len());
+    println!("  blob_stack_tree_dist : {} B -> {} B (-{combo_pct:.1}%)", combo_raw.len() + tree_raw.len(), combo_out.len() + tree_out.len());
+    println!("  go_ast_fold          : {} B -> {} B (-{go_pct:.1}%)", go_raw.len(), go_folded.len());
+    println!("  chunked_ingress      : PASS (Transfer-Encoding: chunked -> 200 OK)");
     println!("  tools_present_turn0  : PASS (rust E0425 SSE tool_calls, 0 upstream tokens)");
     println!("  repeat_loop_breaker  : PASS (postfix hint injected, 0 prefix breaks)");
     println!("  jepa_router_latency  : {router_avg_us}us avg");
     println!("  keep_alive_pool      : hits={pool_hits} misses={pool_misses}");
-    println!("  polyglot_turn0       : PASS (python-kadane, ts-transform)");
+    println!("  polyglot_turn0       : PASS (python-kadane, ts-transform, dedup, two_sum)");
     println!("  canary_on_disk       : {canary_on_disk}");
 
     handle.shutdown().await;

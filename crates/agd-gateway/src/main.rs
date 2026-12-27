@@ -54,6 +54,8 @@ struct Cli {
     #[arg(long)]
     upstream_anthropic_url: Option<String>,
     #[arg(long)]
+    upstream_anthropic_fast_model: Option<String>,
+    #[arg(long)]
     upstream_anthropic_api_key_env: Option<String>,
     #[arg(long, default_value = "2023-06-01")]
     upstream_anthropic_version: String,
@@ -142,6 +144,7 @@ async fn main() {
         },
         upstream_anthropic: UpstreamAnthropicConfig {
             endpoint_url: cli.upstream_anthropic_url,
+            fast_model: cli.upstream_anthropic_fast_model,
             api_key: upstream_anthropic_api_key,
             anthropic_version: cli.upstream_anthropic_version,
             allow_loopback: cli.allow_loopback_upstream,

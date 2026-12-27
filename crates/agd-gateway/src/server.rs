@@ -267,32 +267,59 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>
         headers.insert(name.trim().to_ascii_lowercase(), val.trim().to_string());
     }
 
-    let content_len = match headers.get("content-length") {
-        Some(v) => v
-            .parse::<usize>()
-            .map_err(|_| (400, "invalid Content-Length".to_string()))?,
-        None => 0,
-    };
-    if content_len > MAX_BODY_BYTES {
-        return Err((413, "request body too large".to_string()));
-    }
+    let is_chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
 
     let mut body = Vec::new();
     let mut extra = Vec::new();
-    if content_len == 0 {
-        extra = leftover;
-    } else if leftover.len() >= content_len {
-        body.extend_from_slice(&leftover[..content_len]);
-        extra.extend_from_slice(&leftover[content_len..]);
+    if is_chunked {
+        let mut raw = leftover;
+        let mut chunk_buf = [0u8; 8192];
+        loop {
+            if let Some((decoded, rest)) = try_decode_chunked_request(&raw)? {
+                body = decoded;
+                extra = rest;
+                break;
+            }
+            if raw.len() > MAX_BODY_BYTES.saturating_add(65_536) {
+                return Err((413, "chunked request body too large".to_string()));
+            }
+            let n = tokio::time::timeout(Duration::from_secs(15), stream.read(&mut chunk_buf))
+                .await
+                .map_err(|_| (408, "request body timeout".to_string()))?
+                .map_err(|e| (400, format!("failed reading chunked request body: {e}")))?;
+            if n == 0 {
+                return Err((400, "truncated chunked request body".to_string()));
+            }
+            raw.extend_from_slice(&chunk_buf[..n]);
+        }
     } else {
-        body.extend_from_slice(&leftover);
-        let remaining = content_len - body.len();
-        let mut rest = vec![0u8; remaining];
-        tokio::time::timeout(Duration::from_secs(15), stream.read_exact(&mut rest))
-            .await
-            .map_err(|_| (408, "request body timeout".to_string()))?
-            .map_err(|e| (400, format!("failed reading request body: {e}")))?;
-        body.extend_from_slice(&rest);
+        let content_len = match headers.get("content-length") {
+            Some(v) => v
+                .parse::<usize>()
+                .map_err(|_| (400, "invalid Content-Length".to_string()))?,
+            None => 0,
+        };
+        if content_len > MAX_BODY_BYTES {
+            return Err((413, "request body too large".to_string()));
+        }
+
+        if content_len == 0 {
+            extra = leftover;
+        } else if leftover.len() >= content_len {
+            body.extend_from_slice(&leftover[..content_len]);
+            extra.extend_from_slice(&leftover[content_len..]);
+        } else {
+            body.extend_from_slice(&leftover);
+            let remaining = content_len - body.len();
+            let mut rest = vec![0u8; remaining];
+            tokio::time::timeout(Duration::from_secs(15), stream.read_exact(&mut rest))
+                .await
+                .map_err(|_| (408, "request body timeout".to_string()))?
+                .map_err(|e| (400, format!("failed reading request body: {e}")))?;
+            body.extend_from_slice(&rest);
+        }
     }
 
     Ok(Some(HttpRequest {
@@ -302,6 +329,47 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>
         body,
         extra,
     }))
+}
+
+type ChunkedDecodeResult = Result<Option<(Vec<u8>, Vec<u8>)>, (u16, String)>;
+
+fn try_decode_chunked_request(raw: &[u8]) -> ChunkedDecodeResult {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    loop {
+        let Some(rel_crlf) = raw[i..].windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
+        let size_line = std::str::from_utf8(&raw[i..i + rel_crlf])
+            .map_err(|_| (400, "invalid chunk size encoding".to_string()))?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| (400, "invalid hex chunk size".to_string()))?;
+        i += rel_crlf + 2;
+        if size == 0 {
+            if raw[i..].len() < 2 {
+                return Ok(None);
+            }
+            if &raw[i..i + 2] == b"\r\n" {
+                return Ok(Some((out, raw[i + 2..].to_vec())));
+            }
+            let Some(end_trailers) = raw[i..].windows(4).position(|w| w == b"\r\n\r\n") else {
+                return Ok(None);
+            };
+            return Ok(Some((out, raw[i + end_trailers + 4..].to_vec())));
+        }
+        if out.len().saturating_add(size) > MAX_BODY_BYTES {
+            return Err((413, "chunked request body too large".to_string()));
+        }
+        if raw[i..].len() < size + 2 {
+            return Ok(None);
+        }
+        out.extend_from_slice(&raw[i..i + size]);
+        if &raw[i + size..i + size + 2] != b"\r\n" {
+            return Err((400, "malformed chunk terminator".to_string()));
+        }
+        i += size + 2;
+    }
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -3443,6 +3511,62 @@ mod tests {
         assert!(hdr_str.contains("x-agd-route: standard"), "{hdr_str}");
         assert!(hdr_str.contains("x-agd-model: gpt-4.1"), "{hdr_str}");
         assert!(hdr_str.contains("x-agd-cache-hit-pct: 78"), "{hdr_str}");
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn zdr_proxy_accepts_chunked_client_request_body() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-chunk", "tenant-chunk");
+
+        let config = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(config, verifier).await.unwrap();
+
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "auto",
+            "messages": [{ "role": "user", "content": "assert dedup([1, 2, 1]) == [1, 2]\nassert dedup([4, 4]) == [4]\n" }]
+        }))
+        .unwrap();
+        let mid = body.len() / 2;
+        let c1 = &body[..mid];
+        let c2 = &body[mid..];
+
+        let mut client = TcpStream::connect(handle.local_addr).await.unwrap();
+        let req_head = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer key-chunk\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            handle.local_addr
+        );
+        client.write_all(req_head.as_bytes()).await.unwrap();
+        client
+            .write_all(format!("{:x}\r\n", c1.len()).as_bytes())
+            .await
+            .unwrap();
+        client.write_all(c1).await.unwrap();
+        client.write_all(b"\r\n").await.unwrap();
+        client
+            .write_all(format!("{:x}\r\n", c2.len()).as_bytes())
+            .await
+            .unwrap();
+        client.write_all(c2).await.unwrap();
+        client.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+        client.flush().await.unwrap();
+
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        let split = find_header_end(&raw).unwrap();
+        let hdr_str = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+        let body_str = String::from_utf8_lossy(&raw[split + 4..]);
+        assert!(hdr_str.starts_with("http/1.1 200 ok"), "{hdr_str}");
+        assert!(hdr_str.contains("x-agd-zero-token-hit: true"), "{hdr_str}");
+        assert!(body_str.contains("seen = set()"), "{body_str}");
 
         handle.shutdown().await;
     }

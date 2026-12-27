@@ -26,6 +26,8 @@ pub struct UpstreamAnthropicConfig {
     pub api_key: Option<Zeroizing<String>>,
     pub anthropic_version: String,
     pub default_model: String,
+    pub fast_model: Option<String>,
+    pub enable_speculative_cascade: bool,
     pub allow_loopback: bool,
     pub inject_cache_breakpoints: bool,
 }
@@ -37,6 +39,8 @@ impl Default for UpstreamAnthropicConfig {
             api_key: None,
             anthropic_version: DEFAULT_ANTHROPIC_VERSION.to_string(),
             default_model: DEFAULT_ANTHROPIC_MODEL.to_string(),
+            fast_model: None,
+            enable_speculative_cascade: true,
             allow_loopback: false,
             inject_cache_breakpoints: true,
         }
@@ -247,6 +251,87 @@ pub fn resolve_responses_endpoint(cfg: &UpstreamOpenAiConfig) -> Option<String> 
     })
 }
 
+/// Explicit transparent auto-tiering for Anthropic `/v1/messages`. Never downgrades pinned models.
+pub fn select_anthropic_model_tier(
+    req_json: &Value,
+    cfg: &UpstreamAnthropicConfig,
+    explicit_auto_header: bool,
+    loop_detected: bool,
+) -> (String, &'static str) {
+    let req_model = req_json
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let is_auto_model = matches!(req_model, Some("auto" | "g0verm3nt/auto"));
+    let allow_auto = is_auto_model || explicit_auto_header;
+
+    let Some(fast_model) = cfg.fast_model.as_deref().filter(|s| !s.is_empty()) else {
+        let m = if is_auto_model {
+            cfg.default_model.clone()
+        } else {
+            req_model
+                .map(str::to_string)
+                .unwrap_or_else(|| cfg.default_model.clone())
+        };
+        return (m, "standard");
+    };
+    if !allow_auto || loop_detected {
+        let m = if is_auto_model {
+            cfg.default_model.clone()
+        } else {
+            req_model
+                .map(str::to_string)
+                .unwrap_or_else(|| cfg.default_model.clone())
+        };
+        return (m, "standard");
+    }
+    if crate::jepa_router::route_request(req_json).use_fast {
+        (fast_model.to_string(), "fast")
+    } else {
+        (cfg.default_model.clone(), "standard")
+    }
+}
+
+fn try_zero_token_non_tool_synth(req_json: &Value, dialect: UsageDialect) -> Option<(String, &'static str)> {
+    if let Some(tools) = req_json.get("tools").and_then(Value::as_array)
+        && !tools.is_empty()
+    {
+        return None;
+    }
+    let last_user_text = match dialect {
+        UsageDialect::Anthropic => {
+            let msgs = req_json.get("messages").and_then(Value::as_array)?;
+            let last = msgs
+                .iter()
+                .rev()
+                .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))?;
+            match last.get("content")? {
+                Value::String(s) => s.clone(),
+                Value::Array(blocks) => blocks
+                    .iter()
+                    .find(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                    .and_then(|b| b.get("text").and_then(Value::as_str))?
+                    .to_string(),
+                _ => return None,
+            }
+        }
+        UsageDialect::OpenAiResponses => {
+            let items = req_json.get("input").and_then(Value::as_array)?;
+            let last = items
+                .iter()
+                .rev()
+                .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))?;
+            last.get("content").and_then(Value::as_str)?.to_string()
+        }
+        UsageDialect::OpenAi => return None,
+    };
+    let synthetic_req = json!({
+        "model": "auto",
+        "messages": [{ "role": "user", "content": last_user_text }]
+    });
+    crate::openai_proxy::try_zero_token_chat_intercept(&synthetic_req)
+}
+
 /// Handle `POST /v1/messages` (Anthropic Messages / Claude Code) strictly in volatile RAM.
 pub async fn handle_anthropic_messages(
     req_body: &[u8],
@@ -260,12 +345,6 @@ pub async fn handle_anthropic_messages(
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let selected_model = req_json
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&cfg.default_model)
-        .to_string();
 
     let msg_saved = req_json
         .get_mut("messages")
@@ -277,6 +356,70 @@ pub async fn handle_anthropic_messages(
     let loop_detected =
         crate::proxy_accel::detect_and_break_repeat_loop(&mut req_json, UsageDialect::Anthropic);
     let tokens_saved = ((msg_saved.saturating_add(tool_saved)) / 4) as u64;
+
+    let (selected_model, tier_route) =
+        select_anthropic_model_tier(&req_json, cfg, meta.auto_routing, loop_detected);
+    req_json["model"] = Value::String(selected_model.clone());
+
+    if let Some((code, _fam)) =
+        try_zero_token_non_tool_synth(&req_json, UsageDialect::Anthropic)
+    {
+        let est_saved = tokens_saved.saturating_add((code.len() / 4).max(1) as u64);
+        if stream {
+            let start = json!({
+                "type": "message_start",
+                "message": { "id": "msg_aess_t0", "type": "message", "role": "assistant", "model": selected_model, "content": [], "usage": { "input_tokens": 0, "output_tokens": 0 } }
+            });
+            let block_start = json!({
+                "type": "content_block_start", "index": 0,
+                "content_block": { "type": "text", "text": "" }
+            });
+            let delta = json!({
+                "type": "content_block_delta", "index": 0,
+                "delta": { "type": "text_delta", "text": code }
+            });
+            let sse = format!(
+                "event: message_start\ndata: {start}\n\nevent: content_block_start\ndata: {block_start}\n\nevent: content_block_delta\ndata: {delta}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":0}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+            );
+            return Ok(ProxyResponse {
+                status: 200,
+                content_type: "text/event-stream".to_string(),
+                body: ProxyBody::Buffered(Zeroizing::new(sse.into_bytes())),
+                route: "fast".to_string(),
+                selected_model,
+                zero_token_hit: true,
+                truncation_escalated: false,
+                prompt_tokens: 0,
+                cached_prompt_tokens: 0,
+                completion_tokens: 0,
+                tokens_saved: est_saved,
+            });
+        }
+        let payload = json!({
+            "id": "msg_aess_t0",
+            "type": "message",
+            "role": "assistant",
+            "model": selected_model,
+            "content": [{ "type": "text", "text": code }],
+            "stop_reason": "end_turn",
+            "usage": { "input_tokens": 0, "output_tokens": 0 }
+        });
+        let body =
+            Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| ProxyError::InvalidResponse)?);
+        return Ok(ProxyResponse {
+            status: 200,
+            content_type: "application/json".to_string(),
+            body: ProxyBody::Buffered(body),
+            route: "fast".to_string(),
+            selected_model,
+            zero_token_hit: true,
+            truncation_escalated: false,
+            prompt_tokens: 0,
+            cached_prompt_tokens: 0,
+            completion_tokens: 0,
+            tokens_saved: est_saved,
+        });
+    }
 
     if let Some(tc) =
         crate::proxy_accel::try_zero_token_tool_call_intercept(&req_json, UsageDialect::Anthropic)
@@ -382,7 +525,7 @@ pub async fn handle_anthropic_messages(
             status,
             content_type: ct,
             body: ProxyBody::Stream(rx),
-            route: "standard".to_string(),
+            route: tier_route.to_string(),
             selected_model,
             zero_token_hit: false,
             truncation_escalated: false,
@@ -393,15 +536,57 @@ pub async fn handle_anthropic_messages(
         });
     }
 
-    let (status, ct, body) =
+    let (mut status, mut ct, mut body) =
         post_upstream_json_with_headers(endpoint_url, &hdrs, &req_json).await?;
-    let (pt, cached_pt, ct_tok) = if (200..300).contains(&status)
+    let mut selected_model = selected_model;
+    let mut route = tier_route.to_string();
+    let mut truncation_escalated = false;
+    let (mut pt, mut cached_pt, mut ct_tok) = (0u64, 0u64, 0u64);
+    if (200..300).contains(&status)
         && let Ok(parsed) = serde_json::from_slice::<Value>(&body)
     {
-        extract_usage_counts_for_dialect(&parsed, UsageDialect::Anthropic)
-    } else {
-        (0, 0, 0)
-    };
+        let (p0, c0, o0) = extract_usage_counts_for_dialect(&parsed, UsageDialect::Anthropic);
+        pt = p0;
+        cached_pt = c0;
+        ct_tok = o0;
+        let stop_reason = parsed
+            .get("stop_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let has_tool_use = parsed
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("tool_use")));
+        let txt = parsed
+            .get("content")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.iter().find(|b| b.get("type").and_then(Value::as_str) == Some("text")))
+            .and_then(|b| b.get("text").and_then(Value::as_str))
+            .unwrap_or("");
+        if tier_route == "fast"
+            && cfg.enable_speculative_cascade
+            && selected_model != cfg.default_model
+            && !has_tool_use
+            && (stop_reason == "max_tokens"
+                || !aessence::code_epistemology::verify_completion_against_context(txt, &[]).ok)
+        {
+            req_json["model"] = Value::String(cfg.default_model.clone());
+            let (st2, ct2, b2) =
+                post_upstream_json_with_headers(endpoint_url, &hdrs, &req_json).await?;
+            status = st2;
+            ct = ct2;
+            body = b2;
+            selected_model = cfg.default_model.clone();
+            route = "standard".to_string();
+            truncation_escalated = true;
+            if let Ok(p2) = serde_json::from_slice::<Value>(&body) {
+                let (p1, c1, o1) = extract_usage_counts_for_dialect(&p2, UsageDialect::Anthropic);
+                pt = pt.saturating_add(p1);
+                cached_pt = cached_pt.saturating_add(c1);
+                ct_tok = ct_tok.saturating_add(o1);
+            }
+        }
+    }
 
     Ok(ProxyResponse {
         status,
@@ -411,10 +596,10 @@ pub async fn handle_anthropic_messages(
             ct
         },
         body: ProxyBody::Buffered(body),
-        route: "standard".to_string(),
+        route,
         selected_model,
         zero_token_hit: false,
-        truncation_escalated: false,
+        truncation_escalated,
         prompt_tokens: pt,
         cached_prompt_tokens: cached_pt,
         completion_tokens: ct_tok,
@@ -435,12 +620,6 @@ pub async fn handle_openai_responses(
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let selected_model = req_json
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&cfg.default_model)
-        .to_string();
 
     let input_saved = match req_json.get_mut("input") {
         Some(Value::Array(items)) => compact_responses_input(items),
@@ -453,6 +632,65 @@ pub async fn handle_openai_responses(
         UsageDialect::OpenAiResponses,
     );
     let tokens_saved = ((input_saved.saturating_add(tool_saved)) / 4) as u64;
+
+    let (mut selected_model, mut tier_route) =
+        crate::openai_proxy::select_model_tier(&req_json, cfg, meta.auto_routing);
+    if loop_detected && tier_route == "fast" {
+        selected_model = cfg.default_model.clone();
+        tier_route = "standard";
+    }
+    req_json["model"] = Value::String(selected_model.clone());
+
+    if let Some((code, _fam)) =
+        try_zero_token_non_tool_synth(&req_json, UsageDialect::OpenAiResponses)
+    {
+        let est_saved = tokens_saved.saturating_add((code.len() / 4).max(1) as u64);
+        let resp_json = json!({
+            "id": "resp_aess_t0",
+            "object": "response",
+            "model": selected_model,
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": code }]
+            }],
+            "usage": { "input_tokens": 0, "output_tokens": 0, "total_tokens": 0 }
+        });
+        if stream {
+            let done = json!({ "type": "response.completed", "response": resp_json });
+            let sse = format!("event: response.completed\ndata: {done}\n\n");
+            return Ok(ProxyResponse {
+                status: 200,
+                content_type: "text/event-stream".to_string(),
+                body: ProxyBody::Buffered(Zeroizing::new(sse.into_bytes())),
+                route: "fast".to_string(),
+                selected_model,
+                zero_token_hit: true,
+                truncation_escalated: false,
+                prompt_tokens: 0,
+                cached_prompt_tokens: 0,
+                completion_tokens: 0,
+                tokens_saved: est_saved,
+            });
+        }
+        let body = Zeroizing::new(
+            serde_json::to_vec(&resp_json).map_err(|_| ProxyError::InvalidResponse)?,
+        );
+        return Ok(ProxyResponse {
+            status: 200,
+            content_type: "application/json".to_string(),
+            body: ProxyBody::Buffered(body),
+            route: "fast".to_string(),
+            selected_model,
+            zero_token_hit: true,
+            truncation_escalated: false,
+            prompt_tokens: 0,
+            cached_prompt_tokens: 0,
+            completion_tokens: 0,
+            tokens_saved: est_saved,
+        });
+    }
 
     if let Some(tc) = crate::proxy_accel::try_zero_token_tool_call_intercept(
         &req_json,
@@ -562,7 +800,7 @@ pub async fn handle_openai_responses(
             status,
             content_type: ct,
             body: ProxyBody::Stream(rx),
-            route: "standard".to_string(),
+            route: tier_route.to_string(),
             selected_model,
             zero_token_hit: false,
             truncation_escalated: false,
@@ -573,15 +811,69 @@ pub async fn handle_openai_responses(
         });
     }
 
-    let (status, ct, body) =
+    let (mut status, mut ct, mut body) =
         post_upstream_json_with_headers(&endpoint_url, &hdrs, &req_json).await?;
-    let (pt, cached_pt, ct_tok) = if (200..300).contains(&status)
-        && let Ok(parsed) = serde_json::from_slice::<Value>(&body)
+    let mut route = tier_route.to_string();
+    let mut truncation_escalated = false;
+    let (mut pt, mut cached_pt, mut ct_tok) = (0u64, 0u64, 0u64);
+    if (200..300).contains(&status)
+        && let Ok(mut parsed) = serde_json::from_slice::<Value>(&body)
     {
-        extract_usage_counts_for_dialect(&parsed, UsageDialect::OpenAiResponses)
-    } else {
-        (0, 0, 0)
-    };
+        let (p0, c0, o0) =
+            extract_usage_counts_for_dialect(&parsed, UsageDialect::OpenAiResponses);
+        pt = p0;
+        cached_pt = c0;
+        ct_tok = o0;
+        let (repairs, fc_valid) = crate::proxy_accel::repair_nonstream_tool_calls(
+            &req_json,
+            &mut parsed,
+            UsageDialect::OpenAiResponses,
+        );
+        if repairs > 0
+            && let Ok(fixed) = serde_json::to_vec(&parsed)
+        {
+            body = Zeroizing::new(fixed);
+        }
+        let incomplete = parsed.get("status").and_then(Value::as_str) == Some("incomplete");
+        let out_txt = parsed
+            .get("output")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.iter().find(|i| i.get("type").and_then(Value::as_str) == Some("message")))
+            .and_then(|m| m.get("content").and_then(Value::as_array))
+            .and_then(|c| c.first())
+            .and_then(|b| b.get("text").and_then(Value::as_str))
+            .unwrap_or("");
+        let has_fc = parsed
+            .get("output")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|i| i.get("type").and_then(Value::as_str) == Some("function_call")));
+        if tier_route == "fast"
+            && cfg.enable_speculative_cascade
+            && selected_model != cfg.default_model
+            && (incomplete
+                || (has_fc && !fc_valid)
+                || (!has_fc
+                    && !aessence::code_epistemology::verify_completion_against_context(out_txt, &[])
+                        .ok))
+        {
+            req_json["model"] = Value::String(cfg.default_model.clone());
+            let (st2, ct2, b2) =
+                post_upstream_json_with_headers(&endpoint_url, &hdrs, &req_json).await?;
+            status = st2;
+            ct = ct2;
+            body = b2;
+            selected_model = cfg.default_model.clone();
+            route = "standard".to_string();
+            truncation_escalated = true;
+            if let Ok(p2) = serde_json::from_slice::<Value>(&body) {
+                let (p1, c1, o1) =
+                    extract_usage_counts_for_dialect(&p2, UsageDialect::OpenAiResponses);
+                pt = pt.saturating_add(p1);
+                cached_pt = cached_pt.saturating_add(c1);
+                ct_tok = ct_tok.saturating_add(o1);
+            }
+        }
+    }
 
     Ok(ProxyResponse {
         status,
@@ -591,10 +883,10 @@ pub async fn handle_openai_responses(
             ct
         },
         body: ProxyBody::Buffered(body),
-        route: "standard".to_string(),
+        route,
         selected_model,
         zero_token_hit: false,
-        truncation_escalated: false,
+        truncation_escalated,
         prompt_tokens: pt,
         cached_prompt_tokens: cached_pt,
         completion_tokens: ct_tok,
@@ -717,5 +1009,69 @@ mod tests {
         );
         // Must not overwrite client-managed breakpoints.
         assert_eq!(inject_anthropic_cache_breakpoints(&mut req), 0);
+    }
+
+    #[tokio::test]
+    async fn anthropic_and_responses_auto_tier_and_turn0_synthesize() {
+        let anth_cfg = UpstreamAnthropicConfig {
+            default_model: "claude-sonnet-4-5".to_string(),
+            fast_model: Some("claude-haiku-4-5".to_string()),
+            ..UpstreamAnthropicConfig::default()
+        };
+        let simple = json!({ "model": "auto", "messages": [{ "role": "user", "content": "Hi" }] });
+        assert_eq!(
+            select_anthropic_model_tier(&simple, &anth_cfg, false, false),
+            ("claude-haiku-4-5".to_string(), "fast")
+        );
+        let pinned = json!({ "model": "claude-sonnet-4-5", "messages": [{ "role": "user", "content": "Hi" }] });
+        assert_eq!(
+            select_anthropic_model_tier(&pinned, &anth_cfg, false, false),
+            ("claude-sonnet-4-5".to_string(), "standard")
+        );
+
+        let py_spec = json!({
+            "model": "auto",
+            "messages": [{ "role": "user", "content": "assert dedup([1, 2, 1]) == [1, 2]\nassert dedup([3, 3]) == [3]\n" }]
+        });
+        let resp_a = handle_anthropic_messages(
+            &serde_json::to_vec(&py_spec).unwrap(),
+            &anth_cfg,
+            PrivacyPolicy::strict_zdr(),
+            ProxyRequestMeta {
+                tenant_id: "t".to_string(),
+                usage_ledger: None,
+                auto_routing: true,
+                concise: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(resp_a.zero_token_hit);
+        assert_eq!(resp_a.status, 200);
+
+        let oai_cfg = UpstreamOpenAiConfig {
+            default_model: "gpt-4.1".to_string(),
+            fast_model: Some("gpt-4.1-mini".to_string()),
+            ..UpstreamOpenAiConfig::default()
+        };
+        let resp_spec = json!({
+            "model": "auto",
+            "input": [{ "role": "user", "content": "expect(dedup([1, 2, 1])).toEqual([1, 2]);\nexpect(dedup([4, 4])).toEqual([4]);\n" }]
+        });
+        let resp_r = handle_openai_responses(
+            &serde_json::to_vec(&resp_spec).unwrap(),
+            &oai_cfg,
+            PrivacyPolicy::strict_zdr(),
+            ProxyRequestMeta {
+                tenant_id: "t".to_string(),
+                usage_ledger: None,
+                auto_routing: true,
+                concise: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(resp_r.zero_token_hit);
+        assert_eq!(resp_r.status, 200);
     }
 }

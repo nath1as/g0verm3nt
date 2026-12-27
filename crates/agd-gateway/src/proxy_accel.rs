@@ -482,43 +482,76 @@ pub fn repair_nonstream_tool_calls(
     resp_json: &mut Value,
     dialect: UsageDialect,
 ) -> (usize, bool) {
-    if dialect != UsageDialect::OpenAi {
-        return (0, true);
-    }
     let declared = collect_declared_tool_names(req_json);
     let corpus = collect_prior_tool_corpus(req_json, dialect);
-    let Some(tcs) = resp_json
-        .pointer_mut("/choices/0/message/tool_calls")
-        .and_then(Value::as_array_mut)
-    else {
-        return (0, true);
-    };
-
     let mut repairs = 0usize;
     let mut all_valid = true;
-    for tc in tcs.iter_mut() {
-        let name = tc
-            .pointer("/function/name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if let Some(Value::String(args)) = tc.pointer_mut("/function/arguments") {
-            if serde_json::from_str::<Value>(args).is_err() {
-                if let Some(repaired) = repair_json_tool_args(args) {
-                    *args = repaired;
-                    repairs += 1;
+
+    match dialect {
+        UsageDialect::OpenAi => {
+            let Some(tcs) = resp_json
+                .pointer_mut("/choices/0/message/tool_calls")
+                .and_then(Value::as_array_mut)
+            else {
+                return (0, true);
+            };
+            for tc in tcs.iter_mut() {
+                let name = tc
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(Value::String(args)) = tc.pointer_mut("/function/arguments") {
+                    if serde_json::from_str::<Value>(args).is_err() {
+                        if let Some(repaired) = repair_json_tool_args(args) {
+                            *args = repaired;
+                            repairs += 1;
+                        } else {
+                            all_valid = false;
+                        }
+                    }
+                    if !verify_tool_call_args_against_request(&name, args, &declared, &corpus) {
+                        all_valid = false;
+                    }
                 } else {
                     all_valid = false;
                 }
             }
-            if !verify_tool_call_args_against_request(&name, args, &declared, &corpus) {
-                all_valid = false;
-            }
-        } else {
-            all_valid = false;
+            (repairs, all_valid)
         }
+        UsageDialect::OpenAiResponses => {
+            let Some(items) = resp_json.get_mut("output").and_then(Value::as_array_mut) else {
+                return (0, true);
+            };
+            for item in items.iter_mut() {
+                if item.get("type").and_then(Value::as_str) != Some("function_call") {
+                    continue;
+                }
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(Value::String(args)) = item.get_mut("arguments") {
+                    if serde_json::from_str::<Value>(args).is_err() {
+                        if let Some(repaired) = repair_json_tool_args(args) {
+                            *args = repaired;
+                            repairs += 1;
+                        } else {
+                            all_valid = false;
+                        }
+                    }
+                    if !verify_tool_call_args_against_request(&name, args, &declared, &corpus) {
+                        all_valid = false;
+                    }
+                } else {
+                    all_valid = false;
+                }
+            }
+            (repairs, all_valid)
+        }
+        UsageDialect::Anthropic => (0, true),
     }
-    (repairs, all_valid)
 }
 
 #[derive(Default)]
@@ -1039,8 +1072,181 @@ fn replace_ident_once(line: &str, old_ident: &str, new_ident: &str) -> Option<St
     None
 }
 
+struct DirectPatchFix {
+    path: String,
+    old_string: String,
+    new_string: String,
+    family: &'static str,
+}
+
+fn parse_direct_compiler_patch(
+    diag: &str,
+    req_json: &Value,
+    dialect: UsageDialect,
+) -> Option<DirectPatchFix> {
+    // 1. Rust missing import: E0433 / E0412 / E0425 with `help: consider importing ...: \`use <path>;\``
+    if (diag.contains("error[E0433]")
+        || diag.contains("error[E0412]")
+        || diag.contains("error[E0425]"))
+        && diag.contains("consider importing")
+        && let Some(use_stmt) = extract_between(diag, "use ", ";")
+    {
+        let use_line = format!("use {};", use_stmt.trim());
+        let loc_line = diag.lines().find(|l| l.trim_start().starts_with("--> "))?;
+        let path = loc_line
+            .trim_start()
+            .strip_prefix("--> ")?
+            .split(':')
+            .next()?
+            .trim()
+            .to_string();
+        let file_text = find_file_content_in_history(req_json, dialect, &path)?;
+        if file_text.contains(&use_line) {
+            return None;
+        }
+        let lines: Vec<&str> = file_text.lines().collect();
+        let anchor_idx = lines.iter().position(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with("//") && !t.starts_with("#!")
+        })?;
+        let anchor = lines[anchor_idx];
+        if file_text.matches(anchor).count() == 1 {
+            return Some(DirectPatchFix {
+                path,
+                old_string: anchor.to_string(),
+                new_string: format!("{use_line}\n{anchor}"),
+                family: "rust_use_import_synth",
+            });
+        }
+    }
+
+    // 2. Rust missing mut: E0384 / E0596 with `consider making this binding mutable: \`mut <var>\``
+    if (diag.contains("error[E0384]") || diag.contains("error[E0596]"))
+        && let Some(var_name) = extract_between(diag, "consider making this binding mutable: `mut ", "`")
+    {
+        let loc_line = diag.lines().find(|l| l.trim_start().starts_with("--> "))?;
+        let path = loc_line
+            .trim_start()
+            .strip_prefix("--> ")?
+            .split(':')
+            .next()?
+            .trim()
+            .to_string();
+        let file_text = find_file_content_in_history(req_json, dialect, &path)?;
+        let needle = format!("let {var_name}");
+        let replacement = format!("let mut {var_name}");
+        if file_text.matches(&needle).count() == 1
+            && let Some(line) = file_text.lines().find(|l| l.contains(&needle))
+        {
+            return Some(DirectPatchFix {
+                path,
+                old_string: line.to_string(),
+                new_string: line.replacen(&needle, &replacement, 1),
+                family: "rust_mut_synth",
+            });
+        }
+    }
+
+    // 3. Rust E0308 unambiguous `.to_string()`, `.as_str()`, or `&<expr>` borrow suggestion.
+    if diag.contains("error[E0308]")
+        && let Some(loc_line) = diag.lines().find(|l| l.trim_start().starts_with("--> "))
+    {
+        let loc = loc_line.trim_start().strip_prefix("--> ")?.trim();
+        let mut parts = loc.split(':');
+        let path = parts.next()?.trim().to_string();
+        let line_no: usize = parts.next()?.trim().parse().ok()?;
+        let file_text = find_file_content_in_history(req_json, dialect, &path)?;
+        let lines: Vec<&str> = file_text.lines().collect();
+        if line_no >= 1 && line_no <= lines.len() {
+            let line = lines[line_no - 1];
+            if let Some(expr) = extract_between(diag, "consider borrowing here: `&", "`")
+                && line.matches(expr).count() == 1
+                && file_text.matches(line).count() == 1
+            {
+                return Some(DirectPatchFix {
+                    path,
+                    old_string: line.to_string(),
+                    new_string: line.replacen(expr, &format!("&{expr}"), 1),
+                    family: "rust_borrow_synth",
+                });
+            }
+            for method in [".to_string()", ".as_str()"] {
+                if diag.contains(method)
+                    && let Some(expr) = extract_between(diag, "try using a conversion method: `", "`")
+                    && expr.ends_with(method)
+                {
+                    let base = expr.strip_suffix(method)?;
+                    if !base.is_empty()
+                        && line.matches(base).count() == 1
+                        && file_text.matches(line).count() == 1
+                    {
+                        return Some(DirectPatchFix {
+                            path,
+                            old_string: line.to_string(),
+                            new_string: line.replacen(base, expr, 1),
+                            family: "rust_conv_synth",
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Python missing stdlib import: NameError without "Did you mean".
+    if diag.contains("NameError:") && !diag.contains("Did you mean:")
+        && let Some(sym) = extract_between(diag, "name '", "'")
+    {
+        let import_line = match sym {
+            "json" | "re" | "os" | "sys" | "math" | "time" => format!("import {sym}"),
+            "Path" => "from pathlib import Path".to_string(),
+            "defaultdict" => "from collections import defaultdict".to_string(),
+            _ => return None,
+        };
+        let file_line = diag.lines().rev().find(|l| l.contains("File \"") && l.contains(", line "))?;
+        let path = extract_between(file_line, "File \"", "\"")?.to_string();
+        let file_text = find_file_content_in_history(req_json, dialect, &path)?;
+        if file_text.contains(&import_line) {
+            return None;
+        }
+        let first_line = file_text.lines().find(|l| !l.trim().is_empty())?;
+        if file_text.matches(first_line).count() == 1 {
+            return Some(DirectPatchFix {
+                path,
+                old_string: first_line.to_string(),
+                new_string: format!("{import_line}\n{first_line}"),
+                family: "py_stdlib_import_synth",
+            });
+        }
+    }
+
+    // 5. Go unused import: `path.go:line:col: imported and not used: "<pkg>"`
+    if diag.contains("imported and not used:")
+        && let Some(line) = diag.lines().find(|l| l.contains("imported and not used:"))
+    {
+        let mut parts = line.split(':');
+        let path = parts.next()?.trim().to_string();
+        let line_no: usize = parts.next()?.trim().parse().ok()?;
+        let file_text = find_file_content_in_history(req_json, dialect, &path)?;
+        let lines: Vec<&str> = file_text.lines().collect();
+        if line_no >= 1 && line_no <= lines.len() {
+            let target = lines[line_no - 1];
+            if file_text.matches(target).count() == 1 && target.contains('"') {
+                return Some(DirectPatchFix {
+                    path,
+                    old_string: format!("{target}\n"),
+                    new_string: String::new(),
+                    family: "go_unused_import_synth",
+                });
+            }
+        }
+    }
+
+    None
+}
+
 /// Break the "tools-present" barrier: when the latest tool message contains an unambiguous
-/// single-site compiler typo diagnostic (Rust `E0425`/`E0599`, Python `NameError`, TS `TS2552`)
+/// single-site compiler typo diagnostic (Rust `E0425`/`E0599`, Python `NameError`, TS `TS2552`),
+/// missing Rust `use` / `mut` / borrow / conversion, Python stdlib import, or Go unused import,
 /// AND the full file content is already in `messages`/`input` AND the edit tool schema matches,
 /// synthesize a verified native edit tool call at **0 upstream tokens**.
 pub fn try_zero_token_tool_call_intercept(
@@ -1076,6 +1282,26 @@ pub fn try_zero_token_tool_call_intercept(
             last.get("output").and_then(Value::as_str)?
         }
     };
+
+    if let Some(dp) = parse_direct_compiler_patch(last_diag, req_json, dialect)
+        && let Some(file_text) = find_file_content_in_history(req_json, dialect, &dp.path)
+        && file_text.matches(dp.old_string.as_str()).count() == 1
+    {
+        let patched = file_text.replacen(&dp.old_string, &dp.new_string, 1);
+        let lang = dp.path.rsplit('.').next().unwrap_or("rs");
+        if verify_completion_syntax(&format!("```{lang}\n{patched}\n```")).ok {
+            let mut args = serde_json::Map::new();
+            args.insert(edit_tool.path_key, Value::String(dp.path));
+            args.insert(edit_tool.old_key, Value::String(dp.old_string));
+            args.insert(edit_tool.new_key, Value::String(dp.new_string));
+            return Some(SynthesizedToolCall {
+                tool_name: edit_tool.tool_name,
+                call_id: "call_aess_t0_1".to_string(),
+                arguments: Value::Object(args),
+                family: dp.family,
+            });
+        }
+    }
 
     let fix = parse_compiler_typo_fix(last_diag)?;
     if fix.line == 0 {
@@ -1492,5 +1718,91 @@ mod tests {
         }
         assert!(collected_b.contains("safe"), "{collected_b}");
         let _ = srv.await;
+    }
+
+    #[test]
+    fn expanded_zero_token_tool_call_fixers_and_responses_json_repair() {
+        let edit_tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "old_string": { "type": "string" },
+                        "new_string": { "type": "string" }
+                    }
+                }
+            }
+        }]);
+
+        // 1. Rust missing `use`
+        let rs_use = json!({
+            "tools": edit_tools,
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "1", "function": { "name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}" } }] },
+                { "role": "tool", "content": "pub fn mk() -> HashMap<i32, i32> {\n    HashMap::new()\n}\n" },
+                { "role": "tool", "content": "error[E0412]: cannot find type `HashMap` in this scope\n --> src/lib.rs:1:16\nhelp: consider importing this struct: `use std::collections::HashMap;`" }
+            ]
+        });
+        let c1 = try_zero_token_tool_call_intercept(&rs_use, UsageDialect::OpenAi).expect("rust use");
+        assert_eq!(c1.family, "rust_use_import_synth");
+        assert!(c1.arguments["new_string"].as_str().unwrap().contains("use std::collections::HashMap;"));
+
+        // 2. Rust missing `mut`
+        let rs_mut = json!({
+            "tools": edit_tools,
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "1", "function": { "name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}" } }] },
+                { "role": "tool", "content": "pub fn inc() -> i32 {\n    let count = 0;\n    count += 1;\n    count\n}\n" },
+                { "role": "tool", "content": "error[E0384]: cannot assign twice to immutable variable `count`\n --> src/lib.rs:3:5\nhelp: consider making this binding mutable: `mut count`" }
+            ]
+        });
+        let c2 = try_zero_token_tool_call_intercept(&rs_mut, UsageDialect::OpenAi).expect("rust mut");
+        assert_eq!(c2.family, "rust_mut_synth");
+        assert!(c2.arguments["new_string"].as_str().unwrap().contains("let mut count = 0;"));
+
+        // 3. Python missing stdlib import
+        let py_imp = json!({
+            "tools": edit_tools,
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "1", "function": { "name": "read_file", "arguments": "{\"path\":\"app.py\"}" } }] },
+                { "role": "tool", "content": "def parse(s):\n    return json.loads(s)\n" },
+                { "role": "tool", "content": "Traceback:\n  File \"app.py\", line 2, in parse\nNameError: name 'json' is not defined" }
+            ]
+        });
+        let c3 = try_zero_token_tool_call_intercept(&py_imp, UsageDialect::OpenAi).expect("py import");
+        assert_eq!(c3.family, "py_stdlib_import_synth");
+        assert!(c3.arguments["new_string"].as_str().unwrap().contains("import json"));
+
+        // 4. Go unused import
+        let go_imp = json!({
+            "tools": edit_tools,
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "1", "function": { "name": "read_file", "arguments": "{\"path\":\"main.go\"}" } }] },
+                { "role": "tool", "content": "package main\nimport (\n    \"fmt\"\n    \"os\"\n)\nfunc main() { fmt.Println(\"hi\") }\n" },
+                { "role": "tool", "content": "main.go:4:5: imported and not used: \"os\"" }
+            ]
+        });
+        let c4 = try_zero_token_tool_call_intercept(&go_imp, UsageDialect::OpenAi).expect("go unused");
+        assert_eq!(c4.family, "go_unused_import_synth");
+        assert_eq!(c4.arguments["new_string"], "");
+
+        // 5. OpenAI Responses `function_call` JSON repair
+        let resp_req = json!({
+            "tools": [{ "name": "edit_file" }],
+            "input": [{ "type": "function_call_output", "output": "let x = 1;" }]
+        });
+        let mut resp_out = json!({
+            "output": [{
+                "type": "function_call",
+                "name": "edit_file",
+                "arguments": "{\"old_string\":\"let x = 1;\",}"
+            }]
+        });
+        let (rep, ok) = repair_nonstream_tool_calls(&resp_req, &mut resp_out, UsageDialect::OpenAiResponses);
+        assert_eq!(rep, 1);
+        assert!(ok);
     }
 }

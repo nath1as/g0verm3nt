@@ -5190,10 +5190,40 @@ fn compact_passing_bash_output(content: &str) -> String {
 fn apply_observation_masking(retained: &mut [StreamExchange], compact_tool_bytes: usize) {
     let mut edited_paths: BTreeSet<String> = BTreeSet::new();
     let total_retained = retained.len();
+    let ground_exchanges: HashSet<usize> = if total_retained >= 4 {
+        let summaries: Vec<String> = retained
+            .iter()
+            .map(|ex| {
+                let mut s = ex.user_text.clone();
+                for step in &ex.steps {
+                    for tr in &step.tool_results {
+                        s.push('\n');
+                        let take = tr.content.floor_char_boundary(tr.content.len().min(600));
+                        s.push_str(&tr.content[..take]);
+                    }
+                }
+                s
+            })
+            .collect();
+        let pairs: Vec<(&str, &str)> = summaries
+            .iter()
+            .map(|s| ("exchange", s.as_str()))
+            .collect();
+        let latest_query = retained
+            .last()
+            .map(|ex| ex.user_text.as_str())
+            .unwrap_or("");
+        aessence::code_epistemology::select_minimal_ground_turns(&pairs, latest_query, 3)
+            .into_iter()
+            .collect()
+    } else {
+        HashSet::new()
+    };
 
     for (ex_idx, ex) in retained.iter_mut().enumerate().rev() {
         let is_newest_exchange = ex_idx + 1 == total_retained;
         let is_old_completed = ex_idx + 2 < total_retained;
+        let is_ground_protected = ground_exchanges.contains(&ex_idx);
         for step in ex.steps.iter_mut().rev() {
             if !is_newest_exchange {
                 for block in &mut step.blocks {
@@ -5244,6 +5274,7 @@ fn apply_observation_masking(retained: &mut [StreamExchange], compact_tool_bytes
                     && matches!(call.name.as_str(), "search_code" | "fs_read")
                     && !tr.is_error
                     && tr.content.len() > 256
+                    && !(is_ground_protected && tr.content.len() <= compact_tool_bytes.saturating_mul(2))
                 {
                     tr.content = format!(
                         "[crystallized_observation tool={} bytes={}; archived in History]",
@@ -5281,13 +5312,97 @@ fn apply_observation_masking(retained: &mut [StreamExchange], compact_tool_bytes
 
             for (idx, tr) in step.tool_results.iter_mut().enumerate() {
                 if !masked_result_indices.contains(&idx) && tr.content.len() > compact_tool_bytes {
-                    tr.content = format!(
-                        "[compacted on rebase; {} bytes archived in History]",
-                        tr.content.len()
-                    );
+                    let orig_len = tr.content.len();
+                    let distilled = aessence::distill::distill_tool_output(&tr.content);
+                    let keep_distilled = distilled.len() <= compact_tool_bytes
+                        || (tr.is_error
+                            && distilled.len() * 100 <= orig_len * 60
+                            && distilled.len() <= compact_tool_bytes.saturating_mul(2));
+                    if keep_distilled && distilled.len() < orig_len {
+                        tr.content = distilled;
+                    } else {
+                        tr.content = format!(
+                            "[compacted on rebase; {} bytes archived in History]",
+                            orig_len
+                        );
+                    }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod observation_masking_distill_tests {
+    use super::*;
+    use agd_core::schema::{InputSource, ModelId, ProviderId, TaintLevel, TurnOutcome};
+
+    fn make_exchange(seq: u64, user_text: &str, call_name: &str, args: Value, res: &str, is_err: bool) -> StreamExchange {
+        StreamExchange {
+            node: None,
+            seq,
+            source: InputSource::InteractiveUser,
+            user_text: user_text.to_string(),
+            pre_turn_context: None,
+            images: Vec::new(),
+            taint: TaintLevel::LocalRepo,
+            steps: vec![AssistantStep {
+                model: ModelId::new(ProviderId::Local, "test"),
+                blocks: vec![ContentBlock::ToolUse(ToolCall {
+                    id: format!("c{seq}"),
+                    name: call_name.to_string(),
+                    arguments: args,
+                    malformed: None,
+                    repaired: false,
+                })],
+                tool_results: vec![ToolResult {
+                    tool_call_id: format!("c{seq}"),
+                    content: res.to_string(),
+                    is_error: is_err,
+                    taint: TaintLevel::LocalRepo,
+                }],
+                post_tool_notices: Vec::new(),
+            }],
+            outcome: TurnOutcome::Completed,
+            timestamp_ms: seq,
+        }
+    }
+
+    #[test]
+    fn apply_observation_masking_keeps_distilled_error_and_protects_ground_def() {
+        let mut test_err = String::new();
+        for i in 0..35 {
+            test_err.push_str(&format!("test suite::pass_{i} ... ok\n"));
+        }
+        test_err.push_str("test suite::bad ... FAILED\nassertion failed: 1 == 2\n");
+
+        let def_body = "pub fn computeTax(amount: i64) -> i64 {\n    // important business rule\n    let base = amount * 2;\n    let adjusted = base + 5;\n    let clamped = adjusted.max(0);\n    let rounded = (clamped + 5) / 10;\n    rounded\n}\n".repeat(2);
+        let noise_body = "unrelated file listing\n".repeat(20);
+
+        let mut retained = vec![
+            make_exchange(1, "Fix computeTax", "fs_read", json!({"path":"src/tax.rs"}), &def_body, false),
+            make_exchange(2, "noise", "fs_read", json!({"path":"src/noise.rs"}), &noise_body, false),
+            make_exchange(3, "check", "bash", json!({"command":"cargo test"}), &test_err, true),
+            make_exchange(4, "Fix computeTax", "bash", json!({"command":"echo ok"}), "ok", false),
+        ];
+
+        apply_observation_masking(&mut retained, 512);
+        assert!(
+            retained[0].steps[0].tool_results[0].content.contains("fn computeTax"),
+            "ground def should be protected: {}",
+            retained[0].steps[0].tool_results[0].content
+        );
+        assert!(
+            retained[1].steps[0].tool_results[0].content.contains("[crystallized_observation"),
+            "noise should crystallize: {}",
+            retained[1].steps[0].tool_results[0].content
+        );
+        assert!(
+            retained[2].steps[0].tool_results[0].content.contains("[35 passed tests elided]")
+                && retained[2].steps[0].tool_results[0].content.contains("assertion failed: 1 == 2"),
+            "distilled error should be kept: {}",
+            retained[2].steps[0].tool_results[0].content
+        );
     }
 }
 
