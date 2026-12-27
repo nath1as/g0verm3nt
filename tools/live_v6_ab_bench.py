@@ -445,6 +445,48 @@ def build_workload() -> list[dict[str, Any]]:
                 ],
             },
         },
+        {
+            "id": "t11_historical_think_strip",
+            "stream": False,
+            "body": {
+                "model": "qwen4-35b-a3b",
+                "max_tokens": 64,
+                "temperature": 0.0,
+                "messages": [
+                    {"role": "system", "content": "You are a concise coding assistant."},
+                    {"role": "user", "content": "Check auth.rs."},
+                    {
+                        "role": "assistant",
+                        "reasoning_content": "Examining token parsing logic line by line. " * 60,
+                        "content": "<think>" + ("Checking edge cases for expiration and signature validation. " * 60) + "</think>\nChecked auth.rs; signature check is present.",
+                    },
+                    {"role": "user", "content": "What did you check? Reply in 5 words."},
+                ],
+            },
+        },
+        {
+            "id": "t12_adt_minstack_0tok",
+            "stream": False,
+            "body": {
+                "model": "qwen4-35b-a3b",
+                "max_tokens": 256,
+                "temperature": 0.0,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": (
+                            "Implement in Rust:\n"
+                            "let mut s = MinStack::new();\n"
+                            "s.push(5);\n"
+                            "s.push(2);\n"
+                            "assert_eq!(s.min(), Some(2));\n"
+                            "assert_eq!(s.pop(), Some(2));\n"
+                            "assert_eq!(s.min(), Some(5));\n"
+                        ),
+                    }
+                ],
+            },
+        },
     ]
 
 
@@ -503,6 +545,7 @@ def run_arm(
                 "X-Agd-Coherence-Gate": "true",
                 "X-Agd-Prune-Tools": "true",
                 "X-Agd-Prefix-Coalesce": "true",
+                "X-Agd-Clarify-Ambiguous": "true",
             }
         )
 

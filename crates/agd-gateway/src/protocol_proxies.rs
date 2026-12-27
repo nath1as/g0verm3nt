@@ -215,6 +215,10 @@ pub fn compact_anthropic_messages(messages: &mut [Value]) -> usize {
             }
         }
     }
+    saved = saved.saturating_add(crate::api_limits_v7::strip_historical_reasoning(
+        messages,
+        UsageDialect::Anthropic,
+    ));
     saved = saved.saturating_add(crate::api_limits::distill_assistant_tool_narration(
         messages,
         UsageDialect::Anthropic,
@@ -254,6 +258,10 @@ pub fn compact_responses_input(input: &mut [Value]) -> usize {
             saved = saved.saturating_add(delta);
         }
     }
+    saved = saved.saturating_add(crate::api_limits_v7::strip_historical_reasoning(
+        input,
+        UsageDialect::OpenAiResponses,
+    ));
     saved = saved.saturating_add(crate::api_limits::distill_assistant_tool_narration(
         input,
         UsageDialect::OpenAiResponses,
@@ -625,7 +633,14 @@ pub async fn handle_anthropic_messages(
     }
 
     if meta.prune_tools {
-        crate::api_limits_v6::prune_turn0_mcp_tools(&mut req_json, UsageDialect::Anthropic);
+        if let Some(st) = meta.session_tools.as_deref() {
+            st.prune_or_apply_sticky_mcp_tools(&meta.tenant_id, &mut req_json, UsageDialect::Anthropic);
+        } else {
+            crate::api_limits_v6::prune_turn0_mcp_tools(&mut req_json, UsageDialect::Anthropic);
+        }
+    }
+    if meta.clarify_ambiguous {
+        crate::api_limits_v7::maybe_append_clarify_directive(&mut req_json, UsageDialect::Anthropic);
     }
     if meta.concise
         && let Some(obj) = req_json.as_object_mut()
@@ -1284,7 +1299,24 @@ pub async fn handle_openai_responses(
     }
 
     if meta.prune_tools {
-        crate::api_limits_v6::prune_turn0_mcp_tools(&mut req_json, UsageDialect::OpenAiResponses);
+        if let Some(st) = meta.session_tools.as_deref() {
+            st.prune_or_apply_sticky_mcp_tools(
+                &meta.tenant_id,
+                &mut req_json,
+                UsageDialect::OpenAiResponses,
+            );
+        } else {
+            crate::api_limits_v6::prune_turn0_mcp_tools(
+                &mut req_json,
+                UsageDialect::OpenAiResponses,
+            );
+        }
+    }
+    if meta.clarify_ambiguous {
+        crate::api_limits_v7::maybe_append_clarify_directive(
+            &mut req_json,
+            UsageDialect::OpenAiResponses,
+        );
     }
     if privacy.zero_data_retention
         && let Some(obj) = req_json.as_object_mut()
@@ -1292,7 +1324,14 @@ pub async fn handle_openai_responses(
         obj.insert("store".to_string(), json!(false));
     }
     if meta.prune_tools {
-        crate::api_limits_v6::prune_turn0_mcp_tools(&mut req_json, UsageDialect::Anthropic);
+        if let Some(st) = meta.session_tools.as_deref() {
+            st.prune_or_apply_sticky_mcp_tools(&meta.tenant_id, &mut req_json, UsageDialect::Anthropic);
+        } else {
+            crate::api_limits_v6::prune_turn0_mcp_tools(&mut req_json, UsageDialect::Anthropic);
+        }
+    }
+    if meta.clarify_ambiguous {
+        crate::api_limits_v7::maybe_append_clarify_directive(&mut req_json, UsageDialect::Anthropic);
     }
     if meta.concise
         && let Some(obj) = req_json.as_object_mut()

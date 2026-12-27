@@ -1324,13 +1324,26 @@ fn extract_between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
 }
 
 fn parse_compiler_typo_fix(diag: &str) -> Option<CompilerTypoFix> {
-    // 1. Rust: error[E0425] / E0599 with `--> path:line:col` and `similar name exists: \`new\``
-    if diag.contains("error[E0425]") || diag.contains("error[E0599]") {
+    // 1. Rust: error[E0425] / E0599 / E0412 / E0609 with `--> path:line:col` and `similar name exists: \`new\``
+    if diag.contains("error[E0425]")
+        || diag.contains("error[E0599]")
+        || diag.contains("error[E0412]")
+        || diag.contains("error[E0609]")
+    {
         let old_ident = extract_between(diag, "cannot find value `", "`")
-            .or_else(|| extract_between(diag, "no method named `", "`"))?
+            .or_else(|| extract_between(diag, "cannot find function `", "`"))
+            .or_else(|| extract_between(diag, "cannot find type `", "`"))
+            .or_else(|| extract_between(diag, "cannot find struct `", "`"))
+            .or_else(|| extract_between(diag, "cannot find macro `", "`"))
+            .or_else(|| extract_between(diag, "no method named `", "`"))
+            .or_else(|| extract_between(diag, "no field `", "`"))?
             .to_string();
         let new_ident = extract_between(diag, "similar name exists: `", "`")
-            .or_else(|| extract_between(diag, "a method with a similar name exists: `", "`"))?
+            .or_else(|| extract_between(diag, "a function with a similar name exists: `", "`"))
+            .or_else(|| extract_between(diag, "a type with a similar name exists: `", "`"))
+            .or_else(|| extract_between(diag, "a struct with a similar name exists: `", "`"))
+            .or_else(|| extract_between(diag, "a method with a similar name exists: `", "`"))
+            .or_else(|| extract_between(diag, "a field with a similar name exists: `", "`"))?
             .to_string();
         let loc_line = diag.lines().find(|l| l.trim_start().starts_with("--> "))?;
         let loc = loc_line.trim_start().strip_prefix("--> ")?.trim();
@@ -2662,6 +2675,37 @@ mod tests {
         );
         let wchunk = wrx.recv().await.unwrap();
         assert!(String::from_utf8_lossy(&wchunk).contains("let s = a - b;"));
+    }
+
+    #[test]
+    fn rust_e0425_cannot_find_function_synthesizes_zero_token_fix() {
+        let req = json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "old_string": { "type": "string" },
+                            "new_string": { "type": "string" }
+                        }
+                    }
+                }
+            }],
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"src/app.rs\"}" } }] },
+                { "role": "tool", "content": "fn compute_total(x: i32) -> i32 { x + 1 }\nfn run() { let _ = comput_total(5); }\n" },
+                { "role": "assistant", "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"cargo check\"}" } }] },
+                { "role": "tool", "content": "error[E0425]: cannot find function `comput_total` in this scope\n --> src/app.rs:2:20\nhelp: a function with a similar name exists: `compute_total`" }
+            ]
+        });
+        let hit = try_zero_token_tool_call_intercept(&req, UsageDialect::OpenAi)
+            .expect("expected E0425 function typo fix");
+        let args_s = hit.arguments.to_string();
+        assert!(args_s.contains("comput_total"), "{args_s}");
+        assert!(args_s.contains("compute_total"), "{args_s}");
     }
 
     #[test]

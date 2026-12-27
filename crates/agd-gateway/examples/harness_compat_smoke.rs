@@ -587,7 +587,20 @@ async fn main() {
     )
     .await;
     assert_eq!(st_p, 200);
-    println!("PASS v6_headers: X-Agd-Prune-Tools + X-Agd-Coherence-Gate");
+    let (st_c, _, _) = http_send(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &[
+            ("Authorization", "Bearer smoke-key"),
+            ("X-Agd-Clarify-Ambiguous", "true"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Refactor our auth flow to be cleaner"}]}"#,
+    )
+    .await;
+    assert_eq!(st_c, 200);
+    println!("PASS v6_v7_headers: X-Agd-Prune-Tools + X-Agd-Coherence-Gate + X-Agd-Clarify-Ambiguous");
 
     handle.shutdown().await;
     println!("ALL_HARNESS_COMPAT_CHECKS_PASS");

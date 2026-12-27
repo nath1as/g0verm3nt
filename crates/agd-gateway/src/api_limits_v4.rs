@@ -906,6 +906,24 @@ impl ProviderHealthTracker {
         st.cooldown_until_unix = now_unix.saturating_add(PROVIDER_COOLDOWN_SECS);
     }
 
+    /// Adaptive hold window for cold KV-prefix leader serialization, sized from rolling TTFT EMA
+    /// (`1.15x`, clamped to `250..=4000 ms`).
+    pub fn adaptive_prefix_hold_ms(&self, provider_id: Option<&str>, fallback_ms: u64) -> u64 {
+        let map = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        let ema = if let Some(pid) = provider_id {
+            map.get(pid).map_or(0.0, |s| s.ttft_ema_ms)
+        } else if let Some(def) = map.get("default") {
+            def.ttft_ema_ms
+        } else {
+            map.values().map(|s| s.ttft_ema_ms).fold(0.0f64, f64::max)
+        };
+        if ema > 0.0 && ema.is_finite() {
+            ((ema * 1.15).round() as u64).clamp(250, 4_000)
+        } else {
+            fallback_ms.clamp(250, 4_000)
+        }
+    }
+
     /// Rank eligible ZDR providers: healthy (non-cooling) before cooling, then effective USD cost,
     /// breaking near-ties (`< $0.05/M`) by lower rolling TTFT EMA.
     pub fn rank_providers<'a>(

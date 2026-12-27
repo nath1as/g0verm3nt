@@ -166,8 +166,10 @@ pub struct ProxyRequestMeta {
     pub budget_conserve: bool,
     pub coherence_gate: bool,
     pub prune_tools: bool,
+    pub clarify_ambiguous: bool,
     pub prefix_coalesce_ms: Option<u64>,
     pub prefix_pool: Option<Arc<crate::api_limits_v6::PrefixCoalescePool>>,
+    pub session_tools: Option<Arc<crate::api_limits_v7::SessionToolState>>,
     pub router_calibrator: Option<Arc<crate::api_limits_v6::OnlineRouterCalibrator>>,
     pub provider_health: Option<Arc<crate::api_limits_v4::ProviderHealthTracker>>,
     pub usage_ledger: Option<Arc<ZdrMeterLedger>>,
@@ -890,6 +892,10 @@ pub fn compact_openai_messages(messages: &mut [Value]) -> usize {
         }
     }
 
+    chars_saved = chars_saved.saturating_add(crate::api_limits_v7::strip_historical_reasoning(
+        messages,
+        UsageDialect::OpenAi,
+    ));
     chars_saved = chars_saved.saturating_add(crate::api_limits::distill_assistant_tool_narration(
         messages,
         UsageDialect::OpenAi,
@@ -1348,6 +1354,9 @@ pub fn try_zero_token_chat_intercept(req_json: &Value) -> Option<(String, &'stat
             return Some((poly.code, poly.family));
         }
         return None;
+    }
+    if let Some(hit) = crate::api_limits_v7::try_adt_turn0(last_user) {
+        return Some(hit);
     }
     if let Some(hit) = crate::api_limits_v6::try_arith_or_graph_turn0(last_user) {
         return Some(hit);
@@ -2533,10 +2542,22 @@ pub async fn handle_chat_completion(
         crate::api_limits_v2::stabilize_kv_prefix(&mut req_json, UsageDialect::OpenAi);
     }
     let pruned_chars = if meta.prune_tools {
-        crate::api_limits_v6::prune_turn0_mcp_tools(&mut req_json, UsageDialect::OpenAi) * 240
+        let count = if let Some(st) = meta.session_tools.as_deref() {
+            st.prune_or_apply_sticky_mcp_tools(
+                &meta.tenant_id,
+                &mut req_json,
+                UsageDialect::OpenAi,
+            )
+        } else {
+            crate::api_limits_v6::prune_turn0_mcp_tools(&mut req_json, UsageDialect::OpenAi)
+        };
+        count * 240
     } else {
         0
     };
+    if meta.clarify_ambiguous {
+        crate::api_limits_v7::maybe_append_clarify_directive(&mut req_json, UsageDialect::OpenAi);
+    }
     let msg_chars_saved = req_json
         .get_mut("messages")
         .and_then(Value::as_array_mut)
@@ -2937,9 +2958,18 @@ pub async fn handle_chat_completion(
 
     let _prefix_guard = if !stream
         && cache_hit_ratio < 0.05
-        && let Some(hold_ms) = meta.prefix_coalesce_ms
+        && let Some(raw_hold_ms) = meta.prefix_coalesce_ms
         && let Some(pool) = meta.prefix_pool.as_ref()
     {
+        let hold_ms = meta
+            .provider_health
+            .as_deref()
+            .map_or(raw_hold_ms, |h| {
+                h.adaptive_prefix_hold_ms(
+                    primary_provider.map(|p| p.provider_id.as_str()),
+                    raw_hold_ms,
+                )
+            });
         let pfx_key = req_json
             .get("prompt_cache_key")
             .and_then(Value::as_str)
@@ -3004,13 +3034,12 @@ pub async fn handle_chat_completion(
     };
     let (mut status, mut ct, mut body) = match primary_res {
             Ok((st, c, b)) => {
-                if let Some(p) = primary_provider
-                    && let Some(h) = meta.provider_health.as_deref()
-                {
+                if let Some(h) = meta.provider_health.as_deref() {
+                    let pid = primary_provider.map_or("default", |p| p.provider_id.as_str());
                     if matches!(st, 429 | 529 | 500..=599) {
-                        h.record_failure(&p.provider_id, now_unix_secs());
+                        h.record_failure(pid, now_unix_secs());
                     } else {
-                        h.record_success(&p.provider_id, t_req0.elapsed().as_secs_f64() * 1000.0);
+                        h.record_success(pid, t_req0.elapsed().as_secs_f64() * 1000.0);
                     }
                 }
                 (st, c, b)

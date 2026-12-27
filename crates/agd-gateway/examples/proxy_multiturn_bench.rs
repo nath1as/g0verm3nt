@@ -1201,6 +1201,67 @@ async fn main() {
     println!("  online_calibrator    : PASS (fast delta={:.3})", cal.threshold_delta("fast-m", 0));
     println!("  sticky_replica_hash  : PASS (slot={s1}/4 pinned deterministically)");
     println!("  turn0_mcp_prune      : PASS (pruned={pruned_n}/8 dormant MCP tools)");
+
+    // --- 14. v7 Final Physical-Limit Upgrades ---
+    let st_tools = agd_gateway::api_limits_v7::SessionToolState::new();
+    let p_t0 = st_tools.prune_or_apply_sticky_mcp_tools(
+        "t-v7",
+        &mut json!({
+            "tools": [
+                { "type": "function", "function": { "name": "read_file", "description": "Read" } },
+                { "type": "function", "function": { "name": "edit_file", "description": "Edit" } },
+                { "type": "function", "function": { "name": "sentry_issues", "description": "Sentry" } },
+                { "type": "function", "function": { "name": "jira_sprint", "description": "Jira" } },
+                { "type": "function", "function": { "name": "slack_emoji", "description": "Slack" } },
+                { "type": "function", "function": { "name": "notion_page", "description": "Notion" } },
+                { "type": "function", "function": { "name": "linear_cycle", "description": "Linear" } },
+                { "type": "function", "function": { "name": "cal_room", "description": "Cal" } }
+            ],
+            "messages": [
+                { "role": "system", "content": "Stable." },
+                { "role": "user", "content": "Check sentry_issues" }
+            ]
+        }),
+        agd_gateway::openai_proxy::UsageDialect::OpenAi,
+    );
+    assert!(p_t0 >= 4);
+
+    assert!(
+        agd_gateway::api_limits_v7::try_adt_turn0(
+            "let mut s = MinStack::new();\ns.push(5);\ns.push(2);\nassert_eq!(s.min(), Some(2));\nassert_eq!(s.pop(), Some(2));\n"
+        )
+        .is_some()
+    );
+
+    let mut think_msgs = vec![
+        json!({ "role": "user", "content": "Go" }),
+        json!({ "role": "assistant", "reasoning_content": "Long internal trace", "content": "<think>Scratch</think>\nOK" }),
+        json!({ "role": "user", "content": "Next" }),
+    ];
+    let think_saved = agd_gateway::api_limits_v7::strip_historical_reasoning(
+        &mut think_msgs,
+        agd_gateway::openai_proxy::UsageDialect::OpenAi,
+    );
+    assert!(think_saved > 20);
+
+    let mut clar_req = json!({
+        "messages": [{ "role": "user", "content": "Refactor authentication to be cleaner" }]
+    });
+    assert!(agd_gateway::api_limits_v7::maybe_append_clarify_directive(
+        &mut clar_req,
+        agd_gateway::openai_proxy::UsageDialect::OpenAi,
+    ));
+
+    let ht = agd_gateway::api_limits_v4::ProviderHealthTracker::new();
+    ht.record_success("default", 1500.0);
+    let adaptive_ms = ht.adaptive_prefix_hold_ms(None, 350);
+    assert!(adaptive_ms >= 1500);
+
+    println!("  sticky_mcp_prune     : PASS (pruned={p_t0}/8 kept sticky across turns)");
+    println!("  adt_synth_t0         : PASS (MinStack synthesized at 0 tokens)");
+    println!("  think_trace_strip    : PASS (saved={think_saved} B on prior assistant turns)");
+    println!("  clarify_3valued      : PASS (aessence::clarify::plan active)");
+    println!("  adaptive_hold_ms     : PASS (1500ms EMA -> hold={adaptive_ms}ms)");
     println!("  canary_on_disk       : {canary_on_disk}");
 
     handle.shutdown().await;

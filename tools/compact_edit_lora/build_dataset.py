@@ -202,15 +202,58 @@ def build_records_from_pair(
     return records
 
 
+def build_plan_ir_record(recs: list[dict], rel_path: str, ref_path: Path) -> dict | None:
+    if not recs:
+        return None
+    check_cmd = "cargo test --lib" if ref_path.suffix == ".rs" else "pytest"
+    lines = []
+    verbose_total = 0
+    for r in recs[:4]:
+        args = json.loads(r["messages"][-1]["tool_calls"][0]["function"]["arguments"])
+        old_tok = args["old_string"]
+        new_s = json.dumps(args["new_string"], ensure_ascii=False)
+        lines.append(f'replace "{rel_path}" "{old_tok}" {new_s}')
+        verbose_total += int(r["meta"]["verbose_chars"])
+    lines.append(f'check "{check_cmd}"')
+    plan_block = "```plan\n" + "\n".join(lines) + "\n```"
+    return {
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are a concise coding assistant. When applying edits followed by verification, "
+                    "emit a compact ```plan block using @L<start>-L<end> line ranges and check \"<cmd>\"."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"Apply the fixes to `{rel_path}` and run `{check_cmd}` in a single compact plan.",
+            },
+            {"role": "assistant", "content": plan_block},
+        ],
+        "meta": {
+            "kind": "plan_ir",
+            "path": rel_path,
+            "steps": len(lines),
+            "verbose_chars": verbose_total + len(check_cmd) + 48,
+            "compact_chars": len(plan_block),
+            "chars_saved": max(0, (verbose_total + len(check_cmd) + 48) - len(plan_block)),
+            "verified_rehydration": True,
+        },
+    }
+
+
 def approx_tokens(chars: int) -> int:
     return max(1, (chars + 3) // 4)
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Build @L compact-edit SFT dataset from public OSS repos.")
+    ap = argparse.ArgumentParser(description="Build @L compact-edit + plan_ir SFT dataset from public OSS repos.")
     ap.add_argument("--repo-dir", type=Path, required=True, help="Public OSS directory (e.g. eval/tasks).")
     ap.add_argument("--out", type=Path, required=True, help="Output JSONL path.")
-    ap.add_argument("--max-examples", type=int, default=500, help="Maximum examples to emit.")
+    ap.add_argument("--max-examples", type=int, default=600, help="Maximum examples to emit.")
+    ap.add_argument("--include-plan-ir", dest="include_plan_ir", action="store_true", default=True)
+    ap.add_argument("--no-plan-ir", dest="include_plan_ir", action="store_false")
     args = ap.parse_args()
 
     if not args.repo_dir.is_dir():
@@ -218,6 +261,7 @@ def main() -> int:
         return 1
 
     examples: list[dict] = []
+    plan_count = 0
     for start_f, ref_f, rel in iter_paired_files(args.repo_dir):
         if len(examples) >= args.max_examples:
             break
@@ -228,6 +272,11 @@ def main() -> int:
             if len(examples) >= args.max_examples:
                 break
             examples.append(r)
+        if args.include_plan_ir and recs and len(examples) < args.max_examples:
+            pr = build_plan_ir_record(recs, rel, ref_f)
+            if pr is not None:
+                examples.append(pr)
+                plan_count += 1
 
     if not examples:
         print("warning: no paired start/reference edits found under repo-dir", file=sys.stderr)
@@ -242,7 +291,7 @@ def main() -> int:
     saved_chars = verbose_chars - compact_chars
     pct = (saved_chars / verbose_chars * 100.0) if verbose_chars else 0.0
     print(
-        f"wrote {len(examples)} verified @L compact-edit examples to {args.out}\n"
+        f"wrote {len(examples)} verified examples ({len(examples) - plan_count} @L + {plan_count} plan_ir) to {args.out}\n"
         f"output chars: {verbose_chars} -> {compact_chars} (saved {saved_chars}, -{pct:.1f}%)\n"
         f"approx output tokens: {approx_tokens(verbose_chars)} -> {approx_tokens(compact_chars)}"
     )

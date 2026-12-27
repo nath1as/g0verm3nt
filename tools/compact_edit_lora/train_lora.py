@@ -35,17 +35,22 @@ def validate_dataset(dataset_path: Path) -> dict:
             if len(msgs) < 3:
                 raise ValueError(f"line {line_no}: expected >= 3 messages")
             tcs = msgs[-1].get("tool_calls") or []
-            if not tcs:
-                raise ValueError(f"line {line_no}: assistant turn missing tool_calls")
-            args = json.loads(tcs[0]["function"]["arguments"])
-            old_s = args.get("old_string", "")
-            if not old_s.startswith("@L"):
-                raise ValueError(f"line {line_no}: old_string does not use @L format: {old_s!r}")
             meta = row.get("meta") or {}
+            if tcs:
+                args = json.loads(tcs[0]["function"]["arguments"])
+                old_s = args.get("old_string", "")
+                if not old_s.startswith("@L"):
+                    raise ValueError(f"line {line_no}: old_string does not use @L format: {old_s!r}")
+                verbose_chars += int(meta.get("verbose_chars", len(old_s)))
+                compact_chars += int(meta.get("compact_chars", len(old_s)))
+            else:
+                content = msgs[-1].get("content") or ""
+                if "```plan" not in content:
+                    raise ValueError(f"line {line_no}: assistant turn missing tool_calls and ```plan block")
+                verbose_chars += int(meta.get("verbose_chars", len(content)))
+                compact_chars += int(meta.get("compact_chars", len(content)))
             if meta.get("verified_rehydration"):
                 verified += 1
-            verbose_chars += int(meta.get("verbose_chars", len(old_s)))
-            compact_chars += int(meta.get("compact_chars", len(old_s)))
             total += 1
     saved = verbose_chars - compact_chars
     pct = (saved / verbose_chars * 100.0) if verbose_chars else 0.0
