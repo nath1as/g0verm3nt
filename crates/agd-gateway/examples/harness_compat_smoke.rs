@@ -656,6 +656,34 @@ async fn main() {
     assert!(!dir_contains_bytes(data_dir.path(), CANARY.as_bytes()));
     println!("PASS v8_headers: POST /v1/zdr/session + X-Agd-Delta-Base + X-Agd-Virtual-Tools");
 
+    // 8. v9 Zero-Token Query + Focus Slice + No-Think Fast smoke check.
+    let v9_q = serde_json::to_vec(&json!({
+        "model": "auto",
+        "messages": [
+            { "role": "tool", "content": "{\"issues\":[{\"id\":1},{\"id\":2},{\"id\":3}]}" },
+            { "role": "user", "content": "How many issues are listed?" }
+        ]
+    }))
+    .unwrap();
+    let (st_v9, hdrs_v9, body_v9) = http_send(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &[
+            ("Authorization", "Bearer smoke-key"),
+            ("X-Agd-Zero-Token-Queries", "true"),
+            ("X-Agd-Focus-Slice", "true"),
+            ("X-Agd-No-Think-Fast", "true"),
+            ("Content-Type", "application/json"),
+        ],
+        &v9_q,
+    )
+    .await;
+    assert_eq!(st_v9, 200);
+    assert_eq!(hdrs_v9.get("x-agd-zero-token-hit").map(String::as_str), Some("true"));
+    assert!(String::from_utf8_lossy(&body_v9).contains("\"3\""));
+    println!("PASS v9_headers: X-Agd-Zero-Token-Queries (0-tok) + X-Agd-Focus-Slice + X-Agd-No-Think-Fast");
+
     handle.shutdown().await;
     println!("ALL_HARNESS_COMPAT_CHECKS_PASS");
 }

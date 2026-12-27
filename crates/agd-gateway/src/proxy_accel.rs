@@ -1456,41 +1456,128 @@ pub(crate) fn find_all_file_contents_in_history_with_last(
     target_path: &str,
     include_last: bool,
 ) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut primary = Vec::new();
+    let mut fallback = Vec::new();
     let Some(items) = (match dialect {
         UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array),
         _ => req_json.get("messages").and_then(Value::as_array),
     }) else {
-        return out;
+        return primary;
     };
     let basename = target_path.rsplit('/').next().unwrap_or(target_path);
+    let target_norm = target_path.strip_prefix("./").unwrap_or(target_path);
+
+    let is_read_name = |name: &str| {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "read_file" | "read" | "view_file" | "get_file" | "open_file"
+        )
+    };
+    let is_non_file_name = |name: &str| {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "bash"
+                | "shell"
+                | "run_command"
+                | "edit_file"
+                | "write_file"
+                | "apply_patch"
+                | "str_replace_editor"
+                | "edit"
+                | "write"
+                | "replace_in_file"
+        )
+    };
+
+    // Map tool call IDs -> (tool_name, optional_path) so bash/edit outputs are never mistaken for file reads.
+    let mut call_meta: std::collections::BTreeMap<String, (String, Option<String>)> =
+        std::collections::BTreeMap::new();
+    let extract_path_str = |raw: &Value| -> Option<String> {
+        ["path", "file_path", "filename"]
+            .into_iter()
+            .find_map(|k| raw.get(k).and_then(Value::as_str))
+            .map(|p| p.strip_prefix("./").unwrap_or(p).to_string())
+    };
+    for item in items {
+        if let Some(tcs) = item.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                if let Some(id) = tc.get("id").and_then(Value::as_str)
+                    && let Some(name) = tc.pointer("/function/name").and_then(Value::as_str)
+                {
+                    let p = tc
+                        .pointer("/function/arguments")
+                        .and_then(Value::as_str)
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .and_then(|v| extract_path_str(&v));
+                    call_meta.insert(id.to_string(), (name.to_string(), p));
+                }
+            }
+        }
+        if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+            for b in blocks {
+                if b.get("type").and_then(Value::as_str) == Some("tool_use")
+                    && let Some(id) = b.get("id").and_then(Value::as_str)
+                    && let Some(name) = b.get("name").and_then(Value::as_str)
+                {
+                    let p = b.get("input").and_then(extract_path_str);
+                    call_meta.insert(id.to_string(), (name.to_string(), p));
+                }
+            }
+        }
+        if item.get("type").and_then(Value::as_str) == Some("function_call")
+            && let Some(id) = item
+                .get("call_id")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+            && let Some(name) = item.get("name").and_then(Value::as_str)
+        {
+            let p = item
+                .get("arguments")
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|v| extract_path_str(&v));
+            call_meta.insert(id.to_string(), (name.to_string(), p));
+        }
+    }
 
     let len = items.len();
     for (idx, item) in items.iter().enumerate().rev() {
         if !include_last && idx + 1 == len {
             continue;
         }
-        let text = match dialect {
+        let (call_id, text) = match dialect {
             UsageDialect::OpenAi => {
                 if item.get("role").and_then(Value::as_str) != Some("tool") {
                     continue;
                 }
-                item.get("content").and_then(Value::as_str)
+                (
+                    item.get("tool_call_id").and_then(Value::as_str),
+                    item.get("content").and_then(Value::as_str),
+                )
             }
             UsageDialect::Anthropic => {
                 let Some(blocks) = item.get("content").and_then(Value::as_array) else {
                     continue;
                 };
-                blocks
+                let Some(b) = blocks
                     .iter()
                     .find(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
-                    .and_then(|b| b.get("content").and_then(Value::as_str))
+                else {
+                    continue;
+                };
+                (
+                    b.get("tool_use_id").and_then(Value::as_str),
+                    b.get("content").and_then(Value::as_str),
+                )
             }
             UsageDialect::OpenAiResponses => {
                 if item.get("type").and_then(Value::as_str) != Some("function_call_output") {
                     continue;
                 }
-                item.get("output").and_then(Value::as_str)
+                (
+                    item.get("call_id").and_then(Value::as_str),
+                    item.get("output").and_then(Value::as_str),
+                )
             }
         };
         let Some(txt) = text else {
@@ -1499,14 +1586,33 @@ pub(crate) fn find_all_file_contents_in_history_with_last(
         if txt.lines().count() < 2 {
             continue;
         }
+
+        if let Some(cid) = call_id
+            && let Some((name, opt_path)) = call_meta.get(cid)
+        {
+            if is_non_file_name(name) {
+                continue;
+            }
+            if is_read_name(name) {
+                let path_matches = opt_path.as_deref().is_some_and(|p| {
+                    p == target_norm || p.rsplit('/').next().unwrap_or(p) == basename
+                });
+                if path_matches {
+                    primary.push(txt.to_string());
+                }
+                continue;
+            }
+        }
+
         let prev_mentions_path = idx > 0
             && serde_json::to_string(&items[idx - 1])
                 .is_ok_and(|s| s.contains(target_path) || s.contains(basename));
         if prev_mentions_path || txt.contains(target_path) {
-            out.push(txt.to_string());
+            fallback.push(txt.to_string());
         }
     }
-    out
+    primary.extend(fallback);
+    primary
 }
 
 pub(crate) fn find_all_file_contents_in_history(

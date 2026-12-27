@@ -472,7 +472,7 @@ fn accepts_gzip(headers: &BTreeMap<String, String>) -> bool {
         .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"))
 }
 
-const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, Content-Encoding, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-Agd-Routing, X-Agd-Concise, X-Agd-Compact-Out, X-Agd-Stabilize-Prefix, X-Agd-Epistemic-Guard, X-Agd-Auto-Propagate, X-Agd-Max-Context-Tokens, X-Agd-Avoid-Long-Context-Cliff, X-Agd-Dedup-Calls, X-Agd-Tight-Output, X-Agd-Idempotency-Key, X-Agd-Max-Usd, X-Agd-Adaptive-Triage, X-Agd-Auto-Verify, X-Agd-Plan-Batch, X-Agd-Hedge-Ms, X-Agd-Coherence-Gate, X-Agd-Prune-Tools, X-Agd-Prefix-Coalesce, X-Agd-Clarify-Ambiguous, X-Agd-Virtual-Tools, X-Agd-Enforce-Compact-Schema, X-Agd-Shadow-Sample, X-Agd-Delta-Base, X-Agd-Session-Key";
+const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, Content-Encoding, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-Agd-Routing, X-Agd-Concise, X-Agd-Compact-Out, X-Agd-Stabilize-Prefix, X-Agd-Epistemic-Guard, X-Agd-Auto-Propagate, X-Agd-Max-Context-Tokens, X-Agd-Avoid-Long-Context-Cliff, X-Agd-Dedup-Calls, X-Agd-Tight-Output, X-Agd-Idempotency-Key, X-Agd-Max-Usd, X-Agd-Adaptive-Triage, X-Agd-Auto-Verify, X-Agd-Plan-Batch, X-Agd-Hedge-Ms, X-Agd-Coherence-Gate, X-Agd-Prune-Tools, X-Agd-Prefix-Coalesce, X-Agd-Clarify-Ambiguous, X-Agd-Virtual-Tools, X-Agd-Enforce-Compact-Schema, X-Agd-Shadow-Sample, X-Agd-Delta-Base, X-Agd-Session-Key, X-Agd-Gbnf-Patch, X-Agd-No-Think-Fast, X-Agd-Focus-Slice, X-Agd-Zero-Token-Queries, X-Agd-Diag-Automaton";
 const CORS_EXPOSE_HEADERS: &str = "X-Agd-Zdr, X-Agd-Training, X-Agd-Route, X-Agd-Model, X-Agd-Tokens-Saved, X-Agd-Cost-Saved-Usd, X-Agd-Zero-Token-Hit, X-Agd-Cache-Hit-Pct, X-Agd-Budget-Mode, X-Agd-Virtual-Hops, X-Agd-Delta-Digest, Retry-After";
 
 async fn write_raw_response_maybe_gzip(
@@ -688,6 +688,11 @@ fn parse_proxy_meta(
         .filter(|r| r.is_finite())
         .map(|r| r.clamp(0.0, 1.0))
         .unwrap_or(0.0);
+    let gbnf_patch = header_bool(headers, "x-agd-gbnf-patch");
+    let no_think_fast = header_bool(headers, "x-agd-no-think-fast");
+    let focus_slice = header_bool(headers, "x-agd-focus-slice");
+    let zero_token_queries = header_bool(headers, "x-agd-zero-token-queries");
+    let diag_automaton = header_bool(headers, "x-agd-diag-automaton");
     crate::openai_proxy::ProxyRequestMeta {
         tenant_id: tenant_id.to_string(),
         auto_routing,
@@ -712,6 +717,11 @@ fn parse_proxy_meta(
         virtual_tools,
         enforce_compact_schema,
         shadow_sample_rate,
+        gbnf_patch,
+        no_think_fast,
+        focus_slice,
+        zero_token_queries,
+        diag_automaton,
         prefix_pool: Some(Arc::clone(&state.prefix_pool)),
         session_tools: Some(Arc::clone(&state.session_tools)),
         router_calibrator: Some(Arc::clone(&state.router_calibrator)),
@@ -5637,6 +5647,198 @@ mod tests {
         )
         .await;
         assert_eq!(st_after, 403);
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn v9_gbnf_patch_focus_slice_zero_tok_query_and_diag_automaton_e2e() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-v9", "tenant-v9");
+
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = upstream.accept().await {
+                if let Ok(Some(req)) = read_http_request(&mut s).await
+                    && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req.body)
+                {
+                    let is_gbnf = v.get("grammar").is_some();
+                    seen_srv.lock().await.push(v);
+                    let content = if is_gbnf {
+                        "F src/app.rs\nL2     a + b\nEND\n"
+                    } else {
+                        "ok"
+                    };
+                    let payload = serde_json::json!({
+                        "id": "v9_ok",
+                        "object": "chat.completion",
+                        "model": "qwen4-fast",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": content },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 20, "completion_tokens": 8 }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let cfg = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig {
+                allow_loopback: true,
+                endpoint_url: Some(format!("http://{up_addr}/v1/chat/completions")),
+                fast_endpoint_url: Some(format!("http://{up_addr}/v1/chat/completions")),
+                default_model: "qwen4-std".to_string(),
+                fast_model: Some("qwen4-fast".to_string()),
+                ..crate::openai_proxy::UpstreamOpenAiConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(cfg, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        async fn post_v9(
+            addr: SocketAddr,
+            headers: &[(&str, &str)],
+            body: &[u8],
+        ) -> (u16, BTreeMap<String, String>, Vec<u8>) {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            let mut h = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer key-v9\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            for (k, v) in headers {
+                h.push_str(&format!("{k}: {v}\r\n"));
+            }
+            h.push_str("\r\n");
+            c.write_all(h.as_bytes()).await.unwrap();
+            c.write_all(body).await.unwrap();
+            c.flush().await.unwrap();
+            let mut raw = Vec::new();
+            c.read_to_end(&mut raw).await.unwrap();
+            let split = find_header_end(&raw).unwrap();
+            let hs = String::from_utf8_lossy(&raw[..split]);
+            let mut lines = hs.split("\r\n");
+            let code = lines
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap();
+            let mut map = BTreeMap::new();
+            for l in lines {
+                if let Some((k, v)) = l.split_once(':') {
+                    map.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                }
+            }
+            (code, map, raw[split + 4..].to_vec())
+        }
+
+        // 1. Zero-token JSON count query (0 upstream hits).
+        let q_body = serde_json::to_vec(&serde_json::json!({
+            "model": "auto",
+            "messages": [
+                { "role": "tool", "content": "{\"issues\":[1,2,3,4,5]}" },
+                { "role": "user", "content": "How many issues are listed?" }
+            ]
+        }))
+        .unwrap();
+        let (st_q, hdrs_q, body_q) = post_v9(addr, &[("X-Agd-Zero-Token-Queries", "true")], &q_body).await;
+        assert_eq!(st_q, 200);
+        assert_eq!(hdrs_q.get("x-agd-zero-token-hit").map(String::as_str), Some("true"));
+        assert!(String::from_utf8_lossy(&body_q).contains("\"5\""));
+
+        // 2. Compiled diagnostic automaton (0 upstream hits).
+        let d_body = serde_json::to_vec(&serde_json::json!({
+            "model": "auto",
+            "tools": [{ "type": "function", "function": { "name": "read_file" } }],
+            "messages": [
+                { "role": "user", "content": "Run tests." },
+                { "role": "tool", "content": "error[E0308]: bad\n --> src/config.rs:12:4\nerror[E0308]: bad\n --> src/server.rs:8:1" }
+            ]
+        }))
+        .unwrap();
+        let (st_d, hdrs_d, body_d) = post_v9(addr, &[("X-Agd-Diag-Automaton", "true")], &d_body).await;
+        assert_eq!(st_d, 200);
+        assert_eq!(hdrs_d.get("x-agd-zero-token-hit").map(String::as_str), Some("true"));
+        assert!(String::from_utf8_lossy(&body_d).contains("src/config.rs"));
+        assert_eq!(seen.lock().await.len(), 0);
+
+        // 3. Goal-conditioned focus slicing on large 60-fn Rust file.
+        let mut big_lines = vec!["//! module".to_string()];
+        for i in 0..60 {
+            big_lines.push(format!("pub fn helper_{i}(x: usize) -> usize {{\n    x + {i}\n}}"));
+        }
+        big_lines.push("pub fn parse_listen_port(raw: &str) -> u16 {\n    raw.parse().unwrap_or(0)\n}".to_string());
+        let big = big_lines.join("\n");
+        let f_body = serde_json::to_vec(&serde_json::json!({
+            "model": "auto",
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r0", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"src/config.rs\"}" } }] },
+                { "role": "tool", "tool_call_id": "r0", "content": big },
+                { "role": "user", "content": "What does parse_listen_port return?" }
+            ]
+        }))
+        .unwrap();
+        let (st_f, _, _) = post_v9(addr, &[("X-Agd-Routing", "auto"), ("X-Agd-Focus-Slice", "true")], &f_body).await;
+        assert_eq!(st_f, 200);
+
+        // 4. Zero-schema GBNF line-patch wire translates into verified edit_file tool call.
+        let g_body = serde_json::to_vec(&serde_json::json!({
+            "model": "auto",
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "old_string": { "type": "string" },
+                            "new_string": { "type": "string" }
+                        },
+                        "required": ["path", "old_string", "new_string"]
+                    }
+                }
+            }],
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"src/app.rs\"}" } }] },
+                { "role": "tool", "tool_call_id": "r1", "content": "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n" },
+                { "role": "user", "content": "Fix src/app.rs line 2 to add instead of subtract." }
+            ]
+        }))
+        .unwrap();
+        let (st_g, _, body_g) = post_v9(
+            addr,
+            &[("X-Agd-Routing", "auto"), ("X-Agd-Gbnf-Patch", "true")],
+            &g_body,
+        )
+        .await;
+        assert_eq!(st_g, 200);
+        let resp_g: serde_json::Value = serde_json::from_slice(&body_g).unwrap();
+        assert_eq!(resp_g.pointer("/choices/0/message/tool_calls/0/function/name").and_then(|v| v.as_str()), Some("edit_file"));
+        assert!(String::from_utf8_lossy(&body_g).contains("a - b"));
+        assert!(String::from_utf8_lossy(&body_g).contains("a + b"));
+
+        let caps = seen.lock().await;
+        assert_eq!(caps.len(), 2);
+        assert!(caps[0]["messages"][1]["content"].as_str().unwrap().contains("[omitted L"));
+        assert!(caps[1].get("tools").is_none());
+        assert!(caps[1].get("grammar").is_some());
 
         handle.shutdown().await;
     }

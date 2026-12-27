@@ -410,8 +410,19 @@ pub async fn handle_anthropic_messages(
         .unwrap_or(false);
 
     // Check zero-token tool-call synthesis BEFORE compaction/AST-folding mutates line numbers.
+    let orig_req_anth = req_json.clone();
     if let Some(tc) =
         crate::proxy_accel::try_zero_token_tool_call_intercept(&req_json, UsageDialect::Anthropic)
+            .or_else(|| {
+                meta.diag_automaton
+                    .then(|| {
+                        crate::api_limits_v9::try_compiled_diagnostic_probe_intercept(
+                            &req_json,
+                            UsageDialect::Anthropic,
+                        )
+                    })
+                    .flatten()
+            })
     {
         let model_label = req_json
             .get("model")
@@ -465,14 +476,52 @@ pub async fn handle_anthropic_messages(
         });
     }
 
+    if meta.zero_token_queries
+        && let Some(ans) =
+            crate::api_limits_v9::try_zero_token_history_query(&req_json, UsageDialect::Anthropic)
+    {
+        let est_saved = ((req_body.len() / 4) as u64).saturating_add(16);
+        let payload = json!({
+            "id": "msg_aess_q",
+            "type": "message",
+            "role": "assistant",
+            "model": cfg.default_model,
+            "content": [{ "type": "text", "text": ans }],
+            "stop_reason": "end_turn",
+            "usage": { "input_tokens": 0, "output_tokens": 0 }
+        });
+        let body =
+            Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| ProxyError::InvalidResponse)?);
+        return Ok(ProxyResponse {
+            status: 200,
+            content_type: "application/json".to_string(),
+            body: ProxyBody::Buffered(body),
+            route: "fast".to_string(),
+            selected_model: cfg.default_model.clone(),
+            zero_token_hit: true,
+            truncation_escalated: false,
+            prompt_tokens: 0,
+            cached_prompt_tokens: 0,
+            completion_tokens: 0,
+            tokens_saved: est_saved,
+            virtual_tool_hops: 0,
+        });
+    }
+
     if meta.stabilize_prefix {
         crate::api_limits_v2::stabilize_kv_prefix(&mut req_json, UsageDialect::Anthropic);
     }
-    let msg_saved = req_json
+    let msg_saved_pre = req_json
         .get_mut("messages")
         .and_then(Value::as_array_mut)
         .map(|msgs| compact_anthropic_messages(msgs))
         .unwrap_or(0);
+    let focus_saved = if meta.focus_slice {
+        crate::api_limits_v9::focus_slice_large_code_tools(&mut req_json, UsageDialect::Anthropic)
+    } else {
+        0
+    };
+    let msg_saved = msg_saved_pre.saturating_add(focus_saved);
     let tool_saved = compact_anthropic_tools(&mut req_json)
         .saturating_add(crate::proxy_accel::factor_mcp_tool_schemas(&mut req_json));
     let loop_detected =
@@ -689,6 +738,19 @@ pub async fn handle_anthropic_messages(
             }
             None => {}
         }
+    }
+    if meta.no_think_fast || meta.auto_routing {
+        let dec = crate::jepa_router::route_request(&req_json);
+        let feat = crate::jepa_router::extract_request_features(&req_json);
+        crate::api_limits_v9::apply_fast_no_think_controls(
+            &mut req_json,
+            UsageDialect::Anthropic,
+            &selected_model,
+            dec.regime,
+            &feat,
+            false,
+            meta.no_think_fast,
+        );
     }
     if meta.compact_out {
         crate::api_limits::append_compact_out_directive(&mut req_json, UsageDialect::Anthropic);
@@ -931,9 +993,10 @@ pub async fn handle_anthropic_messages(
         && let Ok(mut parsed) = serde_json::from_slice::<Value>(&body)
     {
         if meta.virtual_tools {
+            let mut virt_ctx = orig_req_anth.clone();
             for _hop in 0..crate::api_limits_v8::MAX_VIRTUAL_TOOL_HOPS {
                 let Some(v_results) = crate::api_limits_v8::try_execute_virtual_tool_calls(
-                    &req_json,
+                    &virt_ctx,
                     &parsed,
                     UsageDialect::Anthropic,
                 ) else {
@@ -947,6 +1010,12 @@ pub async fn handle_anthropic_messages(
                 ) {
                     break;
                 }
+                let _ = crate::api_limits_v8::append_virtual_tool_exchange(
+                    &mut virt_ctx,
+                    &parsed,
+                    &v_results,
+                    UsageDialect::Anthropic,
+                );
                 if let Ok((st_v, ct_v, body_v)) =
                     post_upstream_json_with_headers(endpoint_url, &hdrs, &req_json).await
                     && (200..300).contains(&st_v)
@@ -1156,10 +1225,21 @@ pub async fn handle_openai_responses(
         .unwrap_or(false);
 
     // Check zero-token tool-call synthesis BEFORE compaction/AST-folding mutates line numbers.
+    let orig_req_resp = req_json.clone();
     if let Some(tc) = crate::proxy_accel::try_zero_token_tool_call_intercept(
         &req_json,
         UsageDialect::OpenAiResponses,
-    ) {
+    )
+    .or_else(|| {
+        meta.diag_automaton
+            .then(|| {
+                crate::api_limits_v9::try_compiled_diagnostic_probe_intercept(
+                    &req_json,
+                    UsageDialect::OpenAiResponses,
+                )
+            })
+            .flatten()
+    }) {
         let model_label = req_json
             .get("model")
             .and_then(Value::as_str)
@@ -1212,13 +1292,60 @@ pub async fn handle_openai_responses(
         });
     }
 
+    if meta.zero_token_queries
+        && let Some(ans) = crate::api_limits_v9::try_zero_token_history_query(
+            &req_json,
+            UsageDialect::OpenAiResponses,
+        )
+    {
+        let est_saved = ((req_body.len() / 4) as u64).saturating_add(16);
+        let resp_json = json!({
+            "id": "resp_aess_q",
+            "object": "response",
+            "model": cfg.default_model,
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": ans }]
+            }],
+            "usage": { "input_tokens": 0, "output_tokens": 0, "total_tokens": 0 }
+        });
+        let body = Zeroizing::new(
+            serde_json::to_vec(&resp_json).map_err(|_| ProxyError::InvalidResponse)?,
+        );
+        return Ok(ProxyResponse {
+            status: 200,
+            content_type: "application/json".to_string(),
+            body: ProxyBody::Buffered(body),
+            route: "fast".to_string(),
+            selected_model: cfg.default_model.clone(),
+            zero_token_hit: true,
+            truncation_escalated: false,
+            prompt_tokens: 0,
+            cached_prompt_tokens: 0,
+            completion_tokens: 0,
+            tokens_saved: est_saved,
+            virtual_tool_hops: 0,
+        });
+    }
+
     if meta.stabilize_prefix {
         crate::api_limits_v2::stabilize_kv_prefix(&mut req_json, UsageDialect::OpenAiResponses);
     }
-    let input_saved = match req_json.get_mut("input") {
+    let input_saved_pre = match req_json.get_mut("input") {
         Some(Value::Array(items)) => compact_responses_input(items),
         _ => 0,
     };
+    let focus_saved_r = if meta.focus_slice {
+        crate::api_limits_v9::focus_slice_large_code_tools(
+            &mut req_json,
+            UsageDialect::OpenAiResponses,
+        )
+    } else {
+        0
+    };
+    let input_saved = input_saved_pre.saturating_add(focus_saved_r);
     let tool_saved = compact_anthropic_tools(&mut req_json)
         .saturating_add(crate::proxy_accel::factor_mcp_tool_schemas(&mut req_json));
     let loop_detected = crate::proxy_accel::detect_and_break_repeat_loop(
@@ -1437,6 +1564,20 @@ pub async fn handle_openai_responses(
         if let Some(obj) = req_json.as_object_mut() {
             obj.insert("reasoning".to_string(), json!({ "effort": effort }));
         }
+    }
+
+    if meta.no_think_fast || meta.auto_routing {
+        let dec = crate::jepa_router::route_request(&req_json);
+        let feat = crate::jepa_router::extract_request_features(&req_json);
+        crate::api_limits_v9::apply_fast_no_think_controls(
+            &mut req_json,
+            UsageDialect::OpenAiResponses,
+            &selected_model,
+            dec.regime,
+            &feat,
+            false,
+            meta.no_think_fast,
+        );
     }
 
     if meta.compact_out {
@@ -1673,9 +1814,10 @@ pub async fn handle_openai_responses(
         cached_pt = c0;
         ct_tok = o0;
         if meta.virtual_tools {
+            let mut virt_ctx = orig_req_resp.clone();
             for _hop in 0..crate::api_limits_v8::MAX_VIRTUAL_TOOL_HOPS {
                 let Some(v_results) = crate::api_limits_v8::try_execute_virtual_tool_calls(
-                    &req_json,
+                    &virt_ctx,
                     &parsed,
                     UsageDialect::OpenAiResponses,
                 ) else {
@@ -1689,6 +1831,12 @@ pub async fn handle_openai_responses(
                 ) {
                     break;
                 }
+                let _ = crate::api_limits_v8::append_virtual_tool_exchange(
+                    &mut virt_ctx,
+                    &parsed,
+                    &v_results,
+                    UsageDialect::OpenAiResponses,
+                );
                 if let Ok((st_v, ct_v, body_v)) =
                     post_upstream_json_with_headers(&endpoint_url, &hdrs, &req_json).await
                     && (200..300).contains(&st_v)

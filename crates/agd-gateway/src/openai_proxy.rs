@@ -171,6 +171,11 @@ pub struct ProxyRequestMeta {
     pub virtual_tools: bool,
     pub enforce_compact_schema: bool,
     pub shadow_sample_rate: f64,
+    pub gbnf_patch: bool,
+    pub no_think_fast: bool,
+    pub focus_slice: bool,
+    pub zero_token_queries: bool,
+    pub diag_automaton: bool,
     pub prefix_pool: Option<Arc<crate::api_limits_v6::PrefixCoalescePool>>,
     pub session_tools: Option<Arc<crate::api_limits_v7::SessionToolState>>,
     pub router_calibrator: Option<Arc<crate::api_limits_v6::OnlineRouterCalibrator>>,
@@ -2495,9 +2500,21 @@ pub async fn handle_chat_completion(
 
     // 0. Check verified zero-token native tool-call synthesis BEFORE compaction/AST-folding
     //    mutates file line numbers or replaces re-reads with stubs/deltas.
-    if let Some(tc) =
-        crate::proxy_accel::try_zero_token_tool_call_intercept(&req_json, UsageDialect::OpenAi)
-    {
+    let orig_req_for_rehydration = req_json.clone();
+    if let Some(tc) = crate::proxy_accel::try_zero_token_tool_call_intercept(
+        &req_json,
+        UsageDialect::OpenAi,
+    )
+    .or_else(|| {
+        meta.diag_automaton
+            .then(|| {
+                crate::api_limits_v9::try_compiled_diagnostic_probe_intercept(
+                    &req_json,
+                    UsageDialect::OpenAi,
+                )
+            })
+            .flatten()
+    }) {
         let model_label = req_json
             .get("model")
             .and_then(Value::as_str)
@@ -2544,6 +2561,50 @@ pub async fn handle_chat_completion(
         });
     }
 
+    // 0b. v9 #4: Zero-token in-RAM structured JSON / AST / test-summary query intercept.
+    if meta.zero_token_queries
+        && let Some(ans) =
+            crate::api_limits_v9::try_zero_token_history_query(&req_json, UsageDialect::OpenAi)
+    {
+        let id = format!("chatcmpl-aess-q-{}", now_unix_secs());
+        let est_saved = ((req_body.len() / 4) as u64).saturating_add(16);
+        if stream {
+            let sse = build_openai_sse_body(&id, &cfg.default_model, &ans, "stop");
+            return Ok(ProxyResponse {
+                status: 200,
+                content_type: "text/event-stream".to_string(),
+                body: ProxyBody::Buffered(sse),
+                route: "fast".to_string(),
+                selected_model: cfg.default_model.clone(),
+                zero_token_hit: true,
+                truncation_escalated: false,
+                prompt_tokens: 0,
+                cached_prompt_tokens: 0,
+                completion_tokens: 0,
+                tokens_saved: est_saved,
+                virtual_tool_hops: 0,
+            });
+        }
+        let payload =
+            build_openai_completion_json(&id, &cfg.default_model, &ans, 0, 0, "stop");
+        let body =
+            Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| ProxyError::InvalidResponse)?);
+        return Ok(ProxyResponse {
+            status: 200,
+            content_type: "application/json".to_string(),
+            body: ProxyBody::Buffered(body),
+            route: "fast".to_string(),
+            selected_model: cfg.default_model.clone(),
+            zero_token_hit: true,
+            truncation_escalated: false,
+            prompt_tokens: 0,
+            cached_prompt_tokens: 0,
+            completion_tokens: 0,
+            tokens_saved: est_saved,
+            virtual_tool_hops: 0,
+        });
+    }
+
     // 1. Prefix-stable KV-cache-safe tool output compaction + lossless tool schema whitespace normalization.
     if meta.stabilize_prefix {
         crate::api_limits_v2::stabilize_kv_prefix(&mut req_json, UsageDialect::OpenAi);
@@ -2565,12 +2626,20 @@ pub async fn handle_chat_completion(
     if meta.clarify_ambiguous {
         crate::api_limits_v7::maybe_append_clarify_directive(&mut req_json, UsageDialect::OpenAi);
     }
-    let msg_chars_saved = req_json
+    let msg_chars_saved_pre = req_json
         .get_mut("messages")
         .and_then(Value::as_array_mut)
         .map(|msgs| compact_openai_messages(msgs))
         .unwrap_or(0)
         .saturating_add(pruned_chars);
+    // Run focus slicing AFTER compaction so duplicate/delta reads collapse identically first.
+    // Skip focus slicing when GBNF line-patch mode is active so 1-based line numbers match exactly.
+    let focus_chars_saved = if meta.focus_slice && !(meta.gbnf_patch && !stream) {
+        crate::api_limits_v9::focus_slice_large_code_tools(&mut req_json, UsageDialect::OpenAi)
+    } else {
+        0
+    };
+    let msg_chars_saved = msg_chars_saved_pre.saturating_add(focus_chars_saved);
     let tool_chars_saved = compact_tool_definitions(&mut req_json)
         .saturating_add(crate::proxy_accel::factor_mcp_tool_schemas(&mut req_json));
     let loop_detected =
@@ -2873,7 +2942,25 @@ pub async fn handle_chat_completion(
 
     // 5c. v8 #2: Sampler-enforced `@L` compact edit schema on fast/opt-in endpoints.
     let orig_tools = req_json.get("tools").cloned();
-    let tightened_compact_schema = (use_hosted_fast || meta.enforce_compact_schema)
+    let injected_chat_template_kwargs =
+        (meta.no_think_fast || meta.auto_routing || is_auto_model)
+            && !loop_detected
+            && crate::api_limits_v9::apply_fast_no_think_controls(
+                &mut req_json,
+                UsageDialect::OpenAi,
+                &selected_model,
+                routing_regime,
+                &req_features,
+                use_hosted_fast,
+                meta.no_think_fast,
+            );
+    let gbnf_ctx = if meta.gbnf_patch && !stream {
+        crate::api_limits_v9::try_prepare_gbnf_patch_request(&mut req_json)
+    } else {
+        None
+    };
+    let tightened_compact_schema = gbnf_ctx.is_none()
+        && (use_hosted_fast || meta.enforce_compact_schema)
         && meta.compact_out
         && crate::api_limits_v8::enforce_fast_compact_edit_schema(
             &mut req_json,
@@ -3104,6 +3191,37 @@ pub async fn handle_chat_completion(
             body = body_b;
         }
     }
+    let mut gbnf_active = gbnf_ctx;
+    if status == 400
+        && let Some(ref gctx) = gbnf_active.take()
+    {
+        crate::api_limits_v9::restore_gbnf_patch_request(&mut req_json, gctx);
+        if let Ok((st_r, ct_r, body_r)) =
+            post_upstream_json(endpoint_url, active_api_key, &req_json).await
+        {
+            status = st_r;
+            ct = ct_r;
+            body = body_r;
+        }
+    }
+    if status == 400 && injected_chat_template_kwargs {
+        let lower_err = String::from_utf8_lossy(&body).to_ascii_lowercase();
+        if lower_err.contains("chat_template_kwargs")
+            || lower_err.contains("extra")
+            || lower_err.contains("unknown")
+        {
+            if let Some(obj) = req_json.as_object_mut() {
+                obj.remove("chat_template_kwargs");
+            }
+            if let Ok((st_r, ct_r, body_r)) =
+                post_upstream_json(endpoint_url, active_api_key, &req_json).await
+            {
+                status = st_r;
+                ct = ct_r;
+                body = body_r;
+            }
+        }
+    }
     if status == 400 && tightened_compact_schema {
         if let Some(ref ot) = orig_tools {
             req_json["tools"] = ot.clone();
@@ -3147,11 +3265,41 @@ pub async fn handle_chat_completion(
         pt = p0;
         cached_pt = c0;
         ct_tok = o0;
+        // v9 #1: Translate zero-schema GBNF line-patch response into verified edit_file tool calls.
+        if let Some(ref gctx) = gbnf_active.take() {
+            if let Some(translated) = crate::api_limits_v9::translate_gbnf_response_to_tool_calls(
+                &orig_req_for_rehydration,
+                &parsed,
+                gctx,
+            ) {
+                parsed = translated;
+                if let Ok(tb) = serde_json::to_vec(&parsed) {
+                    body = Zeroizing::new(tb);
+                }
+            } else {
+                crate::api_limits_v9::restore_gbnf_patch_request(&mut req_json, gctx);
+                if let Ok((st_r, ct_r, body_r)) =
+                    post_upstream_json(endpoint_url, active_api_key, &req_json).await
+                    && (200..300).contains(&st_r)
+                    && let Ok(parsed_r) = serde_json::from_slice::<Value>(&body_r)
+                {
+                    status = st_r;
+                    ct = ct_r;
+                    body = body_r;
+                    parsed = parsed_r;
+                    let (pr, cr, or) = extract_usage_counts(&parsed);
+                    pt = pt.saturating_add(pr);
+                    cached_pt = cached_pt.saturating_add(cr);
+                    ct_tok = ct_tok.saturating_add(or);
+                }
+            }
+        }
         // v8 #1: In-RAM virtual tool execution for read-only calls against unmodified history files.
         if meta.virtual_tools {
+            let mut virt_ctx = orig_req_for_rehydration.clone();
             for _hop in 0..crate::api_limits_v8::MAX_VIRTUAL_TOOL_HOPS {
                 let Some(v_results) = crate::api_limits_v8::try_execute_virtual_tool_calls(
-                    &req_json,
+                    &virt_ctx,
                     &parsed,
                     UsageDialect::OpenAi,
                 ) else {
@@ -3165,6 +3313,12 @@ pub async fn handle_chat_completion(
                 ) {
                     break;
                 }
+                let _ = crate::api_limits_v8::append_virtual_tool_exchange(
+                    &mut virt_ctx,
+                    &parsed,
+                    &v_results,
+                    UsageDialect::OpenAi,
+                );
                 if let Ok((st_v, ct_v, body_v)) =
                     post_upstream_json(endpoint_url, active_api_key, &req_json).await
                     && (200..300).contains(&st_v)
@@ -3216,27 +3370,27 @@ pub async fn handle_chat_completion(
         let mut tc_repaired = 0usize;
         if meta.compact_out {
             tc_repaired += crate::api_limits::rehydrate_compact_edit_tool_calls(
-                &req_json,
+                &orig_req_for_rehydration,
                 &mut parsed,
                 UsageDialect::OpenAi,
             );
         }
         let (rep0, mut tc_valid) = crate::proxy_accel::repair_nonstream_tool_calls(
-            &req_json,
+            &orig_req_for_rehydration,
             &mut parsed,
             UsageDialect::OpenAi,
         );
         tc_repaired += rep0;
         if meta.compact_out && rep0 > 0 && !tc_valid {
             let re2 = crate::api_limits::rehydrate_compact_edit_tool_calls(
-                &req_json,
+                &orig_req_for_rehydration,
                 &mut parsed,
                 UsageDialect::OpenAi,
             );
             if re2 > 0 {
                 tc_repaired += re2;
                 let (rep1, valid1) = crate::proxy_accel::repair_nonstream_tool_calls(
-                    &req_json,
+                    &orig_req_for_rehydration,
                     &mut parsed,
                     UsageDialect::OpenAi,
                 );
@@ -3328,7 +3482,7 @@ pub async fn handle_chat_completion(
             && selected_model != cfg.default_model
         {
             Some(crate::api_limits_v3::verify_semantic_draft(
-                &req_json,
+                &orig_req_for_rehydration,
                 &parsed,
                 UsageDialect::OpenAi,
             ))
