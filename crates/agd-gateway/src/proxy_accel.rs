@@ -1450,12 +1450,31 @@ fn parse_compiler_typo_fix(diag: &str) -> Option<CompilerTypoFix> {
     None
 }
 
-pub(crate) fn find_all_file_contents_in_history_with_last(
+/// Match a diagnostic path (possibly absolute like `/tmp/xyz/src/app.rs`) against a
+/// canonical history path (like `src/app.rs` or `./src/app.rs`).
+pub(crate) fn paths_match_suffix(history_path: &str, diag_path: &str) -> bool {
+    let h = history_path.trim().strip_prefix("./").unwrap_or(history_path.trim());
+    let d = diag_path.trim().strip_prefix("./").unwrap_or(diag_path.trim());
+    if h.is_empty() || d.is_empty() {
+        return false;
+    }
+    if h == d {
+        return true;
+    }
+    if d.ends_with(&format!("/{h}")) || h.ends_with(&format!("/{d}")) {
+        return true;
+    }
+    let hb = h.rsplit('/').next().unwrap_or(h);
+    let db = d.rsplit('/').next().unwrap_or(d);
+    hb == db && !hb.is_empty()
+}
+
+pub(crate) fn find_all_file_contents_with_paths(
     req_json: &Value,
     dialect: UsageDialect,
     target_path: &str,
     include_last: bool,
-) -> Vec<String> {
+) -> Vec<(String, String)> {
     let mut primary = Vec::new();
     let mut fallback = Vec::new();
     let Some(items) = (match dialect {
@@ -1465,7 +1484,6 @@ pub(crate) fn find_all_file_contents_in_history_with_last(
         return primary;
     };
     let basename = target_path.rsplit('/').next().unwrap_or(target_path);
-    let target_norm = target_path.strip_prefix("./").unwrap_or(target_path);
 
     let is_read_name = |name: &str| {
         matches!(
@@ -1594,11 +1612,10 @@ pub(crate) fn find_all_file_contents_in_history_with_last(
                 continue;
             }
             if is_read_name(name) {
-                let path_matches = opt_path.as_deref().is_some_and(|p| {
-                    p == target_norm || p.rsplit('/').next().unwrap_or(p) == basename
-                });
-                if path_matches {
-                    primary.push(txt.to_string());
+                if let Some(hp) = opt_path.as_deref()
+                    && paths_match_suffix(hp, target_path)
+                {
+                    primary.push((hp.to_string(), txt.to_string()));
                 }
                 continue;
             }
@@ -1608,11 +1625,23 @@ pub(crate) fn find_all_file_contents_in_history_with_last(
             && serde_json::to_string(&items[idx - 1])
                 .is_ok_and(|s| s.contains(target_path) || s.contains(basename));
         if prev_mentions_path || txt.contains(target_path) {
-            fallback.push(txt.to_string());
+            fallback.push((target_path.to_string(), txt.to_string()));
         }
     }
     primary.extend(fallback);
     primary
+}
+
+pub(crate) fn find_all_file_contents_in_history_with_last(
+    req_json: &Value,
+    dialect: UsageDialect,
+    target_path: &str,
+    include_last: bool,
+) -> Vec<String> {
+    find_all_file_contents_with_paths(req_json, dialect, target_path, include_last)
+        .into_iter()
+        .map(|(_, content)| content)
+        .collect()
 }
 
 pub(crate) fn find_all_file_contents_in_history(
@@ -2144,7 +2173,9 @@ pub fn try_zero_token_tool_call_intercept(
     if let Some(fix) = parse_compiler_typo_fix(last_diag)
         && fix.line > 0
     {
-        for file_text in find_all_file_contents_in_history(req_json, dialect, &fix.path) {
+        for (canonical_path, file_text) in
+            find_all_file_contents_with_paths(req_json, dialect, &fix.path, false)
+        {
             let lines: Vec<&str> = file_text.lines().collect();
             if fix.line > lines.len() {
                 continue;
@@ -2172,14 +2203,14 @@ pub fn try_zero_token_tool_call_intercept(
             }
 
             let patched = file_text.replacen(&old_string, &new_string, 1);
-            let lang = fix.path.rsplit('.').next().unwrap_or("rs");
+            let lang = canonical_path.rsplit('.').next().unwrap_or("rs");
             let fenced = format!("```{lang}\n{patched}\n```");
             if !verify_completion_syntax(&fenced).ok {
                 continue;
             }
 
             let mut args = serde_json::Map::new();
-            args.insert(edit_tool.path_key, Value::String(fix.path));
+            args.insert(edit_tool.path_key, Value::String(canonical_path));
             args.insert(edit_tool.old_key, Value::String(old_string));
             args.insert(edit_tool.new_key, Value::String(new_string));
 

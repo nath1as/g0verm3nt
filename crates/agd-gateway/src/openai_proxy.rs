@@ -182,6 +182,7 @@ pub struct ProxyRequestMeta {
     pub session_tools: Option<Arc<crate::api_limits_v7::SessionToolState>>,
     pub router_calibrator: Option<Arc<crate::api_limits_v6::OnlineRouterCalibrator>>,
     pub shadow_tracker: Option<Arc<crate::api_limits_v8::ShadowEquivalenceTracker>>,
+    pub endpoint_perf: Option<Arc<crate::api_limits_v11::EndpointPerfTracker>>,
     pub provider_health: Option<Arc<crate::api_limits_v4::ProviderHealthTracker>>,
     pub usage_ledger: Option<Arc<ZdrMeterLedger>>,
     pub shared_pool: Option<Arc<agd_aex::SharedPool>>,
@@ -1368,6 +1369,9 @@ pub fn try_zero_token_chat_intercept(req_json: &Value) -> Option<(String, &'stat
         return None;
     }
     if let Some(hit) = crate::api_limits_v7::try_adt_turn0(last_user) {
+        return Some(hit);
+    }
+    if let Some(hit) = crate::api_limits_v11::try_v11_lambda_turn0(last_user) {
         return Some(hit);
     }
     if let Some(hit) = crate::api_limits_v6::try_arith_or_graph_turn0(last_user) {
@@ -2634,14 +2638,26 @@ pub async fn handle_chat_completion(
         .map(|msgs| compact_openai_messages(msgs))
         .unwrap_or(0)
         .saturating_add(pruned_chars);
-    // Run focus slicing AFTER compaction so duplicate/delta reads collapse identically first.
-    // Skip focus slicing when GBNF line-patch mode is active so 1-based line numbers match exactly.
-    let focus_chars_saved = if meta.focus_slice && !(meta.gbnf_patch && !stream) {
-        crate::api_limits_v9::focus_slice_large_code_tools(&mut req_json, UsageDialect::OpenAi)
+    // Run multi-file subtraction & focus slicing AFTER compaction so duplicate/delta reads
+    // collapse identically first. When GBNF patch mode is active, preserve exact original 1-based
+    // line numbers on kept lines so L<n>/D<n>/I<n> patches compose cleanly with slicing!
+    let subtract_chars_saved = if meta.focus_slice {
+        crate::api_limits_v11::subtract_irrelevant_code_files(&mut req_json, UsageDialect::OpenAi)
     } else {
         0
     };
-    let msg_chars_saved = msg_chars_saved_pre.saturating_add(focus_chars_saved);
+    let focus_chars_saved = if meta.focus_slice {
+        crate::api_limits_v9::focus_slice_large_code_tools_anchored(
+            &mut req_json,
+            UsageDialect::OpenAi,
+            meta.gbnf_patch,
+        )
+    } else {
+        0
+    };
+    let msg_chars_saved = msg_chars_saved_pre
+        .saturating_add(subtract_chars_saved)
+        .saturating_add(focus_chars_saved);
     let tool_chars_saved = compact_tool_definitions(&mut req_json)
         .saturating_add(crate::proxy_accel::factor_mcp_tool_schemas(&mut req_json))
         .saturating_add(if meta.micro_schema {
@@ -2891,11 +2907,39 @@ pub async fn handle_chat_completion(
             out_to_in_ratio,
         );
     }
-    let use_hosted_fast = tier_route == "fast"
+    let prefix_fp =
+        crate::api_limits_v11::compute_stable_prefix_fp(&req_json, UsageDialect::OpenAi);
+    let mut use_hosted_fast = tier_route == "fast"
         && cfg
             .fast_endpoint_url
             .as_deref()
             .is_some_and(|u| !u.is_empty());
+    let std_endpoint_url = ranked_providers
+        .first()
+        .map(|p| p.endpoint_url.as_str())
+        .or(cfg.endpoint_url.as_deref())
+        .unwrap_or("");
+    let std_perf_key = format!("{std_endpoint_url}|{}", cfg.default_model);
+    if use_hosted_fast
+        && let Some(perf) = meta.endpoint_perf.as_deref()
+        && let Some(fast_url) = cfg.fast_endpoint_url.as_deref()
+    {
+        let fast_perf_key = format!("{fast_url}|{selected_model}");
+        let est_pt = (prompt_chars_total / 4) as u64;
+        if perf.should_prefer_warm_standard(
+            &meta.tenant_id,
+            prefix_fp,
+            &fast_perf_key,
+            &std_perf_key,
+            est_pt,
+            now_unix_secs(),
+        ) {
+            selected_model = cfg.default_model.clone();
+            tier_route = "standard";
+            use_hosted_fast = false;
+            req_json["model"] = Value::String(selected_model.clone());
+        }
+    }
     let primary_provider = if use_hosted_fast {
         None
     } else {
@@ -2964,7 +3008,7 @@ pub async fn handle_chat_completion(
                 use_hosted_fast,
                 meta.no_think_fast,
             );
-    let gbnf_ctx = if meta.gbnf_patch && !stream {
+    let gbnf_ctx = if meta.gbnf_patch {
         crate::api_limits_v9::try_prepare_gbnf_patch_request(&mut req_json)
     } else {
         None
@@ -2994,6 +3038,48 @@ pub async fn handle_chat_completion(
     }
 
     if stream {
+        // Streaming GBNF: run the tiny non-streaming patch call first, verify + translate,
+        // and emit standard streaming `tool_calls` SSE deltas; fall back cleanly on failure.
+        if let Some(ref gctx) = gbnf_ctx {
+            let mut gbnf_req = req_json.clone();
+            gbnf_req["stream"] = Value::Bool(false);
+            if let Some(obj) = gbnf_req.as_object_mut() {
+                obj.remove("stream_options");
+            }
+            if let Ok((gst, _, gbody)) =
+                post_upstream_json(endpoint_url, active_api_key, &gbnf_req).await
+                && (200..300).contains(&gst)
+                && let Ok(parsed) = serde_json::from_slice::<Value>(&gbody)
+                && let Some(translated) = crate::api_limits_v9::translate_gbnf_response_for_dialect(
+                    &orig_req_for_rehydration,
+                    &parsed,
+                    gctx,
+                    UsageDialect::OpenAi,
+                )
+                && let Some(sse) = crate::api_limits_v9::build_gbnf_translated_sse(
+                    &translated,
+                    UsageDialect::OpenAi,
+                )
+            {
+                let (pt, cached_pt, ct_tok) = extract_usage_counts(&parsed);
+                return Ok(ProxyResponse {
+                    status: 200,
+                    content_type: "text/event-stream".to_string(),
+                    body: ProxyBody::Buffered(sse),
+                    route: tier_route.to_string(),
+                    selected_model,
+                    zero_token_hit: false,
+                    truncation_escalated: false,
+                    prompt_tokens: pt,
+                    cached_prompt_tokens: cached_pt,
+                    completion_tokens: ct_tok,
+                    tokens_saved,
+                    virtual_tool_hops: 0,
+                });
+            }
+            crate::api_limits_v9::restore_gbnf_patch_request(&mut req_json, gctx);
+            req_json["stream"] = Value::Bool(true);
+        }
         if req_json.get("stream_options").is_none()
             && let Some(obj) = req_json.as_object_mut()
         {
@@ -3645,6 +3731,38 @@ pub async fn handle_chat_completion(
                 }
             });
         }
+    }
+
+    let elapsed_obs_ms = t_req0.elapsed().as_millis() as u64;
+    if (200..300).contains(&status)
+        && let Some(perf) = meta.endpoint_perf.as_deref()
+    {
+        let obs_url = if truncation_escalated {
+            escalate_url
+        } else {
+            endpoint_url
+        };
+        let obs_key = format!("{obs_url}|{selected_model}");
+        let had_think_leak = if injected_chat_template_kwargs {
+            let body_s = String::from_utf8_lossy(&body);
+            body_s.contains("<think>")
+                || body_s.contains("\"reasoning_content\":\"")
+                || (meta.concise && ct_tok >= 64)
+        } else {
+            false
+        };
+        perf.record_endpoint_obs(
+            &meta.tenant_id,
+            prefix_fp,
+            &obs_key,
+            pt,
+            cached_pt,
+            ct_tok,
+            elapsed_obs_ms,
+            injected_chat_template_kwargs && !truncation_escalated,
+            had_think_leak,
+            now_unix_secs(),
+        );
     }
 
     if let Some(cal) = meta.router_calibrator.as_deref()

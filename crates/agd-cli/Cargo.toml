@@ -23,12 +23,14 @@ agd-providers.workspace = true
 agd-runtime.workspace = true
 blake3.workspace = true
 ring.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 toml.workspace = true
 tracing.workspace = true
+webpki-roots.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

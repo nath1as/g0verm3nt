@@ -10,21 +10,23 @@ use std::path::Path;
 
 use crate::lessons::PatchRecipe;
 
-/// Concise GBNF grammar enforcing `F <path>\n(L<line> <new_line>|D<line>)\n...END\n`
-/// (hyphenated rule names per `llama.cpp` GBNF spec).
+/// Concise GBNF grammar enforcing `F <path>\n(L<line> <new_line>|D<line>|I<line> <new_line>)\n...END\n`
+/// (hyphenated rule names per `llama.cpp` GBNF spec; `I0 <new_line>` prepends at top of file).
 pub const LINE_PATCH_GBNF: &str = "root ::= file-block+ \"END\\n\"\n\
 file-block ::= \"F \" path \"\\n\" line-edit+\n\
-line-edit ::= (\"L\" [0-9]+ \" \" line | \"D\" [0-9]+) \"\\n\"\n\
+line-edit ::= (\"L\" [0-9]+ \" \" line | \"D\" [0-9]+ | \"I\" [0-9]+ \" \" line) \"\\n\"\n\
 path ::= [a-zA-Z0-9_./-]+\n\
 line ::= [^\\n]*\n";
 
-/// One 1-based line replacement or deletion parsed from the GBNF DSL.
+/// One 1-based line replacement, deletion, or insert-after parsed from the GBNF DSL.
+/// For `insert_after == true`, `line_no == 0` prepends before line 1.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinePatch {
     pub path: String,
     pub line_no: usize,
     pub new_line: String,
     pub delete: bool,
+    pub insert_after: bool,
 }
 
 /// Verified outcome of applying a transactional GBNF line-patch batch.
@@ -61,6 +63,21 @@ pub fn parse_line_patch_dsl(text: &str) -> Vec<LinePatch> {
                 line_no,
                 new_line: String::new(),
                 delete: true,
+                insert_after: false,
+            });
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('I')
+            && let Some(ref path) = cur_path
+            && let Some(space_idx) = rest.find(' ')
+            && let Ok(line_no) = rest[..space_idx].parse::<usize>()
+        {
+            patches.push(LinePatch {
+                path: path.clone(),
+                line_no,
+                new_line: rest[space_idx + 1..].to_string(),
+                delete: false,
+                insert_after: true,
             });
             continue;
         }
@@ -75,6 +92,7 @@ pub fn parse_line_patch_dsl(text: &str) -> Vec<LinePatch> {
                 line_no,
                 new_line: rest[space_idx + 1..].to_string(),
                 delete: false,
+                insert_after: false,
             });
         }
     }
@@ -167,7 +185,45 @@ pub fn apply_line_patches_transactional(
         let mut lines: Vec<String> = orig.lines().map(ToOwned::to_owned).collect();
 
         let mut deletions: Vec<usize> = Vec::new();
+        let mut insertions: BTreeMap<usize, Vec<String>> = BTreeMap::new();
         for edit in edits {
+            if edit.insert_after {
+                if edit.line_no > lines.len() {
+                    return Err(format!(
+                        "insert line {} out of bounds for {rel} ({} lines)",
+                        edit.line_no,
+                        lines.len()
+                    ));
+                }
+                let anchor_indent = if edit.line_no == 0 {
+                    ""
+                } else {
+                    let prev = &lines[edit.line_no - 1];
+                    let len = prev.len() - prev.trim_start().len();
+                    &prev[..len]
+                };
+                let ins_line = if !edit.new_line.is_empty()
+                    && !edit.new_line.starts_with(' ')
+                    && !edit.new_line.starts_with('\t')
+                    && !anchor_indent.is_empty()
+                {
+                    format!("{anchor_indent}{}", edit.new_line)
+                } else {
+                    edit.new_line.clone()
+                };
+                recipes.push(PatchRecipe {
+                    path: rel.clone(),
+                    find: if edit.line_no == 0 {
+                        lines.first().cloned().unwrap_or_default()
+                    } else {
+                        lines[edit.line_no - 1].clone()
+                    },
+                    replace: ins_line.clone(),
+                    verify_cmd: effective_verify.clone(),
+                });
+                insertions.entry(edit.line_no).or_default().push(ins_line);
+                continue;
+            }
             if edit.line_no == 0 || edit.line_no > lines.len() {
                 return Err(format!(
                     "line {} out of bounds for {rel} ({} lines)",
@@ -210,8 +266,24 @@ pub fn apply_line_patches_transactional(
         }
         deletions.sort_unstable();
         deletions.dedup();
-        for lno in deletions.into_iter().rev() {
-            lines.remove(lno - 1);
+        // Rebuild lines applying deletions and ordered insert-after operations in one pass.
+        if !deletions.is_empty() || !insertions.is_empty() {
+            let del_set: std::collections::BTreeSet<usize> = deletions.into_iter().collect();
+            let mut rebuilt: Vec<String> =
+                Vec::with_capacity(lines.len() + insertions.values().map(Vec::len).sum::<usize>());
+            if let Some(top) = insertions.remove(&0) {
+                rebuilt.extend(top);
+            }
+            for (idx, line) in lines.into_iter().enumerate() {
+                let lno = idx + 1;
+                if !del_set.contains(&lno) {
+                    rebuilt.push(line);
+                }
+                if let Some(after) = insertions.remove(&lno) {
+                    rebuilt.extend(after);
+                }
+            }
+            lines = rebuilt;
         }
 
         let mut updated = lines.join("\n");
@@ -322,5 +394,43 @@ mod tests {
         let updated = fs::read_to_string(&f).unwrap();
         assert!(!updated.contains("if pct == 0"));
         assert!(updated.contains("    pct\n"));
+    }
+
+    #[test]
+    fn parse_and_apply_supports_insert_top_and_insert_after_mixed() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let f = src_dir.join("guard.rs");
+        fs::write(
+            &f,
+            "pub fn safe_div(a: i64, b: i64) -> Option<i64> {\n    let x = a;\n    Some(x / b)\n}\n",
+        )
+        .unwrap();
+
+        let dsl = "F src/guard.rs\nI0 // header\nI1 if b == 0 { return None; }\nD2\nL3 Some(a / b)\nEND\n";
+        let patches = parse_line_patch_dsl(dsl);
+        assert_eq!(patches.len(), 4);
+        assert!(patches[0].insert_after && patches[0].line_no == 0);
+        assert!(patches[1].insert_after && patches[1].line_no == 1);
+        assert!(patches[2].delete && patches[2].line_no == 2);
+        let applied = apply_line_patches_transactional(dir.path(), &patches, Some("")).unwrap();
+        assert_eq!(applied.files, vec!["src/guard.rs".to_string()]);
+        let updated = fs::read_to_string(&f).unwrap();
+        assert_eq!(
+            updated,
+            "// header\npub fn safe_div(a: i64, b: i64) -> Option<i64> {\nif b == 0 { return None; }\n    Some(a / b)\n}\n"
+        );
+    }
+
+    #[test]
+    fn insert_after_out_of_bounds_returns_err() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let f = src_dir.join("tiny.rs");
+        fs::write(&f, "fn f() {}\n").unwrap();
+        let patches = parse_line_patch_dsl("F src/tiny.rs\nI99 // bad\nEND\n");
+        assert!(apply_line_patches_transactional(dir.path(), &patches, Some("")).is_err());
     }
 }

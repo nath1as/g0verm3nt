@@ -1,0 +1,288 @@
+{
+  "timestamp_utc": "2026-12-27T22:54:47.397060+00:00",
+  "model": "Qwen4-35B-A3B-UD-IQ4_XS",
+  "arm_b_direct": {
+    "arm": "direct_llama",
+    "passed": 11,
+    "total": 12,
+    "pass_at_1_pct": 91.7,
+    "prompt_tokens": 11677,
+    "completion_tokens": 2339,
+    "total_tokens": 14016,
+    "zero_token_hits": 0,
+    "wall_ms": 89868.8,
+    "tasks": [
+      {
+        "id": "rust_e0425_typo",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 659,
+        "completion_tokens": 62,
+        "zero_token_hit": false,
+        "zk_cache_hit": false,
+        "wall_ms": 3477.4,
+        "detail": "\nrunning 1 test\ntest tests::t_run ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+      },
+      {
+        "id": "rust_clamp_boundary",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 732,
+        "completion_tokens": 64,
+        "zero_token_hit": false,
+        "zk_cache_hit": false,
+        "wall_ms": 3662.5,
+        "detail": "\nrunning 3 tests\ntest tests::t_hi ... ok\ntest tests::t_mid ... ok\ntest tests::t_zero ... ok\n\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+      },
+      {
+        "id": "rust_big_file_port",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 2013,
+        "completion_tokens": 130,
+        "zero_token_hit": false,
+        "zk_cache_hit": false,
+        "wall_ms": 7081.0,
+        "detail": "\nrunning 2 tests\ntest tests::t_one ... ok\ntest tests::t_zero ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+      },
+      {
+        "id": "py_off_by_one",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 581,
+        "completion_tokens": 86,
+        "zero_token_hit": false,
+        "zk_cache_hit": false,
+        "wall_ms": 3664.2,
+        "detail": ".\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n"
+      },
+      {
+        "id": "py_merge_scores",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 700,
+        "completion_tokens": 115,
+        "zero_token_hit": false,
+        "zk_cache_hit": false,
+        "wall_ms": 3825.8,
+        "detail": ".\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n"
+      },
+      {
+        "id": "rust_minstack_synth",
+        "passed": false,
+        "turns": 1,
+        "prompt_tokens": 82,
+        "completion_tokens": 512,
+        "zero_token_hit": false,
+        "wall_ms": 13810.0,
+        "detail": "warning: unused import: `super::*`\n --> /tmp/tmptrzcb6c6/src/minstack.rs:3:9\n  |\n3 |     use super::*;\n  |         ^^^^^^^^\n  |\n  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by de"
+      },
+      {
+        "id": "rust_insert_guard_gbnf",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 671,
+        "completion_tokens": 128,
+        "zero_token_hit": false,
+        "zk_cache_hit": false,
+        "wall_ms": 4751.7,
+        "detail": "\nrunning 2 tests\ntest tests::t_ok ... ok\ntest tests::t_zero ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+      },
+      {
+        "id": "rust_assert_eq_off_by_one",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 634,
+        "completion_tokens": 88,
+        "zero_token_hit": false,
+        "zk_cache_hit": false,
+        "wall_ms": 3543.5,
+        "detail": "\nrunning 1 test\ntest tests::t_four ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+      },
+      {
+        "id": "rust_str_synth_turn0",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 83,
+        "completion_tokens": 512,
+        "zero_token_hit": false,
+        "wall_ms": 12762.2,
+        "detail": "\nrunning 1 test\ntest tests::t_s ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+      },
+      {
+        "id": "rust_seq_fold_turn0",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 92,
+        "completion_tokens": 512,
+        "zero_token_hit": false,
+        "wall_ms": 12535.5,
+        "detail": "\nrunning 1 test\ntest tests::t_q ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+      },
+      {
+        "id": "rust_multifile_subtraction",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 4876,
+        "completion_tokens": 61,
+        "zero_token_hit": false,
+        "zk_cache_hit": false,
+        "wall_ms": 13838.1,
+        "detail": "\nrunning 2 tests\ntest tests::t_over ... ok\ntest tests::t_eq ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+      },
+      {
+        "id": "py_branch_retry_zk_cache",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 554,
+        "completion_tokens": 69,
+        "zero_token_hit": false,
+        "zk_cache_hit": false,
+        "wall_ms": 1587.1,
+        "detail": ".\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n"
+      }
+    ]
+  },
+  "arm_a_gateway_v11": {
+    "arm": "agd_gateway_v11",
+    "passed": 12,
+    "total": 12,
+    "pass_at_1_pct": 100.0,
+    "prompt_tokens": 6577,
+    "completion_tokens": 183,
+    "total_tokens": 6760,
+    "zero_token_hits": 6,
+    "wall_ms": 28026.0,
+    "tasks": [
+      {
+        "id": "rust_e0425_typo",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 530,
+        "completion_tokens": 26,
+        "zero_token_hit": false,
+        "zk_cache_hit": false,
+        "wall_ms": 2945.9,
+        "detail": "\nrunning 1 test\ntest tests::t_run ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+      },
+      {
+        "id": "rust_clamp_boundary",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 624,
+        "completion_tokens": 12,
+        "zero_token_hit": false,
+        "zk_cache_hit": false,
+        "wall_ms": 3093.5,
+        "detail": "\nrunning 3 tests\ntest tests::t_mid ... ok\ntest tests::t_hi ... ok\ntest tests::t_zero ... ok\n\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+      },
+      {
+        "id": "rust_big_file_port",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 1755,
+        "completion_tokens": 33,
+        "zero_token_hit": false,
+        "zk_cache_hit": false,
+        "wall_ms": 5199.8,
+        "detail": "\nrunning 2 tests\ntest tests::t_one ... ok\ntest tests::t_zero ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+      },
+      {
+        "id": "py_off_by_one",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "zero_token_hit": true,
+        "zk_cache_hit": false,
+        "wall_ms": 0.5,
+        "detail": ".\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n"
+      },
+      {
+        "id": "py_merge_scores",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 785,
+        "completion_tokens": 72,
+        "zero_token_hit": false,
+        "zk_cache_hit": false,
+        "wall_ms": 3738.2,
+        "detail": ".\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n"
+      },
+      {
+        "id": "rust_minstack_synth",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "zero_token_hit": true,
+        "wall_ms": 0.4,
+        "detail": "\nrunning 1 test\ntest tests::t_ms ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+      },
+      {
+        "id": "rust_insert_guard_gbnf",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 552,
+        "completion_tokens": 22,
+        "zero_token_hit": false,
+        "zk_cache_hit": false,
+        "wall_ms": 2665.0,
+        "detail": "\nrunning 2 tests\ntest tests::t_ok ... ok\ntest tests::t_zero ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+      },
+      {
+        "id": "rust_assert_eq_off_by_one",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "zero_token_hit": true,
+        "zk_cache_hit": false,
+        "wall_ms": 0.5,
+        "detail": "\nrunning 1 test\ntest tests::t_four ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+      },
+      {
+        "id": "rust_str_synth_turn0",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "zero_token_hit": true,
+        "wall_ms": 0.8,
+        "detail": "\nrunning 1 test\ntest tests::t_s ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+      },
+      {
+        "id": "rust_seq_fold_turn0",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "zero_token_hit": true,
+        "wall_ms": 0.4,
+        "detail": "\nrunning 1 test\ntest tests::t_q ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+      },
+      {
+        "id": "rust_multifile_subtraction",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 2331,
+        "completion_tokens": 18,
+        "zero_token_hit": false,
+        "zk_cache_hit": false,
+        "wall_ms": 6707.9,
+        "detail": "\nrunning 2 tests\ntest tests::t_over ... ok\ntest tests::t_eq ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+      },
+      {
+        "id": "py_branch_retry_zk_cache",
+        "passed": true,
+        "turns": 1,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "zero_token_hit": true,
+        "zk_cache_hit": true,
+        "wall_ms": 0.4,
+        "detail": ".\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n"
+      }
+    ]
+  }
+}

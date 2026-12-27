@@ -1,21 +1,26 @@
-//! Drop-in local loopback shim (`agd shim`) that unlocks gzip + zero-knowledge delta wire
-//! transport (`POST /v1/zdr/session` + `X-Agd-Delta-Base`) and the full optimization header
-//! profile for unmodified OpenAI / Anthropic / Responses coding harnesses.
+//! Drop-in local loopback shim (`agd shim`) that unlocks HTTPS TLS 1.3 resumption,
+//! HTTP/1.1 keep-alive pooling, real-time SSE pass-through, gzip + client-keyed delta wire
+//! transport (`POST /v1/zdr/session` + `X-Agd-Delta-Base`), client-keyed response caching
+//! (`X-Agd-Zk-Cache`), and the full optimization header profile for unmodified OpenAI,
+//! Anthropic, and Responses coding harnesses.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agd_gateway::api_limits_v3::{SavingsReceipt, verify_savings_receipt};
 use agd_gateway::api_limits_v4::{gzip_compress, gzip_decompress};
 use clap::Args;
 use ring::rand::{SecureRandom, SystemRandom};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
@@ -24,6 +29,10 @@ use crate::{CliError, Result};
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_THREADS: usize = 16;
+const POOL_MAX_IDLE: usize = 4;
+const POOL_IDLE_TTL: Duration = Duration::from_secs(45);
+
+type TlsConn = StreamOwned<ClientConnection, std::net::TcpStream>;
 
 /// CLI arguments for `agd shim`.
 #[derive(Debug, Clone, PartialEq, Args)]
@@ -31,7 +40,7 @@ pub struct ShimArgs {
     /// Local loopback address for harnesses to target (`OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL`).
     #[arg(long, default_value = "127.0.0.1:8088")]
     pub listen: SocketAddr,
-    /// Upstream gateway base URL (e.g. `http://127.0.0.1:18090`).
+    /// Upstream gateway base URL (`http://` or `https://`).
     #[arg(long, default_value = "http://127.0.0.1:18090")]
     pub upstream: String,
     /// Optional explicit API key forwarded as `Authorization: Bearer <key>`.
@@ -46,9 +55,38 @@ pub struct ShimArgs {
     /// Disable automatic client-keyed delta wire compression.
     #[arg(long)]
     pub disable_delta: bool,
+    /// Disable automatic client-keyed encrypted response caching.
+    #[arg(long)]
+    pub disable_zk_cache: bool,
     /// Enable zero-schema line-patch mode for self-hosted fast endpoints.
     #[arg(long)]
     pub enable_gbnf_patch: bool,
+    /// Print ready-to-paste harness setup snippet (`claude`, `codex`, `cursor`, `cline`, `openai`) and exit.
+    #[arg(long)]
+    pub print_env: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UpstreamConfig {
+    is_https: bool,
+    host: String,
+    port: u16,
+    base_path: String,
+}
+
+impl UpstreamConfig {
+    fn host_header(&self) -> String {
+        let default_port = if self.is_https { 443 } else { 80 };
+        if self.port == default_port {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    fn connect_addr(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -66,18 +104,90 @@ struct ShimMetrics {
     raw_upload_bytes: u64,
     wire_upload_bytes: u64,
     delta_hits: u64,
+    zk_cache_hits: u64,
+    keepalive_reuses: u64,
     next_seq: u64,
     threads: BTreeMap<[u8; 32], ThreadCheckpoint>,
 }
 
+struct Pooled<T> {
+    conn: T,
+    inserted_at: Instant,
+}
+
+struct ConnPool {
+    tcp: Mutex<VecDeque<Pooled<TcpStream>>>,
+    tls: Mutex<VecDeque<Pooled<TlsConn>>>,
+}
+
+impl ConnPool {
+    fn new() -> Self {
+        Self {
+            tcp: Mutex::new(VecDeque::new()),
+            tls: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn take_tcp(&self) -> Option<TcpStream> {
+        let mut q = self.tcp.lock().ok()?;
+        let now = Instant::now();
+        while let Some(p) = q.pop_front() {
+            if now.duration_since(p.inserted_at) <= POOL_IDLE_TTL {
+                return Some(p.conn);
+            }
+        }
+        None
+    }
+
+    fn put_tcp(&self, conn: TcpStream) {
+        if let Ok(mut q) = self.tcp.lock() {
+            let now = Instant::now();
+            q.retain(|p| now.duration_since(p.inserted_at) <= POOL_IDLE_TTL);
+            while q.len() >= POOL_MAX_IDLE {
+                let _ = q.pop_front();
+            }
+            q.push_back(Pooled {
+                conn,
+                inserted_at: now,
+            });
+        }
+    }
+
+    fn take_tls(&self) -> Option<TlsConn> {
+        let mut q = self.tls.lock().ok()?;
+        let now = Instant::now();
+        while let Some(p) = q.pop_front() {
+            if now.duration_since(p.inserted_at) <= POOL_IDLE_TTL {
+                return Some(p.conn);
+            }
+        }
+        None
+    }
+
+    fn put_tls(&self, conn: TlsConn) {
+        if let Ok(mut q) = self.tls.lock() {
+            let now = Instant::now();
+            q.retain(|p| now.duration_since(p.inserted_at) <= POOL_IDLE_TTL);
+            while q.len() >= POOL_MAX_IDLE {
+                let _ = q.pop_front();
+            }
+            q.push_back(Pooled {
+                conn,
+                inserted_at: now,
+            });
+        }
+    }
+}
+
 /// Shared volatile-RAM state for one `agd shim` process.
 pub struct ShimState {
-    upstream_host: String,
-    upstream_port: u16,
-    upstream_base_path: String,
+    upstream: UpstreamConfig,
+    tls_config: Arc<ClientConfig>,
+    pool: Arc<ConnPool>,
     api_key: Option<Zeroizing<String>>,
     tenant: Option<String>,
     disable_delta: bool,
+    disable_zk_cache: bool,
     enable_gbnf_patch: bool,
     session_key: Zeroizing<String>,
     metrics: Mutex<ShimMetrics>,
@@ -90,6 +200,8 @@ pub struct ShimStats {
     pub wire_upload_bytes: u64,
     pub upload_saved_pct: f64,
     pub delta_hits: u64,
+    pub zk_cache_hits: u64,
+    pub keepalive_reuses: u64,
     pub receipt_verified: Option<bool>,
     pub receipt_savings_pct: Option<f64>,
     pub receipt_verified_equivalence_pct: Option<f64>,
@@ -122,29 +234,86 @@ fn generate_session_key() -> Zeroizing<String> {
     Zeroizing::new(s)
 }
 
-fn parse_http_upstream(url: &str) -> Result<(String, u16, String)> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| CliError::InvalidArgument("agd shim supports http:// loopback/proxy upstreams".into()))?;
-    let (host_port, path) = match rest.find('/') {
+fn parse_upstream_url(url: &str) -> Result<UpstreamConfig> {
+    let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(CliError::InvalidArgument(
+            "agd shim upstream must start with http:// or https://".into(),
+        ));
+    };
+    let (host_port, base_path) = match rest.find('/') {
         Some(i) => (&rest[..i], rest[i..].trim_end_matches('/').to_string()),
         None => (rest, String::new()),
     };
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (
-            h.to_string(),
-            p.parse::<u16>()
-                .map_err(|_| CliError::InvalidArgument(format!("invalid upstream port: {p}")))?,
-        ),
-        None => (host_port.to_string(), 80),
+    let default_port = if is_https { 443 } else { 80 };
+    let has_port = if host_port.starts_with('[') {
+        host_port.contains("]:")
+    } else {
+        host_port.contains(':')
     };
-    Ok((host, port, path))
+    let (host, port) = if has_port {
+        let (h_part, p_part) = host_port.rsplit_once(':').unwrap();
+        let port = p_part
+            .parse::<u16>()
+            .map_err(|_| CliError::InvalidArgument(format!("invalid upstream port: {p_part}")))?;
+        (h_part.trim_matches(&['[', ']'][..]).to_string(), port)
+    } else {
+        (host_port.trim_matches(&['[', ']'][..]).to_string(), default_port)
+    };
+    if host.is_empty() {
+        return Err(CliError::InvalidArgument("empty upstream host".into()));
+    }
+    Ok(UpstreamConfig {
+        is_https,
+        host,
+        port,
+        base_path,
+    })
+}
+
+fn build_tls_client_config() -> Arc<ClientConfig> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut cfg = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.resumption = rustls::client::Resumption::in_memory_sessions(32);
+    Arc::new(cfg)
+}
+
+pub fn format_print_env(target: &str, listen: SocketAddr) -> Result<String> {
+    let base = format!("http://{listen}");
+    let out = match target.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" => format!(
+            "# Claude Code via local agd shim (delta wire + response cache + ZDR)\nexport ANTHROPIC_BASE_URL=\"{base}\"\nexport ANTHROPIC_API_KEY=\"${{AGD_API_KEY:-your-gateway-key}}\"\n"
+        ),
+        "codex" => format!(
+            "# Codex CLI via local agd shim\nexport OPENAI_BASE_URL=\"{base}/v1\"\nexport OPENAI_API_KEY=\"${{AGD_API_KEY:-your-gateway-key}}\"\n"
+        ),
+        "cursor" => format!(
+            "# Cursor settings -> Models -> Override OpenAI Base URL\nBase URL: {base}/v1\nAPI Key:  ${{AGD_API_KEY:-your-gateway-key}}\n"
+        ),
+        "cline" => format!(
+            "# Cline settings -> API Provider: OpenAI Compatible\nBase URL: {base}/v1\nAPI Key:  ${{AGD_API_KEY:-your-gateway-key}}\nModel ID: auto\n"
+        ),
+        "openai" => format!(
+            "# OpenAI SDK / generic harness via local agd shim\nexport OPENAI_BASE_URL=\"{base}/v1\"\nexport OPENAI_API_KEY=\"${{AGD_API_KEY:-your-gateway-key}}\"\n"
+        ),
+        other => {
+            return Err(CliError::InvalidArgument(format!(
+                "unknown --print-env target `{other}` (expected claude, codex, cursor, cline, or openai)"
+            )));
+        }
+    };
+    Ok(out)
 }
 
 impl ShimState {
     pub fn from_args(args: &ShimArgs) -> Result<Self> {
-        let (upstream_host, upstream_port, upstream_base_path) =
-            parse_http_upstream(&args.upstream)?;
+        let upstream = parse_upstream_url(&args.upstream)?;
         let api_key = args
             .api_key
             .clone()
@@ -152,12 +321,13 @@ impl ShimState {
             .filter(|s| !s.trim().is_empty())
             .map(Zeroizing::new);
         Ok(Self {
-            upstream_host,
-            upstream_port,
-            upstream_base_path,
+            upstream,
+            tls_config: build_tls_client_config(),
+            pool: Arc::new(ConnPool::new()),
             api_key,
             tenant: args.tenant.clone(),
             disable_delta: args.disable_delta,
+            disable_zk_cache: args.disable_zk_cache,
             enable_gbnf_patch: args.enable_gbnf_patch,
             session_key: generate_session_key(),
             metrics: Mutex::new(ShimMetrics::default()),
@@ -200,12 +370,17 @@ pub async fn spawn_shim(args: ShimArgs) -> Result<ShimHandle> {
 }
 
 pub async fn run_shim(args: ShimArgs) -> Result<()> {
+    if let Some(ref target) = args.print_env {
+        print!("{}", format_print_env(target, args.listen)?);
+        return Ok(());
+    }
     let handle = spawn_shim(args.clone()).await?;
     println!(
-        "agd shim listening on http://{} -> {} (delta={})",
+        "agd shim listening on http://{} -> {} (delta={}, zk_cache={})",
         handle.local_addr,
         args.upstream,
-        !args.disable_delta
+        !args.disable_delta,
+        !args.disable_zk_cache
     );
     tokio::signal::ctrl_c().await?;
     handle.shutdown().await;
@@ -222,6 +397,89 @@ struct ParsedHttpReq {
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn parse_status_and_headers(head: &[u8]) -> (u16, BTreeMap<String, String>) {
+    let hs = String::from_utf8_lossy(head);
+    let mut lines = hs.split("\r\n");
+    let code = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(502);
+    let mut rh = BTreeMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            rh.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    (code, rh)
+}
+
+fn build_upstream_head(
+    upstream: &UpstreamConfig,
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+    body_len: usize,
+) -> String {
+    let full_path = format!("{}{path}", upstream.base_path);
+    let mut head = format!(
+        "{method} {full_path} HTTP/1.1\r\nHost: {}\r\nContent-Length: {body_len}\r\nConnection: keep-alive\r\n",
+        upstream.host_header()
+    );
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    head
+}
+
+fn is_keep_alive_resp(rh: &BTreeMap<String, String>) -> bool {
+    !rh.get("connection")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("close"))
+}
+
+fn decode_chunked_sync<R: std::io::Read>(
+    reader: &mut R,
+    initial: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    let mut buf = initial.to_vec();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut tmp = [0u8; 4096];
+    loop {
+        let size_end = loop {
+            if let Some(rel) = buf[pos..].windows(2).position(|w| w == b"\r\n") {
+                break pos + rel;
+            }
+            let n = reader.read(&mut tmp)?;
+            if n == 0 {
+                return Ok(out);
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let sz_line = String::from_utf8_lossy(&buf[pos..size_end]);
+        let sz = usize::from_str_radix(
+            sz_line.split(';').next().unwrap_or("").trim(),
+            16,
+        )
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad chunk size"))?;
+        pos = size_end + 2;
+        if sz == 0 {
+            return Ok(out);
+        }
+        while buf.len() < pos + sz + 2 {
+            let n = reader.read(&mut tmp)?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let end = (pos + sz).min(buf.len());
+        out.extend_from_slice(&buf[pos..end]);
+        pos = (pos + sz + 2).min(buf.len());
+    }
 }
 
 async fn read_http_req(stream: &mut TcpStream) -> std::io::Result<Option<ParsedHttpReq>> {
@@ -285,6 +543,188 @@ async fn read_http_req(stream: &mut TcpStream) -> std::io::Result<Option<ParsedH
     }))
 }
 
+async fn read_http_resp_async(
+    stream: &mut TcpStream,
+) -> std::io::Result<(u16, BTreeMap<String, String>, Vec<u8>)> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 4096];
+    let split = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() >= MAX_HEADER_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "upstream headers too large",
+            ));
+        }
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "upstream closed before headers",
+            ));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let (code, rh) = parse_status_and_headers(&buf[..split]);
+    let rest = &buf[split + 4..];
+    let body = if let Some(cl) = rh.get("content-length").and_then(|v| v.parse::<usize>().ok()) {
+        let cl = cl.min(MAX_BODY_BYTES);
+        let mut out = rest.to_vec();
+        while out.len() < cl {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&tmp[..n]);
+        }
+        out.truncate(cl);
+        out
+    } else if rh
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+    {
+        let mut cbuf = rest.to_vec();
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        loop {
+            let size_end = loop {
+                if let Some(rel) = cbuf[pos..].windows(2).position(|w| w == b"\r\n") {
+                    break pos + rel;
+                }
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    return Ok((code, rh, out));
+                }
+                cbuf.extend_from_slice(&tmp[..n]);
+            };
+            let sz_line = String::from_utf8_lossy(&cbuf[pos..size_end]);
+            let sz = usize::from_str_radix(
+                sz_line.split(';').next().unwrap_or("").trim(),
+                16,
+            )
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad chunk size"))?;
+            pos = size_end + 2;
+            if sz == 0 {
+                break;
+            }
+            while cbuf.len() < pos + sz + 2 {
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    break;
+                }
+                cbuf.extend_from_slice(&tmp[..n]);
+            }
+            let end = (pos + sz).min(cbuf.len());
+            out.extend_from_slice(&cbuf[pos..end]);
+            pos = (pos + sz + 2).min(cbuf.len());
+        }
+        out
+    } else {
+        let mut out = rest.to_vec();
+        stream.read_to_end(&mut out).await?;
+        out
+    };
+    Ok((code, rh, body))
+}
+
+fn open_tls_conn(upstream: &UpstreamConfig, tls_cfg: Arc<ClientConfig>) -> std::io::Result<TlsConn> {
+    let tcp = std::net::TcpStream::connect(upstream.connect_addr())?;
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(120)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
+    let server_name = ServerName::try_from(upstream.host.clone())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid TLS host"))?;
+    let conn = ClientConnection::new(tls_cfg, server_name)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    Ok(StreamOwned::new(conn, tcp))
+}
+
+fn send_upstream_tls_sync(
+    upstream: &UpstreamConfig,
+    tls_cfg: Arc<ClientConfig>,
+    pool: Arc<ConnPool>,
+    head: Vec<u8>,
+    body: Vec<u8>,
+) -> std::io::Result<(u16, BTreeMap<String, String>, Vec<u8>, bool)> {
+    for attempt in 0..2 {
+        let (mut tls, reused) = if attempt == 0
+            && let Some(c) = pool.take_tls()
+        {
+            (c, true)
+        } else {
+            (open_tls_conn(upstream, Arc::clone(&tls_cfg))?, false)
+        };
+        if tls.write_all(&head).is_err()
+            || (!body.is_empty() && tls.write_all(&body).is_err())
+            || tls.flush().is_err()
+        {
+            if attempt == 0 && reused {
+                continue;
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "TLS write failed",
+            ));
+        }
+        let mut buf = Vec::with_capacity(2048);
+        let mut tmp = [0u8; 4096];
+        let split = loop {
+            if let Some(pos) = find_header_end(&buf) {
+                break Some(pos);
+            }
+            match tls.read(&mut tmp) {
+                Ok(0) => break None,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(e) if attempt == 0 && reused => {
+                    let _ = e;
+                    break None;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        let Some(split) = split else {
+            if attempt == 0 && reused {
+                continue;
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "TLS closed before headers",
+            ));
+        };
+        let (code, rh) = parse_status_and_headers(&buf[..split]);
+        let rest = &buf[split + 4..];
+        let resp_body =
+            if let Some(cl) = rh.get("content-length").and_then(|v| v.parse::<usize>().ok()) {
+                let cl = cl.min(MAX_BODY_BYTES);
+                let mut out = rest.to_vec();
+                while out.len() < cl {
+                    let n = tls.read(&mut tmp)?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&tmp[..n]);
+                }
+                out.truncate(cl);
+                out
+            } else if rh
+                .get("transfer-encoding")
+                .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+            {
+                decode_chunked_sync(&mut tls, rest)?
+            } else {
+                let mut out = rest.to_vec();
+                let _ = tls.read_to_end(&mut out);
+                out
+            };
+        if is_keep_alive_resp(&rh) {
+            pool.put_tls(tls);
+        }
+        return Ok((code, rh, resp_body, reused));
+    }
+    Err(std::io::Error::other("TLS retry exhausted"))
+}
+
 async fn send_upstream(
     state: &ShimState,
     method: &str,
@@ -292,45 +732,253 @@ async fn send_upstream(
     headers: &[(String, String)],
     body: &[u8],
 ) -> std::io::Result<(u16, BTreeMap<String, String>, Vec<u8>)> {
-    let addr = format!("{}:{}", state.upstream_host, state.upstream_port);
-    let mut up = TcpStream::connect(&addr).await?;
-    let full_path = format!("{}{path}", state.upstream_base_path);
-    let mut head = format!(
-        "{method} {full_path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        body.len()
-    );
-    for (k, v) in headers {
-        head.push_str(&format!("{k}: {v}\r\n"));
+    let head = build_upstream_head(&state.upstream, method, path, headers, body.len());
+    if state.upstream.is_https {
+        let up = state.upstream.clone();
+        let tls_cfg = Arc::clone(&state.tls_config);
+        let pool = Arc::clone(&state.pool);
+        let body_v = body.to_vec();
+        let head_v = head.into_bytes();
+        let (code, rh, rb, reused) = tokio::task::spawn_blocking(move || {
+            send_upstream_tls_sync(&up, tls_cfg, pool, head_v, body_v)
+        })
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))??;
+        if reused {
+            let mut m = state.metrics.lock().unwrap_or_else(|e| e.into_inner());
+            m.keepalive_reuses = m.keepalive_reuses.saturating_add(1);
+        }
+        return Ok((code, rh, rb));
     }
-    head.push_str("\r\n");
-    up.write_all(head.as_bytes()).await?;
+
+    let addr = state.upstream.connect_addr();
+    for attempt in 0..2 {
+        let (mut up, reused) = if attempt == 0
+            && let Some(c) = state.pool.take_tcp()
+        {
+            (c, true)
+        } else {
+            (TcpStream::connect(&addr).await?, false)
+        };
+        if up.write_all(head.as_bytes()).await.is_err()
+            || (!body.is_empty() && up.write_all(body).await.is_err())
+            || up.flush().await.is_err()
+        {
+            if attempt == 0 && reused {
+                continue;
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "upstream write failed",
+            ));
+        }
+        match read_http_resp_async(&mut up).await {
+            Ok((code, rh, rb)) => {
+                if reused {
+                    let mut m = state.metrics.lock().unwrap_or_else(|e| e.into_inner());
+                    m.keepalive_reuses = m.keepalive_reuses.saturating_add(1);
+                }
+                if is_keep_alive_resp(&rh) {
+                    state.pool.put_tcp(up);
+                }
+                return Ok((code, rh, rb));
+            }
+            Err(_) if attempt == 0 && reused => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("upstream retry exhausted"))
+}
+
+/// Real-time streaming pass-through: forwards response headers and body chunks incrementally
+/// without buffering the entire SSE response.
+async fn stream_upstream_to_client(
+    client: &mut TcpStream,
+    state: &ShimState,
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> std::io::Result<(u16, BTreeMap<String, String>)> {
+    let head_str = build_upstream_head(&state.upstream, method, path, headers, body.len());
+    if state.upstream.is_https {
+        let up = state.upstream.clone();
+        let tls_cfg = Arc::clone(&state.tls_config);
+        let head_b = head_str.into_bytes();
+        let body_b = body.to_vec();
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
+        let (meta_tx, meta_rx) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let mut tls = match open_tls_conn(&up, tls_cfg) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = meta_tx.send(Err(e));
+                    return;
+                }
+            };
+            if let Err(e) = tls.write_all(&head_b).and_then(|_| {
+                if body_b.is_empty() {
+                    Ok(())
+                } else {
+                    tls.write_all(&body_b)
+                }
+            }).and_then(|_| tls.flush()) {
+                let _ = meta_tx.send(Err(e));
+                return;
+            }
+            let mut buf = Vec::with_capacity(2048);
+            let mut tmp = [0u8; 4096];
+            let split = loop {
+                if let Some(pos) = find_header_end(&buf) {
+                    break pos;
+                }
+                match tls.read(&mut tmp) {
+                    Ok(0) => {
+                        let _ = meta_tx.send(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "TLS stream closed before headers",
+                        )));
+                        return;
+                    }
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    Err(e) => {
+                        let _ = meta_tx.send(Err(e));
+                        return;
+                    }
+                }
+            };
+            let (code, rh) = parse_status_and_headers(&buf[..split]);
+            let initial = buf[split + 4..].to_vec();
+            if meta_tx.send(Ok((code, rh, initial))).is_err() {
+                return;
+            }
+            loop {
+                match tls.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.blocking_send(tmp[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let (code, rh, initial) = meta_rx
+            .await
+            .map_err(|_| std::io::Error::other("TLS stream task dropped"))??;
+        let ct = rh
+            .get("content-type")
+            .cloned()
+            .unwrap_or_else(|| "text/event-stream".to_string());
+        let mut resp_head = format!(
+            "HTTP/1.1 {code} {}\r\nContent-Type: {ct}\r\nCache-Control: no-cache\r\nConnection: close\r\n",
+            status_reason(code)
+        );
+        if let Some(te) = rh.get("transfer-encoding") {
+            resp_head.push_str(&format!("Transfer-Encoding: {te}\r\n"));
+        } else if let Some(cl) = rh.get("content-length") {
+            resp_head.push_str(&format!("Content-Length: {cl}\r\n"));
+        }
+        for k in ["x-agd-route", "x-agd-model", "x-agd-zero-token-hit", "x-agd-delta-digest"] {
+            if let Some(v) = rh.get(k) {
+                resp_head.push_str(&format!("{k}: {v}\r\n"));
+            }
+        }
+        resp_head.push_str("\r\n");
+        client.write_all(resp_head.as_bytes()).await?;
+        if !initial.is_empty() {
+            client.write_all(&initial).await?;
+        }
+        client.flush().await?;
+        while let Some(chunk) = rx.recv().await {
+            client.write_all(&chunk).await?;
+            client.flush().await?;
+        }
+        return Ok((code, rh));
+    }
+
+    let mut up = TcpStream::connect(state.upstream.connect_addr()).await?;
+    up.write_all(head_str.as_bytes()).await?;
     if !body.is_empty() {
         up.write_all(body).await?;
     }
     up.flush().await?;
 
-    let mut raw = Vec::new();
-    up.read_to_end(&mut raw).await?;
-    let Some(split) = find_header_end(&raw) else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid upstream HTTP response",
-        ));
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 4096];
+    let split = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        let n = up.read(&mut tmp).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "upstream stream closed before headers",
+            ));
+        }
+        buf.extend_from_slice(&tmp[..n]);
     };
-    let hs = String::from_utf8_lossy(&raw[..split]).to_string();
-    let mut lines = hs.split("\r\n");
-    let code = lines
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(502);
-    let mut rh = BTreeMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            rh.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+    let (code, rh) = parse_status_and_headers(&buf[..split]);
+    let ct = rh
+        .get("content-type")
+        .cloned()
+        .unwrap_or_else(|| "text/event-stream".to_string());
+    let mut resp_head = format!(
+        "HTTP/1.1 {code} {}\r\nContent-Type: {ct}\r\nCache-Control: no-cache\r\nConnection: close\r\n",
+        status_reason(code)
+    );
+    let has_te = rh.get("transfer-encoding").cloned();
+    let has_cl = rh.get("content-length").and_then(|v| v.parse::<usize>().ok());
+    if let Some(ref te) = has_te {
+        resp_head.push_str(&format!("Transfer-Encoding: {te}\r\n"));
+    } else if let Some(cl) = has_cl {
+        resp_head.push_str(&format!("Content-Length: {cl}\r\n"));
+    }
+    for k in ["x-agd-route", "x-agd-model", "x-agd-zero-token-hit", "x-agd-delta-digest"] {
+        if let Some(v) = rh.get(k) {
+            resp_head.push_str(&format!("{k}: {v}\r\n"));
         }
     }
-    Ok((code, rh, raw[split + 4..].to_vec()))
+    resp_head.push_str("\r\n");
+    client.write_all(resp_head.as_bytes()).await?;
+    let initial = &buf[split + 4..];
+    if !initial.is_empty() {
+        client.write_all(initial).await?;
+    }
+    client.flush().await?;
+
+    let mut sent = initial.len();
+    loop {
+        if let Some(cl) = has_cl
+            && sent >= cl
+        {
+            break;
+        }
+        let n = up.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        client.write_all(&tmp[..n]).await?;
+        client.flush().await?;
+        sent += n;
+    }
+    Ok((code, rh))
+}
+
+fn status_reason(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        502 => "Bad Gateway",
+        _ => "Error",
+    }
 }
 
 fn hash_value(v: &Value) -> [u8; 32] {
@@ -377,6 +1025,13 @@ fn optimization_headers(state: &ShimState) -> Vec<(String, String)> {
         ("X-Agd-Micro-Schema".to_string(), "true".to_string()),
         ("X-Agd-Ssa-Plan".to_string(), "true".to_string()),
     ];
+    if !state.disable_zk_cache {
+        h.push(("X-Agd-Zk-Cache".to_string(), "true".to_string()));
+        h.push((
+            "X-Agd-Session-Key".to_string(),
+            state.session_key.as_str().to_string(),
+        ));
+    }
     if state.enable_gbnf_patch {
         h.push(("X-Agd-Gbnf-Patch".to_string(), "true".to_string()));
     }
@@ -390,19 +1045,9 @@ async fn write_http_resp(
     extra: &[(String, String)],
     body: &[u8],
 ) -> std::io::Result<()> {
-    let reason = match code {
-        200 => "OK",
-        204 => "No Content",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        409 => "Conflict",
-        502 => "Bad Gateway",
-        _ => "Error",
-    };
     let mut head = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {code} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        status_reason(code),
         body.len()
     );
     for (k, v) in extra {
@@ -415,9 +1060,16 @@ async fn write_http_resp(
 }
 
 async fn handle_stats(stream: &mut TcpStream, state: &ShimState) -> std::io::Result<()> {
-    let (requests, raw_up, wire_up, delta_hits) = {
+    let (requests, raw_up, wire_up, delta_hits, zk_cache_hits, keepalive_reuses) = {
         let m = state.metrics.lock().unwrap_or_else(|e| e.into_inner());
-        (m.requests, m.raw_upload_bytes, m.wire_upload_bytes, m.delta_hits)
+        (
+            m.requests,
+            m.raw_upload_bytes,
+            m.wire_upload_bytes,
+            m.delta_hits,
+            m.zk_cache_hits,
+            m.keepalive_reuses,
+        )
     };
     let upload_saved_pct = if raw_up > 0 {
         (((raw_up as f64 - wire_up as f64) / raw_up as f64) * 1000.0).round() / 10.0
@@ -447,6 +1099,8 @@ async fn handle_stats(stream: &mut TcpStream, state: &ShimState) -> std::io::Res
         wire_upload_bytes: wire_up,
         upload_saved_pct,
         delta_hits,
+        zk_cache_hits,
+        keepalive_reuses,
         receipt_verified,
         receipt_savings_pct,
         receipt_verified_equivalence_pct,
@@ -512,7 +1166,8 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ShimState>) -> std
         if let Some(ct) = req.headers.get("content-type") {
             hdrs.push(("Content-Type".to_string(), ct.clone()));
         }
-        let (code, rh, body) = send_upstream(&state, &req.method, &req.target, &hdrs, &req.body).await?;
+        let (code, rh, body) =
+            send_upstream(&state, &req.method, &req.target, &hdrs, &req.body).await?;
         let ct = rh
             .get("content-type")
             .cloned()
@@ -536,13 +1191,30 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ShimState>) -> std
     }
     base_hdrs.extend(optimization_headers(&state));
 
+    // Real-time streaming SSE pass-through (never buffers the entire stream).
+    if is_stream {
+        let (code, rh) =
+            stream_upstream_to_client(&mut stream, &state, "POST", &req.path, &base_hdrs, &req.body)
+                .await?;
+        if (200..300).contains(&code) {
+            let mut m = state.metrics.lock().unwrap_or_else(|e| e.into_inner());
+            m.requests = m.requests.saturating_add(1);
+            m.raw_upload_bytes = m.raw_upload_bytes.saturating_add(raw_len);
+            m.wire_upload_bytes = m.wire_upload_bytes.saturating_add(raw_len);
+            if rh.get("x-agd-zk-cache-hit").is_some_and(|v| v == "true") {
+                m.zk_cache_hits = m.zk_cache_hits.saturating_add(1);
+            }
+        }
+        return Ok(());
+    }
+
     let arr_key = if req.path == "/v1/responses" {
         "input"
     } else {
         "messages"
     };
 
-    // Attempt zero-knowledge client-keyed delta transport for non-streaming/streaming matching prefixes.
+    // Attempt client-keyed delta transport for matching prefixes.
     let mut tkey_opt = None;
     let mut cur_tools_hash = [0u8; 32];
     let mut full_msgs: Option<Vec<Value>> = None;
@@ -569,7 +1241,10 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ShimState>) -> std
         {
             let mut delta_obj = json!({});
             if let Some(obj) = delta_obj.as_object_mut() {
-                obj.insert(arr_key.to_string(), Value::Array(msgs[cp.msg_count..].to_vec()));
+                obj.insert(
+                    arr_key.to_string(),
+                    Value::Array(msgs[cp.msg_count..].to_vec()),
+                );
                 if let Some(v_obj) = v.as_object() {
                     for (k, val) in v_obj {
                         if k != arr_key && k != "tools" && k != "system" && k != "instructions" {
@@ -581,11 +1256,14 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ShimState>) -> std
             let delta_raw = serde_json::to_vec(&delta_obj).unwrap_or_default();
             let mut d_hdrs = base_hdrs.clone();
             d_hdrs.push(("X-Agd-Delta-Base".to_string(), cp.digest.clone()));
-            d_hdrs.push(("X-Agd-Session-Key".to_string(), state.session_key.as_str().to_string()));
-            if !is_stream {
-                d_hdrs.push(("Accept-Encoding".to_string(), "gzip".to_string()));
+            if state.disable_zk_cache {
+                d_hdrs.push((
+                    "X-Agd-Session-Key".to_string(),
+                    state.session_key.as_str().to_string(),
+                ));
             }
-            let (send_body, sent_gz) = if !is_stream && delta_raw.len() >= 256 {
+            d_hdrs.push(("Accept-Encoding".to_string(), "gzip".to_string()));
+            let (send_body, sent_gz) = if delta_raw.len() >= 256 {
                 let gz = gzip_compress(&delta_raw);
                 if gz.len() < delta_raw.len() {
                     (gz, true)
@@ -602,29 +1280,40 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ShimState>) -> std
             let (code, rh, resp_body) =
                 send_upstream(&state, "POST", &req.path, &d_hdrs, &send_body).await?;
             if code != 409 {
+                let zk_hit = rh.get("x-agd-zk-cache-hit").is_some_and(|v| v == "true");
                 {
                     let mut m = state.metrics.lock().unwrap_or_else(|e| e.into_inner());
                     m.requests = m.requests.saturating_add(1);
                     m.raw_upload_bytes = m.raw_upload_bytes.saturating_add(raw_len);
                     m.wire_upload_bytes = m.wire_upload_bytes.saturating_add(wire_len);
                     m.delta_hits = m.delta_hits.saturating_add(1);
+                    if zk_hit {
+                        m.zk_cache_hits = m.zk_cache_hits.saturating_add(1);
+                    }
                 }
                 if (200..300).contains(&code)
                     && let Some(nd) = rh.get("x-agd-delta-digest")
                 {
                     save_thread_checkpoint(&state, tkey, nd.clone(), msgs, cur_tools_hash);
                 }
-                let final_body = if rh.get("content-encoding").is_some_and(|v| v.contains("gzip")) {
-                    gzip_decompress(&resp_body, MAX_BODY_BYTES).unwrap_or(resp_body)
-                } else {
-                    resp_body
-                };
+                let final_body =
+                    if rh.get("content-encoding").is_some_and(|v| v.contains("gzip")) {
+                        gzip_decompress(&resp_body, MAX_BODY_BYTES).unwrap_or(resp_body)
+                    } else {
+                        resp_body
+                    };
                 let ct = rh
                     .get("content-type")
                     .cloned()
                     .unwrap_or_else(|| "application/json".to_string());
                 let mut out_h = Vec::new();
-                for k in ["x-agd-route", "x-agd-model", "x-agd-zero-token-hit", "x-agd-delta-digest"] {
+                for k in [
+                    "x-agd-route",
+                    "x-agd-model",
+                    "x-agd-zero-token-hit",
+                    "x-agd-delta-digest",
+                    "x-agd-zk-cache-hit",
+                ] {
                     if let Some(v) = rh.get(k) {
                         out_h.push((k.to_string(), v.clone()));
                     }
@@ -636,10 +1325,8 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ShimState>) -> std
 
     // Full turn (Turn 0 or prefix change / 409 fallback): gzip upload + seed encrypted session checkpoint.
     let mut f_hdrs = base_hdrs;
-    if !is_stream {
-        f_hdrs.push(("Accept-Encoding".to_string(), "gzip".to_string()));
-    }
-    let (send_body, sent_gz) = if !is_stream && req.body.len() >= 256 {
+    f_hdrs.push(("Accept-Encoding".to_string(), "gzip".to_string()));
+    let (send_body, sent_gz) = if req.body.len() >= 256 {
         let gz = gzip_compress(&req.body);
         if gz.len() < req.body.len() {
             (gz, true)
@@ -655,11 +1342,15 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ShimState>) -> std
     let wire_len = send_body.len() as u64;
     let (code, rh, resp_body) =
         send_upstream(&state, "POST", &req.path, &f_hdrs, &send_body).await?;
+    let zk_hit = rh.get("x-agd-zk-cache-hit").is_some_and(|v| v == "true");
     {
         let mut m = state.metrics.lock().unwrap_or_else(|e| e.into_inner());
         m.requests = m.requests.saturating_add(1);
         m.raw_upload_bytes = m.raw_upload_bytes.saturating_add(raw_len);
         m.wire_upload_bytes = m.wire_upload_bytes.saturating_add(wire_len);
+        if zk_hit {
+            m.zk_cache_hits = m.zk_cache_hits.saturating_add(1);
+        }
     }
 
     if (200..300).contains(&code)
@@ -669,7 +1360,10 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ShimState>) -> std
     {
         let mut s_hdrs = vec![
             ("Content-Type".to_string(), "application/json".to_string()),
-            ("X-Agd-Session-Key".to_string(), state.session_key.as_str().to_string()),
+            (
+                "X-Agd-Session-Key".to_string(),
+                state.session_key.as_str().to_string(),
+            ),
         ];
         if let Some(auth) = build_auth_header(&req, &state) {
             s_hdrs.push(auth);
@@ -693,7 +1387,13 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ShimState>) -> std
         .cloned()
         .unwrap_or_else(|| "application/json".to_string());
     let mut out_h = Vec::new();
-    for k in ["x-agd-route", "x-agd-model", "x-agd-zero-token-hit", "x-agd-virtual-hops"] {
+    for k in [
+        "x-agd-route",
+        "x-agd-model",
+        "x-agd-zero-token-hit",
+        "x-agd-virtual-hops",
+        "x-agd-zk-cache-hit",
+    ] {
         if let Some(v) = rh.get(k) {
             out_h.push((k.to_string(), v.clone()));
         }
@@ -729,8 +1429,103 @@ mod tests {
         (code, raw[split + 4..].to_vec())
     }
 
+    #[test]
+    fn parse_upstream_url_accepts_http_and_https_defaults_and_paths() {
+        let u1 = parse_upstream_url("https://api.example.com").unwrap();
+        assert!(u1.is_https);
+        assert_eq!(u1.host, "api.example.com");
+        assert_eq!(u1.port, 443);
+        assert_eq!(u1.base_path, "");
+
+        let u2 = parse_upstream_url("https://api.example.com:8443/gw/").unwrap();
+        assert!(u2.is_https);
+        assert_eq!(u2.port, 8443);
+        assert_eq!(u2.base_path, "/gw");
+
+        let u3 = parse_upstream_url("http://127.0.0.1:18090").unwrap();
+        assert!(!u3.is_https);
+        assert_eq!(u3.port, 18090);
+
+        assert!(parse_upstream_url("ftp://bad").is_err());
+    }
+
+    #[test]
+    fn print_env_formats_clean_harness_configs() {
+        let addr: SocketAddr = "127.0.0.1:8088".parse().unwrap();
+        for t in ["claude", "codex", "cursor", "cline", "openai"] {
+            let txt = format_print_env(t, addr).unwrap();
+            assert!(txt.contains("127.0.0.1:8088"));
+            for banned in ["Aessence", "aeXistence", "Belnap", "JEPA", "VICReg", "VoE", "CEGAR"] {
+                assert!(!txt.contains(banned));
+            }
+        }
+        assert!(format_print_env("unknown", addr).is_err());
+    }
+
     #[tokio::test]
-    async fn shim_automatically_delta_compresses_unmodified_client_and_verifies_receipt() {
+    async fn shim_streams_sse_incrementally_in_real_time() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = upstream.accept().await {
+                let _ = read_http_req(&mut s).await;
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                let _ = s.write_all(head.as_bytes()).await;
+                let _ = s.write_all(b"data: {\"c\":1}\n\n").await;
+                let _ = s.flush().await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let _ = s.write_all(b"data: {\"c\":2}\n\ndata: [DONE]\n\n").await;
+                let _ = s.flush().await;
+            }
+        });
+        let shim = spawn_shim(ShimArgs {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upstream: format!("http://{up_addr}"),
+            api_key: None,
+            api_key_env: "AGD_API_KEY".to_string(),
+            tenant: None,
+            disable_delta: true,
+            disable_zk_cache: true,
+            enable_gbnf_patch: false,
+            print_env: None,
+        })
+        .await
+        .unwrap();
+
+        let body = serde_json::to_vec(&json!({ "model": "m", "stream": true, "messages": [{"role":"user","content":"hi"}] })).unwrap();
+        let mut s = TcpStream::connect(shim.local_addr).await.unwrap();
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            shim.local_addr,
+            body.len()
+        );
+        let t0 = Instant::now();
+        s.write_all(req.as_bytes()).await.unwrap();
+        s.write_all(&body).await.unwrap();
+        s.flush().await.unwrap();
+
+        let mut first = vec![0u8; 512];
+        let n = s.read(&mut first).await.unwrap();
+        let first_ms = t0.elapsed().as_millis();
+        let first_txt = String::from_utf8_lossy(&first[..n]).to_string();
+        assert!(
+            first_txt.contains("{\"c\":1}") || {
+                let n2 = s.read(&mut first).await.unwrap();
+                String::from_utf8_lossy(&first[..n2]).contains("{\"c\":1}")
+            },
+            "expected first SSE chunk promptly"
+        );
+        assert!(
+            first_ms < 200,
+            "SSE appeared buffered; first chunk took {first_ms}ms"
+        );
+        let mut rest = Vec::new();
+        let _ = s.read_to_end(&mut rest).await;
+        shim.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shim_delta_zk_cache_keepalive_and_receipt_e2e() {
         let data_dir = tempfile::tempdir().unwrap();
         let uds_dir = tempfile::tempdir().unwrap();
         let mut verifier = TokenVerifier::new();
@@ -738,9 +1533,12 @@ mod tests {
 
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let up_addr = upstream.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let hits_c = Arc::clone(&hits);
         tokio::spawn(async move {
             while let Ok((mut s, _)) = upstream.accept().await {
                 if let Ok(Some(_)) = read_http_req(&mut s).await {
+                    hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let ok = r#"{"id":"s1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":2}}"#;
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok}",
@@ -771,7 +1569,9 @@ mod tests {
             api_key_env: "AGD_API_KEY".to_string(),
             tenant: Some("shim-tenant".to_string()),
             disable_delta: false,
+            disable_zk_cache: false,
             enable_gbnf_patch: false,
+            print_env: None,
         })
         .await
         .unwrap();
@@ -781,24 +1581,46 @@ mod tests {
             json!({ "role": "system", "content": "You are concise." }),
             json!({ "role": "user", "content": big_ctx }),
         ];
+        let mut first_body = Vec::new();
         for turn in 0..3 {
             if turn > 0 {
                 msgs.push(json!({ "role": "assistant", "content": "ok" }));
                 msgs.push(json!({ "role": "user", "content": format!("Turn {turn}?") }));
             }
             let body = serde_json::to_vec(&json!({ "model": "auto", "messages": msgs })).unwrap();
+            if turn == 0 {
+                first_body = body.clone();
+            }
             let (st, _) = post_plain(shim.local_addr, "/v1/chat/completions", &body).await;
             assert_eq!(st, 200);
         }
+        // Retry Turn 0 identically -> must hit ZK response cache with 0 extra upstream calls!
+        let hits_before = hits.load(std::sync::atomic::Ordering::SeqCst);
+        let (st_retry, _) = post_plain(shim.local_addr, "/v1/chat/completions", &first_body).await;
+        assert_eq!(st_retry, 200);
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            hits_before,
+            "expected ZK response cache hit to bypass upstream"
+        );
 
         let mut s = TcpStream::connect(shim.local_addr).await.unwrap();
-        s.write_all(format!("GET /shim/stats HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", shim.local_addr).as_bytes()).await.unwrap();
+        s.write_all(
+            format!(
+                "GET /shim/stats HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                shim.local_addr
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
         let mut raw = Vec::new();
         s.read_to_end(&mut raw).await.unwrap();
         let split = find_header_end(&raw).unwrap();
         let stats: ShimStats = serde_json::from_slice(&raw[split + 4..]).unwrap();
-        assert_eq!(stats.requests, 3);
+        assert_eq!(stats.requests, 4);
         assert!(stats.delta_hits >= 2, "expected >=2 delta hits, got {}", stats.delta_hits);
+        assert!(stats.zk_cache_hits >= 1, "expected >=1 zk cache hit, got {}", stats.zk_cache_hits);
         assert!(stats.upload_saved_pct > 50.0, "expected >50% upload savings, got {}", stats.upload_saved_pct);
         assert_eq!(stats.receipt_verified, Some(true));
 

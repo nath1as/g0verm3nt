@@ -244,7 +244,7 @@ def build_plan_ir_record(recs: list[dict], rel_path: str, ref_path: Path) -> dic
 
 
 def build_gbnf_patch_record(start_txt: str, ref_txt: str, rel_path: str) -> dict | None:
-    """Build one verified zero-schema GBNF line-patch example (L<n> replace and D<n> delete)."""
+    """Build one verified zero-schema GBNF line-patch example (L<n>, D<n>, I<n>)."""
     s_lines = start_txt.splitlines()
     r_lines = ref_txt.splitlines()
     if not s_lines or s_lines == r_lines:
@@ -261,33 +261,48 @@ def build_gbnf_patch_record(start_txt: str, ref_txt: str, rel_path: str) -> dict
             for k in range(common, i2 - i1):
                 ops.append(f"D{i1 + k + 1}")
             if j2 - j1 > common:
-                # Skip pure insertions that exceed a single replacement hunk.
-                return None
+                anchor = i2 if i2 > 0 else 0
+                for k in range(common, j2 - j1):
+                    ops.append(f"I{anchor} {r_lines[j1 + k]}")
         elif tag == "delete":
             for k in range(i1, i2):
                 ops.append(f"D{k + 1}")
         elif tag == "insert":
-            return None
+            anchor = i1
+            for k in range(j1, j2):
+                ops.append(f"I{anchor} {r_lines[k]}")
     if not ops or len(ops) > 12:
         return None
     # Verify exact round-trip reconstruction against start_lines.
     check = list(s_lines)
-    deletes: list[int] = []
+    deletes: set[int] = set()
+    inserts: dict[int, list[str]] = {}
     for op in ops:
         if op.startswith("D"):
             lno = int(op[1:])
             if lno < 1 or lno > len(check):
                 return None
-            deletes.append(lno)
+            deletes.add(lno)
+        elif op.startswith("I"):
+            head, body = op[1:].split(" ", 1)
+            lno = int(head)
+            if lno < 0 or lno > len(check):
+                return None
+            inserts.setdefault(lno, []).append(body)
         elif op.startswith("L"):
             head, body = op[1:].split(" ", 1)
             lno = int(head)
             if lno < 1 or lno > len(check):
                 return None
             check[lno - 1] = body
-    for lno in sorted(set(deletes), reverse=True):
-        check.pop(lno - 1)
-    if check != r_lines:
+    rebuilt: list[str] = []
+    rebuilt.extend(inserts.get(0, []))
+    for idx, ln in enumerate(check):
+        lno = idx + 1
+        if lno not in deletes:
+            rebuilt.append(ln)
+        rebuilt.extend(inserts.get(lno, []))
+    if rebuilt != r_lines:
         return None
     dsl = f"F {rel_path}\n" + "\n".join(ops) + "\nEND\n"
     verbose_json = json.dumps(
@@ -301,7 +316,7 @@ def build_gbnf_patch_record(start_txt: str, ref_txt: str, rel_path: str) -> dict
         "messages": [
             {
                 "role": "system",
-                "content": "Respond ONLY with line patches: F <path>, L<n> <new_line> (replace), D<n> (delete), END.",
+                "content": "Respond ONLY with line patches: F <path>, L<n> <new_line> (replace), D<n> (delete), I<n> <new_line> (insert after; I0 = top), END.",
             },
             {
                 "role": "user",
@@ -314,6 +329,7 @@ def build_gbnf_patch_record(start_txt: str, ref_txt: str, rel_path: str) -> dict
             "path": rel_path,
             "ops": len(ops),
             "deletes": len(deletes),
+            "inserts": sum(len(v) for v in inserts.values()),
             "verbose_chars": len(verbose_json),
             "compact_chars": len(dsl),
             "chars_saved": max(0, len(verbose_json) - len(dsl)),

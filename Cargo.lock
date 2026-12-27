@@ -90,6 +90,7 @@ dependencies = [
  "blake3",
  "clap",
  "ring",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
@@ -97,6 +98,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "webpki-roots",
  "zeroize",
 ]
 

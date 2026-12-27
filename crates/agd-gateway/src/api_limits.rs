@@ -291,8 +291,30 @@ fn extract_diagnostic_source_paths(text: &str) -> Vec<String> {
         let cleaned = cleaned.split_once(':').map_or(cleaned, |(p, _)| p);
         let cleaned = cleaned.split_once('(').map_or(cleaned, |(p, _)| p);
         let cleaned = cleaned.strip_prefix("./").unwrap_or(cleaned);
-        if is_safe_relative_source_path(cleaned) && seen.insert(cleaned.to_string()) {
-            out.push(cleaned.to_string());
+        if is_safe_relative_source_path(cleaned) {
+            if seen.insert(cleaned.to_string()) {
+                out.push(cleaned.to_string());
+            }
+            return;
+        }
+        // Handle absolute temp paths such as `/tmp/tmpXYZ/src/app.rs` by extracting the
+        // safe relative suffix starting at a conventional source directory or basename.
+        if cleaned.starts_with('/') {
+            for marker in ["/src/", "/lib/", "/tests/", "/pkg/", "/app/"] {
+                if let Some(pos) = cleaned.find(marker) {
+                    let suffix = &cleaned[pos + 1..];
+                    if is_safe_relative_source_path(suffix) && seen.insert(suffix.to_string()) {
+                        out.push(suffix.to_string());
+                        return;
+                    }
+                }
+            }
+            if let Some(base) = cleaned.rsplit('/').next()
+                && is_safe_relative_source_path(base)
+                && seen.insert(base.to_string())
+            {
+                out.push(base.to_string());
+            }
         }
     };
 
@@ -894,6 +916,22 @@ fn parse_off_by_one_assertion(diag: &str) -> Option<OffByOneFailure> {
         }
     }
 
+    // Python unittest: `AssertionError: 4 != 5`
+    for line in diag.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("AssertionError:")
+            && let Some((lhs, rhs)) = rest.split_once("!=")
+            && let (Some(got), Some(exp)) =
+                (parse_signed_i64_prefix(lhs), parse_signed_i64_prefix(rhs))
+            && (exp - got).abs() == 1
+        {
+            return Some(OffByOneFailure {
+                delta_needed: exp - got,
+                failing_tests,
+            });
+        }
+    }
+
     // Python pytest: `assert 4 == 5`
     for line in diag.lines() {
         let t = line.trim().strip_prefix("E").map_or(line.trim(), str::trim);
@@ -994,12 +1032,58 @@ pub fn try_assertion_guard_tool_call_intercept(
 
     let failure = parse_off_by_one_assertion(last_diag)?;
     let mut loaded: Vec<(String, String)> = Vec::new();
+    let mut seen_paths = HashSet::new();
     for path in extract_diagnostic_source_paths(last_diag) {
-        if let Some(content) = find_all_file_contents_in_history(req_json, dialect, &path)
-            .into_iter()
-            .next()
+        if let Some((canon_path, content)) =
+            crate::proxy_accel::find_all_file_contents_with_paths(req_json, dialect, &path, false)
+                .into_iter()
+                .next()
+            && seen_paths.insert(canon_path.clone())
         {
-            loaded.push((path, content));
+            loaded.push((canon_path, content));
+        }
+    }
+    if loaded.is_empty() {
+        // Fallback for unittest/cargo test outputs that only print the test file path:
+        // scan all explicitly read code files in history (strict uniqueness still applies).
+        let items = match dialect {
+            UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array),
+            _ => req_json.get("messages").and_then(Value::as_array),
+        };
+        if let Some(arr) = items {
+            let mut read_ids: Vec<(String, String)> = Vec::new();
+            for item in arr {
+                if let Some(tcs) = item.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tcs {
+                        let name = tc
+                            .pointer("/function/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if matches!(name.as_str(), "read_file" | "read" | "view_file" | "get_file" | "open_file")
+                            && let Some(id) = tc.get("id").and_then(Value::as_str)
+                            && let Some(raw) = tc.pointer("/function/arguments").and_then(Value::as_str)
+                            && let Ok(v) = serde_json::from_str::<Value>(raw)
+                            && let Some(p) = ["path", "file_path", "filename"]
+                                .into_iter()
+                                .find_map(|k| v.get(k).and_then(Value::as_str))
+                            && is_safe_relative_source_path(p.strip_prefix("./").unwrap_or(p))
+                        {
+                            read_ids.push((id.to_string(), p.strip_prefix("./").unwrap_or(p).to_string()));
+                        }
+                    }
+                }
+            }
+            for item in arr {
+                if item.get("role").and_then(Value::as_str) == Some("tool")
+                    && let Some(cid) = item.get("tool_call_id").and_then(Value::as_str)
+                    && let Some((_, p)) = read_ids.iter().find(|(id, _)| id == cid)
+                    && let Some(txt) = item.get("content").and_then(Value::as_str)
+                    && seen_paths.insert(p.clone())
+                {
+                    loaded.push((p.clone(), txt.to_string()));
+                }
+            }
         }
     }
     if loaded.is_empty() {

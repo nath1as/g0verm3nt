@@ -86,7 +86,9 @@ pub struct GatewayState {
     pub session_tools: Arc<crate::api_limits_v7::SessionToolState>,
     pub router_calibrator: Arc<crate::api_limits_v6::OnlineRouterCalibrator>,
     pub shadow_tracker: Arc<crate::api_limits_v8::ShadowEquivalenceTracker>,
+    pub endpoint_perf: Arc<crate::api_limits_v11::EndpointPerfTracker>,
     pub delta_store: Arc<crate::api_limits_v8::EncryptedDeltaStore>,
+    pub zk_cache: Arc<crate::api_limits_v11::EncryptedResponseCache>,
     pub provider_health: Arc<crate::api_limits_v4::ProviderHealthTracker>,
     pub rate_limiter: Arc<crate::api_limits_v4::TenantRateLimiter>,
     pub receipt_keypair_pkcs8: zeroize::Zeroizing<Vec<u8>>,
@@ -123,7 +125,9 @@ impl GatewayState {
             session_tools: Arc::new(crate::api_limits_v7::SessionToolState::new()),
             router_calibrator: Arc::new(crate::api_limits_v6::OnlineRouterCalibrator::new()),
             shadow_tracker: Arc::new(crate::api_limits_v8::ShadowEquivalenceTracker::new()),
+            endpoint_perf: Arc::new(crate::api_limits_v11::EndpointPerfTracker::new()),
             delta_store: Arc::new(crate::api_limits_v8::EncryptedDeltaStore::new()),
+            zk_cache: Arc::new(crate::api_limits_v11::EncryptedResponseCache::new()),
             provider_health: Arc::new(crate::api_limits_v4::ProviderHealthTracker::new()),
             rate_limiter: Arc::new(crate::api_limits_v4::TenantRateLimiter::new(
                 config.rate_limit,
@@ -472,8 +476,8 @@ fn accepts_gzip(headers: &BTreeMap<String, String>) -> bool {
         .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"))
 }
 
-const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, Content-Encoding, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-Agd-Routing, X-Agd-Concise, X-Agd-Compact-Out, X-Agd-Stabilize-Prefix, X-Agd-Epistemic-Guard, X-Agd-Auto-Propagate, X-Agd-Max-Context-Tokens, X-Agd-Avoid-Long-Context-Cliff, X-Agd-Dedup-Calls, X-Agd-Tight-Output, X-Agd-Idempotency-Key, X-Agd-Max-Usd, X-Agd-Adaptive-Triage, X-Agd-Auto-Verify, X-Agd-Plan-Batch, X-Agd-Hedge-Ms, X-Agd-Coherence-Gate, X-Agd-Prune-Tools, X-Agd-Prefix-Coalesce, X-Agd-Clarify-Ambiguous, X-Agd-Virtual-Tools, X-Agd-Enforce-Compact-Schema, X-Agd-Shadow-Sample, X-Agd-Delta-Base, X-Agd-Session-Key, X-Agd-Gbnf-Patch, X-Agd-No-Think-Fast, X-Agd-Focus-Slice, X-Agd-Zero-Token-Queries, X-Agd-Diag-Automaton, X-Agd-Ssa-Plan, X-Agd-Micro-Schema";
-const CORS_EXPOSE_HEADERS: &str = "X-Agd-Zdr, X-Agd-Training, X-Agd-Route, X-Agd-Model, X-Agd-Tokens-Saved, X-Agd-Cost-Saved-Usd, X-Agd-Zero-Token-Hit, X-Agd-Cache-Hit-Pct, X-Agd-Budget-Mode, X-Agd-Virtual-Hops, X-Agd-Delta-Digest, Retry-After";
+const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, Content-Encoding, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-Agd-Routing, X-Agd-Concise, X-Agd-Compact-Out, X-Agd-Stabilize-Prefix, X-Agd-Epistemic-Guard, X-Agd-Auto-Propagate, X-Agd-Max-Context-Tokens, X-Agd-Avoid-Long-Context-Cliff, X-Agd-Dedup-Calls, X-Agd-Tight-Output, X-Agd-Idempotency-Key, X-Agd-Max-Usd, X-Agd-Adaptive-Triage, X-Agd-Auto-Verify, X-Agd-Plan-Batch, X-Agd-Hedge-Ms, X-Agd-Coherence-Gate, X-Agd-Prune-Tools, X-Agd-Prefix-Coalesce, X-Agd-Clarify-Ambiguous, X-Agd-Virtual-Tools, X-Agd-Enforce-Compact-Schema, X-Agd-Shadow-Sample, X-Agd-Delta-Base, X-Agd-Session-Key, X-Agd-Gbnf-Patch, X-Agd-No-Think-Fast, X-Agd-Focus-Slice, X-Agd-Zero-Token-Queries, X-Agd-Diag-Automaton, X-Agd-Ssa-Plan, X-Agd-Micro-Schema, X-Agd-Zk-Cache";
+const CORS_EXPOSE_HEADERS: &str = "X-Agd-Zdr, X-Agd-Training, X-Agd-Route, X-Agd-Model, X-Agd-Tokens-Saved, X-Agd-Cost-Saved-Usd, X-Agd-Zero-Token-Hit, X-Agd-Cache-Hit-Pct, X-Agd-Budget-Mode, X-Agd-Virtual-Hops, X-Agd-Delta-Digest, X-Agd-Zk-Cache-Hit, Retry-After";
 
 async fn write_raw_response_maybe_gzip(
     stream: &mut TcpStream,
@@ -730,6 +734,7 @@ fn parse_proxy_meta(
         session_tools: Some(Arc::clone(&state.session_tools)),
         router_calibrator: Some(Arc::clone(&state.router_calibrator)),
         shadow_tracker: Some(Arc::clone(&state.shadow_tracker)),
+        endpoint_perf: Some(Arc::clone(&state.endpoint_perf)),
         provider_health: Some(Arc::clone(&state.provider_health)),
         usage_ledger: Some(Arc::clone(&state.zdr_meter)),
         shared_pool: state.shared_pool.clone(),
@@ -824,10 +829,70 @@ async fn serve_proxy_endpoint(
         .get("x-agd-idempotency-key")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let is_stream = serde_json::from_slice::<serde_json::Value>(effective_body)
-        .ok()
+    let effective_parsed_json = serde_json::from_slice::<serde_json::Value>(effective_body).ok();
+    let is_stream = effective_parsed_json
+        .as_ref()
         .and_then(|v| v.get("stream").and_then(serde_json::Value::as_bool))
         .unwrap_or(false);
+    // v11 #4: Zero-knowledge client-keyed volatile RAM response cache lookup.
+    let zk_cache_ctx = if !is_stream
+        && header_bool(&req.headers, "x-agd-zk-cache")
+        && let Some(sk) = req
+            .headers
+            .get("x-agd-session-key")
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.len() >= 16)
+        && let Some(ref pv) = effective_parsed_json
+        && let Some(tag) = crate::api_limits_v11::EncryptedResponseCache::compute_cache_tag(
+            tenant_id, &sk, &req.path, pv,
+        ) {
+        Some((sk, tag))
+    } else {
+        None
+    };
+    if let Some((ref sk, tag)) = zk_cache_ctx
+        && let Some(hit) = state.zk_cache.get(tenant_id, sk, tag, now_unix_secs())
+    {
+        state.zdr_meter.record(
+            tenant_id,
+            true,
+            false,
+            0,
+            0,
+            0,
+            hit.est_tokens_saved,
+        );
+        let saved_str = hit.est_tokens_saved.to_string();
+        let cost_saved_str = format!(
+            "{:.6}",
+            crate::api_limits_v3::estimate_request_saved_usd(hit.est_tokens_saved, 0, true)
+        );
+        let mut hdrs = vec![
+            ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
+            ("X-Agd-Training", state.privacy_policy.training_header_value()),
+            ("X-Agd-Route", hit.route.as_str()),
+            ("X-Agd-Model", hit.selected_model.as_str()),
+            ("X-Agd-Tokens-Saved", saved_str.as_str()),
+            ("X-Agd-Cost-Saved-Usd", cost_saved_str.as_str()),
+            ("X-Agd-Zero-Token-Hit", "true"),
+            ("X-Agd-Zk-Cache-Hit", "true"),
+            ("X-Agd-Cache-Hit-Pct", "100"),
+        ];
+        if budget_conserve {
+            hdrs.push(("X-Agd-Budget-Mode", "conserve"));
+        }
+        write_raw_response_maybe_gzip_ka(
+            stream,
+            200,
+            &hit.content_type,
+            &hdrs,
+            &hit.body,
+            client_accepts_gzip,
+            keep_alive,
+        )
+        .await?;
+        return Ok(keep_alive);
+    }
     if !is_stream
         && let Some(ref ik) = idemp_key
         && let Some(cached) =
@@ -1039,6 +1104,28 @@ async fn serve_proxy_endpoint(
                         }
                         if let Some(g) = sf_guard {
                             g.publish(cached);
+                        }
+                        if !resp.zero_token_hit
+                            && let Some((ref sk, tag)) = zk_cache_ctx
+                        {
+                            let est_saved = resp
+                                .prompt_tokens
+                                .saturating_add(resp.completion_tokens)
+                                .saturating_add(resp.tokens_saved)
+                                .max((effective_body.len() / 4) as u64);
+                            state.zk_cache.put(
+                                tenant_id,
+                                sk,
+                                tag,
+                                &crate::api_limits_v11::CachedZkResponse {
+                                    content_type: resp.content_type.clone(),
+                                    body: bytes.to_vec(),
+                                    route: resp.route.clone(),
+                                    selected_model: resp.selected_model.clone(),
+                                    est_tokens_saved: est_saved,
+                                },
+                                now_unix_secs(),
+                            );
                         }
                     }
                     write_raw_response_maybe_gzip_ka(
@@ -1861,7 +1948,9 @@ async fn handle_misc_authed_route(
                 state.prefix_pool.purge_tenant(tenant_id);
                 state.session_tools.purge_tenant(tenant_id);
                 state.shadow_tracker.purge_tenant(tenant_id);
+                state.endpoint_perf.purge_tenant(tenant_id);
                 state.delta_store.purge_tenant(tenant_id);
+                state.zk_cache.purge_tenant(tenant_id);
                 state.rate_limiter.purge_tenant(tenant_id);
                 write_json_response(stream, 200, &receipt).await
             }

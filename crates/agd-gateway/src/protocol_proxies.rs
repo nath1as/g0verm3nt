@@ -516,12 +516,22 @@ pub async fn handle_anthropic_messages(
         .and_then(Value::as_array_mut)
         .map(|msgs| compact_anthropic_messages(msgs))
         .unwrap_or(0);
+    let subtract_saved = if meta.focus_slice {
+        crate::api_limits_v11::subtract_irrelevant_code_files(
+            &mut req_json,
+            UsageDialect::Anthropic,
+        )
+    } else {
+        0
+    };
     let focus_saved = if meta.focus_slice {
         crate::api_limits_v9::focus_slice_large_code_tools(&mut req_json, UsageDialect::Anthropic)
     } else {
         0
     };
-    let msg_saved = msg_saved_pre.saturating_add(focus_saved);
+    let msg_saved = msg_saved_pre
+        .saturating_add(subtract_saved)
+        .saturating_add(focus_saved);
     let tool_saved = compact_anthropic_tools(&mut req_json)
         .saturating_add(crate::proxy_accel::factor_mcp_tool_schemas(&mut req_json))
         .saturating_add(if meta.micro_schema {
@@ -1348,6 +1358,14 @@ pub async fn handle_openai_responses(
         Some(Value::Array(items)) => compact_responses_input(items),
         _ => 0,
     };
+    let subtract_saved_r = if meta.focus_slice {
+        crate::api_limits_v11::subtract_irrelevant_code_files(
+            &mut req_json,
+            UsageDialect::OpenAiResponses,
+        )
+    } else {
+        0
+    };
     let focus_saved_r = if meta.focus_slice {
         crate::api_limits_v9::focus_slice_large_code_tools(
             &mut req_json,
@@ -1356,7 +1374,9 @@ pub async fn handle_openai_responses(
     } else {
         0
     };
-    let input_saved = input_saved_pre.saturating_add(focus_saved_r);
+    let input_saved = input_saved_pre
+        .saturating_add(subtract_saved_r)
+        .saturating_add(focus_saved_r);
     let tool_saved = compact_anthropic_tools(&mut req_json)
         .saturating_add(crate::proxy_accel::factor_mcp_tool_schemas(&mut req_json))
         .saturating_add(if meta.micro_schema {

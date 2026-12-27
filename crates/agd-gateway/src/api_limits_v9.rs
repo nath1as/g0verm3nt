@@ -262,11 +262,12 @@ pub fn try_prepare_gbnf_patch_request(req_json: &mut Value) -> Option<GbnfPatchC
         injected_no_think = true;
     }
 
-    let hint = "\nRespond ONLY with line patches in this exact format (using the 1-based line numbers shown above):\nF <path>\nL<line_no> <new_line>   (replace line)\nD<line_no>              (delete line)\nEND\n";
+    let hint = "\nRespond ONLY with line patches in this exact format (using the 1-based line numbers shown above):\nF <path>\nL<line_no> <new_line>   (replace line)\nD<line_no>              (delete line)\nI<line_no> <new_line>   (insert after line; I0 = top)\nEND\n";
     let read_ids: BTreeSet<String> = read_paths.into_iter().map(|(id, _)| id).collect();
     if let Some(Value::Array(msgs)) = obj.get_mut("messages") {
         // Add 1-based line numbers only inside the private GBNF prompt copy so the model
         // never miscounts lines; `orig_req_for_rehydration` stays unnumbered for exact diffs.
+        // Skip already-anchored sparse slices (`[omitted L` or leading `1: `).
         for m in msgs.iter_mut() {
             if m.get("role").and_then(Value::as_str) == Some("tool")
                 && m.get("tool_call_id")
@@ -275,6 +276,8 @@ pub fn try_prepare_gbnf_patch_request(req_json: &mut Value) -> Option<GbnfPatchC
                 && let Some(Value::String(content)) = m.get_mut("content")
                 && !content.starts_with("1: ")
                 && !content.contains("[stub:")
+                && !content.contains("[omitted L")
+                && !content.contains("[omitted unrelated file ")
             {
                 let numbered: String = content
                     .lines()
@@ -360,6 +363,17 @@ pub fn translate_gbnf_response_to_tool_calls(
     resp_json: &Value,
     ctx: &GbnfPatchContext,
 ) -> Option<Value> {
+    translate_gbnf_response_for_dialect(orig_req_json, resp_json, ctx, UsageDialect::OpenAi)
+}
+
+/// 1c. Multi-dialect GBNF patch translation supporting OpenAI Chat (`tool_calls`),
+/// Anthropic (`tool_use`), and OpenAI Responses (`function_call`).
+pub fn translate_gbnf_response_for_dialect(
+    orig_req_json: &Value,
+    resp_json: &Value,
+    ctx: &GbnfPatchContext,
+    dialect: UsageDialect,
+) -> Option<Value> {
     let raw_text = resp_json
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)?;
@@ -368,48 +382,77 @@ pub fn translate_gbnf_response_to_tool_calls(
         return None;
     }
 
-    let mut by_path: BTreeMap<String, BTreeMap<usize, PatchOp>> = BTreeMap::new();
+    let mut edits_by_path: BTreeMap<String, BTreeMap<usize, PatchOp>> = BTreeMap::new();
+    let mut inserts_by_path: BTreeMap<String, BTreeMap<usize, Vec<String>>> = BTreeMap::new();
+    let mut paths_set: BTreeSet<String> = BTreeSet::new();
     for p in patches {
         let norm = p.path.strip_prefix("./").unwrap_or(&p.path).to_string();
-        let op = if p.delete {
-            PatchOp::Delete
+        paths_set.insert(norm.clone());
+        if p.insert_after {
+            inserts_by_path
+                .entry(norm)
+                .or_default()
+                .entry(p.line_no)
+                .or_default()
+                .push(p.new_line);
         } else {
-            PatchOp::Replace(p.new_line)
-        };
-        by_path.entry(norm).or_default().insert(p.line_no, op);
+            let op = if p.delete {
+                PatchOp::Delete
+            } else {
+                PatchOp::Replace(p.new_line)
+            };
+            edits_by_path.entry(norm).or_default().insert(p.line_no, op);
+        }
     }
 
-    let mut tool_calls = Vec::new();
+    let mut built_calls: Vec<(String, Value)> = Vec::new();
     let mut tc_idx = 0usize;
-    for (path, edits) in by_path {
-        let copies =
-            find_all_file_contents_in_history_with_last(orig_req_json, UsageDialect::OpenAi, &path, true);
+    for path in paths_set {
+        let copies = find_all_file_contents_in_history_with_last(
+            orig_req_json,
+            UsageDialect::OpenAi,
+            &path,
+            true,
+        );
         let file_text = copies.first()?;
         let lines: Vec<&str> = file_text.lines().collect();
         if lines.is_empty() {
             return None;
         }
 
-        let sorted: Vec<(usize, PatchOp)> = edits.into_iter().collect();
-        let mut hunks: Vec<Vec<(usize, PatchOp)>> = Vec::new();
-        for (lno, op) in sorted {
+        let edit_map_all = edits_by_path.remove(&path).unwrap_or_default();
+        let insert_map_all = inserts_by_path.remove(&path).unwrap_or_default();
+
+        // Collect every touched anchor line (I0 anchors onto line 1).
+        let mut anchor_lines: BTreeSet<usize> = BTreeSet::new();
+        for &lno in edit_map_all.keys() {
             if lno == 0 || lno > lines.len() {
                 return None;
             }
+            anchor_lines.insert(lno);
+        }
+        for &lno in insert_map_all.keys() {
+            if lno > lines.len() {
+                return None;
+            }
+            anchor_lines.insert(if lno == 0 { 1 } else { lno });
+        }
+
+        let mut hunks: Vec<Vec<usize>> = Vec::new();
+        for lno in anchor_lines {
             if let Some(last_hunk) = hunks.last_mut()
-                && last_hunk.last().is_some_and(|(prev, _)| lno == *prev + 1)
+                && last_hunk.last().is_some_and(|&prev| lno == prev + 1)
             {
-                last_hunk.push((lno, op));
+                last_hunk.push(lno);
             } else {
-                hunks.push(vec![(lno, op)]);
+                hunks.push(vec![lno]);
             }
         }
 
         for hunk in hunks {
-            let mut start = hunk.first()?.0;
-            let mut end = hunk.last()?.0;
-            let edit_map: BTreeMap<usize, &PatchOp> =
-                hunk.iter().map(|(l, op)| (*l, op)).collect();
+            let mut start = *hunk.first()?;
+            let mut end = *hunk.last()?;
+            let include_top_insert = start == 1 && insert_map_all.contains_key(&0);
 
             let mut old_s = String::new();
             let mut new_s = String::new();
@@ -417,14 +460,24 @@ pub fn translate_gbnf_response_to_tool_calls(
             for _expand in 0..=4 {
                 old_s = lines[start - 1..end].join("\n");
                 let mut new_lines: Vec<String> = Vec::new();
+                if include_top_insert
+                    && let Some(top) = insert_map_all.get(&0)
+                {
+                    new_lines.extend(top.iter().cloned());
+                }
                 for lno in start..=end {
                     let orig = lines[lno - 1];
-                    match edit_map.get(&lno) {
+                    match edit_map_all.get(&lno) {
                         Some(PatchOp::Delete) => {}
                         Some(PatchOp::Replace(rep)) => {
                             new_lines.push(apply_indent_if_omitted(orig, rep));
                         }
                         None => new_lines.push(orig.to_string()),
+                    }
+                    if let Some(after) = insert_map_all.get(&lno) {
+                        for ins in after {
+                            new_lines.push(apply_indent_if_omitted(orig, ins));
+                        }
                     }
                 }
                 new_s = new_lines.join("\n");
@@ -450,36 +503,234 @@ pub fn translate_gbnf_response_to_tool_calls(
             args.insert(ctx.path_key.clone(), Value::String(path.clone()));
             args.insert(ctx.old_key.clone(), Value::String(old_s));
             args.insert(ctx.new_key.clone(), Value::String(new_s));
-            let args_str = serde_json::to_string(&Value::Object(args)).ok()?;
-            tool_calls.push(json!({
-                "id": format!("call_gbnf_{tc_idx}"),
-                "type": "function",
-                "function": {
-                    "name": ctx.edit_tool_name,
-                    "arguments": args_str,
-                }
-            }));
+            built_calls.push((format!("call_gbnf_{tc_idx}"), Value::Object(args)));
             tc_idx += 1;
         }
     }
 
-    if tool_calls.is_empty() {
+    if built_calls.is_empty() {
         return None;
     }
 
-    let mut translated = resp_json.clone();
-    let msg = translated.pointer_mut("/choices/0/message")?.as_object_mut()?;
+    // Build OpenAI canonical representation for semantic verification first.
+    let oai_tool_calls: Vec<Value> = built_calls
+        .iter()
+        .map(|(id, args)| {
+            json!({
+                "id": id,
+                "type": "function",
+                "function": {
+                    "name": ctx.edit_tool_name,
+                    "arguments": serde_json::to_string(args).unwrap_or_default(),
+                }
+            })
+        })
+        .collect();
+    let mut oai_translated = resp_json.clone();
+    let msg = oai_translated
+        .pointer_mut("/choices/0/message")?
+        .as_object_mut()?;
     msg.insert("content".to_string(), Value::Null);
     msg.remove("reasoning_content");
-    msg.insert("tool_calls".to_string(), Value::Array(tool_calls));
-    if let Some(choice) = translated.pointer_mut("/choices/0").and_then(Value::as_object_mut) {
+    msg.insert("tool_calls".to_string(), Value::Array(oai_tool_calls));
+    if let Some(choice) = oai_translated
+        .pointer_mut("/choices/0")
+        .and_then(Value::as_object_mut)
+    {
         choice.insert("finish_reason".to_string(), json!("tool_calls"));
     }
 
-    if !verify_semantic_draft(orig_req_json, &translated, UsageDialect::OpenAi).ok {
+    if !verify_semantic_draft(orig_req_json, &oai_translated, UsageDialect::OpenAi).ok {
         return None;
     }
-    Some(translated)
+
+    match dialect {
+        UsageDialect::OpenAi => Some(oai_translated),
+        UsageDialect::Anthropic => {
+            let model = resp_json
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("auto");
+            let pt = resp_json
+                .pointer("/usage/prompt_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let ct = resp_json
+                .pointer("/usage/completion_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let content: Vec<Value> = built_calls
+                .into_iter()
+                .map(|(id, args)| {
+                    json!({
+                        "type": "tool_use",
+                        "id": id,
+                        "name": ctx.edit_tool_name,
+                        "input": args,
+                    })
+                })
+                .collect();
+            Some(json!({
+                "id": "msg_gbnf",
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": content,
+                "stop_reason": "tool_use",
+                "usage": { "input_tokens": pt, "output_tokens": ct }
+            }))
+        }
+        UsageDialect::OpenAiResponses => {
+            let model = resp_json
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("auto");
+            let pt = resp_json
+                .pointer("/usage/prompt_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let ct = resp_json
+                .pointer("/usage/completion_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let output: Vec<Value> = built_calls
+                .into_iter()
+                .map(|(id, args)| {
+                    json!({
+                        "type": "function_call",
+                        "call_id": id,
+                        "name": ctx.edit_tool_name,
+                        "arguments": serde_json::to_string(&args).unwrap_or_default(),
+                    })
+                })
+                .collect();
+            Some(json!({
+                "id": "resp_gbnf",
+                "object": "response",
+                "model": model,
+                "status": "completed",
+                "output": output,
+                "usage": {
+                    "input_tokens": pt,
+                    "output_tokens": ct,
+                    "total_tokens": pt.saturating_add(ct)
+                }
+            }))
+        }
+    }
+}
+
+/// 1d. Emit a verified translated GBNF patch response as standard SSE tool-call deltas
+/// for streaming OpenAI, Anthropic, or Responses callers.
+pub fn build_gbnf_translated_sse(
+    translated_resp: &Value,
+    dialect: UsageDialect,
+) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    let model = translated_resp
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
+    match dialect {
+        UsageDialect::OpenAi => {
+            let tcs = translated_resp
+                .pointer("/choices/0/message/tool_calls")
+                .and_then(Value::as_array)?;
+            if tcs.is_empty() {
+                return None;
+            }
+            let id = translated_resp
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("chatcmpl-gbnf");
+            let mut out = String::new();
+            for (idx, tc) in tcs.iter().enumerate() {
+                let tc_id = tc.get("id").and_then(Value::as_str).unwrap_or("call_gbnf_0");
+                let name = tc.pointer("/function/name").and_then(Value::as_str)?;
+                let args = tc
+                    .pointer("/function/arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or("{}");
+                let chunk = json!({
+                    "id": id,
+                    "object": "chat.completion.chunk",
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "role": if idx == 0 { Value::String("assistant".into()) } else { Value::Null },
+                            "tool_calls": [{
+                                "index": idx,
+                                "id": tc_id,
+                                "type": "function",
+                                "function": { "name": name, "arguments": args }
+                            }]
+                        },
+                        "finish_reason": Value::Null
+                    }]
+                });
+                out.push_str("data: ");
+                out.push_str(&chunk.to_string());
+                out.push_str("\n\n");
+            }
+            let end_chunk = json!({
+                "id": id,
+                "object": "chat.completion.chunk",
+                "model": model,
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
+                "usage": translated_resp.get("usage").cloned().unwrap_or_else(|| json!({}))
+            });
+            out.push_str("data: ");
+            out.push_str(&end_chunk.to_string());
+            out.push_str("\n\ndata: [DONE]\n\n");
+            Some(zeroize::Zeroizing::new(out.into_bytes()))
+        }
+        UsageDialect::Anthropic => {
+            let blocks = translated_resp.get("content").and_then(Value::as_array)?;
+            if blocks.is_empty() {
+                return None;
+            }
+            let msg_id = translated_resp
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("msg_gbnf");
+            let mut out = format!(
+                "event: message_start\ndata: {}\n\n",
+                json!({
+                    "type": "message_start",
+                    "message": { "id": msg_id, "type": "message", "role": "assistant", "model": model, "content": [], "usage": { "input_tokens": 0, "output_tokens": 0 } }
+                })
+            );
+            for (idx, b) in blocks.iter().enumerate() {
+                let id = b.get("id").and_then(Value::as_str).unwrap_or("call_gbnf_0");
+                let name = b.get("name").and_then(Value::as_str)?;
+                let inp = b.get("input").map(Value::to_string).unwrap_or_else(|| "{}".into());
+                out.push_str(&format!(
+                    "event: content_block_start\ndata: {}\n\nevent: content_block_delta\ndata: {}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{idx}}}\n\n",
+                    json!({
+                        "type": "content_block_start",
+                        "index": idx,
+                        "content_block": { "type": "tool_use", "id": id, "name": name, "input": {} }
+                    }),
+                    json!({
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": { "type": "input_json_delta", "partial_json": inp }
+                    })
+                ));
+            }
+            out.push_str(&format!(
+                "event: message_delta\ndata: {}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+                json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" }, "usage": { "output_tokens": 0 } })
+            ));
+            Some(zeroize::Zeroizing::new(out.into_bytes()))
+        }
+        UsageDialect::OpenAiResponses => {
+            let done = json!({ "type": "response.completed", "response": translated_resp });
+            Some(zeroize::Zeroizing::new(
+                format!("event: response.completed\ndata: {done}\n\n").into_bytes(),
+            ))
+        }
+    }
 }
 
 /// 2. Automatic thinking suppression on `PureFast` turns (avoids hidden `<think>` waste).
@@ -597,7 +848,13 @@ fn extract_strong_tokens(text: &str) -> Vec<String> {
     out
 }
 
-fn slice_code_file_for_goal(path: &str, text: &str, query: &str, diag: Option<&str>) -> Option<String> {
+fn slice_code_file_for_goal_with_opts(
+    path: &str,
+    text: &str,
+    query: &str,
+    diag: Option<&str>,
+    number_lines: bool,
+) -> Option<String> {
     if text.len() < MIN_FOCUS_SLICE_BYTES || !is_code_ext(path) {
         return None;
     }
@@ -675,8 +932,12 @@ fn slice_code_file_for_goal(path: &str, text: &str, query: &str, diag: Option<&s
     let mut cur_line = 1usize;
     for (s, e, cnt) in merged {
         while cur_line < s && cur_line <= lines.len() {
-            out.push_str(lines[cur_line - 1]);
-            out.push('\n');
+            if number_lines {
+                out.push_str(&format!("{cur_line}: {}\n", lines[cur_line - 1]));
+            } else {
+                out.push_str(lines[cur_line - 1]);
+                out.push('\n');
+            }
             cur_line += 1;
         }
         out.push_str(&format!(
@@ -685,12 +946,17 @@ fn slice_code_file_for_goal(path: &str, text: &str, query: &str, diag: Option<&s
         cur_line = e + 1;
     }
     while cur_line <= lines.len() {
-        out.push_str(lines[cur_line - 1]);
-        out.push('\n');
+        if number_lines {
+            out.push_str(&format!("{cur_line}: {}\n", lines[cur_line - 1]));
+        } else {
+            out.push_str(lines[cur_line - 1]);
+            out.push('\n');
+        }
         cur_line += 1;
     }
 
-    if out.len().saturating_add(256) < text.len() {
+    let min_saving = if number_lines { 128 } else { 256 };
+    if out.len().saturating_add(min_saving) < text.len() {
         Some(out)
     } else {
         None
@@ -703,6 +969,16 @@ fn slice_code_file_for_goal(path: &str, text: &str, query: &str, diag: Option<&s
 /// structs, and all goal/diagnostic-relevant functions verbatim. Callers MUST retain an unsliced
 /// clone of `req_json` for `@L` rehydration, virtual tool execution, and draft verification.
 pub fn focus_slice_large_code_tools(req_json: &mut Value, dialect: UsageDialect) -> usize {
+    focus_slice_large_code_tools_anchored(req_json, dialect, false)
+}
+
+/// 3b. Line-anchored sparse slicing that preserves original 1-based line numbers on kept lines
+/// (`{line_no}: {text}`) so GBNF `L<n>`/`D<n>`/`I<n>` patches compose cleanly with slicing.
+pub fn focus_slice_large_code_tools_anchored(
+    req_json: &mut Value,
+    dialect: UsageDialect,
+    number_lines: bool,
+) -> usize {
     let Some(query) = latest_user_text(req_json, dialect) else {
         return 0;
     };
@@ -731,9 +1007,16 @@ pub fn focus_slice_large_code_tools(req_json: &mut Value, dialect: UsageDialect)
                     && let Some(id) = item.get("tool_call_id").and_then(Value::as_str)
                     && let Some(path) = id_to_path.get(id)
                     && let Some(Value::String(content)) = item.get_mut("content")
-                    && let Some(sliced) = slice_code_file_for_goal(path, content, &query, diag.as_deref())
+                    && !content.contains("[omitted unrelated file ")
+                    && let Some(sliced) = slice_code_file_for_goal_with_opts(
+                        path,
+                        content,
+                        &query,
+                        diag.as_deref(),
+                        number_lines,
+                    )
                 {
-                    saved = saved.saturating_add(content.len() - sliced.len());
+                    saved = saved.saturating_add(content.len().saturating_sub(sliced.len()));
                     *content = sliced;
                 }
             }
@@ -744,10 +1027,16 @@ pub fn focus_slice_large_code_tools(req_json: &mut Value, dialect: UsageDialect)
                             && let Some(id) = b.get("tool_use_id").and_then(Value::as_str)
                             && let Some(path) = id_to_path.get(id)
                             && let Some(Value::String(content)) = b.get_mut("content")
-                            && let Some(sliced) =
-                                slice_code_file_for_goal(path, content, &query, diag.as_deref())
+                            && !content.contains("[omitted unrelated file ")
+                            && let Some(sliced) = slice_code_file_for_goal_with_opts(
+                                path,
+                                content,
+                                &query,
+                                diag.as_deref(),
+                                number_lines,
+                            )
                         {
-                            saved = saved.saturating_add(content.len() - sliced.len());
+                            saved = saved.saturating_add(content.len().saturating_sub(sliced.len()));
                             *content = sliced;
                         }
                     }
@@ -758,9 +1047,16 @@ pub fn focus_slice_large_code_tools(req_json: &mut Value, dialect: UsageDialect)
                     && let Some(id) = item.get("call_id").and_then(Value::as_str)
                     && let Some(path) = id_to_path.get(id)
                     && let Some(Value::String(output)) = item.get_mut("output")
-                    && let Some(sliced) = slice_code_file_for_goal(path, output, &query, diag.as_deref())
+                    && !output.contains("[omitted unrelated file ")
+                    && let Some(sliced) = slice_code_file_for_goal_with_opts(
+                        path,
+                        output,
+                        &query,
+                        diag.as_deref(),
+                        number_lines,
+                    )
                 {
-                    saved = saved.saturating_add(output.len() - sliced.len());
+                    saved = saved.saturating_add(output.len().saturating_sub(sliced.len()));
                     *output = sliced;
                 }
             }
