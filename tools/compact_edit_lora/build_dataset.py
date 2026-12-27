@@ -243,17 +243,97 @@ def build_plan_ir_record(recs: list[dict], rel_path: str, ref_path: Path) -> dic
     }
 
 
+def build_gbnf_patch_record(start_txt: str, ref_txt: str, rel_path: str) -> dict | None:
+    """Build one verified zero-schema GBNF line-patch example (L<n> replace and D<n> delete)."""
+    s_lines = start_txt.splitlines()
+    r_lines = ref_txt.splitlines()
+    if not s_lines or s_lines == r_lines:
+        return None
+    ops: list[str] = []
+    sm = difflib.SequenceMatcher(a=s_lines, b=r_lines, autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        if tag == "replace":
+            common = min(i2 - i1, j2 - j1)
+            for k in range(common):
+                ops.append(f"L{i1 + k + 1} {r_lines[j1 + k]}")
+            for k in range(common, i2 - i1):
+                ops.append(f"D{i1 + k + 1}")
+            if j2 - j1 > common:
+                # Skip pure insertions that exceed a single replacement hunk.
+                return None
+        elif tag == "delete":
+            for k in range(i1, i2):
+                ops.append(f"D{k + 1}")
+        elif tag == "insert":
+            return None
+    if not ops or len(ops) > 12:
+        return None
+    # Verify exact round-trip reconstruction against start_lines.
+    check = list(s_lines)
+    deletes: list[int] = []
+    for op in ops:
+        if op.startswith("D"):
+            lno = int(op[1:])
+            if lno < 1 or lno > len(check):
+                return None
+            deletes.append(lno)
+        elif op.startswith("L"):
+            head, body = op[1:].split(" ", 1)
+            lno = int(head)
+            if lno < 1 or lno > len(check):
+                return None
+            check[lno - 1] = body
+    for lno in sorted(set(deletes), reverse=True):
+        check.pop(lno - 1)
+    if check != r_lines:
+        return None
+    dsl = f"F {rel_path}\n" + "\n".join(ops) + "\nEND\n"
+    verbose_json = json.dumps(
+        {
+            "name": "edit_file",
+            "arguments": {"path": rel_path, "old_string": start_txt, "new_string": ref_txt},
+        }
+    )
+    numbered = "\n".join(f"{i + 1}: {ln}" for i, ln in enumerate(s_lines))
+    return {
+        "messages": [
+            {
+                "role": "system",
+                "content": "Respond ONLY with line patches: F <path>, L<n> <new_line> (replace), D<n> (delete), END.",
+            },
+            {
+                "role": "user",
+                "content": f"File `{rel_path}`:\n{numbered}\nApply the required fix using line patches.",
+            },
+            {"role": "assistant", "content": dsl},
+        ],
+        "meta": {
+            "kind": "gbnf_patch",
+            "path": rel_path,
+            "ops": len(ops),
+            "deletes": len(deletes),
+            "verbose_chars": len(verbose_json),
+            "compact_chars": len(dsl),
+            "chars_saved": max(0, len(verbose_json) - len(dsl)),
+            "verified_rehydration": True,
+        },
+    }
+
+
 def approx_tokens(chars: int) -> int:
     return max(1, (chars + 3) // 4)
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Build @L compact-edit + plan_ir SFT dataset from public OSS repos.")
+    ap = argparse.ArgumentParser(description="Build @L compact-edit + plan_ir + gbnf_patch SFT dataset from public OSS repos.")
     ap.add_argument("--repo-dir", type=Path, required=True, help="Public OSS directory (e.g. eval/tasks).")
     ap.add_argument("--out", type=Path, required=True, help="Output JSONL path.")
-    ap.add_argument("--max-examples", type=int, default=600, help="Maximum examples to emit.")
+    ap.add_argument("--max-examples", type=int, default=800, help="Maximum examples to emit.")
     ap.add_argument("--include-plan-ir", dest="include_plan_ir", action="store_true", default=True)
     ap.add_argument("--no-plan-ir", dest="include_plan_ir", action="store_false")
+    ap.add_argument("--include-gbnf-patch", dest="include_gbnf_patch", action="store_true", default=False)
     args = ap.parse_args()
 
     if not args.repo_dir.is_dir():
@@ -262,6 +342,7 @@ def main() -> int:
 
     examples: list[dict] = []
     plan_count = 0
+    gbnf_count = 0
     for start_f, ref_f, rel in iter_paired_files(args.repo_dir):
         if len(examples) >= args.max_examples:
             break
@@ -277,6 +358,11 @@ def main() -> int:
             if pr is not None:
                 examples.append(pr)
                 plan_count += 1
+        if args.include_gbnf_patch and len(examples) < args.max_examples:
+            gr = build_gbnf_patch_record(start_txt, ref_txt, rel)
+            if gr is not None:
+                examples.append(gr)
+                gbnf_count += 1
 
     if not examples:
         print("warning: no paired start/reference edits found under repo-dir", file=sys.stderr)
@@ -291,7 +377,7 @@ def main() -> int:
     saved_chars = verbose_chars - compact_chars
     pct = (saved_chars / verbose_chars * 100.0) if verbose_chars else 0.0
     print(
-        f"wrote {len(examples)} verified examples ({len(examples) - plan_count} @L + {plan_count} plan_ir) to {args.out}\n"
+        f"wrote {len(examples)} verified examples ({len(examples) - plan_count - gbnf_count} @L + {plan_count} plan_ir + {gbnf_count} gbnf_patch) to {args.out}\n"
         f"output chars: {verbose_chars} -> {compact_chars} (saved {saved_chars}, -{pct:.1f}%)\n"
         f"approx output tokens: {approx_tokens(verbose_chars)} -> {approx_tokens(compact_chars)}"
     )

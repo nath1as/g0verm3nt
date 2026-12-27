@@ -523,7 +523,12 @@ pub async fn handle_anthropic_messages(
     };
     let msg_saved = msg_saved_pre.saturating_add(focus_saved);
     let tool_saved = compact_anthropic_tools(&mut req_json)
-        .saturating_add(crate::proxy_accel::factor_mcp_tool_schemas(&mut req_json));
+        .saturating_add(crate::proxy_accel::factor_mcp_tool_schemas(&mut req_json))
+        .saturating_add(if meta.micro_schema {
+            crate::api_limits_v10::micro_compact_tool_schemas(&mut req_json)
+        } else {
+            0
+        });
     let loop_detected =
         crate::proxy_accel::detect_and_break_repeat_loop(&mut req_json, UsageDialect::Anthropic);
     if meta.epistemic_guard {
@@ -750,6 +755,12 @@ pub async fn handle_anthropic_messages(
             &feat,
             false,
             meta.no_think_fast,
+        );
+    }
+    if meta.ssa_plan && tier_route == "fast" {
+        crate::api_limits_v10::append_ssa_abstention_directive(
+            &mut req_json,
+            UsageDialect::Anthropic,
         );
     }
     if meta.compact_out {
@@ -1347,7 +1358,12 @@ pub async fn handle_openai_responses(
     };
     let input_saved = input_saved_pre.saturating_add(focus_saved_r);
     let tool_saved = compact_anthropic_tools(&mut req_json)
-        .saturating_add(crate::proxy_accel::factor_mcp_tool_schemas(&mut req_json));
+        .saturating_add(crate::proxy_accel::factor_mcp_tool_schemas(&mut req_json))
+        .saturating_add(if meta.micro_schema {
+            crate::api_limits_v10::micro_compact_tool_schemas(&mut req_json)
+        } else {
+            0
+        });
     let loop_detected = crate::proxy_accel::detect_and_break_repeat_loop(
         &mut req_json,
         UsageDialect::OpenAiResponses,
@@ -1580,6 +1596,12 @@ pub async fn handle_openai_responses(
         );
     }
 
+    if meta.ssa_plan && tier_route == "fast" {
+        crate::api_limits_v10::append_ssa_abstention_directive(
+            &mut req_json,
+            UsageDialect::OpenAiResponses,
+        );
+    }
     if meta.compact_out {
         crate::api_limits::append_compact_out_directive(
             &mut req_json,

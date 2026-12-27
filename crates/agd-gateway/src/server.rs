@@ -472,7 +472,7 @@ fn accepts_gzip(headers: &BTreeMap<String, String>) -> bool {
         .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"))
 }
 
-const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, Content-Encoding, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-Agd-Routing, X-Agd-Concise, X-Agd-Compact-Out, X-Agd-Stabilize-Prefix, X-Agd-Epistemic-Guard, X-Agd-Auto-Propagate, X-Agd-Max-Context-Tokens, X-Agd-Avoid-Long-Context-Cliff, X-Agd-Dedup-Calls, X-Agd-Tight-Output, X-Agd-Idempotency-Key, X-Agd-Max-Usd, X-Agd-Adaptive-Triage, X-Agd-Auto-Verify, X-Agd-Plan-Batch, X-Agd-Hedge-Ms, X-Agd-Coherence-Gate, X-Agd-Prune-Tools, X-Agd-Prefix-Coalesce, X-Agd-Clarify-Ambiguous, X-Agd-Virtual-Tools, X-Agd-Enforce-Compact-Schema, X-Agd-Shadow-Sample, X-Agd-Delta-Base, X-Agd-Session-Key, X-Agd-Gbnf-Patch, X-Agd-No-Think-Fast, X-Agd-Focus-Slice, X-Agd-Zero-Token-Queries, X-Agd-Diag-Automaton";
+const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, Content-Encoding, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-Agd-Routing, X-Agd-Concise, X-Agd-Compact-Out, X-Agd-Stabilize-Prefix, X-Agd-Epistemic-Guard, X-Agd-Auto-Propagate, X-Agd-Max-Context-Tokens, X-Agd-Avoid-Long-Context-Cliff, X-Agd-Dedup-Calls, X-Agd-Tight-Output, X-Agd-Idempotency-Key, X-Agd-Max-Usd, X-Agd-Adaptive-Triage, X-Agd-Auto-Verify, X-Agd-Plan-Batch, X-Agd-Hedge-Ms, X-Agd-Coherence-Gate, X-Agd-Prune-Tools, X-Agd-Prefix-Coalesce, X-Agd-Clarify-Ambiguous, X-Agd-Virtual-Tools, X-Agd-Enforce-Compact-Schema, X-Agd-Shadow-Sample, X-Agd-Delta-Base, X-Agd-Session-Key, X-Agd-Gbnf-Patch, X-Agd-No-Think-Fast, X-Agd-Focus-Slice, X-Agd-Zero-Token-Queries, X-Agd-Diag-Automaton, X-Agd-Ssa-Plan, X-Agd-Micro-Schema";
 const CORS_EXPOSE_HEADERS: &str = "X-Agd-Zdr, X-Agd-Training, X-Agd-Route, X-Agd-Model, X-Agd-Tokens-Saved, X-Agd-Cost-Saved-Usd, X-Agd-Zero-Token-Hit, X-Agd-Cache-Hit-Pct, X-Agd-Budget-Mode, X-Agd-Virtual-Hops, X-Agd-Delta-Digest, Retry-After";
 
 async fn write_raw_response_maybe_gzip(
@@ -693,6 +693,8 @@ fn parse_proxy_meta(
     let focus_slice = header_bool(headers, "x-agd-focus-slice");
     let zero_token_queries = header_bool(headers, "x-agd-zero-token-queries");
     let diag_automaton = header_bool(headers, "x-agd-diag-automaton");
+    let ssa_plan = header_bool(headers, "x-agd-ssa-plan");
+    let micro_schema = header_bool(headers, "x-agd-micro-schema");
     crate::openai_proxy::ProxyRequestMeta {
         tenant_id: tenant_id.to_string(),
         auto_routing,
@@ -722,6 +724,8 @@ fn parse_proxy_meta(
         focus_slice,
         zero_token_queries,
         diag_automaton,
+        ssa_plan,
+        micro_schema,
         prefix_pool: Some(Arc::clone(&state.prefix_pool)),
         session_tools: Some(Arc::clone(&state.session_tools)),
         router_calibrator: Some(Arc::clone(&state.router_calibrator)),
@@ -5839,6 +5843,110 @@ mod tests {
         assert!(caps[0]["messages"][1]["content"].as_str().unwrap().contains("[omitted L"));
         assert!(caps[1].get("tools").is_none());
         assert!(caps[1].get("grammar").is_some());
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn v10_ssa_halt_escalation_and_micro_schema_e2e() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-v10", "tenant-v10");
+
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = upstream.accept().await {
+                if let Ok(Some(req)) = read_http_request(&mut s).await
+                    && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req.body)
+                {
+                    let model = v.get("model").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    seen_srv.lock().await.push(v);
+                    let content = if model == "qwen4-fast" {
+                        "HALT_RESIDUAL(\"needs cross-file lock trace\")"
+                    } else {
+                        "escalated standard answer"
+                    };
+                    let payload = serde_json::json!({
+                        "id": "v10_ok",
+                        "object": "chat.completion",
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": content },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 18, "completion_tokens": 6 }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let cfg = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig {
+                allow_loopback: true,
+                endpoint_url: Some(format!("http://{up_addr}/v1/chat/completions")),
+                fast_endpoint_url: Some(format!("http://{up_addr}/v1/chat/completions")),
+                default_model: "qwen4-std".to_string(),
+                fast_model: Some("qwen4-fast".to_string()),
+                ..crate::openai_proxy::UpstreamOpenAiConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(cfg, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        let req_body = serde_json::to_vec(&serde_json::json!({
+            "model": "auto",
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a complete file from the workspace directory including line boundaries and UTF-8 checking.",
+                    "parameters": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "path": { "type": "string", "description": "Relative path inside the workspace root." }
+                        },
+                        "required": ["path"]
+                    }
+                }
+            }],
+            "messages": [{ "role": "user", "content": "Hello check" }]
+        }))
+        .unwrap();
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        let h = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer key-v10\r\nX-Agd-Routing: auto\r\nX-Agd-Ssa-Plan: true\r\nX-Agd-Micro-Schema: true\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            req_body.len()
+        );
+        c.write_all(h.as_bytes()).await.unwrap();
+        c.write_all(&req_body).await.unwrap();
+        c.flush().await.unwrap();
+        let mut raw = Vec::new();
+        c.read_to_end(&mut raw).await.unwrap();
+        let resp_s = String::from_utf8_lossy(&raw);
+        assert!(resp_s.starts_with("HTTP/1.1 200 OK"), "{resp_s}");
+        assert!(resp_s.contains("escalated standard answer"), "{resp_s}");
+        assert!(resp_s.to_ascii_lowercase().contains("x-agd-route: standard"));
+
+        let caps = seen.lock().await;
+        assert_eq!(caps.len(), 2, "expected fast HALT_RESIDUAL -> immediate standard escalation");
+        assert!(caps[0].pointer("/tools/0/function/parameters/properties/path/description").is_none());
+        assert!(caps[0].pointer("/tools/0/function/parameters/additionalProperties").is_none());
 
         handle.shutdown().await;
     }

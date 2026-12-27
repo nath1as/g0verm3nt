@@ -176,6 +176,8 @@ pub struct ProxyRequestMeta {
     pub focus_slice: bool,
     pub zero_token_queries: bool,
     pub diag_automaton: bool,
+    pub ssa_plan: bool,
+    pub micro_schema: bool,
     pub prefix_pool: Option<Arc<crate::api_limits_v6::PrefixCoalescePool>>,
     pub session_tools: Option<Arc<crate::api_limits_v7::SessionToolState>>,
     pub router_calibrator: Option<Arc<crate::api_limits_v6::OnlineRouterCalibrator>>,
@@ -2641,7 +2643,12 @@ pub async fn handle_chat_completion(
     };
     let msg_chars_saved = msg_chars_saved_pre.saturating_add(focus_chars_saved);
     let tool_chars_saved = compact_tool_definitions(&mut req_json)
-        .saturating_add(crate::proxy_accel::factor_mcp_tool_schemas(&mut req_json));
+        .saturating_add(crate::proxy_accel::factor_mcp_tool_schemas(&mut req_json))
+        .saturating_add(if meta.micro_schema {
+            crate::api_limits_v10::micro_compact_tool_schemas(&mut req_json)
+        } else {
+            0
+        });
     let loop_detected =
         crate::proxy_accel::detect_and_break_repeat_loop(&mut req_json, UsageDialect::OpenAi);
     if meta.epistemic_guard {
@@ -2941,6 +2948,9 @@ pub async fn handle_chat_completion(
     }
 
     // 5c. v8 #2: Sampler-enforced `@L` compact edit schema on fast/opt-in endpoints.
+    if meta.ssa_plan && tier_route == "fast" {
+        crate::api_limits_v10::append_ssa_abstention_directive(&mut req_json, UsageDialect::OpenAi);
+    }
     let orig_tools = req_json.get("tools").cloned();
     let injected_chat_template_kwargs =
         (meta.no_think_fast || meta.auto_routing || is_auto_model)
@@ -3489,10 +3499,14 @@ pub async fn handle_chat_completion(
         } else {
             None
         };
+        let ssa_halt = (meta.ssa_plan && tier_route == "fast" && selected_model != cfg.default_model)
+            .then(|| crate::api_limits_v10::detect_ssa_halt_residual(&parsed, UsageDialect::OpenAi))
+            .flatten();
         let fast_syntax_failed = tier_route == "fast"
             && cfg.enable_speculative_cascade
             && selected_model != cfg.default_model
-            && (sem_check.as_ref().is_some_and(|c| !c.ok)
+            && (ssa_halt.is_some()
+                || sem_check.as_ref().is_some_and(|c| !c.ok)
                 || (if has_tool_calls {
                     !tc_valid
                 } else {
@@ -3505,7 +3519,13 @@ pub async fn handle_chat_completion(
                 }));
 
         if fast_syntax_failed {
-            if let Some(ce) = sem_check.and_then(|c| c.counterexample) {
+            if let Some(reason) = ssa_halt {
+                crate::api_limits_v3::append_counterexample_hint(
+                    &mut req_json,
+                    &format!("fast tier abstained: {reason}"),
+                    UsageDialect::OpenAi,
+                );
+            } else if let Some(ce) = sem_check.and_then(|c| c.counterexample) {
                 crate::api_limits_v3::append_counterexample_hint(
                     &mut req_json,
                     &ce,

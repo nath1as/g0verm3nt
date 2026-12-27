@@ -6,6 +6,7 @@
 pub mod agatho;
 pub mod apperception;
 pub mod eval;
+pub mod shim;
 pub mod store;
 
 use std::io::{self, Read as _};
@@ -117,6 +118,8 @@ pub enum Command {
     Shutdown(ShutdownArgs),
     /// Run or inspect empirical A/B/C KV-cache and cost benchmarks.
     Bench(BenchArgs),
+    /// Run a local loopback proxy shim enabling automatic delta wire transport for unmodified harnesses.
+    Shim(shim::ShimArgs),
     /// The controlled experiment: agathodaemon against a plain append-only loop on tasks with a check.
     Eval(eval::EvalArgs),
     /// What the store holds and how to take it elsewhere (`usage`, `export`, `import-state`).
@@ -690,6 +693,7 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Command::Apperception(args) => run_apperception(args).await,
         Command::Shutdown(args) => run_shutdown(args).await,
         Command::Bench(args) => run_bench(args).await,
+        Command::Shim(args) => shim::run_shim(args).await,
         Command::Eval(args) => eval::run_eval(args).await,
         Command::Store(args) => store::run_store(args).await,
     }

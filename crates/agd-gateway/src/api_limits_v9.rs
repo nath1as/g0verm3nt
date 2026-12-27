@@ -262,7 +262,7 @@ pub fn try_prepare_gbnf_patch_request(req_json: &mut Value) -> Option<GbnfPatchC
         injected_no_think = true;
     }
 
-    let hint = "\nRespond ONLY with line patches in this exact format (using the 1-based line numbers shown above):\nF <path>\nL<line_no> <new_line>\nEND\n";
+    let hint = "\nRespond ONLY with line patches in this exact format (using the 1-based line numbers shown above):\nF <path>\nL<line_no> <new_line>   (replace line)\nD<line_no>              (delete line)\nEND\n";
     let read_ids: BTreeSet<String> = read_paths.into_iter().map(|(id, _)| id).collect();
     if let Some(Value::Array(msgs)) = obj.get_mut("messages") {
         // Add 1-based line numbers only inside the private GBNF prompt copy so the model
@@ -345,6 +345,12 @@ fn apply_indent_if_omitted(orig_line: &str, new_line: &str) -> String {
     }
 }
 
+#[derive(Clone, Debug)]
+enum PatchOp {
+    Replace(String),
+    Delete,
+}
+
 /// 1b. Translate a `LINE_PATCH_GBNF` completion into verified OpenAI `edit_file` tool calls.
 ///
 /// Returns `None` if parsing fails, line bounds are invalid, `old_string` is non-unique even after
@@ -362,10 +368,15 @@ pub fn translate_gbnf_response_to_tool_calls(
         return None;
     }
 
-    let mut by_path: BTreeMap<String, BTreeMap<usize, String>> = BTreeMap::new();
+    let mut by_path: BTreeMap<String, BTreeMap<usize, PatchOp>> = BTreeMap::new();
     for p in patches {
         let norm = p.path.strip_prefix("./").unwrap_or(&p.path).to_string();
-        by_path.entry(norm).or_default().insert(p.line_no, p.new_line);
+        let op = if p.delete {
+            PatchOp::Delete
+        } else {
+            PatchOp::Replace(p.new_line)
+        };
+        by_path.entry(norm).or_default().insert(p.line_no, op);
     }
 
     let mut tool_calls = Vec::new();
@@ -379,44 +390,48 @@ pub fn translate_gbnf_response_to_tool_calls(
             return None;
         }
 
-        let sorted: Vec<(usize, String)> = edits.into_iter().collect();
-        let mut hunks: Vec<Vec<(usize, String)>> = Vec::new();
-        for (lno, txt) in sorted {
+        let sorted: Vec<(usize, PatchOp)> = edits.into_iter().collect();
+        let mut hunks: Vec<Vec<(usize, PatchOp)>> = Vec::new();
+        for (lno, op) in sorted {
             if lno == 0 || lno > lines.len() {
                 return None;
             }
             if let Some(last_hunk) = hunks.last_mut()
                 && last_hunk.last().is_some_and(|(prev, _)| lno == *prev + 1)
             {
-                last_hunk.push((lno, txt));
+                last_hunk.push((lno, op));
             } else {
-                hunks.push(vec![(lno, txt)]);
+                hunks.push(vec![(lno, op)]);
             }
         }
 
         for hunk in hunks {
             let mut start = hunk.first()?.0;
             let mut end = hunk.last()?.0;
-            let edit_map: BTreeMap<usize, &str> =
-                hunk.iter().map(|(l, t)| (*l, t.as_str())).collect();
+            let edit_map: BTreeMap<usize, &PatchOp> =
+                hunk.iter().map(|(l, op)| (*l, op)).collect();
 
             let mut old_s = String::new();
             let mut new_s = String::new();
             let mut unique = false;
-            for _expand in 0..=3 {
+            for _expand in 0..=4 {
                 old_s = lines[start - 1..end].join("\n");
-                let new_lines: Vec<String> = (start..=end)
-                    .map(|lno| {
-                        let orig = lines[lno - 1];
-                        if let Some(rep) = edit_map.get(&lno) {
-                            apply_indent_if_omitted(orig, rep)
-                        } else {
-                            orig.to_string()
+                let mut new_lines: Vec<String> = Vec::new();
+                for lno in start..=end {
+                    let orig = lines[lno - 1];
+                    match edit_map.get(&lno) {
+                        Some(PatchOp::Delete) => {}
+                        Some(PatchOp::Replace(rep)) => {
+                            new_lines.push(apply_indent_if_omitted(orig, rep));
                         }
-                    })
-                    .collect();
+                        None => new_lines.push(orig.to_string()),
+                    }
+                }
                 new_s = new_lines.join("\n");
-                if !old_s.is_empty() && file_text.matches(old_s.as_str()).count() == 1 {
+                if !old_s.is_empty()
+                    && !new_s.is_empty()
+                    && file_text.matches(old_s.as_str()).count() == 1
+                {
                     unique = true;
                     break;
                 }
@@ -1354,5 +1369,53 @@ mod tests {
         ).unwrap();
         assert_eq!(args["old_string"], "pub fn run() -> i32 { comput_total(5) }");
         assert_eq!(args["new_string"], "pub fn run() -> i32 { compute_total(5) }");
+    }
+
+    #[test]
+    fn gbnf_patch_translates_delete_op_with_context() {
+        let code = "pub fn clamp_pct(pct: u64) -> u64 {\n    if pct > 100 {\n        return 100;\n    }\n    if pct == 0 { return 1; }\n    pct\n}\n";
+        let mut req = json!({
+            "model": "auto",
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "old_string": { "type": "string" },
+                            "new_string": { "type": "string" }
+                        },
+                        "required": ["path", "old_string", "new_string"]
+                    }
+                }
+            }],
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r0", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"src/clamp.rs\"}" } }] },
+                { "role": "tool", "tool_call_id": "r0", "content": code },
+                { "role": "user", "content": "Fix src/clamp.rs by deleting line 5." }
+            ]
+        });
+        let orig = req.clone();
+        let ctx = try_prepare_gbnf_patch_request(&mut req).expect("gbnf active");
+        let gbnf_resp = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": { "role": "assistant", "content": "F src/clamp.rs\nD5\nEND\n" }
+            }]
+        });
+        let translated = translate_gbnf_response_to_tool_calls(&orig, &gbnf_resp, &ctx)
+            .expect("must translate pure delete hunk");
+        let args: Value = serde_json::from_str(
+            translated.pointer("/choices/0/message/tool_calls/0/function/arguments").and_then(Value::as_str).unwrap()
+        ).unwrap();
+        let old_s = args["old_string"].as_str().unwrap();
+        let new_s = args["new_string"].as_str().unwrap();
+        assert!(old_s.contains("if pct == 0 { return 1; }"));
+        assert!(!new_s.contains("if pct == 0"));
+        assert!(!new_s.is_empty());
+        let patched = code.replacen(old_s, new_s, 1);
+        assert!(patched.contains("    pct\n"));
     }
 }

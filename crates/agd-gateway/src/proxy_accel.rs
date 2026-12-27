@@ -2040,39 +2040,81 @@ fn parse_direct_compiler_patch(
 /// missing Rust `use` / `mut` / borrow / conversion, Python stdlib import, or Go unused import,
 /// AND the full file content is already in `messages`/`input` AND the edit tool schema matches,
 /// synthesize a verified native edit tool call at **0 upstream tokens**.
+fn is_short_user_fix_request(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.len() > 240 {
+        return false;
+    }
+    let l = t.to_ascii_lowercase();
+    if ["why", "explain", "summarize", "describe", "how many", "what line", "list functions"]
+        .iter()
+        .any(|kw| l.contains(kw))
+    {
+        return false;
+    }
+    ["fix", "edit", "patch", "error", "compile", "test", "pass", "fail", "bug", "update"]
+        .iter()
+        .any(|kw| l.contains(kw))
+}
+
+fn extract_diagnostic_with_lookback(req_json: &Value, dialect: UsageDialect) -> Option<String> {
+    let items = match dialect {
+        UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array)?,
+        _ => req_json.get("messages").and_then(Value::as_array)?,
+    };
+    let last = items.last()?;
+    let direct_tool = |item: &Value| -> Option<String> {
+        match dialect {
+            UsageDialect::OpenAi => (item.get("role").and_then(Value::as_str) == Some("tool"))
+                .then(|| item.get("content").and_then(Value::as_str))
+                .flatten()
+                .map(str::to_string),
+            UsageDialect::Anthropic => {
+                let blocks = item.get("content").and_then(Value::as_array)?;
+                blocks
+                    .iter()
+                    .rev()
+                    .find(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))?
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            }
+            UsageDialect::OpenAiResponses => (item.get("type").and_then(Value::as_str)
+                == Some("function_call_output"))
+            .then(|| item.get("output").and_then(Value::as_str))
+            .flatten()
+            .map(str::to_string),
+        }
+    };
+    if let Some(d) = direct_tool(last) {
+        return Some(d);
+    }
+    // 2-message lookback for real harnesses that append a short user fix instruction after tool failure.
+    if items.len() >= 2 && last.get("role").and_then(Value::as_str) == Some("user") {
+        let user_txt = last
+            .get("content")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                last.get("content")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|b| b.get("text").and_then(Value::as_str))
+            })
+            .unwrap_or("");
+        if is_short_user_fix_request(user_txt) {
+            return direct_tool(&items[items.len() - 2]);
+        }
+    }
+    None
+}
+
 pub fn try_zero_token_tool_call_intercept(
     req_json: &Value,
     dialect: UsageDialect,
 ) -> Option<SynthesizedToolCall> {
     let edit_tool = find_edit_tool_spec(req_json)?;
-    let last_diag = match dialect {
-        UsageDialect::OpenAi => {
-            let msgs = req_json.get("messages").and_then(Value::as_array)?;
-            let last = msgs.last()?;
-            if last.get("role").and_then(Value::as_str) != Some("tool") {
-                return None;
-            }
-            last.get("content").and_then(Value::as_str)?
-        }
-        UsageDialect::Anthropic => {
-            let msgs = req_json.get("messages").and_then(Value::as_array)?;
-            let blocks = msgs.last()?.get("content").and_then(Value::as_array)?;
-            blocks
-                .iter()
-                .rev()
-                .find(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))?
-                .get("content")
-                .and_then(Value::as_str)?
-        }
-        UsageDialect::OpenAiResponses => {
-            let items = req_json.get("input").and_then(Value::as_array)?;
-            let last = items.last()?;
-            if last.get("type").and_then(Value::as_str) != Some("function_call_output") {
-                return None;
-            }
-            last.get("output").and_then(Value::as_str)?
-        }
-    };
+    let last_diag_owned = extract_diagnostic_with_lookback(req_json, dialect)?;
+    let last_diag = last_diag_owned.as_str();
 
     if let Some(dp) = parse_direct_compiler_patch(last_diag, req_json, dialect)
         && let Some(file_text) = find_file_content_in_history(req_json, dialect, &dp.path)
@@ -2150,7 +2192,23 @@ pub fn try_zero_token_tool_call_intercept(
         }
     }
 
-    crate::api_limits::try_assertion_guard_tool_call_intercept(req_json, dialect)
+    if let Some(tc) = crate::api_limits::try_assertion_guard_tool_call_intercept(req_json, dialect) {
+        return Some(tc);
+    }
+    // Also retry assertion-guard intercept after stripping a trailing short user fix message.
+    let mut trimmed = req_json.clone();
+    let arr_key = match dialect {
+        UsageDialect::OpenAiResponses => "input",
+        _ => "messages",
+    };
+    if let Some(Value::Array(items)) = trimmed.get_mut(arr_key)
+        && items.len() >= 2
+        && items.last().and_then(|m| m.get("role").and_then(Value::as_str)) == Some("user")
+    {
+        items.pop();
+        return crate::api_limits::try_assertion_guard_tool_call_intercept(&trimmed, dialect);
+    }
+    None
 }
 
 /// Format a [`SynthesizedToolCall`] as a non-streaming JSON response for the given dialect.
@@ -2915,5 +2973,52 @@ mod tests {
         assert!(last.contains("<conflict_oscillation>"), "{last}");
         assert!(!last.to_ascii_lowercase().contains("belnap"));
         assert!(!last.to_ascii_lowercase().contains("aessence"));
+    }
+
+    #[test]
+    fn zero_token_tool_call_intercept_supports_trailing_user_fix_lookback() {
+        let req_rs = json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "old_string": { "type": "string" },
+                            "new_string": { "type": "string" }
+                        },
+                        "required": ["path", "old_string", "new_string"]
+                    }
+                }
+            }],
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r0", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"src/app.rs\"}" } }] },
+                { "role": "tool", "tool_call_id": "r0", "content": "pub fn compute_total(x: i32) -> i32 { x + 1 }\npub fn run() -> i32 { comput_total(5) }\n" },
+                { "role": "assistant", "tool_calls": [{ "id": "b0", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"rustc --test src/app.rs\"}" } }] },
+                { "role": "tool", "tool_call_id": "b0", "content": "error[E0425]: cannot find function `comput_total` in this scope\n --> src/app.rs:2:23\nhelp: a function with a similar name exists: `compute_total`" },
+                { "role": "user", "content": "Fix the compile error in src/app.rs so tests pass. Call edit_file." }
+            ]
+        });
+        let tc = try_zero_token_tool_call_intercept(&req_rs, UsageDialect::OpenAi)
+            .expect("must intercept rust E0425 behind trailing user fix message");
+        assert_eq!(tc.tool_name, "edit_file");
+        assert!(tc.arguments["new_string"].as_str().unwrap().contains("compute_total"));
+
+        let req_py = json!({
+            "tools": req_rs["tools"].clone(),
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r0", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"src/bound.py\"}" } }] },
+                { "role": "tool", "tool_call_id": "r0", "content": "def count_items(n):\n    total = 0\n    i = 0\n    while i < n:\n        total = total + 1\n        i = i + 1\n    return total\n" },
+                { "role": "assistant", "tool_calls": [{ "id": "b0", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"python3 -m unittest\"}" } }] },
+                { "role": "tool", "tool_call_id": "b0", "content": "FAILED src/bound.py::test_count_items\nE       assert 4 == 5" },
+                { "role": "user", "content": "Fix the off-by-one bug in src/bound.py. Call edit_file." }
+            ]
+        });
+        let tc_py = try_zero_token_tool_call_intercept(&req_py, UsageDialect::OpenAi)
+            .expect("must intercept python off-by-one behind trailing user fix message");
+        assert_eq!(tc_py.tool_name, "edit_file");
+        assert!(tc_py.arguments["new_string"].as_str().unwrap().contains("while i <= n:"));
     }
 }

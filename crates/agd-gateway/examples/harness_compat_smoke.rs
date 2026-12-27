@@ -684,6 +684,41 @@ async fn main() {
     assert!(String::from_utf8_lossy(&body_v9).contains("\"3\""));
     println!("PASS v9_headers: X-Agd-Zero-Token-Queries (0-tok) + X-Agd-Focus-Slice + X-Agd-No-Think-Fast");
 
+    // 9. v10 Flat-SSA abstention + Micro-Schema smoke check.
+    let v10_body = serde_json::to_vec(&json!({
+        "model": "qwen4-35b-a3b",
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a workspace file with optional starting and ending line numbers and full encoding checks.",
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": { "path": { "type": "string", "description": "File path." } },
+                    "required": ["path"]
+                }
+            }
+        }],
+        "messages": [{ "role": "user", "content": "Say ok" }]
+    }))
+    .unwrap();
+    let (st_v10, _, _) = http_send(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &[
+            ("Authorization", "Bearer smoke-key"),
+            ("X-Agd-Ssa-Plan", "true"),
+            ("X-Agd-Micro-Schema", "true"),
+            ("Content-Type", "application/json"),
+        ],
+        &v10_body,
+    )
+    .await;
+    assert_eq!(st_v10, 200);
+    println!("PASS v10_headers: X-Agd-Ssa-Plan + X-Agd-Micro-Schema");
+
     handle.shutdown().await;
     println!("ALL_HARNESS_COMPAT_CHECKS_PASS");
 }

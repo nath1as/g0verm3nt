@@ -10,20 +10,21 @@ use std::path::Path;
 
 use crate::lessons::PatchRecipe;
 
-/// Concise GBNF grammar enforcing `F <path>\nL<line> <new_line>\n...END\n`
+/// Concise GBNF grammar enforcing `F <path>\n(L<line> <new_line>|D<line>)\n...END\n`
 /// (hyphenated rule names per `llama.cpp` GBNF spec).
 pub const LINE_PATCH_GBNF: &str = "root ::= file-block+ \"END\\n\"\n\
 file-block ::= \"F \" path \"\\n\" line-edit+\n\
-line-edit ::= \"L\" [0-9]+ \" \" line \"\\n\"\n\
+line-edit ::= (\"L\" [0-9]+ \" \" line | \"D\" [0-9]+) \"\\n\"\n\
 path ::= [a-zA-Z0-9_./-]+\n\
 line ::= [^\\n]*\n";
 
-/// One 1-based line replacement parsed from the GBNF DSL.
+/// One 1-based line replacement or deletion parsed from the GBNF DSL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinePatch {
     pub path: String,
     pub line_no: usize,
     pub new_line: String,
+    pub delete: bool,
 }
 
 /// Verified outcome of applying a transactional GBNF line-patch batch.
@@ -50,6 +51,19 @@ pub fn parse_line_patch_dsl(text: &str) -> Vec<LinePatch> {
             }
             continue;
         }
+        if let Some(rest) = line.strip_prefix('D')
+            && let Some(ref path) = cur_path
+            && let Ok(line_no) = rest.trim().parse::<usize>()
+            && line_no > 0
+        {
+            patches.push(LinePatch {
+                path: path.clone(),
+                line_no,
+                new_line: String::new(),
+                delete: true,
+            });
+            continue;
+        }
         if let Some(rest) = line.strip_prefix('L')
             && let Some(ref path) = cur_path
             && let Some(space_idx) = rest.find(' ')
@@ -60,6 +74,7 @@ pub fn parse_line_patch_dsl(text: &str) -> Vec<LinePatch> {
                 path: path.clone(),
                 line_no,
                 new_line: rest[space_idx + 1..].to_string(),
+                delete: false,
             });
         }
     }
@@ -151,6 +166,7 @@ pub fn apply_line_patches_transactional(
         let had_trailing_nl = orig.ends_with('\n');
         let mut lines: Vec<String> = orig.lines().map(ToOwned::to_owned).collect();
 
+        let mut deletions: Vec<usize> = Vec::new();
         for edit in edits {
             if edit.line_no == 0 || edit.line_no > lines.len() {
                 return Err(format!(
@@ -160,6 +176,16 @@ pub fn apply_line_patches_transactional(
                 ));
             }
             let old_line = lines[edit.line_no - 1].clone();
+            if edit.delete {
+                recipes.push(PatchRecipe {
+                    path: rel.clone(),
+                    find: old_line,
+                    replace: String::new(),
+                    verify_cmd: effective_verify.clone(),
+                });
+                deletions.push(edit.line_no);
+                continue;
+            }
             let replacement = if !edit.new_line.starts_with(' ')
                 && !edit.new_line.starts_with('\t')
                 && (old_line.starts_with(' ') || old_line.starts_with('\t'))
@@ -181,6 +207,11 @@ pub fn apply_line_patches_transactional(
                 });
                 lines[edit.line_no - 1] = replacement;
             }
+        }
+        deletions.sort_unstable();
+        deletions.dedup();
+        for lno in deletions.into_iter().rev() {
+            lines.remove(lno - 1);
         }
 
         let mut updated = lines.join("\n");
@@ -269,5 +300,27 @@ mod tests {
         let err = apply_line_patches_transactional(dir.path(), &patches, Some("false"));
         assert!(err.is_err());
         assert_eq!(fs::read_to_string(&f).unwrap(), orig);
+    }
+
+    #[test]
+    fn parse_and_apply_supports_line_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let f = src_dir.join("clamp.rs");
+        fs::write(
+            &f,
+            "pub fn clamp_pct(pct: u64) -> u64 {\n    if pct > 100 { return 100; }\n    if pct == 0 { return 1; }\n    pct\n}\n",
+        )
+        .unwrap();
+
+        let patches = parse_line_patch_dsl("F src/clamp.rs\nD3\nEND\n");
+        assert_eq!(patches.len(), 1);
+        assert!(patches[0].delete);
+        let applied = apply_line_patches_transactional(dir.path(), &patches, Some("")).unwrap();
+        assert_eq!(applied.files, vec!["src/clamp.rs".to_string()]);
+        let updated = fs::read_to_string(&f).unwrap();
+        assert!(!updated.contains("if pct == 0"));
+        assert!(updated.contains("    pct\n"));
     }
 }

@@ -71,6 +71,38 @@ fn extract_edit_triple(args: &serde_json::Map<String, Value>) -> Option<(String,
     Some((path, old_s, new_s))
 }
 
+/// Detect consecutive bare Rust identifier expression lines (e.g. `pct\n    pct`),
+/// which balance braces yet fail `rustc` with `expected ;, found <ident>`.
+fn has_duplicate_bare_rust_tail_expr(src: &str) -> bool {
+    let is_bare_ident = |s: &str| {
+        let t = s.trim();
+        !t.is_empty()
+            && !matches!(
+                t,
+                "else" | "break" | "continue" | "return" | "Ok(())" | "true" | "false" | "None"
+            )
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && t.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    };
+    let mut prev_bare: Option<&str> = None;
+    for line in src.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("//") {
+            continue;
+        }
+        if is_bare_ident(t) {
+            if prev_bare.is_some() {
+                return true;
+            }
+            prev_bare = Some(t);
+        } else {
+            prev_bare = None;
+        }
+    }
+    false
+}
+
 fn check_single_edit_draft(
     req_json: &Value,
     dialect: UsageDialect,
@@ -99,6 +131,11 @@ fn check_single_edit_draft(
         if !syn.ok {
             return Some(format!(
                 "draft check failed: syntax issue introduced in {path}"
+            ));
+        }
+        if lang == "rs" && has_duplicate_bare_rust_tail_expr(&patched) {
+            return Some(format!(
+                "draft check failed: consecutive bare expressions missing semicolon in {path}"
             ));
         }
         let before_conflicts = check_belnap_contracts(&[(path, file_text.as_str())])
@@ -888,6 +925,27 @@ mod tests {
         let ce = chk.counterexample.unwrap();
         assert!(!ce.to_ascii_lowercase().contains("belnap"));
         assert!(!ce.to_ascii_lowercase().contains("aessence"));
+
+        let req_clamp = json!({
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "function": { "name": "read_file", "arguments": "{\"path\":\"src/clamp.rs\"}" } }] },
+                { "role": "tool", "tool_call_id": "r1", "content": "pub fn f(pct: u64) -> u64 {\n    if pct == 0 { return 1; }\n    pct\n}\n" }
+            ]
+        });
+        let bad_dup_tail = json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [{
+                        "id": "e3",
+                        "function": {
+                            "name": "edit_file",
+                            "arguments": "{\"path\":\"src/clamp.rs\",\"old_string\":\"    if pct == 0 { return 1; }\",\"new_string\":\"    pct\"}"
+                        }
+                    }]
+                }
+            }]
+        });
+        assert!(!verify_semantic_draft(&req_clamp, &bad_dup_tail, UsageDialect::OpenAi).ok);
     }
 
     #[test]
