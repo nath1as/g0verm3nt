@@ -137,11 +137,14 @@ impl std::fmt::Debug for UpstreamOpenAiConfig {
     }
 }
 
+pub(crate) const CONCISE_DIRECTIVE: &str = "\nBe maximally concise: no preamble, no repeating the prompt, no post-edit recap; emit only tool calls or minimal final output.";
+
 /// Per-request routing/metering context (strictly content-free).
 #[derive(Clone, Default)]
 pub struct ProxyRequestMeta {
     pub tenant_id: String,
     pub auto_routing: bool,
+    pub concise: bool,
     pub usage_ledger: Option<Arc<ZdrMeterLedger>>,
 }
 
@@ -157,15 +160,34 @@ pub struct ZdrMeterSummary {
     pub estimated_tokens_saved: u64,
 }
 
-/// In-memory content-free metering ledger for `POST /v1/chat/completions`.
+/// In-memory content-free metering ledger for `POST /v1/chat/completions`, `/v1/messages`, and `/v1/responses`.
 #[derive(Default)]
 pub struct ZdrMeterLedger {
     tenants: Mutex<BTreeMap<String, ZdrMeterSummary>>,
+    chars_per_token: Mutex<BTreeMap<String, f64>>,
 }
 
 impl ZdrMeterLedger {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Update per-model `chars/token` EMA ratio strictly from numeric counts (zero content stored).
+    pub fn observe_calibration(&self, model: &str, prompt_chars: usize, prompt_tokens: u64) {
+        if model.is_empty() || prompt_chars == 0 || prompt_tokens < 64 {
+            return;
+        }
+        let sample = (prompt_chars as f64 / prompt_tokens as f64).clamp(2.0, 6.0);
+        let mut map = self.chars_per_token.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(model.to_string()).or_insert(sample);
+        *entry = (*entry * 0.8 + sample * 0.2).clamp(2.0, 6.0);
+    }
+
+    /// Convert saved character count to tokens using the calibrated model ratio (default `4.0`).
+    pub fn calibrated_tokens_from_chars(&self, model: &str, chars: usize) -> u64 {
+        let map = self.chars_per_token.lock().unwrap_or_else(|e| e.into_inner());
+        let ratio = map.get(model).copied().unwrap_or(4.0);
+        (chars as f64 / ratio).round() as u64
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -388,17 +410,195 @@ fn try_near_duplicate_line_delta(
     }
 }
 
+const AST_FOLD_MIN_LINES: usize = 80;
+const JSON_COMPACT_MIN_CHARS: usize = 512;
+const JSON_ARRAY_FOLD_THRESHOLD: usize = 20;
+
+fn is_lockfile_or_minified(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with("cargo.lock")
+        || lower.ends_with("pnpm-lock.yaml")
+        || lower.ends_with("package-lock.json")
+        || lower.ends_with("yarn.lock")
+        || lower.ends_with("poetry.lock")
+        || lower.ends_with("uv.lock")
+        || lower.ends_with(".min.js")
+        || lower.ends_with(".min.css")
+}
+
+/// Collapse `diff --git` sections for lockfiles and minified bundles.
+pub fn strip_lockfile_diffs(s: &str) -> String {
+    if !s.contains("diff --git ") {
+        return s.to_string();
+    }
+    let mut out = Vec::new();
+    let lines: Vec<&str> = s.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.starts_with("diff --git ") {
+            let path = line.split_whitespace().last().unwrap_or("");
+            let path_clean = path.strip_prefix("b/").unwrap_or(path);
+            let start = i;
+            i += 1;
+            while i < lines.len() && !lines[i].starts_with("diff --git ") {
+                i += 1;
+            }
+            let section_lines = i - start;
+            if is_lockfile_or_minified(path_clean) && section_lines > 4 {
+                out.push(line.to_string());
+                out.push(format!(
+                    "[lockfile/minified diff omitted: {section_lines} lines in {path_clean}]"
+                ));
+            } else {
+                for l in &lines[start..i] {
+                    out.push((*l).to_string());
+                }
+            }
+        } else {
+            out.push(line.to_string());
+            i += 1;
+        }
+    }
+    let mut res = out.join("\n");
+    if s.ends_with('\n') {
+        res.push('\n');
+    }
+    res
+}
+
+fn fold_long_json_arrays(v: &mut Value) {
+    match v {
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                fold_long_json_arrays(item);
+            }
+            if arr.len() > JSON_ARRAY_FOLD_THRESHOLD {
+                let omitted = arr.len() - 8;
+                let mut folded = Vec::with_capacity(9);
+                folded.extend(arr.iter().take(5).cloned());
+                folded.push(Value::String(format!("[... {omitted} items omitted ...]")));
+                folded.extend(arr.iter().skip(arr.len() - 3).cloned());
+                *arr = folded;
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                fold_long_json_arrays(val);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Minify pretty-printed JSON payloads and fold arrays longer than 20 items.
+pub fn try_compact_json_tool_output(s: &str) -> Option<String> {
+    if s.len() < JSON_COMPACT_MIN_CHARS {
+        return None;
+    }
+    let trimmed = s.trim();
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return None;
+    }
+    let mut parsed: Value = serde_json::from_str(trimmed).ok()?;
+    fold_long_json_arrays(&mut parsed);
+    let compact = serde_json::to_string(&parsed).ok()?;
+    if compact.len() * 100 < s.len() * 75 {
+        Some(compact)
+    } else {
+        None
+    }
+}
+
+fn strip_leading_timestamp(line: &str) -> &str {
+    let t = line.trim_start();
+    // `[HH:MM:SS]` or `[YYYY-...]`
+    if let Some(rest) = t.strip_prefix('[')
+        && let Some(close) = rest.find(']')
+        && close <= 32
+        && rest[..close].bytes().any(|b| b == b':')
+    {
+        return rest[close + 1..].trim_start();
+    }
+    // ISO-8601 `YYYY-MM-DD[T ]HH:MM:SS[.fff][Z]`
+    let b = t.as_bytes();
+    if b.len() >= 19
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && (b[10] == b'T' || b[10] == b' ')
+        && b[13] == b':'
+        && b[16] == b':'
+    {
+        let mut end = 19;
+        while end < b.len()
+            && (b[end].is_ascii_digit() || matches!(b[end], b'.' | b'Z' | b'+' | b'-' | b':'))
+        {
+            end += 1;
+        }
+        return t[end..].trim_start();
+    }
+    t
+}
+
+/// Collapse runs of `>= 3` consecutive identical (timestamp-normalized) log lines.
+pub fn collapse_repeated_log_lines(s: &str) -> String {
+    let lines: Vec<&str> = s.lines().collect();
+    if lines.len() < 3 {
+        return s.to_string();
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let norm = strip_leading_timestamp(lines[i]);
+        let mut j = i + 1;
+        while j < lines.len() && strip_leading_timestamp(lines[j]) == norm {
+            j += 1;
+        }
+        let run = j - i;
+        if run >= 3 && !norm.is_empty() {
+            out.push(lines[i].to_string());
+            out.push(format!("[repeated {run}x]"));
+        } else {
+            for l in &lines[i..j] {
+                out.push((*l).to_string());
+            }
+        }
+        i = j;
+    }
+    let mut res = out.join("\n");
+    if s.ends_with('\n') {
+        res.push('\n');
+    }
+    res
+}
+
+fn infer_code_hint(s: &str) -> Option<&'static str> {
+    if s.contains("pub fn ") || s.contains("\nfn ") || s.starts_with("fn ") {
+        Some("file.rs")
+    } else if s.contains("\ndef ") || s.starts_with("def ") {
+        Some("file.py")
+    } else if s.contains("export function ") || s.contains("\nfunction ") || s.starts_with("function ") {
+        Some("file.ts")
+    } else {
+        None
+    }
+}
+
 fn compact_tool_text(
     raw: &str,
     msg_idx: usize,
     cfg: &ElisionConfig,
+    query_context: &str,
     seen_hashes: &mut HashMap<[u8; 32], (usize, usize)>,
     recent_tools: &mut Vec<String>,
     prior_large_tools: &mut Vec<(usize, Vec<String>)>,
 ) -> (Option<String>, usize) {
     let before = raw.len();
     let no_ansi = strip_ansi_csi(raw);
-    let (stripped, _) = strip_build_progress_noise(&no_ansi);
+    let no_lock = strip_lockfile_diffs(&no_ansi);
+    let (no_noise, _) = strip_build_progress_noise(&no_lock);
+    let stripped = collapse_repeated_log_lines(&no_noise);
     let hash = *blake3::hash(stripped.as_bytes()).as_bytes();
 
     if before >= DUP_TOOL_MIN_CHARS
@@ -419,11 +619,15 @@ fn compact_tool_text(
         seen_hashes.insert(hash, (msg_idx, before));
     }
 
-    // Check near-duplicate file-read delta before general retry diffing/elision.
+    // Check near-duplicate file-read delta before structured compression / retry diffing / AST fold.
     let near_dup = try_near_duplicate_line_delta(&stripped, prior_large_tools);
 
-    let mut best_diff: Option<String> = None;
-    if near_dup.is_none() {
+    let final_candidate = if let Some(nd) = near_dup {
+        nd
+    } else if let Some(compact_json) = try_compact_json_tool_output(&stripped) {
+        compact_json
+    } else {
+        let mut best_diff: Option<String> = None;
         for prev in recent_tools.iter().rev() {
             if let Some(d) = diff_diagnostic_retry(prev, &stripped)
                 && !d.is_empty()
@@ -433,13 +637,24 @@ fn compact_tool_text(
                 best_diff = Some(d);
             }
         }
-    }
-
-    let final_candidate = if let Some(nd) = near_dup {
-        nd
-    } else {
         let candidate = best_diff.unwrap_or_else(|| stripped.clone());
-        elide_tool_output(&candidate, None, cfg).content
+        let ast_folded = if candidate.lines().count() >= AST_FOLD_MIN_LINES
+            && let Some(hint) = infer_code_hint(&candidate)
+        {
+            aessence::code_epistemology::fold_unrelated_code_symbols(
+                &candidate,
+                hint,
+                query_context,
+                AST_FOLD_MIN_LINES,
+            )
+        } else {
+            None
+        };
+        if let Some(folded) = ast_folded {
+            folded
+        } else {
+            elide_tool_output(&candidate, None, cfg).content
+        }
     };
 
     if !stripped.is_empty() {
@@ -468,6 +683,7 @@ fn compact_content_value(
     content_val: &mut Value,
     msg_idx: usize,
     cfg: &ElisionConfig,
+    query_context: &str,
     seen_hashes: &mut HashMap<[u8; 32], (usize, usize)>,
     recent_tools: &mut Vec<String>,
     prior_large_tools: &mut Vec<(usize, Vec<String>)>,
@@ -479,6 +695,7 @@ fn compact_content_value(
                 raw,
                 msg_idx,
                 cfg,
+                query_context,
                 seen_hashes,
                 recent_tools,
                 prior_large_tools,
@@ -495,6 +712,7 @@ fn compact_content_value(
                         &text_val,
                         msg_idx,
                         cfg,
+                        query_context,
                         seen_hashes,
                         recent_tools,
                         prior_large_tools,
@@ -516,14 +734,11 @@ fn compact_content_value(
 /// - Leaves `system`, `developer`, and plain `user` messages untouched verbatim.
 /// - Supports `role: "tool"` (string or text-block array) and `role: "user"` blocks with
 ///   `type: "tool_result"`.
-/// - Applies ANSI stripping, build-progress noise stripping, cross-turn duplicate stubbing,
-///   near-duplicate file-read delta diffing (>= 70% overlap), interleaved retry diffing,
-///   and `ElisionConfig::local_compact()`.
+/// - Applies ANSI stripping, lockfile diff stripping, repeated log collapsing, JSON minification
+///   and array folding, cross-turn duplicate stubbing, near-duplicate file-read delta diffing,
+///   first-time AST skeleton folding, retry diffing, and `ElisionConfig::local_compact()`.
 pub fn compact_openai_messages(messages: &mut [Value]) -> usize {
-    let cfg = ElisionConfig::local_compact();
-    let mut seen_hashes: HashMap<[u8; 32], (usize, usize)> = HashMap::new();
-    let mut recent_tools: Vec<String> = Vec::with_capacity(RECENT_TOOL_WINDOW);
-    let mut prior_large_tools: Vec<(usize, Vec<String>)> = Vec::with_capacity(NEAR_DUP_WINDOW);
+    let mut state = ToolCompactState::new();
     let mut chars_saved = 0usize;
 
     for (msg_idx, msg) in messages.iter_mut().enumerate() {
@@ -531,30 +746,23 @@ pub fn compact_openai_messages(messages: &mut [Value]) -> usize {
         match role {
             "tool" => {
                 if let Some(content_val) = msg.get_mut("content") {
-                    chars_saved = chars_saved.saturating_add(compact_content_value(
-                        content_val,
-                        msg_idx,
-                        &cfg,
-                        &mut seen_hashes,
-                        &mut recent_tools,
-                        &mut prior_large_tools,
-                    ));
+                    chars_saved = chars_saved.saturating_add(state.compact_content_value(content_val, msg_idx));
                 }
             }
             "user" => {
+                let mut user_text = String::new();
+                if let Some(c) = msg.get("content") {
+                    collect_latest_text(c, &mut user_text);
+                }
+                if !user_text.is_empty() {
+                    state.note_query_text(&user_text);
+                }
                 if let Some(Value::Array(blocks)) = msg.get_mut("content") {
                     for block in blocks {
                         if block.get("type").and_then(Value::as_str) == Some("tool_result")
                             && let Some(nested) = block.get_mut("content")
                         {
-                            chars_saved = chars_saved.saturating_add(compact_content_value(
-                                nested,
-                                msg_idx,
-                                &cfg,
-                                &mut seen_hashes,
-                                &mut recent_tools,
-                                &mut prior_large_tools,
-                            ));
+                            chars_saved = chars_saved.saturating_add(state.compact_content_value(nested, msg_idx));
                         }
                     }
                 }
@@ -570,6 +778,7 @@ pub fn compact_openai_messages(messages: &mut [Value]) -> usize {
 /// OpenAI Responses, and Anthropic Messages proxies.
 pub(crate) struct ToolCompactState {
     cfg: ElisionConfig,
+    query_context: String,
     seen_hashes: HashMap<[u8; 32], (usize, usize)>,
     recent_tools: Vec<String>,
     prior_large_tools: Vec<(usize, Vec<String>)>,
@@ -579,10 +788,21 @@ impl ToolCompactState {
     pub(crate) fn new() -> Self {
         Self {
             cfg: ElisionConfig::local_compact(),
+            query_context: String::new(),
             seen_hashes: HashMap::new(),
             recent_tools: Vec::with_capacity(RECENT_TOOL_WINDOW),
             prior_large_tools: Vec::with_capacity(NEAR_DUP_WINDOW),
         }
+    }
+
+    pub(crate) fn note_query_text(&mut self, text: &str) {
+        if self.query_context.len() >= 4_096 {
+            return;
+        }
+        let take = (4_096 - self.query_context.len()).min(text.len());
+        let slice = &text[..text.floor_char_boundary(take)];
+        self.query_context.push(' ');
+        self.query_context.push_str(slice);
     }
 
     pub(crate) fn compact_text(&mut self, raw: &str, msg_idx: usize) -> (Option<String>, usize) {
@@ -590,6 +810,7 @@ impl ToolCompactState {
             raw,
             msg_idx,
             &self.cfg,
+            &self.query_context,
             &mut self.seen_hashes,
             &mut self.recent_tools,
             &mut self.prior_large_tools,
@@ -601,6 +822,7 @@ impl ToolCompactState {
             content_val,
             msg_idx,
             &self.cfg,
+            &self.query_context,
             &mut self.seen_hashes,
             &mut self.recent_tools,
             &mut self.prior_large_tools,
@@ -2030,6 +2252,38 @@ pub async fn handle_chat_completion(
     let (selected_model, tier_route) = select_model_tier(&req_json, cfg, meta.auto_routing);
     req_json["model"] = Value::String(selected_model.clone());
 
+    // 2b. Output & reasoning token controls (prefix-stable concise directive + `auto` low reasoning).
+    if meta.concise
+        && let Some(msgs) = req_json.get_mut("messages").and_then(Value::as_array_mut)
+    {
+        if let Some(sys) = msgs
+            .iter_mut()
+            .find(|m| matches!(m.get("role").and_then(Value::as_str), Some("system" | "developer")))
+            && let Some(Value::String(s)) = sys.get_mut("content")
+        {
+            if !s.contains("Be maximally concise:") {
+                s.push_str(CONCISE_DIRECTIVE);
+            }
+        } else {
+            msgs.insert(
+                0,
+                json!({ "role": "system", "content": CONCISE_DIRECTIVE.trim_start() }),
+            );
+        }
+    }
+    if tier_route == "fast"
+        && req_json.get("reasoning_effort").is_none()
+        && let Some(obj) = req_json.as_object_mut()
+    {
+        obj.insert("reasoning_effort".to_string(), json!("low"));
+    }
+
+    let prompt_chars_total: usize = req_json
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(|msgs| msgs.iter().filter_map(|m| m.get("content")).map(value_text_len).sum())
+        .unwrap_or(0);
+
     // 3. Turn-0 deterministic Aessence 0-token synthesis intercept (non-tool requests only).
     if let Some((code, _family)) = try_zero_token_chat_intercept(&req_json) {
         let id = format!("chatcmpl-aess-{}", now_unix_secs());
@@ -2151,12 +2405,36 @@ pub async fn handle_chat_completion(
             .pointer("/choices/0/message/content")
             .and_then(Value::as_str)
             .unwrap_or("");
+        let prior_snippets_owned: Vec<(&'static str, String)> = req_json
+            .get("messages")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                let role = m.get("role").and_then(Value::as_str)?;
+                if role != "tool" && role != "user" {
+                    return None;
+                }
+                let mut t = String::new();
+                collect_latest_text(m.get("content")?, &mut t);
+                let hint = infer_code_hint(&t)?;
+                Some((hint, t))
+            })
+            .collect();
+        let prior_snippet_refs: Vec<(&str, &str)> = prior_snippets_owned
+            .iter()
+            .map(|(h, s)| (*h, s.as_str()))
+            .collect();
         let fast_syntax_failed = tier_route == "fast"
             && cfg.enable_speculative_cascade
             && selected_model != cfg.default_model
             && !has_tool_calls
             && (finish_reason == "length"
-                || !aessence::code_epistemology::verify_completion_syntax(assistant_text).ok);
+                || !aessence::code_epistemology::verify_completion_against_context(
+                    assistant_text,
+                    &prior_snippet_refs,
+                )
+                .ok);
 
         if fast_syntax_failed {
             req_json["model"] = Value::String(cfg.default_model.clone());
@@ -2213,6 +2491,12 @@ pub async fn handle_chat_completion(
                 }
             }
         }
+    }
+
+    if let Some(ledger) = meta.usage_ledger.as_ref()
+        && pt >= 64
+    {
+        ledger.observe_calibration(&selected_model, prompt_chars_total, pt);
     }
 
     let resp_ct = if ct.to_ascii_lowercase().contains("text/event-stream") {
@@ -2605,5 +2889,66 @@ mod tests {
         assert!(params["properties"]["sql"].get("description").is_none());
         assert!(params["properties"]["limit"].get("default").is_none());
         assert_eq!(params["required"], json!(["sql"]));
+    }
+
+    #[test]
+    fn lockfile_diff_json_compaction_and_log_collapsing_work() {
+        let mut diff = String::from("diff --git a/Cargo.lock b/Cargo.lock\nindex 111..222 100644\n");
+        for i in 0..120 {
+            diff.push_str(&format!("+name = \"dep-{i}\"\n"));
+        }
+        diff.push_str("diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n");
+        let stripped = strip_lockfile_diffs(&diff);
+        assert!(stripped.contains("lockfile/minified diff omitted"));
+        assert!(stripped.contains("diff --git a/src/lib.rs"));
+        assert!(stripped.contains("+new"));
+
+        let items: Vec<Value> = (0..45)
+            .map(|i| json!({ "id": i, "status": "active", "label": format!("item-{i}") }))
+            .collect();
+        let pretty = serde_json::to_string_pretty(&json!({ "items": items })).unwrap();
+        let compact = try_compact_json_tool_output(&pretty).expect("should compact json");
+        assert!(compact.len() * 100 < pretty.len() * 40, "compact={} pretty={}", compact.len(), pretty.len());
+        assert!(compact.contains("items omitted"));
+
+        let logs = "2026-12-27T09:00:01Z WARN retrying socket\n2026-12-27T09:00:02Z WARN retrying socket\n2026-12-27T09:00:03Z WARN retrying socket\n2026-12-27T09:00:04Z WARN retrying socket\n2026-12-27T09:00:05Z INFO connected\n";
+        let collapsed = collapse_repeated_log_lines(logs);
+        assert!(collapsed.contains("[repeated 4x]"), "{collapsed}");
+        assert!(collapsed.contains("INFO connected"), "{collapsed}");
+    }
+
+    #[test]
+    fn first_time_large_file_read_ast_folds_and_preserves_kv_prefix() {
+        let mut src = String::from("// header\nuse std::io;\n\n");
+        for i in 0..8 {
+            src.push_str(&format!("pub fn noise_{i}(x: i32) -> i32 {{\n"));
+            for j in 0..10 {
+                src.push_str(&format!("    let _t{j} = x + {j};\n"));
+            }
+            src.push_str("    x\n}\n\n");
+        }
+        src.push_str("pub fn target_fn(x: i32) -> i32 {\n");
+        for j in 0..10 {
+            src.push_str(&format!("    let _k{j} = x * {j};\n"));
+        }
+        src.push_str("    x\n}\n");
+
+        let mut t1 = vec![
+            json!({ "role": "user", "content": "fix target_fn" }),
+            json!({ "role": "tool", "content": src.clone() }),
+        ];
+        let saved = compact_openai_messages(&mut t1);
+        assert!(saved > 1_000, "expected AST fold savings, got {saved}");
+        let folded = t1[1]["content"].as_str().unwrap();
+        assert!(folded.contains("target_fn") && folded.contains("let _k5"));
+        assert!(folded.contains("lines omitted"), "{folded}");
+
+        let mut t2 = vec![
+            json!({ "role": "user", "content": "fix target_fn" }),
+            json!({ "role": "tool", "content": src }),
+            json!({ "role": "user", "content": "now also check noise_2" }),
+        ];
+        compact_openai_messages(&mut t2);
+        assert_eq!(t1[0..=1], t2[0..=1], "first-time AST fold must preserve KV prefix");
     }
 }

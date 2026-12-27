@@ -844,9 +844,14 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
             .headers
             .get("x-agd-routing")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("auto"));
+        let concise = req
+            .headers
+            .get("x-agd-concise")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
         let meta = crate::openai_proxy::ProxyRequestMeta {
             tenant_id: auth.tenant_id.clone(),
             auto_routing,
+            concise,
             usage_ledger: Some(Arc::clone(&state.zdr_meter)),
         };
         return match crate::openai_proxy::handle_chat_completion(
@@ -869,7 +874,17 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                 );
                 let saved_str = resp.tokens_saved.to_string();
                 let zero_str = if resp.zero_token_hit { "true" } else { "false" };
-                let hdrs = [
+                let cache_pct_str = if resp.prompt_tokens > 0 {
+                    format!(
+                        "{:.0}",
+                        (resp.cached_prompt_tokens.min(resp.prompt_tokens) as f64
+                            / resp.prompt_tokens as f64)
+                            * 100.0
+                    )
+                } else {
+                    String::new()
+                };
+                let mut hdrs = vec![
                     ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
                     ("X-Agd-Training", state.privacy_policy.training_header_value()),
                     ("X-Agd-Route", resp.route.as_str()),
@@ -877,6 +892,9 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                     ("X-Agd-Tokens-Saved", saved_str.as_str()),
                     ("X-Agd-Zero-Token-Hit", zero_str),
                 ];
+                if !cache_pct_str.is_empty() {
+                    hdrs.push(("X-Agd-Cache-Hit-Pct", cache_pct_str.as_str()));
+                }
                 match resp.body {
                     crate::openai_proxy::ProxyBody::Buffered(bytes) => {
                         write_raw_response_with_headers(
@@ -922,9 +940,18 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
     }
 
     if req.method == "POST" && (req.path == "/v1/messages" || req.path == "/v1/responses") {
+        let auto_routing = req
+            .headers
+            .get("x-agd-routing")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("auto"));
+        let concise = req
+            .headers
+            .get("x-agd-concise")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
         let meta = crate::openai_proxy::ProxyRequestMeta {
             tenant_id: auth.tenant_id.clone(),
-            auto_routing: false,
+            auto_routing,
+            concise,
             usage_ledger: Some(Arc::clone(&state.zdr_meter)),
         };
         let proxy_res = if req.path == "/v1/messages" {
@@ -957,7 +984,17 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                 );
                 let saved_str = resp.tokens_saved.to_string();
                 let zero_str = if resp.zero_token_hit { "true" } else { "false" };
-                let hdrs = [
+                let cache_pct_str = if resp.prompt_tokens > 0 {
+                    format!(
+                        "{:.0}",
+                        (resp.cached_prompt_tokens.min(resp.prompt_tokens) as f64
+                            / resp.prompt_tokens as f64)
+                            * 100.0
+                    )
+                } else {
+                    String::new()
+                };
+                let mut hdrs = vec![
                     ("X-Agd-Zdr", state.privacy_policy.zdr_header_value()),
                     ("X-Agd-Training", state.privacy_policy.training_header_value()),
                     ("X-Agd-Route", resp.route.as_str()),
@@ -965,6 +1002,9 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> s
                     ("X-Agd-Tokens-Saved", saved_str.as_str()),
                     ("X-Agd-Zero-Token-Hit", zero_str),
                 ];
+                if !cache_pct_str.is_empty() {
+                    hdrs.push(("X-Agd-Cache-Hit-Pct", cache_pct_str.as_str()));
+                }
                 match resp.body {
                     crate::openai_proxy::ProxyBody::Buffered(bytes) => {
                         write_raw_response_with_headers(
@@ -3304,6 +3344,105 @@ mod tests {
         assert_eq!(sv["slug"], "stdlib/tokio");
         assert_eq!(sv["key"], "spawn_cancel_safety");
         assert!(sv["value_utf8"].as_str().unwrap().contains("cancel-safe"));
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn zdr_proxy_physical_limit_concise_low_reasoning_cache_pct_and_belnap_cascade() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        let mock = tokio::spawn(async move {
+            // Fast call receives concise directive + reasoning_effort="low" and returns Belnap Both dup fn.
+            for idx in 0..2 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut s).await.unwrap().unwrap();
+                let bv: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let sys_str = bv["messages"][0]["content"].as_str().unwrap_or("");
+                assert!(sys_str.contains("Be maximally concise:"), "{sys_str}");
+                assert_eq!(bv["reasoning_effort"], serde_json::json!("low"));
+                let payload = if idx == 0 {
+                    assert_eq!(bv["model"], serde_json::json!("gpt-4.1-mini"));
+                    serde_json::json!({
+                        "id": "f1",
+                        "object": "chat.completion",
+                        "model": "gpt-4.1-mini",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": "```rust\npub fn dup(x: i32) -> i32 { x }\npub fn dup(x: i32) -> i32 { x + 1 }\n```" },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 100, "prompt_tokens_details": { "cached_tokens": 75 }, "completion_tokens": 20 }
+                    })
+                } else {
+                    assert_eq!(bv["model"], serde_json::json!("gpt-4.1"));
+                    serde_json::json!({
+                        "id": "s1",
+                        "object": "chat.completion",
+                        "model": "gpt-4.1",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": "```rust\npub fn dup(x: i32) -> i32 { x + 1 }\n```" },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 100, "prompt_tokens_details": { "cached_tokens": 80 }, "completion_tokens": 15 }
+                    })
+                };
+                let b = serde_json::to_vec(&payload).unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    b.len()
+                );
+                s.write_all(head.as_bytes()).await.unwrap();
+                s.write_all(&b).await.unwrap();
+                s.flush().await.unwrap();
+            }
+        });
+
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-phys", "tenant-phys");
+        let config = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig {
+                endpoint_url: Some(format!("http://{upstream_addr}/v1/chat/completions")),
+                default_model: "gpt-4.1".to_string(),
+                fast_model: Some("gpt-4.1-mini".to_string()),
+                allow_loopback: true,
+                enable_speculative_cascade: true,
+                ..crate::openai_proxy::UpstreamOpenAiConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(config, verifier).await.unwrap();
+
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "auto",
+            "messages": [{ "role": "user", "content": "Write dup returning x + 1" }]
+        }))
+        .unwrap();
+        let mut client = TcpStream::connect(handle.local_addr).await.unwrap();
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer key-phys\r\nX-Agd-Concise: true\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            handle.local_addr,
+            body.len()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        client.write_all(&body).await.unwrap();
+        client.flush().await.unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        mock.await.unwrap();
+
+        let split = find_header_end(&raw).unwrap();
+        let hdr_str = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+        assert!(hdr_str.starts_with("http/1.1 200 ok"), "{hdr_str}");
+        assert!(hdr_str.contains("x-agd-route: standard"), "{hdr_str}");
+        assert!(hdr_str.contains("x-agd-model: gpt-4.1"), "{hdr_str}");
+        assert!(hdr_str.contains("x-agd-cache-hit-pct: 78"), "{hdr_str}");
 
         handle.shutdown().await;
     }

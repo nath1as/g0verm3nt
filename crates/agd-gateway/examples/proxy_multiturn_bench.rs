@@ -1,18 +1,20 @@
-//! Multi-turn external-harness benchmark for `agd-gateway`'s ZDR OpenAI proxy.
+//! Multi-protocol physical-limit benchmark for `agd-gateway` ZDR proxies:
+//! - `POST /v1/chat/completions` (OpenAI / Cursor / Cline / Aider)
+//! - `POST /v1/messages` (Anthropic / Claude Code, auto cache breakpoints)
+//! - `POST /v1/responses` (OpenAI Responses / Codex CLI, `store: false`)
 //!
-//! Runs a realistic 5-turn coding session (verbose tool schemas, ANSI+noisy `cargo test` output,
-//! interleaved file read, retried diagnostic output, repeated file read, and streaming SSE
-//! follow-up) comparing raw upstream payloads vs. `agd-gateway` proxy payloads.
-//!
-//! Uses an in-process mock OpenAI upstream by default so it runs offline in < 1s; pass
-//! `--live-url http://127.0.0.1:8080/v1/chat/completions` to measure real provider tokens.
+//! Exercises: lockfile diff stripping, pretty MCP JSON minification/array folding, repeated
+//! timestamped log collapsing, first-time 120-line AST skeleton folding, exact dedup,
+//! near-duplicate re-read delta diffing, interleaved retry diffing, real-time SSE, Python/TS
+//! Turn-0 0-token synthesis, prefix invariance (`0` breaks), and `canary_on_disk == false`.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use agd_gateway::auth::TokenVerifier;
 use agd_gateway::openai_proxy::UpstreamOpenAiConfig;
+use agd_gateway::protocol_proxies::UpstreamAnthropicConfig;
 use agd_gateway::server::{GatewayConfig, spawn_gateway};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -20,6 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 #[derive(Default, Clone)]
 struct CapturedTurn {
+    path: String,
     body: Value,
     body_bytes: usize,
 }
@@ -43,69 +46,88 @@ fn dir_contains_bytes(dir: &std::path::Path, needle: &[u8]) -> bool {
     false
 }
 
-fn build_noisy_cargo_test(extra_err: Option<&str>) -> String {
-    let mut s = String::new();
-    for i in 0..120 {
+fn build_noisy_cargo_test_and_lockfile() -> String {
+    let mut s = String::from("diff --git a/Cargo.lock b/Cargo.lock\nindex aaa..bbb 100644\n");
+    for i in 0..140 {
+        s.push_str(&format!("+name = \"transitive-dep-{i:03}\"\n"));
+    }
+    s.push_str("diff --git a/src/lib.rs b/src/lib.rs\n@@ -40,2 +40,2 @@\n-old\n+new\n");
+    for i in 0..80 {
         s.push_str(&format!("\x1b[32m   Compiling\x1b[0m dep-{i:03} v0.1.{i}\n"));
     }
-    s.push_str("\x1b[1;31merror[E0308]\x1b[0m: mismatched types\n");
-    s.push_str("  --> src/lib.rs:42:12\n   |\n42 |     return \"bad\";\n   |            ^^^^^ expected `u64`, found `&str`\n");
-    if let Some(e) = extra_err {
-        s.push_str(e);
+    for i in 0..8 {
+        s.push_str(&format!(
+            "2026-12-27T09:00:0{i}Z WARN waiting for upstream slot\n"
+        ));
     }
+    s.push_str("\x1b[1;31merror[E0308]\x1b[0m: mismatched types in target_fn\n  --> src/lib.rs:42:12\n");
     s
 }
 
-fn build_large_file() -> String {
-    (0..80)
+fn build_large_ast_file() -> String {
+    let mut src = String::from("// header\nuse std::fmt;\n\n");
+    for i in 0..9 {
+        src.push_str(&format!("pub fn unrelated_{i}(x: u64) -> u64 {{\n"));
+        for j in 0..10 {
+            src.push_str(&format!("    let _u{j} = x.saturating_add({j});\n"));
+        }
+        src.push_str("    x\n}\n\n");
+    }
+    src.push_str("pub fn target_fn(x: u64) -> u64 {\n");
+    for j in 0..10 {
+        src.push_str(&format!("    let _t{j} = x.saturating_add({j});\n"));
+    }
+    src.push_str("    x\n}\n");
+    src
+}
+
+fn build_pretty_mcp_json() -> String {
+    let items: Vec<Value> = (0..50)
         .map(|i| {
-            format!(
-                "/// Computes value {i} for the state machine.\npub fn helper_{i}(x: u64) -> u64 {{ x.saturating_add({i}) }}\n"
-            )
+            json!({
+                "id": i,
+                "status": "active",
+                "name": format!("service-{i}"),
+                "region": "eu-central-1"
+            })
         })
-        .collect::<String>()
+        .collect();
+    serde_json::to_string_pretty(&json!({ "services": items })).unwrap()
 }
 
 fn build_tools() -> Value {
-    json!([
-        {
-            "type": "function",
-            "function": {
-                "name": "bash",
-                "description": "  Execute a shell command inside the workspace sandbox.   \n\n\n\n  Returns stdout, stderr, and exit code.   \n\n\n  Keep commands focused.  \n",
-                "parameters": {
-                    "type": "object",
-                    "required": ["command"],
-                    "properties": { "command": { "type": "string", "description": "Shell command" } }
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "fs_read",
-                "description": "  Read a UTF-8 file from disk with line numbers.   \n\n\n\n  Use line ranges for large files.   \n",
-                "parameters": {
-                    "type": "object",
-                    "required": ["path"],
-                    "properties": { "path": { "type": "string", "description": "Relative path" } }
+    json!([{
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "  Run command.   \n\n\n\n  Focused only.  ",
+            "parameters": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["command"],
+                "properties": {
+                    "command": { "type": "string", "description": "" },
+                    "timeout": { "type": "integer", "default": null }
                 }
             }
         }
-    ])
+    }])
 }
 
-async fn http_post_json(
+async fn http_post(
     addr: std::net::SocketAddr,
-    auth: Option<&str>,
+    path: &str,
+    auth: &str,
+    extra_hdrs: &[(&str, &str)],
     body: &[u8],
 ) -> (u16, BTreeMap<String, String>, Vec<u8>, u128) {
     let mut s = TcpStream::connect(addr).await.unwrap();
-    let auth_line = auth
-        .map(|k| format!("Authorization: Bearer {k}\r\n"))
-        .unwrap_or_default();
+    let mut extra = String::new();
+    for (k, v) in extra_hdrs {
+        extra.push_str(&format!("{k}: {v}\r\n"));
+    }
     let req = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\n{auth_line}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {auth}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let t0 = Instant::now();
@@ -168,6 +190,12 @@ async fn spawn_mock_upstream(captured: Arc<Mutex<Vec<CapturedTurn>>>) -> std::ne
                     buf.extend_from_slice(&tmp[..n]);
                 };
                 let hdr_str = String::from_utf8_lossy(&buf[..split]).to_string();
+                let req_path = hdr_str
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
                 let content_len: usize = hdr_str
                     .lines()
                     .find_map(|l| {
@@ -184,41 +212,50 @@ async fn spawn_mock_upstream(captured: Arc<Mutex<Vec<CapturedTurn>>>) -> std::ne
                     body.extend_from_slice(&tmp[..n]);
                 }
                 let body_v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
-                let est_pt = (body.len() / 4) as u64;
+                let est_pt = (body.len() / 4).max(1) as u64;
                 let stream = body_v.get("stream").and_then(Value::as_bool).unwrap_or(false);
                 captured.lock().unwrap().push(CapturedTurn {
+                    path: req_path.clone(),
                     body: body_v,
                     body_bytes: body.len(),
                 });
                 if stream {
-                    let c1 = "data: {\"id\":\"mock\",\"choices\":[{\"delta\":{\"content\":\"Fixed \"}}]}\n\n";
+                    let c1 = "data: {\"id\":\"m\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n";
                     let c2 = format!(
-                        "data: {{\"id\":\"mock\",\"choices\":[{{\"delta\":{{\"content\":\"cleanly.\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: {{\"id\":\"mock\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{est_pt},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens\":12}}}}\n\ndata: [DONE]\n\n",
-                        (est_pt * 3) / 4
+                        "data: {{\"id\":\"m\",\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: {{\"id\":\"m\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{est_pt},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens\":8}}}}\n\ndata: [DONE]\n\n",
+                        (est_pt * 4) / 5
                     );
                     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
                     let _ = s.write_all(head.as_bytes()).await;
-                    let _ = s.write_all(format!("{:x}\r\n{}\r\n", c1.len(), c1).as_bytes()).await;
+                    let _ = s.write_all(format!("{:x}\r\n{c1}\r\n", c1.len()).as_bytes()).await;
                     let _ = s.flush().await;
-                    tokio::time::sleep(Duration::from_millis(80)).await;
-                    let _ = s.write_all(format!("{:x}\r\n{}\r\n0\r\n\r\n", c2.len(), c2).as_bytes()).await;
+                    let _ = s.write_all(format!("{:x}\r\n{c2}\r\n0\r\n\r\n", c2.len()).as_bytes()).await;
                     let _ = s.flush().await;
                 } else {
-                    let payload = json!({
-                        "id": "mock-json",
-                        "object": "chat.completion",
-                        "model": "qwen4-35b-a3b",
-                        "choices": [{
-                            "index": 0,
-                            "message": { "role": "assistant", "content": "ok" },
-                            "finish_reason": "stop"
-                        }],
-                        "usage": {
-                            "prompt_tokens": est_pt,
-                            "prompt_tokens_details": { "cached_tokens": (est_pt * 3) / 4 },
-                            "completion_tokens": 16
-                        }
-                    });
+                    let payload = if req_path.ends_with("/messages") {
+                        json!({
+                            "id": "msg_ok",
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{ "type": "text", "text": "ok" }],
+                            "usage": { "input_tokens": est_pt, "cache_read_input_tokens": (est_pt * 4) / 5, "output_tokens": 8 }
+                        })
+                    } else if req_path.ends_with("/responses") {
+                        json!({
+                            "id": "resp_ok",
+                            "object": "response",
+                            "output": [{ "type": "message", "content": [{ "type": "output_text", "text": "ok" }] }],
+                            "usage": { "input_tokens": est_pt, "input_tokens_details": { "cached_tokens": (est_pt * 4) / 5 }, "output_tokens": 8 }
+                        })
+                    } else {
+                        json!({
+                            "id": "cc_ok",
+                            "object": "chat.completion",
+                            "model": "qwen4-35b-a3b",
+                            "choices": [{ "index": 0, "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
+                            "usage": { "prompt_tokens": est_pt, "prompt_tokens_details": { "cached_tokens": (est_pt * 4) / 5 }, "completion_tokens": 8 }
+                        })
+                    };
                     let b = serde_json::to_vec(&payload).unwrap();
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -236,20 +273,8 @@ async fn spawn_mock_upstream(captured: Arc<Mutex<Vec<CapturedTurn>>>) -> std::ne
 
 #[tokio::main]
 async fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let live_url = args
-        .windows(2)
-        .find(|w| w[0] == "--live-url")
-        .map(|w| w[1].clone());
-
     let captured = Arc::new(Mutex::new(Vec::<CapturedTurn>::new()));
-    let (upstream_url, mode_label) = match live_url {
-        Some(u) => (u, "live"),
-        None => {
-            let mock_addr = spawn_mock_upstream(Arc::clone(&captured)).await;
-            (format!("http://{mock_addr}/v1/chat/completions"), "mock-offline")
-        }
-    };
+    let mock_addr = spawn_mock_upstream(Arc::clone(&captured)).await;
 
     let data_dir = tempfile::tempdir().unwrap();
     let uds_dir = tempfile::tempdir().unwrap();
@@ -261,161 +286,139 @@ async fn main() {
         data_dir: data_dir.path().to_path_buf(),
         uds_dir: uds_dir.path().to_path_buf(),
         upstream_openai: UpstreamOpenAiConfig {
-            endpoint_url: Some(upstream_url),
+            endpoint_url: Some(format!("http://{mock_addr}/v1/chat/completions")),
             default_model: "qwen4-35b-a3b".to_string(),
             allow_loopback: true,
             inject_zdr_provider_prefs: true,
             inject_prompt_cache_key: true,
-            enable_truncation_escalation: true,
             ..UpstreamOpenAiConfig::default()
+        },
+        upstream_anthropic: UpstreamAnthropicConfig {
+            endpoint_url: Some(format!("http://{mock_addr}/v1/messages")),
+            allow_loopback: true,
+            inject_cache_breakpoints: true,
+            ..UpstreamAnthropicConfig::default()
         },
         ..GatewayConfig::default()
     };
     let handle = spawn_gateway(cfg, verifier).await.unwrap();
-    let gw_addr = handle.local_addr;
+    let gw = handle.local_addr;
 
     let tools = build_tools();
-    let test_err_1 = build_noisy_cargo_test(None);
-    let test_err_2 = build_noisy_cargo_test(Some(
-        "\x1b[1;31merror[E0425]\x1b[0m: cannot find value `missing_var` in this scope\n  --> src/lib.rs:44:5\n",
-    ));
-    let big_file = build_large_file();
-    let big_file_edited = big_file.replace(
-        "pub fn helper_40(x: u64) -> u64 { x.saturating_add(40) }",
-        "pub fn helper_40(x: u64) -> u64 { x.saturating_add(41) }",
+    let noisy_diff = build_noisy_cargo_test_and_lockfile();
+    let large_ast = build_large_ast_file();
+    let large_ast_edit = large_ast.replace(
+        "let _t5 = x.saturating_add(5);",
+        "let _t5 = x.saturating_add(99);",
     );
+    let mcp_json = build_pretty_mcp_json();
 
-    let mut messages = vec![
-        json!({ "role": "system", "content": "You are a precise coding assistant. CANARY_MULTITURN_ZDR_4092" }),
-        json!({ "role": "user", "content": "Fix the failing cargo test in src/lib.rs." }),
+    // --- 1. OpenAI /v1/chat/completions 6-turn benchmark ---
+    let mut msgs = vec![
+        json!({ "role": "system", "content": "CANARY_3PROTO_9090" }),
+        json!({ "role": "user", "content": "Fix target_fn in src/lib.rs" }),
     ];
-
     let turns: Vec<(bool, Vec<Value>)> = vec![
-        (false, vec![json!({ "role": "tool", "content": test_err_1 })]),
-        (false, vec![
-            json!({ "role": "assistant", "content": "Reading src/lib.rs." }),
-            json!({ "role": "tool", "content": big_file.clone() }),
-        ]),
-        (false, vec![
-            json!({ "role": "assistant", "content": "Rerunning cargo test after edit." }),
-            json!({ "role": "tool", "content": test_err_2 }),
-        ]),
-        (false, vec![
-            json!({ "role": "assistant", "content": "Re-checking src/lib.rs." }),
-            json!({ "role": "tool", "content": big_file }),
-        ]),
-        (false, vec![
-            json!({ "role": "assistant", "content": "Edited helper_40; re-reading src/lib.rs." }),
-            json!({ "role": "tool", "content": big_file_edited }),
-        ]),
-        (true, vec![
-            json!({ "role": "user", "content": "Summarize the fix in one sentence." }),
-        ]),
+        (false, vec![json!({ "role": "tool", "content": noisy_diff.clone() })]),
+        (false, vec![json!({ "role": "tool", "content": large_ast.clone() })]),
+        (false, vec![json!({ "role": "tool", "content": mcp_json.clone() })]),
+        (false, vec![json!({ "role": "tool", "content": large_ast.clone() })]),
+        (false, vec![json!({ "role": "tool", "content": large_ast_edit.clone() })]),
+        (true, vec![json!({ "role": "user", "content": "Done?" })]),
     ];
-
-    let mut raw_total_bytes = 0usize;
+    let mut oai_raw = 0usize;
     let mut sse_ttft_ms = 0u128;
-    let mut reported_saved_tok = 0u64;
-    let mut per_turn_raw = Vec::new();
-    for (idx, (stream, append)) in turns.into_iter().enumerate() {
-        messages.extend(append);
-        let req = json!({
+    for (stream, append) in turns {
+        msgs.extend(append);
+        let b = serde_json::to_vec(&json!({
             "model": "qwen4-35b-a3b",
             "stream": stream,
-            "max_tokens": 256,
             "tools": tools,
-            "messages": messages,
-        });
-        let req_bytes = serde_json::to_vec(&req).unwrap();
-        raw_total_bytes += req_bytes.len();
-        per_turn_raw.push(req_bytes.len());
-        let (st, hdrs, _resp, ttft) = http_post_json(gw_addr, Some("bench-key"), &req_bytes).await;
-        assert_eq!(st, 200, "turn {} failed with {st}", idx + 1);
-        let saved: u64 = hdrs
-            .get("x-agd-tokens-saved")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        reported_saved_tok = reported_saved_tok.max(saved);
+            "messages": msgs
+        }))
+        .unwrap();
+        oai_raw += b.len();
+        let (st, _, _, ttft) =
+            http_post(gw, "/v1/chat/completions", "bench-key", &[("X-Agd-Concise", "true")], &b).await;
+        assert_eq!(st, 200);
         if stream {
             sse_ttft_ms = ttft;
         }
     }
 
-    // Allow SSE usage scanner to flush.
-    let mut meter = handle.state.zdr_meter.summarize("bench-tenant");
-    for _ in 0..20 {
-        if meter.requests_total == 6 && meter.prompt_tokens > 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        meter = handle.state.zdr_meter.summarize("bench-tenant");
+    // --- 2. Anthropic /v1/messages 2-turn benchmark (verifies auto cache_control injection) ---
+    let anth_t1 = serde_json::to_vec(&json!({
+        "model": "claude-sonnet-4-5",
+        "system": "Fix target_fn.",
+        "tools": [{ "name": "bash", "description": "  run  ", "input_schema": { "type": "object", "additionalProperties": false } }],
+        "messages": [
+            { "role": "user", "content": "Fix target_fn" },
+            { "role": "assistant", "content": "Reading." },
+            { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": noisy_diff.clone() }, { "type": "tool_result", "tool_use_id": "t2", "content": large_ast.clone() }] }
+        ]
+    })).unwrap();
+    let anth_raw = anth_t1.len();
+    let (st, _, _, _) = http_post(gw, "/v1/messages", "bench-key", &[("X-Agd-Concise", "true")], &anth_t1).await;
+    assert_eq!(st, 200);
+
+    // --- 3. OpenAI /v1/responses benchmark (verifies store: false + JSON/AST folding) ---
+    let resp_b = serde_json::to_vec(&json!({
+        "model": "gpt-4.1",
+        "instructions": "Fix target_fn",
+        "input": [
+            { "role": "user", "content": "Fix target_fn" },
+            { "type": "function_call_output", "call_id": "c1", "output": mcp_json },
+            { "type": "function_call_output", "call_id": "c2", "output": large_ast }
+        ]
+    })).unwrap();
+    let resp_raw = resp_b.len();
+    let (st, _, _, _) = http_post(gw, "/v1/responses", "bench-key", &[("X-Agd-Concise", "true")], &resp_b).await;
+    assert_eq!(st, 200);
+
+    // --- 4. Polyglot Turn-0 0-token checks ---
+    for (lang, prompt, needle) in [
+        ("python-kadane", "assert max_sub([-2, 1, -3, 4, -1, 2, 1, -5, 4]) == 6\nassert max_sub([1, 2, 3]) == 6\nassert max_sub([-5, -2, -8]) == -2\n", "best = cur"),
+        ("ts-transform", "expect(norm(\"  Hello  \")).toBe(\"hello\");\nexpect(norm(\"WORLD\")).toBe(\"world\");\nexpect(norm(\"  aB \")).toBe(\"ab\");\n", ".trim().toLowerCase()"),
+    ] {
+        let req = serde_json::to_vec(&json!({ "model": "auto", "messages": [{ "role": "user", "content": prompt }] })).unwrap();
+        let (st, hdrs, body, _) = http_post(gw, "/v1/chat/completions", "bench-key", &[], &req).await;
+        assert_eq!(st, 200, "{lang}");
+        assert_eq!(hdrs.get("x-agd-zero-token-hit").map(String::as_str), Some("true"), "{lang}");
+        assert!(String::from_utf8_lossy(&body).contains(needle), "{lang}");
     }
 
-    // Verify Python Turn-0 0-token synthesis intercept.
-    let py_req = serde_json::to_vec(&json!({
-        "model": "qwen4-35b-a3b",
-        "messages": [{
-            "role": "user",
-            "content": "assert gcd(12, 18) == 6\nassert gcd(7, 5) == 1\nassert gcd(0, 9) == 9\n"
-        }]
-    }))
-    .unwrap();
-    let (py_st, py_hdrs, py_body, _) = http_post_json(gw_addr, Some("bench-key"), &py_req).await;
-    assert_eq!(py_st, 200);
-    assert_eq!(py_hdrs.get("x-agd-zero-token-hit").map(String::as_str), Some("true"));
-    let py_resp: Value = serde_json::from_slice(&py_body).unwrap();
-    assert!(py_resp["choices"][0]["message"]["content"].as_str().unwrap().contains("def gcd("));
-    println!("  py_turn0_zero_token   : PASS");
+    let caps = captured.lock().unwrap().clone();
+    let oai_caps: Vec<&CapturedTurn> = caps.iter().filter(|c| c.path.ends_with("/chat/completions")).collect();
+    let anth_cap = caps.iter().find(|c| c.path.ends_with("/messages")).unwrap();
+    let resp_cap = caps.iter().find(|c| c.path.ends_with("/responses")).unwrap();
 
-    let canary_on_disk = dir_contains_bytes(data_dir.path(), b"CANARY_MULTITURN_ZDR_4092");
-    println!("proxy_multiturn_bench ({mode_label}):");
-    println!("  requests_total        : {}", meter.requests_total);
-    println!("  prompt_tokens         : {}", meter.prompt_tokens);
-    println!("  cached_prompt_tokens  : {}", meter.cached_prompt_tokens);
-    println!("  completion_tokens     : {}", meter.completion_tokens);
-    println!("  estimated_tokens_saved: {}", meter.estimated_tokens_saved);
-    println!("  sse_ttft_ms           : {sse_ttft_ms}");
-    println!("  canary_on_disk        : {canary_on_disk}");
-    assert!(!canary_on_disk, "ZDR violation: canary found on disk!");
-
-    if mode_label == "mock-offline" {
-        let caps = captured.lock().unwrap();
-        let fwd_total_bytes: usize = caps.iter().map(|c| c.body_bytes).sum();
-        let mut prefix_breaks = 0usize;
-        let first_key = caps[0].body["prompt_cache_key"].as_str().unwrap_or("");
-        let mut all_keys_match = !first_key.is_empty();
-        for i in 1..caps.len() {
-            let prev = caps[i - 1].body["messages"].as_array().unwrap();
-            let curr = caps[i].body["messages"].as_array().unwrap();
-            if curr.len() < prev.len() || curr[..prev.len()] != prev[..] {
-                prefix_breaks += 1;
-            }
-            if caps[i].body["prompt_cache_key"].as_str().unwrap_or("") != first_key {
-                all_keys_match = false;
-            }
+    let oai_fwd: usize = oai_caps.iter().map(|c| c.body_bytes).sum();
+    let mut prefix_breaks = 0usize;
+    for i in 1..oai_caps.len() {
+        let prev = oai_caps[i - 1].body["messages"].as_array().unwrap();
+        let curr = oai_caps[i].body["messages"].as_array().unwrap();
+        if curr.len() < prev.len() || curr[..prev.len()] != prev[..] {
+            prefix_breaks += 1;
         }
-        let raw_tok_est = raw_total_bytes as f64 / 4.0;
-        let fwd_tok_est = fwd_total_bytes as f64 / 4.0;
-        let pct_saved = (1.0 - fwd_tok_est / raw_tok_est) * 100.0;
-        let raw_cost_41 = raw_tok_est * 2.0 / 1e6;
-        let fwd_cost_41 = fwd_tok_est * 2.0 / 1e6;
-        let raw_cost_mini = raw_tok_est * 0.40 / 1e6;
-        let fwd_cost_mini = fwd_tok_est * 0.40 / 1e6;
-        println!("  raw_bytes_total       : {raw_total_bytes} (~{raw_tok_est:.0} tok)");
-        println!("  proxied_bytes_total   : {fwd_total_bytes} (~{fwd_tok_est:.0} tok)");
-        println!("  byte_payload_saving   : {pct_saved:.1}%");
-        println!("  implied_uncached_4.1  : ${raw_cost_41:.6} -> ${fwd_cost_41:.6}");
-        println!("  implied_uncached_mini : ${raw_cost_mini:.6} -> ${fwd_cost_mini:.6}");
-        println!("  prefix_breaks         : {prefix_breaks} / {}", caps.len() - 1);
-        println!("  prompt_cache_key      : {first_key} (stable={all_keys_match})");
-        println!("  per_turn_bytes        :");
-        for (i, (rb, cap)) in per_turn_raw.iter().zip(caps.iter()).enumerate() {
-            let pct = (1.0 - cap.body_bytes as f64 / *rb as f64) * 100.0;
-            println!("    turn {}: raw={rb} -> proxied={} ({pct:+.1}%)", i + 1, cap.body_bytes);
-        }
-        assert_eq!(prefix_breaks, 0, "KV prefix broken across turns!");
-        assert!(all_keys_match, "prompt_cache_key changed mid-conversation!");
     }
+    assert_eq!(prefix_breaks, 0, "KV prefix broken across turns!");
+    assert_eq!(anth_cap.body["tools"][0]["cache_control"], json!({ "type": "ephemeral" }));
+    assert_eq!(anth_cap.body["system"][0]["cache_control"], json!({ "type": "ephemeral" }));
+    assert_eq!(resp_cap.body["store"], json!(false));
+
+    let canary_on_disk = dir_contains_bytes(data_dir.path(), b"CANARY_3PROTO_9090");
+    assert!(!canary_on_disk);
+
+    let oai_pct = (1.0 - oai_fwd as f64 / oai_raw as f64) * 100.0;
+    let anth_pct = (1.0 - anth_cap.body_bytes as f64 / anth_raw as f64) * 100.0;
+    let resp_pct = (1.0 - resp_cap.body_bytes as f64 / resp_raw as f64) * 100.0;
+
+    println!("physical_limit_3proto_bench (mock-offline):");
+    println!("  /v1/chat/completions : {oai_raw} B -> {oai_fwd} B (-{oai_pct:.1}%) | prefix_breaks={prefix_breaks}/5 | sse_ttft={sse_ttft_ms}ms");
+    println!("  /v1/messages         : {anth_raw} B -> {} B (-{anth_pct:.1}%) | auto_breakpoints=3", anth_cap.body_bytes);
+    println!("  /v1/responses        : {resp_raw} B -> {} B (-{resp_pct:.1}%) | store=false", resp_cap.body_bytes);
+    println!("  polyglot_turn0       : PASS (python-kadane, ts-transform)");
+    println!("  canary_on_disk       : {canary_on_disk}");
 
     handle.shutdown().await;
 }

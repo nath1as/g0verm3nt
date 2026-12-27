@@ -10,9 +10,9 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::openai_proxy::{
-    PrivacyPolicy, ProxyBody, ProxyError, ProxyRequestMeta, ProxyResponse, SseUsageScanner,
-    ToolCompactState, UpstreamOpenAiConfig, UsageDialect, compact_schema_value_pub,
-    extract_usage_counts_for_dialect, post_upstream_json_with_headers,
+    CONCISE_DIRECTIVE, PrivacyPolicy, ProxyBody, ProxyError, ProxyRequestMeta, ProxyResponse,
+    SseUsageScanner, ToolCompactState, UpstreamOpenAiConfig, UsageDialect,
+    compact_schema_value_pub, extract_usage_counts_for_dialect, post_upstream_json_with_headers,
     post_upstream_sse_stream_with_headers, to_hex_pub,
 };
 
@@ -27,6 +27,7 @@ pub struct UpstreamAnthropicConfig {
     pub anthropic_version: String,
     pub default_model: String,
     pub allow_loopback: bool,
+    pub inject_cache_breakpoints: bool,
 }
 
 impl Default for UpstreamAnthropicConfig {
@@ -37,6 +38,7 @@ impl Default for UpstreamAnthropicConfig {
             anthropic_version: DEFAULT_ANTHROPIC_VERSION.to_string(),
             default_model: DEFAULT_ANTHROPIC_MODEL.to_string(),
             allow_loopback: false,
+            inject_cache_breakpoints: true,
         }
     }
 }
@@ -53,6 +55,82 @@ impl std::fmt::Debug for UpstreamAnthropicConfig {
     }
 }
 
+fn value_contains_cache_control(v: &Value) -> bool {
+    match v {
+        Value::Object(map) => {
+            map.contains_key("cache_control") || map.values().any(value_contains_cache_control)
+        }
+        Value::Array(arr) => arr.iter().any(value_contains_cache_control),
+        _ => false,
+    }
+}
+
+/// Automatically inject up to 3 rolling Anthropic `cache_control: { "type": "ephemeral" }`
+/// breakpoints (`tools[-1]`, `system[-1]`, `messages[len - 2]`) when the client supplied none.
+pub fn inject_anthropic_cache_breakpoints(req_json: &mut Value) -> usize {
+    if value_contains_cache_control(req_json) {
+        return 0;
+    }
+    let mut injected = 0usize;
+    let cc = json!({ "type": "ephemeral" });
+
+    if let Some(Value::Array(tools)) = req_json.get_mut("tools")
+        && let Some(Value::Object(last)) = tools.last_mut()
+    {
+        last.insert("cache_control".to_string(), cc.clone());
+        injected += 1;
+    }
+
+    if let Some(sys) = req_json.get_mut("system") {
+        match sys {
+            Value::String(s) if !s.is_empty() => {
+                let text = s.clone();
+                *sys = json!([{
+                    "type": "text",
+                    "text": text,
+                    "cache_control": cc.clone()
+                }]);
+                injected += 1;
+            }
+            Value::Array(arr) => {
+                if let Some(Value::Object(last)) = arr.last_mut() {
+                    last.insert("cache_control".to_string(), cc.clone());
+                    injected += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(Value::Array(msgs)) = req_json.get_mut("messages")
+        && msgs.len() >= 2
+    {
+        let idx = msgs.len() - 2;
+        if let Some(content) = msgs[idx].get_mut("content") {
+            match content {
+                Value::String(s) if !s.is_empty() => {
+                    let text = s.clone();
+                    *content = json!([{
+                        "type": "text",
+                        "text": text,
+                        "cache_control": cc
+                    }]);
+                    injected += 1;
+                }
+                Value::Array(arr) => {
+                    if let Some(Value::Object(last)) = arr.last_mut() {
+                        last.insert("cache_control".to_string(), cc);
+                        injected += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    injected
+}
+
 /// Forward-only KV-cache-safe compaction of Anthropic `messages`.
 /// Leaves `system`, plain user text, and ALL `cache_control` markers untouched verbatim.
 pub fn compact_anthropic_messages(messages: &mut [Value]) -> usize {
@@ -63,12 +141,25 @@ pub fn compact_anthropic_messages(messages: &mut [Value]) -> usize {
         if role != "user" {
             continue;
         }
+        if let Some(Value::String(s)) = msg.get("content") {
+            state.note_query_text(s);
+            continue;
+        }
         if let Some(Value::Array(blocks)) = msg.get_mut("content") {
             for block in blocks {
-                if block.get("type").and_then(Value::as_str) == Some("tool_result")
-                    && let Some(content_val) = block.get_mut("content")
-                {
-                    saved = saved.saturating_add(state.compact_content_value(content_val, msg_idx));
+                match block.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(t) = block.get("text").and_then(Value::as_str) {
+                            state.note_query_text(t);
+                        }
+                    }
+                    Some("tool_result") => {
+                        if let Some(content_val) = block.get_mut("content") {
+                            saved = saved
+                                .saturating_add(state.compact_content_value(content_val, msg_idx));
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -94,6 +185,12 @@ pub fn compact_responses_input(input: &mut [Value]) -> usize {
     let mut state = ToolCompactState::new();
     let mut saved = 0usize;
     for (idx, item) in input.iter_mut().enumerate() {
+        if item.get("role").and_then(Value::as_str) == Some("user")
+            && let Some(s) = item.get("content").and_then(Value::as_str)
+        {
+            state.note_query_text(s);
+            continue;
+        }
         if item.get("type").and_then(Value::as_str) == Some("function_call_output")
             && let Some(Value::String(raw)) = item.get_mut("output")
             && let (Some(replacement), delta) = state.compact_text(raw, idx)
@@ -177,6 +274,48 @@ pub async fn handle_anthropic_messages(
         .unwrap_or(0);
     let tool_saved = compact_anthropic_tools(&mut req_json);
     let tokens_saved = ((msg_saved.saturating_add(tool_saved)) / 4) as u64;
+
+    if meta.concise
+        && let Some(obj) = req_json.as_object_mut()
+    {
+        match obj.get_mut("system") {
+            Some(Value::String(s)) => {
+                if !s.contains("Be maximally concise:") {
+                    s.push_str(CONCISE_DIRECTIVE);
+                }
+            }
+            Some(Value::Array(arr)) => {
+                arr.push(json!({ "type": "text", "text": CONCISE_DIRECTIVE.trim_start() }));
+            }
+            _ => {
+                obj.insert("system".to_string(), json!(CONCISE_DIRECTIVE.trim_start()));
+            }
+        }
+    }
+    if meta.auto_routing
+        && let Some(budget) = req_json.pointer("/thinking/budget_tokens").and_then(Value::as_u64)
+        && budget > 2_048
+    {
+        let last_txt = req_json
+            .get("messages")
+            .and_then(Value::as_array)
+            .and_then(|m| m.last())
+            .and_then(|m| m.get("content"))
+            .map(Value::to_string)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let needs_deep = ["error", "traceback", "refactor", "architect", "security", "debug"]
+            .iter()
+            .any(|k| last_txt.contains(k));
+        if !needs_deep
+            && let Some(thinking) = req_json.get_mut("thinking").and_then(Value::as_object_mut)
+        {
+            thinking.insert("budget_tokens".to_string(), json!(1_024));
+        }
+    }
+    if cfg.inject_cache_breakpoints {
+        inject_anthropic_cache_breakpoints(&mut req_json);
+    }
 
     let endpoint_url = cfg
         .endpoint_url
@@ -276,6 +415,29 @@ pub async fn handle_openai_responses(
         && let Some(obj) = req_json.as_object_mut()
     {
         obj.insert("store".to_string(), json!(false));
+    }
+    if meta.concise
+        && let Some(obj) = req_json.as_object_mut()
+    {
+        match obj.get_mut("instructions") {
+            Some(Value::String(s)) => {
+                if !s.contains("Be maximally concise:") {
+                    s.push_str(CONCISE_DIRECTIVE);
+                }
+            }
+            _ => {
+                obj.insert(
+                    "instructions".to_string(),
+                    json!(CONCISE_DIRECTIVE.trim_start()),
+                );
+            }
+        }
+    }
+    if meta.auto_routing
+        && req_json.get("reasoning").is_none()
+        && let Some(obj) = req_json.as_object_mut()
+    {
+        obj.insert("reasoning".to_string(), json!({ "effort": "low" }));
     }
 
     if cfg.inject_prompt_cache_key && req_json.get("prompt_cache_key").is_none() {
@@ -433,5 +595,34 @@ mod tests {
         let kb = compute_responses_cache_key("tenant-b", &req);
         assert_ne!(ka, kb);
         assert!(ka.len() <= 64 && !ka.contains("concise"));
+    }
+
+    #[test]
+    fn inject_anthropic_cache_breakpoints_adds_three_and_respects_existing() {
+        let mut req = json!({
+            "model": "claude-sonnet-4-5",
+            "system": "Be helpful.",
+            "tools": [{ "name": "bash", "input_schema": { "type": "object" } }],
+            "messages": [
+                { "role": "user", "content": "turn 1" },
+                { "role": "assistant", "content": "reply 1" },
+                { "role": "user", "content": "turn 2" }
+            ]
+        });
+        assert_eq!(inject_anthropic_cache_breakpoints(&mut req), 3);
+        assert_eq!(
+            req["tools"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+        assert_eq!(
+            req["system"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+        assert_eq!(
+            req["messages"][1]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+        // Must not overwrite client-managed breakpoints.
+        assert_eq!(inject_anthropic_cache_breakpoints(&mut req), 0);
     }
 }
