@@ -725,6 +725,21 @@ pub fn cascade_worth_speculating(
     if regime == RoutingRegime::SpeculativeDraft && features.error_severity >= 0.5 {
         return false;
     }
+    if regime == RoutingRegime::SpeculativeDraft {
+        let mut cf = [0.0f32; aessence::tiny_models::CASCADE_FEAT_DIM];
+        cf[0] = (in_spread as f32).clamp(0.0, 10.0);
+        cf[1] = (out_spread as f32).clamp(0.0, 10.0);
+        cf[2] = 0.0;
+        cf[3] = 0.5;
+        cf[4] = (est_prompt_tokens as f32 / 4_000.0).clamp(0.0, 10.0);
+        cf[5] = f32::from(u8::from(features.has_log_or_traceback));
+        cf[6] = f32::from(u8::from(features.error_severity >= 0.5));
+        cf[7] = (features.code_snippet_count as f32 / 10.0).clamp(0.0, 2.0);
+        let (tier, _) = aessence::tiny_models::TinyCascadeRouter::pretrained_default().route(&cf);
+        if tier == aessence::tiny_models::TierDecision::Tier2FrontierApi {
+            return false;
+        }
+    }
     true
 }
 

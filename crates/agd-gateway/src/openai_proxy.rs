@@ -710,7 +710,15 @@ fn compact_tool_text(
     let before = raw.len();
     let no_ansi = strip_ansi_csi(raw);
     let no_lock = strip_lockfile_diffs(&no_ansi);
-    let distilled = aessence::distill::distill_tool_output(&no_lock);
+    let distilled_raw = aessence::distill::distill_tool_output(&no_lock);
+    let distilled = if distilled_raw.len() == no_lock.len()
+        && no_lock.lines().count() >= 24
+        && infer_code_hint(&no_lock).is_none()
+    {
+        aessence::distill::distill_with_tiny_scorer(&no_lock).unwrap_or(distilled_raw)
+    } else {
+        distilled_raw
+    };
     let (no_noise, _) = strip_build_progress_noise(&distilled);
     let stripped = collapse_repeated_log_lines(&no_noise);
     let hash = *blake3::hash(stripped.as_bytes()).as_bytes();

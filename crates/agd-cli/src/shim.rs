@@ -67,6 +67,9 @@ pub struct ShimArgs {
     /// Disable line-numbered `read_file` + `@L` compact edit pointer mode.
     #[arg(long)]
     pub disable_compact_out: bool,
+    /// Enable opt-in loopback `POST /shim/verify-patch` local test oracle (strict allowlist + tempdir).
+    #[arg(long, default_value_t = false)]
+    pub enable_local_oracle: bool,
     /// Print ready-to-paste harness setup snippet (`claude`, `codex`, `cursor`, `cline`, `openai`) and exit.
     #[arg(long)]
     pub print_env: Option<String>,
@@ -185,6 +188,258 @@ impl ConnPool {
     }
 }
 
+/// Volatile in-RAM revision cache for repeat file reads (bounded 256-entry LRU, zero disk writes).
+#[derive(Default)]
+pub struct FileRevisionDag {
+    entries: BTreeMap<String, ([u8; 32], String)>,
+    order: VecDeque<String>,
+}
+
+const REV_DAG_MAX_ENTRIES: usize = 256;
+
+impl FileRevisionDag {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn record(&mut self, path: &str, content: &str) -> Option<([u8; 32], String)> {
+        let hash = *blake3::hash(content.as_bytes()).as_bytes();
+        let prev = self.entries.insert(path.to_string(), (hash, content.to_string()));
+        self.order.retain(|p| p != path);
+        self.order.push_back(path.to_string());
+        while self.order.len() > REV_DAG_MAX_ENTRIES {
+            if let Some(old_k) = self.order.pop_front() {
+                self.entries.remove(&old_k);
+            }
+        }
+        prev
+    }
+}
+
+fn compact_line_delta(old_text: &str, new_text: &str) -> Option<String> {
+    let old_l: Vec<&str> = old_text.lines().collect();
+    let new_l: Vec<&str> = new_text.lines().collect();
+    if old_l.len() < 60 && new_l.len() < 60 {
+        return None;
+    }
+    let mut pref = 0usize;
+    while pref < old_l.len() && pref < new_l.len() && old_l[pref] == new_l[pref] {
+        pref += 1;
+    }
+    let mut suff = 0usize;
+    while suff < old_l.len().saturating_sub(pref)
+        && suff < new_l.len().saturating_sub(pref)
+        && old_l[old_l.len() - 1 - suff] == new_l[new_l.len() - 1 - suff]
+    {
+        suff += 1;
+    }
+    let old_end = old_l.len() - suff;
+    let new_end = new_l.len() - suff;
+    let removed = old_end.saturating_sub(pref);
+    let added = new_end.saturating_sub(pref);
+    if removed == 0 && added == 0 {
+        return None;
+    }
+    let max_len = old_l.len().max(new_l.len()).max(1);
+    if (removed + added) * 100 > max_len * 30 {
+        return None;
+    }
+    let mut out = format!("[delta vs prior read: +{added}/-{removed} lines at L{}]\n", pref + 1);
+    let ctx_s = pref.saturating_sub(2);
+    for l in &new_l[ctx_s..pref] {
+        out.push(' ');
+        out.push_str(l);
+        out.push('\n');
+    }
+    for l in &old_l[pref..old_end] {
+        out.push('-');
+        out.push_str(l);
+        out.push('\n');
+    }
+    for l in &new_l[pref..new_end] {
+        out.push('+');
+        out.push_str(l);
+        out.push('\n');
+    }
+    let ctx_e = (new_end + 2).min(new_l.len());
+    for l in &new_l[new_end..ctx_e] {
+        out.push(' ');
+        out.push_str(l);
+        out.push('\n');
+    }
+    if out.len() * 100 < new_text.len() * 55 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Replace repeat edited file reads with compact unified line deltas using a volatile in-RAM DAG.
+pub fn compress_reread_tool_messages(req_json: &mut Value, dag: &mut FileRevisionDag) -> usize {
+    let Some(msgs) = req_json.get_mut("messages").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let mut id_to_path: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_in_req: BTreeMap<String, ([u8; 32], String)> = BTreeMap::new();
+    let mut replaced = 0usize;
+    for msg in msgs.iter_mut() {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "assistant" {
+            if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+                for tc in tcs {
+                    let Some(id) = tc.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let name = tc
+                        .pointer("/function/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !matches!(name.as_str(), "read_file" | "read" | "view_file" | "get_file") {
+                        continue;
+                    }
+                    let args_str = tc
+                        .pointer("/function/arguments")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if let Ok(args) = serde_json::from_str::<Value>(args_str)
+                        && let Some(p) = args
+                            .get("path")
+                            .or_else(|| args.get("file_path"))
+                            .or_else(|| args.get("filename"))
+                            .and_then(Value::as_str)
+                    {
+                        id_to_path.insert(id.to_string(), p.to_string());
+                    }
+                }
+            }
+        } else if role == "tool"
+            && let Some(tid) = msg.get("tool_call_id").and_then(Value::as_str)
+            && let Some(path) = id_to_path.get(tid).cloned()
+            && let Some(content) = msg.get("content").and_then(Value::as_str)
+        {
+            if content.starts_with("[delta vs prior read:") || content.starts_with("[unchanged:") {
+                continue;
+            }
+            if content.lines().count() < 60 {
+                continue;
+            }
+            let cur_hash = *blake3::hash(content.as_bytes()).as_bytes();
+            let owned = content.to_string();
+            let _ = dag.record(&path, &owned);
+            if let Some((prev_hash, prev_text)) = seen_in_req.insert(path, (cur_hash, owned.clone()))
+                && prev_hash != cur_hash
+                && let Some(delta) = compact_line_delta(&prev_text, &owned)
+            {
+                msg["content"] = Value::String(delta);
+                replaced += 1;
+            }
+        }
+    }
+    replaced
+}
+
+fn is_allowed_oracle_cmd(cmd: &str) -> bool {
+    let t = cmd.trim();
+    matches!(
+        t,
+        "python3 -m unittest"
+            | "python3 -m unittest -q"
+            | "python3 -m unittest discover -s tests -q"
+            | "pytest"
+            | "pytest -q"
+            | "python3 run_tests.py"
+            | "cargo test"
+            | "cargo test --offline"
+    )
+}
+
+async fn handle_verify_patch(
+    stream: &mut TcpStream,
+    state: &ShimState,
+    body: &[u8],
+) -> std::io::Result<()> {
+    if !state.enable_local_oracle {
+        let b = br#"{"error":"local oracle disabled (pass --enable-local-oracle)"}"#;
+        return write_http_resp(stream, 403, "application/json", &[], b).await;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        let b = br#"{"error":"invalid json"}"#;
+        return write_http_resp(stream, 400, "application/json", &[], b).await;
+    };
+    let Some(cmd_str) = v.get("check_cmd").and_then(Value::as_str) else {
+        let b = br#"{"error":"missing check_cmd"}"#;
+        return write_http_resp(stream, 400, "application/json", &[], b).await;
+    };
+    if !is_allowed_oracle_cmd(cmd_str) {
+        let b = br#"{"error":"check_cmd not allowlisted"}"#;
+        return write_http_resp(stream, 400, "application/json", &[], b).await;
+    }
+    let Some(files) = v.get("files").and_then(Value::as_array) else {
+        let b = br#"{"error":"missing files array"}"#;
+        return write_http_resp(stream, 400, "application/json", &[], b).await;
+    };
+    let tmp_path = std::env::temp_dir().join(format!(
+        "agd_oracle_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    if std::fs::create_dir_all(&tmp_path).is_err() {
+        let b = br#"{"error":"tempdir failed"}"#;
+        return write_http_resp(stream, 500, "application/json", &[], b).await;
+    }
+    struct TmpGuard(std::path::PathBuf);
+    impl Drop for TmpGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let tmp = TmpGuard(tmp_path);
+    for f in files {
+        let (Some(rel), Some(content)) = (
+            f.get("path").and_then(Value::as_str),
+            f.get("content").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        if rel.is_empty() || rel.starts_with('/') || rel.contains("..") {
+            let b = br#"{"error":"invalid relative path"}"#;
+            return write_http_resp(stream, 400, "application/json", &[], b).await;
+        }
+        let dst = tmp.0.join(rel);
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(dst, content);
+    }
+    let parts: Vec<&str> = cmd_str.split_whitespace().collect();
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::process::Command::new(parts[0])
+            .args(&parts[1..])
+            .current_dir(&tmp.0)
+            .output(),
+    )
+    .await;
+    let payload = match res {
+        Ok(Ok(out)) => {
+            let err_s = String::from_utf8_lossy(&out.stderr);
+            let tail: String = err_s.chars().rev().take(512).collect::<String>().chars().rev().collect();
+            json!({
+                "ok": out.status.success(),
+                "exit_code": out.status.code().unwrap_or(-1),
+                "stderr_tail": tail,
+            })
+        }
+        _ => json!({ "ok": false, "exit_code": -1, "stderr_tail": "timeout or spawn failed" }),
+    };
+    let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+    write_http_resp(stream, 200, "application/json", &[], &bytes).await
+}
+
 /// Shared volatile-RAM state for one `agd shim` process.
 pub struct ShimState {
     upstream: UpstreamConfig,
@@ -197,7 +452,9 @@ pub struct ShimState {
     enable_gbnf_patch: bool,
     enable_compact_out: bool,
     disable_compact_out: bool,
+    enable_local_oracle: bool,
     session_key: Zeroizing<String>,
+    rev_dag: Mutex<FileRevisionDag>,
     metrics: Mutex<ShimMetrics>,
 }
 
@@ -339,7 +596,9 @@ impl ShimState {
             enable_gbnf_patch: args.enable_gbnf_patch,
             enable_compact_out: args.enable_compact_out,
             disable_compact_out: args.disable_compact_out,
+            enable_local_oracle: args.enable_local_oracle,
             session_key: generate_session_key(),
+            rev_dag: Mutex::new(FileRevisionDag::new()),
             metrics: Mutex::new(ShimMetrics::default()),
         })
     }
@@ -1169,6 +1428,9 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ShimState>) -> std
     if req.method == "GET" && req.path == "/shim/stats" {
         return handle_stats(&mut stream, &state).await;
     }
+    if req.method == "POST" && req.path == "/shim/verify-patch" {
+        return handle_verify_patch(&mut stream, &state, &req.body).await;
+    }
 
     let is_proxy_post = req.method == "POST"
         && matches!(
@@ -1194,7 +1456,19 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ShimState>) -> std
     }
 
     let raw_len = req.body.len() as u64;
-    let parsed_opt = serde_json::from_slice::<Value>(&req.body).ok();
+    let mut parsed_opt = serde_json::from_slice::<Value>(&req.body).ok();
+    let mut outbound_body = req.body.clone();
+    if !state.disable_delta
+        && req.path == "/v1/chat/completions"
+        && let Some(ref mut v) = parsed_opt
+    {
+        let mut dag = state.rev_dag.lock().unwrap_or_else(|e| e.into_inner());
+        if compress_reread_tool_messages(v, &mut dag) > 0
+            && let Ok(encoded) = serde_json::to_vec(v)
+        {
+            outbound_body = encoded;
+        }
+    }
     let is_stream = parsed_opt
         .as_ref()
         .and_then(|v| v.get("stream").and_then(Value::as_bool))
@@ -1215,9 +1489,15 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ShimState>) -> std
 
     // Real-time streaming SSE pass-through (never buffers the entire stream).
     if is_stream {
-        let (code, rh) =
-            stream_upstream_to_client(&mut stream, &state, "POST", &req.path, &base_hdrs, &req.body)
-                .await?;
+        let (code, rh) = stream_upstream_to_client(
+            &mut stream,
+            &state,
+            "POST",
+            &req.path,
+            &base_hdrs,
+            &outbound_body,
+        )
+        .await?;
         if (200..300).contains(&code) {
             let mut m = state.metrics.lock().unwrap_or_else(|e| e.into_inner());
             m.requests = m.requests.saturating_add(1);
@@ -1511,6 +1791,7 @@ mod tests {
             enable_gbnf_patch: false,
             enable_compact_out: false,
             disable_compact_out: false,
+            enable_local_oracle: false,
             print_env: None,
         })
         .await
@@ -1597,6 +1878,7 @@ mod tests {
             enable_gbnf_patch: false,
             enable_compact_out: false,
             disable_compact_out: false,
+            enable_local_oracle: false,
             print_env: None,
         })
         .await
@@ -1652,5 +1934,125 @@ mod tests {
 
         shim.shutdown().await;
         gw.shutdown().await;
+    }
+
+    #[test]
+    fn revision_dag_emits_compact_delta_on_edited_reread_and_skips_unrelated() {
+        let mut v1 = String::new();
+        for i in 0..80 {
+            v1.push_str(&format!("def fn_{i}(): return {i}\n"));
+        }
+        let v2 = v1.replace("def fn_40(): return 40", "def fn_40(): return 999");
+        let mut req = json!({
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"big.py\"}" } }] },
+                { "role": "tool", "tool_call_id": "r1", "content": v1 },
+                { "role": "assistant", "tool_calls": [{ "id": "r2", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"big.py\"}" } }] },
+                { "role": "tool", "tool_call_id": "r2", "content": v2 }
+            ]
+        });
+        let mut dag = FileRevisionDag::new();
+        let replaced = compress_reread_tool_messages(&mut req, &mut dag);
+        assert_eq!(replaced, 1);
+        let msg2 = req["messages"][3]["content"].as_str().unwrap();
+        assert!(msg2.starts_with("[delta vs prior read: +1/-1 lines"), "{msg2}");
+        assert!(msg2.contains("-def fn_40(): return 40"));
+        assert!(msg2.contains("+def fn_40(): return 999"));
+        assert!(msg2.len() < v2.len() / 2);
+    }
+
+    #[test]
+    fn revision_dag_never_corrupts_first_read_on_subsequent_turn_requests() {
+        let mut v1 = String::new();
+        for i in 0..80 {
+            v1.push_str(&format!("def fn_{i}(): return {i}\n"));
+        }
+        let v2 = v1.replace("def fn_40(): return 40", "def fn_40(): return 999");
+        let v3 = v2.replace("def fn_60(): return 60", "def fn_60(): return 777");
+        let mut dag = FileRevisionDag::new();
+
+        // Turn 2: [v1, v2]
+        let mut req2 = json!({
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"big.py\"}" } }] },
+                { "role": "tool", "tool_call_id": "r1", "content": v1 },
+                { "role": "assistant", "tool_calls": [{ "id": "r2", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"big.py\"}" } }] },
+                { "role": "tool", "tool_call_id": "r2", "content": v2 }
+            ]
+        });
+        assert_eq!(compress_reread_tool_messages(&mut req2, &mut dag), 1);
+        assert_eq!(req2["messages"][1]["content"].as_str().unwrap(), v1);
+        let d2 = req2["messages"][3]["content"].as_str().unwrap();
+        assert!(d2.starts_with("[delta vs prior read: +1/-1 lines"), "{d2}");
+        assert!(d2.contains("-def fn_40(): return 40"));
+        assert!(d2.contains("+def fn_40(): return 999"));
+
+        // Turn 3: [v1, v2, v3] reusing the same persistent FileRevisionDag
+        let mut req3 = json!({
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"big.py\"}" } }] },
+                { "role": "tool", "tool_call_id": "r1", "content": v1 },
+                { "role": "assistant", "tool_calls": [{ "id": "r2", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"big.py\"}" } }] },
+                { "role": "tool", "tool_call_id": "r2", "content": v2 },
+                { "role": "assistant", "tool_calls": [{ "id": "r3", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"big.py\"}" } }] },
+                { "role": "tool", "tool_call_id": "r3", "content": v3 }
+            ]
+        });
+        assert_eq!(compress_reread_tool_messages(&mut req3, &mut dag), 2);
+        assert_eq!(req3["messages"][1]["content"].as_str().unwrap(), v1);
+        let d2b = req3["messages"][3]["content"].as_str().unwrap();
+        let d3 = req3["messages"][5]["content"].as_str().unwrap();
+        assert!(d2b.starts_with("[delta vs prior read: +1/-1 lines"), "{d2b}");
+        assert!(d2b.contains("-def fn_40(): return 40"));
+        assert!(d2b.contains("+def fn_40(): return 999"));
+        assert!(d3.starts_with("[delta vs prior read: +1/-1 lines"), "{d3}");
+        assert!(d3.contains("-def fn_60(): return 60"));
+        assert!(d3.contains("+def fn_60(): return 777"));
+    }
+
+    #[tokio::test]
+    async fn local_oracle_verifies_green_and_rejects_broken_patch() {
+        let shim = spawn_shim(ShimArgs {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upstream: "http://127.0.0.1:1".to_string(),
+            api_key: None,
+            api_key_env: "UNUSED_KEY".to_string(),
+            tenant: None,
+            disable_delta: true,
+            disable_zk_cache: true,
+            enable_gbnf_patch: false,
+            enable_compact_out: false,
+            disable_compact_out: false,
+            enable_local_oracle: true,
+            print_env: None,
+        })
+        .await
+        .unwrap();
+
+        let ok_body = serde_json::to_vec(&json!({
+            "check_cmd": "python3 -m unittest -q",
+            "files": [
+                { "path": "m.py", "content": "def add(a, b): return a + b\n" },
+                { "path": "test_m.py", "content": "import unittest\nfrom m import add\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(add(2, 3), 5)\n" }
+            ]
+        })).unwrap();
+        let (st_ok, body_ok) = post_plain(shim.local_addr, "/shim/verify-patch", &ok_body).await;
+        assert_eq!(st_ok, 200);
+        let j_ok: Value = serde_json::from_slice(&body_ok).unwrap();
+        assert_eq!(j_ok["ok"], true, "{j_ok}");
+
+        let bad_body = serde_json::to_vec(&json!({
+            "check_cmd": "python3 -m unittest -q",
+            "files": [
+                { "path": "m.py", "content": "def add(a, b): return a - b\n" },
+                { "path": "test_m.py", "content": "import unittest\nfrom m import add\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(add(2, 3), 5)\n" }
+            ]
+        })).unwrap();
+        let (st_bad, body_bad) = post_plain(shim.local_addr, "/shim/verify-patch", &bad_body).await;
+        assert_eq!(st_bad, 200);
+        let j_bad: Value = serde_json::from_slice(&body_bad).unwrap();
+        assert_eq!(j_bad["ok"], false, "{j_bad}");
+
+        shim.shutdown().await;
     }
 }

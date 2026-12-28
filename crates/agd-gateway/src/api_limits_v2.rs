@@ -1596,6 +1596,535 @@ fn extract_edit_fields(
     ))
 }
 
+#[derive(Clone, Debug, Default)]
+struct SchemaDelta {
+    mod_stem: String,
+    def_path: String,
+    const_to_field: Vec<(String, String)>,
+    factory_to_ctor: Option<(String, String)>,
+    helper_renames: Vec<(String, String)>,
+    deleted_extras: Vec<String>,
+}
+
+fn is_all_caps_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().any(|b| b.is_ascii_uppercase())
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn parse_py_def_sig(line: &str) -> Option<(String, usize)> {
+    let t = line.trim_start();
+    let rest = t.strip_prefix("def ")?;
+    let (name, after) = rest.split_once('(')?;
+    let name = name.trim();
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let (params, _) = after.split_once(')')?;
+    let p_cnt = if params.trim().is_empty() {
+        0
+    } else {
+        params.split(',').count()
+    };
+    Some((name.to_string(), p_cnt))
+}
+
+fn extract_dataclass_class_and_fields(text: &str) -> Option<(String, Vec<String>)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if t.starts_with("@dataclass") {
+            let mut j = i + 1;
+            while j < lines.len() && lines[j].trim().is_empty() {
+                j += 1;
+            }
+            if j < lines.len()
+                && let Some(after_cls) = lines[j].trim().strip_prefix("class ")
+            {
+                let header = after_cls.trim();
+                let (cls_name, rest) = match header.split_once(':') {
+                    Some((lhs, rhs)) => (lhs.split('(').next().unwrap_or(lhs).trim(), rhs.trim()),
+                    None => continue,
+                };
+                if cls_name.is_empty() {
+                    i = j + 1;
+                    continue;
+                }
+                let mut fields = Vec::new();
+                if !rest.is_empty() {
+                    for part in rest.split(';') {
+                        if let Some((fname, _)) = part.split_once(':') {
+                            let fn_t = fname.trim();
+                            if !fn_t.is_empty()
+                                && fn_t
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            {
+                                fields.push(fn_t.to_string());
+                            }
+                        }
+                    }
+                }
+                let cls_indent = lines[j].len() - lines[j].trim_start().len();
+                let mut k = j + 1;
+                while k < lines.len() {
+                    let lk = lines[k];
+                    let tk = lk.trim();
+                    if tk.is_empty() || tk.starts_with('#') {
+                        k += 1;
+                        continue;
+                    }
+                    let ind = lk.len() - lk.trim_start().len();
+                    if ind <= cls_indent || tk.starts_with("def ") || tk.starts_with('@') {
+                        break;
+                    }
+                    if let Some((fname, _)) = tk.split_once(':') {
+                        let fn_t = fname.trim();
+                        if !fn_t.is_empty()
+                            && fn_t
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        {
+                            fields.push(fn_t.to_string());
+                        }
+                    }
+                    k += 1;
+                }
+                if fields.len() >= 2 {
+                    return Some((cls_name.to_string(), fields));
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_schema_deltas(
+    req_json: &Value,
+    dialect: UsageDialect,
+    batch_edits: &[(String, String, String)],
+    batch_writes: &[(String, String)],
+) -> Vec<SchemaDelta> {
+    let mut combined: Vec<(String, String, String)> = batch_edits.to_vec();
+    if !batch_writes.is_empty() {
+        let edited_norm: std::collections::HashSet<String> = batch_edits
+            .iter()
+            .map(|(p, _, _)| p.strip_prefix("./").unwrap_or(p).to_string())
+            .collect();
+        let history = collect_named_files_in_history(req_json, dialect);
+        for (w_path, new_s) in batch_writes {
+            if !w_path.ends_with(".py") {
+                continue;
+            }
+            let w_norm = w_path.strip_prefix("./").unwrap_or(w_path);
+            if edited_norm.contains(w_norm) {
+                continue;
+            }
+            if let Some((_, old_s)) = history
+                .iter()
+                .find(|(hp, _)| hp.strip_prefix("./").unwrap_or(hp) == w_norm)
+            {
+                combined.push((w_path.clone(), old_s.clone(), new_s.clone()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (path, old_s, new_s) in &combined {
+        if !path.ends_with(".py") {
+            continue;
+        }
+        let Some((cls_name, fields)) = extract_dataclass_class_and_fields(new_s) else {
+            continue;
+        };
+        let p_norm = path.strip_prefix("./").unwrap_or(path);
+        let mod_stem = p_norm
+            .rsplit('/')
+            .next()
+            .unwrap_or(p_norm)
+            .strip_suffix(".py")
+            .unwrap_or("")
+            .to_string();
+        if mod_stem.is_empty() {
+            continue;
+        }
+
+        let mut del_consts: Vec<String> = Vec::new();
+        let mut seq_consts: Vec<(usize, String)> = Vec::new();
+        let mut deleted_extras: Vec<String> = Vec::new();
+        for line in old_s.lines() {
+            let t = line.trim();
+            if let Some((lhs, rhs)) = t.split_once("= range(") {
+                let names: Vec<&str> = lhs.split(',').map(str::trim).collect();
+                let n_str = rhs.trim_end_matches(')').trim();
+                if let Ok(n) = n_str.parse::<usize>()
+                    && n == names.len()
+                    && names.iter().all(|s| is_all_caps_ident(s))
+                    && !new_s.contains(t)
+                {
+                    del_consts = names.into_iter().map(str::to_string).collect();
+                }
+            } else if let Some((lhs, rhs)) = t.split_once('=') {
+                let name = lhs.trim();
+                let val_t = rhs.trim();
+                if is_all_caps_ident(name) && !val_t.starts_with('=') {
+                    let still_defined = new_s.lines().any(|nl| {
+                        nl.trim()
+                            .split_once('=')
+                            .is_some_and(|(a, _)| a.trim() == name)
+                    });
+                    if !still_defined {
+                        if let Ok(idx) = val_t.parse::<usize>() {
+                            seq_consts.push((idx, name.to_string()));
+                        } else if !deleted_extras.contains(&name.to_string()) {
+                            deleted_extras.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if del_consts.is_empty() && seq_consts.len() >= 2 {
+            seq_consts.sort_by_key(|(idx, _)| *idx);
+            if seq_consts.iter().enumerate().all(|(i, (idx, _))| i == *idx) {
+                del_consts = seq_consts.into_iter().map(|(_, n)| n).collect();
+            }
+        }
+        let const_to_field: Vec<(String, String)> = if del_consts.len() == fields.len() {
+            del_consts.into_iter().zip(fields).collect()
+        } else {
+            Vec::new()
+        };
+
+        let old_defs: Vec<(String, usize)> = old_s.lines().filter_map(parse_py_def_sig).collect();
+        let new_defs: Vec<(String, usize)> = new_s.lines().filter_map(parse_py_def_sig).collect();
+        let mut factory_to_ctor: Option<(String, String)> = None;
+        let mut helper_renames: Vec<(String, String)> = Vec::new();
+        for (on, op) in &old_defs {
+            if new_defs.iter().any(|(nn, _)| nn == on) {
+                continue;
+            }
+            if on.starts_with("make_") && factory_to_ctor.is_none() {
+                factory_to_ctor = Some((on.clone(), cls_name.clone()));
+                continue;
+            }
+            let pref = on.split_once('_').map(|(p, _)| p).unwrap_or("");
+            if !pref.is_empty() {
+                let cands: Vec<&str> = new_defs
+                    .iter()
+                    .filter(|(nn, np)| {
+                        *np == *op
+                            && !old_defs.iter().any(|(oo, _)| oo == nn)
+                            && nn.split_once('_').map(|(p, _)| p) == Some(pref)
+                    })
+                    .map(|(nn, _)| nn.as_str())
+                    .collect();
+                if cands.len() == 1 {
+                    helper_renames.push((on.clone(), cands[0].to_string()));
+                } else if cands.len() > 1 {
+                    let old_suf = on.split_once('_').map(|(_, s)| s).unwrap_or("");
+                    let matched: Vec<&str> = cands
+                        .into_iter()
+                        .filter(|nn| {
+                            let ns = nn.split_once('_').map(|(_, s)| s).unwrap_or("");
+                            !old_suf.is_empty() && (ns.starts_with(old_suf) || old_suf.starts_with(ns))
+                        })
+                        .collect();
+                    if matched.len() == 1 {
+                        helper_renames.push((on.clone(), matched[0].to_string()));
+                    }
+                }
+            }
+        }
+        if const_to_field.is_empty()
+            && factory_to_ctor.is_none()
+            && helper_renames.is_empty()
+            && deleted_extras.is_empty()
+        {
+            continue;
+        }
+        out.push(SchemaDelta {
+            mod_stem,
+            def_path: p_norm.to_string(),
+            const_to_field,
+            factory_to_ctor,
+            helper_renames,
+            deleted_extras,
+        });
+    }
+    out
+}
+
+fn balanced_delims(s: &str) -> bool {
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut quote: Option<char> = None;
+    let mut esc = false;
+    for ch in s.chars() {
+        if let Some(q) = quote {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '#' => break,
+            '\'' | '"' => quote = Some(ch),
+            '(' => paren += 1,
+            ')' => {
+                paren -= 1;
+                if paren < 0 {
+                    return false;
+                }
+            }
+            '[' => bracket += 1,
+            ']' => {
+                bracket -= 1;
+                if bracket < 0 {
+                    return false;
+                }
+            }
+            '{' => brace += 1,
+            '}' => {
+                brace -= 1;
+                if brace < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    quote.is_none() && paren == 0 && bracket == 0 && brace == 0
+}
+
+fn replace_ident_calls(line: &str, old_fn: &str, new_fn: &str) -> String {
+    let needle = format!("{old_fn}(");
+    if !line.contains(&needle) {
+        return line.to_string();
+    }
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len() + 8);
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            out.push(b as char);
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            out.push_str(&line[i..]);
+            break;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if line[i..].starts_with(&needle) {
+            let prev_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'.');
+            if prev_ok {
+                out.push_str(new_fn);
+                out.push('(');
+                i += needle.len();
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn find_schema_delta_sibling_edits(
+    req_json: &Value,
+    dialect: UsageDialect,
+    skip_paths: &std::collections::HashSet<String>,
+    deltas: &[SchemaDelta],
+    budget: usize,
+) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    if budget == 0 || deltas.is_empty() {
+        return out;
+    }
+    let skip_tests = is_skip_tests_prompt(req_json, dialect);
+    for (path, file_text) in collect_named_files_in_history(req_json, dialect) {
+        if !path.ends_with(".py") {
+            continue;
+        }
+        let p_norm = path.strip_prefix("./").unwrap_or(&path);
+        if skip_paths.contains(p_norm) || skip_paths.contains(&path) {
+            continue;
+        }
+        if skip_tests && is_test_path(p_norm) {
+            continue;
+        }
+        let orig_lines: Vec<&str> = file_text.lines().collect();
+        let mut new_lines: Vec<String> = orig_lines.iter().map(|s| (*s).to_string()).collect();
+        let mut file_changed = false;
+
+        for delta in deltas {
+            if p_norm == delta.def_path {
+                continue;
+            }
+            let imp_prefix = format!("from {} import ", delta.mod_stem);
+            if !file_text.contains(&imp_prefix) {
+                continue;
+            }
+            let factory_aliased = orig_lines.iter().any(|l| {
+                delta.factory_to_ctor.as_ref().is_some_and(|(f, _)| {
+                    l.trim_start().starts_with(&imp_prefix) && l.contains(&format!("{f} as "))
+                })
+            });
+
+            let mut needs_ctor_import = false;
+            for nl in &mut new_lines {
+                if nl.trim_start().starts_with("from ") || nl.trim_start().starts_with("import ") {
+                    continue;
+                }
+                let before = nl.clone();
+                for (c, field) in &delta.const_to_field {
+                    let needle = format!("[{c}]");
+                    if nl.contains(&needle) {
+                        *nl = nl.replace(&needle, &format!(".{field}"));
+                    }
+                }
+                for (old_h, new_h) in &delta.helper_renames {
+                    *nl = replace_ident_calls(nl, old_h, new_h);
+                }
+                if !factory_aliased
+                    && let Some((f, ctor)) = &delta.factory_to_ctor
+                {
+                    let updated = replace_ident_calls(nl, f, ctor);
+                    if updated != *nl {
+                        needs_ctor_import = true;
+                        *nl = updated;
+                    }
+                }
+                if *nl != before {
+                    file_changed = true;
+                }
+            }
+
+            for nl in &mut new_lines {
+                let trimmed = nl.trim_start();
+                let indent = &nl[..nl.len() - trimmed.len()];
+                let Some(imported) = trimmed.strip_prefix(&imp_prefix) else {
+                    continue;
+                };
+                if imported.contains('(') || imported.contains(')') {
+                    continue;
+                }
+                let mut kept: Vec<String> = Vec::new();
+                for raw_item in imported.split(',') {
+                    let item = raw_item.trim();
+                    if item.is_empty() {
+                        continue;
+                    }
+                    let (base, alias) = match item.split_once(" as ") {
+                        Some((b, a)) => (b.trim(), Some(a.trim())),
+                        None => (item, None),
+                    };
+                    if delta.const_to_field.iter().any(|(c, _)| c == base)
+                        || delta.deleted_extras.iter().any(|e| e == base)
+                    {
+                        continue;
+                    }
+                    let mapped = if let Some((f, ctor)) = &delta.factory_to_ctor
+                        && base == f
+                    {
+                        ctor.as_str()
+                    } else if let Some((_, nh)) = delta.helper_renames.iter().find(|(oh, _)| oh == base) {
+                        nh.as_str()
+                    } else {
+                        base
+                    };
+                    let formatted = match alias {
+                        Some(a) => format!("{mapped} as {a}"),
+                        None => mapped.to_string(),
+                    };
+                    if !kept.contains(&formatted) {
+                        kept.push(formatted);
+                    }
+                }
+                if needs_ctor_import
+                    && let Some((_, ctor)) = &delta.factory_to_ctor
+                    && !kept.iter().any(|k| k == ctor)
+                {
+                    kept.push(ctor.clone());
+                }
+                let rebuilt = if kept.is_empty() {
+                    String::new()
+                } else {
+                    format!("{indent}{imp_prefix}{}", kept.join(", "))
+                };
+                if rebuilt != *nl {
+                    *nl = rebuilt;
+                    file_changed = true;
+                }
+            }
+        }
+        if !file_changed {
+            continue;
+        }
+        let mut first_chg: Option<usize> = None;
+        let mut last_chg = 0usize;
+        let mut bad_line = false;
+        for (i, (ol, nl)) in orig_lines.iter().zip(new_lines.iter()).enumerate() {
+            if *ol != nl.as_str() {
+                if !balanced_delims(nl) {
+                    bad_line = true;
+                    break;
+                }
+                if first_chg.is_none() {
+                    first_chg = Some(i);
+                }
+                last_chg = i;
+            }
+        }
+        if bad_line {
+            continue;
+        }
+        let Some(fc) = first_chg else {
+            continue;
+        };
+        let old_hunk = orig_lines[fc..=last_chg].join("\n");
+        let new_hunk = new_lines[fc..=last_chg].join("\n");
+        if old_hunk.is_empty() || old_hunk == new_hunk || file_text.matches(&old_hunk).count() != 1 {
+            continue;
+        }
+        let patched = file_text.replacen(&old_hunk, &new_hunk, 1);
+        if !verify_patched_syntax(&path, &patched) {
+            continue;
+        }
+        out.push((path, old_hunk, new_hunk));
+        if out.len() >= budget {
+            return out;
+        }
+    }
+    out
+}
+
 fn collect_structural_sibling_edits(
     req_json: &Value,
     dialect: UsageDialect,
@@ -1607,6 +2136,17 @@ fn collect_structural_sibling_edits(
     let mut out = Vec::new();
     if budget == 0 {
         return out;
+    }
+    let schema_deltas = extract_schema_deltas(req_json, dialect, batch_edits, batch_writes);
+    for (path, old_l, new_l) in
+        find_schema_delta_sibling_edits(req_json, dialect, skip_paths, &schema_deltas, budget)
+    {
+        skip_paths.insert(path.strip_prefix("./").unwrap_or(&path).to_string());
+        out.push(("sd", path, old_l, new_l));
+        budget = budget.saturating_sub(1);
+        if budget == 0 {
+            return out;
+        }
     }
     let moves = collect_moved_symbols_from_batch(batch_edits, batch_writes);
     for (path, old_l, new_l) in
@@ -1661,6 +2201,55 @@ fn collect_structural_sibling_edits(
 /// Messages, OpenAI Responses) and appends syntax-verified sibling-file edit calls (up to
 /// `MAX_PROPAGATED_FILES`), skipping files already edited in the same turn and respecting
 /// "do not edit the tests".
+fn infer_edit_tool_template(
+    req_json: &Value,
+    dialect: UsageDialect,
+    orig_id: &str,
+) -> Option<(String, String, String, String, String)> {
+    let tools = req_json.get("tools").and_then(Value::as_array)?;
+    for t in tools {
+        let (name, props) = match dialect {
+            UsageDialect::OpenAi => (
+                t.pointer("/function/name").and_then(Value::as_str),
+                t.pointer("/function/parameters/properties")
+                    .and_then(Value::as_object),
+            ),
+            UsageDialect::Anthropic => (
+                t.get("name").and_then(Value::as_str),
+                t.pointer("/input_schema/properties")
+                    .and_then(Value::as_object),
+            ),
+            UsageDialect::OpenAiResponses => (
+                t.get("name").and_then(Value::as_str),
+                t.pointer("/parameters/properties")
+                    .and_then(Value::as_object),
+            ),
+        };
+        let (Some(name), Some(props)) = (name, props) else {
+            continue;
+        };
+        let pk = ["path", "file_path", "filename"]
+            .into_iter()
+            .find(|k| props.contains_key(*k));
+        let ok = ["old_string", "old_str", "old_text"]
+            .into_iter()
+            .find(|k| props.contains_key(*k));
+        let nk = ["new_string", "new_str", "new_text"]
+            .into_iter()
+            .find(|k| props.contains_key(*k));
+        if let (Some(pk), Some(ok), Some(nk)) = (pk, ok, nk) {
+            return Some((
+                name.to_string(),
+                orig_id.to_string(),
+                pk.to_string(),
+                ok.to_string(),
+                nk.to_string(),
+            ));
+        }
+    }
+    None
+}
+
 pub fn propagate_symbol_rename_edits(
     req_json: &Value,
     resp_json: &mut Value,
@@ -1679,6 +2268,7 @@ pub fn propagate_symbol_rename_edits(
                 Vec::new();
             let mut batch_edits: Vec<(String, String, String)> = Vec::new();
             let mut batch_writes: Vec<(String, String)> = Vec::new();
+            let mut first_write_id: Option<String> = None;
             let mut edit_template: Option<(String, String, String, String, String)> = None;
             for tc in tcs.iter() {
                 let raw_args = tc
@@ -1697,6 +2287,14 @@ pub fn propagate_symbol_rename_edits(
                 {
                     skip_paths.insert(p.strip_prefix("./").unwrap_or(p).to_string());
                     if let Some(content) = obj.get("content").and_then(Value::as_str) {
+                        if first_write_id.is_none() {
+                            first_write_id = Some(
+                                tc.get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("call_w")
+                                    .to_string(),
+                            );
+                        }
                         batch_writes.push((p.to_string(), content.to_string()));
                     }
                 }
@@ -1765,6 +2363,11 @@ pub fn propagate_symbol_rename_edits(
                     added += 1;
                 }
             }
+            let edit_template = edit_template.or_else(|| {
+                first_write_id
+                    .as_deref()
+                    .and_then(|id| infer_edit_tool_template(req_json, dialect, id))
+            });
             if let Some((tool_name, orig_id, pk, ok, nk)) = edit_template {
                 let budget = MAX_PROPAGATED_FILES.saturating_sub(added);
                 for (idx, (tag, path, old_l, new_l)) in collect_structural_sibling_edits(
@@ -1803,6 +2406,7 @@ pub fn propagate_symbol_rename_edits(
                 Vec::new();
             let mut batch_edits: Vec<(String, String, String)> = Vec::new();
             let mut batch_writes: Vec<(String, String)> = Vec::new();
+            let mut first_write_id: Option<String> = None;
             let mut edit_template: Option<(String, String, String, String, String)> = None;
             for b in blocks.iter() {
                 if b.get("type").and_then(Value::as_str) != Some("tool_use") {
@@ -1817,6 +2421,14 @@ pub fn propagate_symbol_rename_edits(
                 {
                     skip_paths.insert(p.strip_prefix("./").unwrap_or(p).to_string());
                     if let Some(content) = obj.get("content").and_then(Value::as_str) {
+                        if first_write_id.is_none() {
+                            first_write_id = Some(
+                                b.get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("toolu_w")
+                                    .to_string(),
+                            );
+                        }
                         batch_writes.push((p.to_string(), content.to_string()));
                     }
                 }
@@ -1875,6 +2487,11 @@ pub fn propagate_symbol_rename_edits(
                     added += 1;
                 }
             }
+            let edit_template = edit_template.or_else(|| {
+                first_write_id
+                    .as_deref()
+                    .and_then(|id| infer_edit_tool_template(req_json, dialect, id))
+            });
             if let Some((tool_name, orig_id, pk, ok, nk)) = edit_template {
                 let budget = MAX_PROPAGATED_FILES.saturating_sub(added);
                 for (i, (tag, path, old_l, new_l)) in collect_structural_sibling_edits(
@@ -1911,6 +2528,7 @@ pub fn propagate_symbol_rename_edits(
                 Vec::new();
             let mut batch_edits: Vec<(String, String, String)> = Vec::new();
             let mut batch_writes: Vec<(String, String)> = Vec::new();
+            let mut first_write_id: Option<String> = None;
             let mut edit_template: Option<(String, String, String, String, String)> = None;
             for it in items.iter() {
                 if it.get("type").and_then(Value::as_str) != Some("function_call") {
@@ -1929,6 +2547,14 @@ pub fn propagate_symbol_rename_edits(
                 {
                     skip_paths.insert(p.strip_prefix("./").unwrap_or(p).to_string());
                     if let Some(content) = obj.get("content").and_then(Value::as_str) {
+                        if first_write_id.is_none() {
+                            first_write_id = Some(
+                                it.get("call_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("call_w")
+                                    .to_string(),
+                            );
+                        }
                         batch_writes.push((p.to_string(), content.to_string()));
                     }
                 }
@@ -1987,6 +2613,11 @@ pub fn propagate_symbol_rename_edits(
                     added += 1;
                 }
             }
+            let edit_template = edit_template.or_else(|| {
+                first_write_id
+                    .as_deref()
+                    .and_then(|id| infer_edit_tool_template(req_json, dialect, id))
+            });
             if let Some((tool_name, orig_id, pk, ok, nk)) = edit_template {
                 let budget = MAX_PROPAGATED_FILES.saturating_sub(added);
                 for (i, (tag, path, old_l, new_l)) in collect_structural_sibling_edits(
@@ -2757,5 +3388,122 @@ mod tests {
         let chunk = out_rx.recv().await.unwrap();
         let text = String::from_utf8_lossy(&chunk);
         assert!(text.contains("let s = a - b;"), "expected re-hydrated line: {text}");
+    }
+
+    #[test]
+    fn schema_delta_propagates_dataclass_migration_across_consumers_and_protects_tests() {
+        let req = json!({
+            "tools": [
+                { "type": "function", "function": { "name": "read_file", "parameters": { "type": "object", "properties": { "path": { "type": "string" } } } } },
+                { "type": "function", "function": { "name": "edit_file", "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "old_string": { "type": "string" }, "new_string": { "type": "string" } } } } }
+            ],
+            "messages": [
+                { "role": "user", "content": "Migrate `records.py` to dataclass `Record`. Do not edit the test files." },
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        { "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"fixtures.py\"}" } },
+                        { "id": "r2", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"pricing.py\"}" } },
+                        { "id": "r3", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"test_pricing.py\"}" } }
+                    ]
+                },
+                { "role": "tool", "tool_call_id": "r1", "content": "from records import make_record as R\nDATA = [R('A', 'T', 1, 2, 'c')]\n" },
+                { "role": "tool", "tool_call_id": "r2", "content": "from records import QTY, PRICE, with_qty, FIELDS\ndef bump(r):\n    return with_qty(r, r[QTY] + 1)\n" },
+                { "role": "tool", "tool_call_id": "r3", "content": "from records import QTY\ndef test_q():\n    assert QTY == 2\n" }
+            ]
+        });
+        let old_rec = "SKU, TITLE, QTY, PRICE, CAT = range(5)\nFIELDS = (\"sku\", \"title\", \"qty\", \"price\", \"cat\")\ndef make_record(sku, title, qty, price, cat):\n    return (sku, title, qty, price, cat)\ndef with_qty(r, qty):\n    return r\n";
+        let new_rec = "from dataclasses import dataclass\n@dataclass(frozen=True, order=True)\nclass Record: sku: str; title: str; quantity: int; unit_price: int; category: str\ndef with_quantity(r, qty):\n    return r\n";
+        let mut resp = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "e1",
+                        "type": "function",
+                        "function": {
+                            "name": "edit_file",
+                            "arguments": serde_json::to_string(&json!({
+                                "path": "records.py",
+                                "old_string": old_rec,
+                                "new_string": new_rec
+                            })).unwrap()
+                        }
+                    }]
+                }
+            }]
+        });
+        let added = propagate_symbol_rename_edits(&req, &mut resp, UsageDialect::OpenAi);
+        assert_eq!(added, 2, "expected fixtures.py + pricing.py, got {resp}");
+        let tcs = resp.pointer("/choices/0/message/tool_calls").unwrap().as_array().unwrap();
+        let fix_args: Value = serde_json::from_str(tcs.iter().find(|c| c.pointer("/function/arguments").unwrap().as_str().unwrap().contains("fixtures.py")).unwrap().pointer("/function/arguments").unwrap().as_str().unwrap()).unwrap();
+        assert!(fix_args["new_string"].as_str().unwrap().contains("Record as R"), "{fix_args}");
+        let pr_args: Value = serde_json::from_str(tcs.iter().find(|c| c.pointer("/function/arguments").unwrap().as_str().unwrap().contains("pricing.py")).unwrap().pointer("/function/arguments").unwrap().as_str().unwrap()).unwrap();
+        let pr_new = pr_args["new_string"].as_str().unwrap();
+        assert!(pr_new.contains("from records import with_quantity"), "{pr_new}");
+        assert!(pr_new.contains("with_quantity(r, r.quantity + 1)"), "{pr_new}");
+        assert!(!resp.to_string().contains("test_pricing.py"));
+    }
+
+    #[test]
+    fn schema_delta_propagates_when_records_rewritten_via_write_file() {
+        let old_rec = "SKU, TITLE, QTY, PRICE, CAT = range(5)\nFIELDS = (\"sku\", \"title\", \"qty\", \"price\", \"cat\")\ndef make_record(sku, title, qty, price, cat):\n    return (sku, title, qty, price, cat)\ndef with_qty(r, qty):\n    return r\n";
+        let new_rec = "from dataclasses import dataclass\n@dataclass(frozen=True, order=True)\nclass Record: sku: str; title: str; quantity: int; unit_price: int; category: str\ndef with_quantity(r, qty):\n    return r\n";
+        let req = json!({
+            "tools": [
+                { "type": "function", "function": { "name": "read_file", "parameters": { "type": "object", "properties": { "path": { "type": "string" } } } } },
+                { "type": "function", "function": { "name": "write_file", "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "content": { "type": "string" } } } } },
+                { "type": "function", "function": { "name": "edit_file", "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "old_string": { "type": "string" }, "new_string": { "type": "string" } } } } }
+            ],
+            "messages": [
+                { "role": "user", "content": "Migrate `records.py` to dataclass `Record`. Do not edit the test files." },
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        { "id": "r0", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"records.py\"}" } },
+                        { "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"pricing.py\"}" } },
+                        { "id": "r2", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"test_pricing.py\"}" } }
+                    ]
+                },
+                { "role": "tool", "tool_call_id": "r0", "content": old_rec },
+                { "role": "tool", "tool_call_id": "r1", "content": "from records import QTY, PRICE, with_qty, FIELDS\ndef bump(r):\n    return with_qty(r, r[QTY] + 1)\n" },
+                { "role": "tool", "tool_call_id": "r2", "content": "from records import QTY\ndef test_q():\n    assert QTY == 2\n" }
+            ]
+        });
+        let mut resp = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "w1",
+                        "type": "function",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": serde_json::to_string(&json!({
+                                "path": "records.py",
+                                "content": new_rec
+                            })).unwrap()
+                        }
+                    }]
+                }
+            }]
+        });
+        let added = propagate_symbol_rename_edits(&req, &mut resp, UsageDialect::OpenAi);
+        assert_eq!(added, 1, "expected pricing.py propagation, got {resp}");
+        let tcs = resp.pointer("/choices/0/message/tool_calls").unwrap().as_array().unwrap();
+        let pr_args: Value = serde_json::from_str(
+            tcs.iter()
+                .find(|c| c.pointer("/function/arguments").unwrap().as_str().unwrap().contains("pricing.py"))
+                .unwrap()
+                .pointer("/function/arguments")
+                .unwrap()
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let pr_new = pr_args["new_string"].as_str().unwrap();
+        assert!(pr_new.contains("from records import with_quantity"), "{pr_new}");
+        assert!(pr_new.contains("with_quantity(r, r.quantity + 1)"), "{pr_new}");
+        assert!(!resp.to_string().contains("test_pricing.py"));
     }
 }
