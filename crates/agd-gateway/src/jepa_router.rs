@@ -7,7 +7,9 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
-use agd_runtime::jepa_planner::{CodeJepaWorldModel, CodeStateFeatures, RepairAction};
+use agd_runtime::jepa_planner::{
+    CodeJepaWorldModel, CodeStateFeatures, RepairAction, TrajectoryStep,
+};
 use serde_json::Value;
 
 /// 3-regime routing action produced strictly in volatile RAM.
@@ -849,6 +851,128 @@ fn is_high_risk_fast_tier_task(req_json: &Value) -> bool {
     })
 }
 
+/// Extract a multi-step `(CodeStateFeatures, RepairAction)` trajectory from OpenAI `messages`
+/// for observed Violation-of-Expectation (`delta_voe`) surprise scoring.
+pub fn extract_trajectory_steps(req_json: &Value) -> Vec<TrajectoryStep> {
+    let Some(msgs) = req_json.get("messages").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut steps: Vec<TrajectoryStep> = Vec::new();
+    let mut cur_action = RepairAction::ZeroTokenCompile;
+    let mut has_action = false;
+    let mut cur_fail = 0.0f32;
+    let mut cur_comp = 0.0f32;
+    let mut cur_sig: Option<String> = None;
+    let mut seen_sigs: Vec<String> = Vec::new();
+    let mut turn_idx = 0usize;
+
+    let flush = |steps: &mut Vec<TrajectoryStep>,
+                 seen_sigs: &mut Vec<String>,
+                 action: RepairAction,
+                 fail: f32,
+                 comp: f32,
+                 sig: Option<String>,
+                 t_idx: usize| {
+        let repeated = match &sig {
+            Some(s) if seen_sigs.contains(s) => 1.0,
+            _ => 0.0,
+        };
+        if let Some(s) = sig {
+            seen_sigs.push(s);
+        }
+        let diag_bucket = if comp > 0.0 {
+            1
+        } else if fail > 0.0 {
+            2
+        } else {
+            0
+        };
+        steps.push(TrajectoryStep {
+            state: CodeStateFeatures {
+                num_fns: 4.0,
+                num_sites: (t_idx as f32).min(16.0),
+                failing_tests: fail.min(8.0),
+                compile_errors: comp.min(8.0),
+                truncated: 0.0,
+                repeated_fp: repeated,
+                diag_bucket,
+            },
+            action,
+        });
+    };
+
+    for m in msgs {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "assistant" {
+            if has_action {
+                flush(
+                    &mut steps,
+                    &mut seen_sigs,
+                    cur_action,
+                    cur_fail,
+                    cur_comp,
+                    cur_sig.take(),
+                    turn_idx,
+                );
+                cur_fail = 0.0;
+                cur_comp = 0.0;
+            }
+            turn_idx += 1;
+            has_action = true;
+            cur_action = RepairAction::ZeroTokenCompile;
+            if let Some(tcs) = m.get("tool_calls").and_then(Value::as_array) {
+                for tc in tcs {
+                    let name = tc
+                        .pointer("/function/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if matches!(name, "write_file" | "write") {
+                        cur_action = RepairAction::FullRewrite;
+                    } else if matches!(
+                        name,
+                        "edit_file" | "replace" | "str_replace" | "patch" | "apply_patch"
+                    ) && cur_action != RepairAction::FullRewrite
+                    {
+                        cur_action = RepairAction::FindReplPatch;
+                    }
+                }
+            }
+        } else if role == "tool" && has_action {
+            let txt = m.get("content").and_then(Value::as_str).unwrap_or("");
+            for line in txt.lines() {
+                let t = line.trim();
+                if t.contains("error[E") || t.contains("SyntaxError") || t.contains("error TS") {
+                    cur_comp += 1.0;
+                    if cur_sig.is_none() {
+                        cur_sig = Some(t.chars().take(64).collect());
+                    }
+                } else if t.contains("FAILED ")
+                    || t.starts_with("FAIL:")
+                    || t.contains("AssertionError")
+                    || t.contains("panicked at")
+                {
+                    cur_fail += 1.0;
+                    if cur_sig.is_none() {
+                        cur_sig = Some(t.chars().take(64).collect());
+                    }
+                }
+            }
+        }
+    }
+    if has_action {
+        flush(
+            &mut steps,
+            &mut seen_sigs,
+            cur_action,
+            cur_fail,
+            cur_comp,
+            cur_sig.take(),
+            turn_idx,
+        );
+    }
+    steps
+}
+
 /// Evaluate routing with optional content-free online self-calibration (`OnlineRouterCalibrator`).
 /// Hard safety gates (`repeat_loop`, `turn_count >= 10`, `total_chars > 24_000`, `error_severity >= 1.0`,
 /// `deep_cue_score >= 0.5`, `belnap_both_count > 0`) are never relaxed.
@@ -887,9 +1011,24 @@ pub fn route_request_calibrated(
     let top_energy = ranked.first().map_or(0.0, |(_, e)| *e);
     let voe_score = world_model().voe_score(&state, RepairAction::FindReplPatch, &goal);
 
+    let trajectory = extract_trajectory_steps(req_json);
+    let voe_rep_opt = if trajectory.len() >= 2 {
+        Some(world_model().trajectory_voe_surprise(
+            &trajectory[..trajectory.len() - 1],
+            &trajectory[trajectory.len() - 1].state,
+            0.08,
+        ))
+    } else {
+        None
+    };
+    let voe_violation = voe_rep_opt.as_ref().is_some_and(|r| r.is_violation);
+    let effective_voe = voe_rep_opt.as_ref().map_or(voe_score, |r| {
+        r.delta_voe.max(0.0) + r.context_drift
+    });
+
     let disturbance_mode = if f.repeat_loop {
         DisturbanceMode::LoopOscillation
-    } else if f.belnap_both_count > 0 {
+    } else if f.belnap_both_count > 0 || voe_violation {
         DisturbanceMode::ContractFrustration
     } else if f.error_severity >= 1.0 {
         DisturbanceMode::SyntaxDrift
@@ -907,12 +1046,13 @@ pub fn route_request_calibrated(
             reasoning_band: ReasoningBand::Minimal,
             disturbance_mode: DisturbanceMode::Nominal,
             confidence: 0.96,
-            voe_score,
+            voe_score: effective_voe,
         };
     }
 
     // First-attempt greenfield or spec-guided implementations with visible tests speculate on Tier-1 fast tier.
     if !f.repeat_loop
+        && !voe_violation
         && (is_greenfield_impl_with_tests(req_json, &f)
             || is_spec_guided_first_draft(req_json, &f))
     {
@@ -922,12 +1062,13 @@ pub fn route_request_calibrated(
             reasoning_band: ReasoningBand::Low,
             disturbance_mode: DisturbanceMode::Nominal,
             confidence: 0.90,
-            voe_score,
+            voe_score: effective_voe,
         };
     }
 
     // Hard safety gates for frontier/standard tier.
     let must_escalate = f.repeat_loop
+        || voe_violation
         || f.turn_count >= 10
         || f.total_chars > 24_000
         || f.error_severity >= 1.0
@@ -941,8 +1082,8 @@ pub fn route_request_calibrated(
             regime: RoutingRegime::DirectStandard,
             reasoning_band: ReasoningBand::High,
             disturbance_mode,
-            confidence: (0.85 + (0.14 * (1.0 - (-voe_score).exp()))).clamp(0.0, 0.99),
-            voe_score,
+            confidence: (0.85 + (0.14 * (1.0 - (-effective_voe).exp()))).clamp(0.0, 0.99),
+            voe_score: effective_voe,
         };
     }
 
@@ -1657,6 +1798,48 @@ mod tests {
         });
         let dec_rs = route_request(&rs_req);
         assert!(!dec_rs.use_fast && dec_rs.regime == RoutingRegime::DirectStandard, "{dec_rs:?}");
+    }
+
+    #[test]
+    fn trajectory_voe_detects_unexpected_regression_and_escalates_before_repeat_loop() {
+        let req = json!({
+            "messages": [
+                { "role": "user", "content": "Fix the bug in app.py." },
+                { "role": "assistant", "tool_calls": [{ "id": "b1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"pytest -q\"}" } }] },
+                { "role": "tool", "tool_call_id": "b1", "content": "FAILED test_a.py::test_1" },
+                { "role": "assistant", "tool_calls": [{ "id": "e1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"app.py\",\"old_string\":\"a\",\"new_string\":\"b\"}" } }] },
+                { "role": "tool", "tool_call_id": "e1", "content": "ok" },
+                { "role": "assistant", "tool_calls": [{ "id": "b2", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"pytest -q\"}" } }] },
+                { "role": "tool", "tool_call_id": "b2", "content": "FAILED test_a.py::test_1\nFAILED test_a.py::test_2\nFAILED test_a.py::test_3\nSyntaxError: bad syntax" }
+            ]
+        });
+        let traj = extract_trajectory_steps(&req);
+        assert!(traj.len() >= 2);
+        let dec = route_request(&req);
+        assert!(!dec.use_fast && dec.regime == RoutingRegime::DirectStandard, "{dec:?}");
+        assert_eq!(dec.reasoning_band, ReasoningBand::High);
+    }
+
+    #[test]
+    fn trajectory_voe_keeps_monotone_converging_session_nominal() {
+        let req = json!({
+            "messages": [
+                { "role": "user", "content": "Fix the bug in app.py." },
+                { "role": "assistant", "tool_calls": [{ "id": "b1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"pytest -q\"}" } }] },
+                { "role": "tool", "tool_call_id": "b1", "content": "FAILED test_a.py::test_1\nFAILED test_a.py::test_2" },
+                { "role": "assistant", "tool_calls": [{ "id": "e1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"app.py\",\"old_string\":\"a\",\"new_string\":\"b\"}" } }] },
+                { "role": "tool", "tool_call_id": "e1", "content": "ok" },
+                { "role": "assistant", "tool_calls": [{ "id": "b2", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"pytest -q\"}" } }] },
+                { "role": "tool", "tool_call_id": "b2", "content": "[exit 0]\n2 passed" }
+            ]
+        });
+        let traj = extract_trajectory_steps(&req);
+        let rep = world_model().trajectory_voe_surprise(
+            &traj[..traj.len() - 1],
+            &traj[traj.len() - 1].state,
+            0.08,
+        );
+        assert!(!rep.is_violation, "converging session should not violate VoE: {rep:?}");
     }
 
     #[test]

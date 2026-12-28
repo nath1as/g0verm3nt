@@ -1009,6 +1009,175 @@ impl CodeJepaWorldModel {
         ranked
     }
 
+    /// Predicts the next latent state `z_{t+1}` from a multi-step sliding context window
+    /// (up to the last 4 observed `(state, action)` steps, recency-weighted).
+    pub fn predict_from_context(&self, history: &[TrajectoryStep]) -> Vec<f32> {
+        if history.is_empty() {
+            return vec![0.0; self.online_encoder.d_lat];
+        }
+        const WEIGHTS: [f32; 4] = [0.55, 0.25, 0.12, 0.08];
+        let win_len = history.len().min(4);
+        let slice = &history[history.len() - win_len..];
+        let mut z_ctx = vec![0.0f32; self.online_encoder.d_lat];
+        let mut w_sum = 0.0f32;
+        for (rev_idx, step) in slice.iter().rev().enumerate() {
+            let w = WEIGHTS[rev_idx];
+            let z = self.online_encoder.encode(&step.state.to_vec());
+            for (acc, &zv) in z_ctx.iter_mut().zip(&z) {
+                *acc += w * zv;
+            }
+            w_sum += w;
+        }
+        if w_sum > 0.0 {
+            let inv = 1.0 / w_sum;
+            for acc in &mut z_ctx {
+                *acc *= inv;
+            }
+        }
+        let mut pin = Vec::with_capacity(z_ctx.len() + 5);
+        pin.extend_from_slice(&z_ctx);
+        pin.extend_from_slice(&history[history.len() - 1].action.one_hot());
+        self.predictor.encode(&pin)
+    }
+
+    /// Computes observed multi-step Violation-of-Expectation (`delta_voe`) surprise against
+    /// a monotone-progress expectation baseline, plus code-physics permanence/oscillation drift.
+    pub fn trajectory_voe_surprise(
+        &self,
+        history: &[TrajectoryStep],
+        observed: &CodeStateFeatures,
+        violation_threshold: f32,
+    ) -> VoeSurpriseReport {
+        if history.is_empty() {
+            return VoeSurpriseReport {
+                raw_surprise: 0.0,
+                expected_baseline: 0.0,
+                delta_voe: 0.0,
+                context_drift: 0.0,
+                is_violation: false,
+            };
+        }
+        let pred = self.predict_from_context(history);
+        let d_lat = pred.len().max(1) as f32;
+        let mse = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b)
+                .map(|(p, t)| {
+                    let d = p - t;
+                    d * d
+                })
+                .sum::<f32>()
+                / d_lat
+        };
+        let z_obs = self.target_encoder.encode(&observed.to_vec());
+        let raw_surprise = mse(&pred, &z_obs);
+
+        let prev = &history[history.len() - 1].state;
+        let exp_fail = (prev.failing_tests - 1.0).max(0.0);
+        let exp_comp = (prev.compile_errors - 1.0).max(0.0);
+        let plausible_after = CodeStateFeatures {
+            num_fns: prev.num_fns,
+            num_sites: prev.num_sites,
+            failing_tests: exp_fail,
+            compile_errors: exp_comp,
+            truncated: 0.0,
+            repeated_fp: 0.0,
+            diag_bucket: if exp_fail == 0.0 && exp_comp == 0.0 {
+                0
+            } else {
+                prev.diag_bucket
+            },
+        };
+        let z_exp = self.target_encoder.encode(&plausible_after.to_vec());
+        let expected_baseline = mse(&pred, &z_exp);
+        let delta_voe = raw_surprise - expected_baseline;
+
+        let reg_jump = (observed.failing_tests - prev.failing_tests).max(0.0)
+            + (observed.compile_errors - prev.compile_errors).max(0.0);
+        let sym_drop = (prev.num_fns - observed.num_fns).max(0.0) * 0.25;
+        let osc_pen = if history.len() >= 2
+            && (observed.failing_tests > 0.0 || observed.compile_errors > 0.0)
+        {
+            let pp = &history[history.len() - 2].state;
+            if (observed.failing_tests - pp.failing_tests).abs() < 0.25
+                && (observed.compile_errors - pp.compile_errors).abs() < 0.25
+                && observed.diag_bucket == pp.diag_bucket
+                && (prev.failing_tests - pp.failing_tests).abs() > 0.1
+            {
+                0.40
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let context_drift = (reg_jump + observed.repeated_fp) * 0.20 + sym_drop + osc_pen;
+        let has_defect = observed.failing_tests > 0.0
+            || observed.compile_errors > 0.0
+            || observed.repeated_fp > 0.0
+            || sym_drop > 0.25;
+        let is_violation =
+            has_defect && (delta_voe > violation_threshold || context_drift > 0.35);
+
+        VoeSurpriseReport {
+            raw_surprise,
+            expected_baseline,
+            delta_voe,
+            context_drift,
+            is_violation,
+        }
+    }
+
+    /// Evaluates paired `(plausible_next, violated_next)` code-physics transitions using exact
+    /// pairwise accuracy and Mann-Whitney AUROC.
+    pub fn eval_paired_code_physics(&self, cases: &[PairedVoeCase]) -> PairedVoeEval {
+        if cases.is_empty() {
+            return PairedVoeEval {
+                pairs_tested: 0,
+                pairwise_accuracy: 0.0,
+                auroc: 0.0,
+                mean_plausible_voe: 0.0,
+                mean_violated_voe: 0.0,
+                margin: 0.0,
+            };
+        }
+        let mut p_scores = Vec::with_capacity(cases.len());
+        let mut v_scores = Vec::with_capacity(cases.len());
+        let mut pair_ok = 0usize;
+        for c in cases {
+            let pr = self.trajectory_voe_surprise(&c.history, &c.plausible_next, 0.08);
+            let vr = self.trajectory_voe_surprise(&c.history, &c.violated_next, 0.08);
+            let ps = pr.delta_voe.max(0.0) + pr.context_drift;
+            let vs = vr.delta_voe.max(0.0) + vr.context_drift;
+            if vs > ps {
+                pair_ok += 1;
+            }
+            p_scores.push(ps);
+            v_scores.push(vs);
+        }
+        let mut auc_wins = 0.0f64;
+        for &vs in &v_scores {
+            for &ps in &p_scores {
+                if vs > ps {
+                    auc_wins += 1.0;
+                } else if (vs - ps).abs() < 1e-12 {
+                    auc_wins += 0.5;
+                }
+            }
+        }
+        let n = cases.len() as f64;
+        let mean_p = p_scores.iter().sum::<f32>() / cases.len() as f32;
+        let mean_v = v_scores.iter().sum::<f32>() / cases.len() as f32;
+        PairedVoeEval {
+            pairs_tested: cases.len(),
+            pairwise_accuracy: pair_ok as f64 / n,
+            auroc: auc_wins / (n * n),
+            mean_plausible_voe: mean_p,
+            mean_violated_voe: mean_v,
+            margin: mean_v - mean_p,
+        }
+    }
+
     /// Validates internal layer dimensions before accepting a deserialized model.
     fn is_valid(&self) -> bool {
         self.online_encoder.is_valid()
@@ -1394,4 +1563,141 @@ mod tests {
             model.energy_relax_steps(&goal, &goal, RepairAction::ZeroTokenCompile, 12, 1e-3);
         assert!((1..=12).contains(&steps) && energy.is_finite());
     }
+
+    #[test]
+    fn pretrained_model_paired_code_physics_voe_achieves_high_auroc() {
+        let model = CodeJepaWorldModel::pretrained_default();
+        let cases = default_code_physics_pairs();
+        let ev = model.eval_paired_code_physics(&cases);
+        assert!(ev.pairwise_accuracy >= 0.85, "pairwise_accuracy low: {ev:?}");
+        assert!(ev.auroc >= 0.85, "auroc low: {ev:?}");
+        assert!(ev.margin > 0.0, "margin <= 0: {ev:?}");
+    }
+}
+
+/// One observed `(state, action)` step in a multi-step JEPA latent context window.
+#[derive(Clone, Debug)]
+pub struct TrajectoryStep {
+    pub state: CodeStateFeatures,
+    pub action: RepairAction,
+}
+
+/// Observed multi-step Violation-of-Expectation surprise report.
+#[derive(Clone, Copy, Debug)]
+pub struct VoeSurpriseReport {
+    pub raw_surprise: f32,
+    pub expected_baseline: f32,
+    pub delta_voe: f32,
+    pub context_drift: f32,
+    pub is_violation: bool,
+}
+
+/// Paired plausible vs. physically violated code transition case (arXiv:2502.11831 style).
+#[derive(Clone, Debug)]
+pub struct PairedVoeCase {
+    pub name: &'static str,
+    pub history: Vec<TrajectoryStep>,
+    pub plausible_next: CodeStateFeatures,
+    pub violated_next: CodeStateFeatures,
+}
+
+/// Evaluation metrics across paired code-physics VoE cases.
+#[derive(Clone, Copy, Debug)]
+pub struct PairedVoeEval {
+    pub pairs_tested: usize,
+    pub pairwise_accuracy: f64,
+    pub auroc: f64,
+    pub mean_plausible_voe: f32,
+    pub mean_violated_voe: f32,
+    pub margin: f32,
+}
+
+/// Canonical 8-pair code-physics benchmark testing symbol permanence, monotone convergence,
+/// compile solidity, non-oscillation, refactor stability, and green retention.
+pub fn default_code_physics_pairs() -> Vec<PairedVoeCase> {
+    let mk = |fns: f32, sites: f32, fail: f32, comp: f32, trunc: f32, rep: f32, db: usize| {
+        CodeStateFeatures {
+            num_fns: fns,
+            num_sites: sites,
+            failing_tests: fail,
+            compile_errors: comp,
+            truncated: trunc,
+            repeated_fp: rep,
+            diag_bucket: db,
+        }
+    };
+    vec![
+        PairedVoeCase {
+            name: "symbol_permanence",
+            history: vec![TrajectoryStep {
+                state: mk(6.0, 4.0, 1.0, 0.0, 0.0, 0.0, 2),
+                action: RepairAction::FindReplPatch,
+            }],
+            plausible_next: mk(6.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0),
+            violated_next: mk(3.0, 4.0, 2.0, 1.0, 0.0, 0.0, 2),
+        },
+        PairedVoeCase {
+            name: "monotone_test_convergence",
+            history: vec![
+                TrajectoryStep { state: mk(5.0, 3.0, 3.0, 0.0, 0.0, 0.0, 2), action: RepairAction::FindReplPatch },
+                TrajectoryStep { state: mk(5.0, 3.0, 2.0, 0.0, 0.0, 0.0, 2), action: RepairAction::FindReplPatch },
+            ],
+            plausible_next: mk(5.0, 3.0, 1.0, 0.0, 0.0, 0.0, 2),
+            violated_next: mk(5.0, 3.0, 5.0, 0.0, 0.0, 0.0, 2),
+        },
+        PairedVoeCase {
+            name: "compile_solidity",
+            history: vec![TrajectoryStep {
+                state: mk(4.0, 2.0, 0.0, 1.0, 0.0, 0.0, 1),
+                action: RepairAction::ZeroTokenCompile,
+            }],
+            plausible_next: mk(4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0),
+            violated_next: mk(4.0, 2.0, 0.0, 4.0, 0.0, 1.0, 1),
+        },
+        PairedVoeCase {
+            name: "non_oscillation",
+            history: vec![
+                TrajectoryStep { state: mk(5.0, 4.0, 2.0, 0.0, 0.0, 0.0, 2), action: RepairAction::FindReplPatch },
+                TrajectoryStep { state: mk(5.0, 4.0, 1.0, 0.0, 0.0, 0.0, 2), action: RepairAction::FindReplPatch },
+            ],
+            plausible_next: mk(5.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0),
+            violated_next: mk(5.0, 4.0, 2.0, 0.0, 0.0, 1.0, 2),
+        },
+        PairedVoeCase {
+            name: "refactor_stability",
+            history: vec![TrajectoryStep {
+                state: mk(8.0, 6.0, 1.0, 0.0, 0.0, 0.0, 2),
+                action: RepairAction::FindReplPatch,
+            }],
+            plausible_next: mk(8.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0),
+            violated_next: mk(5.0, 6.0, 3.0, 2.0, 0.0, 0.0, 1),
+        },
+        PairedVoeCase {
+            name: "diag_stability",
+            history: vec![TrajectoryStep {
+                state: mk(3.0, 2.0, 1.0, 0.0, 0.0, 0.0, 2),
+                action: RepairAction::GuardMutation,
+            }],
+            plausible_next: mk(3.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0),
+            violated_next: mk(3.0, 2.0, 2.0, 1.0, 1.0, 1.0, 3),
+        },
+        PairedVoeCase {
+            name: "green_retention",
+            history: vec![TrajectoryStep {
+                state: mk(4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0),
+                action: RepairAction::ZeroTokenCompile,
+            }],
+            plausible_next: mk(4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0),
+            violated_next: mk(4.0, 2.0, 2.0, 2.0, 0.0, 0.0, 1),
+        },
+        PairedVoeCase {
+            name: "multi_site_convergence",
+            history: vec![
+                TrajectoryStep { state: mk(7.0, 5.0, 4.0, 1.0, 0.0, 0.0, 1), action: RepairAction::FullRewrite },
+                TrajectoryStep { state: mk(7.0, 5.0, 2.0, 0.0, 0.0, 0.0, 2), action: RepairAction::FindReplPatch },
+            ],
+            plausible_next: mk(7.0, 5.0, 1.0, 0.0, 0.0, 0.0, 2),
+            violated_next: mk(7.0, 5.0, 4.0, 3.0, 0.0, 1.0, 1),
+        },
+    ]
 }
