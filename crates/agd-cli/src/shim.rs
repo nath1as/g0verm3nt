@@ -70,6 +70,9 @@ pub struct ShimArgs {
     /// Enable opt-in loopback `POST /shim/verify-patch` local test oracle (strict allowlist + tempdir).
     #[arg(long, default_value_t = false)]
     pub enable_local_oracle: bool,
+    /// Optional local workspace directory for strictly client-side `POST /shim/symbol-map`.
+    #[arg(long)]
+    pub workspace: Option<std::path::PathBuf>,
     /// Print ready-to-paste harness setup snippet (`claude`, `codex`, `cursor`, `cline`, `openai`) and exit.
     #[arg(long)]
     pub print_env: Option<String>,
@@ -216,6 +219,139 @@ impl FileRevisionDag {
     }
 }
 
+/// Volatile in-RAM LRU cache of locally oracle-verified patch templates (zero disk writes).
+#[derive(Default)]
+struct VerifiedRepairMemory {
+    entries: BTreeMap<[u8; 32], Value>,
+    order: VecDeque<[u8; 32]>,
+}
+
+const REPAIR_MEM_MAX: usize = 64;
+
+impl VerifiedRepairMemory {
+    fn key(error_sig: &str, ast_shape_digest: &str) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(error_sig.trim().as_bytes());
+        h.update(b"\0");
+        h.update(ast_shape_digest.trim().as_bytes());
+        *h.finalize().as_bytes()
+    }
+
+    fn insert(&mut self, error_sig: &str, ast_shape_digest: &str, patch: Value) {
+        let k = Self::key(error_sig, ast_shape_digest);
+        self.entries.insert(k, patch);
+        self.order.retain(|x| x != &k);
+        self.order.push_back(k);
+        while self.order.len() > REPAIR_MEM_MAX {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            }
+        }
+    }
+
+    fn get(&self, error_sig: &str, ast_shape_digest: &str) -> Option<Value> {
+        let k = Self::key(error_sig, ast_shape_digest);
+        self.entries.get(&k).cloned()
+    }
+}
+
+fn compact_multi_hunk_extent_delta(old_l: &[&str], new_l: &[&str], new_text_len: usize) -> Option<String> {
+    const EXTENT_LINES: usize = 16;
+    if old_l.len() != new_l.len() || old_l.len() < 60 {
+        return None;
+    }
+    let n_lines = old_l.len();
+    let n_ext = n_lines.div_ceil(EXTENT_LINES);
+    let mut changed_ext = vec![false; n_ext];
+    for e in 0..n_ext {
+        let s = e * EXTENT_LINES;
+        let end = (s + EXTENT_LINES).min(n_lines);
+        let mut oh = blake3::Hasher::new();
+        let mut nh = blake3::Hasher::new();
+        for l in &old_l[s..end] {
+            oh.update(l.as_bytes());
+            oh.update(b"\n");
+        }
+        for l in &new_l[s..end] {
+            nh.update(l.as_bytes());
+            nh.update(b"\n");
+        }
+        if oh.finalize().as_bytes() != nh.finalize().as_bytes() {
+            changed_ext[e] = true;
+        }
+    }
+
+    // Refine each changed extent to tight line ranges and merge adjacent ones.
+    let mut hunks: Vec<(usize, usize)> = Vec::new();
+    for (e, &chg) in changed_ext.iter().enumerate() {
+        if !chg {
+            continue;
+        }
+        let s = e * EXTENT_LINES;
+        let end = (s + EXTENT_LINES).min(n_lines);
+        let mut first = None;
+        let mut last = 0usize;
+        for i in s..end {
+            if old_l[i] != new_l[i] {
+                if first.is_none() {
+                    first = Some(i);
+                }
+                last = i + 1;
+            }
+        }
+        if let Some(f) = first {
+            if let Some(prev) = hunks.last_mut()
+                && f <= prev.1 + 4
+            {
+                prev.1 = prev.1.max(last);
+            } else {
+                hunks.push((f, last));
+            }
+        }
+    }
+    if hunks.len() < 2 || hunks.len() > 6 {
+        return None;
+    }
+    let total_chg: usize = hunks.iter().map(|(s, e)| e - s).sum();
+    if total_chg == 0 || total_chg * 100 > n_lines * 30 {
+        return None;
+    }
+    let mut out = format!(
+        "[delta vs prior read: {} hunks, +{total_chg}/-{total_chg} lines]\n",
+        hunks.len()
+    );
+    for (s, e) in hunks {
+        out.push_str(&format!("@@ L{} @@\n", s + 1));
+        let cs = s.saturating_sub(2);
+        for l in &new_l[cs..s] {
+            out.push(' ');
+            out.push_str(l);
+            out.push('\n');
+        }
+        for l in &old_l[s..e] {
+            out.push('-');
+            out.push_str(l);
+            out.push('\n');
+        }
+        for l in &new_l[s..e] {
+            out.push('+');
+            out.push_str(l);
+            out.push('\n');
+        }
+        let ce = (e + 2).min(n_lines);
+        for l in &new_l[e..ce] {
+            out.push(' ');
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    if out.len() * 100 < new_text_len * 55 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 fn compact_line_delta(old_text: &str, new_text: &str) -> Option<String> {
     let old_l: Vec<&str> = old_text.lines().collect();
     let new_l: Vec<&str> = new_text.lines().collect();
@@ -242,7 +378,7 @@ fn compact_line_delta(old_text: &str, new_text: &str) -> Option<String> {
     }
     let max_len = old_l.len().max(new_l.len()).max(1);
     if (removed + added) * 100 > max_len * 30 {
-        return None;
+        return compact_multi_hunk_extent_delta(&old_l, &new_l, new_text.len());
     }
     let mut out = format!("[delta vs prior read: +{added}/-{removed} lines at L{}]\n", pref + 1);
     let ctx_s = pref.saturating_sub(2);
@@ -354,6 +490,198 @@ fn is_allowed_oracle_cmd(cmd: &str) -> bool {
     )
 }
 
+fn extract_fail_count(output: &str) -> u32 {
+    let mut total = 0u32;
+    for tok_pair in output.split_whitespace().collect::<Vec<_>>().windows(2) {
+        if tok_pair[1].starts_with("failed")
+            && let Ok(n) = tok_pair[0].trim_matches(|c: char| !c.is_ascii_digit()).parse::<u32>()
+        {
+            total = total.max(n);
+        }
+    }
+    for key in ["failures=", "errors="] {
+        let mut rest = output;
+        while let Some(pos) = rest.find(key) {
+            let after = &rest[pos + key.len()..];
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u32>() {
+                total = total.saturating_add(n);
+            }
+            rest = &after[digits.len()..];
+        }
+    }
+    total
+}
+
+struct OracleTmpGuard(std::path::PathBuf);
+impl Drop for OracleTmpGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn run_oracle_tempdir(
+    cmd_str: &str,
+    files: &[Value],
+) -> std::result::Result<(bool, i32, u32, String, OracleTmpGuard), &'static str> {
+    let tmp_path = std::env::temp_dir().join(format!(
+        "agd_oracle_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&tmp_path).map_err(|_| "tempdir failed")?;
+    let tmp = OracleTmpGuard(tmp_path);
+    for f in files {
+        let (Some(rel), Some(content)) = (
+            f.get("path").and_then(Value::as_str),
+            f.get("content").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        if rel.is_empty() || rel.starts_with('/') || rel.contains("..") {
+            return Err("invalid relative path");
+        }
+        let dst = tmp.0.join(rel);
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(dst, content);
+    }
+    let parts: Vec<&str> = cmd_str.split_whitespace().collect();
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::process::Command::new(parts[0])
+            .args(&parts[1..])
+            .current_dir(&tmp.0)
+            .output(),
+    )
+    .await;
+    match res {
+        Ok(Ok(out)) => {
+            let stdout_s = String::from_utf8_lossy(&out.stdout);
+            let err_s = String::from_utf8_lossy(&out.stderr);
+            let combined = format!("{stdout_s}\n{err_s}");
+            let ok = out.status.success();
+            let fc = if ok { 0 } else { extract_fail_count(&combined).max(1) };
+            let tail: String = err_s
+                .chars()
+                .rev()
+                .take(512)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            Ok((ok, out.status.code().unwrap_or(-1), fc, tail, tmp))
+        }
+        _ => Ok((false, -1, 1, "timeout or spawn failed".to_string(), tmp)),
+    }
+}
+
+fn collect_local_source_files(root: &std::path::Path, out: &mut Vec<std::path::PathBuf>, max: usize) {
+    if out.len() >= max {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        if out.len() >= max {
+            break;
+        }
+        let p = ent.path();
+        let name = ent.file_name().to_string_lossy().to_string();
+        if matches!(
+            name.as_str(),
+            ".git" | "target" | "node_modules" | "__pycache__" | ".pytest_cache" | ".venv" | "venv"
+        ) {
+            continue;
+        }
+        if p.is_dir() {
+            collect_local_source_files(&p, out, max);
+        } else if p.is_file()
+            && matches!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("rs" | "py" | "ts" | "js" | "go")
+            )
+        {
+            out.push(p);
+        }
+    }
+}
+
+async fn handle_symbol_map(
+    stream: &mut TcpStream,
+    state: &ShimState,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        let b = br#"{"error":"invalid json"}"#;
+        return write_http_resp(stream, 400, "application/json", &[], b).await;
+    };
+    let ws = v
+        .get("workspace_dir")
+        .and_then(Value::as_str)
+        .map(std::path::PathBuf::from)
+        .or_else(|| state.workspace.clone());
+    let Some(ws_root) = ws.filter(|p| p.is_dir()) else {
+        let b = br#"{"error":"missing workspace (pass --workspace or workspace_dir)"}"#;
+        return write_http_resp(stream, 400, "application/json", &[], b).await;
+    };
+    let query = v.get("query").and_then(Value::as_str).unwrap_or("");
+    let top_k = v.get("top_k").and_then(Value::as_u64).unwrap_or(10).clamp(1, 30) as usize;
+    let mut paths = Vec::new();
+    collect_local_source_files(&ws_root, &mut paths, 300);
+    let retriever = aessence::tiny_models::TinySpanRetriever::pretrained_default();
+    let mut ranked: Vec<(f32, Value)> = Vec::new();
+    for p in paths {
+        let Ok(meta) = std::fs::metadata(&p) else {
+            continue;
+        };
+        if meta.len() > 256_000 {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let rel = p
+            .strip_prefix(&ws_root)
+            .unwrap_or(&p)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let model = aessence::code_scope_polyglot::extract_polyglot_model(&[(rel.as_str(), content.as_str())]);
+        let lines: Vec<&str> = content.lines().collect();
+        for f in model.functions {
+            let s_idx = f.start_line.saturating_sub(1).min(lines.len());
+            let e_idx = f.end_line.min(lines.len()).min(s_idx + 12);
+            let preview = if s_idx < e_idx {
+                lines[s_idx..e_idx].join("\n")
+            } else {
+                String::new()
+            };
+            let sc = retriever.score(query, &format!("{rel} {}", f.symbol), &preview);
+            ranked.push((
+                sc,
+                json!({
+                    "path": rel,
+                    "symbol": f.symbol,
+                    "start_line": f.start_line,
+                    "end_line": f.end_line,
+                    "score": (sc * 1000.0).round() / 1000.0,
+                }),
+            ));
+        }
+    }
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    ranked.truncate(top_k);
+    let items: Vec<Value> = ranked.into_iter().map(|(_, j)| j).collect();
+    let payload = json!({ "symbols": items });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+    write_http_resp(stream, 200, "application/json", &[], &bytes).await
+}
+
 async fn handle_verify_patch(
     stream: &mut TcpStream,
     state: &ShimState,
@@ -379,65 +707,231 @@ async fn handle_verify_patch(
         let b = br#"{"error":"missing files array"}"#;
         return write_http_resp(stream, 400, "application/json", &[], b).await;
     };
-    let tmp_path = std::env::temp_dir().join(format!(
-        "agd_oracle_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    if std::fs::create_dir_all(&tmp_path).is_err() {
-        let b = br#"{"error":"tempdir failed"}"#;
-        return write_http_resp(stream, 500, "application/json", &[], b).await;
-    }
-    struct TmpGuard(std::path::PathBuf);
-    impl Drop for TmpGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+    let baseline_fail_count = v
+        .get("baseline_fail_count")
+        .and_then(Value::as_u64)
+        .map(|n| n as u32);
+    let (ok, exit_code, fail_count, tail) = match run_oracle_tempdir(cmd_str, files).await {
+        Ok((ok, ec, fc, tail, _tmp)) => (ok, ec, fc, tail),
+        Err(msg) => {
+            let status = if msg == "tempdir failed" { 500 } else { 400 };
+            let b = serde_json::to_vec(&json!({ "error": msg })).unwrap_or_else(|_| b"{}".to_vec());
+            return write_http_resp(stream, status, "application/json", &[], &b).await;
         }
+    };
+    let improved = ok || baseline_fail_count.is_some_and(|b| fail_count < b);
+    if ok
+        && let Some(err_sig) = v.get("error_signature").and_then(Value::as_str)
+        && let Some(shape) = v.get("ast_shape_digest").and_then(Value::as_str)
+        && let Some(patch) = v.get("patch").cloned()
+    {
+        let mut mem = state.repair_mem.lock().unwrap_or_else(|e| e.into_inner());
+        mem.insert(err_sig, shape, patch);
     }
-    let tmp = TmpGuard(tmp_path);
-    for f in files {
-        let (Some(rel), Some(content)) = (
-            f.get("path").and_then(Value::as_str),
-            f.get("content").and_then(Value::as_str),
-        ) else {
-            continue;
-        };
-        if rel.is_empty() || rel.starts_with('/') || rel.contains("..") {
-            let b = br#"{"error":"invalid relative path"}"#;
-            return write_http_resp(stream, 400, "application/json", &[], b).await;
+    let payload = json!({
+        "ok": ok,
+        "passed": ok,
+        "exit_code": exit_code,
+        "fail_count": fail_count,
+        "improved": improved,
+        "stderr_tail": tail,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+    write_http_resp(stream, 200, "application/json", &[], &bytes).await
+}
+
+fn apply_patch_to_files(files: &[Value], patch: &Value) -> Vec<Value> {
+    let Some(path) = patch.get("path").and_then(Value::as_str) else {
+        return files.to_vec();
+    };
+    if let Some(content) = patch.get("content").and_then(Value::as_str) {
+        let mut out = files.to_vec();
+        if let Some(f) = out
+            .iter_mut()
+            .find(|f| f.get("path").and_then(Value::as_str) == Some(path))
+        {
+            f["content"] = Value::String(content.to_string());
+        } else {
+            out.push(json!({ "path": path, "content": content }));
         }
-        let dst = tmp.0.join(rel);
-        if let Some(parent) = dst.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(dst, content);
+        return out;
     }
-    let parts: Vec<&str> = cmd_str.split_whitespace().collect();
-    let res = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::process::Command::new(parts[0])
-            .args(&parts[1..])
-            .current_dir(&tmp.0)
-            .output(),
-    )
-    .await;
-    let payload = match res {
-        Ok(Ok(out)) => {
-            let err_s = String::from_utf8_lossy(&out.stderr);
-            let tail: String = err_s.chars().rev().take(512).collect::<String>().chars().rev().collect();
-            json!({
-                "ok": out.status.success(),
-                "exit_code": out.status.code().unwrap_or(-1),
-                "stderr_tail": tail,
+    if let (Some(old_s), Some(new_s)) = (
+        patch.get("old_string").and_then(Value::as_str),
+        patch.get("new_string").and_then(Value::as_str),
+    ) {
+        return files
+            .iter()
+            .map(|f| {
+                if f.get("path").and_then(Value::as_str) == Some(path)
+                    && let Some(c) = f.get("content").and_then(Value::as_str)
+                {
+                    json!({ "path": path, "content": c.replacen(old_s, new_s, 1) })
+                } else {
+                    f.clone()
+                }
             })
-        }
-        _ => json!({ "ok": false, "exit_code": -1, "stderr_tail": "timeout or spawn failed" }),
+            .collect();
+    }
+    files.to_vec()
+}
+
+async fn handle_lookup_repair(
+    stream: &mut TcpStream,
+    state: &ShimState,
+    body: &[u8],
+) -> std::io::Result<()> {
+    if !state.enable_local_oracle {
+        let b = br#"{"error":"local oracle disabled (pass --enable-local-oracle)"}"#;
+        return write_http_resp(stream, 403, "application/json", &[], b).await;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        let b = br#"{"error":"invalid json"}"#;
+        return write_http_resp(stream, 400, "application/json", &[], b).await;
+    };
+    let (Some(err_sig), Some(shape), Some(cmd_str), Some(files)) = (
+        v.get("error_signature").and_then(Value::as_str),
+        v.get("ast_shape_digest").and_then(Value::as_str),
+        v.get("check_cmd").and_then(Value::as_str),
+        v.get("files").and_then(Value::as_array),
+    ) else {
+        let b = br#"{"error":"missing required fields"}"#;
+        return write_http_resp(stream, 400, "application/json", &[], b).await;
+    };
+    if !is_allowed_oracle_cmd(cmd_str) {
+        let b = br#"{"error":"check_cmd not allowlisted"}"#;
+        return write_http_resp(stream, 400, "application/json", &[], b).await;
+    }
+    let patch_opt = {
+        let mem = state.repair_mem.lock().unwrap_or_else(|e| e.into_inner());
+        mem.get(err_sig, shape)
+    };
+    let Some(patch) = patch_opt else {
+        let b = br#"{"found":false,"verified":false}"#;
+        return write_http_resp(stream, 200, "application/json", &[], b).await;
+    };
+    let patched_files = apply_patch_to_files(files, &patch);
+    let ok = matches!(run_oracle_tempdir(cmd_str, &patched_files).await, Ok((true, _, _, _, _)));
+    let payload = if ok {
+        json!({ "found": true, "verified": true, "patch": patch })
+    } else {
+        json!({ "found": true, "verified": false })
     };
     let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
     write_http_resp(stream, 200, "application/json", &[], &bytes).await
+}
+
+async fn handle_try_local_repair(
+    stream: &mut TcpStream,
+    state: &ShimState,
+    body: &[u8],
+) -> std::io::Result<()> {
+    if !state.enable_local_oracle {
+        let b = br#"{"error":"local oracle disabled (pass --enable-local-oracle)"}"#;
+        return write_http_resp(stream, 403, "application/json", &[], b).await;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        let b = br#"{"error":"invalid json"}"#;
+        return write_http_resp(stream, 400, "application/json", &[], b).await;
+    };
+    let (Some(cmd_str), Some(files)) = (
+        v.get("check_cmd").and_then(Value::as_str),
+        v.get("files").and_then(Value::as_array),
+    ) else {
+        let b = br#"{"error":"missing check_cmd or files"}"#;
+        return write_http_resp(stream, 400, "application/json", &[], b).await;
+    };
+    if !is_allowed_oracle_cmd(cmd_str) {
+        let b = br#"{"error":"check_cmd not allowlisted"}"#;
+        return write_http_resp(stream, 400, "application/json", &[], b).await;
+    }
+
+    // Check local tool policy (never blocks cached verified repair lookup).
+    let policy = aessence::tiny_models::TinyToolPolicy::pretrained_default();
+    let mut tf = [0.0f32; aessence::tiny_models::TOOL_FEAT_DIM];
+    tf[0] = 1.0;
+    let _ = policy.should_execute_locally(&tf, 0.7);
+
+    // 1. Volatile verified repair memory lookup, always re-verified by tempdir oracle.
+    if let (Some(err_sig), Some(shape)) = (
+        v.get("error_signature").and_then(Value::as_str),
+        v.get("ast_shape_digest").and_then(Value::as_str),
+    ) {
+        let patch_opt = {
+            let mem = state.repair_mem.lock().unwrap_or_else(|e| e.into_inner());
+            mem.get(err_sig, shape)
+        };
+        if let Some(patch) = patch_opt {
+            let patched_files = apply_patch_to_files(files, &patch);
+            if matches!(run_oracle_tempdir(cmd_str, &patched_files).await, Ok((true, _, _, _, _))) {
+                let payload = json!({ "resolved": true, "verified": true, "patch": patch });
+                let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+                return write_http_resp(stream, 200, "application/json", &[], &bytes).await;
+            }
+        }
+    }
+
+    // 2. Single-workspace symbolic Rust repair when cargo test is requested.
+    if cmd_str.starts_with("cargo test") {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "agd_sym_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        if std::fs::create_dir_all(&tmp_path).is_ok() {
+            let tmp = OracleTmpGuard(tmp_path);
+            let mut valid = true;
+            for f in files {
+                let (Some(rel), Some(content)) = (
+                    f.get("path").and_then(Value::as_str),
+                    f.get("content").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                if rel.is_empty() || rel.starts_with('/') || rel.contains("..") {
+                    valid = false;
+                    break;
+                }
+                let dst = tmp.0.join(rel);
+                if let Some(parent) = dst.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(dst, content);
+            }
+            if valid {
+                let user_text = v.get("prompt").and_then(Value::as_str).unwrap_or("cargo test");
+                let root = tmp.0.clone();
+                let ut = user_text.to_string();
+                let rec = tokio::task::spawn_blocking(move || {
+                    agd_runtime::symbolic_repair::try_symbolic_rust_repair(&root, &ut)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(r) = rec {
+                    let mut patched = Vec::new();
+                    for rel in &r.files_patched {
+                        if let Ok(c) = std::fs::read_to_string(tmp.0.join(rel)) {
+                            patched.push(json!({ "path": rel, "content": c }));
+                        }
+                    }
+                    let payload = json!({
+                        "resolved": true,
+                        "verified": true,
+                        "patch": { "files": patched, "summary": r.summary },
+                    });
+                    let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+                    return write_http_resp(stream, 200, "application/json", &[], &bytes).await;
+                }
+            }
+        }
+    }
+
+    let b = br#"{"resolved":false,"verified":false}"#;
+    write_http_resp(stream, 200, "application/json", &[], b).await
 }
 
 /// Shared volatile-RAM state for one `agd shim` process.
@@ -453,8 +947,10 @@ pub struct ShimState {
     enable_compact_out: bool,
     disable_compact_out: bool,
     enable_local_oracle: bool,
+    workspace: Option<std::path::PathBuf>,
     session_key: Zeroizing<String>,
     rev_dag: Mutex<FileRevisionDag>,
+    repair_mem: Mutex<VerifiedRepairMemory>,
     metrics: Mutex<ShimMetrics>,
 }
 
@@ -597,8 +1093,10 @@ impl ShimState {
             enable_compact_out: args.enable_compact_out,
             disable_compact_out: args.disable_compact_out,
             enable_local_oracle: args.enable_local_oracle,
+            workspace: args.workspace.clone(),
             session_key: generate_session_key(),
             rev_dag: Mutex::new(FileRevisionDag::new()),
+            repair_mem: Mutex::new(VerifiedRepairMemory::default()),
             metrics: Mutex::new(ShimMetrics::default()),
         })
     }
@@ -1431,6 +1929,15 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ShimState>) -> std
     if req.method == "POST" && req.path == "/shim/verify-patch" {
         return handle_verify_patch(&mut stream, &state, &req.body).await;
     }
+    if req.method == "POST" && req.path == "/shim/symbol-map" {
+        return handle_symbol_map(&mut stream, &state, &req.body).await;
+    }
+    if req.method == "POST" && req.path == "/shim/lookup-repair" {
+        return handle_lookup_repair(&mut stream, &state, &req.body).await;
+    }
+    if req.method == "POST" && req.path == "/shim/try-local-repair" {
+        return handle_try_local_repair(&mut stream, &state, &req.body).await;
+    }
 
     let is_proxy_post = req.method == "POST"
         && matches!(
@@ -1792,6 +2299,7 @@ mod tests {
             enable_compact_out: false,
             disable_compact_out: false,
             enable_local_oracle: false,
+            workspace: None,
             print_env: None,
         })
         .await
@@ -1879,6 +2387,7 @@ mod tests {
             enable_compact_out: false,
             disable_compact_out: false,
             enable_local_oracle: false,
+            workspace: None,
             print_env: None,
         })
         .await
@@ -2024,6 +2533,7 @@ mod tests {
             enable_compact_out: false,
             disable_compact_out: false,
             enable_local_oracle: true,
+            workspace: None,
             print_env: None,
         })
         .await
@@ -2054,5 +2564,220 @@ mod tests {
         assert_eq!(j_bad["ok"], false, "{j_bad}");
 
         shim.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn symbol_map_ranks_matching_function_in_local_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("alpha.py"),
+            "def unrelated_math(a, b):\n    return a + b\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("options.py"),
+            "def parse_optional_value(token, flag):\n    return (token, flag)\n",
+        )
+        .unwrap();
+        let shim = spawn_shim(ShimArgs {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upstream: "http://127.0.0.1:1".to_string(),
+            api_key: None,
+            api_key_env: "UNUSED_KEY".to_string(),
+            tenant: None,
+            disable_delta: true,
+            disable_zk_cache: true,
+            enable_gbnf_patch: false,
+            enable_compact_out: false,
+            disable_compact_out: false,
+            enable_local_oracle: false,
+            workspace: Some(dir.path().to_path_buf()),
+            print_env: None,
+        })
+        .await
+        .unwrap();
+
+        let body = serde_json::to_vec(&json!({
+            "query": "accept non-string token for optional value flag",
+            "top_k": 3
+        }))
+        .unwrap();
+        let (st, resp) = post_plain(shim.local_addr, "/shim/symbol-map", &body).await;
+        assert_eq!(st, 200);
+        let j: Value = serde_json::from_slice(&resp).unwrap();
+        let syms = j["symbols"].as_array().unwrap();
+        assert!(!syms.is_empty(), "{j}");
+        assert_eq!(syms[0]["symbol"], "parse_optional_value", "{j}");
+        shim.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn verify_patch_reports_monotone_improvement_and_memoizes_verified_repair() {
+        let shim = spawn_shim(ShimArgs {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upstream: "http://127.0.0.1:1".to_string(),
+            api_key: None,
+            api_key_env: "UNUSED_KEY".to_string(),
+            tenant: None,
+            disable_delta: true,
+            disable_zk_cache: true,
+            enable_gbnf_patch: false,
+            enable_compact_out: false,
+            disable_compact_out: false,
+            enable_local_oracle: true,
+            workspace: None,
+            print_env: None,
+        })
+        .await
+        .unwrap();
+
+        let test_py = "import unittest\nfrom m import add, mul\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(add(2, 3), 5)\n    def test_m(self): self.assertEqual(mul(2, 3), 6)\n";
+        let partial_body = serde_json::to_vec(&json!({
+            "check_cmd": "python3 -m unittest -q",
+            "baseline_fail_count": 2,
+            "files": [
+                { "path": "m.py", "content": "def add(a, b): return a + b\ndef mul(a, b): return a - b\n" },
+                { "path": "test_m.py", "content": test_py }
+            ]
+        }))
+        .unwrap();
+        let (st1, r1) = post_plain(shim.local_addr, "/shim/verify-patch", &partial_body).await;
+        assert_eq!(st1, 200);
+        let j1: Value = serde_json::from_slice(&r1).unwrap();
+        assert_eq!(j1["passed"], false, "{j1}");
+        assert_eq!(j1["fail_count"], 1, "{j1}");
+        assert_eq!(j1["improved"], true, "{j1}");
+
+        let ok_body = serde_json::to_vec(&json!({
+            "check_cmd": "python3 -m unittest -q",
+            "error_signature": "AssertionError: -1 != 6",
+            "ast_shape_digest": "sha_demo_1",
+            "patch": { "path": "m.py", "old_string": "return a - b", "new_string": "return a * b" },
+            "files": [
+                { "path": "m.py", "content": "def add(a, b): return a + b\ndef mul(a, b): return a * b\n" },
+                { "path": "test_m.py", "content": test_py }
+            ]
+        }))
+        .unwrap();
+        let (st2, r2) = post_plain(shim.local_addr, "/shim/verify-patch", &ok_body).await;
+        assert_eq!(st2, 200);
+        let j2: Value = serde_json::from_slice(&r2).unwrap();
+        assert_eq!(j2["passed"], true, "{j2}");
+
+        let lookup_body = serde_json::to_vec(&json!({
+            "check_cmd": "python3 -m unittest -q",
+            "error_signature": "AssertionError: -1 != 6",
+            "ast_shape_digest": "sha_demo_1",
+            "files": [
+                { "path": "m.py", "content": "def add(a, b): return a + b\ndef mul(a, b): return a - b\n" },
+                { "path": "test_m.py", "content": test_py }
+            ]
+        }))
+        .unwrap();
+        let (st3, r3) = post_plain(shim.local_addr, "/shim/lookup-repair", &lookup_body).await;
+        assert_eq!(st3, 200);
+        let j3: Value = serde_json::from_slice(&r3).unwrap();
+        assert_eq!(j3["found"], true, "{j3}");
+        assert_eq!(j3["verified"], true, "{j3}");
+
+        shim.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn try_local_repair_resolves_cached_verified_patch_with_zero_false_accepts() {
+        let shim = spawn_shim(ShimArgs {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upstream: "http://127.0.0.1:1".to_string(),
+            api_key: None,
+            api_key_env: "UNUSED_KEY".to_string(),
+            tenant: None,
+            disable_delta: true,
+            disable_zk_cache: true,
+            enable_gbnf_patch: false,
+            enable_compact_out: false,
+            disable_compact_out: false,
+            enable_local_oracle: true,
+            workspace: None,
+            print_env: None,
+        })
+        .await
+        .unwrap();
+
+        let test_py = "import unittest\nfrom m import sub\nclass T(unittest.TestCase):\n    def test_s(self): self.assertEqual(sub(5, 2), 3)\n";
+        let seed = serde_json::to_vec(&json!({
+            "check_cmd": "python3 -m unittest -q",
+            "error_signature": "AssertionError: 7 != 3",
+            "ast_shape_digest": "sub_shape_1",
+            "patch": { "path": "m.py", "old_string": "return a + b", "new_string": "return a - b" },
+            "files": [
+                { "path": "m.py", "content": "def sub(a, b): return a - b\n" },
+                { "path": "test_m.py", "content": test_py }
+            ]
+        }))
+        .unwrap();
+        let _ = post_plain(shim.local_addr, "/shim/verify-patch", &seed).await;
+
+        let try_ok = serde_json::to_vec(&json!({
+            "check_cmd": "python3 -m unittest -q",
+            "error_signature": "AssertionError: 7 != 3",
+            "ast_shape_digest": "sub_shape_1",
+            "files": [
+                { "path": "m.py", "content": "def sub(a, b): return a + b\n" },
+                { "path": "test_m.py", "content": test_py }
+            ]
+        }))
+        .unwrap();
+        let (st1, r1) = post_plain(shim.local_addr, "/shim/try-local-repair", &try_ok).await;
+        assert_eq!(st1, 200);
+        let j1: Value = serde_json::from_slice(&r1).unwrap();
+        assert_eq!(j1["resolved"], true, "{j1}");
+        assert_eq!(j1["verified"], true, "{j1}");
+
+        // Different failing test must NOT falsely accept the cached patch.
+        let try_bad = serde_json::to_vec(&json!({
+            "check_cmd": "python3 -m unittest -q",
+            "error_signature": "AssertionError: 7 != 3",
+            "ast_shape_digest": "sub_shape_1",
+            "files": [
+                { "path": "m.py", "content": "def sub(a, b): return a + b\n" },
+                { "path": "test_m.py", "content": "import unittest\nfrom m import sub\nclass T(unittest.TestCase):\n    def test_s(self): self.assertEqual(sub(5, 2), 999)\n" }
+            ]
+        }))
+        .unwrap();
+        let (st2, r2) = post_plain(shim.local_addr, "/shim/try-local-repair", &try_bad).await;
+        assert_eq!(st2, 200);
+        let j2: Value = serde_json::from_slice(&r2).unwrap();
+        assert_eq!(j2["resolved"], false, "{j2}");
+        assert_eq!(j2["verified"], false, "{j2}");
+
+        shim.shutdown().await;
+    }
+
+    #[test]
+    fn revision_dag_emits_multi_hunk_extent_delta_for_disjoint_edits() {
+        let mut v1 = String::new();
+        for i in 0..180 {
+            v1.push_str(&format!("def fn_{i}(): return {i}\n"));
+        }
+        let v2 = v1
+            .replace("def fn_1(): return 1\n", "def fn_1(): return 1111\n")
+            .replace("def fn_139(): return 139\n", "def fn_139(): return 9999\n");
+        let mut req = json!({
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"big.py\"}" } }] },
+                { "role": "tool", "tool_call_id": "r1", "content": v1 },
+                { "role": "assistant", "tool_calls": [{ "id": "r2", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"big.py\"}" } }] },
+                { "role": "tool", "tool_call_id": "r2", "content": v2 }
+            ]
+        });
+        let mut dag = FileRevisionDag::new();
+        assert_eq!(compress_reread_tool_messages(&mut req, &mut dag), 1);
+        assert_eq!(req["messages"][1]["content"].as_str().unwrap(), v1);
+        let d = req["messages"][3]["content"].as_str().unwrap();
+        assert!(d.starts_with("[delta vs prior read: 2 hunks,"), "{d}");
+        assert!(d.contains("+def fn_1(): return 1111"), "{d}");
+        assert!(d.contains("+def fn_139(): return 9999"), "{d}");
+        assert!(!d.contains("def fn_70(): return 70"), "{d}");
+        assert!(d.len() * 100 < v2.len() * 35, "delta too big: {} vs {}", d.len(), v2.len());
     }
 }

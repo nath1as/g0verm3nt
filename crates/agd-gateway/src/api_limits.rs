@@ -36,7 +36,7 @@ pub fn adaptive_pipe_line_threshold(model: &str) -> usize {
 }
 
 /// Opt-in system directive injected when the client sends `X-Agd-Compact-Out: true` and an edit tool exists.
-pub const COMPACT_OUT_DIRECTIVE: &str = "\nCompact edit mode: large read_file outputs are prefixed with `<n>|` (do NOT include `<n>|` in new_string). For `<n>|`-numbered files, set edit_file old_string to \"@L<start>-L<end>\" (or \"@L<n>\", 1-based inclusive); for unnumbered files, pass verbatim old_string.";
+pub const COMPACT_OUT_DIRECTIVE: &str = "\nCompact edit mode: large read_file outputs are prefixed with `<n>|` (do NOT include `<n>|` in new_string). For `<n>|`-numbered files, set edit_file old_string to \"@L<start>-L<end>\" (or \"@L<n>\", 1-based inclusive); or \"@REPLACE_ALL:<text>\" for multi-site renames; for unnumbered files, pass verbatim old_string.";
 
 const MAX_REHYDRATE_SPAN: usize = 200;
 const MAX_BATCH_SIBLINGS: usize = 2;
@@ -438,6 +438,81 @@ fn try_rehydrate_args_object(
         return false;
     }
 
+    // Case C: Multi-site DSL (`@REPLACE_ALL:<needle>` or `@REWRITE`).
+    if let Some(needle) = old_val.strip_prefix("@REPLACE_ALL:")
+        && !needle.is_empty()
+        && let Some(ref replacement) = raw_new_val
+        && let Some(nk) = new_key
+    {
+        for file_text in find_all_file_contents_in_history_with_last(req_json, dialect, &path, true) {
+            if !file_text.contains(needle) {
+                continue;
+            }
+            let patched = file_text.replace(needle, replacement);
+            if patched == file_text {
+                continue;
+            }
+            if matches!(
+                lang,
+                "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "go" | "java" | "c" | "h" | "cpp"
+            ) && !verify_completion_syntax(&format!("```{lang}\n{patched}\n```")).ok
+            {
+                continue;
+            }
+            if let Some((old_span, new_span)) = minimal_changed_line_span(&file_text, &patched) {
+                args_obj.insert(old_key.to_string(), Value::String(old_span));
+                args_obj.insert(nk.to_string(), Value::String(new_span));
+                return true;
+            }
+        }
+        return false;
+    }
+    if old_val == "@REWRITE"
+        && let Some(ref rules_raw) = raw_new_val
+        && let Some(nk) = new_key
+    {
+        let rules: Vec<(&str, &str)> = rules_raw
+            .lines()
+            .filter_map(|l| {
+                let (lhs, rhs) = l.split_once(" => ")?;
+                if lhs.is_empty() {
+                    None
+                } else {
+                    Some((lhs, rhs))
+                }
+            })
+            .collect();
+        if rules.is_empty() {
+            return false;
+        }
+        for file_text in find_all_file_contents_in_history_with_last(req_json, dialect, &path, true) {
+            let mut patched = file_text.clone();
+            let mut changed = false;
+            for &(lhs, rhs) in &rules {
+                if patched.contains(lhs) {
+                    patched = patched.replace(lhs, rhs);
+                    changed = true;
+                }
+            }
+            if !changed || patched == file_text {
+                continue;
+            }
+            if matches!(
+                lang,
+                "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "go" | "java" | "c" | "h" | "cpp"
+            ) && !verify_completion_syntax(&format!("```{lang}\n{patched}\n```")).ok
+            {
+                continue;
+            }
+            if let Some((old_span, new_span)) = minimal_changed_line_span(&file_text, &patched) {
+                args_obj.insert(old_key.to_string(), Value::String(old_span));
+                args_obj.insert(nk.to_string(), Value::String(new_span));
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Case B: Model quoted verbatim lines that still carry `<n>|` prefixes.
     if let Some(clean_old) = strip_line_pipe_prefixes(&old_val) {
         for file_text in find_all_file_contents_in_history_with_last(req_json, dialect, &path, true) {
@@ -455,7 +530,34 @@ fn try_rehydrate_args_object(
     false
 }
 
-/// Breakthrough #1: expand `@L<start>-L<end>` / `@L<n>` placeholders in edit tool calls
+fn minimal_changed_line_span(orig: &str, patched: &str) -> Option<(String, String)> {
+    let ol: Vec<&str> = orig.lines().collect();
+    let nl: Vec<&str> = patched.lines().collect();
+    let mut pref = 0usize;
+    while pref < ol.len() && pref < nl.len() && ol[pref] == nl[pref] {
+        pref += 1;
+    }
+    let mut suff = 0usize;
+    while suff < ol.len().saturating_sub(pref)
+        && suff < nl.len().saturating_sub(pref)
+        && ol[ol.len() - 1 - suff] == nl[nl.len() - 1 - suff]
+    {
+        suff += 1;
+    }
+    let o_end = ol.len().saturating_sub(suff);
+    let n_end = nl.len().saturating_sub(suff);
+    if pref >= o_end && pref >= n_end {
+        return None;
+    }
+    let old_span = ol[pref..o_end].join("\n");
+    let new_span = nl[pref..n_end].join("\n");
+    if old_span.is_empty() || orig.matches(&old_span).count() != 1 {
+        return None;
+    }
+    Some((old_span, new_span))
+}
+
+/// Breakthrough #1: expand `@L<start>-L<end>` / `@L<n>` / `@REPLACE_ALL:` / `@REWRITE`
 /// into verbatim unique `old_string` slices from conversation history.
 /// Returns the number of tool calls re-hydrated.
 pub fn rehydrate_compact_edit_tool_calls(
@@ -552,6 +654,7 @@ fn extract_diagnostic_source_paths(text: &str) -> Vec<String> {
         let cleaned = raw
             .trim()
             .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';' | ')' | ']'));
+        let cleaned = cleaned.split_once("::").map_or(cleaned, |(p, _)| p);
         let cleaned = cleaned.split_once(':').map_or(cleaned, |(p, _)| p);
         let cleaned = cleaned.split_once('(').map_or(cleaned, |(p, _)| p);
         let cleaned = cleaned.strip_prefix("./").unwrap_or(cleaned);
@@ -862,6 +965,198 @@ fn trim_prose_filler(text: &str) -> Option<(String, usize)> {
 /// Breakthrough #3: forward-only per-message trim of verbose non-fenced filler prose on
 /// assistant tool-call turns. Purely a function of each individual message → `0` KV-cache breaks.
 /// Returns characters saved.
+pub fn compact_completed_edit_tool_call_args(
+    messages: &mut [Value],
+    dialect: UsageDialect,
+) -> usize {
+    let is_ok_result = |is_err_flag: bool, text: &str| -> bool {
+        if is_err_flag {
+            return false;
+        }
+        let low = text.trim().to_ascii_lowercase();
+        !low.starts_with("error")
+            && !low.contains("old_string not found")
+            && !low.contains("not found")
+            && !low.contains("matched ")
+            && !low.contains("edit failed")
+            && !low.contains("traceback")
+            && !low.contains("exception")
+    };
+
+    let mut succeeded_ids: HashSet<String> = HashSet::new();
+    for msg in messages.iter() {
+        match dialect {
+            UsageDialect::OpenAi => {
+                if msg.get("role").and_then(Value::as_str) == Some("tool")
+                    && let Some(id) = msg.get("tool_call_id").and_then(Value::as_str)
+                {
+                    let txt = msg.get("content").and_then(Value::as_str).unwrap_or("");
+                    if is_ok_result(false, txt) {
+                        succeeded_ids.insert(id.to_string());
+                    }
+                }
+            }
+            UsageDialect::Anthropic => {
+                if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                    for b in blocks {
+                        if b.get("type").and_then(Value::as_str) == Some("tool_result")
+                            && let Some(id) = b.get("tool_use_id").and_then(Value::as_str)
+                        {
+                            let err_flag = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                            let txt = b.get("content").and_then(Value::as_str).unwrap_or("");
+                            if is_ok_result(err_flag, txt) {
+                                succeeded_ids.insert(id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            UsageDialect::OpenAiResponses => {
+                if msg.get("type").and_then(Value::as_str) == Some("function_call_output")
+                    && let Some(id) = msg.get("call_id").and_then(Value::as_str)
+                {
+                    let txt = msg.get("output").and_then(Value::as_str).unwrap_or("");
+                    if is_ok_result(false, txt) {
+                        succeeded_ids.insert(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if succeeded_ids.is_empty() {
+        return 0;
+    }
+
+    let is_edit_name = |n: &str| {
+        matches!(
+            n.to_ascii_lowercase().as_str(),
+            "edit_file" | "write_file" | "str_replace" | "replace" | "patch" | "apply_patch"
+        )
+    };
+    let compact_args_obj = |obj: &mut serde_json::Map<String, Value>| -> usize {
+        let mut saved = 0usize;
+        let old_k = ["old_string", "old_str", "old_text"]
+            .into_iter()
+            .find(|k| obj.contains_key(*k));
+        let new_k = ["new_string", "new_str", "new_text"]
+            .into_iter()
+            .find(|k| obj.contains_key(*k));
+        if let (Some(ok), Some(nk)) = (old_k, new_k)
+            && let (Some(ov), Some(nv)) = (
+                obj.get(ok).and_then(Value::as_str),
+                obj.get(nk).and_then(Value::as_str),
+            )
+            && ov.len() + nv.len() > 800
+            && !ov.starts_with("[applied:")
+        {
+            let o_lines = ov.lines().count();
+            let n_lines = nv.lines().count();
+            let o_stub = format!("[applied: {o_lines} lines]");
+            let n_stub = format!("[applied: {n_lines} lines]");
+            saved = saved.saturating_add((ov.len() + nv.len()).saturating_sub(o_stub.len() + n_stub.len()));
+            obj.insert(ok.to_string(), Value::String(o_stub));
+            obj.insert(nk.to_string(), Value::String(n_stub));
+        }
+        if let Some(cv) = obj.get("content").and_then(Value::as_str)
+            && cv.len() > 800
+            && !cv.starts_with("[wrote:")
+        {
+            let c_lines = cv.lines().count();
+            let stub = format!("[wrote: {c_lines} lines, {} bytes]", cv.len());
+            saved = saved.saturating_add(cv.len().saturating_sub(stub.len()));
+            obj.insert("content".to_string(), Value::String(stub));
+        }
+        saved
+    };
+
+    let mut total_saved = 0usize;
+    for msg in messages.iter_mut() {
+        match dialect {
+            UsageDialect::OpenAi => {
+                if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+                    continue;
+                }
+                if let Some(tcs) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                    for tc in tcs {
+                        let id = tc.get("id").and_then(Value::as_str).unwrap_or("");
+                        if !succeeded_ids.contains(id) {
+                            continue;
+                        }
+                        let name = tc
+                            .pointer("/function/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if !is_edit_name(name) {
+                            continue;
+                        }
+                        if let Some(Value::String(raw_args)) = tc.pointer_mut("/function/arguments")
+                            && let Ok(mut parsed) = serde_json::from_str::<Value>(raw_args)
+                            && let Some(obj) = parsed.as_object_mut()
+                        {
+                            let delta = compact_args_obj(obj);
+                            if delta > 0
+                                && let Ok(ser) = serde_json::to_string(&parsed)
+                            {
+                                *raw_args = ser;
+                                total_saved = total_saved.saturating_add(delta);
+                            }
+                        }
+                    }
+                }
+            }
+            UsageDialect::Anthropic => {
+                if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+                    continue;
+                }
+                if let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) {
+                    for b in blocks {
+                        if b.get("type").and_then(Value::as_str) != Some("tool_use") {
+                            continue;
+                        }
+                        let id = b.get("id").and_then(Value::as_str).unwrap_or("");
+                        if !succeeded_ids.contains(id) {
+                            continue;
+                        }
+                        let name = b.get("name").and_then(Value::as_str).unwrap_or("");
+                        if !is_edit_name(name) {
+                            continue;
+                        }
+                        if let Some(obj) = b.get_mut("input").and_then(Value::as_object_mut) {
+                            total_saved = total_saved.saturating_add(compact_args_obj(obj));
+                        }
+                    }
+                }
+            }
+            UsageDialect::OpenAiResponses => {
+                if msg.get("type").and_then(Value::as_str) != Some("function_call") {
+                    continue;
+                }
+                let id = msg.get("call_id").and_then(Value::as_str).unwrap_or("");
+                if !succeeded_ids.contains(id) {
+                    continue;
+                }
+                let name = msg.get("name").and_then(Value::as_str).unwrap_or("");
+                if !is_edit_name(name) {
+                    continue;
+                }
+                if let Some(Value::String(raw_args)) = msg.get_mut("arguments")
+                    && let Ok(mut parsed) = serde_json::from_str::<Value>(raw_args)
+                    && let Some(obj) = parsed.as_object_mut()
+                {
+                    let delta = compact_args_obj(obj);
+                    if delta > 0
+                        && let Ok(ser) = serde_json::to_string(&parsed)
+                    {
+                        *raw_args = ser;
+                        total_saved = total_saved.saturating_add(delta);
+                    }
+                }
+            }
+        }
+    }
+    total_saved
+}
+
 pub fn distill_assistant_tool_narration(messages: &mut [Value], dialect: UsageDialect) -> usize {
     let mut saved = 0usize;
     match dialect {
@@ -3193,5 +3488,88 @@ mod tests {
         let mut req_ambig = req_dk.clone();
         req_ambig["messages"][5]["content"] = json!("RETRY = {\"max\": 5, \"min\": 1, \"backoff_s\": 30}\n");
         assert!(try_assertion_guard_tool_call_intercept(&req_ambig, UsageDialect::OpenAi).is_none());
+    }
+
+    #[test]
+    fn extract_diagnostic_source_paths_handles_pytest_node_ids() {
+        let diag = "FAILED tests/test_options.py::test_optional_value_accepts_a_non_string_token\nFAILED tests/test_arguments.py::test_variadic_then_pair[True-pair]\n";
+        let paths = extract_diagnostic_source_paths(diag);
+        assert!(paths.contains(&"tests/test_options.py".to_string()), "{paths:?}");
+        assert!(paths.contains(&"tests/test_arguments.py".to_string()), "{paths:?}");
+    }
+
+    #[test]
+    fn rehydrate_replace_all_and_rewrite_dsl_expands_multi_site_edits_and_rejects_broken_syntax() {
+        let src = "def f(r):\n    return r[SKU] + r[QTY]\n\ndef g(r):\n    return r[SKU] * 2\n";
+        let req = json!({
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"m.py\"}" } }] },
+                { "role": "tool", "tool_call_id": "r1", "content": src }
+            ]
+        });
+
+        let mut resp_all = json!({
+            "choices": [{ "message": { "role": "assistant", "tool_calls": [{
+                "id": "e1", "type": "function",
+                "function": { "name": "edit_file", "arguments": "{\"path\":\"m.py\",\"old_string\":\"@REPLACE_ALL:[SKU]\",\"new_string\":\".sku\"}" }
+            }]}}]
+        });
+        assert_eq!(rehydrate_compact_edit_tool_calls(&req, &mut resp_all, UsageDialect::OpenAi), 1);
+        let args_all: Value = serde_json::from_str(resp_all.pointer("/choices/0/message/tool_calls/0/function/arguments").unwrap().as_str().unwrap()).unwrap();
+        assert!(args_all["new_string"].as_str().unwrap().contains("r.sku + r[QTY]"), "{args_all}");
+        assert!(args_all["new_string"].as_str().unwrap().contains("r.sku * 2"), "{args_all}");
+
+        let mut resp_rw = json!({
+            "choices": [{ "message": { "role": "assistant", "tool_calls": [{
+                "id": "e2", "type": "function",
+                "function": { "name": "edit_file", "arguments": "{\"path\":\"m.py\",\"old_string\":\"@REWRITE\",\"new_string\":\"[SKU] => .sku\\n[QTY] => .quantity\"}" }
+            }]}}]
+        });
+        assert_eq!(rehydrate_compact_edit_tool_calls(&req, &mut resp_rw, UsageDialect::OpenAi), 1);
+        let args_rw: Value = serde_json::from_str(resp_rw.pointer("/choices/0/message/tool_calls/0/function/arguments").unwrap().as_str().unwrap()).unwrap();
+        assert!(args_rw["new_string"].as_str().unwrap().contains("r.sku + r.quantity"), "{args_rw}");
+
+        // Broken syntax must be rejected.
+        let mut resp_bad = json!({
+            "choices": [{ "message": { "role": "assistant", "tool_calls": [{
+                "id": "e3", "type": "function",
+                "function": { "name": "edit_file", "arguments": "{\"path\":\"m.py\",\"old_string\":\"@REPLACE_ALL:[SKU]\",\"new_string\":\"([broken\"}" }
+            }]}}]
+        });
+        assert_eq!(rehydrate_compact_edit_tool_calls(&req, &mut resp_bad, UsageDialect::OpenAi), 0);
+    }
+
+    #[test]
+    fn completed_edit_arg_compaction_shrinks_succeeded_large_edits_and_keeps_failed_or_small() {
+        let big_old = "x = 1\n".repeat(160);
+        let big_new = "x = 2\n".repeat(160);
+        let mut msgs = vec![
+            json!({
+                "role": "assistant",
+                "tool_calls": [
+                    { "id": "e_ok", "type": "function", "function": { "name": "edit_file", "arguments": serde_json::to_string(&json!({"path":"a.py","old_string":big_old,"new_string":big_new})).unwrap() } },
+                    { "id": "w_ok", "type": "function", "function": { "name": "write_file", "arguments": serde_json::to_string(&json!({"path":"b.py","content":big_new})).unwrap() } },
+                    { "id": "e_fail", "type": "function", "function": { "name": "edit_file", "arguments": serde_json::to_string(&json!({"path":"c.py","old_string":big_old,"new_string":big_new})).unwrap() } },
+                    { "id": "e_small", "type": "function", "function": { "name": "edit_file", "arguments": serde_json::to_string(&json!({"path":"d.py","old_string":"a","new_string":"b"})).unwrap() } }
+                ]
+            }),
+            json!({ "role": "tool", "tool_call_id": "e_ok", "content": "ok" }),
+            json!({ "role": "tool", "tool_call_id": "w_ok", "content": "ok" }),
+            json!({ "role": "tool", "tool_call_id": "e_fail", "content": "error: old_string not found" }),
+            json!({ "role": "tool", "tool_call_id": "e_small", "content": "ok" }),
+        ];
+        let saved = compact_completed_edit_tool_call_args(&mut msgs, UsageDialect::OpenAi);
+        assert!(saved > 1_500, "expected >1500 bytes saved, got {saved}");
+        let tcs = msgs[0]["tool_calls"].as_array().unwrap();
+        let a_ok: Value = serde_json::from_str(tcs[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(a_ok["path"], "a.py");
+        assert!(a_ok["old_string"].as_str().unwrap().starts_with("[applied:"), "{a_ok}");
+        let a_w: Value = serde_json::from_str(tcs[1]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(a_w["path"], "b.py");
+        assert!(a_w["content"].as_str().unwrap().starts_with("[wrote:"), "{a_w}");
+        let a_fail: Value = serde_json::from_str(tcs[2]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(a_fail["old_string"].as_str().unwrap(), big_old);
+        let a_sm: Value = serde_json::from_str(tcs[3]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(a_sm["old_string"], "a");
     }
 }

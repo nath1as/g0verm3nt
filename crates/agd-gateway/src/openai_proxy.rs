@@ -968,6 +968,68 @@ pub fn compact_openai_messages(messages: &mut [Value]) -> usize {
         messages,
         UsageDialect::OpenAi,
     ));
+    chars_saved = chars_saved.saturating_add(
+        crate::api_limits::compact_completed_edit_tool_call_args(messages, UsageDialect::OpenAi),
+    );
+
+    // Strictly forward-only anti-stuck focus hints: message `i` depends only on `0..=i`,
+    // so once appended on turn N it remains byte-identical on every subsequent turn.
+    let mut edit_seen_since_last_fail = false;
+    let mut fail_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for msg in messages.iter_mut() {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "assistant" {
+            if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+                for tc in tcs {
+                    let name = tc
+                        .pointer("/function/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if matches!(
+                        name.as_str(),
+                        "edit_file" | "write_file" | "replace" | "patch" | "apply_patch" | "str_replace"
+                    ) {
+                        edit_seen_since_last_fail = true;
+                    }
+                }
+            }
+        } else if role == "tool"
+            && let Some(Value::String(s)) = msg.get_mut("content")
+        {
+            let mut found_in_msg: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            for line in s.lines() {
+                let t = line.trim();
+                let is_sig = t.starts_with("FAILED ")
+                    || t.starts_with("AssertionError:")
+                    || t.starts_with("TypeError:")
+                    || t.starts_with("error[E");
+                if is_sig && t.len() >= 10 {
+                    let sig: String = t.chars().take(120).collect();
+                    found_in_msg.insert(sig);
+                }
+            }
+            if !found_in_msg.is_empty() && (fail_counts.is_empty() || edit_seen_since_last_fail) {
+                let mut repeated: Option<String> = None;
+                for sig in &found_in_msg {
+                    let e = fail_counts.entry(sig.clone()).or_insert(0);
+                    *e += 1;
+                    if *e >= 2 {
+                        repeated = Some(sig.clone());
+                    }
+                }
+                edit_seen_since_last_fail = false;
+                if let Some(sig) = repeated
+                    && !s.contains("[hint] Repeated identical failure")
+                {
+                    s.push_str(&format!(
+                        "\n[hint] Repeated identical failure detected ({sig}). Inspect the exact failing caller/callee definition before editing again."
+                    ));
+                }
+            }
+        }
+    }
 
     chars_saved
 }
@@ -4914,5 +4976,33 @@ mod tests {
         assert_eq!(st, 200);
         assert!(String::from_utf8_lossy(&body).contains("\"ok\":true"));
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn compact_openai_messages_edit_compaction_and_hints_preserve_kv_prefix_invariance() {
+        let big_old = "def f(): return 1\n".repeat(60);
+        let big_new = "def f(): return 2\n".repeat(60);
+        let mut t1 = vec![
+            json!({ "role": "user", "content": "fix bug" }),
+            json!({ "role": "tool", "tool_call_id": "t1", "content": "FAILED tests/test_x.py::test_a\n1 failed" }),
+            json!({
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "e1", "type": "function",
+                    "function": { "name": "edit_file", "arguments": serde_json::to_string(&json!({"path":"x.py","old_string":big_old,"new_string":big_new})).unwrap() }
+                }]
+            }),
+            json!({ "role": "tool", "tool_call_id": "e1", "content": "ok" }),
+            json!({ "role": "tool", "tool_call_id": "t2", "content": "FAILED tests/test_x.py::test_a\n1 failed" }),
+        ];
+        let mut t2 = t1.clone();
+        t2.push(json!({ "role": "assistant", "content": "checking" }));
+        t2.push(json!({ "role": "tool", "tool_call_id": "t3", "content": "still investigating" }));
+
+        let _ = compact_openai_messages(&mut t1);
+        let _ = compact_openai_messages(&mut t2);
+        assert_eq!(&t2[..t1.len()], &t1[..], "prefix must remain byte-identical across turns");
+        assert!(t1[4]["content"].as_str().unwrap().contains("[hint] Repeated identical failure"));
+        assert!(t1[2]["tool_calls"][0]["function"]["arguments"].as_str().unwrap().contains("[applied:"));
     }
 }

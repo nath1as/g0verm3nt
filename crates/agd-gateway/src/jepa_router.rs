@@ -712,6 +712,13 @@ pub fn cascade_worth_speculating(
     };
     let out_spread = std_out / fast_out.max(0.01);
     let in_spread = std_in / fast_in.max(0.01);
+    let kv_switch_penalty = has_real_assistant && est_prompt_tokens >= 3_000;
+    let multi_bug_loop = features.has_log_or_traceback && features.code_snippet_count >= 3;
+    if regime == RoutingRegime::SpeculativeDraft
+        && (features.error_severity >= 0.5 || multi_bug_loop || kv_switch_penalty)
+    {
+        return false;
+    }
     if out_spread >= 5.0 || (in_spread >= 4.0 && std_cached > fast_cached) {
         return true;
     }
@@ -720,9 +727,6 @@ pub fn cascade_worth_speculating(
         || features.code_snippet_count >= 3
         || est_prompt_tokens >= 2_000
     {
-        return false;
-    }
-    if regime == RoutingRegime::SpeculativeDraft && features.error_severity >= 0.5 {
         return false;
     }
     if regime == RoutingRegime::SpeculativeDraft {
@@ -1018,14 +1022,23 @@ mod tests {
             error_severity: 0.5,
             ..Default::default()
         };
-        // High spread (Kimi 20x output): cascade aggressively even mid-session / multi-file.
-        assert!(cascade_worth_speculating(
+        // High spread (Kimi 20x output): allow clean low-severity speculative drafts,
+        // block multi-bug/error/KV-prefix-thrash speculative drafts.
+        assert!(!cascade_worth_speculating(
             "hf:moonshotai/Kimi-K3.1-Pro",
             "hf:zai-org/GLM-5.3-Flash",
             RoutingRegime::SpeculativeDraft,
             &feat_multi,
             true,
             5_000,
+        ));
+        assert!(cascade_worth_speculating(
+            "hf:moonshotai/Kimi-K3.1-Pro",
+            "hf:zai-org/GLM-5.3-Flash",
+            RoutingRegime::SpeculativeDraft,
+            &feat_small,
+            false,
+            900,
         ));
         // Low spread (DeepSeek-V4.1-Flash 2.4x output): allow Turn-1 PureFast single-file,
         // block mid-session switches and multi-file/error speculative drafts.
@@ -1134,5 +1147,42 @@ mod tests {
             200,
         );
         assert_ne!(t_opt, aessence::tiny_models::TierDecision::Tier2FrontierApi);
+    }
+
+    #[test]
+    fn high_spread_cascade_blocks_multi_bug_traceback_and_kv_prefix_thrash() {
+        let feat_multi_tb = RequestFeatures {
+            has_log_or_traceback: true,
+            code_snippet_count: 5,
+            ..Default::default()
+        };
+        assert!(!cascade_worth_speculating(
+            "hf:moonshotai/Kimi-K3.1-Pro",
+            "hf:zai-org/GLM-5.3-Flash",
+            RoutingRegime::SpeculativeDraft,
+            &feat_multi_tb,
+            false,
+            800,
+        ));
+        let feat_small = RequestFeatures {
+            code_snippet_count: 1,
+            ..Default::default()
+        };
+        assert!(!cascade_worth_speculating(
+            "hf:moonshotai/Kimi-K3.1-Pro",
+            "hf:zai-org/GLM-5.3-Flash",
+            RoutingRegime::SpeculativeDraft,
+            &feat_small,
+            true,
+            4_000,
+        ));
+        assert!(cascade_worth_speculating(
+            "hf:moonshotai/Kimi-K3.1-Pro",
+            "hf:zai-org/GLM-5.3-Flash",
+            RoutingRegime::PureFast,
+            &feat_small,
+            false,
+            800,
+        ));
     }
 }

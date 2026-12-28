@@ -1956,6 +1956,286 @@ fn replace_ident_calls(line: &str, old_fn: &str, new_fn: &str) -> String {
     out
 }
 
+fn is_record_ident(name: &str) -> bool {
+    matches!(
+        name,
+        "r" | "rec" | "row" | "record" | "best" | "left" | "right" | "a" | "b"
+    )
+}
+
+fn is_simple_py_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Rewrite bare positional record subscripts (`r[0]` -> `r.sku`) and exact-arity
+/// record tuple unpacking (`sku, title, qty, price, cat = r` -> `... = r.sku, ...`)
+/// on a single Python line, skipping quotes, comments, imports, and `split`/`argv` lines.
+fn rewrite_record_bare_subscripts_and_unpack(line: &str, fields: &[String]) -> String {
+    if fields.len() < 3 {
+        return line.to_string();
+    }
+    let trimmed = line.trim_start();
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("from ")
+        || trimmed.starts_with("import ")
+        || trimmed.starts_with("def ")
+        || trimmed.starts_with("class ")
+        || line.contains("argv[")
+        || line.contains("parts[")
+        || line.contains("cols[")
+        || line.contains("lines[")
+        || line.contains("tokens[")
+        || line.contains("split(")
+    {
+        return line.to_string();
+    }
+
+    // 1. Exact-arity tuple unpacking: `<v0>, <v1>, ..., <v_{N-1}> = <rec_var>`
+    let indent = &line[..line.len() - trimmed.len()];
+    let (code_part, comment_part) = match trimmed.split_once('#') {
+        Some((c, rest)) => (c.trim_end(), Some(rest)),
+        None => (trimmed.trim_end(), None),
+    };
+    if let Some((lhs, rhs)) = code_part.split_once('=')
+        && !rhs.starts_with('=')
+        && !lhs.ends_with('!')
+        && !lhs.ends_with('<')
+        && !lhs.ends_with('>')
+    {
+        let rhs_t = rhs.trim();
+        let lhs_vars: Vec<&str> = lhs.split(',').map(str::trim).collect();
+        if lhs_vars.len() == fields.len()
+            && is_record_ident(rhs_t)
+            && lhs_vars.iter().all(|v| is_simple_py_ident(v))
+        {
+            let rhs_attrs: Vec<String> = fields.iter().map(|f| format!("{rhs_t}.{f}")).collect();
+            let mut out = format!("{indent}{} = {}", lhs_vars.join(", "), rhs_attrs.join(", "));
+            if let Some(c) = comment_part {
+                out.push_str("  #");
+                out.push_str(c);
+            }
+            return out;
+        }
+    }
+
+    // 2. Bare positional record subscripts outside strings and comments.
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len() + 16);
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            out.push(b as char);
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            out.push_str(&line[i..]);
+            break;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        let prev_ok = i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric()
+                || bytes[i - 1] == b'_'
+                || bytes[i - 1] == b'.');
+        if prev_ok && (b.is_ascii_alphabetic() || b == b'_') {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &line[start..i];
+            if is_record_ident(ident)
+                && i < bytes.len()
+                && bytes[i] == b'['
+                && let Some(rel_end) = line[i + 1..].find(']')
+            {
+                let idx_s = line[i + 1..i + 1 + rel_end].trim();
+                if !idx_s.is_empty()
+                    && idx_s.bytes().all(|c| c.is_ascii_digit())
+                    && let Ok(idx) = idx_s.parse::<usize>()
+                    && idx < fields.len()
+                {
+                    out.push_str(ident);
+                    out.push('.');
+                    out.push_str(&fields[idx]);
+                    i = i + 1 + rel_end + 1;
+                    continue;
+                }
+            }
+            out.push_str(ident);
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn count_bare_record_subscripts(file_text: &str, n_fields: usize) -> usize {
+    if n_fields < 3 {
+        return 0;
+    }
+    let mut hits = 0usize;
+    for l in file_text.lines() {
+        for var in ["r", "rec", "row", "record"] {
+            for idx in 0..n_fields {
+                let pat = format!("{var}[{idx}]");
+                if l.contains(&pat) {
+                    hits += 1;
+                }
+            }
+        }
+    }
+    hits
+}
+
+/// Detect repeated identical failing test/exception signatures across `>= 2` tool outputs
+/// separated by at least one edit/write, emitting a concise neutral focus hint.
+pub fn detect_repeated_failing_test_hint(
+    req_json: &Value,
+    dialect: UsageDialect,
+) -> Option<String> {
+    let items = match dialect {
+        UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array)?,
+        _ => req_json.get("messages").and_then(Value::as_array)?,
+    };
+    let mut edit_seen_since_last_fail = false;
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut latest_sig: Option<String> = None;
+
+    for item in items {
+        let role = item.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "assistant" {
+            if let Some(tcs) = item.get("tool_calls").and_then(Value::as_array) {
+                for tc in tcs {
+                    let name = tc
+                        .pointer("/function/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if matches!(
+                        name.as_str(),
+                        "edit_file" | "write_file" | "replace" | "patch" | "apply_patch" | "str_replace"
+                    ) {
+                        edit_seen_since_last_fail = true;
+                    }
+                }
+            }
+            if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+                for b in blocks {
+                    if b.get("type").and_then(Value::as_str) == Some("tool_use") {
+                        let name = b
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if matches!(
+                            name.as_str(),
+                            "edit_file" | "write_file" | "replace" | "patch" | "apply_patch" | "str_replace"
+                        ) {
+                            edit_seen_since_last_fail = true;
+                        }
+                    }
+                }
+            }
+        } else if item.get("type").and_then(Value::as_str) == Some("function_call") {
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(
+                name.as_str(),
+                "edit_file" | "write_file" | "replace" | "patch" | "apply_patch" | "str_replace"
+            ) {
+                edit_seen_since_last_fail = true;
+            }
+        }
+
+        let tool_texts: Vec<&str> = match dialect {
+            UsageDialect::OpenAi if role == "tool" => item
+                .get("content")
+                .and_then(Value::as_str)
+                .into_iter()
+                .collect(),
+            UsageDialect::Anthropic => item
+                .get("content")
+                .and_then(Value::as_array)
+                .map(|bs| {
+                    bs.iter()
+                        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+                        .filter_map(|b| b.get("content").and_then(Value::as_str))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            UsageDialect::OpenAiResponses
+                if item.get("type").and_then(Value::as_str) == Some("function_call_output") =>
+            {
+                item.get("output")
+                    .and_then(Value::as_str)
+                    .into_iter()
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+
+        for txt in tool_texts {
+            let mut found_in_msg: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            for line in txt.lines() {
+                let t = line.trim();
+                let is_sig = t.starts_with("FAILED ")
+                    || t.starts_with("AssertionError:")
+                    || t.starts_with("TypeError:")
+                    || t.starts_with("error[E");
+                if is_sig && t.len() >= 10 {
+                    let sig: String = t.chars().take(120).collect();
+                    found_in_msg.insert(sig);
+                }
+            }
+            if !found_in_msg.is_empty() {
+                let allow_bump = counts.is_empty() || edit_seen_since_last_fail;
+                if allow_bump {
+                    for sig in &found_in_msg {
+                        let e = counts.entry(sig.clone()).or_insert(0);
+                        *e += 1;
+                        if *e >= 2 {
+                            latest_sig = Some(sig.clone());
+                        }
+                    }
+                    edit_seen_since_last_fail = false;
+                }
+            }
+        }
+    }
+    latest_sig.map(|sig| {
+        format!(
+            "[hint] Repeated identical failure detected ({sig}). Inspect the exact failing caller/callee definition before editing again."
+        )
+    })
+}
+
 fn find_schema_delta_sibling_edits(
     req_json: &Value,
     dialect: UsageDialect,
@@ -1968,6 +2248,38 @@ fn find_schema_delta_sibling_edits(
         return out;
     }
     let skip_tests = is_skip_tests_prompt(req_json, dialect);
+    let first_user_low = match dialect {
+        UsageDialect::OpenAiResponses => req_json
+            .get("input")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter().find_map(|it| {
+                    if it.get("role").and_then(Value::as_str) == Some("user") {
+                        it.get("content").and_then(Value::as_str)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or(""),
+        _ => req_json
+            .get("messages")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter().find_map(|m| {
+                    if m.get("role").and_then(Value::as_str) == Some("user") {
+                        m.get("content").and_then(Value::as_str)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or(""),
+    }
+    .to_ascii_lowercase();
+    let prompt_mentions_bare_or_tuple = first_user_low.contains("bare number")
+        || first_user_low.contains("bare index")
+        || first_user_low.contains("tuple");
     for (path, file_text) in collect_named_files_in_history(req_json, dialect) {
         if !path.ends_with(".py") {
             continue;
@@ -1979,6 +2291,13 @@ fn find_schema_delta_sibling_edits(
         if skip_tests && is_test_path(p_norm) {
             continue;
         }
+        let mod_stem_self = p_norm
+            .rsplit('/')
+            .next()
+            .unwrap_or(p_norm)
+            .strip_suffix(".py")
+            .unwrap_or("")
+            .to_ascii_lowercase();
         let orig_lines: Vec<&str> = file_text.lines().collect();
         let mut new_lines: Vec<String> = orig_lines.iter().map(|s| (*s).to_string()).collect();
         let mut file_changed = false;
@@ -1988,14 +2307,28 @@ fn find_schema_delta_sibling_edits(
                 continue;
             }
             let imp_prefix = format!("from {} import ", delta.mod_stem);
-            if !file_text.contains(&imp_prefix) {
+            let has_import = file_text.contains(&imp_prefix);
+            let fields: Vec<String> = delta.const_to_field.iter().map(|(_, f)| f.clone()).collect();
+            let bare_eligible = fields.len() >= 3
+                && (has_import
+                    || ((prompt_mentions_bare_or_tuple
+                        || (!mod_stem_self.is_empty() && first_user_low.contains(&mod_stem_self)))
+                        && count_bare_record_subscripts(&file_text, fields.len()) >= 3
+                        && (file_text.contains("for r in ")
+                            || file_text.contains("for rec in ")
+                            || file_text.contains("for row in ")
+                            || file_text.contains("(rows")
+                            || file_text.contains("(r)")
+                            || file_text.contains("(r,"))));
+            if !has_import && !bare_eligible {
                 continue;
             }
-            let factory_aliased = orig_lines.iter().any(|l| {
-                delta.factory_to_ctor.as_ref().is_some_and(|(f, _)| {
-                    l.trim_start().starts_with(&imp_prefix) && l.contains(&format!("{f} as "))
-                })
-            });
+            let factory_aliased = has_import
+                && orig_lines.iter().any(|l| {
+                    delta.factory_to_ctor.as_ref().is_some_and(|(f, _)| {
+                        l.trim_start().starts_with(&imp_prefix) && l.contains(&format!("{f} as "))
+                    })
+                });
 
             let mut needs_ctor_import = false;
             for nl in &mut new_lines {
@@ -2003,27 +2336,35 @@ fn find_schema_delta_sibling_edits(
                     continue;
                 }
                 let before = nl.clone();
-                for (c, field) in &delta.const_to_field {
-                    let needle = format!("[{c}]");
-                    if nl.contains(&needle) {
-                        *nl = nl.replace(&needle, &format!(".{field}"));
+                if has_import {
+                    for (c, field) in &delta.const_to_field {
+                        let needle = format!("[{c}]");
+                        if nl.contains(&needle) {
+                            *nl = nl.replace(&needle, &format!(".{field}"));
+                        }
+                    }
+                    for (old_h, new_h) in &delta.helper_renames {
+                        *nl = replace_ident_calls(nl, old_h, new_h);
+                    }
+                    if !factory_aliased
+                        && let Some((f, ctor)) = &delta.factory_to_ctor
+                    {
+                        let updated = replace_ident_calls(nl, f, ctor);
+                        if updated != *nl {
+                            needs_ctor_import = true;
+                            *nl = updated;
+                        }
                     }
                 }
-                for (old_h, new_h) in &delta.helper_renames {
-                    *nl = replace_ident_calls(nl, old_h, new_h);
-                }
-                if !factory_aliased
-                    && let Some((f, ctor)) = &delta.factory_to_ctor
-                {
-                    let updated = replace_ident_calls(nl, f, ctor);
-                    if updated != *nl {
-                        needs_ctor_import = true;
-                        *nl = updated;
-                    }
+                if bare_eligible {
+                    *nl = rewrite_record_bare_subscripts_and_unpack(nl, &fields);
                 }
                 if *nl != before {
                     file_changed = true;
                 }
+            }
+            if !has_import {
+                continue;
             }
 
             for nl in &mut new_lines {
@@ -3505,5 +3846,88 @@ mod tests {
         assert!(pr_new.contains("from records import with_quantity"), "{pr_new}");
         assert!(pr_new.contains("with_quantity(r, r.quantity + 1)"), "{pr_new}");
         assert!(!resp.to_string().contains("test_pricing.py"));
+    }
+
+    #[test]
+    fn schema_delta_migrates_bare_numeric_subscripts_and_tuple_unpacking() {
+        let old_rec = "SKU, TITLE, QTY, PRICE, CAT = range(5)\nFIELDS = (\"sku\", \"title\", \"qty\", \"price\", \"cat\")\ndef make_record(sku, title, qty, price, cat):\n    return (sku, title, qty, price, cat)\ndef with_qty(r, qty):\n    return r\n";
+        let new_rec = "from dataclasses import dataclass\n@dataclass(frozen=True, order=True)\nclass Record: sku: str; title: str; quantity: int; unit_price: int; category: str\ndef with_quantity(r, qty):\n    return r\n";
+        let req = json!({
+            "tools": [
+                { "type": "function", "function": { "name": "read_file", "parameters": { "type": "object", "properties": { "path": { "type": "string" } } } } },
+                { "type": "function", "function": { "name": "edit_file", "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "old_string": { "type": "string" }, "new_string": { "type": "string" } } } } }
+            ],
+            "messages": [
+                { "role": "user", "content": "Change records from tuples (some places use bare numbers) to dataclass Record. Migrate queries, export, stock. Do not edit test files." },
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        { "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"queries.py\"}" } },
+                        { "id": "r2", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"export.py\"}" } },
+                        { "id": "r3", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"stock.py\"}" } },
+                        { "id": "r4", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"test_queries.py\"}" } }
+                    ]
+                },
+                { "role": "tool", "tool_call_id": "r1", "content": "def in_tools(rows):\n    return [r for r in rows if r[4] == \"tools\" and r[2] > 0 and r[0] != \"\"]\n" },
+                { "role": "tool", "tool_call_id": "r2", "content": "def csv_all(rows):\n    out = []\n    for r in rows:\n        sku, title, qty, price, cat = r\n        out.append((r[0], r[2], r[3]))\n    return out\n" },
+                { "role": "tool", "tool_call_id": "r3", "content": "from records import with_qty\ndef total(rows):\n    return sum(r[2] for r in rows)\n" },
+                { "role": "tool", "tool_call_id": "r4", "content": "def test_t(rows):\n    assert rows[0][0] == 'a'\n" }
+            ]
+        });
+        let mut resp = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "e1",
+                        "type": "function",
+                        "function": {
+                            "name": "edit_file",
+                            "arguments": serde_json::to_string(&json!({
+                                "path": "records.py",
+                                "old_string": old_rec,
+                                "new_string": new_rec
+                            })).unwrap()
+                        }
+                    }]
+                }
+            }]
+        });
+        let added = propagate_symbol_rename_edits(&req, &mut resp, UsageDialect::OpenAi);
+        assert_eq!(added, 3, "expected queries.py + export.py + stock.py, got {resp}");
+        let s = resp.to_string();
+        assert!(s.contains("r.category") && s.contains("r.quantity") && s.contains("r.sku"), "{s}");
+        assert!(s.contains("r.sku, r.title, r.quantity, r.unit_price, r.category"), "{s}");
+        assert!(!s.contains("test_queries.py"), "{s}");
+    }
+
+    #[test]
+    fn repeated_failing_test_hint_fires_only_after_two_identical_failures() {
+        let req_once = json!({
+            "messages": [
+                { "role": "tool", "tool_call_id": "t1", "content": "FAILED tests/test_options.py::test_opt\n1 failed" }
+            ]
+        });
+        assert!(detect_repeated_failing_test_hint(&req_once, UsageDialect::OpenAi).is_none());
+
+        let req_twice_no_edit = json!({
+            "messages": [
+                { "role": "tool", "tool_call_id": "t1", "content": "FAILED tests/test_options.py::test_opt\n1 failed" },
+                { "role": "tool", "tool_call_id": "t2", "content": "FAILED tests/test_options.py::test_opt\n1 failed" }
+            ]
+        });
+        assert!(detect_repeated_failing_test_hint(&req_twice_no_edit, UsageDialect::OpenAi).is_none());
+
+        let req_twice = json!({
+            "messages": [
+                { "role": "tool", "tool_call_id": "t1", "content": "FAILED tests/test_options.py::test_opt\n1 failed" },
+                { "role": "assistant", "tool_calls": [{ "id": "e1", "type": "function", "function": { "name": "edit_file", "arguments": "{}" } }] },
+                { "role": "tool", "tool_call_id": "e1", "content": "ok" },
+                { "role": "tool", "tool_call_id": "t2", "content": "FAILED tests/test_options.py::test_opt\n1 failed" }
+            ]
+        });
+        let hint = detect_repeated_failing_test_hint(&req_twice, UsageDialect::OpenAi).unwrap();
+        assert!(hint.contains("[hint] Repeated identical failure detected"), "{hint}");
+        assert!(hint.contains("tests/test_options.py::test_opt"), "{hint}");
     }
 }
