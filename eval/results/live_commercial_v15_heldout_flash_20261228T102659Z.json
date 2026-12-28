@@ -1,0 +1,338 @@
+{
+  "timestamp_utc": "2026-12-28T10:35:02.721624+00:00",
+  "model": "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  "tasks": [
+    "py-log-find-fix",
+    "py-read-several-files",
+    "rs-refactor-two-files",
+    "rs-implement-function"
+  ],
+  "with_mcp_tools": true,
+  "use_shim": true,
+  "arms": {
+    "direct": {
+      "passed": 4,
+      "total": 4,
+      "pass_at_1_pct": 100.0,
+      "prompt_tokens": 87869,
+      "cached_prompt_tokens": 75136,
+      "uncached_prompt_tokens": 12733,
+      "cache_hit_pct": 85.5,
+      "completion_tokens": 6451,
+      "total_tokens": 94320,
+      "billed_usd": 0.017636,
+      "wall_ms": 112197.5,
+      "zero_token_hits": 0,
+      "zk_cache_hits": 0,
+      "http_errors": 0,
+      "tasks": [
+        {
+          "task": "py-log-find-fix",
+          "passed": true,
+          "turns": 7,
+          "prompt_tokens": 20305,
+          "cached_prompt_tokens": 17664,
+          "uncached_prompt_tokens": 2641,
+          "cache_hit_pct": 87.0,
+          "completion_tokens": 706,
+          "total_tokens": 21011,
+          "billed_usd": 0.002962,
+          "wall_ms": 17683.0,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214": 7
+          },
+          "detail": "----------------------------------------------------------------------\nRan 4 tests in 0.000s\n\nOK"
+        },
+        {
+          "task": "py-read-several-files",
+          "passed": true,
+          "turns": 8,
+          "prompt_tokens": 32281,
+          "cached_prompt_tokens": 27008,
+          "uncached_prompt_tokens": 5273,
+          "cache_hit_pct": 83.7,
+          "completion_tokens": 3298,
+          "total_tokens": 35579,
+          "billed_usd": 0.007932,
+          "wall_ms": 45772.3,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214": 8
+          },
+          "detail": "----------------------------------------------------------------------\nRan 8 tests in 0.000s\n\nOK"
+        },
+        {
+          "task": "rs-refactor-two-files",
+          "passed": true,
+          "turns": 5,
+          "prompt_tokens": 13001,
+          "cached_prompt_tokens": 10880,
+          "uncached_prompt_tokens": 2121,
+          "cache_hit_pct": 83.7,
+          "completion_tokens": 763,
+          "total_tokens": 13764,
+          "billed_usd": 0.002515,
+          "wall_ms": 18247.9,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214": 5
+          },
+          "detail": "passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+        },
+        {
+          "task": "rs-implement-function",
+          "passed": true,
+          "turns": 8,
+          "prompt_tokens": 22282,
+          "cached_prompt_tokens": 19584,
+          "uncached_prompt_tokens": 2698,
+          "cache_hit_pct": 87.9,
+          "completion_tokens": 1684,
+          "total_tokens": 23966,
+          "billed_usd": 0.004227,
+          "wall_ms": 30494.3,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214": 8
+          },
+          "detail": "ssed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 2 tests\n..\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+        }
+      ]
+    },
+    "gateway_same": {
+      "passed": 4,
+      "total": 4,
+      "pass_at_1_pct": 100.0,
+      "prompt_tokens": 31811,
+      "cached_prompt_tokens": 24960,
+      "uncached_prompt_tokens": 6851,
+      "cache_hit_pct": 78.5,
+      "completion_tokens": 2820,
+      "total_tokens": 34631,
+      "billed_usd": 0.008243,
+      "wall_ms": 51584.5,
+      "zero_token_hits": 8,
+      "zk_cache_hits": 0,
+      "http_errors": 0,
+      "tasks": [
+        {
+          "task": "py-log-find-fix",
+          "passed": true,
+          "turns": 9,
+          "prompt_tokens": 14129,
+          "cached_prompt_tokens": 11904,
+          "uncached_prompt_tokens": 2225,
+          "cache_hit_pct": 84.3,
+          "completion_tokens": 604,
+          "total_tokens": 14733,
+          "billed_usd": 0.002417,
+          "wall_ms": 20463.0,
+          "zero_token_hits": 3,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 9
+          },
+          "detail": "----------------------------------------------------------------------\nRan 4 tests in 0.000s\n\nOK"
+        },
+        {
+          "task": "py-read-several-files",
+          "passed": true,
+          "turns": 5,
+          "prompt_tokens": 10209,
+          "cached_prompt_tokens": 8064,
+          "uncached_prompt_tokens": 2145,
+          "cache_hit_pct": 79.0,
+          "completion_tokens": 1217,
+          "total_tokens": 11426,
+          "billed_usd": 0.002989,
+          "wall_ms": 18406.3,
+          "zero_token_hits": 1,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 5
+          },
+          "detail": "----------------------------------------------------------------------\nRan 8 tests in 0.000s\n\nOK"
+        },
+        {
+          "task": "rs-refactor-two-files",
+          "passed": true,
+          "turns": 4,
+          "prompt_tokens": 5611,
+          "cached_prompt_tokens": 4096,
+          "uncached_prompt_tokens": 1515,
+          "cache_hit_pct": 73.0,
+          "completion_tokens": 479,
+          "total_tokens": 6090,
+          "billed_usd": 0.001607,
+          "wall_ms": 8187.8,
+          "zero_token_hits": 1,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 4
+          },
+          "detail": "passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+        },
+        {
+          "task": "rs-implement-function",
+          "passed": true,
+          "turns": 4,
+          "prompt_tokens": 1862,
+          "cached_prompt_tokens": 896,
+          "uncached_prompt_tokens": 966,
+          "cache_hit_pct": 48.1,
+          "completion_tokens": 520,
+          "total_tokens": 2382,
+          "billed_usd": 0.00123,
+          "wall_ms": 4527.4,
+          "zero_token_hits": 3,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 4
+          },
+          "detail": "ssed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 2 tests\n..\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+        }
+      ]
+    },
+    "gateway_cascade": {
+      "passed": 4,
+      "total": 4,
+      "pass_at_1_pct": 100.0,
+      "prompt_tokens": 48655,
+      "cached_prompt_tokens": 39552,
+      "uncached_prompt_tokens": 9103,
+      "cache_hit_pct": 81.3,
+      "completion_tokens": 4029,
+      "total_tokens": 52684,
+      "billed_usd": 0.009914,
+      "wall_ms": 78376.9,
+      "zero_token_hits": 8,
+      "zk_cache_hits": 0,
+      "http_errors": 0,
+      "tasks": [
+        {
+          "task": "py-log-find-fix",
+          "passed": true,
+          "turns": 15,
+          "prompt_tokens": 34061,
+          "cached_prompt_tokens": 28928,
+          "uncached_prompt_tokens": 5133,
+          "cache_hit_pct": 84.9,
+          "completion_tokens": 1926,
+          "total_tokens": 35987,
+          "billed_usd": 0.005434,
+          "wall_ms": 46892.3,
+          "zero_token_hits": 3,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "auto": 3,
+            "hf:zai-org/GLM-5.3-Flash": 1,
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 11
+          },
+          "detail": "----------------------------------------------------------------------\nRan 4 tests in 0.000s\n\nOK"
+        },
+        {
+          "task": "py-read-several-files",
+          "passed": true,
+          "turns": 4,
+          "prompt_tokens": 7363,
+          "cached_prompt_tokens": 6400,
+          "uncached_prompt_tokens": 963,
+          "cache_hit_pct": 86.9,
+          "completion_tokens": 1171,
+          "total_tokens": 8534,
+          "billed_usd": 0.002175,
+          "wall_ms": 15149.6,
+          "zero_token_hits": 1,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "auto": 1,
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 3
+          },
+          "detail": "----------------------------------------------------------------------\nRan 8 tests in 0.000s\n\nOK"
+        },
+        {
+          "task": "rs-refactor-two-files",
+          "passed": true,
+          "turns": 4,
+          "prompt_tokens": 5367,
+          "cached_prompt_tokens": 3200,
+          "uncached_prompt_tokens": 2167,
+          "cache_hit_pct": 59.6,
+          "completion_tokens": 368,
+          "total_tokens": 5735,
+          "billed_usd": 0.001093,
+          "wall_ms": 10475.9,
+          "zero_token_hits": 1,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "auto": 1,
+            "hf:zai-org/GLM-5.3-Flash": 1,
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 2
+          },
+          "detail": "passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+        },
+        {
+          "task": "rs-implement-function",
+          "passed": true,
+          "turns": 4,
+          "prompt_tokens": 1864,
+          "cached_prompt_tokens": 1024,
+          "uncached_prompt_tokens": 840,
+          "cache_hit_pct": 54.9,
+          "completion_tokens": 564,
+          "total_tokens": 2428,
+          "billed_usd": 0.001212,
+          "wall_ms": 5859.1,
+          "zero_token_hits": 3,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "auto": 3,
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 1
+          },
+          "detail": "ssed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 2 tests\n..\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+        }
+      ]
+    }
+  },
+  "deltas": {
+    "gateway_same": {
+      "pass_delta": 0,
+      "prompt_tokens_pct": -63.8,
+      "uncached_prompt_tokens_pct": -46.2,
+      "completion_tokens_pct": -56.3,
+      "total_tokens_pct": -63.3,
+      "billed_usd_pct": -53.3,
+      "wall_ms_pct": -54.0,
+      "cache_hit_pct_direct": 85.5,
+      "cache_hit_pct_arm": 78.5
+    },
+    "gateway_cascade": {
+      "pass_delta": 0,
+      "prompt_tokens_pct": -44.6,
+      "uncached_prompt_tokens_pct": -28.5,
+      "completion_tokens_pct": -37.5,
+      "total_tokens_pct": -44.1,
+      "billed_usd_pct": -43.8,
+      "wall_ms_pct": -30.1,
+      "cache_hit_pct_direct": 85.5,
+      "cache_hit_pct_arm": 81.3
+    }
+  }
+}

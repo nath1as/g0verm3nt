@@ -31,6 +31,11 @@ fn is_code_ext(path: &str) -> bool {
     EXTS.iter().any(|e| path.ends_with(e))
 }
 
+fn is_scout_doc_or_log_ext(path: &str) -> bool {
+    const EXTS: &[&str] = &[".log", ".md", ".json", ".toml", ".yaml", ".yml"];
+    EXTS.iter().any(|e| path.ends_with(e))
+}
+
 fn find_tool_name(req_json: &Value, candidates: &[&str]) -> Option<String> {
     let tools = req_json.get("tools").and_then(Value::as_array)?;
     for t in tools {
@@ -180,12 +185,16 @@ fn is_preceded_by_create_phrase(prompt_lower: &str, token: &str) -> bool {
         "create ",
         "into a new",
         "add a new",
+        "write their list to",
+        "write to ",
+        "save to ",
+        "output to ",
     ]
     .iter()
     .any(|p| prefix.contains(p))
 }
 
-fn extract_raw_prompt_code_files(prompt: &str) -> Vec<String> {
+fn extract_raw_prompt_paths_with(prompt: &str, allow_ext: fn(&str) -> bool) -> Vec<String> {
     let mut all = Vec::new();
     let mut seen = BTreeSet::new();
     for raw in prompt.split(|c: char| {
@@ -203,7 +212,7 @@ fn extract_raw_prompt_code_files(prompt: &str) -> Vec<String> {
             || cleaned.contains("..")
             || cleaned.contains('*')
             || cleaned.contains("http")
-            || !is_code_ext(cleaned)
+            || !allow_ext(cleaned)
         {
             continue;
         }
@@ -220,6 +229,10 @@ fn extract_raw_prompt_code_files(prompt: &str) -> Vec<String> {
     all
 }
 
+fn extract_raw_prompt_code_files(prompt: &str) -> Vec<String> {
+    extract_raw_prompt_paths_with(prompt, is_code_ext)
+}
+
 /// All non-runner, non-test code filenames explicitly named in the user prompt.
 pub(crate) fn extract_all_prompt_code_files(prompt: &str) -> Vec<String> {
     extract_raw_prompt_code_files(prompt)
@@ -228,11 +241,18 @@ pub(crate) fn extract_all_prompt_code_files(prompt: &str) -> Vec<String> {
         .collect()
 }
 
-fn extract_prompt_code_files(prompt: &str) -> Vec<String> {
+fn is_scoutable_ext(path: &str) -> bool {
+    is_code_ext(path) || is_scout_doc_or_log_ext(path)
+}
+
+fn extract_prompt_scout_files(prompt: &str) -> Vec<String> {
     let pl = prompt.to_ascii_lowercase();
-    let all: Vec<String> = extract_raw_prompt_code_files(prompt)
+    let all: Vec<String> = extract_raw_prompt_paths_with(prompt, is_scoutable_ext)
         .into_iter()
-        .filter(|p| !is_preceded_by_create_phrase(&pl, p))
+        .filter(|p| {
+            let base = p.rsplit('/').next().unwrap_or(p).to_ascii_lowercase();
+            base != "anomalies.txt" && !is_preceded_by_create_phrase(&pl, p)
+        })
         .collect();
     let non_runner: Vec<String> = all
         .iter()
@@ -289,7 +309,7 @@ pub fn try_zero_token_turn0_scout(
         find_tool_name(req_json, &["read_file", "read", "view_file", "get_file"])
     {
         let pkey = find_read_path_key(req_json, &read_tool);
-        for path in extract_prompt_code_files(&prompt) {
+        for path in extract_prompt_scout_files(&prompt) {
             if calls.len() >= MAX_SCOUT_CALLS {
                 break;
             }
@@ -1161,5 +1181,30 @@ mod tests {
         let mod_reads: Vec<&str> = b_mod.iter().filter_map(|c| c.arguments.get("path").and_then(Value::as_str)).collect();
         assert_eq!(mod_reads.len(), 9, "expected all 9 bare module stems: {mod_reads:?}");
         assert!(!mod_reads.iter().any(|p| p.starts_with("test_")));
+    }
+
+    #[test]
+    fn turn0_scout_reads_named_logs_and_docs_without_polluting_code_file_list() {
+        let tools = json!([
+            { "type": "function", "function": { "name": "list_files", "parameters": { "type": "object", "properties": {} } } },
+            { "type": "function", "function": { "name": "read_file", "parameters": { "type": "object", "properties": { "path": { "type": "string" } } } } }
+        ]);
+        let prompt = "Check `logs/nightly.log` and `FORMAT.md`, fix `analyze.py`, and write their list to `report.json`.";
+        let req = json!({
+            "tools": tools,
+            "messages": [{ "role": "user", "content": prompt }]
+        });
+        let calls = try_zero_token_turn0_scout(&req, UsageDialect::OpenAi).expect("scout");
+        let paths: Vec<&str> = calls
+            .iter()
+            .filter_map(|c| c.arguments.get("path").and_then(Value::as_str))
+            .collect();
+        assert!(paths.contains(&"logs/nightly.log"), "{paths:?}");
+        assert!(paths.contains(&"FORMAT.md"), "{paths:?}");
+        assert!(paths.contains(&"analyze.py"), "{paths:?}");
+        assert!(!paths.contains(&"report.json"), "must skip output target: {paths:?}");
+
+        let code_only = extract_all_prompt_code_files(prompt);
+        assert_eq!(code_only, vec!["analyze.py".to_string()]);
     }
 }

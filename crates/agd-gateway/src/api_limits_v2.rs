@@ -812,6 +812,390 @@ fn replace_whole_word(line: &str, old_id: &str, new_id: &str) -> Option<String> 
     }
 }
 
+fn is_skip_tests_prompt(req_json: &Value, dialect: UsageDialect) -> bool {
+    crate::api_limits_v9::first_user_text(req_json, dialect).is_some_and(|u| {
+        let ul = u.to_ascii_lowercase();
+        ul.contains("do not edit the test") || ul.contains("do not change the test")
+    })
+}
+
+fn verify_patched_syntax(path: &str, patched: &str) -> bool {
+    let lang = path.rsplit('.').next().unwrap_or("txt");
+    if matches!(
+        lang,
+        "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "go" | "java" | "c" | "h" | "cpp"
+    ) {
+        verify_completion_syntax(&format!("```{lang}\n{patched}\n```")).ok
+    } else {
+        true
+    }
+}
+
+fn module_stem_of(path: &str) -> Option<String> {
+    let p = path.strip_prefix("./").unwrap_or(path);
+    let base = p.rsplit('/').next().unwrap_or(p);
+    let stem = base
+        .strip_suffix(".py")
+        .or_else(|| base.strip_suffix(".rs"))?;
+    if stem.is_empty() || !stem.chars().all(is_ident_char) {
+        return None;
+    }
+    Some(stem.to_string())
+}
+
+fn extract_top_level_defs(text: &str, is_py: bool) -> std::collections::BTreeSet<String> {
+    let mut defs = std::collections::BTreeSet::new();
+    for line in text.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        let rest = if is_py {
+            line.strip_prefix("def ")
+                .or_else(|| line.strip_prefix("async def "))
+                .or_else(|| line.strip_prefix("class "))
+        } else {
+            line.strip_prefix("pub fn ")
+                .or_else(|| line.strip_prefix("pub async fn "))
+                .or_else(|| line.strip_prefix("pub struct "))
+                .or_else(|| line.strip_prefix("pub enum "))
+        };
+        if let Some(r) = rest {
+            let sym: String = r.chars().take_while(|c| is_ident_char(*c)).collect();
+            if sym.len() >= 3 && !is_generic_ident(&sym) {
+                defs.insert(sym);
+            }
+        }
+    }
+    defs
+}
+
+fn collect_moved_symbols_from_batch(
+    edits: &[(String, String, String)],
+    writes: &[(String, String)],
+) -> Vec<(String, String, String)> {
+    // Returns Vec<(old_mod, new_mod, sym)> for Python/Rust top-level symbols removed from one file
+    // and defined in another file in the same response batch.
+    let mut removed: Vec<(String, String, bool)> = Vec::new();
+    let mut added: Vec<(String, String, bool)> = Vec::new();
+    for (path, old_s, new_s) in edits {
+        let is_py = path.ends_with(".py");
+        let is_rs = path.ends_with(".rs");
+        if !is_py && !is_rs {
+            continue;
+        }
+        let old_defs = extract_top_level_defs(old_s, is_py);
+        let new_defs = extract_top_level_defs(new_s, is_py);
+        for sym in old_defs.difference(&new_defs) {
+            removed.push((path.clone(), sym.clone(), is_py));
+        }
+        for sym in new_defs.difference(&old_defs) {
+            added.push((path.clone(), sym.clone(), is_py));
+        }
+    }
+    for (path, content) in writes {
+        let is_py = path.ends_with(".py");
+        let is_rs = path.ends_with(".rs");
+        if !is_py && !is_rs {
+            continue;
+        }
+        for sym in extract_top_level_defs(content, is_py) {
+            added.push((path.clone(), sym, is_py));
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (old_p, sym, is_py) in removed {
+        if !is_py {
+            continue;
+        }
+        let Some(old_mod) = module_stem_of(&old_p) else {
+            continue;
+        };
+        let targets: Vec<&String> = added
+            .iter()
+            .filter(|(ap, asym, apy)| *apy && asym == &sym && ap != &old_p)
+            .map(|(ap, _, _)| ap)
+            .collect();
+        if targets.len() == 1
+            && let Some(new_mod) = module_stem_of(targets[0])
+            && new_mod != old_mod
+            && seen.insert((old_mod.clone(), new_mod.clone(), sym.clone()))
+        {
+            out.push((old_mod, new_mod, sym));
+        }
+    }
+    out
+}
+
+fn find_moved_import_sibling_edits(
+    req_json: &Value,
+    dialect: UsageDialect,
+    skip_paths: &std::collections::HashSet<String>,
+    moves: &[(String, String, String)],
+    budget: usize,
+) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    if budget == 0 || moves.is_empty() {
+        return out;
+    }
+    let skip_tests = is_skip_tests_prompt(req_json, dialect);
+    for (path, file_text) in collect_named_files_in_history(req_json, dialect) {
+        if !path.ends_with(".py") {
+            continue;
+        }
+        let p_norm = path.strip_prefix("./").unwrap_or(&path);
+        if skip_paths.contains(p_norm) || skip_paths.contains(&path) {
+            continue;
+        }
+        if skip_tests && is_test_path(p_norm) {
+            continue;
+        }
+        let mut line_edits: Vec<(String, String)> = Vec::new();
+        for line in file_text.lines() {
+            let trimmed = line.trim_start();
+            let indent = &line[..line.len() - trimmed.len()];
+            for (old_mod, new_mod, sym) in moves {
+                let prefix = format!("from {old_mod} import ");
+                let Some(imported) = trimmed.strip_prefix(&prefix) else {
+                    continue;
+                };
+                // Skip parenthesized multiline imports for soundness.
+                if imported.contains('(') || imported.contains(')') {
+                    continue;
+                }
+                let items: Vec<&str> = imported.split(',').map(str::trim).collect();
+                let matches_sym = |it: &str| {
+                    it == sym.as_str()
+                        || it
+                            .split_once(" as ")
+                            .is_some_and(|(base, _)| base.trim() == sym.as_str())
+                };
+                if !items.iter().any(|it| matches_sym(it)) {
+                    continue;
+                }
+                if file_text.matches(line).count() != 1 {
+                    continue;
+                }
+                let new_line = if items.len() == 1 {
+                    format!("{indent}from {new_mod} import {}", items[0])
+                } else {
+                    let kept: Vec<&str> =
+                        items.iter().copied().filter(|it| !matches_sym(it)).collect();
+                    let moved: Vec<&str> =
+                        items.iter().copied().filter(|it| matches_sym(it)).collect();
+                    format!(
+                        "{indent}from {old_mod} import {}\n{indent}from {new_mod} import {}",
+                        kept.join(", "),
+                        moved.join(", ")
+                    )
+                };
+                line_edits.push((line.to_string(), new_line));
+                break;
+            }
+        }
+        if line_edits.is_empty() || line_edits.len() > MAX_MATCH_LINES_PER_FILE {
+            continue;
+        }
+        let mut patched = file_text.clone();
+        for (old_l, new_l) in &line_edits {
+            patched = patched.replacen(old_l, new_l, 1);
+        }
+        if !verify_patched_syntax(&path, &patched) {
+            continue;
+        }
+        for (old_l, new_l) in line_edits {
+            out.push((path.clone(), old_l, new_l));
+            if out.len() >= budget {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+fn minimal_line_diff_pair(old_line: &str, new_line: &str) -> Option<(String, String)> {
+    if old_line == new_line {
+        return None;
+    }
+    let ob = old_line.as_bytes();
+    let nb = new_line.as_bytes();
+    let mut pre = 0usize;
+    let min_len = ob.len().min(nb.len());
+    while pre < min_len && ob[pre] == nb[pre] {
+        pre += 1;
+    }
+    let mut suf = 0usize;
+    while suf < min_len.saturating_sub(pre)
+        && ob[ob.len() - 1 - suf] == nb[nb.len() - 1 - suf]
+    {
+        suf += 1;
+    }
+    // Snap outward to char & identifier boundaries so partial identifiers aren't extracted.
+    while pre > 0
+        && (!old_line.is_char_boundary(pre)
+            || !new_line.is_char_boundary(pre)
+            || is_ident_char(ob[pre - 1] as char))
+    {
+        pre -= 1;
+    }
+    let mut o_end = ob.len() - suf;
+    let mut n_end = nb.len() - suf;
+    while o_end < ob.len()
+        && n_end < nb.len()
+        && (!old_line.is_char_boundary(o_end)
+            || !new_line.is_char_boundary(n_end)
+            || is_ident_char(ob[o_end] as char)
+            || is_ident_char(nb[n_end] as char))
+    {
+        o_end += 1;
+        n_end += 1;
+    }
+    let old_pat = old_line.get(pre..o_end)?.trim();
+    let new_pat = new_line.get(pre..n_end)?.trim();
+    if old_pat.is_empty()
+        || new_pat.is_empty()
+        || old_pat == new_pat
+        || old_pat.len() < 5
+        || old_pat.len() > 80
+        || new_pat.len() > 100
+        || old_pat.contains('\n')
+        || new_pat.contains('\n')
+    {
+        return None;
+    }
+    let has_ident = old_pat.chars().any(|c| c.is_ascii_alphabetic());
+    let has_struct = old_pat.contains('.')
+        || old_pat.contains('(')
+        || old_pat.contains('[')
+        || old_pat.contains("import ")
+        || old_pat.contains("from ");
+    if !has_ident || !has_struct {
+        return None;
+    }
+    Some((old_pat.to_string(), new_pat.to_string()))
+}
+
+fn detect_repeated_cross_file_patterns(
+    edits: &[(String, String, String)],
+) -> Vec<(String, String)> {
+    let mut pattern_files: BTreeMap<(String, String), std::collections::BTreeSet<String>> =
+        BTreeMap::new();
+    for (path, old_s, new_s) in edits {
+        let p_norm = path.strip_prefix("./").unwrap_or(path).to_string();
+        let ol: Vec<&str> = old_s.lines().collect();
+        let nl: Vec<&str> = new_s.lines().collect();
+        if ol.len() != nl.len() {
+            continue;
+        }
+        for (a, b) in ol.iter().zip(nl.iter()) {
+            if let Some(pair) = minimal_line_diff_pair(a, b) {
+                pattern_files
+                    .entry(pair)
+                    .or_default()
+                    .insert(p_norm.clone());
+            }
+        }
+    }
+    pattern_files
+        .into_iter()
+        .filter(|(_, files)| files.len() >= 2)
+        .map(|(pair, _)| pair)
+        .collect()
+}
+
+fn replace_pattern_clean_boundary(line: &str, old_pat: &str, new_pat: &str) -> Option<String> {
+    let mut out = String::with_capacity(line.len() + 16);
+    let mut i = 0usize;
+    let mut changed = false;
+    let left_is_ident = old_pat.chars().next().is_some_and(is_ident_char);
+    let right_is_ident = old_pat.chars().last().is_some_and(is_ident_char);
+    while let Some(rel) = line[i..].find(old_pat) {
+        let start = i + rel;
+        let end = start + old_pat.len();
+        let left_ok = !left_is_ident
+            || start == 0
+            || !line[..start].chars().last().is_some_and(is_ident_char);
+        let right_ok = !right_is_ident
+            || end == line.len()
+            || !line[end..].chars().next().is_some_and(is_ident_char);
+        out.push_str(&line[i..start]);
+        if left_ok && right_ok {
+            out.push_str(new_pat);
+            changed = true;
+        } else {
+            out.push_str(old_pat);
+        }
+        i = end;
+    }
+    if changed {
+        out.push_str(&line[i..]);
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn find_pattern_propagated_sibling_edits(
+    req_json: &Value,
+    dialect: UsageDialect,
+    skip_paths: &std::collections::HashSet<String>,
+    patterns: &[(String, String)],
+    budget: usize,
+) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    if budget == 0 || patterns.is_empty() {
+        return out;
+    }
+    let skip_tests = is_skip_tests_prompt(req_json, dialect);
+    for (path, file_text) in collect_named_files_in_history(req_json, dialect) {
+        let p_norm = path.strip_prefix("./").unwrap_or(&path);
+        if skip_paths.contains(p_norm) || skip_paths.contains(&path) {
+            continue;
+        }
+        if skip_tests && is_test_path(p_norm) {
+            continue;
+        }
+        let mut line_edits: Vec<(String, String)> = Vec::new();
+        for line in file_text.lines() {
+            if is_comment_line(line) {
+                continue;
+            }
+            let mut cur = line.to_string();
+            let mut touched = false;
+            for (old_p, new_p) in patterns {
+                if let Some(next) = replace_pattern_clean_boundary(&cur, old_p, new_p) {
+                    cur = next;
+                    touched = true;
+                }
+            }
+            if touched {
+                if file_text.matches(line).count() != 1 {
+                    line_edits.clear();
+                    break;
+                }
+                line_edits.push((line.to_string(), cur));
+            }
+        }
+        if line_edits.is_empty() || line_edits.len() > MAX_MATCH_LINES_PER_FILE {
+            continue;
+        }
+        let mut patched = file_text.clone();
+        for (old_l, new_l) in &line_edits {
+            patched = patched.replacen(old_l, new_l, 1);
+        }
+        if !verify_patched_syntax(&path, &patched) {
+            continue;
+        }
+        for (old_l, new_l) in line_edits {
+            out.push((path.clone(), old_l, new_l));
+            if out.len() >= budget {
+                return out;
+            }
+        }
+    }
+    out
+}
+
 fn find_propagated_sibling_edits(
     req_json: &Value,
     dialect: UsageDialect,
@@ -824,10 +1208,7 @@ fn find_propagated_sibling_edits(
     if budget == 0 {
         return out;
     }
-    let skip_tests = crate::api_limits_v9::first_user_text(req_json, dialect).is_some_and(|u| {
-        let ul = u.to_ascii_lowercase();
-        ul.contains("do not edit the test") || ul.contains("do not change the test")
-    });
+    let skip_tests = is_skip_tests_prompt(req_json, dialect);
     for (path, file_text) in collect_named_files_in_history(req_json, dialect) {
         let p_norm = path.strip_prefix("./").unwrap_or(&path);
         if skip_paths.contains(p_norm) || skip_paths.contains(&path) {
@@ -857,12 +1238,7 @@ fn find_propagated_sibling_edits(
         for (old_l, new_l) in &line_edits {
             patched = patched.replacen(old_l, new_l, 1);
         }
-        let lang = path.rsplit('.').next().unwrap_or("txt");
-        if matches!(
-            lang,
-            "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "go" | "java" | "c" | "h" | "cpp"
-        ) && !verify_completion_syntax(&format!("```{lang}\n{patched}\n```")).ok
-        {
+        if !verify_patched_syntax(&path, &patched) {
             continue;
         }
         for (old_l, new_l) in line_edits {
@@ -918,6 +1294,9 @@ pub fn propagate_symbol_rename_edits(
             };
             let mut renames: Vec<(String, String, String, String, String, String, String)> =
                 Vec::new();
+            let mut batch_edits: Vec<(String, String, String)> = Vec::new();
+            let mut batch_writes: Vec<(String, String)> = Vec::new();
+            let mut edit_template: Option<(String, String, String, String, String)> = None;
             for tc in tcs.iter() {
                 let raw_args = tc
                     .pointer("/function/arguments")
@@ -934,10 +1313,11 @@ pub fn propagate_symbol_rename_edits(
                     .find_map(|k| obj.get(k).and_then(Value::as_str))
                 {
                     skip_paths.insert(p.strip_prefix("./").unwrap_or(p).to_string());
+                    if let Some(content) = obj.get("content").and_then(Value::as_str) {
+                        batch_writes.push((p.to_string(), content.to_string()));
+                    }
                 }
-                if let Some((pk, ok, nk, _p, old_s, new_s)) = extract_edit_fields(obj)
-                    && let Some((old_id, new_id)) = detect_single_symbol_rename(&old_s, &new_s)
-                {
+                if let Some((pk, ok, nk, p, old_s, new_s)) = extract_edit_fields(obj) {
                     let tool_name = tc
                         .pointer("/function/name")
                         .and_then(Value::as_str)
@@ -948,15 +1328,27 @@ pub fn propagate_symbol_rename_edits(
                         .and_then(Value::as_str)
                         .unwrap_or("call_p")
                         .to_string();
-                    renames.push((
-                        tool_name,
-                        orig_id,
-                        pk.to_string(),
-                        ok.to_string(),
-                        nk.to_string(),
-                        old_id,
-                        new_id,
-                    ));
+                    if edit_template.is_none() {
+                        edit_template = Some((
+                            tool_name.clone(),
+                            orig_id.clone(),
+                            pk.to_string(),
+                            ok.to_string(),
+                            nk.to_string(),
+                        ));
+                    }
+                    batch_edits.push((p, old_s.clone(), new_s.clone()));
+                    if let Some((old_id, new_id)) = detect_single_symbol_rename(&old_s, &new_s) {
+                        renames.push((
+                            tool_name,
+                            orig_id,
+                            pk.to_string(),
+                            ok.to_string(),
+                            nk.to_string(),
+                            old_id,
+                            new_id,
+                        ));
+                    }
                 }
             }
             let mut added = 0usize;
@@ -981,6 +1373,57 @@ pub fn propagate_symbol_rename_edits(
                     m.insert(nk.clone(), Value::String(new_l));
                     tcs.push(json!({
                         "id": format!("{orig_id}_prop_{idx}"),
+                        "type": "function",
+                        "function": {
+                            "name": tool_name,
+                            "arguments": Value::Object(m).to_string()
+                        }
+                    }));
+                    added += 1;
+                }
+            }
+            if let Some((tool_name, orig_id, pk, ok, nk)) = edit_template {
+                let moves = collect_moved_symbols_from_batch(&batch_edits, &batch_writes);
+                let budget = MAX_PROPAGATED_FILES.saturating_sub(added);
+                for (idx, (path, old_l, new_l)) in
+                    find_moved_import_sibling_edits(req_json, dialect, &skip_paths, &moves, budget)
+                        .into_iter()
+                        .enumerate()
+                {
+                    skip_paths.insert(path.strip_prefix("./").unwrap_or(&path).to_string());
+                    let mut m = serde_json::Map::new();
+                    m.insert(pk.clone(), Value::String(path));
+                    m.insert(ok.clone(), Value::String(old_l));
+                    m.insert(nk.clone(), Value::String(new_l));
+                    tcs.push(json!({
+                        "id": format!("{orig_id}_mv_{idx}"),
+                        "type": "function",
+                        "function": {
+                            "name": tool_name,
+                            "arguments": Value::Object(m).to_string()
+                        }
+                    }));
+                    added += 1;
+                }
+                let patterns = detect_repeated_cross_file_patterns(&batch_edits);
+                let budget = MAX_PROPAGATED_FILES.saturating_sub(added);
+                for (idx, (path, old_l, new_l)) in find_pattern_propagated_sibling_edits(
+                    req_json,
+                    dialect,
+                    &skip_paths,
+                    &patterns,
+                    budget,
+                )
+                .into_iter()
+                .enumerate()
+                {
+                    skip_paths.insert(path.strip_prefix("./").unwrap_or(&path).to_string());
+                    let mut m = serde_json::Map::new();
+                    m.insert(pk.clone(), Value::String(path));
+                    m.insert(ok.clone(), Value::String(old_l));
+                    m.insert(nk.clone(), Value::String(new_l));
+                    tcs.push(json!({
+                        "id": format!("{orig_id}_pat_{idx}"),
                         "type": "function",
                         "function": {
                             "name": tool_name,
@@ -1614,6 +2057,87 @@ mod tests {
         let sib_args = tcs[2]["function"]["arguments"].as_str().unwrap();
         assert!(sib_args.contains("cli.py"), "{sib_args}");
         assert!(!sib_args.contains("test_stock.py"), "{sib_args}");
+    }
+
+    #[test]
+    fn propagates_moved_symbol_imports_and_repeated_cross_file_patterns() {
+        // 1. Import move: def parse_duration removed from cli.py, written into durations.py.
+        let req_mv = json!({
+            "messages": [
+                { "role": "user", "content": "Move parse_duration from cli.py to durations.py. Do not edit the tests." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "r1", "function": { "name": "read_file", "arguments": "{\"path\":\"cli.py\"}" } },
+                    { "id": "r2", "function": { "name": "read_file", "arguments": "{\"path\":\"scheduler.py\"}" } },
+                    { "id": "r3", "function": { "name": "read_file", "arguments": "{\"path\":\"test_cli.py\"}" } }
+                ] },
+                { "role": "tool", "tool_call_id": "r1", "content": "def parse_duration(s):\n    return int(s)\n" },
+                { "role": "tool", "tool_call_id": "r2", "content": "from cli import parse_duration, fmt\n\ndef run(x):\n    return parse_duration(x)\n" },
+                { "role": "tool", "tool_call_id": "r3", "content": "from cli import parse_duration\n" }
+            ]
+        });
+        let mut resp_mv = json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [
+                        {
+                            "id": "e1", "type": "function",
+                            "function": {
+                                "name": "edit_file",
+                                "arguments": "{\"path\":\"cli.py\",\"old_string\":\"def parse_duration(s):\\n    return int(s)\\n\",\"new_string\":\"\"}"
+                            }
+                        },
+                        {
+                            "id": "w1", "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": "{\"path\":\"durations.py\",\"content\":\"def parse_duration(s):\\n    return int(s)\\n\"}"
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+        assert_eq!(propagate_symbol_rename_edits(&req_mv, &mut resp_mv, UsageDialect::OpenAi), 1);
+        let tcs = resp_mv["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+        let mv_args = tcs[2]["function"]["arguments"].as_str().unwrap();
+        assert!(mv_args.contains("scheduler.py"), "{mv_args}");
+        assert!(mv_args.contains("from cli import fmt\\nfrom durations import parse_duration"), "{mv_args}");
+        assert!(!mv_args.contains("test_cli.py"), "{mv_args}");
+
+        // 2. Repeated cross-file structural transform: item[0] -> item.sku seen in 2 files.
+        let req_pat = json!({
+            "messages": [
+                { "role": "user", "content": "Migrate tuples to Record." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "r1", "function": { "name": "read_file", "arguments": "{\"path\":\"a.py\"}" } },
+                    { "id": "r2", "function": { "name": "read_file", "arguments": "{\"path\":\"b.py\"}" } },
+                    { "id": "r3", "function": { "name": "read_file", "arguments": "{\"path\":\"c.py\"}" } }
+                ] },
+                { "role": "tool", "tool_call_id": "r1", "content": "def fa(item):\n    return item[0]\n" },
+                { "role": "tool", "tool_call_id": "r2", "content": "def fb(item):\n    return item[0]\n" },
+                { "role": "tool", "tool_call_id": "r3", "content": "def fc(item):\n    return item[0] + ''\n" }
+            ]
+        });
+        let mut resp_pat = json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [
+                        {
+                            "id": "e1", "type": "function",
+                            "function": { "name": "edit_file", "arguments": "{\"path\":\"a.py\",\"old_string\":\"    return item[0]\",\"new_string\":\"    return item.sku\"}" }
+                        },
+                        {
+                            "id": "e2", "type": "function",
+                            "function": { "name": "edit_file", "arguments": "{\"path\":\"b.py\",\"old_string\":\"    return item[0]\",\"new_string\":\"    return item.sku\"}" }
+                        }
+                    ]
+                }
+            }]
+        });
+        assert_eq!(propagate_symbol_rename_edits(&req_pat, &mut resp_pat, UsageDialect::OpenAi), 1);
+        let pat_args = resp_pat["choices"][0]["message"]["tool_calls"][2]["function"]["arguments"].as_str().unwrap();
+        assert!(pat_args.contains("c.py"), "{pat_args}");
+        assert!(pat_args.contains("item.sku"), "{pat_args}");
     }
 
     #[test]

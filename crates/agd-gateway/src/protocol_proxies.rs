@@ -608,7 +608,30 @@ pub async fn handle_anthropic_messages(
     } else {
         0
     };
-    if meta.compact_out && !meta.gbnf_patch {
+    let model_perf_key_a = format!(
+        "{}|{}",
+        cfg.endpoint_url.as_deref().unwrap_or(""),
+        req_json
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|m| !matches!(*m, "auto" | "g0verm3nt/auto"))
+            .unwrap_or(&cfg.default_model)
+    );
+    if let Some(perf) = meta.endpoint_perf.as_deref() {
+        crate::api_limits_v11::observe_trailing_edit_tool_results(
+            &req_json,
+            UsageDialect::Anthropic,
+            perf,
+            &model_perf_key_a,
+        );
+    }
+    let effective_compact_out_a = meta.compact_out
+        && !meta.gbnf_patch
+        && !meta
+            .endpoint_perf
+            .as_deref()
+            .is_some_and(|p| p.is_compact_out_disabled(&model_perf_key_a));
+    if effective_compact_out_a {
         let _ = crate::api_limits::number_read_file_tool_outputs(&mut req_json, UsageDialect::Anthropic);
     }
     let msg_saved = msg_saved_pre
@@ -640,8 +663,31 @@ pub async fn handle_anthropic_messages(
     let tokens_saved =
         ((msg_saved.saturating_add(tool_saved).saturating_add(cliff_saved)) / 4) as u64;
 
-    let (selected_model, tier_route) =
+    let (mut selected_model, mut tier_route) =
         select_anthropic_model_tier(&req_json, cfg, meta.auto_routing, loop_detected);
+    if tier_route == "fast"
+        && cfg
+            .fast_endpoint_url
+            .as_deref()
+            .is_none_or(|u| u.is_empty())
+    {
+        let dec = crate::jepa_router::route_request(&req_json);
+        let feat = crate::jepa_router::extract_request_features(&req_json);
+        let has_real =
+            crate::api_limits_v11::has_real_assistant_turn(&req_json, UsageDialect::Anthropic);
+        let est_pt = (req_json.to_string().len() / 4) as u64;
+        if !crate::jepa_router::cascade_worth_speculating(
+            &cfg.default_model,
+            &selected_model,
+            dec.regime,
+            &feat,
+            has_real,
+            est_pt,
+        ) {
+            selected_model = cfg.default_model.clone();
+            tier_route = "standard";
+        }
+    }
     req_json["model"] = Value::String(selected_model.clone());
 
     if let Some(pool) = meta.shared_pool.as_deref()
@@ -855,7 +901,7 @@ pub async fn handle_anthropic_messages(
             UsageDialect::Anthropic,
         );
     }
-    if meta.compact_out {
+    if effective_compact_out_a {
         crate::api_limits::append_compact_out_directive(&mut req_json, UsageDialect::Anthropic);
     }
     if meta.tight_output {
@@ -1087,7 +1133,6 @@ pub async fn handle_anthropic_messages(
             body = body_r;
         }
     }
-    let mut selected_model = selected_model;
     let mut route = tier_route.to_string();
     let mut truncation_escalated = false;
     let mut virtual_tool_hops: u8 = 0;
@@ -1527,7 +1572,30 @@ pub async fn handle_openai_responses(
     } else {
         0
     };
-    if meta.compact_out && !meta.gbnf_patch {
+    let model_perf_key_r = format!(
+        "{}|{}",
+        cfg.endpoint_url.as_deref().unwrap_or(""),
+        req_json
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|m| !matches!(*m, "auto" | "g0verm3nt/auto"))
+            .unwrap_or(&cfg.default_model)
+    );
+    if let Some(perf) = meta.endpoint_perf.as_deref() {
+        crate::api_limits_v11::observe_trailing_edit_tool_results(
+            &req_json,
+            UsageDialect::OpenAiResponses,
+            perf,
+            &model_perf_key_r,
+        );
+    }
+    let effective_compact_out_r = meta.compact_out
+        && !meta.gbnf_patch
+        && !meta
+            .endpoint_perf
+            .as_deref()
+            .is_some_and(|p| p.is_compact_out_disabled(&model_perf_key_r));
+    if effective_compact_out_r {
         let _ = crate::api_limits::number_read_file_tool_outputs(
             &mut req_json,
             UsageDialect::OpenAiResponses,
@@ -1573,6 +1641,31 @@ pub async fn handle_openai_responses(
     if loop_detected && tier_route == "fast" {
         selected_model = cfg.default_model.clone();
         tier_route = "standard";
+    }
+    if tier_route == "fast"
+        && cfg
+            .fast_endpoint_url
+            .as_deref()
+            .is_none_or(|u| u.is_empty())
+    {
+        let dec = crate::jepa_router::route_request(&req_json);
+        let feat = crate::jepa_router::extract_request_features(&req_json);
+        let has_real = crate::api_limits_v11::has_real_assistant_turn(
+            &req_json,
+            UsageDialect::OpenAiResponses,
+        );
+        let est_pt = (req_json.to_string().len() / 4) as u64;
+        if !crate::jepa_router::cascade_worth_speculating(
+            &cfg.default_model,
+            &selected_model,
+            dec.regime,
+            &feat,
+            has_real,
+            est_pt,
+        ) {
+            selected_model = cfg.default_model.clone();
+            tier_route = "standard";
+        }
     }
     req_json["model"] = Value::String(selected_model.clone());
 
@@ -1781,7 +1874,7 @@ pub async fn handle_openai_responses(
             UsageDialect::OpenAiResponses,
         );
     }
-    if meta.compact_out {
+    if effective_compact_out_r {
         crate::api_limits::append_compact_out_directive(
             &mut req_json,
             UsageDialect::OpenAiResponses,

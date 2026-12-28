@@ -623,6 +623,77 @@ pub fn route_request_calibrated(
     }
 }
 
+/// Approximate commercial list pricing `(input, cached_input, output)` USD per 1M tokens.
+pub fn estimate_model_price_usd_per_mtok(model: &str) -> Option<(f64, f64, f64)> {
+    let m = model.to_ascii_lowercase();
+    if m.contains("glm-5.3-flash") || m.contains("glm-4-flash") {
+        Some((0.15, 0.04, 0.50))
+    } else if m.contains("glm-5.3") {
+        Some((1.40, 0.26, 4.40))
+    } else if m.contains("deepseek-v4.1-flash") || m.contains("deepseek-v3") || m.contains("deepseek-chat") {
+        Some((0.60, 0.03, 1.20))
+    } else if m.contains("ergo") {
+        Some((1.00, 0.03, 3.00))
+    } else if m.contains("kimi-k3.1-pro") || m.contains("kimi-k2") {
+        Some((2.00, 0.20, 10.00))
+    } else if m.contains("opus") {
+        Some((15.0, 1.50, 75.0))
+    } else if m.contains("sonnet") {
+        Some((3.0, 0.30, 15.0))
+    } else if m.contains("haiku") {
+        Some((0.80, 0.08, 4.0))
+    } else if m.contains("gpt-5-mini") || m.contains("gpt-4o-mini") {
+        Some((0.15, 0.04, 0.60))
+    } else if m.contains("gpt-5") || m.contains("gpt-4o") {
+        Some((2.50, 0.25, 10.0))
+    } else if m.contains("qwen3-coder") || m.contains("qwen4") {
+        Some((0.20, 0.02, 0.80))
+    } else {
+        None
+    }
+}
+
+/// Price-spread-aware cascade gate.
+///
+/// Against expensive frontier tiers (`out_spread >= 5x` or `in_spread >= 4x`), speculating on
+/// `fast` pays off overwhelmingly. Against already-cheap standard tiers (e.g., DeepSeek-V4.1-Flash
+/// at 2.4x GLM output and lower cached input), mid-session switching or multi-file speculative
+/// drafts double cold prefills and lose money on escalation.
+pub fn cascade_worth_speculating(
+    std_model: &str,
+    fast_model: &str,
+    regime: RoutingRegime,
+    features: &RequestFeatures,
+    has_real_assistant: bool,
+    est_prompt_tokens: u64,
+) -> bool {
+    if std_model == fast_model {
+        return true;
+    }
+    let (Some((std_in, std_cached, std_out)), Some((fast_in, fast_cached, fast_out))) = (
+        estimate_model_price_usd_per_mtok(std_model),
+        estimate_model_price_usd_per_mtok(fast_model),
+    ) else {
+        return true;
+    };
+    let out_spread = std_out / fast_out.max(0.01);
+    let in_spread = std_in / fast_in.max(0.01);
+    if out_spread >= 5.0 || (in_spread >= 4.0 && std_cached > fast_cached) {
+        return true;
+    }
+    if has_real_assistant {
+        return false;
+    }
+    if regime == RoutingRegime::SpeculativeDraft
+        && (features.code_snippet_count >= 3
+            || features.error_severity >= 0.5
+            || est_prompt_tokens >= 2_500)
+    {
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -841,5 +912,54 @@ mod tests {
         assert_eq!(route_request(&big).disturbance_mode, DisturbanceMode::ContextPressure);
         let ok = json!({ "messages": [{ "role": "user", "content": "Rename x to y" }] });
         assert_eq!(route_request(&ok).disturbance_mode, DisturbanceMode::Nominal);
+    }
+
+    #[test]
+    fn price_spread_cascade_gates_low_spread_mid_session_and_keeps_high_spread() {
+        let feat_small = RequestFeatures {
+            code_snippet_count: 1,
+            error_severity: 0.0,
+            ..Default::default()
+        };
+        let feat_multi = RequestFeatures {
+            code_snippet_count: 4,
+            error_severity: 0.5,
+            ..Default::default()
+        };
+        // High spread (Kimi 20x output): cascade aggressively even mid-session / multi-file.
+        assert!(cascade_worth_speculating(
+            "hf:moonshotai/Kimi-K3.1-Pro",
+            "hf:zai-org/GLM-5.3-Flash",
+            RoutingRegime::SpeculativeDraft,
+            &feat_multi,
+            true,
+            5_000,
+        ));
+        // Low spread (DeepSeek-V4.1-Flash 2.4x output): allow Turn-1 PureFast single-file,
+        // block mid-session switches and multi-file/error speculative drafts.
+        assert!(cascade_worth_speculating(
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "hf:zai-org/GLM-5.3-Flash",
+            RoutingRegime::PureFast,
+            &feat_small,
+            false,
+            900,
+        ));
+        assert!(!cascade_worth_speculating(
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "hf:zai-org/GLM-5.3-Flash",
+            RoutingRegime::PureFast,
+            &feat_small,
+            true,
+            900,
+        ));
+        assert!(!cascade_worth_speculating(
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "hf:zai-org/GLM-5.3-Flash",
+            RoutingRegime::SpeculativeDraft,
+            &feat_multi,
+            false,
+            3_000,
+        ));
     }
 }

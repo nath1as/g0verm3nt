@@ -20,8 +20,11 @@ use crate::proxy_accel::{
     find_all_file_contents_in_history_with_last, find_edit_tool_spec,
 };
 
+/// Minimum file line count required before emitting `<n>|` line-number prefixes.
+pub const MIN_PIPE_NUMBER_LINES: usize = 50;
+
 /// Opt-in system directive injected when the client sends `X-Agd-Compact-Out: true` and an edit tool exists.
-pub const COMPACT_OUT_DIRECTIVE: &str = "\nCompact edit mode: read_file lines are prefixed with `<n>|` (do NOT include `<n>|` in new_string). For edit_file, set old_string to \"@L<start>-L<end>\" (or \"@L<n>\", 1-based inclusive) instead of quoting existing lines.";
+pub const COMPACT_OUT_DIRECTIVE: &str = "\nCompact edit mode: read_file outputs with >=50 lines are prefixed with `<n>|` (do NOT include `<n>|` in new_string). For `<n>|`-numbered files, set edit_file old_string to \"@L<start>-L<end>\" (or \"@L<n>\", 1-based inclusive); for shorter unnumbered files, pass verbatim old_string.";
 
 const MAX_REHYDRATE_SPAN: usize = 200;
 const MAX_BATCH_SIBLINGS: usize = 2;
@@ -143,6 +146,7 @@ fn is_code_ext_pipe(path: &str) -> bool {
 
 fn should_skip_pipe_numbering(text: &str) -> bool {
     text.is_empty()
+        || text.lines().count() < MIN_PIPE_NUMBER_LINES
         || text.starts_with("1|")
         || text.starts_with("1: ")
         || text.contains("[unchanged:")
@@ -1544,10 +1548,315 @@ fn trailing_tool_outputs_and_edit_state(
     (trailing, edit_succeeded)
 }
 
+fn parse_last_py_traceback_frame(diag: &str) -> Option<(String, usize)> {
+    let mut last_frame: Option<(String, usize)> = None;
+    for line in diag.lines() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("File \"")
+            && let Some((path, after_path)) = rest.split_once("\", line ")
+        {
+            let line_num: String = after_path
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .map(|b| b as char)
+                .collect();
+            if let Ok(n) = line_num.parse::<usize>()
+                && n > 0
+                && !path.is_empty()
+                && !path.contains('<')
+            {
+                let norm = path.strip_prefix("./").unwrap_or(path).to_string();
+                last_frame = Some((norm, n));
+            }
+        }
+    }
+    last_frame
+}
+
+fn parse_py_nameerror_symbol(diag: &str) -> Option<String> {
+    for line in diag.lines().rev() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("NameError: name '")
+            && let Some((sym, _)) = rest.split_once("' is not defined")
+            && !sym.is_empty()
+            && sym.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Some(sym.to_string());
+        }
+    }
+    None
+}
+
+fn parse_py_keyerror_key(diag: &str) -> Option<String> {
+    for line in diag.lines().rev() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("KeyError: ") {
+            let trimmed = rest.trim();
+            if let Some(inner) = trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                })
+                && !inner.is_empty()
+                && inner
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                return Some(inner.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn py_file_matches_frame(canon_path: &str, frame_path: &str) -> bool {
+    let cp = canon_path.strip_prefix("./").unwrap_or(canon_path);
+    let fp = frame_path.strip_prefix("./").unwrap_or(frame_path);
+    cp == fp || fp.ends_with(&format!("/{cp}")) || cp.ends_with(&format!("/{fp}"))
+}
+
+fn py_file_defines_top_level_symbol(content: &str, sym: &str) -> bool {
+    content.lines().any(|line| {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return false;
+        }
+        for prefix in ["def ", "async def ", "class "] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if name == sym {
+                    return true;
+                }
+            }
+        }
+        if let Some(rest) = line.strip_prefix(sym) {
+            let r = rest.trim_start();
+            if r.starts_with('=') && !r.starts_with("==") {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+fn try_nameerror_import_fix(
+    loaded: &[(String, String)],
+    last_diag: &str,
+) -> Option<(String, String, String)> {
+    let sym = parse_py_nameerror_symbol(last_diag)?;
+    let (frame_path, _line_no) = parse_last_py_traceback_frame(last_diag)?;
+    let (target_path, target_text) = loaded
+        .iter()
+        .find(|(p, _)| p.ends_with(".py") && py_file_matches_frame(p, &frame_path))?;
+    if is_test_source_path(target_path) {
+        return None;
+    }
+    let providers: Vec<&String> = loaded
+        .iter()
+        .filter(|(p, txt)| {
+            p.ends_with(".py")
+                && p != target_path
+                && !is_test_source_path(p)
+                && py_file_defines_top_level_symbol(txt, &sym)
+        })
+        .map(|(p, _)| p)
+        .collect();
+    if providers.len() != 1 {
+        return None;
+    }
+    let prov = providers[0].strip_prefix("./").unwrap_or(providers[0]);
+    let mod_stem = prov
+        .strip_suffix(".py")?
+        .replace('/', ".");
+    if mod_stem.is_empty()
+        || !mod_stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+    {
+        return None;
+    }
+    let import_line = format!("from {mod_stem} import {sym}");
+    if target_text.contains(&import_line) {
+        return None;
+    }
+
+    // Insert after the last top-level import line, or before the first non-docstring line.
+    let lines: Vec<&str> = target_text.lines().collect();
+    let mut last_import_idx: Option<usize> = None;
+    let mut in_doc = false;
+    let mut first_code_idx: Option<usize> = None;
+    for (idx, raw) in lines.iter().enumerate() {
+        let t = raw.trim();
+        let dq = t.matches("\"\"\"").count();
+        let sq = t.matches("'''").count();
+        if in_doc || dq > 0 || sq > 0 {
+            if dq % 2 == 1 || sq % 2 == 1 {
+                in_doc = !in_doc;
+            }
+            continue;
+        }
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if first_code_idx.is_none() {
+            first_code_idx = Some(idx);
+        }
+        if !raw.starts_with(' ')
+            && !raw.starts_with('\t')
+            && (raw.starts_with("import ") || raw.starts_with("from "))
+        {
+            last_import_idx = Some(idx);
+        } else if last_import_idx.is_some() {
+            break;
+        }
+    }
+    let (old_line, new_lines) = if let Some(li) = last_import_idx {
+        let anchor = lines[li];
+        if target_text.matches(anchor).count() != 1 {
+            return None;
+        }
+        (anchor.to_string(), format!("{anchor}\n{import_line}"))
+    } else {
+        let ci = first_code_idx?;
+        let anchor = lines[ci];
+        if target_text.matches(anchor).count() != 1 {
+            return None;
+        }
+        (anchor.to_string(), format!("{import_line}\n{anchor}"))
+    };
+    let patched = target_text.replacen(&old_line, &new_lines, 1);
+    if !verify_completion_syntax(&format!("```py\n{patched}\n```")).ok {
+        return None;
+    }
+    Some((target_path.clone(), old_line, new_lines))
+}
+
+fn find_witnessed_default_for_key(
+    loaded: &[(String, String)],
+    target_text: &str,
+    key: &str,
+    user_prompt: &str,
+) -> Option<String> {
+    let key_upper = key.to_ascii_uppercase().replace('-', "_");
+    let exact_const = format!("DEFAULT_{key_upper}");
+    let retry_const = format!("DEFAULT_RETRY_{key_upper}");
+    let is_valid_py_default = |v: &str| {
+        !v.is_empty()
+            && v.len() <= 24
+            && (v.parse::<i64>().is_ok()
+                || v.parse::<f64>().is_ok()
+                || matches!(v, "None" | "True" | "False" | "\"\"" | "''" | "[]" | "{}"))
+    };
+
+    // 1. Top-level constant in the same file (e.g. DEFAULT_LIMIT = 3 or DEFAULT_RETRY_LIMIT = 3).
+    for line in target_text.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        if let Some((lhs, rhs)) = line.split_once('=') {
+            let name = lhs.trim();
+            let val = rhs.split('#').next().unwrap_or("").trim();
+            if (name == exact_const || name == retry_const) && is_valid_py_default(val) {
+                return Some(name.to_string());
+            }
+        }
+    }
+    // 2. Sibling loaded file calling `.get('<key>', <val>)` or `.get("<key>", <val>)`.
+    let mut sib_defaults: Vec<String> = Vec::new();
+    for (_, txt) in loaded {
+        for pat in [format!(".get('{key}', "), format!(".get(\"{key}\", ")] {
+            let mut search = txt.as_str();
+            while let Some(pos) = search.find(&pat) {
+                let after = &search[pos + pat.len()..];
+                if let Some((raw_val, _)) = after.split_once(')') {
+                    let val = raw_val.trim();
+                    if is_valid_py_default(val) && !sib_defaults.contains(&val.to_string()) {
+                        sib_defaults.push(val.to_string());
+                    }
+                }
+                search = after;
+            }
+        }
+    }
+    if sib_defaults.len() == 1 {
+        return sib_defaults.pop();
+    }
+    // 3. Explicit default stated in user prompt (e.g. "default limit of 3" or "limit defaults to 0").
+    let key_l = key.to_ascii_lowercase();
+    for src in [user_prompt, target_text] {
+        for line in src.lines() {
+            let ll = line.to_ascii_lowercase();
+            if !ll.contains(&key_l) {
+                continue;
+            }
+            for cue in ["defaults to ", "default to ", "default of ", "default="] {
+                if let Some(pos) = ll.find(cue) {
+                    let after = line[pos + cue.len()..].trim_start();
+                    let tok = after
+                        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | '.' | '"'))
+                        .next()
+                        .unwrap_or("");
+                    if is_valid_py_default(tok) {
+                        return Some(tok.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn try_keyerror_witnessed_default_fix(
+    loaded: &[(String, String)],
+    last_diag: &str,
+    user_prompt: &str,
+) -> Option<(String, String, String)> {
+    let key = parse_py_keyerror_key(last_diag)?;
+    let (frame_path, line_no) = parse_last_py_traceback_frame(last_diag)?;
+    let (target_path, target_text) = loaded
+        .iter()
+        .find(|(p, _)| p.ends_with(".py") && py_file_matches_frame(p, &frame_path))?;
+    if is_test_source_path(target_path) {
+        return None;
+    }
+    let lines: Vec<&str> = target_text.lines().collect();
+    if line_no == 0 || line_no > lines.len() {
+        return None;
+    }
+    let orig = lines[line_no - 1];
+    if target_text.matches(orig).count() != 1 {
+        return None;
+    }
+    let default_expr = find_witnessed_default_for_key(loaded, target_text, &key, user_prompt)?;
+    let (sub_old, quote) = if orig.contains(&format!("['{key}']")) {
+        (format!("['{key}']"), '\'')
+    } else if orig.contains(&format!("[\"{key}\"]")) {
+        (format!("[\"{key}\"]"), '"')
+    } else {
+        return None;
+    };
+    if orig.matches(&sub_old).count() != 1 {
+        return None;
+    }
+    let sub_new = format!(".get({quote}{key}{quote}, {default_expr})");
+    let fixed = orig.replacen(&sub_old, &sub_new, 1);
+    let patched = target_text.replacen(orig, &fixed, 1);
+    if !verify_completion_syntax(&format!("```py\n{patched}\n```")).ok {
+        return None;
+    }
+    Some((target_path.clone(), orig.to_string(), fixed))
+}
+
 /// Breakthrough #5: assertion-driven zero-token boundary-guard synthesis.
 /// Scans all trailing tool outputs (supporting parallel Turn-0 scout batches) when no edit
-/// has succeeded yet, synthesizing a unique verified fix for either off-by-one assertions or
-/// docstring-vs-code boolean boundary contradictions.
+/// has succeeded yet, synthesizing a unique verified fix for off-by-one assertions,
+/// docstring-vs-code boolean boundary contradictions, unique missing Python imports (`NameError`),
+/// or witnessed `KeyError` defaults.
 pub fn try_assertion_guard_tool_call_intercept(
     req_json: &Value,
     dialect: UsageDialect,
@@ -1558,9 +1867,12 @@ pub fn try_assertion_guard_tool_call_intercept(
         return None;
     }
 
-    let last_diag = trailing_outputs
-        .iter()
-        .find(|t| parse_off_by_one_assertion(t).is_some() || has_boolean_mismatch_failure(t))?;
+    let last_diag = trailing_outputs.iter().find(|t| {
+        parse_off_by_one_assertion(t).is_some()
+            || has_boolean_mismatch_failure(t)
+            || parse_py_nameerror_symbol(t).is_some()
+            || parse_py_keyerror_key(t).is_some()
+    })?;
     let failure_opt = parse_off_by_one_assertion(last_diag);
     let mut loaded: Vec<(String, String)> = Vec::new();
     let mut seen_paths = HashSet::new();
@@ -1574,7 +1886,12 @@ pub fn try_assertion_guard_tool_call_intercept(
             loaded.push((canon_path, content));
         }
     }
-    if loaded.is_empty() {
+    // Always also gather explicitly read `.py` files when handling NameError/KeyError so
+    // sibling providers and witnessed defaults are visible.
+    if loaded.is_empty()
+        || parse_py_nameerror_symbol(last_diag).is_some()
+        || parse_py_keyerror_key(last_diag).is_some()
+    {
         // Fallback for unittest/cargo test outputs that only print the test file path:
         // scan all explicitly read code files in history (strict uniqueness still applies).
         let items = match dialect {
@@ -1622,6 +1939,39 @@ pub fn try_assertion_guard_tool_call_intercept(
     }
 
     let Some(failure) = failure_opt else {
+        if parse_py_nameerror_symbol(last_diag).is_some()
+            && let Some((path, old_string, new_string)) =
+                try_nameerror_import_fix(&loaded, last_diag)
+        {
+            let mut args = serde_json::Map::new();
+            args.insert(edit_tool.path_key, Value::String(path));
+            args.insert(edit_tool.old_key, Value::String(old_string));
+            args.insert(edit_tool.new_key, Value::String(new_string));
+            return Some(SynthesizedToolCall {
+                tool_name: edit_tool.tool_name,
+                call_id: "call_aess_imp_1".to_string(),
+                arguments: Value::Object(args),
+                family: "nameerror_import_synth",
+            });
+        }
+        if parse_py_keyerror_key(last_diag).is_some() {
+            let user_prompt =
+                crate::api_limits_v9::first_user_text(req_json, dialect).unwrap_or_default();
+            if let Some((path, old_string, new_string)) =
+                try_keyerror_witnessed_default_fix(&loaded, last_diag, &user_prompt)
+            {
+                let mut args = serde_json::Map::new();
+                args.insert(edit_tool.path_key, Value::String(path));
+                args.insert(edit_tool.old_key, Value::String(old_string));
+                args.insert(edit_tool.new_key, Value::String(new_string));
+                return Some(SynthesizedToolCall {
+                    tool_name: edit_tool.tool_name,
+                    call_id: "call_aess_key_1".to_string(),
+                    arguments: Value::Object(args),
+                    family: "keyerror_witnessed_default_synth",
+                });
+            }
+        }
         let (path, old_string, new_string) =
             try_boolean_boundary_contradiction_fix(&loaded, last_diag)?;
         let mut args = serde_json::Map::new();
@@ -1966,7 +2316,11 @@ mod tests {
 
     #[test]
     fn pipe_numbering_context_expansion_and_prefix_stripping_work() {
-        let code = "def a():\n    return 0\ndef b():\n    return 0\ndef c():\n    return 1\n";
+        let short_code = "def a():\n    return 0\ndef b():\n    return 0\ndef c():\n    return 1\n";
+        let mut long_code = String::new();
+        for i in 1..=55 {
+            long_code.push_str(&format!("def f_{i}():\n    return {i}\n"));
+        }
         let mut req = json!({
             "tools": [
                 { "type": "function", "function": { "name": "read_file", "parameters": { "properties": { "path": { "type": "string" } } } } },
@@ -1974,16 +2328,19 @@ mod tests {
             ],
             "messages": [
                 { "role": "assistant", "tool_calls": [
-                    { "id": "r1", "function": { "name": "read_file", "arguments": "{\"path\":\"m.py\"}" } },
+                    { "id": "r_short", "function": { "name": "read_file", "arguments": "{\"path\":\"short.py\"}" } },
+                    { "id": "r_long", "function": { "name": "read_file", "arguments": "{\"path\":\"long.py\"}" } },
                     { "id": "l1", "function": { "name": "list_files", "arguments": "{}" } }
                 ] },
-                { "role": "tool", "tool_call_id": "r1", "content": code },
-                { "role": "tool", "tool_call_id": "l1", "content": "m.py\ntest_m.py" }
+                { "role": "tool", "tool_call_id": "r_short", "content": short_code },
+                { "role": "tool", "tool_call_id": "r_long", "content": long_code },
+                { "role": "tool", "tool_call_id": "l1", "content": "short.py\nlong.py\ntest_m.py" }
             ]
         });
         assert_eq!(number_read_file_tool_outputs(&mut req, UsageDialect::OpenAi), 1);
-        assert!(req["messages"][1]["content"].as_str().unwrap().starts_with("1|def a():\n2|"));
-        assert_eq!(req["messages"][2]["content"], "m.py\ntest_m.py");
+        assert_eq!(req["messages"][1]["content"].as_str().unwrap(), short_code);
+        assert!(req["messages"][2]["content"].as_str().unwrap().starts_with("1|def f_1():\n2|"));
+        assert_eq!(req["messages"][3]["content"], "short.py\nlong.py\ntest_m.py");
         assert_eq!(number_read_file_tool_outputs(&mut req, UsageDialect::OpenAi), 0);
 
         // Rehydrate against unnumbered history: duplicate line `@L4` auto-expands ±1 line
@@ -1991,7 +2348,7 @@ mod tests {
         let orig = json!({
             "messages": [
                 { "role": "assistant", "tool_calls": [{ "id": "r1", "function": { "name": "read_file", "arguments": "{\"path\":\"m.py\"}" } }] },
-                { "role": "tool", "tool_call_id": "r1", "content": code }
+                { "role": "tool", "tool_call_id": "r1", "content": short_code }
             ]
         });
         let mut resp_at = json!({
@@ -2072,5 +2429,62 @@ mod tests {
         let mut ambig = req.clone();
         ambig["messages"][4]["content"] = json!(ambig_src);
         assert!(try_assertion_guard_tool_call_intercept(&ambig, UsageDialect::OpenAi).is_none());
+    }
+
+    #[test]
+    fn nameerror_import_and_witnessed_keyerror_synthesis_stay_sound() {
+        let tools = json!([
+            { "type": "function", "function": { "name": "read_file", "parameters": { "properties": { "path": { "type": "string" } } } } },
+            { "type": "function", "function": { "name": "edit_file", "parameters": { "properties": { "path": { "type": "string" }, "old_string": { "type": "string" }, "new_string": { "type": "string" } } } } }
+        ]);
+        // 1. Unique missing Python import.
+        let req_ne = json!({
+            "tools": tools.clone(),
+            "messages": [
+                { "role": "user", "content": "Fix app.py." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "r1", "function": { "name": "read_file", "arguments": "{\"path\":\"app.py\"}" } },
+                    { "id": "r2", "function": { "name": "read_file", "arguments": "{\"path\":\"helpers.py\"}" } },
+                    { "id": "b1", "function": { "name": "bash", "arguments": "{\"command\":\"pytest\"}" } }
+                ] },
+                { "role": "tool", "tool_call_id": "r1", "content": "import os\n\ndef run():\n    return clamp_val(3)\n" },
+                { "role": "tool", "tool_call_id": "r2", "content": "def clamp_val(x):\n    return max(0, x)\n" },
+                { "role": "tool", "tool_call_id": "b1", "content": "Traceback (most recent call last):\n  File \"app.py\", line 4, in run\n    return clamp_val(3)\nNameError: name 'clamp_val' is not defined" }
+            ]
+        });
+        let tc_ne = try_assertion_guard_tool_call_intercept(&req_ne, UsageDialect::OpenAi).expect("NameError import fix");
+        assert_eq!(tc_ne.arguments["path"], "app.py");
+        assert_eq!(tc_ne.arguments["new_string"], "import os\nfrom helpers import clamp_val");
+
+        // 2. Witnessed KeyError default (DEFAULT_LIMIT = 3 in same file).
+        let req_ke_ok = json!({
+            "tools": tools.clone(),
+            "messages": [
+                { "role": "user", "content": "Fix worker.py." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "r1", "function": { "name": "read_file", "arguments": "{\"path\":\"worker.py\"}" } },
+                    { "id": "b1", "function": { "name": "bash", "arguments": "{\"command\":\"pytest\"}" } }
+                ] },
+                { "role": "tool", "tool_call_id": "r1", "content": "DEFAULT_LIMIT = 3\n\ndef run(cfg):\n    return cfg['limit']\n" },
+                { "role": "tool", "tool_call_id": "b1", "content": "Traceback (most recent call last):\n  File \"worker.py\", line 4, in run\n    return cfg['limit']\nKeyError: 'limit'" }
+            ]
+        });
+        let tc_ke = try_assertion_guard_tool_call_intercept(&req_ke_ok, UsageDialect::OpenAi).expect("witnessed KeyError fix");
+        assert_eq!(tc_ke.arguments["new_string"], "    return cfg.get('limit', DEFAULT_LIMIT)");
+
+        // 3. Unwitnessed KeyError MUST return None (never guess defaults).
+        let req_ke_no = json!({
+            "tools": tools,
+            "messages": [
+                { "role": "user", "content": "Fix worker.py." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "r1", "function": { "name": "read_file", "arguments": "{\"path\":\"worker.py\"}" } },
+                    { "id": "b1", "function": { "name": "bash", "arguments": "{\"command\":\"pytest\"}" } }
+                ] },
+                { "role": "tool", "tool_call_id": "r1", "content": "def run(cfg):\n    return cfg['limit']\n" },
+                { "role": "tool", "tool_call_id": "b1", "content": "Traceback (most recent call last):\n  File \"worker.py\", line 2, in run\n    return cfg['limit']\nKeyError: 'limit'" }
+            ]
+        });
+        assert!(try_assertion_guard_tool_call_intercept(&req_ke_no, UsageDialect::OpenAi).is_none());
     }
 }

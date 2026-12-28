@@ -770,9 +770,48 @@ fn compact_tool_text(
         };
         if let Some(folded) = ast_folded {
             folded
-        } else if infer_code_hint(&candidate).is_some() && candidate.len() <= 24_000 {
-            // Never blindly head+tail truncate readable source code files on first read.
+        } else if (infer_code_hint(&candidate).is_some()
+            || candidate.contains("telemetry/debug log lines elided"))
+            && candidate.len() <= 24_000
+        {
+            // Never blindly head+tail truncate readable source code or forensically distilled logs.
             candidate
+        } else if candidate.contains("telemetry/debug log lines elided") {
+            // Preserve all surviving signal/traceback lines before truncating surrounding filler.
+            let mut kept_sig = Vec::new();
+            let mut budget = 20_000usize;
+            for line in candidate.lines() {
+                let ll = line.to_ascii_lowercase();
+                let is_sig = [
+                    "error",
+                    "fail",
+                    "fatal",
+                    "critical",
+                    "traceback",
+                    "exception",
+                    "keyerror",
+                    "valueerror",
+                    "typeerror",
+                    "nameerror",
+                    "assert",
+                    "panic",
+                    "file \"",
+                    "telemetry/debug log lines elided",
+                    "aborted",
+                ]
+                .iter()
+                .any(|m| ll.contains(m))
+                    || line.starts_with("    ");
+                if is_sig && line.len() < budget {
+                    budget -= line.len() + 1;
+                    kept_sig.push(line);
+                }
+            }
+            if !kept_sig.is_empty() {
+                kept_sig.join("\n")
+            } else {
+                elide_tool_output(&candidate, None, cfg).content
+            }
         } else {
             elide_tool_output(&candidate, None, cfg).content
         }
@@ -2761,7 +2800,30 @@ pub async fn handle_chat_completion(
     } else {
         0
     };
-    if meta.compact_out && !meta.gbnf_patch {
+    let model_perf_key = format!(
+        "{}|{}",
+        cfg.endpoint_url.as_deref().unwrap_or(""),
+        req_json
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|m| !matches!(*m, "auto" | "g0verm3nt/auto"))
+            .unwrap_or(&cfg.default_model)
+    );
+    if let Some(perf) = meta.endpoint_perf.as_deref() {
+        crate::api_limits_v11::observe_trailing_edit_tool_results(
+            &req_json,
+            UsageDialect::OpenAi,
+            perf,
+            &model_perf_key,
+        );
+    }
+    let effective_compact_out = meta.compact_out
+        && !meta.gbnf_patch
+        && !meta
+            .endpoint_perf
+            .as_deref()
+            .is_some_and(|p| p.is_compact_out_disabled(&model_perf_key));
+    if effective_compact_out {
         let _ = crate::api_limits::number_read_file_tool_outputs(&mut req_json, UsageDialect::OpenAi);
     }
     let msg_chars_saved = msg_chars_saved_pre
@@ -2877,7 +2939,7 @@ pub async fn handle_chat_completion(
         }
     }
 
-    if meta.compact_out {
+    if effective_compact_out {
         crate::api_limits::append_compact_out_directive(&mut req_json, UsageDialect::OpenAi);
     }
 
@@ -3059,6 +3121,21 @@ pub async fn handle_chat_completion(
     }
     if tier_route == "fast"
         && !use_hosted_fast
+        && !crate::jepa_router::cascade_worth_speculating(
+            &cfg.default_model,
+            &selected_model,
+            routing_regime,
+            &req_features,
+            crate::api_limits_v11::has_real_assistant_turn(&req_json, UsageDialect::OpenAi),
+            (prompt_chars_total / 4) as u64,
+        )
+    {
+        selected_model = cfg.default_model.clone();
+        tier_route = "standard";
+        req_json["model"] = Value::String(selected_model.clone());
+    }
+    if tier_route == "fast"
+        && !use_hosted_fast
         && (prompt_chars_total / 4) >= 2_048
         && crate::api_limits_v11::has_real_assistant_turn(&req_json, UsageDialect::OpenAi)
         && let Some(perf) = meta.endpoint_perf.as_deref()
@@ -3122,6 +3199,35 @@ pub async fn handle_chat_completion(
         && let Some(obj) = req_json.as_object_mut()
     {
         obj.insert("cache_prompt".to_string(), Value::Bool(true));
+    }
+
+    // 5b2. Raise default 1024..=2048 max_tokens headroom on broad multi-file refactors (>=4 files)
+    // so sibling edits batch into fewer turns and avoid repeated cached-prefix replays.
+    if let Some(cur_max) = req_json.get("max_tokens").and_then(Value::as_u64)
+        && (1024..=2048).contains(&cur_max)
+        && crate::api_limits_v9::first_user_text(&req_json, UsageDialect::OpenAi)
+            .is_some_and(|p| crate::api_limits_v9::is_broad_refactor_intent(&p))
+    {
+        let target_max = (cfg.max_output_tokens_cap as u64).min(4_096);
+        if target_max > cur_max {
+            let loaded_code_count = req_json
+                .get("messages")
+                .and_then(Value::as_array)
+                .map(|msgs| {
+                    msgs.iter()
+                        .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+                        .filter(|m| {
+                            m.get("content")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| infer_code_hint(s).is_some())
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            if loaded_code_count >= 4 {
+                req_json["max_tokens"] = json!(target_max);
+            }
+        }
     }
 
     // 5c. v8 #2: Sampler-enforced `@L` compact edit schema on fast/opt-in endpoints.

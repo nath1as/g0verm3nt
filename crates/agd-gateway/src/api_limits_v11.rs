@@ -362,6 +362,8 @@ struct EndpointStats {
     samples: u64,
     tps_samples: u64,
     think_samples: u64,
+    edit_samples: u32,
+    edit_failures: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -532,6 +534,26 @@ impl EndpointPerfTracker {
                 },
             );
         }
+    }
+
+    pub fn record_edit_tool_result(&self, endpoint_key: &str, failed: bool) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let st = guard.endpoints.entry(endpoint_key.to_string()).or_default();
+        st.edit_samples = st.edit_samples.saturating_add(1);
+        if failed {
+            st.edit_failures = st.edit_failures.saturating_add(1);
+        }
+    }
+
+    pub fn is_compact_out_disabled(&self, endpoint_key: &str) -> bool {
+        let Ok(guard) = self.inner.lock() else {
+            return false;
+        };
+        guard.endpoints.get(endpoint_key).is_some_and(|st| {
+            st.edit_failures >= 2 && st.edit_failures.saturating_mul(2) >= st.edit_samples
+        })
     }
 
     pub fn purge_tenant(&self, tenant_id: &str) {
@@ -1148,6 +1170,118 @@ impl EncryptedResponseCache {
     }
 }
 
+/// Inspect trailing edit-tool results in `req_json` and update the per-model edit circuit breaker.
+pub fn observe_trailing_edit_tool_results(
+    req_json: &Value,
+    dialect: UsageDialect,
+    perf: &EndpointPerfTracker,
+    endpoint_key: &str,
+) {
+    let Some(items) = (match dialect {
+        UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array),
+        _ => req_json.get("messages").and_then(Value::as_array),
+    }) else {
+        return;
+    };
+    let is_edit_name = |n: &str| {
+        matches!(
+            n.to_ascii_lowercase().as_str(),
+            "edit_file" | "edit" | "str_replace_editor" | "apply_patch"
+        )
+    };
+    let mut edit_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for item in items {
+        if let Some(tcs) = item.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                if let Some(id) = tc.get("id").and_then(Value::as_str)
+                    && let Some(n) = tc.pointer("/function/name").and_then(Value::as_str)
+                    && is_edit_name(n)
+                {
+                    edit_ids.insert(id.to_string());
+                }
+            }
+        }
+        if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+            for b in blocks {
+                if b.get("type").and_then(Value::as_str) == Some("tool_use")
+                    && let Some(id) = b.get("id").and_then(Value::as_str)
+                    && let Some(n) = b.get("name").and_then(Value::as_str)
+                    && is_edit_name(n)
+                {
+                    edit_ids.insert(id.to_string());
+                }
+            }
+        }
+        if item.get("type").and_then(Value::as_str) == Some("function_call")
+            && let Some(id) = item
+                .get("call_id")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+            && let Some(n) = item.get("name").and_then(Value::as_str)
+            && is_edit_name(n)
+        {
+            edit_ids.insert(id.to_string());
+        }
+    }
+    if edit_ids.is_empty() {
+        return;
+    }
+    for item in items.iter().rev() {
+        let mut hit_tool = false;
+        let mut pairs: Vec<(Option<&str>, Option<&str>)> = Vec::new();
+        match dialect {
+            UsageDialect::OpenAi if item.get("role").and_then(Value::as_str) == Some("tool") => {
+                hit_tool = true;
+                pairs.push((
+                    item.get("tool_call_id").and_then(Value::as_str),
+                    item.get("content").and_then(Value::as_str),
+                ));
+            }
+            UsageDialect::Anthropic
+                if item.get("role").and_then(Value::as_str) == Some("user") =>
+            {
+                if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+                    for b in blocks {
+                        if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                            hit_tool = true;
+                            pairs.push((
+                                b.get("tool_use_id").and_then(Value::as_str),
+                                b.get("content").and_then(Value::as_str),
+                            ));
+                        }
+                    }
+                }
+            }
+            UsageDialect::OpenAiResponses
+                if item.get("type").and_then(Value::as_str) == Some("function_call_output") =>
+            {
+                hit_tool = true;
+                pairs.push((
+                    item.get("call_id").and_then(Value::as_str),
+                    item.get("output").and_then(Value::as_str),
+                ));
+            }
+            _ => {}
+        }
+        if !hit_tool {
+            break;
+        }
+        for (cid_opt, txt_opt) in pairs {
+            if let (Some(cid), Some(txt)) = (cid_opt, txt_opt)
+                && edit_ids.contains(cid)
+            {
+                let tl = txt.trim_start().to_ascii_lowercase();
+                let failed = tl.starts_with("error:")
+                    || tl.contains("old_string not found")
+                    || tl.contains("not found")
+                    || tl.contains("edit failed")
+                    || tl.contains("multiple matches");
+                perf.record_edit_tool_result(endpoint_key, failed);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1211,6 +1345,23 @@ mod tests {
         tracker.purge_tenant("t1");
         // Endpoint stats remain, warm-prefix entry for t1 is purged cleanly.
         assert!(tracker.should_prefer_warm_standard("t1", fp, "fast|m1", "std|m2", 600, 104));
+    }
+
+    #[test]
+    fn edit_circuit_breaker_trips_at_half_failure_rate() {
+        let tracker = EndpointPerfTracker::new();
+        tracker.record_edit_tool_result("ep|ok", false);
+        tracker.record_edit_tool_result("ep|ok", false);
+        tracker.record_edit_tool_result("ep|ok", false);
+        tracker.record_edit_tool_result("ep|ok", false);
+        tracker.record_edit_tool_result("ep|ok", true);
+        assert!(!tracker.is_compact_out_disabled("ep|ok"));
+
+        tracker.record_edit_tool_result("ep|bad", true);
+        assert!(!tracker.is_compact_out_disabled("ep|bad"));
+        tracker.record_edit_tool_result("ep|bad", false);
+        tracker.record_edit_tool_result("ep|bad", true);
+        assert!(tracker.is_compact_out_disabled("ep|bad"));
     }
 
     #[test]
