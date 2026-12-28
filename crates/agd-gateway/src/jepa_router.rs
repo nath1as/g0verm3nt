@@ -590,6 +590,39 @@ pub fn is_greenfield_impl_with_tests(req_json: &Value, features: &RequestFeature
     let Some(msgs) = req_json.get("messages").and_then(Value::as_array) else {
         return false;
     };
+    let prompt_low = msgs
+        .iter()
+        .find_map(|m| {
+            if m.get("role").and_then(Value::as_str) == Some("user") {
+                m.get("content").and_then(Value::as_str)
+            } else {
+                None
+            }
+        })
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_complex_cli = prompt_low.contains("argv")
+        || prompt_low.contains("conventions.md")
+        || prompt_low.contains("write the tests yourself")
+        || prompt_low.contains("command line");
+    if is_complex_cli {
+        return false;
+    }
+    let has_rust_file = msgs.iter().any(|m| {
+        m.get("role").and_then(Value::as_str) == Some("assistant")
+            && m.get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|tcs| {
+                    tcs.iter().any(|tc| {
+                        tc.pointer("/function/arguments")
+                            .and_then(Value::as_str)
+                            .is_some_and(|a| a.to_ascii_lowercase().contains(".rs"))
+                    })
+                })
+    });
+    if has_rust_file {
+        return false;
+    }
     let has_tool_failure = msgs.iter().any(|m| {
         m.get("role").and_then(Value::as_str) == Some("tool")
             && m.get("content").and_then(Value::as_str).is_some_and(|s| {
@@ -689,6 +722,39 @@ pub fn is_spec_guided_first_draft(req_json: &Value, features: &RequestFeatures) 
     let Some(msgs) = req_json.get("messages").and_then(Value::as_array) else {
         return false;
     };
+    let prompt_low = msgs
+        .iter()
+        .find_map(|m| {
+            if m.get("role").and_then(Value::as_str) == Some("user") {
+                m.get("content").and_then(Value::as_str)
+            } else {
+                None
+            }
+        })
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_complex_cli = prompt_low.contains("argv")
+        || prompt_low.contains("conventions.md")
+        || prompt_low.contains("write the tests yourself")
+        || prompt_low.contains("command line");
+    if is_complex_cli {
+        return false;
+    }
+    let has_rust_file = msgs.iter().any(|m| {
+        m.get("role").and_then(Value::as_str) == Some("assistant")
+            && m.get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|tcs| {
+                    tcs.iter().any(|tc| {
+                        tc.pointer("/function/arguments")
+                            .and_then(Value::as_str)
+                            .is_some_and(|a| a.to_ascii_lowercase().contains(".rs"))
+                    })
+                })
+    });
+    if has_rust_file {
+        return false;
+    }
     let has_tool_failure = msgs.iter().any(|m| {
         m.get("role").and_then(Value::as_str) == Some("tool")
             && m.get("content").and_then(Value::as_str).is_some_and(|s| {
@@ -1508,6 +1574,23 @@ mod tests {
         }));
         let f_after = extract_request_features(&failed);
         assert!(!is_spec_guided_first_draft(&failed, &f_after));
+    }
+
+    #[test]
+    fn spec_guided_first_draft_abstains_on_cli_conventions_prompt() {
+        let req = json!({
+            "messages": [
+                { "role": "user", "content": "Complete `inventory_cli.py`: `main(argv, out=None)` follows `CONVENTIONS.md`. Write the tests yourself." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "s0", "type": "function", "function": { "name": "list_files", "arguments": "{}" } },
+                    { "id": "s1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"CONVENTIONS.md\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "s0", "content": "CONVENTIONS.md\ninventory_cli.py\ntest_inventory.py" },
+                { "role": "tool", "tool_call_id": "s1", "content": "# Conventions" }
+            ]
+        });
+        let f = extract_request_features(&req);
+        assert!(!is_spec_guided_first_draft(&req, &f));
     }
 
     #[test]

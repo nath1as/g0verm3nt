@@ -1144,7 +1144,7 @@ pub fn maybe_fuse_edit_and_verify(
     // Safety guard: on non-failing multi-file tasks, only fuse once every named non-test code
     // file has been edited/written across history + current response.
     if let Some(ref first_u) = first_u_opt {
-        let named = crate::api_limits_v12::extract_all_prompt_code_files(first_u);
+        let named = crate::api_limits_v12::extract_prompt_target_edit_files(first_u);
         if named.len() >= 2 {
             let (edited, saw_fail) = collect_edit_and_fail_state(req_json, resp_json, dialect);
             if !saw_fail && named.iter().any(|f| !edited.contains(f)) {

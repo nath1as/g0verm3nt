@@ -616,6 +616,7 @@ fn build_repaired_tool_call_sse(
     model: &str,
     calls: &[SseToolAccum],
     finish_reason: &str,
+    usage: Option<&Value>,
 ) -> Zeroizing<Vec<u8>> {
     let mut out = String::new();
     for (idx, tc) in calls.iter().enumerate() {
@@ -654,7 +655,19 @@ fn build_repaired_tool_call_sse(
             "finish_reason": finish_reason
         }]
     });
-    out.push_str(&format!("data: {done}\n\ndata: [DONE]\n\n"));
+    out.push_str(&format!("data: {done}\n\n"));
+    if let Some(u) = usage {
+        let usage_chunk = json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": model,
+            "choices": [],
+            "usage": u
+        });
+        out.push_str(&format!("data: {usage_chunk}\n\n"));
+    }
+    out.push_str("data: [DONE]\n\n");
     Zeroizing::new(out.into_bytes())
 }
 
@@ -904,6 +917,7 @@ pub async fn maybe_cascade_or_transform_openai_sse(
     let mut text_acc = String::new();
     let mut tool_acc: BTreeMap<usize, SseToolAccum> = BTreeMap::new();
     let mut finish_reason: Option<String> = None;
+    let mut last_usage: Option<Value> = None;
     let mut saw_tool_call = false;
     let mut stream_ended = false;
     let mut early_abort = false;
@@ -924,6 +938,9 @@ pub async fn maybe_cascade_or_transform_openai_sse(
                     if let Ok(v) = serde_json::from_str::<Value>(payload) {
                         if let Some(id) = v.get("id").and_then(Value::as_str) {
                             stream_id = id.to_string();
+                        }
+                        if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+                            last_usage = Some(u.clone());
                         }
                         if let Some(fr) = v
                             .pointer("/choices/0/finish_reason")
@@ -1051,9 +1068,43 @@ pub async fn maybe_cascade_or_transform_openai_sse(
         if all_valid {
             let (out_tx, out_rx) = tokio::sync::mpsc::channel(16);
             if repaired_any {
+                if last_usage.is_none() && !stream_ended {
+                    for _ in 0..4 {
+                        match tokio::time::timeout(std::time::Duration::from_millis(150), rx.recv()).await {
+                            Ok(Some(tc)) => {
+                                if let Ok(s) = std::str::from_utf8(&tc) {
+                                    sse_tail.push_str(s);
+                                    while let Some(pos) = sse_tail.find('\n') {
+                                        let line = sse_tail[..pos].trim_end_matches('\r').to_string();
+                                        sse_tail.drain(..=pos);
+                                        if let Some(rest) = line.strip_prefix("data:") {
+                                            let p = rest.trim();
+                                            if p == "[DONE]" {
+                                                stream_ended = true;
+                                            } else if let Ok(v) = serde_json::from_str::<Value>(p)
+                                                && let Some(u) = v.get("usage").filter(|u| u.is_object())
+                                            {
+                                                last_usage = Some(u.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                                if last_usage.is_some() || stream_ended {
+                                    break;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
                 let fr = finish_reason.as_deref().unwrap_or("tool_calls");
-                let rewritten =
-                    build_repaired_tool_call_sse(&stream_id, &selected_model, &calls, fr);
+                let rewritten = build_repaired_tool_call_sse(
+                    &stream_id,
+                    &selected_model,
+                    &calls,
+                    fr,
+                    last_usage.as_ref(),
+                );
                 let _ = out_tx.send(rewritten).await;
             } else {
                 tokio::spawn(async move {
@@ -1170,6 +1221,7 @@ pub fn wrap_openai_sse_tool_transform(
         let mut stream_id = String::from("chatcmpl-agd");
         let mut tool_acc: BTreeMap<usize, SseToolAccum> = BTreeMap::new();
         let mut finish_reason: Option<String> = None;
+        let mut last_usage: Option<Value> = None;
 
         while let Some(chunk) = upstream_rx.recv().await {
             if !buffering_tools {
@@ -1196,6 +1248,9 @@ pub fn wrap_openai_sse_tool_transform(
                         if let Ok(v) = serde_json::from_str::<Value>(p) {
                             if let Some(id) = v.get("id").and_then(Value::as_str) {
                                 stream_id = id.to_string();
+                            }
+                            if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+                                last_usage = Some(u.clone());
                             }
                             if let Some(fr) = v
                                 .pointer("/choices/0/finish_reason")
@@ -1248,7 +1303,8 @@ pub fn wrap_openai_sse_tool_transform(
         );
         if changed && all_valid {
             let fr = finish_reason.as_deref().unwrap_or("tool_calls");
-            let rewritten = build_repaired_tool_call_sse(&stream_id, &model, &calls, fr);
+            let rewritten =
+                build_repaired_tool_call_sse(&stream_id, &model, &calls, fr, last_usage.as_ref());
             let _ = out_tx.send(rewritten).await;
         } else {
             for b in buffered {
@@ -2348,7 +2404,7 @@ pub fn build_tool_calls_sse(
                     arguments: call.arguments.to_string(),
                 })
                 .collect();
-            build_repaired_tool_call_sse("chatcmpl-aess-tc", model, &accums, "tool_calls")
+            build_repaired_tool_call_sse("chatcmpl-aess-tc", model, &accums, "tool_calls", None)
         }
         UsageDialect::Anthropic => {
             let start = json!({
@@ -2925,6 +2981,86 @@ mod tests {
         );
         let wchunk = wrx.recv().await.unwrap();
         assert!(String::from_utf8_lossy(&wchunk).contains("let s = a - b;"));
+    }
+
+    #[tokio::test]
+    async fn wrap_openai_sse_tool_transform_preserves_upstream_usage_when_rewriting_tool_calls() {
+        let req = json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "old_string": { "type": "string" },
+                            "new_string": { "type": "string" }
+                        }
+                    }
+                }
+            }],
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"src/m.rs\"}" } }] },
+                { "role": "tool", "tool_call_id": "r1", "content": "1|fn f() {\n2|    let s = a + b;\n3|}\n" }
+            ]
+        });
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let delta = json!({
+            "id": "chatcmpl-u1",
+            "object": "chat.completion.chunk",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "e1",
+                        "type": "function",
+                        "function": {
+                            "name": "edit_file",
+                            "arguments": "{\"path\":\"src/m.rs\",\"old_string\":\"@L2\",\"new_string\":\"    let s = a - b;\"}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        let usage_chunk = json!({
+            "id": "chatcmpl-u1",
+            "object": "chat.completion.chunk",
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 1234,
+                "completion_tokens": 56,
+                "prompt_tokens_details": { "cached_tokens": 896 }
+            }
+        });
+        tx.send(Zeroizing::new(format!("data: {delta}\n\n").into_bytes()))
+            .await
+            .unwrap();
+        tx.send(Zeroizing::new(format!("data: {usage_chunk}\n\ndata: [DONE]\n\n").into_bytes()))
+            .await
+            .unwrap();
+        drop(tx);
+        let mut wrx = wrap_openai_sse_tool_transform(
+            req,
+            "std".to_string(),
+            rx,
+            crate::api_limits_v2::SseTransformFlags {
+                compact_out: true,
+                auto_propagate: false,
+                enable_parallel_read_batch: false,
+                auto_verify: false,
+                repair_drift: false,
+            },
+        );
+        let wchunk = wrx.recv().await.unwrap();
+        let text = String::from_utf8_lossy(&wchunk);
+        assert!(text.contains("let s = a - b;"), "{text}");
+        assert!(text.contains("\"prompt_tokens\":1234"), "{text}");
+        assert!(text.contains("\"completion_tokens\":56"), "{text}");
+        assert!(text.contains("\"cached_tokens\":896"), "{text}");
     }
 
     #[test]

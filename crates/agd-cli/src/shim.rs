@@ -2591,6 +2591,157 @@ async fn run_fail_fast_all_suites_probe(ws_root: &std::path::Path, diag: &str) -
     Some(format!("[local-probe: all-suites]\n{}", keep.join("\n")))
 }
 
+/// AST-guided outline + relevant-function slicing for large code reads (`>= 12 KB` and
+/// `>= 320 lines`). Preserves exact line numbers (including optional `N|` pipe prefixes)
+/// for `@L` edit pointers while collapsing cold functions to signature + range stub.
+fn distill_large_code_read(rel_path: &str, content: &str, query: &str) -> Option<String> {
+    const MIN_BYTES: usize = 12_000;
+    const MIN_LINES: usize = 320;
+    const FN_BUDGET_BYTES: usize = 6_000;
+
+    if content.len() < MIN_BYTES || content.contains("# [L") {
+        return None;
+    }
+    let is_code = [".py", ".rs", ".ts", ".tsx", ".js", ".go"]
+        .iter()
+        .any(|ext| rel_path.ends_with(ext));
+    if !is_code {
+        return None;
+    }
+    let orig_lines: Vec<&str> = content.lines().collect();
+    if orig_lines.len() < MIN_LINES {
+        return None;
+    }
+
+    // Detect whether lines carry `<num>|` pipe prefixes so we preserve them verbatim.
+    let mut piped_count = 0usize;
+    let check_n = orig_lines.len().min(20);
+    for l in &orig_lines[..check_n] {
+        if let Some((num, _)) = l.split_once('|')
+            && !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+        {
+            piped_count += 1;
+        }
+    }
+    let is_piped = piped_count * 2 >= check_n;
+    let raw_lines: Vec<&str> = if is_piped {
+        orig_lines
+            .iter()
+            .map(|l| {
+                l.split_once('|')
+                    .filter(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                    .map_or(*l, |(_, rest)| rest)
+            })
+            .collect()
+    } else {
+        orig_lines.clone()
+    };
+    let raw_src = raw_lines.join("\n");
+    let model = aessence::code_scope_polyglot::extract_polyglot_model(&[(rel_path, raw_src.as_str())]);
+    if model.functions.len() < 6 {
+        return None;
+    }
+
+    let retriever = aessence::tiny_models::TinySpanRetriever::pretrained_default();
+    let q_low = query.to_ascii_lowercase();
+    let mut scored: Vec<(usize, f32, usize)> = model
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let s = f.start_line.saturating_sub(1).min(raw_lines.len());
+            let e = f.end_line.min(raw_lines.len()).max(s);
+            let slice = raw_lines[s..e].join("\n");
+            let mut sc = retriever.score(query, &f.symbol, &slice);
+            let sym_l = f.symbol.to_ascii_lowercase();
+            if sym_l.len() >= 3 && q_low.contains(&sym_l) {
+                sc += 10.0;
+            }
+            (i, sc, slice.len())
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut keep_fn = vec![false; model.functions.len()];
+    let mut used = 0usize;
+    let mut kept_n = 0usize;
+    for (idx, _sc, bytes) in scored {
+        if kept_n < 3 || used + bytes <= FN_BUDGET_BYTES {
+            keep_fn[idx] = true;
+            used += bytes;
+            kept_n += 1;
+        }
+    }
+
+    let mut fns_sorted: Vec<(usize, usize, bool)> = model
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.start_line, f.end_line, keep_fn[i]))
+        .collect();
+    fns_sorted.sort_by_key(|(s, _, _)| *s);
+
+    let mut out_lines: Vec<String> = Vec::with_capacity(orig_lines.len() / 2);
+    let mut line_idx = 1usize; // 1-based
+    for (f_start, f_end, keep) in fns_sorted {
+        if f_start < line_idx || f_start > orig_lines.len() {
+            continue;
+        }
+        let end_clamped = f_end.min(orig_lines.len()).max(f_start);
+        // Emit lines between previous function and this function.
+        let gap_end = f_start.saturating_sub(1);
+        if line_idx == 1 && gap_end > 40 {
+            for l in &orig_lines[0..40] {
+                out_lines.push((*l).to_string());
+            }
+            out_lines.push(format!(
+                "# [L41-L{gap_end} omitted; read line range to expand]"
+            ));
+        } else {
+            for l in &orig_lines[line_idx - 1..gap_end] {
+                out_lines.push((*l).to_string());
+            }
+        }
+        let span_len = end_clamped.saturating_sub(f_start) + 1;
+        if keep || span_len < 10 {
+            for l in &orig_lines[f_start - 1..end_clamped] {
+                out_lines.push((*l).to_string());
+            }
+        } else {
+            out_lines.push(orig_lines[f_start - 1].to_string());
+            out_lines.push(format!(
+                "# [L{}-L{end_clamped} omitted; read line range to expand]",
+                f_start + 1
+            ));
+        }
+        line_idx = end_clamped + 1;
+    }
+    if line_idx <= orig_lines.len() {
+        let rem = orig_lines.len() - line_idx + 1;
+        if rem > 20 {
+            out_lines.push(format!(
+                "# [L{line_idx}-L{} omitted; read line range to expand]",
+                orig_lines.len()
+            ));
+        } else {
+            for l in &orig_lines[line_idx - 1..] {
+                out_lines.push((*l).to_string());
+            }
+        }
+    }
+
+    let mut result = out_lines.join("\n");
+    if content.ends_with('\n') && !result.ends_with('\n') {
+        result.push('\n');
+    }
+    if result.len() < (content.len() * 75) / 100 {
+        Some(result)
+    } else {
+        None
+    }
+}
+
 /// Strictly memoized, KV-prefix-invariant local workspace enrichment + oracle probe.
 /// Each tool message suffix is computed at most ONCE and cached verbatim in `enrichment_cache`,
 /// so subsequent disk edits never retroactively mutate historical messages.
@@ -2612,6 +2763,35 @@ async fn enrich_and_probe_workspace_messages_cached(
             }
         })
         .unwrap_or_default();
+    let mut read_path_by_id: BTreeMap<String, String> = BTreeMap::new();
+    let mut latest_diag = String::new();
+    for m in msgs.iter() {
+        if let Some(tcs) = m.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                if let Some(id) = tc.get("id").and_then(Value::as_str)
+                    && let Some(name) = tc.pointer("/function/name").and_then(Value::as_str)
+                    && matches!(name, "read_file" | "read" | "view_file" | "get_file")
+                    && let Some(args_s) = tc.pointer("/function/arguments").and_then(Value::as_str)
+                    && let Ok(aj) = serde_json::from_str::<Value>(args_s)
+                    && let Some(p) = ["path", "file_path", "filename"]
+                        .into_iter()
+                        .find_map(|k| aj.get(k).and_then(Value::as_str))
+                {
+                    read_path_by_id.insert(id.to_string(), p.to_string());
+                }
+            }
+        } else if m.get("role").and_then(Value::as_str) == Some("tool")
+            && let Some(s) = m.get("content").and_then(Value::as_str)
+            && (s.contains("FAILED") || s.contains("Traceback") || s.contains("AssertionError") || s.contains("error[E"))
+        {
+            latest_diag = s.chars().take(600).collect();
+        }
+    }
+    let slice_query = if latest_diag.is_empty() {
+        first_user.clone()
+    } else {
+        format!("{first_user}\n{latest_diag}")
+    };
     let ws_key = ws_root.to_string_lossy().to_string();
     let mut enriched = 0usize;
     let mut sym_map_added = false;
@@ -2632,14 +2812,29 @@ async fn enrich_and_probe_workspace_messages_cached(
             let ec = state.enrichment_cache.lock().unwrap_or_else(|e| e.into_inner());
             ec.get(&cache_key).map(str::to_string)
         };
-        if let Some(suffix) = cached_opt {
-            if suffix.contains("[symbol-map]") {
+        if let Some(cached_val) = cached_opt {
+            if let Some(repl) = cached_val.strip_prefix("\x00REPLACE:") {
+                msg["content"] = Value::String(repl.to_string());
+                enriched += 1;
+                continue;
+            }
+            if cached_val.contains("[symbol-map]") {
                 sym_map_added = true;
             }
-            if !suffix.is_empty() {
-                msg["content"] = Value::String(format!("{content}{suffix}"));
+            if !cached_val.is_empty() {
+                msg["content"] = Value::String(format!("{content}{cached_val}"));
                 enriched += 1;
             }
+            continue;
+        }
+        if let Some(rel_p) = read_path_by_id.get(&tcid)
+            && content.len() >= 12_000
+            && let Some(sliced) = distill_large_code_read(rel_p, &content, &slice_query)
+        {
+            let mut ec = state.enrichment_cache.lock().unwrap_or_else(|e| e.into_inner());
+            ec.insert(cache_key, format!("\x00REPLACE:{sliced}"));
+            msg["content"] = Value::String(sliced);
+            enriched += 1;
             continue;
         }
         if content.contains("[symbol-map]") {
@@ -7215,5 +7410,36 @@ mod tests {
         let tcs = resp["choices"][0]["message"]["tool_calls"].as_array().unwrap();
         assert_eq!(tcs.len(), 4);
         assert!(tcs[0]["function"]["arguments"].as_str().unwrap().contains("region-01.log 2 checksum"));
+    }
+
+    #[test]
+    fn distill_large_code_read_preserves_relevant_fn_and_line_numbers_while_collapsing_cold_fns() {
+        assert!(distill_large_code_read("small.py", "def a():\n    return 1\n", "a").is_none());
+        let mut lines = Vec::new();
+        let mut ln = 1usize;
+        for i in 0..10 {
+            let name = if i == 6 {
+                "parse_option".to_string()
+            } else {
+                format!("helper_unrelated_{i}")
+            };
+            lines.push(format!("{ln}|def {name}(value, flags, ctx):"));
+            ln += 1;
+            for j in 0..42 {
+                lines.push(format!(
+                    "{ln}|    step_{j} = f'processing item number {j} for function {name}' + str(value)"
+                ));
+                ln += 1;
+            }
+            lines.push(format!("{ln}|    return step_0"));
+            ln += 1;
+        }
+        let big = lines.join("\n");
+        assert!(big.len() >= 12_000 && lines.len() >= 320);
+        let sliced = distill_large_code_read("core.py", &big, "fix parse_option handling")
+            .expect("expected AST-guided slice");
+        assert!(sliced.len() < (big.len() * 70) / 100, "big={} sliced={}", big.len(), sliced.len());
+        assert!(sliced.contains("def parse_option(value, flags, ctx):"), "{sliced}");
+        assert!(sliced.contains("omitted; read line range to expand"), "{sliced}");
     }
 }

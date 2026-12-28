@@ -231,7 +231,7 @@ fn extract_prompt_output_artifacts(prompt: &str) -> Vec<String> {
     out
 }
 
-fn extract_prompt_target_edit_files(prompt: &str) -> Vec<String> {
+pub(crate) fn extract_prompt_target_edit_files(prompt: &str) -> Vec<String> {
     let pl = prompt.to_ascii_lowercase();
     let mut out = Vec::new();
     for path in extract_all_prompt_code_files(prompt) {
