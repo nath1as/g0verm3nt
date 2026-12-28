@@ -1100,7 +1100,13 @@ pub fn try_zero_token_post_green_reply(
     dialect: UsageDialect,
 ) -> Option<String> {
     let first_u = first_user_text(req_json, dialect)?;
-    if is_broad_refactor_intent(&first_u) {
+    let is_refactor = is_broad_refactor_intent(&first_u);
+    let first_low = first_u.to_ascii_lowercase();
+    let asks_extra_artifact = first_low.contains(".txt")
+        || first_low.contains(".csv")
+        || first_low.contains(".json")
+        || first_low.contains(".md");
+    if is_refactor && asks_extra_artifact {
         return None;
     }
     let items = match dialect {
@@ -1224,6 +1230,9 @@ pub fn try_zero_token_post_green_reply(
         }
     }
     if !edit_succeeded {
+        return None;
+    }
+    if is_refactor && edited_paths.len() < 4 {
         return None;
     }
 
@@ -1569,5 +1578,32 @@ mod tests {
             reads.contains(&"src/click/core.py") && reads.contains(&"src/click/parser.py"),
             "expected core.py and parser.py to rank top: {reads:?}"
         );
+    }
+
+    #[test]
+    fn post_green_reply_allows_multi_file_green_refactor_and_skips_artifact_tasks() {
+        let mut msgs = vec![json!({ "role": "user", "content": "Migrate every module to dataclass Record." })];
+        for i in 0..4 {
+            let id = format!("e{i}");
+            msgs.push(json!({
+                "role": "assistant",
+                "tool_calls": [{ "id": id, "type": "function", "function": { "name": "edit_file", "arguments": format!("{{\"path\":\"m{i}.py\",\"old_string\":\"a\",\"new_string\":\"b\"}}") } }]
+            }));
+            msgs.push(json!({ "role": "tool", "tool_call_id": id, "content": "ok" }));
+        }
+        msgs.push(json!({
+            "role": "assistant",
+            "tool_calls": [{ "id": "b1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"python3 -m unittest -q\"}" } }]
+        }));
+        msgs.push(json!({ "role": "tool", "tool_call_id": "b1", "content": "[exit 0]\nRan 20 tests in 0.01s\nOK" }));
+        let req = json!({ "messages": msgs });
+        assert_eq!(
+            try_zero_token_post_green_reply(&req, UsageDialect::OpenAi).as_deref(),
+            Some("All checks pass.")
+        );
+
+        let mut with_txt = req;
+        with_txt["messages"][0]["content"] = json!("Migrate every module and write anomalies.txt.");
+        assert!(try_zero_token_post_green_reply(&with_txt, UsageDialect::OpenAi).is_none());
     }
 }

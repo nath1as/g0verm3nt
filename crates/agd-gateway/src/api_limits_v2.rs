@@ -2683,6 +2683,556 @@ fn migrate_py_file_with_schema_deltas(
     Some((path.to_string(), old_hunk, new_hunk))
 }
 
+/// Declarative call-signature migration rule induced from a markdown migration table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallMigrationRule {
+    pub old_fn: String,
+    pub new_fn: String,
+    pub arg_perm: Vec<usize>,
+}
+
+/// Complete declarative module migration specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationSpec {
+    pub old_mod: String,
+    pub new_mod: String,
+    pub ctor_rename: Option<(String, String)>,
+    pub dict_get_fns: Vec<String>,
+    pub call_rules: Vec<CallMigrationRule>,
+}
+
+fn extract_backticked_spans(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(a) = rest.find('`') {
+        let after = &rest[a + 1..];
+        let Some(b) = after.find('`') else {
+            break;
+        };
+        out.push(after[..b].trim());
+        rest = &after[b + 1..];
+    }
+    out
+}
+
+fn parse_call_pattern(s: &str) -> Option<(String, Vec<String>)> {
+    let s = s.trim();
+    let open = s.find('(')?;
+    let close = s.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let name = s[..open].trim();
+    if !is_simple_py_ident(name) {
+        return None;
+    }
+    let inner = s[open + 1..close].trim();
+    let args = if inner.is_empty() {
+        Vec::new()
+    } else {
+        split_py_call_args(inner)
+            .into_iter()
+            .map(|a| a.trim().to_string())
+            .collect()
+    };
+    Some((name.to_string(), args))
+}
+
+fn is_cfg_alias_param(p: &str) -> bool {
+    matches!(
+        p.trim().to_ascii_lowercase().as_str(),
+        "cfg" | "config" | "settings" | "opts" | "options"
+    )
+}
+
+/// Parse a markdown migration pipe table (e.g. `MIGRATION.md`) into a typed [`MigrationSpec`].
+pub fn parse_markdown_migration_table(md_text: &str) -> Option<MigrationSpec> {
+    let mut old_mod = String::new();
+    let mut new_mod = String::new();
+    let mut ctor_rename: Option<(String, String)> = None;
+    let mut dict_get_fns: Vec<String> = Vec::new();
+    let mut call_rules: Vec<CallMigrationRule> = Vec::new();
+    let mut in_table = false;
+
+    for raw_line in md_text.lines() {
+        let line = raw_line.trim();
+        if !line.starts_with('|') || !line.ends_with('|') {
+            if in_table && !call_rules.is_empty() {
+                break;
+            }
+            continue;
+        }
+        let cols: Vec<&str> = line
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        if cols
+            .iter()
+            .all(|c| !c.is_empty() && c.bytes().all(|b| b == b'-' || b == b':' || b == b' '))
+        {
+            in_table = !old_mod.is_empty() && !new_mod.is_empty();
+            continue;
+        }
+        if !in_table {
+            let lhs_bt = extract_backticked_spans(cols[0]);
+            let rhs_bt = extract_backticked_spans(cols[1]);
+            if let (Some(&om), Some(&nm)) = (lhs_bt.first(), rhs_bt.first())
+                && is_simple_py_ident(om)
+                && is_simple_py_ident(nm)
+                && om != nm
+            {
+                old_mod = om.to_string();
+                new_mod = nm.to_string();
+            }
+            continue;
+        }
+
+        let lhs_spans = extract_backticked_spans(cols[0]);
+        let rhs_spans = extract_backticked_spans(cols[1]);
+        let Some(&rhs_s) = rhs_spans.first() else {
+            continue;
+        };
+
+        // Dict getter row: `cfg["key"]`, `cfg_get(cfg, "key")` -> `settings.key`
+        if !rhs_s.contains('(') && rhs_s.contains('.') {
+            for ls in &lhs_spans {
+                if let Some((fname, args)) = parse_call_pattern(ls)
+                    && args.len() == 2
+                    && !dict_get_fns.contains(&fname)
+                {
+                    dict_get_fns.push(fname);
+                }
+            }
+            continue;
+        }
+
+        let Some((new_fn, new_args)) = parse_call_pattern(rhs_s) else {
+            continue;
+        };
+        let Some((old_fn, old_args)) = lhs_spans.iter().find_map(|ls| parse_call_pattern(ls))
+        else {
+            continue;
+        };
+
+        // Constructor rename row: `make_cfg(name, ...)` -> `Settings(name=..., ...)`
+        let new_is_pascal = new_fn.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+        if new_is_pascal
+            && (old_fn.starts_with("make_")
+                || old_args.iter().any(|a| a == "...")
+                || new_args.iter().any(|a| a.contains("...") || a.contains('=')))
+        {
+            if ctor_rename.is_none() {
+                ctor_rename = Some((old_fn, new_fn));
+            }
+            continue;
+        }
+
+        // Function call + argument permutation rule (matching arity >= 1).
+        if old_args.len() != new_args.len() || old_args.is_empty() {
+            continue;
+        }
+        let mut perm = Vec::with_capacity(new_args.len());
+        let mut ok = true;
+        for nq in &new_args {
+            let nq_low = nq.to_ascii_lowercase();
+            let found = old_args.iter().position(|op| {
+                let op_low = op.to_ascii_lowercase();
+                op_low == nq_low || (is_cfg_alias_param(op) && is_cfg_alias_param(nq))
+            });
+            match found {
+                Some(idx) if !perm.contains(&idx) => perm.push(idx),
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && perm.len() == old_args.len() {
+            call_rules.push(CallMigrationRule {
+                old_fn,
+                new_fn,
+                arg_perm: perm,
+            });
+        }
+    }
+
+    if old_mod.is_empty() || new_mod.is_empty() || (call_rules.is_empty() && ctor_rename.is_none()) {
+        return None;
+    }
+    Some(MigrationSpec {
+        old_mod,
+        new_mod,
+        ctor_rename,
+        dict_get_fns,
+        call_rules,
+    })
+}
+
+fn split_py_call_args(inner: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let bytes = inner.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                args.push(inner[start..i].trim().to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        args.push(tail.to_string());
+    }
+    args
+}
+
+fn find_matching_close_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = open_idx + 1;
+    let mut depth = 1i32;
+    let mut quote: Option<u8> = None;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rewrite_py_calls_with_fn<F>(text: &str, needle_fn: &str, mut transform: F) -> String
+where
+    F: FnMut(Vec<String>) -> Option<String>,
+{
+    let bytes = text.as_bytes();
+    let nbytes = needle_fn.as_bytes();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'#' {
+            if let Some(nl) = text[i..].find('\n') {
+                out.push_str(&text[i..i + nl]);
+                i += nl;
+                continue;
+            }
+            out.push_str(&text[i..]);
+            break;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        let prev_ok = i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric()
+                || bytes[i - 1] == b'_'
+                || (!needle_fn.contains('.') && bytes[i - 1] == b'.'));
+        if prev_ok
+            && text[i..].starts_with(needle_fn)
+            && i + nbytes.len() < bytes.len()
+            && bytes[i + nbytes.len()] == b'('
+            && let Some(close_idx) = find_matching_close_paren(text, i + nbytes.len())
+        {
+            let inner = &text[i + nbytes.len() + 1..close_idx];
+            let args = split_py_call_args(inner);
+            if let Some(rewritten) = transform(args) {
+                out.push_str(&rewritten);
+                i = close_idx + 1;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn rewrite_dict_key_subscripts(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let mut cur = line.to_string();
+        for var in ["cfg", "config", "settings"] {
+            for q in ['"', '\''] {
+                let pat = format!("{var}[{q}");
+                while let Some(pos) = cur.find(&pat) {
+                    let prev_ok = pos == 0
+                        || !(cur.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                            || cur.as_bytes()[pos - 1] == b'_'
+                            || cur.as_bytes()[pos - 1] == b'.');
+                    if !prev_ok {
+                        break;
+                    }
+                    let rest = &cur[pos + pat.len()..];
+                    let Some(qend) = rest.find(q) else {
+                        break;
+                    };
+                    let key = &rest[..qend];
+                    if rest.as_bytes().get(qend + 1) != Some(&b']') || !is_simple_py_ident(key) {
+                        break;
+                    }
+                    let end = pos + pat.len() + qend + 2;
+                    cur.replace_range(pos..end, &format!("{var}.{key}"));
+                }
+            }
+        }
+        out.push_str(&cur);
+    }
+    out
+}
+
+/// Apply a declarative [`MigrationSpec`] across all `.py` workspace files importing `spec.old_mod`.
+/// Strictly verifies syntax before returning minimal contiguous diff hunks.
+pub fn apply_migration_spec_to_workspace_files(
+    prompt_text: &str,
+    spec: &MigrationSpec,
+    workspace_files: &[(String, String)],
+    skip_paths: &std::collections::HashSet<String>,
+    budget: usize,
+) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    if budget == 0 {
+        return out;
+    }
+    let dummy_req = json!({ "messages": [{ "role": "user", "content": prompt_text }] });
+    let skip_tests = is_skip_tests_prompt(&dummy_req, UsageDialect::OpenAi);
+    let old_imp_plain = format!("import {}", spec.old_mod);
+    let old_imp_from = format!("from {} import ", spec.old_mod);
+    let old_def_py = format!("{}.py", spec.old_mod);
+    let new_def_py = format!("{}.py", spec.new_mod);
+
+    for (path, file_text) in workspace_files {
+        if !path.ends_with(".py") {
+            continue;
+        }
+        let p_norm = path.strip_prefix("./").unwrap_or(path);
+        if p_norm == old_def_py
+            || p_norm == new_def_py
+            || skip_paths.contains(p_norm)
+            || skip_paths.contains(path)
+        {
+            continue;
+        }
+        if skip_tests && is_test_path(p_norm) {
+            continue;
+        }
+        let has_plain_imp = file_text.lines().any(|l| l.trim() == old_imp_plain);
+        let has_from_imp = file_text.lines().any(|l| l.trim_start().starts_with(&old_imp_from));
+        if !has_plain_imp && !has_from_imp {
+            continue;
+        }
+
+        let mut patched = file_text.clone();
+        // 1. Rewrite dict getters (`legacy.cfg_get(x, "k")` / `cfg_get(x, "k")` / `cfg["k"]`).
+        for gfn in &spec.dict_get_fns {
+            let qual = format!("{}.{gfn}", spec.old_mod);
+            patched = rewrite_py_calls_with_fn(&patched, &qual, |args| {
+                if args.len() == 2 {
+                    let key = args[1].trim().trim_matches('"').trim_matches('\'');
+                    if is_simple_py_ident(key) {
+                        return Some(format!("{}.{key}", args[0].trim()));
+                    }
+                }
+                None
+            });
+            if has_from_imp {
+                patched = rewrite_py_calls_with_fn(&patched, gfn, |args| {
+                    if args.len() == 2 {
+                        let key = args[1].trim().trim_matches('"').trim_matches('\'');
+                        if is_simple_py_ident(key) {
+                            return Some(format!("{}.{key}", args[0].trim()));
+                        }
+                    }
+                    None
+                });
+            }
+        }
+        patched = rewrite_dict_key_subscripts(&patched);
+
+        // 2. Rewrite constructor calls (`legacy.make_cfg(...)` -> `core.Settings(...)`).
+        if let Some((ref old_c, ref new_c)) = spec.ctor_rename {
+            let qual = format!("{}.{old_c}", spec.old_mod);
+            let new_qual = format!("{}.{new_c}", spec.new_mod);
+            patched = rewrite_py_calls_with_fn(&patched, &qual, |args| {
+                Some(format!("{new_qual}({})", args.join(", ")))
+            });
+            if has_from_imp {
+                patched = rewrite_py_calls_with_fn(&patched, old_c, |args| {
+                    Some(format!("{new_c}({})", args.join(", ")))
+                });
+            }
+        }
+
+        // 3. Rewrite function calls + argument permutations.
+        for rule in &spec.call_rules {
+            let qual = format!("{}.{}", spec.old_mod, rule.old_fn);
+            let new_qual = format!("{}.{}", spec.new_mod, rule.new_fn);
+            let perm = &rule.arg_perm;
+            patched = rewrite_py_calls_with_fn(&patched, &qual, |args| {
+                if args.len() != perm.len() {
+                    return None;
+                }
+                let reordered: Vec<&str> = perm.iter().map(|&idx| args[idx].as_str()).collect();
+                Some(format!("{new_qual}({})", reordered.join(", ")))
+            });
+            if has_from_imp {
+                let new_fn = &rule.new_fn;
+                patched = rewrite_py_calls_with_fn(&patched, &rule.old_fn, |args| {
+                    if args.len() != perm.len() {
+                        return None;
+                    }
+                    let reordered: Vec<&str> = perm.iter().map(|&idx| args[idx].as_str()).collect();
+                    Some(format!("{new_fn}({})", reordered.join(", ")))
+                });
+            }
+        }
+
+        // 4. Rewrite imports (`import legacy` -> `import core`, `from legacy import ...`).
+        let mut rebuilt_lines: Vec<String> = Vec::new();
+        for l in patched.lines() {
+            let t = l.trim();
+            let indent = &l[..l.len() - l.trim_start().len()];
+            if t == old_imp_plain {
+                rebuilt_lines.push(format!("{indent}import {}", spec.new_mod));
+            } else if let Some(rest) = t.strip_prefix(&old_imp_from) {
+                if !rest.contains('(') {
+                    let mut kept = Vec::new();
+                    for raw_item in rest.split(',') {
+                        let item = raw_item.trim();
+                        if item.is_empty() || spec.dict_get_fns.iter().any(|g| g == item) {
+                            continue;
+                        }
+                        let mapped = if let Some((ref oc, ref nc)) = spec.ctor_rename
+                            && item == oc
+                        {
+                            nc.as_str()
+                        } else if let Some(r) = spec.call_rules.iter().find(|r| r.old_fn == item) {
+                            r.new_fn.as_str()
+                        } else {
+                            item
+                        };
+                        if !kept.contains(&mapped) {
+                            kept.push(mapped);
+                        }
+                    }
+                    if !kept.is_empty() {
+                        rebuilt_lines.push(format!(
+                            "{indent}from {} import {}",
+                            spec.new_mod,
+                            kept.join(", ")
+                        ));
+                    }
+                } else {
+                    rebuilt_lines.push(l.to_string());
+                }
+            } else {
+                rebuilt_lines.push(l.to_string());
+            }
+        }
+        let mut final_text = rebuilt_lines.join("\n");
+        if file_text.ends_with('\n') && !final_text.ends_with('\n') {
+            final_text.push('\n');
+        }
+        if final_text == *file_text {
+            continue;
+        }
+        if !verify_patched_syntax(path, &final_text) {
+            continue;
+        }
+        let orig_l: Vec<&str> = file_text.lines().collect();
+        let new_l: Vec<&str> = final_text.lines().collect();
+        if orig_l.len() != new_l.len() {
+            out.push((path.to_string(), file_text.clone(), final_text));
+        } else {
+            let mut fc: Option<usize> = None;
+            let mut lc = 0usize;
+            for (i, (ol, nl)) in orig_l.iter().zip(new_l.iter()).enumerate() {
+                if ol != nl {
+                    if fc.is_none() {
+                        fc = Some(i);
+                    }
+                    lc = i;
+                }
+            }
+            if let Some(first) = fc {
+                let oh = orig_l[first..=lc].join("\n");
+                let nh = new_l[first..=lc].join("\n");
+                if !oh.is_empty() && oh != nh && file_text.matches(&oh).count() == 1 {
+                    out.push((path.to_string(), oh, nh));
+                }
+            }
+        }
+        if out.len() >= budget {
+            break;
+        }
+    }
+    out
+}
+
 /// Apply schema deltas (dataclass migration, bare subscripts, tuple unpacking, N-tuple
 /// return constructors, helper renames, import cleanup) across arbitrary local workspace
 /// `.py` files (including unread files). Strictly client-local and syntax-verified.
@@ -4338,5 +4888,54 @@ mod tests {
         assert!(merge_e.2.contains("from records import with_quantity, with_category"), "{merge_e:?}");
         assert!(merge_e.2.contains("with_category(with_quantity(r, q), c)"), "{merge_e:?}");
         assert!(!merge_e.2.contains("with_qty") && !merge_e.2.contains("with_cat("), "{merge_e:?}");
+    }
+
+    #[test]
+    fn declarative_migration_table_rewrites_calls_arg_permutations_and_tests() {
+        let md = "# Settings API migration\n\n\
+| old (`legacy`)                        | new (`core`)                                 |\n\
+|---------------------------------------|----------------------------------------------|\n\
+| `make_cfg(name, currency, ...)` dict  | `Settings(name=..., currency=..., ...)`      |\n\
+| `cfg[\"key\"]`, `cfg_get(cfg, \"key\")`   | `settings.key`                               |\n\
+| `fmt_money(cfg, amount)`              | `money(amount, settings)`                    |\n\
+| `clip_list(cfg, items)`               | `clip(items, settings)`                      |\n\
+| `pad_name(cfg, text, width)`          | `pad(text, settings, width)`                 |\n\
+| `ratio(cfg, denominator, numerator)`  | `ratio(numerator, denominator, settings)`    |\n\
+| `join_tags(cfg, extra)`               | `tag_line(extra, settings)`                  |\n\
+| `check(condition, cfg, message)`      | `require(settings, condition, message)`      |\n";
+
+        let spec = parse_markdown_migration_table(md).expect("parsed migration spec");
+        assert_eq!(spec.old_mod, "legacy");
+        assert_eq!(spec.new_mod, "core");
+        assert_eq!(spec.ctor_rename, Some(("make_cfg".to_string(), "Settings".to_string())));
+        assert_eq!(spec.dict_get_fns, vec!["cfg_get".to_string()]);
+        assert_eq!(spec.call_rules.len(), 6);
+
+        let m01 = "import legacy\n\ndef line_total(cfg, price, qty):\n    return legacy.fmt_money(cfg, price * qty)\n\ndef invoice_header(cfg, number):\n    width = legacy.cfg_get(cfg, \"limit\")\n    return legacy.pad_name(cfg, \"INV-\" + str(number), width * 4) + \"|\" + legacy.cfg_get(cfg, \"name\")\n";
+        let t01 = "import unittest\nimport legacy\n\nclass T(unittest.TestCase):\n    def test_0(self):\n        S = legacy.make_cfg('acme', 'EUR', 2, ' ', 3, '~', False, ('a', 'b'))\n        self.assertIsNotNone(S)\n";
+
+        let edits = apply_migration_spec_to_workspace_files(
+            "Migrate every module from legacy to core. Update test_*.py files as well.",
+            &spec,
+            &[
+                ("m01_invoice.py".to_string(), m01.to_string()),
+                ("test_m01_invoice.py".to_string(), t01.to_string()),
+            ],
+            &std::collections::HashSet::new(),
+            32,
+        );
+        assert_eq!(edits.len(), 2, "got {edits:?}");
+        let m_e = edits.iter().find(|(p, _, _)| p == "m01_invoice.py").unwrap();
+        assert!(m_e.2.contains("import core"), "{m_e:?}");
+        assert!(m_e.2.contains("core.money(price * qty, cfg)"), "{m_e:?}");
+        assert!(m_e.2.contains("cfg.limit"), "{m_e:?}");
+        assert!(m_e.2.contains("core.pad(\"INV-\" + str(number), cfg, width * 4)"), "{m_e:?}");
+        assert!(m_e.2.contains("cfg.name"), "{m_e:?}");
+        assert!(!m_e.2.contains("legacy"), "{m_e:?}");
+
+        let t_e = edits.iter().find(|(p, _, _)| p == "test_m01_invoice.py").unwrap();
+        assert!(t_e.2.contains("import core"), "{t_e:?}");
+        assert!(t_e.2.contains("core.Settings('acme', 'EUR', 2, ' ', 3, '~', False, ('a', 'b'))"), "{t_e:?}");
+        assert!(!t_e.2.contains("legacy"), "{t_e:?}");
     }
 }

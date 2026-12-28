@@ -529,6 +529,58 @@ pub fn route_request(req_json: &Value) -> RouterDecision {
     route_request_calibrated(req_json, None, None)
 }
 
+/// Detect a post-green final summary turn: at least one edit/write tool call occurred
+/// and the latest message is a clean passing check/test tool output with zero failures.
+pub fn is_post_green_summary_turn(req_json: &Value) -> bool {
+    let Some(msgs) = req_json.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    if msgs.len() < 4 {
+        return false;
+    }
+    let Some(last) = msgs.last() else {
+        return false;
+    };
+    if last.get("role").and_then(Value::as_str) != Some("tool") {
+        return false;
+    }
+    let last_txt = last.get("content").and_then(Value::as_str).unwrap_or("");
+    if last_txt.contains("FAIL")
+        || last_txt.contains("Traceback")
+        || last_txt.contains("ERROR")
+        || last_txt.contains("skipped")
+        || last_txt.to_ascii_lowercase().contains("error:")
+    {
+        return false;
+    }
+    let is_green = (last_txt.contains("[exit 0]")
+        && (last_txt.contains("OK")
+            || last_txt.contains("passed")
+            || last_txt.contains("test result: ok.")))
+        || (last_txt.contains("Ran ") && last_txt.contains("\nOK"))
+        || last_txt.contains("test result: ok.");
+    if !is_green {
+        return false;
+    }
+    msgs.iter().any(|m| {
+        m.get("role").and_then(Value::as_str) == Some("assistant")
+            && m.get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|tcs| {
+                    tcs.iter().any(|tc| {
+                        let name = tc
+                            .pointer("/function/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        matches!(
+                            name,
+                            "edit_file" | "write_file" | "replace" | "str_replace" | "patch" | "apply_patch"
+                        )
+                    })
+                })
+    })
+}
+
 /// Evaluate routing with optional content-free online self-calibration (`OnlineRouterCalibrator`).
 /// Hard safety gates (`repeat_loop`, `turn_count >= 10`, `total_chars > 24_000`, `error_severity >= 1.0`,
 /// `deep_cue_score >= 0.5`, `belnap_both_count > 0`) are never relaxed.
@@ -578,6 +630,18 @@ pub fn route_request_calibrated(
     } else {
         DisturbanceMode::Nominal
     };
+
+    // Post-green summary turns only emit a brief completion reply -> safe on Tier-1 fast tier.
+    if !f.repeat_loop && is_post_green_summary_turn(req_json) {
+        return RouterDecision {
+            use_fast: true,
+            regime: RoutingRegime::PureFast,
+            reasoning_band: ReasoningBand::Minimal,
+            disturbance_mode: DisturbanceMode::Nominal,
+            confidence: 0.96,
+            voe_score,
+        };
+    }
 
     // Hard safety gates for frontier/standard tier.
     let must_escalate = f.repeat_loop
@@ -1184,5 +1248,27 @@ mod tests {
             false,
             800,
         ));
+    }
+
+    #[test]
+    fn post_green_summary_turn_routes_to_fast_tier_even_on_long_sessions() {
+        let mut msgs = vec![json!({ "role": "user", "content": "Fix all bugs across modules." })];
+        for i in 0..12 {
+            msgs.push(json!({
+                "role": "assistant",
+                "tool_calls": [{ "id": format!("e{i}"), "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"m.py\",\"old_string\":\"a\",\"new_string\":\"b\"}" } }]
+            }));
+            msgs.push(json!({ "role": "tool", "tool_call_id": format!("e{i}"), "content": "ok" }));
+        }
+        msgs.push(json!({
+            "role": "assistant",
+            "tool_calls": [{ "id": "b1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"python3 -m unittest -q\"}" } }]
+        }));
+        msgs.push(json!({ "role": "tool", "tool_call_id": "b1", "content": "[exit 0]\nRan 42 tests in 0.01s\nOK" }));
+        let req = json!({ "messages": msgs });
+        let dec = route_request(&req);
+        assert!(dec.use_fast, "post-green summary should route to fast tier: {dec:?}");
+        assert_eq!(dec.regime, RoutingRegime::PureFast);
+        assert_eq!(dec.reasoning_band, ReasoningBand::Minimal);
     }
 }
