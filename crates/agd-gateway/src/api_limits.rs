@@ -21,7 +21,7 @@ use crate::proxy_accel::{
 };
 
 /// Opt-in system directive injected when the client sends `X-Agd-Compact-Out: true` and an edit tool exists.
-pub const COMPACT_OUT_DIRECTIVE: &str = "\nCompact edit mode: in edit tool calls, you may set old_string/old_str/old_text to \"@L<start>-L<end>\" (or \"@L<n>\", 1-indexed inclusive) from the latest file read instead of quoting existing lines verbatim.";
+pub const COMPACT_OUT_DIRECTIVE: &str = "\nCompact edit mode: read_file lines are prefixed with `<n>|` (do NOT include `<n>|` in new_string). For edit_file, set old_string to \"@L<start>-L<end>\" (or \"@L<n>\", 1-based inclusive) instead of quoting existing lines.";
 
 const MAX_REHYDRATE_SPAN: usize = 200;
 const MAX_BATCH_SIBLINGS: usize = 2;
@@ -133,6 +133,186 @@ pub fn parse_line_range_token(raw: &str) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
+fn is_code_ext_pipe(path: &str) -> bool {
+    const EXTS: &[&str] = &[
+        ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".java", ".c", ".h", ".cc", ".cpp",
+        ".hpp",
+    ];
+    EXTS.iter().any(|ext| path.ends_with(ext))
+}
+
+fn should_skip_pipe_numbering(text: &str) -> bool {
+    text.is_empty()
+        || text.starts_with("1|")
+        || text.starts_with("1: ")
+        || text.contains("[unchanged:")
+        || text.contains("[delta vs")
+        || text.contains("[omitted L")
+        || text.contains("[omitted unrelated")
+}
+
+fn prefix_pipe_line_numbers(text: &str) -> String {
+    let trailing_nl = text.ends_with('\n');
+    let mut out = String::with_capacity(text.len() + text.lines().count() * 4);
+    for (idx, line) in text.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&(idx + 1).to_string());
+        out.push('|');
+        out.push_str(line);
+    }
+    if trailing_nl {
+        out.push('\n');
+    }
+    out
+}
+
+/// Forward-only 1-based `<n>|` line numbering on code `read_file` tool outputs when
+/// `X-Agd-Compact-Out: true` is active (non-GBNF mode). Strictly KV-prefix invariant.
+pub fn number_read_file_tool_outputs(req_json: &mut Value, dialect: UsageDialect) -> usize {
+    let mut id_to_path: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    let extract_path = |v: &Value| {
+        ["path", "file_path", "filename"]
+            .into_iter()
+            .find_map(|k| v.get(k).and_then(Value::as_str))
+            .map(str::to_string)
+    };
+    if let Some(items) = match dialect {
+        UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array),
+        _ => req_json.get("messages").and_then(Value::as_array),
+    } {
+        for item in items {
+            if let Some(tcs) = item.get("tool_calls").and_then(Value::as_array) {
+                for tc in tcs {
+                    let name = tc
+                        .pointer("/function/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if is_read_tool_name(name)
+                        && let Some(id) = tc.get("id").and_then(Value::as_str)
+                        && let Some(raw) = tc.pointer("/function/arguments").and_then(Value::as_str)
+                        && let Ok(v) = serde_json::from_str::<Value>(raw)
+                        && let Some(p) = extract_path(&v)
+                        && is_code_ext_pipe(&p)
+                    {
+                        id_to_path.insert(id.to_string(), p);
+                    }
+                }
+            }
+            if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+                for b in blocks {
+                    if b.get("type").and_then(Value::as_str) == Some("tool_use")
+                        && is_read_tool_name(b.get("name").and_then(Value::as_str).unwrap_or(""))
+                        && let Some(id) = b.get("id").and_then(Value::as_str)
+                        && let Some(p) = b.get("input").and_then(extract_path)
+                        && is_code_ext_pipe(&p)
+                    {
+                        id_to_path.insert(id.to_string(), p);
+                    }
+                }
+            }
+            if item.get("type").and_then(Value::as_str) == Some("function_call")
+                && is_read_tool_name(item.get("name").and_then(Value::as_str).unwrap_or(""))
+                && let Some(id) = item
+                    .get("call_id")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                && let Some(raw) = item.get("arguments").and_then(Value::as_str)
+                && let Ok(v) = serde_json::from_str::<Value>(raw)
+                && let Some(p) = extract_path(&v)
+                && is_code_ext_pipe(&p)
+            {
+                id_to_path.insert(id.to_string(), p);
+            }
+        }
+    }
+    if id_to_path.is_empty() {
+        return 0;
+    }
+
+    let Some(items) = (match dialect {
+        UsageDialect::OpenAiResponses => req_json.get_mut("input").and_then(Value::as_array_mut),
+        _ => req_json.get_mut("messages").and_then(Value::as_array_mut),
+    }) else {
+        return 0;
+    };
+    let mut numbered = 0usize;
+    for item in items.iter_mut() {
+        match dialect {
+            UsageDialect::OpenAi => {
+                if item.get("role").and_then(Value::as_str) == Some("tool")
+                    && let Some(id) = item.get("tool_call_id").and_then(Value::as_str)
+                    && id_to_path.contains_key(id)
+                    && let Some(Value::String(s)) = item.get_mut("content")
+                    && !should_skip_pipe_numbering(s)
+                    && !s.trim_start().starts_with("error:")
+                {
+                    *s = prefix_pipe_line_numbers(s);
+                    numbered += 1;
+                }
+            }
+            UsageDialect::Anthropic => {
+                if let Some(Value::Array(blocks)) = item.get_mut("content") {
+                    for b in blocks.iter_mut() {
+                        if b.get("type").and_then(Value::as_str) == Some("tool_result")
+                            && let Some(id) = b.get("tool_use_id").and_then(Value::as_str)
+                            && id_to_path.contains_key(id)
+                            && let Some(Value::String(s)) = b.get_mut("content")
+                            && !should_skip_pipe_numbering(s)
+                            && !s.trim_start().starts_with("error:")
+                        {
+                            *s = prefix_pipe_line_numbers(s);
+                            numbered += 1;
+                        }
+                    }
+                }
+            }
+            UsageDialect::OpenAiResponses => {
+                if item.get("type").and_then(Value::as_str) == Some("function_call_output")
+                    && let Some(id) = item.get("call_id").and_then(Value::as_str)
+                    && id_to_path.contains_key(id)
+                    && let Some(Value::String(s)) = item.get_mut("output")
+                    && !should_skip_pipe_numbering(s)
+                    && !s.trim_start().starts_with("error:")
+                {
+                    *s = prefix_pipe_line_numbers(s);
+                    numbered += 1;
+                }
+            }
+        }
+    }
+    numbered
+}
+
+/// If `s` has >= 1 non-empty line and EVERY non-empty line starts with `<ascii_digits>|`,
+/// strip those prefixes and return `Some(stripped)`.
+pub fn strip_line_pipe_prefixes(s: &str) -> Option<String> {
+    let mut non_empty = 0usize;
+    let mut out = Vec::new();
+    for line in s.lines() {
+        if line.is_empty() {
+            out.push("");
+            continue;
+        }
+        let digit_len = line.bytes().take_while(u8::is_ascii_digit).count();
+        if digit_len == 0 || line.as_bytes().get(digit_len) != Some(&b'|') {
+            return None;
+        }
+        non_empty += 1;
+        out.push(&line[digit_len + 1..]);
+    }
+    if non_empty == 0 {
+        return None;
+    }
+    let mut joined = out.join("\n");
+    if s.ends_with('\n') {
+        joined.push('\n');
+    }
+    Some(joined)
+}
+
 fn try_rehydrate_args_object(
     req_json: &Value,
     dialect: UsageDialect,
@@ -151,42 +331,100 @@ fn try_rehydrate_args_object(
     else {
         return false;
     };
-    let Some(old_val) = args_obj.get(old_key).and_then(Value::as_str) else {
-        return false;
-    };
-    let Some((start, end)) = parse_line_range_token(old_val) else {
+    let Some(old_val) = args_obj.get(old_key).and_then(Value::as_str).map(str::to_string) else {
         return false;
     };
     let new_key = ["new_string", "new_str", "new_text", "replacement"]
         .into_iter()
         .find(|k| args_obj.contains_key(*k));
-    let new_val = new_key
+    let raw_new_val = new_key
         .and_then(|k| args_obj.get(k))
         .and_then(Value::as_str)
         .map(str::to_string);
+    let cleaned_new_val = raw_new_val
+        .as_deref()
+        .and_then(strip_line_pipe_prefixes)
+        .or_else(|| raw_new_val.clone());
 
     let lang = path.rsplit('.').next().unwrap_or("txt");
-    for file_text in find_all_file_contents_in_history_with_last(req_json, dialect, &path, true) {
-        let lines: Vec<&str> = file_text.lines().collect();
-        if end > lines.len() {
-            continue;
-        }
-        let slice = lines[start - 1..end].join("\n");
-        if slice.is_empty() || file_text.matches(slice.as_str()).count() != 1 {
-            continue;
-        }
-        if let Some(ref replacement) = new_val {
-            let patched = file_text.replacen(&slice, replacement, 1);
-            if matches!(
-                lang,
-                "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "go" | "java" | "c" | "h" | "cpp"
-            ) && !verify_completion_syntax(&format!("```{lang}\n{patched}\n```")).ok
-            {
+    if let Some((start, end)) = parse_line_range_token(&old_val) {
+        for file_text in find_all_file_contents_in_history_with_last(req_json, dialect, &path, true) {
+            let lines: Vec<&str> = file_text.lines().collect();
+            if end > lines.len() {
                 continue;
             }
+            let base_slice = lines[start - 1..end].join("\n");
+            if base_slice.is_empty() {
+                continue;
+            }
+            let (final_old, exp_start, exp_end) = if file_text.matches(base_slice.as_str()).count() == 1 {
+                (base_slice, start, end)
+            } else {
+                // Context auto-expansion (±1..=3 lines) to disambiguate duplicate slices.
+                let mut found = None;
+                for ctx in 1..=3usize {
+                    let es = start.saturating_sub(ctx).max(1);
+                    let ee = (end + ctx).min(lines.len());
+                    let cand = lines[es - 1..ee].join("\n");
+                    if !cand.is_empty() && file_text.matches(cand.as_str()).count() == 1 {
+                        found = Some((cand, es, ee));
+                        break;
+                    }
+                }
+                match found {
+                    Some(v) => v,
+                    None => continue,
+                }
+            };
+            let final_new = cleaned_new_val.as_deref().map(|nv| {
+                if exp_start == start && exp_end == end {
+                    nv.to_string()
+                } else {
+                    let mut parts: Vec<String> = Vec::new();
+                    for l in &lines[exp_start - 1..start - 1] {
+                        parts.push((*l).to_string());
+                    }
+                    parts.push(nv.to_string());
+                    for l in &lines[end..exp_end] {
+                        parts.push((*l).to_string());
+                    }
+                    parts.join("\n")
+                }
+            });
+            if let Some(ref replacement) = final_new {
+                let patched = file_text.replacen(&final_old, replacement, 1);
+                if matches!(
+                    lang,
+                    "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "go" | "java" | "c" | "h" | "cpp"
+                ) && !verify_completion_syntax(&format!("```{lang}\n{patched}\n```")).ok
+                {
+                    continue;
+                }
+            }
+            args_obj.insert(old_key.to_string(), Value::String(final_old));
+            if let (Some(nk), Some(fnv)) = (new_key, final_new)
+                && raw_new_val.as_deref() != Some(fnv.as_str())
+            {
+                args_obj.insert(nk.to_string(), Value::String(fnv));
+            }
+            return true;
         }
-        args_obj.insert(old_key.to_string(), Value::String(slice));
-        return true;
+        return false;
+    }
+
+    // Case B: Model quoted verbatim lines that still carry `<n>|` prefixes.
+    if let Some(clean_old) = strip_line_pipe_prefixes(&old_val) {
+        for file_text in find_all_file_contents_in_history_with_last(req_json, dialect, &path, true) {
+            if !file_text.contains(old_val.as_str()) && file_text.contains(clean_old.as_str()) {
+                args_obj.insert(old_key.to_string(), Value::String(clean_old));
+                if let (Some(nk), Some(ref rv)) = (new_key, raw_new_val)
+                    && let Some(clean_new) = strip_line_pipe_prefixes(rv)
+                {
+                    args_obj.insert(nk.to_string(), Value::String(clean_new));
+                }
+                return true;
+            }
+        }
     }
     false
 }
@@ -989,48 +1227,341 @@ fn propose_boundary_line_fix(line: &str, delta_needed: i64) -> Option<String> {
     None
 }
 
+fn has_boolean_mismatch_failure(diag: &str) -> bool {
+    let dl = diag.to_ascii_lowercase();
+    (dl.contains("allowed=false") && dl.contains("expected allowed=true"))
+        || (dl.contains("allowed=true") && dl.contains("expected allowed=false"))
+        || (dl.contains("expected true") && dl.contains("got false"))
+        || (dl.contains("expected false") && dl.contains("got true"))
+        || dl.contains("false != true")
+        || dl.contains("true != false")
+        || (dl.contains("left: false") && dl.contains("right: true"))
+        || (dl.contains("left: true") && dl.contains("right: false"))
+}
+
+fn parse_simple_inequality(text: &str) -> Option<(String, &'static str, String)> {
+    // Check 2-char operators before 1-char operators.
+    for op in [">=", "<=", ">", "<"] {
+        if let Some((lhs_raw, rhs_raw)) = text.split_once(op) {
+            let lhs = lhs_raw
+                .rsplit([':', ',', ';', '(', ' ', '\t'])
+                .take(3)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" ");
+            // Take the contiguous expression immediately adjacent to `op` cleanly.
+            let lhs_trim = lhs_raw.trim_end();
+            let lhs_expr = lhs_trim
+                .rsplit([':', ';', ',', '(', '[', '"', '\''])
+                .next()
+                .unwrap_or("")
+                .trim();
+            let lhs_clean = lhs_expr
+                .split_whitespace()
+                .rev()
+                .take_while(|t| !matches!(*t, "if" | "with" | "when" | "where" | "that" | "and" | "or" | "for" | "is" | "a" | "an"))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let rhs_trim = rhs_raw.trim_start();
+            let rhs_clean = rhs_trim
+                .split([' ', '\t', ',', ';', ':', ')', ']', '"', '\'', '.'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            let _ = lhs;
+            if !lhs_clean.is_empty()
+                && !rhs_clean.is_empty()
+                && lhs_clean.len() <= 32
+                && rhs_clean.len() <= 24
+                && rhs_clean
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                return Some((lhs_clean, op, rhs_clean.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn exact_complement_and_wrong_strictness(spec_op: &str) -> (&'static str, &'static str) {
+    match spec_op {
+        ">=" => ("<", "<="),
+        "<=" => (">", ">="),
+        ">" => ("<=", "<"),
+        "<" => (">=", ">"),
+        _ => ("", ""),
+    }
+}
+
+fn is_test_source_path(path: &str) -> bool {
+    let pl = path.to_ascii_lowercase();
+    let base = pl.rsplit('/').next().unwrap_or(&pl);
+    pl.starts_with("tests/")
+        || pl.contains("/tests/")
+        || base.starts_with("test_")
+        || base.ends_with("_test.py")
+        || base.ends_with("_test.rs")
+        || base.ends_with("_test.go")
+}
+
+fn try_boolean_boundary_contradiction_fix(
+    loaded: &[(String, String)],
+    last_diag: &str,
+) -> Option<(String, String, String)> {
+    if !has_boolean_mismatch_failure(last_diag) {
+        return None;
+    }
+    const EXCLUSION_CUES: &[&str] = &[
+        "expired",
+        "dropped",
+        "excluded",
+        "rejected",
+        "outside",
+        "half-open",
+        "strictly",
+    ];
+    let mut candidates: Vec<(String, String, String)> = Vec::new();
+    for (path, file_text) in loaded {
+        if is_test_source_path(path) {
+            continue;
+        }
+        let lines: Vec<&str> = file_text.lines().collect();
+        let mut specs: Vec<(String, &'static str, String)> = Vec::new();
+        let mut in_docstring = false;
+        let mut code_lines: Vec<String> = Vec::new();
+
+        for (idx, raw) in lines.iter().enumerate() {
+            let trimmed = raw.trim();
+            let toggle_dq = trimmed.matches("\"\"\"").count();
+            let toggle_sq = trimmed.matches("'''").count();
+            let is_doc_or_comment = in_docstring
+                || toggle_dq > 0
+                || toggle_sq > 0
+                || trimmed.starts_with('#')
+                || trimmed.starts_with("//")
+                || trimmed.starts_with("/*")
+                || trimmed.starts_with('*');
+            if is_doc_or_comment {
+                let mut window_l = trimmed.to_ascii_lowercase();
+                if idx > 0 {
+                    window_l.push(' ');
+                    window_l.push_str(&lines[idx - 1].to_ascii_lowercase());
+                }
+                if idx + 1 < lines.len() {
+                    window_l.push(' ');
+                    window_l.push_str(&lines[idx + 1].to_ascii_lowercase());
+                }
+                if EXCLUSION_CUES.iter().any(|c| window_l.contains(c))
+                    && let Some(sp) = parse_simple_inequality(trimmed)
+                {
+                    specs.push(sp);
+                }
+            } else {
+                code_lines.push((*raw).to_string());
+            }
+            if toggle_dq % 2 == 1 || toggle_sq % 2 == 1 {
+                in_docstring = !in_docstring;
+            }
+        }
+
+        for (lhs, spec_op, rhs) in specs {
+            let (complement_op, wrong_op) = exact_complement_and_wrong_strictness(spec_op);
+            if complement_op.is_empty() {
+                continue;
+            }
+            let wrong_expr = format!("{lhs} {wrong_op} {rhs}");
+            let fixed_expr = format!("{lhs} {complement_op} {rhs}");
+            for cl in &code_lines {
+                if cl.contains(&wrong_expr) && file_text.matches(cl.as_str()).count() == 1 {
+                    let fixed_line = cl.replacen(&wrong_expr, &fixed_expr, 1);
+                    let entry = (path.clone(), cl.clone(), fixed_line);
+                    if !candidates.contains(&entry) {
+                        candidates.push(entry);
+                    }
+                }
+            }
+        }
+    }
+    if candidates.len() != 1 {
+        return None;
+    }
+    let (path, old_s, new_s) = candidates.pop()?;
+    let (_, file_text) = loaded.iter().find(|(p, _)| p == &path)?;
+    let patched = file_text.replacen(&old_s, &new_s, 1);
+    let lang = path.rsplit('.').next().unwrap_or("txt");
+    if !verify_completion_syntax(&format!("```{lang}\n{patched}\n```")).ok {
+        return None;
+    }
+    Some((path, old_s, new_s))
+}
+
+fn trailing_tool_outputs_and_edit_state(
+    req_json: &Value,
+    dialect: UsageDialect,
+) -> (Vec<String>, bool) {
+    let Some(items) = (match dialect {
+        UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array),
+        _ => req_json.get("messages").and_then(Value::as_array),
+    }) else {
+        return (Vec::new(), false);
+    };
+
+    let mut edit_ids = HashSet::new();
+    let mut edit_succeeded = false;
+    let is_edit_name = |n: &str| {
+        matches!(
+            n.to_ascii_lowercase().as_str(),
+            "edit_file" | "write_file" | "apply_patch" | "str_replace_editor" | "edit" | "write"
+        )
+    };
+    for item in items {
+        if let Some(tcs) = item.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                if let Some(id) = tc.get("id").and_then(Value::as_str)
+                    && let Some(n) = tc.pointer("/function/name").and_then(Value::as_str)
+                    && is_edit_name(n)
+                {
+                    edit_ids.insert(id.to_string());
+                }
+            }
+        }
+        if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+            for b in blocks {
+                if b.get("type").and_then(Value::as_str) == Some("tool_use")
+                    && let Some(id) = b.get("id").and_then(Value::as_str)
+                    && let Some(n) = b.get("name").and_then(Value::as_str)
+                    && is_edit_name(n)
+                {
+                    edit_ids.insert(id.to_string());
+                }
+            }
+        }
+        if item.get("type").and_then(Value::as_str) == Some("function_call")
+            && let Some(id) = item
+                .get("call_id")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+            && let Some(n) = item.get("name").and_then(Value::as_str)
+            && is_edit_name(n)
+        {
+            edit_ids.insert(id.to_string());
+        }
+
+        let pairs: Vec<(Option<&str>, Option<&str>)> = match dialect {
+            UsageDialect::OpenAi if item.get("role").and_then(Value::as_str) == Some("tool") => {
+                vec![(
+                    item.get("tool_call_id").and_then(Value::as_str),
+                    item.get("content").and_then(Value::as_str),
+                )]
+            }
+            UsageDialect::Anthropic => item
+                .get("content")
+                .and_then(Value::as_array)
+                .map(|bs| {
+                    bs.iter()
+                        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+                        .map(|b| {
+                            (
+                                b.get("tool_use_id").and_then(Value::as_str),
+                                b.get("content").and_then(Value::as_str),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            UsageDialect::OpenAiResponses
+                if item.get("type").and_then(Value::as_str) == Some("function_call_output") =>
+            {
+                vec![(
+                    item.get("call_id").and_then(Value::as_str),
+                    item.get("output").and_then(Value::as_str),
+                )]
+            }
+            _ => Vec::new(),
+        };
+        for (cid_opt, txt_opt) in pairs {
+            if let (Some(cid), Some(txt)) = (cid_opt, txt_opt)
+                && edit_ids.contains(cid)
+            {
+                let tl = txt.trim().to_ascii_lowercase();
+                if !tl.starts_with("error") && !tl.starts_with("edit failed") {
+                    edit_succeeded = true;
+                }
+            }
+        }
+    }
+
+    // Collect trailing tool outputs strictly after the last assistant message.
+    let mut trailing = Vec::new();
+    for item in items.iter().rev() {
+        match dialect {
+            UsageDialect::OpenAi => {
+                if item.get("role").and_then(Value::as_str) == Some("tool") {
+                    if let Some(s) = item.get("content").and_then(Value::as_str) {
+                        trailing.push(s.to_string());
+                    }
+                } else {
+                    break;
+                }
+            }
+            UsageDialect::Anthropic => {
+                if item.get("role").and_then(Value::as_str) == Some("user")
+                    && let Some(blocks) = item.get("content").and_then(Value::as_array)
+                {
+                    let mut found_tr = false;
+                    for b in blocks.iter().rev() {
+                        if b.get("type").and_then(Value::as_str) == Some("tool_result")
+                            && let Some(s) = b.get("content").and_then(Value::as_str)
+                        {
+                            trailing.push(s.to_string());
+                            found_tr = true;
+                        }
+                    }
+                    if !found_tr {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            UsageDialect::OpenAiResponses => {
+                if item.get("type").and_then(Value::as_str) == Some("function_call_output") {
+                    if let Some(s) = item.get("output").and_then(Value::as_str) {
+                        trailing.push(s.to_string());
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    (trailing, edit_succeeded)
+}
+
 /// Breakthrough #5: assertion-driven zero-token boundary-guard synthesis.
-/// When an off-by-one assertion failure (`|expected - actual| == 1`) references files already
-/// present in history, runs `extract_polyglot_model` + `localize_fault` and synthesizes a native
-/// edit tool call ONLY when exactly one unambiguous boundary-operator fix exists and passes
-/// syntax verification.
+/// Scans all trailing tool outputs (supporting parallel Turn-0 scout batches) when no edit
+/// has succeeded yet, synthesizing a unique verified fix for either off-by-one assertions or
+/// docstring-vs-code boolean boundary contradictions.
 pub fn try_assertion_guard_tool_call_intercept(
     req_json: &Value,
     dialect: UsageDialect,
 ) -> Option<SynthesizedToolCall> {
     let edit_tool = find_edit_tool_spec(req_json)?;
-    let last_diag = match dialect {
-        UsageDialect::OpenAi => {
-            let last = req_json.get("messages")?.as_array()?.last()?;
-            if last.get("role").and_then(Value::as_str) != Some("tool") {
-                return None;
-            }
-            last.get("content").and_then(Value::as_str)?
-        }
-        UsageDialect::Anthropic => {
-            let blocks = req_json
-                .get("messages")?
-                .as_array()?
-                .last()?
-                .get("content")?
-                .as_array()?;
-            blocks
-                .iter()
-                .rev()
-                .find(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))?
-                .get("content")
-                .and_then(Value::as_str)?
-        }
-        UsageDialect::OpenAiResponses => {
-            let last = req_json.get("input")?.as_array()?.last()?;
-            if last.get("type").and_then(Value::as_str) != Some("function_call_output") {
-                return None;
-            }
-            last.get("output").and_then(Value::as_str)?
-        }
-    };
+    let (trailing_outputs, edit_succeeded) = trailing_tool_outputs_and_edit_state(req_json, dialect);
+    if edit_succeeded || trailing_outputs.is_empty() {
+        return None;
+    }
 
-    let failure = parse_off_by_one_assertion(last_diag)?;
+    let last_diag = trailing_outputs
+        .iter()
+        .find(|t| parse_off_by_one_assertion(t).is_some() || has_boolean_mismatch_failure(t))?;
+    let failure_opt = parse_off_by_one_assertion(last_diag);
     let mut loaded: Vec<(String, String)> = Vec::new();
     let mut seen_paths = HashSet::new();
     for path in extract_diagnostic_source_paths(last_diag) {
@@ -1089,6 +1620,21 @@ pub fn try_assertion_guard_tool_call_intercept(
     if loaded.is_empty() {
         return None;
     }
+
+    let Some(failure) = failure_opt else {
+        let (path, old_string, new_string) =
+            try_boolean_boundary_contradiction_fix(&loaded, last_diag)?;
+        let mut args = serde_json::Map::new();
+        args.insert(edit_tool.path_key, Value::String(path));
+        args.insert(edit_tool.old_key, Value::String(old_string));
+        args.insert(edit_tool.new_key, Value::String(new_string));
+        return Some(SynthesizedToolCall {
+            tool_name: edit_tool.tool_name,
+            call_id: "call_aess_bool_bg_1".to_string(),
+            arguments: Value::Object(args),
+            family: "boolean_boundary_contradiction_synth",
+        });
+    };
 
     let file_refs: Vec<(&str, &str)> = loaded
         .iter()
@@ -1416,5 +1962,115 @@ mod tests {
             UsageDialect::OpenAi,
         );
         assert!(valid_after);
+    }
+
+    #[test]
+    fn pipe_numbering_context_expansion_and_prefix_stripping_work() {
+        let code = "def a():\n    return 0\ndef b():\n    return 0\ndef c():\n    return 1\n";
+        let mut req = json!({
+            "tools": [
+                { "type": "function", "function": { "name": "read_file", "parameters": { "properties": { "path": { "type": "string" } } } } },
+                { "type": "function", "function": { "name": "list_files", "parameters": { "properties": {} } } }
+            ],
+            "messages": [
+                { "role": "assistant", "tool_calls": [
+                    { "id": "r1", "function": { "name": "read_file", "arguments": "{\"path\":\"m.py\"}" } },
+                    { "id": "l1", "function": { "name": "list_files", "arguments": "{}" } }
+                ] },
+                { "role": "tool", "tool_call_id": "r1", "content": code },
+                { "role": "tool", "tool_call_id": "l1", "content": "m.py\ntest_m.py" }
+            ]
+        });
+        assert_eq!(number_read_file_tool_outputs(&mut req, UsageDialect::OpenAi), 1);
+        assert!(req["messages"][1]["content"].as_str().unwrap().starts_with("1|def a():\n2|"));
+        assert_eq!(req["messages"][2]["content"], "m.py\ntest_m.py");
+        assert_eq!(number_read_file_tool_outputs(&mut req, UsageDialect::OpenAi), 0);
+
+        // Rehydrate against unnumbered history: duplicate line `@L4` auto-expands ±1 line
+        // and accidental `<n>|` prefix on `new_string` is stripped cleanly.
+        let orig = json!({
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "function": { "name": "read_file", "arguments": "{\"path\":\"m.py\"}" } }] },
+                { "role": "tool", "tool_call_id": "r1", "content": code }
+            ]
+        });
+        let mut resp_at = json!({
+            "choices": [{ "message": { "tool_calls": [{
+                "id": "e1", "type": "function",
+                "function": { "name": "edit_file", "arguments": "{\"path\":\"m.py\",\"old_string\":\"@L4\",\"new_string\":\"4|    return 42\"}" }
+            }] } }]
+        });
+        assert_eq!(rehydrate_compact_edit_tool_calls(&orig, &mut resp_at, UsageDialect::OpenAi), 1);
+        let a1: Value = serde_json::from_str(resp_at["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(a1["old_string"], "def b():\n    return 0\ndef c():");
+        assert_eq!(a1["new_string"], "def b():\n    return 42\ndef c():");
+
+        // Verbatim edit that accidentally kept `<n>|` prefixes gets cleaned too.
+        let mut resp_pipe = json!({
+            "choices": [{ "message": { "tool_calls": [{
+                "id": "e2", "type": "function",
+                "function": { "name": "edit_file", "arguments": "{\"path\":\"m.py\",\"old_string\":\"5|def c():\\n6|    return 1\",\"new_string\":\"5|def c():\\n6|    return 2\"}" }
+            }] } }]
+        });
+        assert_eq!(rehydrate_compact_edit_tool_calls(&orig, &mut resp_pipe, UsageDialect::OpenAi), 1);
+        let a2: Value = serde_json::from_str(resp_pipe["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(a2["old_string"], "def c():\n    return 1");
+        assert_eq!(a2["new_string"], "def c():\n    return 2");
+    }
+
+    #[test]
+    fn boolean_boundary_contradiction_works_on_parallel_scout_batch_and_rejects_ambiguous() {
+        let limiter_src = concat!(
+            "def allow_request(timestamps, now, window, limit):\n",
+            "    \"\"\"The window is half-open: a timestamp t with now - t >= window has expired and is dropped.\"\"\"\n",
+            "    recent = [t for t in timestamps if now - t <= window]\n",
+            "    timestamps[:] = recent\n",
+            "    return len(recent) < limit\n",
+        );
+        let req = json!({
+            "tools": [
+                { "type": "function", "function": { "name": "list_files", "parameters": { "properties": {} } } },
+                { "type": "function", "function": { "name": "bash", "parameters": { "properties": { "command": { "type": "string" } } } } },
+                { "type": "function", "function": { "name": "read_file", "parameters": { "properties": { "path": { "type": "string" } } } } },
+                { "type": "function", "function": { "name": "edit_file", "parameters": { "properties": { "path": { "type": "string" }, "old_string": { "type": "string" }, "new_string": { "type": "string" } } } } }
+            ],
+            "messages": [
+                { "role": "user", "content": "Run python3 run_checks.py and fix limiter.py." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "call_scout_0", "function": { "name": "list_files", "arguments": "{}" } },
+                    { "id": "call_scout_1", "function": { "name": "bash", "arguments": "{\"command\":\"python3 run_checks.py\"}" } },
+                    { "id": "call_scout_2", "function": { "name": "read_file", "arguments": "{\"path\":\"limiter.py\"}" } }
+                ] },
+                { "role": "tool", "tool_call_id": "call_scout_0", "content": "limiter.py\nrun_checks.py" },
+                { "role": "tool", "tool_call_id": "call_scout_1", "content": "[FAIL 410/450] allow_request([10.0, 15.0], now=20.0, window=10.0, limit=2) -> allowed=False, expected allowed=True" },
+                { "role": "tool", "tool_call_id": "call_scout_2", "content": limiter_src }
+            ]
+        });
+        let tc = try_assertion_guard_tool_call_intercept(&req, UsageDialect::OpenAi).expect("should synthesize bool boundary fix");
+        assert_eq!(tc.arguments["path"], "limiter.py");
+        assert_eq!(tc.arguments["new_string"], "    recent = [t for t in timestamps if now - t < window]");
+
+        // After an edit already succeeded, must NOT fire again.
+        let mut after_edit = req.clone();
+        after_edit["messages"].as_array_mut().unwrap().push(json!({
+            "role": "assistant",
+            "tool_calls": [{ "id": "e1", "function": { "name": "edit_file", "arguments": "{\"path\":\"limiter.py\"}" } }]
+        }));
+        after_edit["messages"].as_array_mut().unwrap().push(json!({
+            "role": "tool", "tool_call_id": "e1", "content": "ok"
+        }));
+        assert!(try_assertion_guard_tool_call_intercept(&after_edit, UsageDialect::OpenAi).is_none());
+
+        // Ambiguous two-line contradiction must return None.
+        let ambig_src = concat!(
+            "def f(timestamps, now, window):\n",
+            "    \"\"\"Timestamp t with now - t >= window has expired.\"\"\"\n",
+            "    a = [t for t in timestamps if now - t <= window]\n",
+            "    b = [t for t in timestamps if now - t <= window]\n",
+            "    return a or b\n",
+        );
+        let mut ambig = req.clone();
+        ambig["messages"][4]["content"] = json!(ambig_src);
+        assert!(try_assertion_guard_tool_call_intercept(&ambig, UsageDialect::OpenAi).is_none());
     }
 }

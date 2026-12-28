@@ -723,7 +723,19 @@ pub fn try_zero_token_turn1_bootstrap(
 }
 
 fn is_allowlisted_check_invocation(cmd: &str) -> bool {
-    let cl = cmd.to_ascii_lowercase();
+    let t = cmd.trim();
+    if t.contains('|')
+        || t.contains(';')
+        || t.contains("&&")
+        || t.contains("||")
+        || t.contains('>')
+        || t.contains('<')
+        || t.contains('`')
+        || t.contains("$(")
+    {
+        return false;
+    }
+    let cl = t.to_ascii_lowercase();
     [
         "run_tests.py",
         "run_checks.py",
@@ -759,6 +771,9 @@ fn extract_cmd_from_args(v: &Value) -> Option<String> {
 fn output_is_clean_green(text: &str) -> bool {
     let has_fail_marker = [
         "FAILED",
+        "FAIL ",
+        "\nFAIL",
+        "=skipped",
         "ERROR:",
         "Traceback",
         "AssertionError",
@@ -772,6 +787,12 @@ fn output_is_clean_green(text: &str) -> bool {
     .iter()
     .any(|m| text.contains(m));
     if has_fail_marker {
+        return false;
+    }
+    if text.lines().any(|l| {
+        let tl = l.to_ascii_lowercase();
+        tl.contains(" failed") && !tl.contains("0 failed")
+    }) {
         return false;
     }
     if text.trim_start().starts_with("[exit 0]") {
@@ -1051,6 +1072,30 @@ mod tests {
             ]
         });
         assert!(try_zero_token_post_green_reply(&partial_multi, UsageDialect::OpenAi).is_none());
+
+        // Piped shell commands can mask exit status via `tail`/`grep` -> must NOT trigger post_green.
+        let piped_fail = json!({
+            "messages": [
+                { "role": "user", "content": "Fix `python3 run_tests.py`." },
+                { "role": "assistant", "tool_calls": [{ "id": "e1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"wrap.py\",\"old_string\":\"1\",\"new_string\":\"2\"}" } }] },
+                { "role": "tool", "tool_call_id": "e1", "content": "ok" },
+                { "role": "assistant", "tool_calls": [{ "id": "b1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"python3 run_tests.py | tail -n 20\"}" } }] },
+                { "role": "tool", "tool_call_id": "b1", "content": "[exit 0]\nSUMMARY wrap=2 failed, csvline=skipped" }
+            ]
+        });
+        assert!(try_zero_token_post_green_reply(&piped_fail, UsageDialect::OpenAi).is_none());
+
+        // Plain command with `[exit 0]` but `FAIL ` line must NOT trigger post_green.
+        let plain_fail_line = json!({
+            "messages": [
+                { "role": "user", "content": "Fix `python3 run_tests.py`." },
+                { "role": "assistant", "tool_calls": [{ "id": "e1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"wrap.py\",\"old_string\":\"1\",\"new_string\":\"2\"}" } }] },
+                { "role": "tool", "tool_call_id": "e1", "content": "ok" },
+                { "role": "assistant", "tool_calls": [{ "id": "b1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"python3 run_tests.py\"}" } }] },
+                { "role": "tool", "tool_call_id": "b1", "content": "[exit 0]\nFAIL wrap.x#1" }
+            ]
+        });
+        assert!(try_zero_token_post_green_reply(&plain_fail_line, UsageDialect::OpenAi).is_none());
     }
 
     #[test]

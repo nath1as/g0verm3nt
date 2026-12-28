@@ -572,6 +572,75 @@ pub fn compute_stable_prefix_fp(req_json: &Value, dialect: UsageDialect) -> [u8;
     *h.finalize().as_bytes()
 }
 
+/// Returns `true` iff conversation history contains at least one real LLM assistant turn
+/// (ignoring zero-token Turn-0 `call_scout_*` and Turn-1 `call_boot_*` batches).
+pub fn has_real_assistant_turn(req_json: &Value, dialect: UsageDialect) -> bool {
+    let Some(items) = (match dialect {
+        UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array),
+        _ => req_json.get("messages").and_then(Value::as_array),
+    }) else {
+        return false;
+    };
+    let is_synthetic_id = |id: &str| id.starts_with("call_scout_") || id.starts_with("call_boot_");
+    match dialect {
+        UsageDialect::OpenAiResponses => {
+            for item in items {
+                if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                    let id = item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !is_synthetic_id(id) {
+                        return true;
+                    }
+                } else if item.get("role").and_then(Value::as_str) == Some("assistant") {
+                    return true;
+                }
+            }
+            false
+        }
+        UsageDialect::Anthropic => {
+            for item in items {
+                if item.get("role").and_then(Value::as_str) != Some("assistant") {
+                    continue;
+                }
+                let Some(blocks) = item.get("content").and_then(Value::as_array) else {
+                    return true;
+                };
+                let tool_ids: Vec<&str> = blocks
+                    .iter()
+                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+                    .filter_map(|b| b.get("id").and_then(Value::as_str))
+                    .collect();
+                if tool_ids.is_empty() || tool_ids.iter().any(|id| !is_synthetic_id(id)) {
+                    return true;
+                }
+            }
+            false
+        }
+        UsageDialect::OpenAi => {
+            for item in items {
+                if item.get("role").and_then(Value::as_str) != Some("assistant") {
+                    continue;
+                }
+                let Some(tcs) = item.get("tool_calls").and_then(Value::as_array) else {
+                    return true;
+                };
+                if tcs.is_empty()
+                    || tcs.iter().any(|tc| {
+                        let id = tc.get("id").and_then(Value::as_str).unwrap_or("");
+                        !is_synthetic_id(id)
+                    })
+                {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
 fn split_top_level_comma(s: &str) -> Option<(&str, &str)> {
     let mut depth = 0i32;
     let mut in_str = false;
@@ -1142,6 +1211,33 @@ mod tests {
         tracker.purge_tenant("t1");
         // Endpoint stats remain, warm-prefix entry for t1 is purged cleanly.
         assert!(tracker.should_prefer_warm_standard("t1", fp, "fast|m1", "std|m2", 600, 104));
+    }
+
+    #[test]
+    fn has_real_assistant_turn_ignores_scout_and_bootstrap_batches() {
+        let only_scout = json!({
+            "messages": [
+                { "role": "user", "content": "Fix bug" },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "call_scout_0", "function": { "name": "list_files", "arguments": "{}" } },
+                    { "id": "call_boot_0", "function": { "name": "read_file", "arguments": "{\"path\":\"a.py\"}" } }
+                ] }
+            ]
+        });
+        assert!(!has_real_assistant_turn(&only_scout, UsageDialect::OpenAi));
+
+        let with_llm = json!({
+            "messages": [
+                { "role": "user", "content": "Fix bug" },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "call_scout_0", "function": { "name": "list_files", "arguments": "{}" } }
+                ] },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "call_real_1", "function": { "name": "edit_file", "arguments": "{}" } }
+                ] }
+            ]
+        });
+        assert!(has_real_assistant_turn(&with_llm, UsageDialect::OpenAi));
     }
 
     #[test]

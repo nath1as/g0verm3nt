@@ -1097,6 +1097,17 @@ fn collect_edit_and_fail_state(
     (edited, saw_fail)
 }
 
+/// Return `(exec_tool_name, arg_key, cmd)` from recent assistant history or prompt/workspace inference.
+pub(crate) fn infer_or_find_verify_command(
+    req_json: &Value,
+    dialect: UsageDialect,
+) -> Option<(String, String, String)> {
+    let exec_spec = find_exec_tool_spec(req_json)?;
+    let cmd = find_previous_check_command(req_json, dialect, &exec_spec.name)
+        .or_else(|| infer_check_command_from_history(req_json, dialect))?;
+    Some((exec_spec.name, exec_spec.arg_key, cmd))
+}
+
 /// 2b. Speculative Edit+Verify Fusion (`X-Agd-Auto-Verify: true`):
 /// when the model emits a clean verified edit and the preceding assistant turn ran a safe
 /// read-only check command (or the prompt/workspace uniquely identifies one), append that

@@ -20,8 +20,8 @@ const MAX_VOLATILE_LINE_LEN: usize = 160;
 const MAX_SNIPPET_COUNT: usize = 8;
 const MAX_SNIPPET_TOTAL_CHARS: usize = 48_000;
 const MAX_CONFLICT_FINDINGS: usize = 3;
-const MAX_PROPAGATED_FILES: usize = 3;
-const MAX_MATCH_LINES_PER_FILE: usize = 3;
+const MAX_PROPAGATED_FILES: usize = 12;
+const MAX_MATCH_LINES_PER_FILE: usize = 12;
 const REPETITION_WINDOW_CHARS: usize = 32;
 
 /// Controls which zero-extra-TTFT tool-call transforms run on streaming SSE responses.
@@ -375,6 +375,17 @@ fn extract_path_from_prev_call(prev_item: &Value) -> Option<String> {
     None
 }
 
+fn is_test_path(path: &str) -> bool {
+    let pl = path.to_ascii_lowercase();
+    let base = pl.rsplit('/').next().unwrap_or(&pl);
+    pl.starts_with("tests/")
+        || pl.contains("/tests/")
+        || base.starts_with("test_")
+        || base.ends_with("_test.py")
+        || base.ends_with("_test.rs")
+        || base.ends_with("_test.go")
+}
+
 fn collect_named_files_in_history(req_json: &Value, dialect: UsageDialect) -> Vec<(String, String)> {
     let items = match dialect {
         UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array),
@@ -383,39 +394,140 @@ fn collect_named_files_in_history(req_json: &Value, dialect: UsageDialect) -> Ve
     let Some(items) = items else {
         return Vec::new();
     };
-    // Keep latest content per file path.
+    let is_read_name = |name: &str| {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "read_file" | "read" | "view_file" | "get_file" | "open_file"
+        )
+    };
+    let is_non_file_name = |name: &str| {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "bash"
+                | "shell"
+                | "run_command"
+                | "edit_file"
+                | "write_file"
+                | "apply_patch"
+                | "str_replace_editor"
+                | "edit"
+                | "write"
+                | "list_files"
+                | "ls"
+                | "list_dir"
+                | "glob"
+                | "find_files"
+                | "grep"
+        )
+    };
+    let extract_path_str = |raw: &Value| -> Option<String> {
+        ["path", "file_path", "filename"]
+            .into_iter()
+            .find_map(|k| raw.get(k).and_then(Value::as_str))
+            .map(|p| p.strip_prefix("./").unwrap_or(p).to_string())
+    };
+    let mut call_meta: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+    for item in items {
+        if let Some(tcs) = item.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                if let Some(id) = tc.get("id").and_then(Value::as_str)
+                    && let Some(name) = tc.pointer("/function/name").and_then(Value::as_str)
+                {
+                    let p = tc
+                        .pointer("/function/arguments")
+                        .and_then(Value::as_str)
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .and_then(|v| extract_path_str(&v));
+                    call_meta.insert(id.to_string(), (name.to_string(), p));
+                }
+            }
+        }
+        if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+            for b in blocks {
+                if b.get("type").and_then(Value::as_str) == Some("tool_use")
+                    && let Some(id) = b.get("id").and_then(Value::as_str)
+                    && let Some(name) = b.get("name").and_then(Value::as_str)
+                {
+                    let p = b.get("input").and_then(extract_path_str);
+                    call_meta.insert(id.to_string(), (name.to_string(), p));
+                }
+            }
+        }
+        if item.get("type").and_then(Value::as_str) == Some("function_call")
+            && let Some(id) = item
+                .get("call_id")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+            && let Some(name) = item.get("name").and_then(Value::as_str)
+        {
+            let p = item
+                .get("arguments")
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|v| extract_path_str(&v));
+            call_meta.insert(id.to_string(), (name.to_string(), p));
+        }
+    }
+
     let mut by_path: BTreeMap<String, String> = BTreeMap::new();
     for (idx, item) in items.iter().enumerate() {
-        let text = match dialect {
+        let (call_id, text) = match dialect {
             UsageDialect::OpenAi => {
                 if item.get("role").and_then(Value::as_str) != Some("tool") {
                     continue;
                 }
-                item.get("content").and_then(Value::as_str)
+                (
+                    item.get("tool_call_id").and_then(Value::as_str),
+                    item.get("content").and_then(Value::as_str),
+                )
             }
             UsageDialect::Anthropic => {
                 let Some(blocks) = item.get("content").and_then(Value::as_array) else {
                     continue;
                 };
-                blocks
+                let Some(b) = blocks
                     .iter()
                     .find(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
-                    .and_then(|b| b.get("content").and_then(Value::as_str))
+                else {
+                    continue;
+                };
+                (
+                    b.get("tool_use_id").and_then(Value::as_str),
+                    b.get("content").and_then(Value::as_str),
+                )
             }
             UsageDialect::OpenAiResponses => {
                 if item.get("type").and_then(Value::as_str) != Some("function_call_output") {
                     continue;
                 }
-                item.get("output").and_then(Value::as_str)
+                (
+                    item.get("call_id").and_then(Value::as_str),
+                    item.get("output").and_then(Value::as_str),
+                )
             }
         };
         let Some(txt) = text else {
             continue;
         };
-        if idx == 0 || txt.lines().count() < 2 {
+        if txt.lines().count() < 2 {
             continue;
         }
-        if let Some(path) = extract_path_from_prev_call(&items[idx - 1])
+        if let Some(cid) = call_id
+            && let Some((name, opt_path)) = call_meta.get(cid)
+        {
+            if is_non_file_name(name) {
+                continue;
+            }
+            if is_read_name(name)
+                && let Some(p) = opt_path
+                && !p.is_empty()
+            {
+                by_path.insert(p.clone(), txt.to_string());
+                continue;
+            }
+        }
+        if idx > 0
+            && let Some(path) = extract_path_from_prev_call(&items[idx - 1])
             && !path.is_empty()
         {
             by_path.insert(path, txt.to_string());
@@ -703,15 +815,25 @@ fn replace_whole_word(line: &str, old_id: &str, new_id: &str) -> Option<String> 
 fn find_propagated_sibling_edits(
     req_json: &Value,
     dialect: UsageDialect,
-    primary_path: &str,
+    skip_paths: &std::collections::HashSet<String>,
     old_id: &str,
     new_id: &str,
+    budget: usize,
 ) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
-    let primary_norm = primary_path.strip_prefix("./").unwrap_or(primary_path);
+    if budget == 0 {
+        return out;
+    }
+    let skip_tests = crate::api_limits_v9::first_user_text(req_json, dialect).is_some_and(|u| {
+        let ul = u.to_ascii_lowercase();
+        ul.contains("do not edit the test") || ul.contains("do not change the test")
+    });
     for (path, file_text) in collect_named_files_in_history(req_json, dialect) {
         let p_norm = path.strip_prefix("./").unwrap_or(&path);
-        if p_norm == primary_norm || path == primary_path {
+        if skip_paths.contains(p_norm) || skip_paths.contains(&path) {
+            continue;
+        }
+        if skip_tests && is_test_path(p_norm) {
             continue;
         }
         let mut line_edits: Vec<(String, String)> = Vec::new();
@@ -745,10 +867,9 @@ fn find_propagated_sibling_edits(
         }
         for (old_l, new_l) in line_edits {
             out.push((path.clone(), old_l, new_l));
-        }
-        if out.len() >= MAX_PROPAGATED_FILES {
-            out.truncate(MAX_PROPAGATED_FILES);
-            break;
+            if out.len() >= budget {
+                return out;
+            }
         }
     }
     out
@@ -778,13 +899,15 @@ fn extract_edit_fields(
 
 /// 3. Deterministic multi-site symbol-rename propagation.
 ///
-/// When a response emits exactly 1 edit renaming a single identifier on a definition line,
-/// appends syntax-verified sibling-file edit calls (up to 3) into the same response.
+/// Scans all edit tool calls in the response for single-identifier definition renames and
+/// appends syntax-verified sibling-file edit calls (up to `MAX_PROPAGATED_FILES`), skipping
+/// any file already edited in the same turn and respecting "do not edit the tests".
 pub fn propagate_symbol_rename_edits(
     req_json: &Value,
     resp_json: &mut Value,
     dialect: UsageDialect,
 ) -> usize {
+    let mut skip_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
     match dialect {
         UsageDialect::OpenAi => {
             let Some(tcs) = resp_json
@@ -793,51 +916,79 @@ pub fn propagate_symbol_rename_edits(
             else {
                 return 0;
             };
-            if tcs.len() != 1 {
-                return 0;
+            let mut renames: Vec<(String, String, String, String, String, String, String)> =
+                Vec::new();
+            for tc in tcs.iter() {
+                let raw_args = tc
+                    .pointer("/function/arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let Ok(parsed) = serde_json::from_str::<Value>(raw_args) else {
+                    continue;
+                };
+                let Some(obj) = parsed.as_object() else {
+                    continue;
+                };
+                if let Some(p) = ["path", "file_path", "filename"]
+                    .into_iter()
+                    .find_map(|k| obj.get(k).and_then(Value::as_str))
+                {
+                    skip_paths.insert(p.strip_prefix("./").unwrap_or(p).to_string());
+                }
+                if let Some((pk, ok, nk, _p, old_s, new_s)) = extract_edit_fields(obj)
+                    && let Some((old_id, new_id)) = detect_single_symbol_rename(&old_s, &new_s)
+                {
+                    let tool_name = tc
+                        .pointer("/function/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let orig_id = tc
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("call_p")
+                        .to_string();
+                    renames.push((
+                        tool_name,
+                        orig_id,
+                        pk.to_string(),
+                        ok.to_string(),
+                        nk.to_string(),
+                        old_id,
+                        new_id,
+                    ));
+                }
             }
-            let tool_name = tcs[0]
-                .pointer("/function/name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let orig_id = tcs[0]
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("call_p")
-                .to_string();
-            let raw_args = tcs[0]
-                .pointer("/function/arguments")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let Ok(parsed) = serde_json::from_str::<Value>(raw_args) else {
-                return 0;
-            };
-            let Some(obj) = parsed.as_object() else {
-                return 0;
-            };
-            let Some((pk, ok, nk, primary_path, old_s, new_s)) = extract_edit_fields(obj) else {
-                return 0;
-            };
-            let Some((old_id, new_id)) = detect_single_symbol_rename(&old_s, &new_s) else {
-                return 0;
-            };
-            let sibs =
-                find_propagated_sibling_edits(req_json, dialect, &primary_path, &old_id, &new_id);
-            let added = sibs.len();
-            for (idx, (path, old_l, new_l)) in sibs.into_iter().enumerate() {
-                let mut m = serde_json::Map::new();
-                m.insert(pk.to_string(), Value::String(path));
-                m.insert(ok.to_string(), Value::String(old_l));
-                m.insert(nk.to_string(), Value::String(new_l));
-                tcs.push(json!({
-                    "id": format!("{orig_id}_prop_{idx}"),
-                    "type": "function",
-                    "function": {
-                        "name": tool_name,
-                        "arguments": Value::Object(m).to_string()
-                    }
-                }));
+            let mut added = 0usize;
+            for (tool_name, orig_id, pk, ok, nk, old_id, new_id) in renames {
+                let budget = MAX_PROPAGATED_FILES.saturating_sub(added);
+                if budget == 0 {
+                    break;
+                }
+                let sibs = find_propagated_sibling_edits(
+                    req_json,
+                    dialect,
+                    &skip_paths,
+                    &old_id,
+                    &new_id,
+                    budget,
+                );
+                for (idx, (path, old_l, new_l)) in sibs.into_iter().enumerate() {
+                    skip_paths.insert(path.strip_prefix("./").unwrap_or(&path).to_string());
+                    let mut m = serde_json::Map::new();
+                    m.insert(pk.clone(), Value::String(path));
+                    m.insert(ok.clone(), Value::String(old_l));
+                    m.insert(nk.clone(), Value::String(new_l));
+                    tcs.push(json!({
+                        "id": format!("{orig_id}_prop_{idx}"),
+                        "type": "function",
+                        "function": {
+                            "name": tool_name,
+                            "arguments": Value::Object(m).to_string()
+                        }
+                    }));
+                    added += 1;
+                }
             }
             added
         }
@@ -845,53 +996,65 @@ pub fn propagate_symbol_rename_edits(
             let Some(blocks) = resp_json.get_mut("content").and_then(Value::as_array_mut) else {
                 return 0;
             };
-            let tu_indices: Vec<usize> = blocks
-                .iter()
-                .enumerate()
-                .filter_map(|(i, b)| {
-                    (b.get("type").and_then(Value::as_str) == Some("tool_use")).then_some(i)
-                })
-                .collect();
-            if tu_indices.len() != 1 {
-                return 0;
+            let mut renames: Vec<(String, String, String, String, String, String, String)> =
+                Vec::new();
+            for b in blocks.iter() {
+                if b.get("type").and_then(Value::as_str) != Some("tool_use") {
+                    continue;
+                }
+                let Some(obj) = b.get("input").and_then(Value::as_object) else {
+                    continue;
+                };
+                if let Some(p) = ["path", "file_path", "filename"]
+                    .into_iter()
+                    .find_map(|k| obj.get(k).and_then(Value::as_str))
+                {
+                    skip_paths.insert(p.strip_prefix("./").unwrap_or(p).to_string());
+                }
+                if let Some((pk, ok, nk, _p, old_s, new_s)) = extract_edit_fields(obj)
+                    && let Some((old_id, new_id)) = detect_single_symbol_rename(&old_s, &new_s)
+                {
+                    let tool_name = b.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                    let orig_id = b.get("id").and_then(Value::as_str).unwrap_or("toolu_p").to_string();
+                    renames.push((
+                        tool_name,
+                        orig_id,
+                        pk.to_string(),
+                        ok.to_string(),
+                        nk.to_string(),
+                        old_id,
+                        new_id,
+                    ));
+                }
             }
-            let idx = tu_indices[0];
-            let tool_name = blocks[idx]
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let orig_id = blocks[idx]
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("toolu_p")
-                .to_string();
-            let (pk, ok, nk, primary_path, old_s, new_s) = {
-                let Some(obj) = blocks[idx].get("input").and_then(Value::as_object) else {
-                    return 0;
-                };
-                let Some((pk, ok, nk, p, o, n)) = extract_edit_fields(obj) else {
-                    return 0;
-                };
-                (pk.to_string(), ok.to_string(), nk.to_string(), p, o, n)
-            };
-            let Some((old_id, new_id)) = detect_single_symbol_rename(&old_s, &new_s) else {
-                return 0;
-            };
-            let sibs =
-                find_propagated_sibling_edits(req_json, dialect, &primary_path, &old_id, &new_id);
-            let added = sibs.len();
-            for (i, (path, old_l, new_l)) in sibs.into_iter().enumerate() {
-                let mut m = serde_json::Map::new();
-                m.insert(pk.clone(), Value::String(path));
-                m.insert(ok.clone(), Value::String(old_l));
-                m.insert(nk.clone(), Value::String(new_l));
-                blocks.push(json!({
-                    "type": "tool_use",
-                    "id": format!("{orig_id}_prop_{i}"),
-                    "name": tool_name,
-                    "input": Value::Object(m)
-                }));
+            let mut added = 0usize;
+            for (tool_name, orig_id, pk, ok, nk, old_id, new_id) in renames {
+                let budget = MAX_PROPAGATED_FILES.saturating_sub(added);
+                if budget == 0 {
+                    break;
+                }
+                let sibs = find_propagated_sibling_edits(
+                    req_json,
+                    dialect,
+                    &skip_paths,
+                    &old_id,
+                    &new_id,
+                    budget,
+                );
+                for (i, (path, old_l, new_l)) in sibs.into_iter().enumerate() {
+                    skip_paths.insert(path.strip_prefix("./").unwrap_or(&path).to_string());
+                    let mut m = serde_json::Map::new();
+                    m.insert(pk.clone(), Value::String(path));
+                    m.insert(ok.clone(), Value::String(old_l));
+                    m.insert(nk.clone(), Value::String(new_l));
+                    blocks.push(json!({
+                        "type": "tool_use",
+                        "id": format!("{orig_id}_prop_{i}"),
+                        "name": tool_name,
+                        "input": Value::Object(m)
+                    }));
+                    added += 1;
+                }
             }
             added
         }
@@ -899,57 +1062,69 @@ pub fn propagate_symbol_rename_edits(
             let Some(items) = resp_json.get_mut("output").and_then(Value::as_array_mut) else {
                 return 0;
             };
-            let fc_indices: Vec<usize> = items
-                .iter()
-                .enumerate()
-                .filter_map(|(i, it)| {
-                    (it.get("type").and_then(Value::as_str) == Some("function_call")).then_some(i)
-                })
-                .collect();
-            if fc_indices.len() != 1 {
-                return 0;
+            let mut renames: Vec<(String, String, String, String, String, String, String)> =
+                Vec::new();
+            for it in items.iter() {
+                if it.get("type").and_then(Value::as_str) != Some("function_call") {
+                    continue;
+                }
+                let raw_args = it.get("arguments").and_then(Value::as_str).unwrap_or("");
+                let Ok(parsed) = serde_json::from_str::<Value>(raw_args) else {
+                    continue;
+                };
+                let Some(obj) = parsed.as_object() else {
+                    continue;
+                };
+                if let Some(p) = ["path", "file_path", "filename"]
+                    .into_iter()
+                    .find_map(|k| obj.get(k).and_then(Value::as_str))
+                {
+                    skip_paths.insert(p.strip_prefix("./").unwrap_or(p).to_string());
+                }
+                if let Some((pk, ok, nk, _p, old_s, new_s)) = extract_edit_fields(obj)
+                    && let Some((old_id, new_id)) = detect_single_symbol_rename(&old_s, &new_s)
+                {
+                    let tool_name = it.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                    let orig_id = it.get("call_id").and_then(Value::as_str).unwrap_or("call_p").to_string();
+                    renames.push((
+                        tool_name,
+                        orig_id,
+                        pk.to_string(),
+                        ok.to_string(),
+                        nk.to_string(),
+                        old_id,
+                        new_id,
+                    ));
+                }
             }
-            let idx = fc_indices[0];
-            let tool_name = items[idx]
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let orig_id = items[idx]
-                .get("call_id")
-                .and_then(Value::as_str)
-                .unwrap_or("call_p")
-                .to_string();
-            let raw_args = items[idx]
-                .get("arguments")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let Ok(parsed) = serde_json::from_str::<Value>(raw_args) else {
-                return 0;
-            };
-            let Some(obj) = parsed.as_object() else {
-                return 0;
-            };
-            let Some((pk, ok, nk, primary_path, old_s, new_s)) = extract_edit_fields(obj) else {
-                return 0;
-            };
-            let Some((old_id, new_id)) = detect_single_symbol_rename(&old_s, &new_s) else {
-                return 0;
-            };
-            let sibs =
-                find_propagated_sibling_edits(req_json, dialect, &primary_path, &old_id, &new_id);
-            let added = sibs.len();
-            for (i, (path, old_l, new_l)) in sibs.into_iter().enumerate() {
-                let mut m = serde_json::Map::new();
-                m.insert(pk.to_string(), Value::String(path));
-                m.insert(ok.to_string(), Value::String(old_l));
-                m.insert(nk.to_string(), Value::String(new_l));
-                items.push(json!({
-                    "type": "function_call",
-                    "call_id": format!("{orig_id}_prop_{i}"),
-                    "name": tool_name,
-                    "arguments": Value::Object(m).to_string()
-                }));
+            let mut added = 0usize;
+            for (tool_name, orig_id, pk, ok, nk, old_id, new_id) in renames {
+                let budget = MAX_PROPAGATED_FILES.saturating_sub(added);
+                if budget == 0 {
+                    break;
+                }
+                let sibs = find_propagated_sibling_edits(
+                    req_json,
+                    dialect,
+                    &skip_paths,
+                    &old_id,
+                    &new_id,
+                    budget,
+                );
+                for (i, (path, old_l, new_l)) in sibs.into_iter().enumerate() {
+                    skip_paths.insert(path.strip_prefix("./").unwrap_or(&path).to_string());
+                    let mut m = serde_json::Map::new();
+                    m.insert(pk.clone(), Value::String(path));
+                    m.insert(ok.clone(), Value::String(old_l));
+                    m.insert(nk.clone(), Value::String(new_l));
+                    items.push(json!({
+                        "type": "function_call",
+                        "call_id": format!("{orig_id}_prop_{i}"),
+                        "name": tool_name,
+                        "arguments": Value::Object(m).to_string()
+                    }));
+                    added += 1;
+                }
             }
             added
         }
@@ -1389,6 +1564,56 @@ mod tests {
         let sib_args = tcs[1]["function"]["arguments"].as_str().unwrap();
         assert!(sib_args.contains("src/b.rs"));
         assert!(sib_args.contains("parse_listen_port"));
+    }
+
+    #[test]
+    fn propagate_symbol_rename_handles_parallel_reads_multi_edit_and_protects_tests() {
+        let req = json!({
+            "messages": [
+                { "role": "user", "content": "Rename helper `with_qty` to `with_quantity`. Do not edit the test files." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "r1", "function": { "name": "read_file", "arguments": "{\"path\":\"records.py\"}" } },
+                    { "id": "r2", "function": { "name": "read_file", "arguments": "{\"path\":\"stock.py\"}" } },
+                    { "id": "r3", "function": { "name": "read_file", "arguments": "{\"path\":\"cli.py\"}" } },
+                    { "id": "r4", "function": { "name": "read_file", "arguments": "{\"path\":\"test_stock.py\"}" } }
+                ] },
+                { "role": "tool", "tool_call_id": "r1", "content": "def with_qty(rec, q):\n    return q\n" },
+                { "role": "tool", "tool_call_id": "r2", "content": "def restock(rec, q):\n    return with_qty(rec, q)\n" },
+                { "role": "tool", "tool_call_id": "r3", "content": "def update(rec, q):\n    return with_qty(rec, q)\n" },
+                { "role": "tool", "tool_call_id": "r4", "content": "def test_it():\n    assert with_qty(None, 1) == 1\n" }
+            ]
+        });
+        let mut resp = json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [
+                        {
+                            "id": "e1",
+                            "type": "function",
+                            "function": {
+                                "name": "edit_file",
+                                "arguments": "{\"path\":\"records.py\",\"old_string\":\"def with_qty(rec, q):\",\"new_string\":\"def with_quantity(rec, q):\"}"
+                            }
+                        },
+                        {
+                            "id": "e2",
+                            "type": "function",
+                            "function": {
+                                "name": "edit_file",
+                                "arguments": "{\"path\":\"stock.py\",\"old_string\":\"return with_qty(rec, q)\",\"new_string\":\"return with_quantity(rec, q)\"}"
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+        let added = propagate_symbol_rename_edits(&req, &mut resp, UsageDialect::OpenAi);
+        assert_eq!(added, 1, "should propagate only to cli.py (stock.py already edited, test_stock.py protected)");
+        let tcs = resp["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+        assert_eq!(tcs.len(), 3);
+        let sib_args = tcs[2]["function"]["arguments"].as_str().unwrap();
+        assert!(sib_args.contains("cli.py"), "{sib_args}");
+        assert!(!sib_args.contains("test_stock.py"), "{sib_args}");
     }
 
     #[test]

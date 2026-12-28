@@ -143,7 +143,7 @@ impl std::fmt::Debug for UpstreamOpenAiConfig {
     }
 }
 
-pub(crate) const CONCISE_DIRECTIVE: &str = "\nBe maximally concise: no preamble, no repeating the prompt, no post-edit recap; emit only tool calls or minimal final output. Batch independent read_file/edit_file/write_file/bash tool calls in parallel in one turn; do not read test files unless a test fails.";
+pub(crate) const CONCISE_DIRECTIVE: &str = "\nBe maximally concise: no preamble, no repeating the prompt, no post-edit recap; emit only tool calls or minimal final output. Batch independent read_file/edit_file/write_file/bash tool calls in parallel in one turn; when multiple loaded files have bugs or edits needed, fix all of them together in one batch; do not read test files unless a test fails.";
 
 /// Per-request routing/metering context (strictly content-free).
 #[derive(Clone, Default)]
@@ -2527,7 +2527,26 @@ pub async fn handle_chat_completion(
     let orig_req_for_rehydration = req_json.clone();
     let zth_calls: Option<Vec<crate::proxy_accel::SynthesizedToolCall>> =
         crate::proxy_accel::try_zero_token_tool_call_intercept(&req_json, UsageDialect::OpenAi)
-            .map(|tc| vec![tc])
+            .map(|tc| {
+                let mut v = vec![tc];
+                if meta.auto_verify
+                    && let Some((exec_name, arg_key, cmd)) =
+                        crate::api_limits_v5::infer_or_find_verify_command(
+                            &req_json,
+                            UsageDialect::OpenAi,
+                        )
+                {
+                    let mut m = serde_json::Map::new();
+                    m.insert(arg_key, Value::String(cmd));
+                    v.push(crate::proxy_accel::SynthesizedToolCall {
+                        tool_name: exec_name,
+                        call_id: "call_auto_verify_zth".to_string(),
+                        arguments: Value::Object(m),
+                        family: "zero_token_edit_verify",
+                    });
+                }
+                v
+            })
             .or_else(|| {
                 meta.auto_scout
                     .then(|| {
@@ -2742,6 +2761,9 @@ pub async fn handle_chat_completion(
     } else {
         0
     };
+    if meta.compact_out && !meta.gbnf_patch {
+        let _ = crate::api_limits::number_read_file_tool_outputs(&mut req_json, UsageDialect::OpenAi);
+    }
     let msg_chars_saved = msg_chars_saved_pre
         .saturating_add(subtract_chars_saved)
         .saturating_add(focus_chars_saved);
@@ -3037,6 +3059,8 @@ pub async fn handle_chat_completion(
     }
     if tier_route == "fast"
         && !use_hosted_fast
+        && (prompt_chars_total / 4) >= 2_048
+        && crate::api_limits_v11::has_real_assistant_turn(&req_json, UsageDialect::OpenAi)
         && let Some(perf) = meta.endpoint_perf.as_deref()
         && perf.has_warm_standard_prefix(
             &meta.tenant_id,
@@ -3611,25 +3635,25 @@ pub async fn handle_chat_completion(
             );
         }
         tc_repaired += crate::api_limits_v5::repair_edit_target_drift(
-            &req_json,
+            &orig_req_for_rehydration,
             &mut parsed,
             UsageDialect::OpenAi,
         );
         tc_repaired += crate::api_limits::maybe_batch_parallel_reads(
-            &req_json,
+            &orig_req_for_rehydration,
             &mut parsed,
             UsageDialect::OpenAi,
         );
         if meta.auto_propagate {
             tc_repaired += crate::api_limits_v2::propagate_symbol_rename_edits(
-                &req_json,
+                &orig_req_for_rehydration,
                 &mut parsed,
                 UsageDialect::OpenAi,
             );
         }
         if meta.auto_verify {
             tc_repaired += crate::api_limits_v5::maybe_fuse_edit_and_verify(
-                &req_json,
+                &orig_req_for_rehydration,
                 &mut parsed,
                 UsageDialect::OpenAi,
             );

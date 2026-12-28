@@ -421,7 +421,26 @@ pub async fn handle_anthropic_messages(
     let orig_req_anth = req_json.clone();
     let zth_anth =
         crate::proxy_accel::try_zero_token_tool_call_intercept(&req_json, UsageDialect::Anthropic)
-            .map(|tc| vec![tc])
+            .map(|tc| {
+                let mut v = vec![tc];
+                if meta.auto_verify
+                    && let Some((exec_name, arg_key, cmd)) =
+                        crate::api_limits_v5::infer_or_find_verify_command(
+                            &req_json,
+                            UsageDialect::Anthropic,
+                        )
+                {
+                    let mut m = serde_json::Map::new();
+                    m.insert(arg_key, Value::String(cmd));
+                    v.push(crate::proxy_accel::SynthesizedToolCall {
+                        tool_name: exec_name,
+                        call_id: "call_auto_verify_zth".to_string(),
+                        arguments: Value::Object(m),
+                        family: "zero_token_edit_verify",
+                    });
+                }
+                v
+            })
             .or_else(|| {
                 meta.auto_scout
                     .then(|| {
@@ -589,6 +608,9 @@ pub async fn handle_anthropic_messages(
     } else {
         0
     };
+    if meta.compact_out && !meta.gbnf_patch {
+        let _ = crate::api_limits::number_read_file_tool_outputs(&mut req_json, UsageDialect::Anthropic);
+    }
     let msg_saved = msg_saved_pre
         .saturating_add(subtract_saved)
         .saturating_add(focus_saved);
@@ -1133,25 +1155,25 @@ pub async fn handle_anthropic_messages(
             );
         }
         modified += crate::api_limits_v5::repair_edit_target_drift(
-            &req_json,
+            &orig_req_anth,
             &mut parsed,
             UsageDialect::Anthropic,
         );
         modified += crate::api_limits::maybe_batch_parallel_reads(
-            &req_json,
+            &orig_req_anth,
             &mut parsed,
             UsageDialect::Anthropic,
         );
         if meta.auto_propagate {
             modified += crate::api_limits_v2::propagate_symbol_rename_edits(
-                &req_json,
+                &orig_req_anth,
                 &mut parsed,
                 UsageDialect::Anthropic,
             );
         }
         if meta.auto_verify {
             modified += crate::api_limits_v5::maybe_fuse_edit_and_verify(
-                &req_json,
+                &orig_req_anth,
                 &mut parsed,
                 UsageDialect::Anthropic,
             );
@@ -1311,7 +1333,26 @@ pub async fn handle_openai_responses(
         &req_json,
         UsageDialect::OpenAiResponses,
     )
-    .map(|tc| vec![tc])
+    .map(|tc| {
+        let mut v = vec![tc];
+        if meta.auto_verify
+            && let Some((exec_name, arg_key, cmd)) =
+                crate::api_limits_v5::infer_or_find_verify_command(
+                    &req_json,
+                    UsageDialect::OpenAiResponses,
+                )
+        {
+            let mut m = serde_json::Map::new();
+            m.insert(arg_key, Value::String(cmd));
+            v.push(crate::proxy_accel::SynthesizedToolCall {
+                tool_name: exec_name,
+                call_id: "call_auto_verify_zth".to_string(),
+                arguments: Value::Object(m),
+                family: "zero_token_edit_verify",
+            });
+        }
+        v
+    })
     .or_else(|| {
         meta.auto_scout
             .then(|| {
@@ -1486,6 +1527,12 @@ pub async fn handle_openai_responses(
     } else {
         0
     };
+    if meta.compact_out && !meta.gbnf_patch {
+        let _ = crate::api_limits::number_read_file_tool_outputs(
+            &mut req_json,
+            UsageDialect::OpenAiResponses,
+        );
+    }
     let input_saved = input_saved_pre
         .saturating_add(subtract_saved_r)
         .saturating_add(focus_saved_r);
@@ -2080,25 +2127,25 @@ pub async fn handle_openai_responses(
             );
         }
         repairs += crate::api_limits_v5::repair_edit_target_drift(
-            &req_json,
+            &orig_req_resp,
             &mut parsed,
             UsageDialect::OpenAiResponses,
         );
         repairs += crate::api_limits::maybe_batch_parallel_reads(
-            &req_json,
+            &orig_req_resp,
             &mut parsed,
             UsageDialect::OpenAiResponses,
         );
         if meta.auto_propagate {
             repairs += crate::api_limits_v2::propagate_symbol_rename_edits(
-                &req_json,
+                &orig_req_resp,
                 &mut parsed,
                 UsageDialect::OpenAiResponses,
             );
         }
         if meta.auto_verify {
             repairs += crate::api_limits_v5::maybe_fuse_edit_and_verify(
-                &req_json,
+                &orig_req_resp,
                 &mut parsed,
                 UsageDialect::OpenAiResponses,
             );
