@@ -62,6 +62,38 @@ fn arg_path(v: &Value) -> Option<String> {
         .map(|p| p.strip_prefix("./").unwrap_or(p).to_string())
 }
 
+pub(crate) fn first_user_text(req_json: &Value, dialect: UsageDialect) -> Option<String> {
+    let items = match dialect {
+        UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array)?,
+        _ => req_json.get("messages").and_then(Value::as_array)?,
+    };
+    for item in items.iter() {
+        if item.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        if let Some(s) = item.get("content").and_then(Value::as_str) {
+            return Some(s.to_string());
+        }
+        if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+            let mut out = String::new();
+            for b in blocks {
+                if b.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(t) = b.get("text").and_then(Value::as_str)
+                {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(t);
+                }
+            }
+            if !out.is_empty() {
+                return Some(out);
+            }
+        }
+    }
+    None
+}
+
 fn latest_user_text(req_json: &Value, dialect: UsageDialect) -> Option<String> {
     let items = match dialect {
         UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array)?,
@@ -761,7 +793,9 @@ pub fn apply_fast_no_think_controls(
                 || ml.contains("deepseek")
                 || ml.contains("qwq")
                 || ml.contains("glm")
-                || ml.contains("minimax");
+                || ml.contains("minimax")
+                || ml.contains("kimi")
+                || ml.contains("ergo");
             if supports_toggle
                 && req_json.get("chat_template_kwargs").is_none()
                 && let Some(obj) = req_json.as_object_mut()
@@ -996,21 +1030,32 @@ pub(crate) fn is_broad_refactor_intent(query: &str) -> bool {
 
 /// 3b. Line-anchored sparse slicing that preserves original 1-based line numbers on kept lines
 /// (`{line_no}: {text}`) so GBNF `L<n>`/`D<n>`/`I<n>` patches compose cleanly with slicing.
+/// When `number_lines == false` (commercial non-GBNF mode), uses ONLY the immutable first user
+/// message so historical tool outputs never mutate between turns (strict KV-prefix invariance).
 pub fn focus_slice_large_code_tools_anchored(
     req_json: &mut Value,
     dialect: UsageDialect,
     number_lines: bool,
 ) -> usize {
-    let Some(query) = latest_user_text(req_json, dialect) else {
+    let query = if number_lines {
+        latest_user_text(req_json, dialect)
+    } else {
+        first_user_text(req_json, dialect)
+    };
+    let Some(query) = query else {
         return 0;
     };
     if is_broad_refactor_intent(&query) {
         return 0;
     }
-    let diag = latest_tool_output_text(req_json, dialect).filter(|t| {
-        let l = t.to_ascii_lowercase();
-        l.contains("error") || l.contains("failed") || l.contains("panic") || l.contains("assert")
-    });
+    let diag = if number_lines {
+        latest_tool_output_text(req_json, dialect).filter(|t| {
+            let l = t.to_ascii_lowercase();
+            l.contains("error") || l.contains("failed") || l.contains("panic") || l.contains("assert")
+        })
+    } else {
+        None
+    };
     let id_to_path: BTreeMap<String, String> =
         collect_read_tool_paths(req_json, dialect).into_iter().collect();
     if id_to_path.is_empty() {
@@ -1289,15 +1334,33 @@ fn parse_path_and_line(line: &str) -> Option<(String, Option<usize>)> {
     }) {
         let stripped = raw.trim_start_matches("./").trim_end_matches(':');
         let mut parts = stripped.split(':');
-        let path_part = parts.next().unwrap_or("");
+        let raw_path = parts.next().unwrap_or("");
+        if raw_path.is_empty() || raw_path.contains("..") {
+            continue;
+        }
+        let path_part = if raw_path.starts_with('/') {
+            let mut found = None;
+            for marker in ["/src/", "/lib/", "/tests/", "/pkg/", "/app/"] {
+                if let Some(pos) = raw_path.find(marker) {
+                    found = Some(&raw_path[pos + 1..]);
+                    break;
+                }
+            }
+            found.or_else(|| raw_path.rsplit('/').next()).unwrap_or("")
+        } else {
+            raw_path
+        };
         if path_part.is_empty()
             || path_part.starts_with('/')
-            || path_part.contains("..")
+            || path_part.contains('*')
             || !is_code_ext(path_part)
         {
             continue;
         }
-        let line_no = parts.next().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0);
+        let line_no = parts
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0);
         return Some((path_part.to_string(), line_no));
     }
     None
@@ -1336,23 +1399,31 @@ fn last_item_is_tool_output(req_json: &Value, dialect: UsageDialect) -> Option<S
 /// 5. Compiled diagnostic automaton (`X-Agd-Diag-Automaton: true`).
 ///
 /// Uses `aessence::decision::DecisionTable::compile` (`ScopedFunction`) to verify a sufficient
-/// probe set over unread failing files and directly synthesizes the single highest-priority
-/// `read_file` tool call at 0 LLM tokens. Only triggers when the very last message is a tool
-/// diagnostic output containing `>= 2` distinct unread failing files.
-pub fn try_compiled_diagnostic_probe_intercept(
+/// probe set over unread failing files and directly synthesizes 1..=3 parallel full `read_file`
+/// tool calls at 0 LLM tokens. Only triggers when the very last message is a failing tool
+/// diagnostic output mentioning unread code files.
+pub fn try_compiled_diagnostic_probe_batch(
     req_json: &Value,
     dialect: UsageDialect,
-) -> Option<SynthesizedToolCall> {
+) -> Option<Vec<SynthesizedToolCall>> {
     let diag = last_item_is_tool_output(req_json, dialect)?;
     let lower = diag.to_ascii_lowercase();
-    if !(lower.contains("error") || lower.contains("failed") || lower.contains("panic")) {
+    if !(lower.contains("error")
+        || lower.contains("failed")
+        || lower.contains("panic")
+        || lower.contains("traceback")
+        || lower.contains("assertionerror"))
+    {
         return None;
     }
     let read_tool_name = find_read_tool_name(req_json)?;
-    let already_read: BTreeSet<String> = collect_read_tool_paths(req_json, dialect)
-        .into_iter()
-        .map(|(_, p)| p)
-        .collect();
+    let mut already_read: BTreeSet<String> = BTreeSet::new();
+    for (_, p) in collect_read_tool_paths(req_json, dialect) {
+        already_read.insert(p.clone());
+        if let Some(base) = p.rsplit('/').next() {
+            already_read.insert(base.to_string());
+        }
+    }
 
     let mut cands: BTreeMap<String, (Option<usize>, bool, u64)> = BTreeMap::new();
     let mut order = Vec::new();
@@ -1363,14 +1434,16 @@ pub fn try_compiled_diagnostic_probe_intercept(
             || ll.contains("panic")
             || ll.contains("-->")
             || ll.contains("traceback")
-            || ll.contains("assert"))
+            || ll.contains("assert")
+            || ll.contains("file \""))
         {
             continue;
         }
         let Some((path, line_no)) = parse_path_and_line(line) else {
             continue;
         };
-        if already_read.contains(&path) {
+        let base = path.rsplit('/').next().unwrap_or(&path);
+        if already_read.contains(&path) || already_read.contains(base) {
             continue;
         }
         let is_primary = ll.contains("error[") || ll.contains("panic") || ll.contains("failed");
@@ -1385,49 +1458,52 @@ pub fn try_compiled_diagnostic_probe_intercept(
         entry.2 = entry.2.saturating_add(1);
     }
 
-    if order.len() < 2 {
+    if order.is_empty() {
         return None;
     }
     order.truncate(MAX_AUTOMATON_PROBES);
-    let n = order.len();
-    // Construct a sufficient decision table: scenario 0 = clean/other, scenarios 1..=n = fault in file i.
-    let count = n + 1;
-    let goals: Vec<usize> = (0..n).collect();
-    let yes_masks: Vec<u64> = (0..n).map(|i| 1u64 << (i + 1)).collect();
-    let positive: u64 = (1u64 << count) - 2; // scenarios 1..=n are positive fault cases
-    let table = DecisionTable::from_masks(count, goals.clone(), yes_masks, positive).ok()?;
-    let compiled = table.compile(&goals).ok()?;
-    if compiled.probes().is_empty() {
-        return None;
-    }
-
-    // Pick the primary / highest-mention distinguishing unread failing file from compiled probes.
-    let best_idx = *compiled
-        .probes()
-        .iter()
-        .max_by_key(|&&idx| {
+    let selected_indices: Vec<usize> = if order.len() >= 2 {
+        let n = order.len();
+        let count = n + 1;
+        let goals: Vec<usize> = (0..n).collect();
+        let yes_masks: Vec<u64> = (0..n).map(|i| 1u64 << (i + 1)).collect();
+        let positive: u64 = (1u64 << count) - 2;
+        let table = DecisionTable::from_masks(count, goals.clone(), yes_masks, positive).ok()?;
+        let compiled = table.compile(&goals).ok()?;
+        if compiled.probes().is_empty() {
+            return None;
+        }
+        let mut ranked = compiled.probes().to_vec();
+        ranked.sort_by_key(|&idx| {
             let p = &order[idx];
             let (_, is_prim, mentions) = cands[p];
-            (is_prim as u8, mentions, usize::MAX - idx)
-        })?;
-    let path = order[best_idx].clone();
-    let line_hint = cands[&path].0;
-    let args = if let Some(ln) = line_hint {
-        json!({
-            "path": path,
-            "start": ln.saturating_sub(15).max(1),
-            "end": ln.saturating_add(25),
-        })
+            (std::cmp::Reverse(is_prim as u8), std::cmp::Reverse(mentions), idx)
+        });
+        ranked.into_iter().take(3).collect()
     } else {
-        json!({ "path": path })
+        vec![0]
     };
 
-    Some(SynthesizedToolCall {
-        tool_name: read_tool_name,
-        call_id: "call_diag_probe_0".to_string(),
-        arguments: args,
-        family: "diag_automaton",
-    })
+    let calls: Vec<SynthesizedToolCall> = selected_indices
+        .into_iter()
+        .enumerate()
+        .map(|(i, idx)| SynthesizedToolCall {
+            tool_name: read_tool_name.clone(),
+            call_id: format!("call_diag_probe_{i}"),
+            arguments: json!({ "path": order[idx] }),
+            family: "diag_automaton",
+        })
+        .collect();
+    (!calls.is_empty()).then_some(calls)
+}
+
+/// Single-call wrapper preserving existing `try_compiled_diagnostic_probe_intercept` callers.
+pub fn try_compiled_diagnostic_probe_intercept(
+    req_json: &Value,
+    dialect: UsageDialect,
+) -> Option<SynthesizedToolCall> {
+    try_compiled_diagnostic_probe_batch(req_json, dialect)
+        .and_then(|mut v| (!v.is_empty()).then(|| v.remove(0)))
 }
 
 #[cfg(test)]
@@ -1637,7 +1713,10 @@ mod tests {
         assert_eq!(tc.tool_name, "read_file");
         assert_eq!(tc.family, "diag_automaton");
         assert_eq!(tc.arguments["path"], "src/config.rs");
-        assert!(tc.arguments["start"].as_u64().unwrap() >= 1);
+        assert!(tc.arguments.get("start").is_none());
+        let batch = try_compiled_diagnostic_probe_batch(&req, UsageDialect::OpenAi)
+            .expect("should batch both failing files");
+        assert_eq!(batch.len(), 2);
 
         let mut req_with_user = req;
         req_with_user["messages"]

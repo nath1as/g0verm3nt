@@ -143,7 +143,7 @@ impl std::fmt::Debug for UpstreamOpenAiConfig {
     }
 }
 
-pub(crate) const CONCISE_DIRECTIVE: &str = "\nBe maximally concise: no preamble, no repeating the prompt, no post-edit recap; emit only tool calls or minimal final output.";
+pub(crate) const CONCISE_DIRECTIVE: &str = "\nBe maximally concise: no preamble, no repeating the prompt, no post-edit recap; emit only tool calls or minimal final output. Batch independent read_file/edit_file/bash tool calls in parallel in one turn.";
 
 /// Per-request routing/metering context (strictly content-free).
 #[derive(Clone, Default)]
@@ -178,6 +178,8 @@ pub struct ProxyRequestMeta {
     pub diag_automaton: bool,
     pub ssa_plan: bool,
     pub micro_schema: bool,
+    pub auto_scout: bool,
+    pub post_green: bool,
     pub prefix_pool: Option<Arc<crate::api_limits_v6::PrefixCoalescePool>>,
     pub session_tools: Option<Arc<crate::api_limits_v7::SessionToolState>>,
     pub router_calibrator: Option<Arc<crate::api_limits_v6::OnlineRouterCalibrator>>,
@@ -2523,31 +2525,45 @@ pub async fn handle_chat_completion(
     // 0. Check verified zero-token native tool-call synthesis BEFORE compaction/AST-folding
     //    mutates file line numbers or replaces re-reads with stubs/deltas.
     let orig_req_for_rehydration = req_json.clone();
-    if let Some(tc) = crate::proxy_accel::try_zero_token_tool_call_intercept(
-        &req_json,
-        UsageDialect::OpenAi,
-    )
-    .or_else(|| {
-        meta.diag_automaton
-            .then(|| {
-                crate::api_limits_v9::try_compiled_diagnostic_probe_intercept(
-                    &req_json,
-                    UsageDialect::OpenAi,
-                )
+    let zth_calls: Option<Vec<crate::proxy_accel::SynthesizedToolCall>> =
+        crate::proxy_accel::try_zero_token_tool_call_intercept(&req_json, UsageDialect::OpenAi)
+            .map(|tc| vec![tc])
+            .or_else(|| {
+                meta.auto_scout
+                    .then(|| {
+                        crate::api_limits_v12::try_zero_token_turn0_scout(
+                            &req_json,
+                            UsageDialect::OpenAi,
+                        )
+                    })
+                    .flatten()
             })
-            .flatten()
-    }) {
+            .or_else(|| {
+                meta.diag_automaton
+                    .then(|| {
+                        crate::api_limits_v9::try_compiled_diagnostic_probe_batch(
+                            &req_json,
+                            UsageDialect::OpenAi,
+                        )
+                    })
+                    .flatten()
+            });
+    if let Some(tcs) = zth_calls {
         let model_label = req_json
             .get("model")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or(&cfg.default_model)
             .to_string();
+        let arg_bytes: usize = tcs.iter().map(|tc| tc.arguments.to_string().len()).sum();
         let est_saved = ((req_body.len() / 4) as u64)
-            .saturating_add((tc.arguments.to_string().len() / 4).max(1) as u64);
+            .saturating_add((arg_bytes / 4).max(1) as u64);
         if stream {
-            let sse =
-                crate::proxy_accel::build_tool_call_sse(&model_label, &tc, UsageDialect::OpenAi);
+            let sse = crate::proxy_accel::build_tool_calls_sse(
+                &model_label,
+                &tcs,
+                UsageDialect::OpenAi,
+            );
             return Ok(ProxyResponse {
                 status: 200,
                 content_type: "text/event-stream".to_string(),
@@ -2564,7 +2580,56 @@ pub async fn handle_chat_completion(
             });
         }
         let payload =
-            crate::proxy_accel::build_tool_call_json(&model_label, &tc, UsageDialect::OpenAi);
+            crate::proxy_accel::build_tool_calls_json(&model_label, &tcs, UsageDialect::OpenAi);
+        let body =
+            Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| ProxyError::InvalidResponse)?);
+        return Ok(ProxyResponse {
+            status: 200,
+            content_type: "application/json".to_string(),
+            body: ProxyBody::Buffered(body),
+            route: "fast".to_string(),
+            selected_model: model_label,
+            zero_token_hit: true,
+            truncation_escalated: false,
+            prompt_tokens: 0,
+            cached_prompt_tokens: 0,
+            completion_tokens: 0,
+            tokens_saved: est_saved,
+            virtual_tool_hops: 0,
+        });
+    }
+
+    // 0c. v12: Zero-token post-green completion after verified edit + exit-0 test run.
+    if meta.post_green
+        && let Some(ans) =
+            crate::api_limits_v12::try_zero_token_post_green_reply(&req_json, UsageDialect::OpenAi)
+    {
+        let model_label = req_json
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cfg.default_model)
+            .to_string();
+        let id = format!("chatcmpl-aess-pg-{}", now_unix_secs());
+        let est_saved = ((req_body.len() / 4) as u64).saturating_add(16);
+        if stream {
+            let sse = build_openai_sse_body(&id, &model_label, &ans, "stop");
+            return Ok(ProxyResponse {
+                status: 200,
+                content_type: "text/event-stream".to_string(),
+                body: ProxyBody::Buffered(sse),
+                route: "fast".to_string(),
+                selected_model: model_label,
+                zero_token_hit: true,
+                truncation_escalated: false,
+                prompt_tokens: 0,
+                cached_prompt_tokens: 0,
+                completion_tokens: 0,
+                tokens_saved: est_saved,
+                virtual_tool_hops: 0,
+            });
+        }
+        let payload = build_openai_completion_json(&id, &model_label, &ans, 0, 0, "stop");
         let body =
             Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| ProxyError::InvalidResponse)?);
         return Ok(ProxyResponse {

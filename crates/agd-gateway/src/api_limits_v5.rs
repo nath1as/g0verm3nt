@@ -765,14 +765,21 @@ pub fn maybe_fuse_edit_and_verify(
     resp_json: &mut Value,
     dialect: UsageDialect,
 ) -> usize {
-    let Some(edit_spec) = find_edit_tool_spec(req_json) else {
+    // Never interrupt broad multi-file refactors after editing one file.
+    if let Some(first_u) = crate::api_limits_v9::first_user_text(req_json, dialect)
+        && crate::api_limits_v9::is_broad_refactor_intent(&first_u)
+    {
         return 0;
-    };
+    }
     let Some(exec_spec) = find_exec_tool_spec(req_json) else {
         return 0;
     };
     let names = response_tool_names(resp_json, dialect);
-    let has_edit = names.iter().any(|n| n == &edit_spec.tool_name);
+    let edit_name = find_edit_tool_spec(req_json).map(|s| s.tool_name);
+    let has_edit = names.iter().any(|n| {
+        edit_name.as_deref() == Some(n.as_str())
+            || matches!(n.to_ascii_lowercase().as_str(), "write_file" | "write")
+    });
     let has_exec = names.iter().any(|n| n == &exec_spec.name);
     if !has_edit || has_exec {
         return 0;

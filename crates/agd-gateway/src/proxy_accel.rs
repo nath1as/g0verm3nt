@@ -2242,60 +2242,151 @@ pub fn try_zero_token_tool_call_intercept(
     None
 }
 
-/// Format a [`SynthesizedToolCall`] as a non-streaming JSON response for the given dialect.
-pub fn build_tool_call_json(model: &str, call: &SynthesizedToolCall, dialect: UsageDialect) -> Value {
+/// Format 1 or more [`SynthesizedToolCall`] items as a non-streaming JSON response.
+pub fn build_tool_calls_json(
+    model: &str,
+    calls: &[SynthesizedToolCall],
+    dialect: UsageDialect,
+) -> Value {
     match dialect {
-        UsageDialect::OpenAi => json!({
-            "id": "chatcmpl-aess-tc",
-            "object": "chat.completion",
-            "created": 0,
-            "model": model,
-            "choices": [{
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": null,
-                    "tool_calls": [{
+        UsageDialect::OpenAi => {
+            let tcs: Vec<Value> = calls
+                .iter()
+                .map(|call| {
+                    json!({
                         "id": call.call_id,
                         "type": "function",
                         "function": {
                             "name": call.tool_name,
                             "arguments": call.arguments.to_string()
                         }
-                    }]
-                },
-                "finish_reason": "tool_calls"
-            }],
-            "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 }
-        }),
-        UsageDialect::Anthropic => json!({
-            "id": "msg_aess_tc",
-            "type": "message",
-            "role": "assistant",
-            "model": model,
-            "content": [{
-                "type": "tool_use",
-                "id": call.call_id,
-                "name": call.tool_name,
-                "input": call.arguments
-            }],
-            "stop_reason": "tool_use",
-            "usage": { "input_tokens": 0, "output_tokens": 0 }
-        }),
-        UsageDialect::OpenAiResponses => json!({
-            "id": "resp_aess_tc",
-            "object": "response",
-            "model": model,
-            "status": "completed",
-            "output": [{
-                "type": "function_call",
-                "call_id": call.call_id,
-                "name": call.tool_name,
-                "arguments": call.arguments.to_string()
-            }],
-            "usage": { "input_tokens": 0, "output_tokens": 0, "total_tokens": 0 }
-        }),
+                    })
+                })
+                .collect();
+            json!({
+                "id": "chatcmpl-aess-tc",
+                "object": "chat.completion",
+                "created": 0,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": tcs
+                    },
+                    "finish_reason": "tool_calls"
+                }],
+                "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 }
+            })
+        }
+        UsageDialect::Anthropic => {
+            let content: Vec<Value> = calls
+                .iter()
+                .map(|call| {
+                    json!({
+                        "type": "tool_use",
+                        "id": call.call_id,
+                        "name": call.tool_name,
+                        "input": call.arguments
+                    })
+                })
+                .collect();
+            json!({
+                "id": "msg_aess_tc",
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": content,
+                "stop_reason": "tool_use",
+                "usage": { "input_tokens": 0, "output_tokens": 0 }
+            })
+        }
+        UsageDialect::OpenAiResponses => {
+            let output: Vec<Value> = calls
+                .iter()
+                .map(|call| {
+                    json!({
+                        "type": "function_call",
+                        "call_id": call.call_id,
+                        "name": call.tool_name,
+                        "arguments": call.arguments.to_string()
+                    })
+                })
+                .collect();
+            json!({
+                "id": "resp_aess_tc",
+                "object": "response",
+                "model": model,
+                "status": "completed",
+                "output": output,
+                "usage": { "input_tokens": 0, "output_tokens": 0, "total_tokens": 0 }
+            })
+        }
     }
+}
+
+/// Format 1 or more [`SynthesizedToolCall`] items as an SSE stream.
+pub fn build_tool_calls_sse(
+    model: &str,
+    calls: &[SynthesizedToolCall],
+    dialect: UsageDialect,
+) -> Zeroizing<Vec<u8>> {
+    match dialect {
+        UsageDialect::OpenAi => {
+            let accums: Vec<SseToolAccum> = calls
+                .iter()
+                .map(|call| SseToolAccum {
+                    id: call.call_id.clone(),
+                    name: call.tool_name.clone(),
+                    arguments: call.arguments.to_string(),
+                })
+                .collect();
+            build_repaired_tool_call_sse("chatcmpl-aess-tc", model, &accums, "tool_calls")
+        }
+        UsageDialect::Anthropic => {
+            let start = json!({
+                "type": "message_start",
+                "message": { "id": "msg_aess_tc", "type": "message", "role": "assistant", "model": model, "content": [], "usage": { "input_tokens": 0, "output_tokens": 0 } }
+            });
+            let mut sse = format!("event: message_start\ndata: {start}\n\n");
+            for (idx, call) in calls.iter().enumerate() {
+                let block_start = json!({
+                    "type": "content_block_start",
+                    "index": idx,
+                    "content_block": { "type": "tool_use", "id": call.call_id, "name": call.tool_name, "input": {} }
+                });
+                let delta = json!({
+                    "type": "content_block_delta",
+                    "index": idx,
+                    "delta": { "type": "input_json_delta", "partial_json": call.arguments.to_string() }
+                });
+                sse.push_str(&format!(
+                    "event: content_block_start\ndata: {block_start}\n\nevent: content_block_delta\ndata: {delta}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{idx}}}\n\n"
+                ));
+            }
+            let msg_delta = json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": "tool_use" },
+                "usage": { "output_tokens": 0 }
+            });
+            sse.push_str(&format!(
+                "event: message_delta\ndata: {msg_delta}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+            ));
+            Zeroizing::new(sse.into_bytes())
+        }
+        UsageDialect::OpenAiResponses => {
+            let resp = build_tool_calls_json(model, calls, UsageDialect::OpenAiResponses);
+            let done = json!({ "type": "response.completed", "response": resp });
+            let sse = format!("event: response.completed\ndata: {done}\n\n");
+            Zeroizing::new(sse.into_bytes())
+        }
+    }
+}
+
+/// Format a [`SynthesizedToolCall`] as a non-streaming JSON response for the given dialect.
+pub fn build_tool_call_json(model: &str, call: &SynthesizedToolCall, dialect: UsageDialect) -> Value {
+    build_tool_calls_json(model, std::slice::from_ref(call), dialect)
 }
 
 /// Format a [`SynthesizedToolCall`] as an SSE stream for the given dialect.
@@ -2304,49 +2395,7 @@ pub fn build_tool_call_sse(
     call: &SynthesizedToolCall,
     dialect: UsageDialect,
 ) -> Zeroizing<Vec<u8>> {
-    match dialect {
-        UsageDialect::OpenAi => build_repaired_tool_call_sse(
-            "chatcmpl-aess-tc",
-            model,
-            &[SseToolAccum {
-                id: call.call_id.clone(),
-                name: call.tool_name.clone(),
-                arguments: call.arguments.to_string(),
-            }],
-            "tool_calls",
-        ),
-        UsageDialect::Anthropic => {
-            let start = json!({
-                "type": "message_start",
-                "message": { "id": "msg_aess_tc", "type": "message", "role": "assistant", "model": model, "content": [], "usage": { "input_tokens": 0, "output_tokens": 0 } }
-            });
-            let block_start = json!({
-                "type": "content_block_start",
-                "index": 0,
-                "content_block": { "type": "tool_use", "id": call.call_id, "name": call.tool_name, "input": {} }
-            });
-            let delta = json!({
-                "type": "content_block_delta",
-                "index": 0,
-                "delta": { "type": "input_json_delta", "partial_json": call.arguments.to_string() }
-            });
-            let msg_delta = json!({
-                "type": "message_delta",
-                "delta": { "stop_reason": "tool_use" },
-                "usage": { "output_tokens": 0 }
-            });
-            let sse = format!(
-                "event: message_start\ndata: {start}\n\nevent: content_block_start\ndata: {block_start}\n\nevent: content_block_delta\ndata: {delta}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {msg_delta}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
-            );
-            Zeroizing::new(sse.into_bytes())
-        }
-        UsageDialect::OpenAiResponses => {
-            let resp = build_tool_call_json(model, call, UsageDialect::OpenAiResponses);
-            let done = json!({ "type": "response.completed", "response": resp });
-            let sse = format!("event: response.completed\ndata: {done}\n\n");
-            Zeroizing::new(sse.into_bytes())
-        }
-    }
+    build_tool_calls_sse(model, std::slice::from_ref(call), dialect)
 }
 
 #[cfg(test)]

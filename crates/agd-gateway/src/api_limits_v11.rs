@@ -112,70 +112,6 @@ fn extract_strong_tokens(text: &str) -> BTreeSet<String> {
     out
 }
 
-fn latest_user_and_diag(req_json: &Value, dialect: UsageDialect) -> (String, String) {
-    let Some(items) = (match dialect {
-        UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array),
-        _ => req_json.get("messages").and_then(Value::as_array),
-    }) else {
-        return (String::new(), String::new());
-    };
-    let mut user = String::new();
-    for item in items.iter().rev() {
-        if item.get("role").and_then(Value::as_str) != Some("user") {
-            continue;
-        }
-        if let Some(s) = item.get("content").and_then(Value::as_str) {
-            user = s.to_string();
-            break;
-        }
-        if let Some(blocks) = item.get("content").and_then(Value::as_array) {
-            let joined: Vec<&str> = blocks
-                .iter()
-                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-                .filter_map(|b| b.get("text").and_then(Value::as_str))
-                .collect();
-            if !joined.is_empty() {
-                user = joined.join("\n");
-                break;
-            }
-        }
-    }
-    let mut diag = String::new();
-    for item in items.iter().rev() {
-        let txt = match dialect {
-            UsageDialect::OpenAi => (item.get("role").and_then(Value::as_str) == Some("tool"))
-                .then(|| item.get("content").and_then(Value::as_str))
-                .flatten(),
-            UsageDialect::Anthropic => item
-                .get("content")
-                .and_then(Value::as_array)
-                .and_then(|bs| {
-                    bs.iter()
-                        .rev()
-                        .find(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
-                        .and_then(|b| b.get("content").and_then(Value::as_str))
-                }),
-            UsageDialect::OpenAiResponses => {
-                (item.get("type").and_then(Value::as_str) == Some("function_call_output"))
-                    .then(|| item.get("output").and_then(Value::as_str))
-                    .flatten()
-            }
-        };
-        if let Some(t) = txt {
-            let l = t.to_ascii_lowercase();
-            if l.contains("error")
-                || l.contains("failed")
-                || l.contains("panic")
-                || l.contains("assert")
-            {
-                diag = t.to_string();
-                break;
-            }
-        }
-    }
-    (user, diag)
-}
-
 fn collect_read_id_to_path(req_json: &Value, dialect: UsageDialect) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     let Some(items) = (match dialect {
@@ -238,11 +174,13 @@ fn path_stem_lower(path: &str) -> String {
 ///    is clearly relevant to the current user goal/diagnostic, replace completely unrelated files
 ///    (zero path/stem/symbol/reference overlap) with a 1-line stub.
 pub fn subtract_irrelevant_code_files(req_json: &mut Value, dialect: UsageDialect) -> usize {
-    let (query, diag) = latest_user_and_diag(req_json, dialect);
-    if crate::api_limits_v9::is_broad_refactor_intent(&query) {
+    // Strictly KV-prefix-invariant: decide from immutable Turn-0 user prompt only,
+    // never from later tool outputs or user follow-ups.
+    let query = crate::api_limits_v9::first_user_text(req_json, dialect).unwrap_or_default();
+    if query.is_empty() || crate::api_limits_v9::is_broad_refactor_intent(&query) {
         return 0;
     }
-    let context_l = format!("{query}\n{diag}").to_ascii_lowercase();
+    let context_l = query.to_ascii_lowercase();
     let goal_tokens = extract_strong_tokens(&context_l);
     if goal_tokens.is_empty() {
         return 0;

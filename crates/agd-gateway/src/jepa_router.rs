@@ -301,8 +301,19 @@ pub fn extract_request_features(req_json: &Value) -> RequestFeatures {
 
     let mut latest_user = String::new();
     let mut latest_tool = String::new();
+    let mut prior_error_turns = 0usize;
     let mut snippets: Vec<(&'static str, String)> = Vec::new();
     let mut code_snippet_count = 0usize;
+
+    const RUNTIME_TEST_MARKERS: &[&str] = &[
+        "Traceback",
+        "FAILED",
+        "TypeError",
+        "NameError",
+        "AssertionError",
+        "assert",
+    ];
+    const COMPILE_PANIC_MARKERS: &[&str] = &["error[", "error TS", "SyntaxError", "panic"];
 
     for m in items {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("");
@@ -320,6 +331,16 @@ pub fn extract_request_features(req_json: &Value) -> RequestFeatures {
                 if snippets.len() < 4 {
                     snippets.push((h, txt.clone()));
                 }
+            }
+            if !latest_tool.is_empty()
+                && (COMPILE_PANIC_MARKERS
+                    .iter()
+                    .any(|p| latest_tool.contains(p))
+                    || RUNTIME_TEST_MARKERS
+                        .iter()
+                        .any(|p| latest_tool.contains(p)))
+            {
+                prior_error_turns = prior_error_turns.saturating_add(1);
             }
             latest_tool = txt;
         } else if role == "user" {
@@ -353,23 +374,20 @@ pub fn extract_request_features(req_json: &Value) -> RequestFeatures {
         }
     }
 
-    const SEVERE_MARKERS: &[&str] = &[
-        "error[",
-        "error TS",
-        "Traceback",
-        "FAILED",
-        "panic",
-        "TypeError",
-        "SyntaxError",
-        "NameError",
-        "AssertionError",
-        "assert",
-    ];
-    let error_severity = if SEVERE_MARKERS
+    let has_compile_panic = COMPILE_PANIC_MARKERS
         .iter()
-        .any(|pat| latest_user.contains(pat) || latest_tool.contains(pat))
-    {
+        .any(|pat| latest_user.contains(pat) || latest_tool.contains(pat));
+    let has_runtime_test_fail = RUNTIME_TEST_MARKERS
+        .iter()
+        .any(|pat| latest_user.contains(pat) || latest_tool.contains(pat));
+    let error_severity = if has_compile_panic {
         1.0
+    } else if has_runtime_test_fail {
+        if prior_error_turns == 0 && turn_count < 8 {
+            0.55
+        } else {
+            1.0
+        }
     } else if latest_tool.contains("warning:") {
         0.35
     } else {
@@ -509,7 +527,10 @@ pub fn route_request_calibrated(
     let pure_thr = (0.65 + delta).clamp(0.50, 0.90);
     let draft_thr = (0.35 + delta).clamp(0.20, 0.65);
 
-    let regime = if fast_confidence >= pure_thr {
+    let regime = if f.error_severity >= 0.5 && fast_confidence >= draft_thr {
+        // First-attempt runtime test failures always run under speculative verification.
+        RoutingRegime::SpeculativeDraft
+    } else if fast_confidence >= pure_thr {
         RoutingRegime::PureFast
     } else if fast_confidence >= draft_thr {
         RoutingRegime::SpeculativeDraft
@@ -601,6 +622,32 @@ mod tests {
         assert_eq!(
             route_request(&borderline).regime,
             RoutingRegime::SpeculativeDraft
+        );
+
+        let first_test_fail = json!({
+            "model": "auto",
+            "messages": [
+                { "role": "user", "content": "Fix failing test" },
+                { "role": "tool", "content": "AssertionError: 4 != 5" }
+            ]
+        });
+        assert_eq!(
+            route_request(&first_test_fail).regime,
+            RoutingRegime::SpeculativeDraft
+        );
+
+        let second_test_fail = json!({
+            "model": "auto",
+            "messages": [
+                { "role": "user", "content": "Fix failing test" },
+                { "role": "tool", "content": "FAILED test_a" },
+                { "role": "assistant", "content": "trying fix" },
+                { "role": "tool", "content": "FAILED test_a" }
+            ]
+        });
+        assert_eq!(
+            route_request(&second_test_fail).regime,
+            RoutingRegime::DirectStandard
         );
     }
 

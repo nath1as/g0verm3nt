@@ -476,7 +476,7 @@ fn accepts_gzip(headers: &BTreeMap<String, String>) -> bool {
         .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"))
 }
 
-const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, Content-Encoding, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-Agd-Routing, X-Agd-Concise, X-Agd-Compact-Out, X-Agd-Stabilize-Prefix, X-Agd-Epistemic-Guard, X-Agd-Auto-Propagate, X-Agd-Max-Context-Tokens, X-Agd-Avoid-Long-Context-Cliff, X-Agd-Dedup-Calls, X-Agd-Tight-Output, X-Agd-Idempotency-Key, X-Agd-Max-Usd, X-Agd-Adaptive-Triage, X-Agd-Auto-Verify, X-Agd-Plan-Batch, X-Agd-Hedge-Ms, X-Agd-Coherence-Gate, X-Agd-Prune-Tools, X-Agd-Prefix-Coalesce, X-Agd-Clarify-Ambiguous, X-Agd-Virtual-Tools, X-Agd-Enforce-Compact-Schema, X-Agd-Shadow-Sample, X-Agd-Delta-Base, X-Agd-Session-Key, X-Agd-Gbnf-Patch, X-Agd-No-Think-Fast, X-Agd-Focus-Slice, X-Agd-Zero-Token-Queries, X-Agd-Diag-Automaton, X-Agd-Ssa-Plan, X-Agd-Micro-Schema, X-Agd-Zk-Cache";
+const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, Content-Encoding, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-Agd-Routing, X-Agd-Concise, X-Agd-Compact-Out, X-Agd-Stabilize-Prefix, X-Agd-Epistemic-Guard, X-Agd-Auto-Propagate, X-Agd-Max-Context-Tokens, X-Agd-Avoid-Long-Context-Cliff, X-Agd-Dedup-Calls, X-Agd-Tight-Output, X-Agd-Idempotency-Key, X-Agd-Max-Usd, X-Agd-Adaptive-Triage, X-Agd-Auto-Verify, X-Agd-Plan-Batch, X-Agd-Hedge-Ms, X-Agd-Coherence-Gate, X-Agd-Prune-Tools, X-Agd-Prefix-Coalesce, X-Agd-Clarify-Ambiguous, X-Agd-Virtual-Tools, X-Agd-Enforce-Compact-Schema, X-Agd-Shadow-Sample, X-Agd-Delta-Base, X-Agd-Session-Key, X-Agd-Gbnf-Patch, X-Agd-No-Think-Fast, X-Agd-Focus-Slice, X-Agd-Zero-Token-Queries, X-Agd-Diag-Automaton, X-Agd-Ssa-Plan, X-Agd-Micro-Schema, X-Agd-Zk-Cache, X-Agd-Auto-Scout, X-Agd-Post-Green";
 const CORS_EXPOSE_HEADERS: &str = "X-Agd-Zdr, X-Agd-Training, X-Agd-Route, X-Agd-Model, X-Agd-Tokens-Saved, X-Agd-Cost-Saved-Usd, X-Agd-Zero-Token-Hit, X-Agd-Cache-Hit-Pct, X-Agd-Budget-Mode, X-Agd-Virtual-Hops, X-Agd-Delta-Digest, X-Agd-Zk-Cache-Hit, Retry-After";
 
 async fn write_raw_response_maybe_gzip(
@@ -699,6 +699,8 @@ fn parse_proxy_meta(
     let diag_automaton = header_bool(headers, "x-agd-diag-automaton");
     let ssa_plan = header_bool(headers, "x-agd-ssa-plan");
     let micro_schema = header_bool(headers, "x-agd-micro-schema");
+    let auto_scout = header_bool(headers, "x-agd-auto-scout");
+    let post_green = header_bool(headers, "x-agd-post-green");
     crate::openai_proxy::ProxyRequestMeta {
         tenant_id: tenant_id.to_string(),
         auto_routing,
@@ -730,6 +732,8 @@ fn parse_proxy_meta(
         diag_automaton,
         ssa_plan,
         micro_schema,
+        auto_scout,
+        post_green,
         prefix_pool: Some(Arc::clone(&state.prefix_pool)),
         session_tools: Some(Arc::clone(&state.session_tools)),
         router_calibrator: Some(Arc::clone(&state.router_calibrator)),

@@ -61,6 +61,9 @@ pub struct ShimArgs {
     /// Enable zero-schema line-patch mode for self-hosted fast endpoints.
     #[arg(long)]
     pub enable_gbnf_patch: bool,
+    /// Enable `@L` compact edit pointer mode (recommended for numbered/local endpoints; off by default for commercial APIs).
+    #[arg(long)]
+    pub enable_compact_out: bool,
     /// Print ready-to-paste harness setup snippet (`claude`, `codex`, `cursor`, `cline`, `openai`) and exit.
     #[arg(long)]
     pub print_env: Option<String>,
@@ -189,6 +192,7 @@ pub struct ShimState {
     disable_delta: bool,
     disable_zk_cache: bool,
     enable_gbnf_patch: bool,
+    enable_compact_out: bool,
     session_key: Zeroizing<String>,
     metrics: Mutex<ShimMetrics>,
 }
@@ -329,6 +333,7 @@ impl ShimState {
             disable_delta: args.disable_delta,
             disable_zk_cache: args.disable_zk_cache,
             enable_gbnf_patch: args.enable_gbnf_patch,
+            enable_compact_out: args.enable_compact_out,
             session_key: generate_session_key(),
             metrics: Mutex::new(ShimMetrics::default()),
         })
@@ -1013,7 +1018,6 @@ fn build_auth_header(req: &ParsedHttpReq, state: &ShimState) -> Option<(String, 
 fn optimization_headers(state: &ShimState, is_auto_model: bool) -> Vec<(String, String)> {
     let mut h = vec![
         ("X-Agd-Concise".to_string(), "true".to_string()),
-        ("X-Agd-Compact-Out".to_string(), "true".to_string()),
         ("X-Agd-Stabilize-Prefix".to_string(), "true".to_string()),
         ("X-Agd-Prune-Tools".to_string(), "true".to_string()),
         ("X-Agd-Focus-Slice".to_string(), "true".to_string()),
@@ -1021,9 +1025,15 @@ fn optimization_headers(state: &ShimState, is_auto_model: bool) -> Vec<(String, 
         ("X-Agd-Virtual-Tools".to_string(), "true".to_string()),
         ("X-Agd-Zero-Token-Queries".to_string(), "true".to_string()),
         ("X-Agd-Diag-Automaton".to_string(), "true".to_string()),
+        ("X-Agd-Auto-Verify".to_string(), "true".to_string()),
+        ("X-Agd-Auto-Scout".to_string(), "true".to_string()),
+        ("X-Agd-Post-Green".to_string(), "true".to_string()),
         ("X-Agd-Micro-Schema".to_string(), "true".to_string()),
         ("X-Agd-Ssa-Plan".to_string(), "true".to_string()),
     ];
+    if state.enable_compact_out || state.enable_gbnf_patch {
+        h.push(("X-Agd-Compact-Out".to_string(), "true".to_string()));
+    }
     if is_auto_model {
         h.insert(0, ("X-Agd-Routing".to_string(), "auto".to_string()));
     }
@@ -1493,6 +1503,7 @@ mod tests {
             disable_delta: true,
             disable_zk_cache: true,
             enable_gbnf_patch: false,
+            enable_compact_out: false,
             print_env: None,
         })
         .await
@@ -1577,6 +1588,7 @@ mod tests {
             disable_delta: false,
             disable_zk_cache: false,
             enable_gbnf_patch: false,
+            enable_compact_out: false,
             print_env: None,
         })
         .await

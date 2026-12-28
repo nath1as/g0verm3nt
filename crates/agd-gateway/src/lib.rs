@@ -23,6 +23,7 @@ pub mod api_limits_v8;
 pub mod api_limits_v9;
 pub mod api_limits_v10;
 pub mod api_limits_v11;
+pub mod api_limits_v12;
 pub mod auth;
 pub mod billing;
 pub mod egress;
