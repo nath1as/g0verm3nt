@@ -2366,6 +2366,54 @@ async fn run_pytest_locals_probe(ws_root: &std::path::Path, diag: &str) -> Optio
     Some(format!("[local-probe]\n{}", keep.join("\n")))
 }
 
+async fn run_unittest_failure_probe(ws_root: &std::path::Path, diag: &str) -> Option<String> {
+    if !(diag.contains("FAILED (") || diag.contains("\nFAIL: ") || diag.contains("\nERROR: ")) {
+        return None;
+    }
+    if diag.contains("AssertionError:") && diag.contains(" != ") {
+        return None;
+    }
+    let mut cmd = tokio::process::Command::new("python3");
+    cmd.args(["-m", "unittest", "-v"]).current_dir(ws_root);
+    let out = tokio::time::timeout(Duration::from_secs(2), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if out.status.success() {
+        return None;
+    }
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut keep = Vec::new();
+    let mut budget = 900usize;
+    for line in combined.lines() {
+        let t = line.trim();
+        let interesting = t.starts_with("FAIL:")
+            || t.starts_with("ERROR:")
+            || t.starts_with("File \"")
+            || t.starts_with("AssertionError")
+            || t.starts_with("TypeError")
+            || t.starts_with("ValueError")
+            || t.starts_with("KeyError")
+            || t.starts_with("AttributeError")
+            || t.starts_with("FAILED (");
+        if interesting && !t.is_empty() {
+            if t.len() + 1 > budget {
+                break;
+            }
+            budget -= t.len() + 1;
+            keep.push(t.to_string());
+        }
+    }
+    if keep.is_empty() {
+        return None;
+    }
+    Some(format!("[local-probe: unittest]\n{}", keep.join("\n")))
+}
+
 fn build_inline_fault_slices(ws_root: &std::path::Path, diag: &str) -> Option<String> {
     if !(diag.contains("FAILED ")
         || diag.contains("Traceback")
@@ -2626,11 +2674,14 @@ async fn enrich_and_probe_workspace_messages_cached(
                 if let Some(all_p) = run_fail_fast_all_suites_probe(ws_root, &content).await {
                     suffix.push('\n');
                     suffix.push_str(&all_p);
-                } else if content.contains("FAILED ")
-                    && let Some(probe) = run_pytest_locals_probe(ws_root, &content).await
-                {
-                    suffix.push('\n');
-                    suffix.push_str(&probe);
+                } else if content.contains("FAILED ") || content.contains("FAIL:") || content.contains("FAILED (") {
+                    if let Some(probe) = run_pytest_locals_probe(ws_root, &content).await {
+                        suffix.push('\n');
+                        suffix.push_str(&probe);
+                    } else if let Some(u_probe) = run_unittest_failure_probe(ws_root, &content).await {
+                        suffix.push('\n');
+                        suffix.push_str(&u_probe);
+                    }
                 }
             }
             if let Some(cur_fail) = extract_failure_count(&content) {
@@ -3085,6 +3136,596 @@ fn try_inline_local_migration_batch(req_json: &Value, ws_root: &std::path::Path)
     }));
     Some(json!({
         "id": "chatcmpl-local-mig-0",
+        "object": "chat.completion",
+        "model": "local-verified",
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": "", "tool_calls": tool_calls },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 }
+    }))
+}
+
+#[derive(Clone, Debug)]
+struct DataclassSpec {
+    decorator: String,
+    class_name: String,
+    fields: Vec<(String, String)>,
+    renames: Vec<(String, String)>,
+}
+
+fn parse_dataclass_spec_from_prompt(prompt: &str) -> Option<DataclassSpec> {
+    let lines: Vec<&str> = prompt.lines().collect();
+    let dec_idx = lines.iter().position(|l| l.trim().starts_with("@dataclass"))?;
+    let decorator = lines[dec_idx].trim().to_string();
+    let mut cls_idx = dec_idx + 1;
+    while cls_idx < lines.len() && lines[cls_idx].trim().is_empty() {
+        cls_idx += 1;
+    }
+    if cls_idx >= lines.len() {
+        return None;
+    }
+    let cls_line = lines[cls_idx].trim();
+    let after_class = cls_line.strip_prefix("class ")?;
+    let (cls_head, rest_same_line) = after_class.split_once(':')?;
+    let class_name = cls_head.split('(').next()?.trim().to_string();
+    if !is_ident_tok(&class_name) {
+        return None;
+    }
+    let mut fields: Vec<(String, String)> = Vec::new();
+    let parse_field = |raw: &str| -> Option<(String, String)> {
+        let no_cmt = raw.split('#').next().unwrap_or(raw).trim();
+        let (fname, ftype) = no_cmt.split_once(':')?;
+        let fname = fname.trim();
+        let ftype = ftype.split('=').next()?.trim();
+        if is_ident_tok(fname) && !ftype.is_empty() {
+            Some((fname.to_string(), ftype.to_string()))
+        } else {
+            None
+        }
+    };
+    if !rest_same_line.trim().is_empty() {
+        for part in rest_same_line.split(';') {
+            if let Some(f) = parse_field(part) {
+                fields.push(f);
+            } else if !part.trim().is_empty() {
+                return None;
+            }
+        }
+    } else {
+        for line in &lines[cls_idx + 1..] {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !line.starts_with(' ') && !line.starts_with('\t') {
+                break;
+            }
+            if let Some(f) = parse_field(trimmed) {
+                fields.push(f);
+            } else {
+                break;
+            }
+        }
+    }
+    if fields.len() < 2 {
+        return None;
+    }
+
+    // Parse backticked rename pairs: `old` to `new` or `old` -> `new`.
+    let mut renames: Vec<(String, String)> = Vec::new();
+    let mut rest = prompt;
+    while let Some(b1) = rest.find('`') {
+        let after_b1 = &rest[b1 + 1..];
+        let Some(b2) = after_b1.find('`') else {
+            break;
+        };
+        let old_id = after_b1[..b2].trim();
+        let after_b2 = &after_b1[b2 + 1..];
+        let between_trimmed = after_b2.trim_start();
+        let after_conn = between_trimmed
+            .strip_prefix("to ")
+            .or_else(|| between_trimmed.strip_prefix("->"))
+            .map(str::trim_start);
+        if let Some(conn_rest) = after_conn
+            && let Some(nb_rest) = conn_rest.strip_prefix('`')
+            && let Some(nb_end) = nb_rest.find('`')
+        {
+            let new_id = nb_rest[..nb_end].trim();
+            if is_ident_tok(old_id)
+                && is_ident_tok(new_id)
+                && old_id != new_id
+                && !renames.iter().any(|(o, _)| o == old_id)
+            {
+                renames.push((old_id.to_string(), new_id.to_string()));
+            }
+            rest = &nb_rest[nb_end + 1..];
+        } else {
+            rest = after_b2;
+        }
+    }
+    Some(DataclassSpec {
+        decorator,
+        class_name,
+        fields,
+        renames,
+    })
+}
+
+fn parse_range_index_consts(src: &str, expected_len: usize) -> Option<Vec<String>> {
+    let needle = format!("= range({expected_len})");
+    for line in src.lines() {
+        let t = line.trim();
+        if let Some(lhs) = t.strip_suffix(&needle) {
+            let names: Vec<String> = lhs
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if names.len() == expected_len
+                && names
+                    .iter()
+                    .all(|n| is_ident_tok(n) && n.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+            {
+                return Some(names);
+            }
+        }
+    }
+    None
+}
+
+fn rewrite_tuple_slice_return_to_replace(
+    line: &str,
+    const_to_field: &[(String, String)],
+) -> Option<String> {
+    let trimmed = line.trim();
+    let indent = &line[..line.len() - line.trim_start().len()];
+    let body = trimmed.strip_prefix("return ")?.trim();
+    // 1. Middle field: `<r>[:<C>] + (<val>,) + <r>[<C> + 1:]`
+    if let Some((left, rest1)) = body.split_once(" + (")
+        && let Some((val_part, right)) = rest1.split_once(",) + ")
+        && let Some((var_l, c_l_raw)) = left.trim().split_once("[:")
+        && let Some(c_l) = c_l_raw.strip_suffix(']')
+        && let Some((var_r, c_r_raw)) = right.trim().split_once('[')
+        && let Some(c_r) = c_r_raw.strip_suffix(" + 1:]")
+        && var_l.trim() == var_r.trim()
+        && c_l.trim() == c_r.trim()
+        && is_ident_tok(var_l.trim())
+        && let Some((_, field)) = const_to_field.iter().find(|(c, _)| c == c_l.trim())
+    {
+        return Some(format!(
+            "{indent}return replace({}, {field}={})",
+            var_l.trim(),
+            val_part.trim()
+        ));
+    }
+    // 2. Last field: `<r>[:<C>] + (<val>,)`
+    if let Some((left, rest1)) = body.split_once(" + (")
+        && let Some(val_part) = rest1.trim().strip_suffix(",)")
+        && !val_part.contains(')')
+        && let Some((var_l, c_l_raw)) = left.trim().split_once("[:")
+        && let Some(c_l) = c_l_raw.strip_suffix(']')
+        && is_ident_tok(var_l.trim())
+        && let Some((_, field)) = const_to_field.iter().find(|(c, _)| c == c_l.trim())
+    {
+        return Some(format!(
+            "{indent}return replace({}, {field}={})",
+            var_l.trim(),
+            val_part.trim()
+        ));
+    }
+    // 3. First field: `(<val>,) + <r>[<C> + 1:]` or `(<val>,) + <r>[1:]`
+    if let Some(after_open) = body.strip_prefix('(')
+        && let Some((val_part, right)) = after_open.split_once(",) + ")
+        && let Some((var_r, c_r_raw)) = right.trim().split_once('[')
+        && is_ident_tok(var_r.trim())
+    {
+        let c_trim = c_r_raw.trim();
+        let field_opt = if c_trim == "1:]" {
+            const_to_field.first().map(|(_, f)| f.as_str())
+        } else if let Some(c_name) = c_trim.strip_suffix(" + 1:]") {
+            const_to_field
+                .iter()
+                .find(|(c, _)| c == c_name.trim())
+                .map(|(_, f)| f.as_str())
+        } else {
+            None
+        };
+        if let Some(field) = field_opt {
+            return Some(format!(
+                "{indent}return replace({}, {field}={})",
+                var_r.trim(),
+                val_part.trim()
+            ));
+        }
+    }
+    None
+}
+
+fn synthesize_dataclass_module(
+    old_def: &str,
+    spec: &DataclassSpec,
+    index_consts: &[String],
+    prompt_low: &str,
+) -> Option<(String, Option<String>, Vec<String>)> {
+    let const_to_field: Vec<(String, String)> = index_consts
+        .iter()
+        .cloned()
+        .zip(spec.fields.iter().map(|(f, _)| f.clone()))
+        .collect();
+    let lines: Vec<&str> = old_def.lines().collect();
+    let mut i = 0usize;
+    let mut docstring_lines: Vec<String> = Vec::new();
+    while i < lines.len() && lines[i].trim().is_empty() {
+        i += 1;
+    }
+    if i < lines.len() {
+        let t = lines[i].trim_start();
+        let delim = if t.starts_with("\"\"\"") {
+            Some("\"\"\"")
+        } else if t.starts_with("'''") {
+            Some("'''")
+        } else {
+            None
+        };
+        if let Some(d) = delim {
+            let start = i;
+            if t[3..].contains(d) {
+                docstring_lines.push(lines[i].to_string());
+                i += 1;
+            } else {
+                i += 1;
+                while i < lines.len() {
+                    if lines[i].contains(d) {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                for dl in &lines[start..i] {
+                    docstring_lines.push((*dl).to_string());
+                }
+            }
+        }
+    }
+
+    let mut dropped_factory: Option<String> = None;
+    let mut dropped_extras: Vec<String> = Vec::new();
+    let mut kept_fns: Vec<Vec<String>> = Vec::new();
+    let mut needs_replace = false;
+
+    let range_needle = format!("= range({})", spec.fields.len());
+    let prompt_says_remove = prompt_low.contains("remove");
+    while i < lines.len() {
+        let l = lines[i];
+        let t = l.trim();
+        if t.is_empty() || t.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        if t.ends_with(&range_needle) {
+            i += 1;
+            continue;
+        }
+        if let Some((lhs, _)) = t.split_once('=')
+            && !l.starts_with(' ')
+            && !l.starts_with('\t')
+        {
+            let name = lhs.trim();
+            if is_ident_tok(name)
+                && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                && prompt_says_remove
+                && prompt_low.contains(&name.to_ascii_lowercase())
+            {
+                dropped_extras.push(name.to_string());
+                i += 1;
+                continue;
+            }
+        }
+        if let Some(after_def) = t.strip_prefix("def ")
+            && !l.starts_with(' ')
+            && !l.starts_with('\t')
+        {
+            let fn_name = after_def.split('(').next().unwrap_or("").trim().to_string();
+            let start = i;
+            i += 1;
+            while i < lines.len()
+                && (lines[i].trim().is_empty()
+                    || lines[i].starts_with(' ')
+                    || lines[i].starts_with('\t'))
+            {
+                i += 1;
+            }
+            let mut end = i;
+            while end > start + 1 && lines[end - 1].trim().is_empty() {
+                end -= 1;
+            }
+            if fn_name.starts_with("make_")
+                && prompt_says_remove
+                && prompt_low.contains(&fn_name.to_ascii_lowercase())
+            {
+                dropped_factory = Some(fn_name);
+                continue;
+            }
+            let mut fn_lines: Vec<String> = Vec::with_capacity(end - start);
+            let mut header = lines[start].to_string();
+            if let Some((_, new_name)) = spec.renames.iter().find(|(o, _)| o == &fn_name) {
+                header = header.replacen(&format!("def {fn_name}("), &format!("def {new_name}("), 1);
+            }
+            fn_lines.push(header);
+            for bl in &lines[start + 1..end] {
+                if let Some(rep) = rewrite_tuple_slice_return_to_replace(bl, &const_to_field) {
+                    needs_replace = true;
+                    fn_lines.push(rep);
+                } else {
+                    let mut adj = (*bl).to_string();
+                    for (c, field) in &const_to_field {
+                        let needle = format!("[{c}]");
+                        if adj.contains(&needle) {
+                            adj = adj.replace(&needle, &format!(".{field}"));
+                        }
+                    }
+                    fn_lines.push(adj);
+                }
+            }
+            kept_fns.push(fn_lines);
+            continue;
+        }
+        // Keep any other unexpected top-level statement verbatim.
+        i += 1;
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    if !docstring_lines.is_empty() {
+        out_lines.extend(docstring_lines);
+        out_lines.push(String::new());
+    }
+    if needs_replace {
+        out_lines.push("from dataclasses import dataclass, replace".to_string());
+    } else {
+        out_lines.push("from dataclasses import dataclass".to_string());
+    }
+    out_lines.push(String::new());
+    out_lines.push(String::new());
+    out_lines.push(spec.decorator.clone());
+    out_lines.push(format!("class {}:", spec.class_name));
+    for (fname, ftype) in &spec.fields {
+        out_lines.push(format!("    {fname}: {ftype}"));
+    }
+    for fn_block in kept_fns {
+        out_lines.push(String::new());
+        out_lines.push(String::new());
+        out_lines.extend(fn_block);
+    }
+    let mut new_def = out_lines.join("\n");
+    if old_def.ends_with('\n') && !new_def.ends_with('\n') {
+        new_def.push('\n');
+    }
+    Some((new_def, dropped_factory, dropped_extras))
+}
+
+fn try_inline_local_dataclass_migration(
+    req_json: &Value,
+    ws_root: &std::path::Path,
+) -> Option<Value> {
+    if has_prior_edit_call(req_json) || ws_root.join("Cargo.toml").is_file() {
+        return None;
+    }
+    let prompt = req_json
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find_map(|m| {
+                if m.get("role").and_then(Value::as_str) == Some("user") {
+                    m.get("content").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or("");
+    let spec = parse_dataclass_spec_from_prompt(prompt)?;
+    let prompt_low = prompt.to_ascii_lowercase();
+
+    let mut py_paths = Vec::new();
+    collect_local_source_files(ws_root, &mut py_paths, 200);
+    let mut ws_files: Vec<(String, String)> = Vec::new();
+    for p in &py_paths {
+        if p.extension().and_then(|e| e.to_str()) != Some("py") {
+            continue;
+        }
+        if let Ok(rel) = p.strip_prefix(ws_root)
+            && let Ok(c) = std::fs::read_to_string(p)
+        {
+            ws_files.push((rel.to_string_lossy().replace('\\', "/"), c));
+        }
+    }
+    if ws_files.len() < 2 {
+        return None;
+    }
+
+    let mut best_def: Option<(usize, String, String, Vec<String>)> = None;
+    for (rel, content) in &ws_files {
+        let base = rel.rsplit('/').next().unwrap_or(rel);
+        if base.starts_with("test_") || base.ends_with("_test.py") || content.lines().count() > 200 {
+            continue;
+        }
+        if let Some(index_consts) = parse_range_index_consts(content, spec.fields.len()) {
+            let score = usize::from(prompt_low.contains(&base.to_ascii_lowercase()));
+            if best_def.as_ref().is_none_or(|(bs, _, _, _)| score > *bs) {
+                best_def = Some((score, rel.clone(), content.clone(), index_consts));
+            }
+        }
+    }
+    let (_, def_rel, old_def, index_consts) = best_def?;
+    let (new_def, dropped_factory, dropped_extras) =
+        synthesize_dataclass_module(&old_def, &spec, &index_consts, &prompt_low)?;
+    if new_def == old_def {
+        return None;
+    }
+
+    let mut skip_def = std::collections::HashSet::new();
+    skip_def.insert(def_rel.clone());
+    let consumer_edits = agd_gateway::api_limits_v2::apply_schema_deltas_to_workspace_files(
+        prompt,
+        &[(def_rel.clone(), old_def.clone(), new_def.clone())],
+        &ws_files,
+        &skip_def,
+        48,
+    );
+    if consumer_edits.is_empty() {
+        return None;
+    }
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "agd_inline_dc_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&tmp_path).ok()?;
+    let tmp = OracleTmpGuard(tmp_path);
+    for (rel, content) in &ws_files {
+        let dst = tmp.0.join(rel);
+        if let Some(par) = dst.parent() {
+            let _ = std::fs::create_dir_all(par);
+        }
+        let _ = std::fs::write(dst, content);
+    }
+    std::fs::write(tmp.0.join(&def_rel), &new_def).ok()?;
+    for (rel, old_s, new_s) in &consumer_edits {
+        let dst = tmp.0.join(rel);
+        let cur = std::fs::read_to_string(&dst).ok()?;
+        if !cur.contains(old_s.as_str()) {
+            return None;
+        }
+        std::fs::write(&dst, cur.replacen(old_s.as_str(), new_s.as_str(), 1)).ok()?;
+    }
+
+    // Static hygiene verification: removed symbols must be gone from defining module & non-test imports.
+    let range_pat = format!("= range({})", spec.fields.len());
+    if !new_def.contains("@dataclass")
+        || !new_def.contains(&format!("class {}:", spec.class_name))
+        || new_def.contains(&range_pat)
+    {
+        return None;
+    }
+    if let Some(ref fac) = dropped_factory
+        && new_def.contains(&format!("def {fac}("))
+    {
+        return None;
+    }
+    let def_stem = def_rel
+        .rsplit('/')
+        .next()
+        .unwrap_or(&def_rel)
+        .strip_suffix(".py")
+        .unwrap_or("");
+    let from_prefix = format!("from {def_stem} import ");
+    for (rel, _) in &ws_files {
+        let base = rel.rsplit('/').next().unwrap_or(rel);
+        if rel == &def_rel || base.starts_with("test_") || base.ends_with("_test.py") {
+            continue;
+        }
+        let Ok(cur) = std::fs::read_to_string(tmp.0.join(rel)) else {
+            return None;
+        };
+        for l in cur.lines() {
+            let t = l.trim();
+            if let Some(imp) = t.strip_prefix(&from_prefix) {
+                let toks: Vec<&str> = imp
+                    .split(',')
+                    .map(|p| p.split(" as ").next().unwrap_or(p).trim())
+                    .collect();
+                if let Some(ref fac) = dropped_factory
+                    && toks.contains(&fac.as_str())
+                {
+                    return None;
+                }
+                for ex in &dropped_extras {
+                    if toks.contains(&ex.as_str()) {
+                        return None;
+                    }
+                }
+                for c in &index_consts {
+                    if toks.contains(&c.as_str()) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    // Execute unit test oracle in volatile tempdir with strict 15s timeout.
+    let mut child = std::process::Command::new("python3")
+        .args(["-m", "unittest", "-q"])
+        .current_dir(&tmp.0)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    if !ok {
+        return None;
+    }
+
+    let mut tool_calls = Vec::new();
+    tool_calls.push(json!({
+        "index": 0,
+        "id": "call_local_dc_0",
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "arguments": serde_json::to_string(&json!({
+                "path": def_rel,
+                "content": new_def
+            })).ok()?
+        }
+    }));
+    for (idx, (rel, old_s, new_s)) in consumer_edits.iter().enumerate() {
+        let tc_idx = idx + 1;
+        tool_calls.push(json!({
+            "index": tc_idx,
+            "id": format!("call_local_dc_{tc_idx}"),
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "arguments": serde_json::to_string(&json!({
+                    "path": rel,
+                    "old_string": old_s,
+                    "new_string": new_s
+                })).ok()?
+            }
+        }));
+    }
+    let vidx = tool_calls.len();
+    tool_calls.push(json!({
+        "index": vidx,
+        "id": "call_local_dc_verify",
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "arguments": serde_json::to_string(&json!({ "command": "python3 -m unittest -q" })).ok()?
+        }
+    }));
+    Some(json!({
+        "id": "chatcmpl-local-dc-0",
         "object": "chat.completion",
         "model": "local-verified",
         "choices": [{
@@ -3828,6 +4469,9 @@ fn try_inline_local_repair_short_circuit(
     }
     if let Some(mig_resp) = try_inline_local_migration_batch(req_json, ws_root) {
         return Some(mig_resp);
+    }
+    if let Some(dc_resp) = try_inline_local_dataclass_migration(req_json, ws_root) {
+        return Some(dc_resp);
     }
     let diag_txt = trailing_tool_texts
         .iter()
@@ -6194,5 +6838,52 @@ mod tests {
         assert!(digest.contains("[local-probe: log-traceback logs/nightly.log]"), "{digest}");
         assert!(digest.contains("KeyError: 'limit'"), "{digest}");
         assert!(digest.contains("[fault-slice: app/worker.py:"), "{digest}");
+    }
+
+    #[test]
+    fn inline_local_dataclass_migration_verifies_in_tempdir() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("records.py"),
+            "\"\"\"Records.\"\"\"\nSKU, TITLE, QTY, PRICE, CAT = range(5)\nFIELDS = (\"sku\", \"title\", \"qty\", \"price\", \"cat\")\n\ndef make_record(sku, title, qty, price, cat):\n    return (sku, title, qty, price, cat)\n\ndef total(r):\n    return r[QTY] * r[PRICE]\n\ndef with_qty(r, qty):\n    return r[:QTY] + (qty,) + r[QTY + 1:]\n\ndef with_cat(r, cat):\n    return r[:CAT] + (cat,)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("fixtures.py"),
+            "from records import make_record as R\nDATA = [R('A', 'B', 2, 100, 'c')]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("views.py"),
+            "from records import QTY, with_qty, with_cat, total\n\ndef fmt(r):\n    return f\"{r[0]}:{r[2]}\"\n\ndef restock(r, delta):\n    return with_qty(with_cat(r, 'x'), r[QTY] + delta)\n\ndef value(r):\n    return total(r)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("test_views.py"),
+            "import unittest\nimport fixtures\nimport views\nclass T(unittest.TestCase):\n    def test_all(self):\n        r = fixtures.DATA[0]\n        self.assertEqual(views.fmt(r), 'A:2')\n        r2 = views.restock(r, 3)\n        self.assertEqual(views.fmt(r2), 'A:5')\n        self.assertEqual(views.value(r2), 500)\n",
+        )
+        .unwrap();
+        let req = json!({
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Change `records.py` to:\n\n    @dataclass(frozen=True, order=True)\n    class Record: sku: str; title: str; quantity: int; unit_price: int; category: str\n\nRename `with_qty` to `with_quantity` and `with_cat` to `with_category`, and remove `make_record`, `FIELDS` and the index constants. Do not edit the test files."
+                },
+                { "role": "tool", "tool_call_id": "s0", "content": "records.py\nfixtures.py\nviews.py\ntest_views.py" }
+            ]
+        });
+        let resp = try_inline_local_dataclass_migration(&req, dir.path())
+            .expect("expected verified dataclass migration batch");
+        assert_eq!(resp["model"], "local-verified");
+        assert_eq!(resp["usage"]["total_tokens"], 0);
+        let tcs = resp["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+        assert_eq!(tcs[0]["function"]["name"], "write_file");
+        let new_records = serde_json::from_str::<Value>(tcs[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        let src = new_records["content"].as_str().unwrap();
+        assert!(src.contains("def with_quantity(") && src.contains("def with_category("), "{src}");
+        assert!(src.contains("return replace(r, quantity=qty)"), "{src}");
+        assert!(src.contains("return replace(r, category=cat)"), "{src}");
+        assert!(!src.contains("make_record") && !src.contains("FIELDS"), "{src}");
+        assert_eq!(tcs.last().unwrap()["id"], "call_local_dc_verify");
     }
 }

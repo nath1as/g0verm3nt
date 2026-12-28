@@ -616,11 +616,13 @@ pub fn is_greenfield_impl_with_tests(req_json: &Value, features: &RequestFeature
         .to_ascii_lowercase();
     let asks_impl = prompt_low.contains("notimplementederror")
         || prompt_low.contains("todo!()")
-        || prompt_low.contains("implement ");
+        || prompt_low.contains("implement ")
+        || prompt_low.contains("add to ")
+        || prompt_low.contains("complete ");
     if !asks_impl {
         return false;
     }
-    msgs.iter().any(|m| {
+    let has_test_in_args = msgs.iter().any(|m| {
         m.get("role").and_then(Value::as_str) == Some("assistant")
             && m.get("tool_calls")
                 .and_then(Value::as_array)
@@ -634,6 +636,91 @@ pub fn is_greenfield_impl_with_tests(req_json: &Value, features: &RequestFeature
                             })
                     })
                 })
+    });
+    let has_test_in_listing = msgs.iter().any(|m| {
+        m.get("role").and_then(Value::as_str) == Some("tool")
+            && m.get("content").and_then(Value::as_str).is_some_and(|s| {
+                s.lines().any(|l| {
+                    let tl = l.trim().to_ascii_lowercase();
+                    !tl.contains(' ')
+                        && (tl.starts_with("test_")
+                            || tl.contains("/test_")
+                            || tl.ends_with("_test.py")
+                            || tl.ends_with("_test.rs"))
+                })
+            })
+    });
+    has_test_in_args || has_test_in_listing
+}
+
+/// Detect a Turn-1 spec-guided first draft (no prior real assistant turn, no tool failure,
+/// at least one `.md` specification file read, and a visible test file), safe to speculate on Tier-1.
+pub fn is_spec_guided_first_draft(req_json: &Value, features: &RequestFeatures) -> bool {
+    if features.turn_count > 4 || features.total_chars > 24_000 {
+        return false;
+    }
+    if crate::api_limits_v11::has_real_assistant_turn(
+        req_json,
+        crate::openai_proxy::UsageDialect::OpenAi,
+    ) {
+        return false;
+    }
+    let Some(msgs) = req_json.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    let has_tool_failure = msgs.iter().any(|m| {
+        m.get("role").and_then(Value::as_str) == Some("tool")
+            && m.get("content").and_then(Value::as_str).is_some_and(|s| {
+                s.contains("Traceback")
+                    || s.contains("FAILED ")
+                    || s.contains("AssertionError")
+                    || s.contains("panicked at")
+                    || s.contains("error[E")
+            })
+    });
+    if has_tool_failure {
+        return false;
+    }
+    let has_md_read = msgs.iter().any(|m| {
+        m.get("role").and_then(Value::as_str) == Some("assistant")
+            && m.get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|tcs| {
+                    tcs.iter().any(|tc| {
+                        tc.pointer("/function/arguments")
+                            .and_then(Value::as_str)
+                            .is_some_and(|a| a.to_ascii_lowercase().contains(".md"))
+                    })
+                })
+    });
+    if !has_md_read {
+        return false;
+    }
+    msgs.iter().any(|m| {
+        (m.get("role").and_then(Value::as_str) == Some("assistant")
+            && m.get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|tcs| {
+                    tcs.iter().any(|tc| {
+                        tc.pointer("/function/arguments")
+                            .and_then(Value::as_str)
+                            .is_some_and(|a| {
+                                let al = a.to_ascii_lowercase();
+                                al.contains("test_") || al.contains("_test.") || al.contains("tests/")
+                            })
+                    })
+                }))
+            || (m.get("role").and_then(Value::as_str) == Some("tool")
+                && m.get("content").and_then(Value::as_str).is_some_and(|s| {
+                    s.lines().any(|l| {
+                        let tl = l.trim().to_ascii_lowercase();
+                        !tl.contains(' ')
+                            && (tl.starts_with("test_")
+                                || tl.contains("/test_")
+                                || tl.ends_with("_test.py")
+                                || tl.ends_with("_test.rs"))
+                    })
+                }))
     })
 }
 
@@ -699,8 +786,11 @@ pub fn route_request_calibrated(
         };
     }
 
-    // First-attempt greenfield implementations with visible tests speculate on Tier-1 fast tier.
-    if !f.repeat_loop && is_greenfield_impl_with_tests(req_json, &f) {
+    // First-attempt greenfield or spec-guided implementations with visible tests speculate on Tier-1 fast tier.
+    if !f.repeat_loop
+        && (is_greenfield_impl_with_tests(req_json, &f)
+            || is_spec_guided_first_draft(req_json, &f))
+    {
         return RouterDecision {
             use_fast: true,
             regime: RoutingRegime::PureFast,
@@ -852,6 +942,19 @@ pub fn cascade_worth_speculating(
         return false;
     }
     if out_spread >= 5.0 || (in_spread >= 4.0 && std_cached > fast_cached) {
+        return true;
+    }
+    // On Turn 1 (zero prior real assistant turns), there is no vendor KV-cache switch
+    // penalty on the standard tier; when the router explicitly certified PureFast and
+    // uncached input is meaningfully cheaper, speculate on Tier-1 first.
+    if !has_real_assistant
+        && regime == RoutingRegime::PureFast
+        && !features.has_log_or_traceback
+        && in_spread >= 2.5
+        && out_spread >= 2.0
+        && est_prompt_tokens < 6_000
+        && features.code_snippet_count <= 8
+    {
         return true;
     }
     if has_real_assistant
@@ -1235,7 +1338,7 @@ mod tests {
             800,
         ));
 
-        // Multi-file PureFast is also gated out on low-spread models.
+        // Multi-file PureFast is still gated out on low-spread models once a real assistant turn occurred.
         let multi_pure = RequestFeatures {
             code_snippet_count: 4,
             ..Default::default()
@@ -1245,7 +1348,7 @@ mod tests {
             "hf:zai-org/GLM-5.3-Flash",
             RoutingRegime::PureFast,
             &multi_pure,
-            false,
+            true,
             900,
         ));
     }
@@ -1357,5 +1460,56 @@ mod tests {
         assert!(dec.use_fast, "expected Tier-1 speculation for greenfield impl with tests: {dec:?}");
         assert_eq!(dec.regime, RoutingRegime::PureFast);
         assert_eq!(dec.reasoning_band, ReasoningBand::Low);
+    }
+
+    #[test]
+    fn spec_guided_first_draft_routes_to_fast_tier_and_abstains_after_failure() {
+        let req = json!({
+            "messages": [
+                { "role": "user", "content": "Fix the bugs in analyze.py following FORMAT.md." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "call_scout_0", "type": "function", "function": { "name": "list_files", "arguments": "{}" } },
+                    { "id": "call_scout_1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"FORMAT.md\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "call_scout_0", "content": "FORMAT.md\nanalyze.py\ntest_analyze.py" },
+                { "role": "tool", "tool_call_id": "call_scout_1", "content": "# Format spec" }
+            ]
+        });
+        let dec = route_request(&req);
+        assert!(dec.use_fast, "expected Tier-1 speculation for spec-guided Turn 1: {dec:?}");
+        assert_eq!(dec.regime, RoutingRegime::PureFast);
+
+        let mut failed = req;
+        failed["messages"].as_array_mut().unwrap().push(json!({
+            "role": "tool",
+            "tool_call_id": "b1",
+            "content": "FAILED (failures=1)\nAssertionError: 1 != 2"
+        }));
+        let f_after = extract_request_features(&failed);
+        assert!(!is_spec_guided_first_draft(&failed, &f_after));
+    }
+
+    #[test]
+    fn cascade_speculates_on_turn1_pure_fast_with_multiple_snippets_only_before_real_assistant() {
+        let feat = RequestFeatures {
+            code_snippet_count: 4,
+            ..RequestFeatures::default()
+        };
+        assert!(cascade_worth_speculating(
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "hf:zai-org/GLM-5.3-Flash",
+            RoutingRegime::PureFast,
+            &feat,
+            false,
+            2_500,
+        ));
+        assert!(!cascade_worth_speculating(
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "hf:zai-org/GLM-5.3-Flash",
+            RoutingRegime::PureFast,
+            &feat,
+            true,
+            2_500,
+        ));
     }
 }

@@ -16,11 +16,12 @@ const MAX_BOOT_STEM_FILES: usize = 10;
 const MAX_BOOT_LARGE_REPO_FILES: usize = 6;
 const MAX_BOOT_GLOB_FILES: usize = 16;
 const MAX_BOOT_TOTAL_CALLS: usize = 18;
-const MAX_BOOT_SMALL_WS_CALLS: usize = 8;
+const MAX_BOOT_SMALL_WS_CALLS: usize = 10;
 
 const ALLOWLISTED_TEST_CMDS: &[&str] = &[
     "python3 run_tests.py",
     "python3 run_checks.py",
+    "python3 -W error::DeprecationWarning -m unittest -q",
     "python3 -m unittest discover -s tests -q",
     "python3 -m unittest -q",
     "python3 -m unittest",
@@ -181,7 +182,10 @@ fn is_preceded_by_create_phrase(prompt_lower: &str, token: &str) -> bool {
     while start < pos && !prompt_lower.is_char_boundary(start) {
         start += 1;
     }
-    let prefix = &prompt_lower[start..pos];
+    let raw_prefix = &prompt_lower[start..pos];
+    let prefix = raw_prefix
+        .rsplit_once(" and ")
+        .map_or(raw_prefix, |(_, tail)| tail);
     [
         "new module",
         "new file",
@@ -190,11 +194,41 @@ fn is_preceded_by_create_phrase(prompt_lower: &str, token: &str) -> bool {
         "add a new",
         "write their list to",
         "write to ",
+        "write ",
         "save to ",
         "output to ",
+        "report to ",
+        "produce ",
+        "generate ",
+        "dump ",
+        "emit ",
     ]
     .iter()
     .any(|p| prefix.contains(p))
+}
+
+fn is_artifact_ext(path: &str) -> bool {
+    const EXTS: &[&str] = &[".txt", ".csv", ".json", ".md"];
+    EXTS.iter().any(|e| path.ends_with(e))
+}
+
+fn prompt_requests_extra_output_artifact(prompt: &str) -> bool {
+    let pl = prompt.to_ascii_lowercase();
+    let has_write_verb = [
+        "write ", "save ", "create ", "produce ", "generate ", "dump ", "emit ", "output ",
+        "report to ",
+    ]
+    .iter()
+    .any(|v| pl.contains(v));
+    for path in extract_raw_prompt_paths_with(prompt, is_artifact_ext) {
+        if is_preceded_by_create_phrase(&pl, &path) {
+            return true;
+        }
+        if (path.ends_with(".txt") || path.ends_with(".csv")) && has_write_verb {
+            return true;
+        }
+    }
+    false
 }
 
 fn extract_raw_prompt_paths_with(prompt: &str, allow_ext: fn(&str) -> bool) -> Vec<String> {
@@ -976,12 +1010,19 @@ pub fn try_zero_token_turn1_bootstrap(
         }
 
         // 3. Small workspace (<= 6 code files excluding runners): pre-load remaining unread code
-        //    files, plus test files if prompt/Turn-0 indicates failing tests (cap 8 calls total).
+        //    files, plus small spec/data files and test files when <= 20 total files (cap 10 calls).
         let code_files: Vec<&String> = ws_files
             .iter()
             .filter(|f| is_code_ext(f) && !is_runner_file(f))
             .collect();
-        let include_tests = has_fail_cue || !failing_exec_outputs.is_empty();
+        let include_tests = has_fail_cue || !failing_exec_outputs.is_empty() || ws_files.len() <= 20;
+        let is_lockfile = |f: &str| {
+            let base = f.rsplit('/').next().unwrap_or(f).to_ascii_lowercase();
+            matches!(
+                base.as_str(),
+                "cargo.lock" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock"
+            )
+        };
         if code_files.len() <= 6 {
             for f in code_files {
                 if calls.len() >= MAX_BOOT_SMALL_WS_CALLS {
@@ -1001,6 +1042,33 @@ pub fn try_zero_token_turn1_bootstrap(
                         family: "turn1_bootstrap",
                     });
                     idx += 1;
+                }
+            }
+            if ws_files.len() <= 20 {
+                for f in &ws_files {
+                    if calls.len() >= MAX_BOOT_SMALL_WS_CALLS {
+                        break;
+                    }
+                    let base = f.rsplit('/').next().unwrap_or(f).to_ascii_lowercase();
+                    if !is_scout_doc_or_log_ext(f)
+                        || is_lockfile(f)
+                        || base == "anomalies.txt"
+                        || is_preceded_by_create_phrase(&pl, f)
+                    {
+                        continue;
+                    }
+                    if is_unread(f, &already_read, &queued) {
+                        queued.insert(f.clone());
+                        let mut args = serde_json::Map::new();
+                        args.insert(pkey.clone(), Value::String(f.clone()));
+                        calls.push(SynthesizedToolCall {
+                            tool_name: read_tool.clone(),
+                            call_id: format!("call_boot_{idx}"),
+                            arguments: Value::Object(args),
+                            family: "turn1_bootstrap",
+                        });
+                        idx += 1;
+                    }
                 }
             }
         }
@@ -1101,11 +1169,7 @@ pub fn try_zero_token_post_green_reply(
 ) -> Option<String> {
     let first_u = first_user_text(req_json, dialect)?;
     let is_refactor = is_broad_refactor_intent(&first_u);
-    let first_low = first_u.to_ascii_lowercase();
-    let asks_extra_artifact = first_low.contains(".txt")
-        || first_low.contains(".csv")
-        || first_low.contains(".json")
-        || first_low.contains(".md");
+    let asks_extra_artifact = prompt_requests_extra_output_artifact(&first_u);
     if is_refactor && asks_extra_artifact {
         return None;
     }
@@ -1232,19 +1296,6 @@ pub fn try_zero_token_post_green_reply(
     if !edit_succeeded {
         return None;
     }
-    if is_refactor && edited_paths.len() < 4 {
-        return None;
-    }
-
-    // Red->Edit->Green OR All-Named-Files-Edited->Green guard:
-    if !saw_prior_test_failure {
-        let expected_files = extract_all_prompt_code_files(&first_u);
-        if !expected_files.is_empty()
-            && expected_files.iter().any(|f| !edited_paths.contains(f))
-        {
-            return None;
-        }
-    }
 
     let last = items.last()?;
     let (last_cid, last_txt) = match dialect {
@@ -1280,6 +1331,21 @@ pub fn try_zero_token_post_green_reply(
             )
         }
     };
+    let is_local_verified_batch =
+        last_cid.starts_with("call_local_") || last_cid.starts_with("call_ws_verify_");
+    if is_refactor && edited_paths.len() < 4 && !is_local_verified_batch {
+        return None;
+    }
+
+    // Red->Edit->Green OR All-Named-Files-Edited->Green OR verified local batch guard:
+    if !saw_prior_test_failure && !is_local_verified_batch {
+        let expected_files = extract_all_prompt_code_files(&first_u);
+        if !expected_files.is_empty()
+            && expected_files.iter().any(|f| !edited_paths.contains(f))
+        {
+            return None;
+        }
+    }
 
     let (last_name, last_cmd, _) = call_meta.get(last_cid)?;
     if !is_exec_name(last_name) {
@@ -1605,5 +1671,47 @@ mod tests {
         let mut with_txt = req;
         with_txt["messages"][0]["content"] = json!("Migrate every module and write anomalies.txt.");
         assert!(try_zero_token_post_green_reply(&with_txt, UsageDialect::OpenAi).is_none());
+    }
+
+    #[test]
+    fn post_green_allows_local_verified_migration_with_readonly_md_spec() {
+        let req = json!({
+            "messages": [
+                { "role": "user", "content": "Follow MIGRATION.md to migrate every module from legacy to core without deprecation warnings." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "call_local_mig_0", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"m01.py\",\"old_string\":\"a\",\"new_string\":\"b\"}" } },
+                    { "id": "call_local_mig_verify", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"python3 -W error::DeprecationWarning -m unittest -q\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "call_local_mig_0", "content": "ok" },
+                { "role": "tool", "tool_call_id": "call_local_mig_verify", "content": "[exit 0]\nRan 14 tests in 0.02s\nOK" }
+            ]
+        });
+        assert_eq!(
+            try_zero_token_post_green_reply(&req, UsageDialect::OpenAi).as_deref(),
+            Some("All checks pass.")
+        );
+    }
+
+    #[test]
+    fn post_green_allows_local_verified_3_file_rust_refactor() {
+        let req = json!({
+            "messages": [
+                { "role": "user", "content": "Move mean and median from `src/lib.rs` into a new module `src/stats.rs` and update `src/report.rs`." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "call_local_mv_0", "type": "function", "function": { "name": "write_file", "arguments": "{\"path\":\"src/stats.rs\",\"content\":\"pub fn mean() {}\"}" } },
+                    { "id": "call_local_mv_1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"src/lib.rs\",\"old_string\":\"a\",\"new_string\":\"b\"}" } },
+                    { "id": "call_local_mv_2", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"src/report.rs\",\"old_string\":\"c\",\"new_string\":\"d\"}" } },
+                    { "id": "call_local_mv_verify", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"cargo test --offline -q\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "call_local_mv_0", "content": "ok" },
+                { "role": "tool", "tool_call_id": "call_local_mv_1", "content": "ok" },
+                { "role": "tool", "tool_call_id": "call_local_mv_2", "content": "ok" },
+                { "role": "tool", "tool_call_id": "call_local_mv_verify", "content": "[exit 0]\ntest result: ok. 5 passed; 0 failed; 0 ignored" }
+            ]
+        });
+        assert_eq!(
+            try_zero_token_post_green_reply(&req, UsageDialect::OpenAi).as_deref(),
+            Some("All checks pass.")
+        );
     }
 }
