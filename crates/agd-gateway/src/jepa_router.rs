@@ -581,6 +581,62 @@ pub fn is_post_green_summary_turn(req_json: &Value) -> bool {
     })
 }
 
+/// Detect a first-attempt greenfield implementation request accompanied by visible tests
+/// (`NotImplementedError`, `todo!()`, or `"implement "`), safe to speculate on Tier-1 fast tier.
+pub fn is_greenfield_impl_with_tests(req_json: &Value, features: &RequestFeatures) -> bool {
+    if features.turn_count > 4 || features.total_chars > 24_000 {
+        return false;
+    }
+    let Some(msgs) = req_json.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    let has_tool_failure = msgs.iter().any(|m| {
+        m.get("role").and_then(Value::as_str) == Some("tool")
+            && m.get("content").and_then(Value::as_str).is_some_and(|s| {
+                s.contains("Traceback")
+                    || s.contains("FAILED ")
+                    || s.contains("AssertionError")
+                    || s.contains("panicked at")
+                    || s.contains("error[E")
+            })
+    });
+    if has_tool_failure {
+        return false;
+    }
+    let prompt_low = msgs
+        .iter()
+        .find_map(|m| {
+            if m.get("role").and_then(Value::as_str) == Some("user") {
+                m.get("content").and_then(Value::as_str)
+            } else {
+                None
+            }
+        })
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let asks_impl = prompt_low.contains("notimplementederror")
+        || prompt_low.contains("todo!()")
+        || prompt_low.contains("implement ");
+    if !asks_impl {
+        return false;
+    }
+    msgs.iter().any(|m| {
+        m.get("role").and_then(Value::as_str) == Some("assistant")
+            && m.get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|tcs| {
+                    tcs.iter().any(|tc| {
+                        tc.pointer("/function/arguments")
+                            .and_then(Value::as_str)
+                            .is_some_and(|a| {
+                                let al = a.to_ascii_lowercase();
+                                al.contains("test_") || al.contains("_test.") || al.contains("tests/")
+                            })
+                    })
+                })
+    })
+}
+
 /// Evaluate routing with optional content-free online self-calibration (`OnlineRouterCalibrator`).
 /// Hard safety gates (`repeat_loop`, `turn_count >= 10`, `total_chars > 24_000`, `error_severity >= 1.0`,
 /// `deep_cue_score >= 0.5`, `belnap_both_count > 0`) are never relaxed.
@@ -639,6 +695,18 @@ pub fn route_request_calibrated(
             reasoning_band: ReasoningBand::Minimal,
             disturbance_mode: DisturbanceMode::Nominal,
             confidence: 0.96,
+            voe_score,
+        };
+    }
+
+    // First-attempt greenfield implementations with visible tests speculate on Tier-1 fast tier.
+    if !f.repeat_loop && is_greenfield_impl_with_tests(req_json, &f) {
+        return RouterDecision {
+            use_fast: true,
+            regime: RoutingRegime::PureFast,
+            reasoning_band: ReasoningBand::Low,
+            disturbance_mode: DisturbanceMode::Nominal,
+            confidence: 0.90,
             voe_score,
         };
     }
@@ -1270,5 +1338,24 @@ mod tests {
         assert!(dec.use_fast, "post-green summary should route to fast tier: {dec:?}");
         assert_eq!(dec.regime, RoutingRegime::PureFast);
         assert_eq!(dec.reasoning_band, ReasoningBand::Minimal);
+    }
+
+    #[test]
+    fn greenfield_impl_with_visible_tests_routes_to_fast_tier_on_first_attempt() {
+        let req = json!({
+            "messages": [
+                { "role": "user", "content": "Implement roman.py functions that raise NotImplementedError so test_roman.py passes." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"roman.py\"}" } },
+                    { "id": "r2", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"test_roman.py\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "r1", "content": "def to_roman(n): raise NotImplementedError" },
+                { "role": "tool", "tool_call_id": "r2", "content": "def test_basic(): assert to_roman(1) == 'I'" }
+            ]
+        });
+        let dec = route_request(&req);
+        assert!(dec.use_fast, "expected Tier-1 speculation for greenfield impl with tests: {dec:?}");
+        assert_eq!(dec.regime, RoutingRegime::PureFast);
+        assert_eq!(dec.reasoning_band, ReasoningBand::Low);
     }
 }

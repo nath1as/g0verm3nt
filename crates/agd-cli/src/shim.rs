@@ -2611,6 +2611,10 @@ async fn enrich_and_probe_workspace_messages_cached(
                 suffix.push('\n');
                 suffix.push_str(&log_digest);
             }
+            if let Some(tb_digest) = build_inline_log_traceback_digest(ws_root, &content, &first_user) {
+                suffix.push('\n');
+                suffix.push_str(&tb_digest);
+            }
         } else {
             if !content.contains("[fault-slice:")
                 && let Some(fs) = build_inline_fault_slices(ws_root, &content)
@@ -2857,6 +2861,692 @@ fn build_inline_log_anomaly_digest(ws_root: &std::path::Path, listing: &str) -> 
         return None;
     }
     Some(format!("[local-probe: log-outliers]\n{}", anomalies.join("\n")))
+}
+
+fn build_inline_log_traceback_digest(
+    ws_root: &std::path::Path,
+    listing: &str,
+    first_user: &str,
+) -> Option<String> {
+    let log_rels: Vec<&str> = listing
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.ends_with(".log") && !l.contains(' '))
+        .collect();
+    if log_rels.is_empty() || log_rels.len() >= 4 {
+        return None;
+    }
+    let user_low = first_user.to_ascii_lowercase();
+    let target_rel = log_rels
+        .iter()
+        .copied()
+        .find(|r| {
+            let rl = r.to_ascii_lowercase();
+            let base = rl.rsplit('/').next().unwrap_or(&rl);
+            user_low.contains(&rl) || user_low.contains(base)
+        })
+        .unwrap_or(log_rels[0]);
+    let p = ws_root.join(target_rel);
+    let meta = std::fs::metadata(&p).ok()?;
+    if meta.len() > 512 * 1024 {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&p).ok()?;
+    let tb_pos = raw.rfind("Traceback (most recent call last):")?;
+    let tail_lines: Vec<&str> = raw[tb_pos..].lines().take(24).collect();
+    let mut tb_block = String::new();
+    for l in tail_lines {
+        if tb_block.len() + l.len() + 1 > 900 {
+            break;
+        }
+        tb_block.push_str(l);
+        tb_block.push('\n');
+    }
+    let mut out = format!("[local-probe: log-traceback {target_rel}]\n{}", tb_block.trim_end());
+    if let Some(fs) = build_inline_fault_slices(ws_root, &tb_block) {
+        out.push('\n');
+        out.push_str(&fs);
+    }
+    Some(out)
+}
+
+fn has_prior_edit_call(req_json: &Value) -> bool {
+    req_json
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|msgs| {
+            msgs.iter().any(|m| {
+                m.get("role").and_then(Value::as_str) == Some("assistant")
+                    && m.get("tool_calls")
+                        .and_then(Value::as_array)
+                        .is_some_and(|tcs| {
+                            tcs.iter().any(|tc| {
+                                matches!(
+                                    tc.pointer("/function/name").and_then(Value::as_str).unwrap_or(""),
+                                    "edit_file" | "write_file" | "replace" | "str_replace" | "patch" | "apply_patch"
+                                )
+                            })
+                        })
+            })
+        })
+}
+
+fn extract_backticked_tokens(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(a) = rest.find('`') {
+        let after = &rest[a + 1..];
+        let Some(b) = after.find('`') else {
+            break;
+        };
+        let tok = after[..b].trim();
+        if !tok.is_empty() {
+            out.push(tok);
+        }
+        rest = &after[b + 1..];
+    }
+    out
+}
+
+fn is_ident_tok(s: &str) -> bool {
+    let mut cs = s.chars();
+    let Some(first) = cs.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn try_inline_local_migration_batch(req_json: &Value, ws_root: &std::path::Path) -> Option<Value> {
+    if has_prior_edit_call(req_json) {
+        return None;
+    }
+    let prompt = req_json
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find_map(|m| {
+                if m.get("role").and_then(Value::as_str) == Some("user") {
+                    m.get("content").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or("");
+    let rd = std::fs::read_dir(ws_root).ok()?;
+    let mut spec_opt = None;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("md")
+            && let Ok(md_text) = std::fs::read_to_string(&p)
+            && let Some(spec) = agd_gateway::api_limits_v2::parse_markdown_migration_table(&md_text)
+        {
+            spec_opt = Some(spec);
+            break;
+        }
+    }
+    let spec = spec_opt?;
+    let mut py_paths = Vec::new();
+    collect_local_source_files(ws_root, &mut py_paths, 200);
+    let mut ws_files = Vec::new();
+    for p in &py_paths {
+        if p.extension().and_then(|e| e.to_str()) != Some("py") {
+            continue;
+        }
+        if let Ok(rel) = p.strip_prefix(ws_root)
+            && let Ok(c) = std::fs::read_to_string(p)
+        {
+            ws_files.push((rel.to_string_lossy().replace('\\', "/"), c));
+        }
+    }
+    let edits = agd_gateway::api_limits_v2::apply_migration_spec_to_workspace_files(
+        prompt,
+        &spec,
+        &ws_files,
+        &std::collections::HashSet::new(),
+        48,
+    );
+    if edits.is_empty() {
+        return None;
+    }
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "agd_inline_mig_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&tmp_path).ok()?;
+    let tmp = OracleTmpGuard(tmp_path);
+    for (rel, content) in &ws_files {
+        let dst = tmp.0.join(rel);
+        if let Some(par) = dst.parent() {
+            let _ = std::fs::create_dir_all(par);
+        }
+        let _ = std::fs::write(dst, content);
+    }
+    for (rel, old_s, new_s) in &edits {
+        let dst = tmp.0.join(rel);
+        let cur = std::fs::read_to_string(&dst).ok()?;
+        if !cur.contains(old_s.as_str()) {
+            return None;
+        }
+        std::fs::write(&dst, cur.replacen(old_s.as_str(), new_s.as_str(), 1)).ok()?;
+    }
+
+    let prompt_low = prompt.to_ascii_lowercase();
+    let is_dep = prompt_low.contains("deprecationwarning") || prompt_low.contains("deprecated");
+    let check_args: &[&str] = if is_dep {
+        &["-W", "error::DeprecationWarning", "-m", "unittest", "-q"]
+    } else {
+        &["-m", "unittest", "-q"]
+    };
+    let check_cmd = if is_dep {
+        "python3 -W error::DeprecationWarning -m unittest -q"
+    } else {
+        "python3 -m unittest -q"
+    };
+    let ok = std::process::Command::new("python3")
+        .args(check_args)
+        .current_dir(&tmp.0)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        return None;
+    }
+
+    let mut tool_calls = Vec::new();
+    for (idx, (rel, old_s, new_s)) in edits.iter().enumerate() {
+        let args = serde_json::to_string(&json!({
+            "path": rel,
+            "old_string": old_s,
+            "new_string": new_s
+        }))
+        .ok()?;
+        tool_calls.push(json!({
+            "index": idx,
+            "id": format!("call_local_mig_{idx}"),
+            "type": "function",
+            "function": { "name": "edit_file", "arguments": args }
+        }));
+    }
+    let vidx = tool_calls.len();
+    tool_calls.push(json!({
+        "index": vidx,
+        "id": "call_local_mig_verify",
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "arguments": serde_json::to_string(&json!({ "command": check_cmd })).ok()?
+        }
+    }));
+    Some(json!({
+        "id": "chatcmpl-local-mig-0",
+        "object": "chat.completion",
+        "model": "local-verified",
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": "", "tool_calls": tool_calls },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 }
+    }))
+}
+
+fn rewrite_rs_crate_use_line(line: &str, new_mod: &str, moved: &[String]) -> Option<String> {
+    let trimmed = line.trim();
+    let indent = &line[..line.len() - line.trim_start().len()];
+    if let Some(rest) = trimmed.strip_prefix("use crate::{")
+        && let Some(end) = rest.find("};")
+    {
+        let items: Vec<&str> = rest[..end].split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        let mut mv = Vec::new();
+        let mut keep = Vec::new();
+        for it in items {
+            if moved.iter().any(|m| m == it) {
+                mv.push(it);
+            } else {
+                keep.push(it);
+            }
+        }
+        if mv.is_empty() {
+            return None;
+        }
+        let mut out_lines = Vec::new();
+        if !keep.is_empty() {
+            out_lines.push(format!("{indent}use crate::{{{}}};", keep.join(", ")));
+        }
+        if mv.len() == 1 {
+            out_lines.push(format!("{indent}use crate::{new_mod}::{};", mv[0]));
+        } else {
+            out_lines.push(format!("{indent}use crate::{new_mod}::{{{}}};", mv.join(", ")));
+        }
+        return Some(out_lines.join("\n"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("use crate::")
+        && let Some(sym) = rest.strip_suffix(';')
+        && moved.iter().any(|m| m == sym.trim())
+    {
+        return Some(format!("{indent}use crate::{new_mod}::{};", sym.trim()));
+    }
+    None
+}
+
+fn try_inline_local_symbol_move_refactor(
+    req_json: &Value,
+    ws_root: &std::path::Path,
+) -> Option<Value> {
+    if has_prior_edit_call(req_json) {
+        return None;
+    }
+    let prompt = req_json
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find_map(|m| {
+                if m.get("role").and_then(Value::as_str) == Some("user") {
+                    m.get("content").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            })
+        })?;
+    let pl = prompt.to_ascii_lowercase();
+    if !pl.contains("move ") || !pl.contains("into ") {
+        return None;
+    }
+    let bts = extract_backticked_tokens(prompt);
+    let target_rel = bts
+        .iter()
+        .copied()
+        .find(|t| (t.ends_with(".py") || t.ends_with(".rs")) && !ws_root.join(t).exists())?;
+    let moved_syms: Vec<String> = bts
+        .iter()
+        .copied()
+        .filter(|t| is_ident_tok(t))
+        .map(str::to_string)
+        .collect();
+    if moved_syms.is_empty() {
+        return None;
+    }
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "agd_inline_move_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&tmp_path).ok()?;
+    let tmp = OracleTmpGuard(tmp_path);
+
+    if target_rel.ends_with(".py") {
+        let new_mod_stem = target_rel
+            .rsplit('/')
+            .next()
+            .unwrap_or(target_rel)
+            .strip_suffix(".py")?;
+        if !is_ident_tok(new_mod_stem) {
+            return None;
+        }
+        let mut py_paths = Vec::new();
+        collect_local_source_files(ws_root, &mut py_paths, 128);
+        let mut ws_py: Vec<(String, String)> = Vec::new();
+        for p in py_paths {
+            if p.extension().and_then(|e| e.to_str()) == Some("py")
+                && let Ok(rel) = p.strip_prefix(ws_root)
+                && let Ok(c) = std::fs::read_to_string(&p)
+            {
+                ws_py.push((rel.to_string_lossy().replace('\\', "/"), c));
+            }
+        }
+        // Find source file defining all moved symbols.
+        let mut src_rel = None;
+        let mut src_text = None;
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for (rel, content) in &ws_py {
+            if rel.starts_with("test_") || rel.contains("/test_") {
+                continue;
+            }
+            let model = aessence::code_scope_polyglot::extract_polyglot_model(&[(rel.as_str(), content.as_str())]);
+            let matched: Vec<(usize, usize)> = moved_syms
+                .iter()
+                .filter_map(|sym| {
+                    model
+                        .functions
+                        .iter()
+                        .find(|f| f.symbol == *sym)
+                        .map(|f| (f.start_line, f.end_line))
+                })
+                .collect();
+            if matched.len() == moved_syms.len() {
+                src_rel = Some(rel.clone());
+                src_text = Some(content.clone());
+                ranges = matched;
+                break;
+            }
+        }
+        let (src_rel, src_text) = (src_rel?, src_text?);
+        let src_stem = src_rel.rsplit('/').next().unwrap_or(&src_rel).strip_suffix(".py")?;
+        let lines: Vec<&str> = src_text.lines().collect();
+        let mut extracted = Vec::new();
+        let mut remove_mask = vec![false; lines.len()];
+        ranges.sort_by_key(|r| r.0);
+        for (s, e) in ranges {
+            let si = s.saturating_sub(1).min(lines.len());
+            let ei = e.min(lines.len());
+            if si >= ei {
+                return None;
+            }
+            extracted.push(lines[si..ei].join("\n"));
+            for flag in &mut remove_mask[si..ei] {
+                *flag = true;
+            }
+        }
+        let new_mod_content = format!("{}\n", extracted.join("\n\n"));
+        let mut new_src_lines: Vec<String> = Vec::new();
+        for (idx, l) in lines.iter().enumerate() {
+            if !remove_mask[idx] {
+                new_src_lines.push((*l).to_string());
+            }
+        }
+        let remaining_src = new_src_lines.join("\n");
+        let still_used: Vec<&str> = moved_syms
+            .iter()
+            .filter(|s| remaining_src.contains(s.as_str()))
+            .map(String::as_str)
+            .collect();
+        let final_src = if !still_used.is_empty() {
+            let imp = format!("from {new_mod_stem} import {}", still_used.join(", "));
+            let mut out_l: Vec<String> = Vec::new();
+            let mut inserted = false;
+            for l in &new_src_lines {
+                out_l.push(l.clone());
+                if !inserted && (l.starts_with("import ") || l.starts_with("from ")) {
+                    out_l.push(imp.clone());
+                    inserted = true;
+                }
+            }
+            if !inserted {
+                out_l.insert(0, imp);
+            }
+            format!("{}\n", out_l.join("\n"))
+        } else {
+            format!("{remaining_src}\n")
+        };
+
+        let mut writes: Vec<(String, String)> = vec![
+            (target_rel.to_string(), new_mod_content),
+            (src_rel.clone(), final_src),
+        ];
+        let old_from = format!("from {src_stem} import ");
+        for (rel, content) in &ws_py {
+            if rel == &src_rel || rel.starts_with("test_") || rel.contains("/test_") {
+                continue;
+            }
+            if !content.contains(&old_from) {
+                continue;
+            }
+            let mut changed = false;
+            let mut out_l = Vec::new();
+            for l in content.lines() {
+                if let Some(rest) = l.trim_start().strip_prefix(&old_from) {
+                    let indent = &l[..l.len() - l.trim_start().len()];
+                    let items: Vec<&str> = rest.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+                    let mut mv = Vec::new();
+                    let mut keep = Vec::new();
+                    for it in items {
+                        let base = it.split(" as ").next().unwrap_or(it).trim();
+                        if moved_syms.iter().any(|m| m == base) {
+                            mv.push(it);
+                        } else {
+                            keep.push(it);
+                        }
+                    }
+                    if !mv.is_empty() {
+                        changed = true;
+                        if !keep.is_empty() {
+                            out_l.push(format!("{indent}{old_from}{}", keep.join(", ")));
+                        }
+                        out_l.push(format!("{indent}from {new_mod_stem} import {}", mv.join(", ")));
+                        continue;
+                    }
+                }
+                out_l.push(l.to_string());
+            }
+            if changed {
+                let mut ns = out_l.join("\n");
+                if content.ends_with('\n') {
+                    ns.push('\n');
+                }
+                writes.push((rel.clone(), ns));
+            }
+        }
+
+        for (rel, content) in &ws_py {
+            let dst = tmp.0.join(rel);
+            if let Some(par) = dst.parent() {
+                let _ = std::fs::create_dir_all(par);
+            }
+            let _ = std::fs::write(dst, content);
+        }
+        for (rel, content) in &writes {
+            let dst = tmp.0.join(rel);
+            if let Some(par) = dst.parent() {
+                let _ = std::fs::create_dir_all(par);
+            }
+            std::fs::write(dst, content).ok()?;
+        }
+        let ok = std::process::Command::new("python3")
+            .args(["-m", "unittest", "-q"])
+            .current_dir(&tmp.0)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !ok {
+            return None;
+        }
+        let mut tool_calls = Vec::new();
+        for (idx, (rel, content)) in writes.iter().enumerate() {
+            tool_calls.push(json!({
+                "index": idx,
+                "id": format!("call_local_mv_{idx}"),
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "arguments": serde_json::to_string(&json!({ "path": rel, "content": content })).ok()?
+                }
+            }));
+        }
+        let vidx = tool_calls.len();
+        tool_calls.push(json!({
+            "index": vidx,
+            "id": "call_local_mv_verify",
+            "type": "function",
+            "function": { "name": "bash", "arguments": "{\"command\":\"python3 -m unittest -q\"}" }
+        }));
+        return Some(json!({
+            "id": "chatcmpl-local-mv-0",
+            "object": "chat.completion",
+            "model": "local-verified",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "", "tool_calls": tool_calls },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 }
+        }));
+    }
+
+    if target_rel.ends_with(".rs") && ws_root.join("Cargo.toml").is_file() && ws_root.join("src/lib.rs").is_file() {
+        let new_mod_stem = target_rel
+            .rsplit('/')
+            .next()
+            .unwrap_or(target_rel)
+            .strip_suffix(".rs")?;
+        if !is_ident_tok(new_mod_stem) {
+            return None;
+        }
+        let lib_src = std::fs::read_to_string(ws_root.join("src/lib.rs")).ok()?;
+        let model = aessence::code_scope_polyglot::extract_polyglot_model(&[("src/lib.rs", lib_src.as_str())]);
+        let lines: Vec<&str> = lib_src.lines().collect();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for sym in &moved_syms {
+            let f = model.functions.iter().find(|f| f.symbol == *sym)?;
+            let mut si = f.start_line.saturating_sub(1);
+            while si > 0 && lines[si - 1].trim_start().starts_with("///") {
+                si -= 1;
+            }
+            let ei = f.end_line.min(lines.len());
+            ranges.push((si, ei));
+        }
+        ranges.sort_by_key(|r| r.0);
+        let mut extracted = Vec::new();
+        let mut remove_mask = vec![false; lines.len()];
+        for (si, ei) in ranges {
+            if si >= ei {
+                return None;
+            }
+            extracted.push(lines[si..ei].join("\n"));
+            for flag in &mut remove_mask[si..ei] {
+                *flag = true;
+            }
+        }
+        let new_mod_content = format!("{}\n", extracted.join("\n\n"));
+        let mut new_lib_lines = Vec::new();
+        for (i, &l) in lines.iter().enumerate() {
+            if !remove_mask[i] {
+                new_lib_lines.push(l.to_string());
+            }
+        }
+        let decl = format!("pub mod {new_mod_stem};");
+        let reexport = if pl.contains("re-export") || pl.contains("keep them available") {
+            Some(if moved_syms.len() == 1 {
+                format!("pub use {new_mod_stem}::{};", moved_syms[0])
+            } else {
+                format!("pub use {new_mod_stem}::{{{}}};", moved_syms.join(", "))
+            })
+        } else {
+            None
+        };
+        let insert_at = new_lib_lines
+            .iter()
+            .position(|l| l.starts_with("pub mod ") || l.starts_with("mod "))
+            .unwrap_or(0);
+        new_lib_lines.insert(insert_at, decl);
+        if let Some(re) = reexport {
+            new_lib_lines.insert(insert_at + 1, re);
+        }
+        let final_lib = format!("{}\n", new_lib_lines.join("\n"));
+
+        let mut writes: Vec<(String, String)> = vec![
+            (target_rel.to_string(), new_mod_content),
+            ("src/lib.rs".to_string(), final_lib),
+        ];
+        // Update consumer `src/*.rs` files using moved crate-root symbols.
+        let mut rs_paths = Vec::new();
+        collect_local_source_files(ws_root, &mut rs_paths, 128);
+        for p in &rs_paths {
+            if p.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let Ok(rel) = p.strip_prefix(ws_root) else {
+                continue;
+            };
+            let rel_s = rel.to_string_lossy().replace('\\', "/");
+            if rel_s == "src/lib.rs" || rel_s.starts_with("tests/") {
+                continue;
+            }
+            let Ok(c) = std::fs::read_to_string(p) else {
+                continue;
+            };
+            let mut changed = false;
+            let mut out_l = Vec::new();
+            for l in c.lines() {
+                if let Some(repl) = rewrite_rs_crate_use_line(l, new_mod_stem, &moved_syms) {
+                    changed = true;
+                    out_l.push(repl);
+                } else {
+                    out_l.push(l.to_string());
+                }
+            }
+            if changed {
+                let mut ns = out_l.join("\n");
+                if c.ends_with('\n') {
+                    ns.push('\n');
+                }
+                writes.push((rel_s, ns));
+            }
+        }
+
+        // Copy Rust workspace to tempdir and verify `cargo test --offline -q`.
+        for fname in ["Cargo.toml", "Cargo.lock"] {
+            if let Ok(c) = std::fs::read_to_string(ws_root.join(fname)) {
+                let _ = std::fs::write(tmp.0.join(fname), c);
+            }
+        }
+        for p in &rs_paths {
+            if p.extension().and_then(|e| e.to_str()) == Some("rs")
+                && let Ok(rel) = p.strip_prefix(ws_root)
+                && let Ok(c) = std::fs::read_to_string(p)
+            {
+                let dst = tmp.0.join(rel);
+                if let Some(par) = dst.parent() {
+                    let _ = std::fs::create_dir_all(par);
+                }
+                let _ = std::fs::write(dst, c);
+            }
+        }
+        for (rel, content) in &writes {
+            let dst = tmp.0.join(rel);
+            if let Some(par) = dst.parent() {
+                let _ = std::fs::create_dir_all(par);
+            }
+            std::fs::write(dst, content).ok()?;
+        }
+        let ok = std::process::Command::new("cargo")
+            .args(["test", "--offline", "-q"])
+            .current_dir(&tmp.0)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !ok {
+            return None;
+        }
+        let mut tool_calls = Vec::new();
+        for (idx, (rel, content)) in writes.iter().enumerate() {
+            tool_calls.push(json!({
+                "index": idx,
+                "id": format!("call_local_mv_{idx}"),
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "arguments": serde_json::to_string(&json!({ "path": rel, "content": content })).ok()?
+                }
+            }));
+        }
+        let vidx = tool_calls.len();
+        tool_calls.push(json!({
+            "index": vidx,
+            "id": "call_local_mv_verify",
+            "type": "function",
+            "function": { "name": "bash", "arguments": "{\"command\":\"cargo test --offline -q\"}" }
+        }));
+        return Some(json!({
+            "id": "chatcmpl-local-mv-rs-0",
+            "object": "chat.completion",
+            "model": "local-verified",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "", "tool_calls": tool_calls },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 }
+        }));
+    }
+    None
 }
 
 fn is_broad_refactor_prompt(prompt: &str) -> bool {
@@ -3133,6 +3823,12 @@ fn try_inline_local_repair_short_circuit(
     if trailing_tool_texts.is_empty() {
         return None;
     }
+    if let Some(mv_resp) = try_inline_local_symbol_move_refactor(req_json, ws_root) {
+        return Some(mv_resp);
+    }
+    if let Some(mig_resp) = try_inline_local_migration_batch(req_json, ws_root) {
+        return Some(mig_resp);
+    }
     let diag_txt = trailing_tool_texts
         .iter()
         .copied()
@@ -3288,6 +3984,20 @@ fn collect_unread_py_schema_propagations(
             .unwrap_or_default();
         if old_base != post_text {
             defining_edits.push((p_norm, old_base, post_text));
+        }
+    }
+    // Multi-turn SchemaDelta consistency: recover split-turn dataclass definitions from baseline_map vs disk.
+    if defining_edits.is_empty() {
+        for (p_norm, old_base) in baseline_map {
+            if skip_paths.contains(p_norm) || !p_norm.ends_with(".py") {
+                continue;
+            }
+            if let Ok(disk_cur) = std::fs::read_to_string(ws_root.join(p_norm))
+                && disk_cur != *old_base
+                && disk_cur.contains("@dataclass")
+            {
+                defining_edits.push((p_norm.clone(), old_base.clone(), disk_cur));
+            }
         }
     }
     if defining_edits.is_empty() {
@@ -5354,5 +6064,135 @@ mod tests {
         assert!(digest.contains("region-01.log 4 backwards_ts"), "{digest}");
         assert!(digest.contains("region-02.log 1 dup_id"), "{digest}");
         assert!(digest.contains("region-02.log 2 checksum"), "{digest}");
+    }
+
+    #[test]
+    fn inline_symbol_move_refactor_solves_python_and_rust_moves_with_oracle_verification() {
+        // Python move test.
+        let py_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            py_dir.path().join("cli.py"),
+            "import sys\n\ndef parse_duration(s):\n    return int(s[:-1]) * 60\n\ndef main():\n    return parse_duration('2m')\n",
+        )
+        .unwrap();
+        std::fs::write(
+            py_dir.path().join("scheduler.py"),
+            "from cli import parse_duration\n\ndef next_run(now, every):\n    return now + parse_duration(every)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            py_dir.path().join("test_sched.py"),
+            "import unittest\nfrom scheduler import next_run\nfrom durations import parse_duration\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(next_run(10, '1m'), 70)\n        self.assertEqual(parse_duration('2m'), 120)\n",
+        )
+        .unwrap();
+        let py_req = json!({
+            "messages": [
+                { "role": "user", "content": "Move `parse_duration` into a new module `durations.py` and update imports." },
+                { "role": "tool", "tool_call_id": "s0", "content": "cli.py\nscheduler.py\ntest_sched.py" }
+            ]
+        });
+        let py_resp = try_inline_local_symbol_move_refactor(&py_req, py_dir.path())
+            .expect("expected verified python symbol move");
+        assert_eq!(py_resp["usage"]["total_tokens"], 0);
+        let tcs = py_resp["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+        assert!(tcs.iter().any(|tc| tc["function"]["arguments"].as_str().unwrap().contains("durations.py")));
+
+        // Rust move test.
+        let rs_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(rs_dir.path().join("src")).unwrap();
+        std::fs::write(
+            rs_dir.path().join("Cargo.toml"),
+            "[package]\nname = \"stats_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            rs_dir.path().join("src/lib.rs"),
+            "pub mod report;\n\n/// Arithmetic mean.\npub fn mean(v: &[f64]) -> f64 {\n    v.iter().sum::<f64>() / v.len() as f64\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok() {\n        assert_eq!(crate::mean(&[2.0, 4.0]), 3.0);\n        assert_eq!(crate::report::summary(&[2.0, 4.0]), \"3\");\n    }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            rs_dir.path().join("src/report.rs"),
+            "use crate::mean;\npub fn summary(v: &[f64]) -> String { format!(\"{}\", mean(v)) }\n",
+        )
+        .unwrap();
+        let rs_req = json!({
+            "messages": [
+                { "role": "user", "content": "Move `mean` into `src/stats.rs`, re-export it from crate root, and update report.rs." },
+                { "role": "tool", "tool_call_id": "s0", "content": "Cargo.toml\nsrc/lib.rs\nsrc/report.rs" }
+            ]
+        });
+        let rs_resp = try_inline_local_symbol_move_refactor(&rs_req, rs_dir.path())
+            .expect("expected verified rust symbol move");
+        assert_eq!(rs_resp["usage"]["total_tokens"], 0);
+        let rtcs = rs_resp["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+        assert!(rtcs.iter().any(|tc| tc["function"]["arguments"].as_str().unwrap().contains("src/stats.rs")));
+    }
+
+    #[test]
+    fn inline_local_migration_batch_solves_declarative_migration_table_at_zero_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("MIGRATION.md"),
+            "| old (`legacy`) | new (`core`) |\n|---|---|\n| `make_cfg(name, ...)` | `Settings(name=..., ...)` |\n| `fmt_money(cfg, amount)` | `money(amount, settings)` |\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("core.py"),
+            "from dataclasses import dataclass\n@dataclass(frozen=True)\nclass Settings:\n    name: str\ndef money(amount, settings):\n    return f'{settings.name}:{amount}'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("legacy.py"),
+            "import warnings\ndef make_cfg(name):\n    warnings.warn('old', DeprecationWarning)\n    return {'name': name}\ndef fmt_money(cfg, amount):\n    return f\"{cfg['name']}:{amount}\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("m01.py"),
+            "import legacy\ndef show(cfg, n):\n    return legacy.fmt_money(cfg, n)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("test_m01.py"),
+            "import unittest\nimport legacy\nimport m01\nclass T(unittest.TestCase):\n    def test_ok(self):\n        s = legacy.make_cfg('a')\n        self.assertEqual(m01.show(s, 3), 'a:3')\n",
+        )
+        .unwrap();
+        let req = json!({
+            "messages": [
+                { "role": "user", "content": "Migrate every module from legacy to core with zero DeprecationWarning." },
+                { "role": "tool", "tool_call_id": "s0", "content": "MIGRATION.md\ncore.py\nlegacy.py\nm01.py\ntest_m01.py" }
+            ]
+        });
+        let resp = try_inline_local_migration_batch(&req, dir.path())
+            .expect("expected verified migration batch");
+        assert_eq!(resp["usage"]["total_tokens"], 0);
+        let tcs = resp["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+        assert_eq!(tcs.len(), 3, "m01.py + test_m01.py + verify bash: {tcs:?}");
+        assert!(tcs[2]["function"]["arguments"].as_str().unwrap().contains("DeprecationWarning"));
+    }
+
+    #[test]
+    fn log_traceback_digest_extracts_traceback_and_fault_slice_from_prompt_named_log() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("logs")).unwrap();
+        std::fs::create_dir_all(dir.path().join("app")).unwrap();
+        std::fs::write(
+            dir.path().join("app/worker.py"),
+            "def run(cfg):\n    return cfg['limit']\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("logs/nightly.log"),
+            "INFO ok\nTraceback (most recent call last):\n  File \"app/worker.py\", line 2, in run\nKeyError: 'limit'\n",
+        )
+        .unwrap();
+        let digest = build_inline_log_traceback_digest(
+            dir.path(),
+            "logs/nightly.log\napp/worker.py",
+            "Find why `logs/nightly.log` failed.",
+        )
+        .expect("traceback digest");
+        assert!(digest.contains("[local-probe: log-traceback logs/nightly.log]"), "{digest}");
+        assert!(digest.contains("KeyError: 'limit'"), "{digest}");
+        assert!(digest.contains("[fault-slice: app/worker.py:"), "{digest}");
     }
 }

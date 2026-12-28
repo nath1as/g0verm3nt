@@ -1,0 +1,215 @@
+{
+  "timestamp_utc": "2026-12-28T20:46:12.568824+00:00",
+  "model": "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  "tasks": [
+    "long-api-migration",
+    "long-investigate-logs"
+  ],
+  "with_mcp_tools": true,
+  "use_shim": true,
+  "stream": true,
+  "arms": {
+    "direct": {
+      "passed": 2,
+      "total": 2,
+      "pass_at_1_pct": 100.0,
+      "prompt_tokens": 212290,
+      "cached_prompt_tokens": 188416,
+      "uncached_prompt_tokens": 23874,
+      "cache_hit_pct": 88.8,
+      "completion_tokens": 10945,
+      "total_tokens": 223235,
+      "billed_usd": 0.033111,
+      "wall_ms": 121934.1,
+      "zero_token_hits": 0,
+      "zk_cache_hits": 0,
+      "http_errors": 0,
+      "tasks": [
+        {
+          "task": "long-api-migration",
+          "passed": true,
+          "turns": 13,
+          "prompt_tokens": 137696,
+          "cached_prompt_tokens": 122368,
+          "uncached_prompt_tokens": 15328,
+          "cache_hit_pct": 88.9,
+          "completion_tokens": 7055,
+          "total_tokens": 144751,
+          "billed_usd": 0.021334,
+          "wall_ms": 74108.2,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214": 13
+          },
+          "detail": "----------------------------------------------------------------------\nRan 30 tests in 0.001s\n\nOK"
+        },
+        {
+          "task": "long-investigate-logs",
+          "passed": true,
+          "turns": 12,
+          "prompt_tokens": 74594,
+          "cached_prompt_tokens": 66048,
+          "uncached_prompt_tokens": 8546,
+          "cache_hit_pct": 88.5,
+          "completion_tokens": 3890,
+          "total_tokens": 78484,
+          "billed_usd": 0.011777,
+          "wall_ms": 47825.9,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214": 12
+          },
+          "detail": "uagr/expected_summary.json' mode='r' encoding='UTF-8'>\n  expected = json.load(open(os.path.join(HERE, \"expected_summary.json\")))\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n----------------------------------------------------------------------\nRan 8 tests in 0.021s\n\nOK"
+        }
+      ]
+    },
+    "gateway_same": {
+      "passed": 2,
+      "total": 2,
+      "pass_at_1_pct": 100.0,
+      "prompt_tokens": 73547,
+      "cached_prompt_tokens": 60032,
+      "uncached_prompt_tokens": 13515,
+      "cache_hit_pct": 81.6,
+      "completion_tokens": 3584,
+      "total_tokens": 77131,
+      "billed_usd": 0.014211,
+      "wall_ms": 43528.5,
+      "zero_token_hits": 4,
+      "zk_cache_hits": 0,
+      "http_errors": 0,
+      "tasks": [
+        {
+          "task": "long-api-migration",
+          "passed": true,
+          "turns": 8,
+          "prompt_tokens": 50121,
+          "cached_prompt_tokens": 40704,
+          "uncached_prompt_tokens": 9417,
+          "cache_hit_pct": 81.2,
+          "completion_tokens": 2259,
+          "total_tokens": 52380,
+          "billed_usd": 0.009582,
+          "wall_ms": 29159.8,
+          "zero_token_hits": 2,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 7,
+            "local-verified": 1
+          },
+          "detail": "----------------------------------------------------------------------\nRan 30 tests in 0.001s\n\nOK"
+        },
+        {
+          "task": "long-investigate-logs",
+          "passed": true,
+          "turns": 8,
+          "prompt_tokens": 23426,
+          "cached_prompt_tokens": 19328,
+          "uncached_prompt_tokens": 4098,
+          "cache_hit_pct": 82.5,
+          "completion_tokens": 1325,
+          "total_tokens": 24751,
+          "billed_usd": 0.004629,
+          "wall_ms": 14368.7,
+          "zero_token_hits": 2,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 8
+          },
+          "detail": "pcu8/expected_summary.json' mode='r' encoding='UTF-8'>\n  expected = json.load(open(os.path.join(HERE, \"expected_summary.json\")))\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n----------------------------------------------------------------------\nRan 8 tests in 0.018s\n\nOK"
+        }
+      ]
+    },
+    "gateway_cascade": {
+      "passed": 2,
+      "total": 2,
+      "pass_at_1_pct": 100.0,
+      "prompt_tokens": 39887,
+      "cached_prompt_tokens": 28672,
+      "uncached_prompt_tokens": 11215,
+      "cache_hit_pct": 71.9,
+      "completion_tokens": 1808,
+      "total_tokens": 41695,
+      "billed_usd": 0.009759,
+      "wall_ms": 22215.2,
+      "zero_token_hits": 4,
+      "zk_cache_hits": 0,
+      "http_errors": 0,
+      "tasks": [
+        {
+          "task": "long-api-migration",
+          "passed": true,
+          "turns": 5,
+          "prompt_tokens": 20927,
+          "cached_prompt_tokens": 14208,
+          "uncached_prompt_tokens": 6719,
+          "cache_hit_pct": 67.9,
+          "completion_tokens": 402,
+          "total_tokens": 21329,
+          "billed_usd": 0.00494,
+          "wall_ms": 6798.7,
+          "zero_token_hits": 2,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "auto": 1,
+            "local-verified": 1,
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 3
+          },
+          "detail": "----------------------------------------------------------------------\nRan 30 tests in 0.001s\n\nOK"
+        },
+        {
+          "task": "long-investigate-logs",
+          "passed": true,
+          "turns": 7,
+          "prompt_tokens": 18960,
+          "cached_prompt_tokens": 14464,
+          "uncached_prompt_tokens": 4496,
+          "cache_hit_pct": 76.3,
+          "completion_tokens": 1406,
+          "total_tokens": 20366,
+          "billed_usd": 0.004819,
+          "wall_ms": 15416.5,
+          "zero_token_hits": 2,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "auto": 2,
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 5
+          },
+          "detail": "43tx/expected_summary.json' mode='r' encoding='UTF-8'>\n  expected = json.load(open(os.path.join(HERE, \"expected_summary.json\")))\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n----------------------------------------------------------------------\nRan 8 tests in 0.024s\n\nOK"
+        }
+      ]
+    }
+  },
+  "deltas": {
+    "gateway_same": {
+      "pass_delta": 0,
+      "prompt_tokens_pct": -65.4,
+      "uncached_prompt_tokens_pct": -43.4,
+      "completion_tokens_pct": -67.3,
+      "total_tokens_pct": -65.4,
+      "billed_usd_pct": -57.1,
+      "wall_ms_pct": -64.3,
+      "cache_hit_pct_direct": 88.8,
+      "cache_hit_pct_arm": 81.6
+    },
+    "gateway_cascade": {
+      "pass_delta": 0,
+      "prompt_tokens_pct": -81.2,
+      "uncached_prompt_tokens_pct": -53.0,
+      "completion_tokens_pct": -83.5,
+      "total_tokens_pct": -81.3,
+      "billed_usd_pct": -70.5,
+      "wall_ms_pct": -81.8,
+      "cache_hit_pct_direct": 88.8,
+      "cache_hit_pct_arm": 71.9
+    }
+  }
+}
