@@ -1600,6 +1600,7 @@ fn extract_edit_fields(
 struct SchemaDelta {
     mod_stem: String,
     def_path: String,
+    cls_name: String,
     const_to_field: Vec<(String, String)>,
     factory_to_ctor: Option<(String, String)>,
     helper_renames: Vec<(String, String)>,
@@ -1700,6 +1701,19 @@ fn extract_dataclass_class_and_fields(text: &str) -> Option<(String, Vec<String>
         i += 1;
     }
     None
+}
+
+fn is_ascii_subseq(short: &str, long: &str) -> bool {
+    if short.is_empty() || short.len() > long.len() {
+        return false;
+    }
+    let mut it = long.bytes().map(|b| b.to_ascii_lowercase());
+    for sb in short.bytes().map(|b| b.to_ascii_lowercase()) {
+        if !it.any(|lb| lb == sb) {
+            return false;
+        }
+    }
+    true
 }
 
 fn extract_schema_deltas(
@@ -1825,12 +1839,26 @@ fn extract_schema_deltas(
                 } else if cands.len() > 1 {
                     let old_suf = on.split_once('_').map(|(_, s)| s).unwrap_or("");
                     let matched: Vec<&str> = cands
-                        .into_iter()
+                        .iter()
+                        .copied()
                         .filter(|nn| {
                             let ns = nn.split_once('_').map(|(_, s)| s).unwrap_or("");
                             !old_suf.is_empty() && (ns.starts_with(old_suf) || old_suf.starts_with(ns))
                         })
                         .collect();
+                    let matched: Vec<&str> = if matched.is_empty() {
+                        cands
+                            .iter()
+                            .copied()
+                            .filter(|nn| {
+                                let ns = nn.split_once('_').map(|(_, s)| s).unwrap_or("");
+                                !old_suf.is_empty()
+                                    && (is_ascii_subseq(old_suf, ns) || is_ascii_subseq(ns, old_suf))
+                            })
+                            .collect()
+                    } else {
+                        matched
+                    };
                     if matched.len() == 1 {
                         helper_renames.push((on.clone(), matched[0].to_string()));
                     }
@@ -1847,6 +1875,7 @@ fn extract_schema_deltas(
         out.push(SchemaDelta {
             mod_stem,
             def_path: p_norm.to_string(),
+            cls_name,
             const_to_field,
             factory_to_ctor,
             helper_renames,
@@ -2024,35 +2053,132 @@ fn rewrite_record_bare_subscripts_and_unpack(line: &str, fields: &[String]) -> S
         }
     }
 
-    // 2. Bare positional record subscripts outside strings and comments.
+    // 2. Bare positional record subscripts outside plain strings and comments,
+    //    plus inside Python f-string `{...}` interpolation expressions.
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len() + 16);
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
+    let mut in_fstring = false;
+    let mut f_brace_depth: usize = 0;
+    let mut f_inner_quote: Option<u8> = None;
     let mut esc = false;
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = quote {
-            out.push(b as char);
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == q {
-                quote = None;
+            if !in_fstring {
+                let ch = line[i..].chars().next().unwrap();
+                out.push(ch);
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == q {
+                    quote = None;
+                }
+                i += ch.len_utf8();
+                continue;
             }
-            i += 1;
-            continue;
-        }
-        if b == b'#' {
-            out.push_str(&line[i..]);
-            break;
-        }
-        if b == b'\'' || b == b'"' {
-            quote = Some(b);
-            out.push(b as char);
-            i += 1;
-            continue;
+            if f_brace_depth == 0 {
+                if !esc && b == b'{' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                        out.push_str("{{");
+                        i += 2;
+                        continue;
+                    }
+                    f_brace_depth = 1;
+                    out.push('{');
+                    i += 1;
+                    continue;
+                }
+                if !esc && b == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                    out.push_str("}}");
+                    i += 2;
+                    continue;
+                }
+                let ch = line[i..].chars().next().unwrap();
+                out.push(ch);
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == q {
+                    quote = None;
+                    in_fstring = false;
+                }
+                i += ch.len_utf8();
+                continue;
+            }
+            if let Some(iq) = f_inner_quote {
+                let ch = line[i..].chars().next().unwrap();
+                out.push(ch);
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == iq {
+                    f_inner_quote = None;
+                }
+                i += ch.len_utf8();
+                continue;
+            }
+            if b == b'\'' || b == b'"' {
+                if b == q {
+                    quote = None;
+                    in_fstring = false;
+                    f_brace_depth = 0;
+                } else {
+                    f_inner_quote = Some(b);
+                }
+                out.push(b as char);
+                i += 1;
+                continue;
+            }
+            if b == b'{' {
+                f_brace_depth += 1;
+                out.push('{');
+                i += 1;
+                continue;
+            }
+            if b == b'}' {
+                f_brace_depth -= 1;
+                out.push('}');
+                i += 1;
+                continue;
+            }
+            // Fall through to rewrite `<var>[<idx>]` inside `{...}`.
+        } else {
+            if b == b'#' {
+                out.push_str(&line[i..]);
+                break;
+            }
+            if b == b'\'' || b == b'"' {
+                let mut prefix_start = i;
+                while prefix_start > 0
+                    && i - prefix_start < 2
+                    && bytes[prefix_start - 1].is_ascii_alphabetic()
+                {
+                    prefix_start -= 1;
+                }
+                let prefix_ok = prefix_start == 0
+                    || !(bytes[prefix_start - 1].is_ascii_alphanumeric()
+                        || bytes[prefix_start - 1] == b'_');
+                in_fstring = prefix_start < i
+                    && prefix_ok
+                    && bytes[prefix_start..i]
+                        .iter()
+                        .all(|c| matches!(c, b'f' | b'F' | b'r' | b'R'))
+                    && bytes[prefix_start..i]
+                        .iter()
+                        .any(|c| matches!(c, b'f' | b'F'));
+                quote = Some(b);
+                f_brace_depth = 0;
+                f_inner_quote = None;
+                esc = false;
+                out.push(b as char);
+                i += 1;
+                continue;
+            }
         }
         let prev_ok = i == 0
             || !(bytes[i - 1].is_ascii_alphanumeric()
@@ -2236,137 +2362,173 @@ pub fn detect_repeated_failing_test_hint(
     })
 }
 
-fn find_schema_delta_sibling_edits(
-    req_json: &Value,
-    dialect: UsageDialect,
-    skip_paths: &std::collections::HashSet<String>,
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut esc = false;
+    let mut start = 0usize;
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                parts.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+/// Rewrite exact-arity `return (e0, e1, ..., e_{N-1})` tuple constructors into
+/// `return <ClsName>(e0, e1, ..., e_{N-1})` when `>= 2` elements reference field stems.
+fn rewrite_return_tuple_constructor(line: &str, cls_name: &str, fields: &[String]) -> Option<String> {
+    if fields.len() < 3 {
+        return None;
+    }
+    let trimmed = line.trim_start();
+    let indent = &line[..line.len() - trimmed.len()];
+    let inner = trimmed.strip_prefix("return (")?.strip_suffix(')')?;
+    let elems = split_top_level_commas(inner);
+    if elems.len() != fields.len() {
+        return None;
+    }
+    let mut stem_hits = 0usize;
+    for (el, field) in elems.iter().zip(fields.iter()) {
+        let el_low = el.to_ascii_lowercase();
+        let f_low = field.to_ascii_lowercase();
+        let stem = if let Some(s) = f_low.strip_prefix("unit_") {
+            s
+        } else {
+            &f_low[..f_low.len().min(3)]
+        };
+        if !stem.is_empty() && el_low.contains(stem) {
+            stem_hits += 1;
+        }
+    }
+    if stem_hits < 2 {
+        return None;
+    }
+    Some(format!("{indent}return {cls_name}({inner})"))
+}
+
+fn migrate_py_file_with_schema_deltas(
+    path: &str,
+    file_text: &str,
     deltas: &[SchemaDelta],
-    budget: usize,
-) -> Vec<(String, String, String)> {
-    let mut out = Vec::new();
-    if budget == 0 || deltas.is_empty() {
-        return out;
+    first_user_low: &str,
+    skip_tests: bool,
+) -> Option<(String, String, String)> {
+    if !path.ends_with(".py") {
+        return None;
     }
-    let skip_tests = is_skip_tests_prompt(req_json, dialect);
-    let first_user_low = match dialect {
-        UsageDialect::OpenAiResponses => req_json
-            .get("input")
-            .and_then(Value::as_array)
-            .and_then(|arr| {
-                arr.iter().find_map(|it| {
-                    if it.get("role").and_then(Value::as_str) == Some("user") {
-                        it.get("content").and_then(Value::as_str)
-                    } else {
-                        None
-                    }
-                })
-            })
-            .unwrap_or(""),
-        _ => req_json
-            .get("messages")
-            .and_then(Value::as_array)
-            .and_then(|arr| {
-                arr.iter().find_map(|m| {
-                    if m.get("role").and_then(Value::as_str) == Some("user") {
-                        m.get("content").and_then(Value::as_str)
-                    } else {
-                        None
-                    }
-                })
-            })
-            .unwrap_or(""),
+    let p_norm = path.strip_prefix("./").unwrap_or(path);
+    if skip_tests && is_test_path(p_norm) {
+        return None;
     }
-    .to_ascii_lowercase();
     let prompt_mentions_bare_or_tuple = first_user_low.contains("bare number")
         || first_user_low.contains("bare index")
         || first_user_low.contains("tuple");
-    for (path, file_text) in collect_named_files_in_history(req_json, dialect) {
-        if !path.ends_with(".py") {
+    let mod_stem_self = p_norm
+        .rsplit('/')
+        .next()
+        .unwrap_or(p_norm)
+        .strip_suffix(".py")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let orig_lines: Vec<&str> = file_text.lines().collect();
+    let mut new_lines: Vec<String> = orig_lines.iter().map(|s| (*s).to_string()).collect();
+    let mut file_changed = false;
+    let mut extra_cls_imports: Vec<(String, String)> = Vec::new();
+
+    for delta in deltas {
+        if p_norm == delta.def_path {
             continue;
         }
-        let p_norm = path.strip_prefix("./").unwrap_or(&path);
-        if skip_paths.contains(p_norm) || skip_paths.contains(&path) {
+        let imp_prefix = format!("from {} import ", delta.mod_stem);
+        let has_import = file_text.contains(&imp_prefix);
+        let fields: Vec<String> = delta.const_to_field.iter().map(|(_, f)| f.clone()).collect();
+        let bare_eligible = fields.len() >= 3
+            && (has_import
+                || ((prompt_mentions_bare_or_tuple
+                    || (!mod_stem_self.is_empty() && first_user_low.contains(&mod_stem_self)))
+                    && count_bare_record_subscripts(file_text, fields.len()) >= 3
+                    && (file_text.contains("for r in ")
+                        || file_text.contains("for rec in ")
+                        || file_text.contains("for row in ")
+                        || file_text.contains("(rows")
+                        || file_text.contains("(r)")
+                        || file_text.contains("(r,"))));
+        let ctor_eligible = fields.len() >= 3
+            && (has_import || prompt_mentions_bare_or_tuple);
+        if !has_import && !bare_eligible && !ctor_eligible {
             continue;
         }
-        if skip_tests && is_test_path(p_norm) {
-            continue;
+        let factory_aliased = has_import
+            && orig_lines.iter().any(|l| {
+                delta.factory_to_ctor.as_ref().is_some_and(|(f, _)| {
+                    l.trim_start().starts_with(&imp_prefix) && l.contains(&format!("{f} as "))
+                })
+            });
+
+        let mut needs_ctor_import = false;
+        for nl in &mut new_lines {
+            if nl.trim_start().starts_with("from ") || nl.trim_start().starts_with("import ") {
+                continue;
+            }
+            let before = nl.clone();
+            if has_import {
+                for (c, field) in &delta.const_to_field {
+                    let needle = format!("[{c}]");
+                    if nl.contains(&needle) {
+                        *nl = nl.replace(&needle, &format!(".{field}"));
+                    }
+                }
+                for (old_h, new_h) in &delta.helper_renames {
+                    *nl = replace_ident_calls(nl, old_h, new_h);
+                }
+                if !factory_aliased
+                    && let Some((f, ctor)) = &delta.factory_to_ctor
+                {
+                    let updated = replace_ident_calls(nl, f, ctor);
+                    if updated != *nl {
+                        needs_ctor_import = true;
+                        *nl = updated;
+                    }
+                }
+            }
+            if bare_eligible {
+                *nl = rewrite_record_bare_subscripts_and_unpack(nl, &fields);
+            }
+            if ctor_eligible
+                && let Some(rewritten) = rewrite_return_tuple_constructor(nl, &delta.cls_name, &fields)
+            {
+                *nl = rewritten;
+                needs_ctor_import = true;
+            }
+            if *nl != before {
+                file_changed = true;
+            }
         }
-        let mod_stem_self = p_norm
-            .rsplit('/')
-            .next()
-            .unwrap_or(p_norm)
-            .strip_suffix(".py")
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let orig_lines: Vec<&str> = file_text.lines().collect();
-        let mut new_lines: Vec<String> = orig_lines.iter().map(|s| (*s).to_string()).collect();
-        let mut file_changed = false;
-
-        for delta in deltas {
-            if p_norm == delta.def_path {
-                continue;
-            }
-            let imp_prefix = format!("from {} import ", delta.mod_stem);
-            let has_import = file_text.contains(&imp_prefix);
-            let fields: Vec<String> = delta.const_to_field.iter().map(|(_, f)| f.clone()).collect();
-            let bare_eligible = fields.len() >= 3
-                && (has_import
-                    || ((prompt_mentions_bare_or_tuple
-                        || (!mod_stem_self.is_empty() && first_user_low.contains(&mod_stem_self)))
-                        && count_bare_record_subscripts(&file_text, fields.len()) >= 3
-                        && (file_text.contains("for r in ")
-                            || file_text.contains("for rec in ")
-                            || file_text.contains("for row in ")
-                            || file_text.contains("(rows")
-                            || file_text.contains("(r)")
-                            || file_text.contains("(r,"))));
-            if !has_import && !bare_eligible {
-                continue;
-            }
-            let factory_aliased = has_import
-                && orig_lines.iter().any(|l| {
-                    delta.factory_to_ctor.as_ref().is_some_and(|(f, _)| {
-                        l.trim_start().starts_with(&imp_prefix) && l.contains(&format!("{f} as "))
-                    })
-                });
-
-            let mut needs_ctor_import = false;
-            for nl in &mut new_lines {
-                if nl.trim_start().starts_with("from ") || nl.trim_start().starts_with("import ") {
-                    continue;
-                }
-                let before = nl.clone();
-                if has_import {
-                    for (c, field) in &delta.const_to_field {
-                        let needle = format!("[{c}]");
-                        if nl.contains(&needle) {
-                            *nl = nl.replace(&needle, &format!(".{field}"));
-                        }
-                    }
-                    for (old_h, new_h) in &delta.helper_renames {
-                        *nl = replace_ident_calls(nl, old_h, new_h);
-                    }
-                    if !factory_aliased
-                        && let Some((f, ctor)) = &delta.factory_to_ctor
-                    {
-                        let updated = replace_ident_calls(nl, f, ctor);
-                        if updated != *nl {
-                            needs_ctor_import = true;
-                            *nl = updated;
-                        }
-                    }
-                }
-                if bare_eligible {
-                    *nl = rewrite_record_bare_subscripts_and_unpack(nl, &fields);
-                }
-                if *nl != before {
-                    file_changed = true;
-                }
-            }
-            if !has_import {
-                continue;
-            }
-
+        if has_import {
             for nl in &mut new_lines {
                 let trimmed = nl.trim_start();
                 let indent = &nl[..nl.len() - trimmed.len()];
@@ -2408,11 +2570,9 @@ fn find_schema_delta_sibling_edits(
                         kept.push(formatted);
                     }
                 }
-                if needs_ctor_import
-                    && let Some((_, ctor)) = &delta.factory_to_ctor
-                    && !kept.iter().any(|k| k == ctor)
-                {
-                    kept.push(ctor.clone());
+                if needs_ctor_import && !kept.iter().any(|k| k == &delta.cls_name) {
+                    kept.push(delta.cls_name.clone());
+                    needs_ctor_import = false;
                 }
                 let rebuilt = if kept.is_empty() {
                     String::new()
@@ -2425,42 +2585,150 @@ fn find_schema_delta_sibling_edits(
                 }
             }
         }
-        if !file_changed {
-            continue;
-        }
-        let mut first_chg: Option<usize> = None;
-        let mut last_chg = 0usize;
-        let mut bad_line = false;
-        for (i, (ol, nl)) in orig_lines.iter().zip(new_lines.iter()).enumerate() {
-            if *ol != nl.as_str() {
-                if !balanced_delims(nl) {
-                    bad_line = true;
-                    break;
-                }
-                if first_chg.is_none() {
-                    first_chg = Some(i);
-                }
-                last_chg = i;
+        if needs_ctor_import {
+            let imp_line = format!("from {} import {}", delta.mod_stem, delta.cls_name);
+            if !file_text.contains(&imp_line) {
+                extra_cls_imports.push((delta.mod_stem.clone(), delta.cls_name.clone()));
             }
         }
-        if bad_line {
+    }
+    if !file_changed {
+        return None;
+    }
+    let mut final_orig_lines = orig_lines.clone();
+    let mut final_new_lines = new_lines;
+    for (mod_stem, cls_name) in extra_cls_imports {
+        let imp_line = format!("from {mod_stem} import {cls_name}");
+        let insert_at = final_new_lines
+            .iter()
+            .position(|l| l.starts_with("def ") || l.starts_with("class "))
+            .unwrap_or(0);
+        if insert_at < final_new_lines.len() {
+            final_new_lines[insert_at] = format!("{imp_line}\n\n{}", final_new_lines[insert_at]);
+        } else {
+            final_new_lines.insert(0, imp_line);
+            final_orig_lines.insert(0, "");
+        }
+    }
+    let mut first_chg: Option<usize> = None;
+    let mut last_chg = 0usize;
+    for (i, (ol, nl)) in final_orig_lines.iter().zip(final_new_lines.iter()).enumerate() {
+        if *ol != nl.as_str() {
+            for sub in nl.lines() {
+                if !balanced_delims(sub) {
+                    return None;
+                }
+            }
+            if first_chg.is_none() {
+                first_chg = Some(i);
+            }
+            last_chg = i;
+        }
+    }
+    let fc = first_chg?;
+    let old_hunk = final_orig_lines[fc..=last_chg].join("\n");
+    let new_hunk = final_new_lines[fc..=last_chg].join("\n");
+    if old_hunk.is_empty() || old_hunk == new_hunk || file_text.matches(&old_hunk).count() != 1 {
+        return None;
+    }
+    let patched = file_text.replacen(&old_hunk, &new_hunk, 1);
+    if !verify_patched_syntax(path, &patched) {
+        return None;
+    }
+    Some((path.to_string(), old_hunk, new_hunk))
+}
+
+/// Apply schema deltas (dataclass migration, bare subscripts, tuple unpacking, N-tuple
+/// return constructors, helper renames, import cleanup) across arbitrary local workspace
+/// `.py` files (including unread files). Strictly client-local and syntax-verified.
+pub fn apply_schema_deltas_to_workspace_files(
+    prompt_text: &str,
+    defining_edits: &[(String, String, String)],
+    workspace_files: &[(String, String)],
+    skip_paths: &std::collections::HashSet<String>,
+    budget: usize,
+) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    if budget == 0 || defining_edits.is_empty() {
+        return out;
+    }
+    let dummy_req = json!({ "messages": [{ "role": "user", "content": prompt_text }] });
+    let deltas = extract_schema_deltas(&dummy_req, UsageDialect::OpenAi, defining_edits, &[]);
+    if deltas.is_empty() {
+        return out;
+    }
+    let first_user_low = prompt_text.to_ascii_lowercase();
+    let skip_tests = is_skip_tests_prompt(&dummy_req, UsageDialect::OpenAi);
+    for (path, file_text) in workspace_files {
+        let p_norm = path.strip_prefix("./").unwrap_or(path);
+        if skip_paths.contains(p_norm) || skip_paths.contains(path) {
             continue;
         }
-        let Some(fc) = first_chg else {
-            continue;
-        };
-        let old_hunk = orig_lines[fc..=last_chg].join("\n");
-        let new_hunk = new_lines[fc..=last_chg].join("\n");
-        if old_hunk.is_empty() || old_hunk == new_hunk || file_text.matches(&old_hunk).count() != 1 {
+        if let Some(edit) =
+            migrate_py_file_with_schema_deltas(path, file_text, &deltas, &first_user_low, skip_tests)
+        {
+            out.push(edit);
+            if out.len() >= budget {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn find_schema_delta_sibling_edits(
+    req_json: &Value,
+    dialect: UsageDialect,
+    skip_paths: &std::collections::HashSet<String>,
+    deltas: &[SchemaDelta],
+    budget: usize,
+) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    if budget == 0 || deltas.is_empty() {
+        return out;
+    }
+    let skip_tests = is_skip_tests_prompt(req_json, dialect);
+    let first_user_low = match dialect {
+        UsageDialect::OpenAiResponses => req_json
+            .get("input")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter().find_map(|it| {
+                    if it.get("role").and_then(Value::as_str) == Some("user") {
+                        it.get("content").and_then(Value::as_str)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or(""),
+        _ => req_json
+            .get("messages")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter().find_map(|m| {
+                    if m.get("role").and_then(Value::as_str) == Some("user") {
+                        m.get("content").and_then(Value::as_str)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or(""),
+    }
+    .to_ascii_lowercase();
+    for (path, file_text) in collect_named_files_in_history(req_json, dialect) {
+        let p_norm = path.strip_prefix("./").unwrap_or(&path);
+        if skip_paths.contains(p_norm) || skip_paths.contains(&path) {
             continue;
         }
-        let patched = file_text.replacen(&old_hunk, &new_hunk, 1);
-        if !verify_patched_syntax(&path, &patched) {
-            continue;
-        }
-        out.push((path, old_hunk, new_hunk));
-        if out.len() >= budget {
-            return out;
+        if let Some(edit) =
+            migrate_py_file_with_schema_deltas(&path, &file_text, deltas, &first_user_low, skip_tests)
+        {
+            out.push(edit);
+            if out.len() >= budget {
+                return out;
+            }
         }
     }
     out
@@ -3929,5 +4197,101 @@ mod tests {
         let hint = detect_repeated_failing_test_hint(&req_twice, UsageDialect::OpenAi).unwrap();
         assert!(hint.contains("[hint] Repeated identical failure detected"), "{hint}");
         assert!(hint.contains("tests/test_options.py::test_opt"), "{hint}");
+    }
+
+    #[test]
+    fn schema_delta_rewrites_loader_tuple_constructors_and_migrates_unread_workspace_files() {
+        let old_rec = "SKU, TITLE, QTY, PRICE, CAT = range(5)\nFIELDS = (\"sku\", \"title\", \"qty\", \"price\", \"cat\")\ndef make_record(sku, title, qty, price, cat):\n    return (sku, title, qty, price, cat)\ndef with_qty(r, qty):\n    return r\n";
+        let new_rec = "from dataclasses import dataclass\n@dataclass(frozen=True, order=True)\nclass Record: sku: str; title: str; quantity: int; unit_price: int; category: str\ndef with_quantity(r, qty):\n    return r\n";
+        let loader = "from records import with_qty\n\ndef parse_pipe(text):\n    sku, title, quantity, price, cat = text.strip().split('|')\n    return (sku.strip(), title.strip(), int(quantity), int(price), cat.strip())\n";
+        let queries = "def in_tools(rows):\n    return [r for r in rows if r[4] == 'tools' and r[2] > 0 and r[0] != '']\n";
+        let tests = "def test_t(rows):\n    assert rows[0][0] == 'a'\n";
+
+        let edits = apply_schema_deltas_to_workspace_files(
+            "Migrate records from tuples (some places use bare numbers) to dataclass Record. Do not edit test files.",
+            &[("records.py".to_string(), old_rec.to_string(), new_rec.to_string())],
+            &[
+                ("loader.py".to_string(), loader.to_string()),
+                ("queries.py".to_string(), queries.to_string()),
+                ("test_queries.py".to_string(), tests.to_string()),
+            ],
+            &std::collections::HashSet::new(),
+            16,
+        );
+        assert_eq!(edits.len(), 2, "expected loader.py + queries.py, got {edits:?}");
+        let loader_e = edits.iter().find(|(p, _, _)| p == "loader.py").unwrap();
+        assert!(loader_e.2.contains("Record(sku.strip(), title.strip(), int(quantity), int(price), cat.strip())"), "{loader_e:?}");
+        assert!(loader_e.2.contains("from records import with_quantity, Record"), "{loader_e:?}");
+        let queries_e = edits.iter().find(|(p, _, _)| p == "queries.py").unwrap();
+        assert!(queries_e.2.contains("r.category") && queries_e.2.contains("r.quantity") && queries_e.2.contains("r.sku"), "{queries_e:?}");
+    }
+
+    #[test]
+    fn schema_delta_rewrites_bare_subscripts_inside_python_fstrings() {
+        let fields: Vec<String> = ["sku", "title", "quantity", "unit_price", "category"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            rewrite_record_bare_subscripts_and_unpack(
+                r#"    return [{"sku": r[0], "price": f"{r[3] // 100}.{r[3] % 100:02d}"} for r in rows]"#,
+                &fields
+            ),
+            r#"    return [{"sku": r.sku, "price": f"{r.unit_price // 100}.{r.unit_price % 100:02d}"} for r in rows]"#
+        );
+        assert_eq!(
+            rewrite_record_bare_subscripts_and_unpack(
+                r#"        parts.append(f'"{r[0]}": {r[1]!r}')"#,
+                &fields
+            ),
+            r#"        parts.append(f'"{r.sku}": {r.title!r}')"#
+        );
+        assert_eq!(
+            rewrite_record_bare_subscripts_and_unpack(
+                r#"                raise ValueError(f"only {r[2]} of {sku}")"#,
+                &fields
+            ),
+            r#"                raise ValueError(f"only {r.quantity} of {sku}")"#
+        );
+        assert_eq!(
+            rewrite_record_bare_subscripts_and_unpack(r#"    s = "{r[0]}""#, &fields),
+            r#"    s = "{r[0]}""#
+        );
+        assert_eq!(
+            rewrite_record_bare_subscripts_and_unpack(r#"    s = f"{{r[0]}}""#, &fields),
+            r#"    s = f"{{r[0]}}""#
+        );
+        assert_eq!(
+            rewrite_record_bare_subscripts_and_unpack(r#"    s = f"{r[0]} {'r[1]'}""#, &fields),
+            r#"    s = f"{r.sku} {'r[1]'}""#
+        );
+    }
+
+    #[test]
+    fn schema_delta_matches_abbreviated_helper_renames_like_with_qty_and_with_cat() {
+        let old_rec = "SKU, TITLE, QTY, PRICE, CAT = range(5)\ndef make_record(sku, title, qty, price, cat):\n    return (sku, title, qty, price, cat)\ndef with_qty(r, qty):\n    return r\ndef with_cat(r, cat):\n    return r\n";
+        let new_rec = "from dataclasses import dataclass\n@dataclass(frozen=True, order=True)\nclass Record: sku: str; title: str; quantity: int; unit_price: int; category: str\ndef with_quantity(r, quantity):\n    return r\ndef with_category(r, category):\n    return r\n";
+        let loader = "from records import with_qty\n\ndef clamp_qty(r, lo, hi):\n    return with_qty(r, max(lo, min(hi, r[2])))\n";
+        let merge = "from records import with_qty, with_cat\n\ndef update(r, q, c):\n    return with_cat(with_qty(r, q), c)\n";
+
+        let edits = apply_schema_deltas_to_workspace_files(
+            "Migrate records from tuples (some places use bare numbers) to dataclass Record.",
+            &[("records.py".to_string(), old_rec.to_string(), new_rec.to_string())],
+            &[
+                ("loader.py".to_string(), loader.to_string()),
+                ("merge.py".to_string(), merge.to_string()),
+            ],
+            &std::collections::HashSet::new(),
+            16,
+        );
+        assert_eq!(edits.len(), 2, "expected loader.py + merge.py, got {edits:?}");
+        let loader_e = edits.iter().find(|(p, _, _)| p == "loader.py").unwrap();
+        assert!(loader_e.2.contains("from records import with_quantity"), "{loader_e:?}");
+        assert!(loader_e.2.contains("with_quantity(r, max(lo, min(hi, r.quantity)))"), "{loader_e:?}");
+        assert!(!loader_e.2.contains("with_qty"), "{loader_e:?}");
+        let merge_e = edits.iter().find(|(p, _, _)| p == "merge.py").unwrap();
+        assert!(merge_e.2.contains("from records import with_quantity, with_category"), "{merge_e:?}");
+        assert!(merge_e.2.contains("with_category(with_quantity(r, q), c)"), "{merge_e:?}");
+        assert!(!merge_e.2.contains("with_qty") && !merge_e.2.contains("with_cat("), "{merge_e:?}");
     }
 }

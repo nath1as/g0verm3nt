@@ -257,6 +257,7 @@ def call_llm(
     gw_api_key: str,
     use_shim: bool,
     extra_gw_headers: dict[str, str],
+    workspace_dir: str | None = None,
 ) -> tuple[int, dict[str, str], dict[str, Any], float]:
     body = json.dumps(payload).encode("utf-8")
     t0 = time.perf_counter()
@@ -273,6 +274,8 @@ def call_llm(
     elif use_shim:
         conn = http.client.HTTPConnection("127.0.0.1", shim_port, timeout=180)
         hdrs = {"Content-Type": "application/json", "Connection": "close"}
+        if workspace_dir:
+            hdrs["X-Agd-Workspace"] = workspace_dir
         conn.request("POST", "/v1/chat/completions", body=body, headers=hdrs)
     else:
         conn = http.client.HTTPConnection("127.0.0.1", gateway_port, timeout=180)
@@ -405,7 +408,7 @@ def run_task(
                 payload["stream"] = True
                 payload["stream_options"] = {"include_usage": True}
             st, rh, data, wms = call_llm(
-                arm, model, payload, syn_key, gateway_port, shim_port, gw_api_key, use_shim, extra_gw_headers
+                arm, model, payload, syn_key, gateway_port, shim_port, gw_api_key, use_shim, extra_gw_headers, workspace_dir=str(ws)
             )
             tot_wall += wms
             if st != 200:

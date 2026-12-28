@@ -934,6 +934,131 @@ async fn handle_try_local_repair(
     write_http_resp(stream, 200, "application/json", &[], b).await
 }
 
+/// Volatile in-RAM pre-session snapshot cache of `.py` files per workspace (16 × 64 LRU).
+#[derive(Default)]
+struct WorkspaceBaselineCache {
+    workspaces: BTreeMap<String, BTreeMap<String, String>>,
+    order: VecDeque<String>,
+}
+
+impl WorkspaceBaselineCache {
+    fn ensure_snapshot(&mut self, ws_root: &std::path::Path) -> BTreeMap<String, String> {
+        let key = ws_root.to_string_lossy().to_string();
+        if let Some(existing) = self.workspaces.get(&key) {
+            return existing.clone();
+        }
+        let mut snap = BTreeMap::new();
+        let mut py_paths = Vec::new();
+        collect_local_source_files(ws_root, &mut py_paths, 200);
+        for p in py_paths {
+            if snap.len() >= 64 {
+                break;
+            }
+            if p.extension().and_then(|e| e.to_str()) != Some("py") {
+                continue;
+            }
+            if let Ok(meta) = std::fs::metadata(&p)
+                && meta.len() <= 65_536
+                && let Ok(content) = std::fs::read_to_string(&p)
+            {
+                let rel = p
+                    .strip_prefix(ws_root)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                snap.insert(rel, content);
+            }
+        }
+        self.workspaces.insert(key.clone(), snap.clone());
+        self.order.retain(|k| k != &key);
+        self.order.push_back(key);
+        while self.order.len() > 16 {
+            if let Some(old) = self.order.pop_front() {
+                self.workspaces.remove(&old);
+            }
+        }
+        snap
+    }
+}
+
+async fn handle_select_best_patch(
+    stream: &mut TcpStream,
+    state: &ShimState,
+    body: &[u8],
+) -> std::io::Result<()> {
+    if !state.enable_local_oracle {
+        let b = br#"{"error":"local oracle disabled (pass --enable-local-oracle)"}"#;
+        return write_http_resp(stream, 403, "application/json", &[], b).await;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        let b = br#"{"error":"invalid json"}"#;
+        return write_http_resp(stream, 400, "application/json", &[], b).await;
+    };
+    let (Some(cmd_str), Some(files), Some(candidates)) = (
+        v.get("check_cmd").and_then(Value::as_str),
+        v.get("files").and_then(Value::as_array),
+        v.get("candidates").and_then(Value::as_array),
+    ) else {
+        let b = br#"{"error":"missing check_cmd, files, or candidates"}"#;
+        return write_http_resp(stream, 400, "application/json", &[], b).await;
+    };
+    if !is_allowed_oracle_cmd(cmd_str) {
+        let b = br#"{"error":"check_cmd not allowlisted"}"#;
+        return write_http_resp(stream, 400, "application/json", &[], b).await;
+    }
+    let baseline_fc = v
+        .get("baseline_fail_count")
+        .and_then(Value::as_u64)
+        .map(|n| n as u32);
+    let mut best_idx: Option<usize> = None;
+    let mut best_fc: u32 = u32::MAX;
+    let mut best_passed = false;
+    let mut evaluated = 0usize;
+    for (idx, cand) in candidates.iter().take(4).enumerate() {
+        evaluated += 1;
+        let patched = apply_patch_to_files(files, cand);
+        if let Ok((ok, _ec, fc, _tail, _tmp)) = run_oracle_tempdir(cmd_str, &patched).await {
+            if ok {
+                best_idx = Some(idx);
+                best_fc = 0;
+                best_passed = true;
+                break;
+            }
+            if baseline_fc.is_some_and(|b| fc < b) && fc < best_fc {
+                best_idx = Some(idx);
+                best_fc = fc;
+            }
+        }
+    }
+    if best_passed
+        && let Some(idx) = best_idx
+        && let Some(err_sig) = v.get("error_signature").and_then(Value::as_str)
+        && let Some(shape) = v.get("ast_shape_digest").and_then(Value::as_str)
+    {
+        let mut mem = state.repair_mem.lock().unwrap_or_else(|e| e.into_inner());
+        mem.insert(err_sig, shape, candidates[idx].clone());
+    }
+    let payload = if let Some(idx) = best_idx {
+        json!({
+            "selected": candidates[idx],
+            "selected_index": idx,
+            "passed": best_passed,
+            "improved": true,
+            "fail_count": best_fc,
+            "evaluated": evaluated,
+        })
+    } else {
+        json!({
+            "selected": Value::Null,
+            "passed": false,
+            "improved": false,
+            "evaluated": evaluated,
+        })
+    };
+    let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+    write_http_resp(stream, 200, "application/json", &[], &bytes).await
+}
+
 /// Shared volatile-RAM state for one `agd shim` process.
 pub struct ShimState {
     upstream: UpstreamConfig,
@@ -951,6 +1076,7 @@ pub struct ShimState {
     session_key: Zeroizing<String>,
     rev_dag: Mutex<FileRevisionDag>,
     repair_mem: Mutex<VerifiedRepairMemory>,
+    baseline_cache: Mutex<WorkspaceBaselineCache>,
     metrics: Mutex<ShimMetrics>,
 }
 
@@ -1097,6 +1223,7 @@ impl ShimState {
             session_key: generate_session_key(),
             rev_dag: Mutex::new(FileRevisionDag::new()),
             repair_mem: Mutex::new(VerifiedRepairMemory::default()),
+            baseline_cache: Mutex::new(WorkspaceBaselineCache::default()),
             metrics: Mutex::new(ShimMetrics::default()),
         })
     }
@@ -1919,6 +2046,832 @@ fn save_thread_checkpoint(
     }
 }
 
+fn is_file_listing_output(content: &str) -> bool {
+    let lines: Vec<&str> = content.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.len() < 35 {
+        return false;
+    }
+    let path_like = lines
+        .iter()
+        .filter(|l| {
+            !l.contains(' ')
+                && !l.contains('{')
+                && !l.contains('(')
+                && (l.contains('/') || l.contains('.'))
+        })
+        .count();
+    path_like * 100 >= lines.len() * 80
+}
+
+fn build_inline_symbol_map(ws_root: &std::path::Path, query: &str) -> Option<String> {
+    let mut paths = Vec::new();
+    collect_local_source_files(ws_root, &mut paths, 300);
+    if paths.is_empty() {
+        return None;
+    }
+    let retriever = aessence::tiny_models::TinySpanRetriever::pretrained_default();
+    let mut ranked: Vec<(f32, String)> = Vec::new();
+    for p in paths {
+        let Ok(meta) = std::fs::metadata(&p) else {
+            continue;
+        };
+        if meta.len() > 256_000 {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let rel = p
+            .strip_prefix(ws_root)
+            .unwrap_or(&p)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let model =
+            aessence::code_scope_polyglot::extract_polyglot_model(&[(rel.as_str(), content.as_str())]);
+        let lines: Vec<&str> = content.lines().collect();
+        for f in model.functions {
+            let s_idx = f.start_line.saturating_sub(1).min(lines.len());
+            let e_idx = f.end_line.min(lines.len()).min(s_idx + 12);
+            let preview = if s_idx < e_idx {
+                lines[s_idx..e_idx].join("\n")
+            } else {
+                String::new()
+            };
+            let sc = retriever.score(query, &format!("{rel} {}", f.symbol), &preview);
+            if sc >= 0.45 {
+                ranked.push((
+                    sc,
+                    format!("{rel}:{}-{} {}", f.start_line, f.end_line, f.symbol),
+                ));
+            }
+        }
+    }
+    if ranked.is_empty() {
+        return None;
+    }
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut out = String::from("[symbol-map]\n");
+    for (_, entry) in ranked.into_iter().take(12) {
+        if out.len() + entry.len() + 1 > 1_200 {
+            break;
+        }
+        out.push_str(&entry);
+        out.push('\n');
+    }
+    Some(out.trim_end().to_string())
+}
+
+fn is_test_rel_path(rel: &str) -> bool {
+    let low = rel.to_ascii_lowercase();
+    low.starts_with("tests/")
+        || low.contains("/tests/")
+        || low.starts_with("test_")
+        || low.contains("/test_")
+        || low.contains("_test.")
+}
+
+fn extract_fault_refs(diag: &str, ws_root: &std::path::Path) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    let mut seen: std::collections::BTreeSet<(String, usize)> = std::collections::BTreeSet::new();
+    let ws_str = ws_root.to_string_lossy().replace('\\', "/");
+    let mut push_ref = |raw_path: &str, line_no: usize| {
+        if line_no == 0 {
+            return;
+        }
+        let norm = raw_path.trim().replace('\\', "/");
+        let rel = norm
+            .strip_prefix(&ws_str)
+            .map(|s| s.trim_start_matches('/'))
+            .unwrap_or(norm.as_str())
+            .trim_start_matches("./");
+        if rel.is_empty() || rel.starts_with('/') || rel.contains("..") {
+            return;
+        }
+        let full = ws_root.join(rel);
+        if full.is_file() && seen.insert((rel.to_string(), line_no)) {
+            out.push((rel.to_string(), line_no));
+        }
+    };
+
+    for line in diag.lines() {
+        let t = line.trim();
+        // Python traceback: File "src/foo.py", line 42, in bar
+        if let Some(rest) = t.strip_prefix("File \"")
+            && let Some((p, after)) = rest.split_once("\", line ")
+        {
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(ln) = digits.parse::<usize>() {
+                push_ref(p, ln);
+            }
+            continue;
+        }
+        // Generic <path>:<line> tokens (pytest/rustc/etc.)
+        for tok in t.split_whitespace() {
+            let cleaned = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']'));
+            if let Some((p, rest)) = cleaned.split_once(':') {
+                if matches!(
+                    p.rsplit('.').next(),
+                    Some("py" | "rs" | "ts" | "tsx" | "js" | "jsx" | "go")
+                ) {
+                    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if let Ok(ln) = digits.parse::<usize>() {
+                        push_ref(p, ln);
+                    }
+                }
+            }
+        }
+    }
+    // Prefer non-test source files first.
+    out.sort_by_key(|(p, _)| u8::from(is_test_rel_path(p)));
+    out.truncate(2);
+    out
+}
+
+fn extract_pytest_node(diag: &str, ws_root: &std::path::Path) -> Option<(String, String)> {
+    for line in diag.lines() {
+        let t = line.trim();
+        let Some(rest) = t.strip_prefix("FAILED ") else {
+            continue;
+        };
+        let node = rest.split_whitespace().next().unwrap_or("");
+        let Some((file, func)) = node.split_once("::") else {
+            continue;
+        };
+        let test_name = func.split('[').next().unwrap_or(func).split("::").last().unwrap_or("");
+        let rel = file.trim_start_matches("./");
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.contains("..")
+            || !rel.ends_with(".py")
+            || test_name.is_empty()
+            || !test_name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            continue;
+        }
+        if ws_root.join(rel).is_file() {
+            return Some((rel.to_string(), test_name.to_string()));
+        }
+    }
+    None
+}
+
+async fn run_pytest_locals_probe(ws_root: &std::path::Path, diag: &str) -> Option<String> {
+    let (rel, test_name) = extract_pytest_node(diag, ws_root)?;
+    let mut cmd = tokio::process::Command::new("pytest");
+    cmd.args(["-q", "-o", "addopts=", "-W", "ignore", "--tb=short", "--showlocals", "-k", &test_name, &rel])
+        .env("PYTHONPATH", "src:.")
+        .current_dir(ws_root);
+    let out = tokio::time::timeout(Duration::from_secs(2), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if out.status.success() {
+        return None;
+    }
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut keep = Vec::new();
+    let mut budget = 900usize;
+    for line in combined.lines() {
+        let t = line.trim();
+        let interesting = t.starts_with("E ")
+            || t.starts_with("AssertionError")
+            || t.starts_with("TypeError")
+            || t.starts_with("ValueError")
+            || t.contains(" = ")
+            || t.contains(".py:")
+            || t.starts_with("FAILED ");
+        if interesting && !t.is_empty() {
+            if t.len() + 1 > budget {
+                break;
+            }
+            budget -= t.len() + 1;
+            keep.push(t.to_string());
+        }
+    }
+    if keep.is_empty() {
+        return None;
+    }
+    Some(format!("[local-probe]\n{}", keep.join("\n")))
+}
+
+fn build_inline_fault_slices(ws_root: &std::path::Path, diag: &str) -> Option<String> {
+    if !(diag.contains("FAILED ")
+        || diag.contains("Traceback")
+        || diag.contains("AssertionError:")
+        || diag.contains("TypeError:")
+        || diag.contains("panicked at"))
+    {
+        return None;
+    }
+    let refs = extract_fault_refs(diag, ws_root);
+    if refs.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for (rel, line_no) in refs {
+        let Ok(src) = std::fs::read_to_string(ws_root.join(&rel)) else {
+            continue;
+        };
+        let lines: Vec<&str> = src.lines().collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let s = line_no.saturating_sub(21);
+        let e = (line_no + 20).min(lines.len());
+        if s >= e {
+            continue;
+        }
+        let mut block = format!("[fault-slice: {rel}:L{}-L{e}]\n", s + 1);
+        for (idx, l) in lines[s..e].iter().enumerate() {
+            block.push_str(&format!("{}|{l}\n", s + idx + 1));
+        }
+        // 1-hop callee preview from enclosing function when budget allows.
+        let model = aessence::code_scope_polyglot::extract_polyglot_model(&[(rel.as_str(), src.as_str())]);
+        if let Some(enclosing) = model
+            .functions
+            .iter()
+            .find(|f| f.start_line <= line_no && line_no <= f.end_line)
+        {
+            let mut added_callees = 0usize;
+            for edge in model.calls.iter().filter(|c| c.caller == enclosing.symbol) {
+                if added_callees >= 2 {
+                    break;
+                }
+                if let Some(callee) = model.functions.iter().find(|f| f.symbol == edge.callee) {
+                    let cs = callee.start_line.saturating_sub(1).min(lines.len());
+                    let ce = callee.end_line.min(lines.len()).min(cs + 10);
+                    if cs < ce && block.len() < 1_750 {
+                        block.push_str(&format!("# callee {} (L{}-L{}):\n", callee.symbol, callee.start_line, callee.end_line));
+                        for (ci, cl) in lines[cs..ce].iter().enumerate() {
+                            block.push_str(&format!("{}|{cl}\n", cs + ci + 1));
+                        }
+                        added_callees += 1;
+                    }
+                }
+            }
+        }
+        if out.len() + block.len() > 2_000 {
+            let avail = 2_000usize.saturating_sub(out.len());
+            if avail > 64 {
+                out.push_str(&block[..block.floor_char_boundary(avail)]);
+            }
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(block.trim_end());
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Strictly forward-only local workspace enrichment on `/v1/chat/completions` messages:
+/// appends a compact `[symbol-map]` to large `list_files` outputs and numbered `[fault-slice]`
+/// windows to failing test outputs. Each message depends solely on `0..=i` (KV-prefix-safe).
+pub fn enrich_workspace_tool_messages(req_json: &mut Value, ws_root: &std::path::Path) -> usize {
+    let Some(msgs) = req_json.get_mut("messages").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let first_user = msgs
+        .iter()
+        .find_map(|m| {
+            if m.get("role").and_then(Value::as_str) == Some("user") {
+                m.get("content").and_then(Value::as_str).map(str::to_string)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+    let mut enriched = 0usize;
+    let mut sym_map_added = false;
+    for msg in msgs.iter_mut() {
+        if msg.get("role").and_then(Value::as_str) != Some("tool") {
+            continue;
+        }
+        let Some(content) = msg.get("content").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        if !sym_map_added && !content.contains("[symbol-map]") && is_file_listing_output(&content) {
+            if let Some(sm) = build_inline_symbol_map(ws_root, &first_user) {
+                msg["content"] = Value::String(format!("{content}\n{sm}"));
+                sym_map_added = true;
+                enriched += 1;
+            }
+            continue;
+        }
+        if content.contains("[symbol-map]") {
+            sym_map_added = true;
+            continue;
+        }
+        if !content.contains("[fault-slice:")
+            && let Some(fs) = build_inline_fault_slices(ws_root, &content)
+        {
+            msg["content"] = Value::String(format!("{content}\n{fs}"));
+            enriched += 1;
+        }
+    }
+    enriched
+}
+
+fn is_broad_refactor_prompt(prompt: &str) -> bool {
+    let low = prompt.to_ascii_lowercase();
+    low.contains("refactor")
+        || low.contains("migrate every")
+        || low.contains("across all")
+        || low.contains("dataclass")
+}
+
+fn try_inline_local_repair_short_circuit(
+    req_json: &Value,
+    ws_root: &std::path::Path,
+    state: &ShimState,
+) -> Option<Value> {
+    if !state.enable_local_oracle {
+        return None;
+    }
+    let msgs = req_json.get("messages").and_then(Value::as_array)?;
+    let last = msgs.last()?;
+    if last.get("role").and_then(Value::as_str) != Some("tool") {
+        return None;
+    }
+    let last_txt = last.get("content").and_then(Value::as_str)?;
+    if !(last_txt.contains("FAILED") || last_txt.contains("panicked at") || last_txt.contains("error[E")) {
+        return None;
+    }
+    let prompt = msgs
+        .iter()
+        .find_map(|m| {
+            if m.get("role").and_then(Value::as_str) == Some("user") {
+                m.get("content").and_then(Value::as_str)
+            } else {
+                None
+            }
+        })
+        .unwrap_or("");
+    if is_broad_refactor_prompt(prompt) || !ws_root.join("Cargo.toml").is_file() {
+        return None;
+    }
+    // Copy Rust workspace to volatile tempdir (never mutate user workspace in place).
+    let tmp_path = std::env::temp_dir().join(format!(
+        "agd_inline_sym_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&tmp_path).ok()?;
+    let tmp = OracleTmpGuard(tmp_path);
+    let mut files = Vec::new();
+    collect_local_source_files(ws_root, &mut files, 128);
+    if let Ok(cargo_toml) = std::fs::read_to_string(ws_root.join("Cargo.toml")) {
+        let _ = std::fs::write(tmp.0.join("Cargo.toml"), cargo_toml);
+    }
+    for p in files {
+        if let Ok(rel) = p.strip_prefix(ws_root)
+            && p.extension().and_then(|e| e.to_str()) == Some("rs")
+            && let Ok(c) = std::fs::read_to_string(&p)
+        {
+            let dst = tmp.0.join(rel);
+            if let Some(par) = dst.parent() {
+                let _ = std::fs::create_dir_all(par);
+            }
+            let _ = std::fs::write(dst, c);
+        }
+    }
+    let rec = agd_runtime::symbolic_repair::try_symbolic_rust_repair(&tmp.0, prompt)?;
+    let mut tool_calls = Vec::new();
+    for (idx, rel) in rec.files_patched.iter().enumerate() {
+        let content = std::fs::read_to_string(tmp.0.join(rel)).ok()?;
+        let args = serde_json::to_string(&json!({ "path": rel, "content": content })).ok()?;
+        tool_calls.push(json!({
+            "id": format!("call_local_sym_{idx}"),
+            "type": "function",
+            "function": { "name": "write_file", "arguments": args }
+        }));
+    }
+    if tool_calls.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "id": "chatcmpl-local-0",
+        "object": "chat.completion",
+        "model": "local-verified",
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": "", "tool_calls": tool_calls },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 }
+    }))
+}
+
+fn collect_unread_py_schema_propagations(
+    req_json: &Value,
+    tool_calls: &[Value],
+    ws_root: &std::path::Path,
+    baseline_map: &BTreeMap<String, String>,
+) -> Vec<Value> {
+    // Accumulate ALL edits/writes targeting each .py file in this turn (fixes split-edit blindness).
+    let mut post_by_file: BTreeMap<String, String> = BTreeMap::new();
+    let mut skip_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut edit_tool_name = String::from("edit_file");
+    for tc in tool_calls {
+        let tname = tc
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let raw_args = tc
+            .pointer("/function/arguments")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Ok(parsed) = serde_json::from_str::<Value>(raw_args) else {
+            continue;
+        };
+        let Some(p) = ["path", "file_path", "filename"]
+            .into_iter()
+            .find_map(|k| parsed.get(k).and_then(Value::as_str))
+        else {
+            continue;
+        };
+        let p_norm = p.strip_prefix("./").unwrap_or(p).to_string();
+        skip_paths.insert(p_norm.clone());
+        if matches!(tname, "edit_file" | "replace" | "str_replace" | "patch") {
+            edit_tool_name = tname.to_string();
+        }
+        if !p_norm.ends_with(".py") {
+            continue;
+        }
+        if let (Some(old_s), Some(new_s)) = (
+            parsed.get("old_string").and_then(Value::as_str),
+            parsed.get("new_string").and_then(Value::as_str),
+        ) {
+            let base_cur = post_by_file
+                .get(&p_norm)
+                .cloned()
+                .or_else(|| std::fs::read_to_string(ws_root.join(&p_norm)).ok())
+                .unwrap_or_default();
+            if base_cur.contains(old_s) {
+                post_by_file.insert(p_norm, base_cur.replacen(old_s, new_s, 1));
+            } else {
+                // Fallback: record direct hunk when file isn't on disk yet.
+                post_by_file.entry(p_norm).or_insert_with(|| new_s.to_string());
+            }
+        } else if let Some(new_content) = parsed.get("content").and_then(Value::as_str) {
+            post_by_file.insert(p_norm, new_content.to_string());
+        }
+    }
+    let mut defining_edits: Vec<(String, String, String)> = Vec::new();
+    for (p_norm, post_text) in post_by_file {
+        let old_base = baseline_map
+            .get(&p_norm)
+            .cloned()
+            .or_else(|| std::fs::read_to_string(ws_root.join(&p_norm)).ok())
+            .unwrap_or_default();
+        if old_base != post_text {
+            defining_edits.push((p_norm, old_base, post_text));
+        }
+    }
+    if defining_edits.is_empty() {
+        return Vec::new();
+    }
+    let prompt_text = req_json
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find_map(|m| {
+                if m.get("role").and_then(Value::as_str) == Some("user") {
+                    m.get("content").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or("");
+    let mut py_paths = Vec::new();
+    collect_local_source_files(ws_root, &mut py_paths, 200);
+    let mut ws_files: Vec<(String, String)> = Vec::new();
+    for p in py_paths {
+        if p.extension().and_then(|e| e.to_str()) != Some("py") {
+            continue;
+        }
+        let rel = p
+            .strip_prefix(ws_root)
+            .unwrap_or(&p)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if skip_paths.contains(&rel) {
+            continue;
+        }
+        if let Ok(content) = std::fs::read_to_string(&p) {
+            ws_files.push((rel, content));
+        }
+    }
+    let propagated = agd_gateway::api_limits_v2::apply_schema_deltas_to_workspace_files(
+        prompt_text,
+        &defining_edits,
+        &ws_files,
+        &skip_paths,
+        16,
+    );
+    let mut extra = Vec::new();
+    let base_idx = tool_calls.len();
+    for (i, (path, old_s, new_s)) in propagated.into_iter().enumerate() {
+        if let Some((_, disk_text)) = ws_files.iter().find(|(rp, _)| rp == &path) {
+            let patched = disk_text.replacen(&old_s, &new_s, 1);
+            if !aessence::code_epistemology::verify_completion_syntax(&format!("```py\n{patched}\n```")).ok {
+                continue;
+            }
+        }
+        let args = json!({
+            "path": path,
+            "old_string": old_s,
+            "new_string": new_s
+        })
+        .to_string();
+        extra.push(json!({
+            "index": base_idx + i,
+            "id": format!("call_ws_prop_{i}"),
+            "type": "function",
+            "function": { "name": edit_tool_name, "arguments": args }
+        }));
+    }
+    extra
+}
+
+fn trim_eager_refactor_boot_sse(req_json: &Value, rh: &BTreeMap<String, String>, raw_text: &str) -> Option<String> {
+    if rh.get("x-agd-zero-token-hit").map(String::as_str) != Some("true") {
+        return None;
+    }
+    let prompt = req_json
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find_map(|m| {
+                if m.get("role").and_then(Value::as_str) == Some("user") {
+                    m.get("content").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or("");
+    if !is_broad_refactor_prompt(prompt) {
+        return None;
+    }
+    let mut boot_ids: Vec<String> = Vec::new();
+    for line in raw_text.lines() {
+        let Some(ds) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let ds = ds.trim();
+        if ds.is_empty() || ds == "[DONE]" {
+            continue;
+        }
+        if let Ok(ev) = serde_json::from_str::<Value>(ds)
+            && let Some(tcs) = ev.pointer("/choices/0/delta/tool_calls").and_then(Value::as_array)
+        {
+            for tc in tcs {
+                if let Some(id) = tc.get("id").and_then(Value::as_str)
+                    && id.starts_with("call_boot_")
+                    && tc.pointer("/function/name").and_then(Value::as_str) == Some("read_file")
+                    && !boot_ids.iter().any(|x| x == id)
+                {
+                    boot_ids.push(id.to_string());
+                }
+            }
+        }
+    }
+    if boot_ids.len() < 5 {
+        return None;
+    }
+    let keep: std::collections::HashSet<&str> = boot_ids.iter().take(2).map(String::as_str).collect();
+    let mut kept_tcs: Vec<Value> = Vec::new();
+    for line in raw_text.lines() {
+        let Some(ds) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let ds = ds.trim();
+        if ds.is_empty() || ds == "[DONE]" {
+            continue;
+        }
+        if let Ok(ev) = serde_json::from_str::<Value>(ds)
+            && let Some(tcs) = ev.pointer("/choices/0/delta/tool_calls").and_then(Value::as_array)
+        {
+            for tc in tcs {
+                let id = tc.get("id").and_then(Value::as_str).unwrap_or("");
+                if keep.contains(id) {
+                    let mut c = tc.clone();
+                    c["index"] = Value::from(kept_tcs.len());
+                    kept_tcs.push(c);
+                }
+            }
+        }
+    }
+    if kept_tcs.is_empty() {
+        return None;
+    }
+    let c1 = json!({
+        "id": "chatcmpl-boot-trim",
+        "object": "chat.completion.chunk",
+        "choices": [{ "index": 0, "delta": { "role": "assistant", "tool_calls": kept_tcs }, "finish_reason": Value::Null }]
+    });
+    let c2 = json!({
+        "id": "chatcmpl-boot-trim",
+        "object": "chat.completion.chunk",
+        "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }]
+    });
+    Some(format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n"))
+}
+
+async fn stream_upstream_with_workspace_propagation(
+    client: &mut TcpStream,
+    state: &ShimState,
+    req_json: &Value,
+    ws_root: &std::path::Path,
+    path: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> std::io::Result<(u16, BTreeMap<String, String>)> {
+    let head_str = build_upstream_head(&state.upstream, "POST", path, headers, body.len());
+    let mut raw_chunks: Vec<u8> = Vec::new();
+    let (code, rh) = if state.upstream.is_https {
+        let up = state.upstream.clone();
+        let tls_cfg = Arc::clone(&state.tls_config);
+        let head_b = head_str.into_bytes();
+        let body_b = body.to_vec();
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
+        let (meta_tx, meta_rx) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let mut tls = match open_tls_conn(&up, tls_cfg) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = meta_tx.send(Err(e));
+                    return;
+                }
+            };
+            if let Err(e) = tls.write_all(&head_b).and_then(|_| {
+                if body_b.is_empty() {
+                    Ok(())
+                } else {
+                    tls.write_all(&body_b)
+                }
+            }).and_then(|_| tls.flush()) {
+                let _ = meta_tx.send(Err(e));
+                return;
+            }
+            let mut buf = Vec::with_capacity(2048);
+            let mut tmp = [0u8; 4096];
+            let split = loop {
+                if let Some(pos) = find_header_end(&buf) {
+                    break pos;
+                }
+                match tls.read(&mut tmp) {
+                    Ok(0) => {
+                        let _ = meta_tx.send(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "TLS stream closed before headers",
+                        )));
+                        return;
+                    }
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    Err(e) => {
+                        let _ = meta_tx.send(Err(e));
+                        return;
+                    }
+                }
+            };
+            let (code, rh) = parse_status_and_headers(&buf[..split]);
+            let initial = buf[split + 4..].to_vec();
+            if meta_tx.send(Ok((code, rh, initial))).is_err() {
+                return;
+            }
+            loop {
+                match tls.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.blocking_send(tmp[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let (code, rh, initial) = meta_rx
+            .await
+            .map_err(|_| std::io::Error::other("TLS stream task dropped"))??;
+        raw_chunks.extend_from_slice(&initial);
+        while let Some(c) = rx.recv().await {
+            raw_chunks.extend_from_slice(&c);
+        }
+        (code, rh)
+    } else {
+        let mut up = TcpStream::connect(state.upstream.connect_addr()).await?;
+        up.write_all(head_str.as_bytes()).await?;
+        if !body.is_empty() {
+            up.write_all(body).await?;
+        }
+        up.flush().await?;
+        let (code, rh, rb) = read_http_resp_async(&mut up).await?;
+        raw_chunks = rb;
+        (code, rh)
+    };
+
+    let ct = rh
+        .get("content-type")
+        .cloned()
+        .unwrap_or_else(|| "text/event-stream".to_string());
+    let mut out_body = raw_chunks;
+    if (200..300).contains(&code) && ct.to_ascii_lowercase().contains("text/event-stream") {
+        let raw_text = String::from_utf8_lossy(&out_body);
+        if let Some(trimmed) = trim_eager_refactor_boot_sse(req_json, &rh, &raw_text) {
+            out_body = trimmed.into_bytes();
+        } else {
+            let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+            for line in raw_text.lines() {
+                let ls = line.trim();
+                let Some(ds) = ls.strip_prefix("data:") else {
+                    continue;
+                };
+                let ds = ds.trim();
+                if ds.is_empty() || ds == "[DONE]" {
+                    continue;
+                }
+                if let Ok(ev) = serde_json::from_str::<Value>(ds)
+                    && let Some(tcs) = ev.pointer("/choices/0/delta/tool_calls").and_then(Value::as_array)
+                {
+                    for tc in tcs {
+                        let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let ent = tc_acc.entry(idx).or_default();
+                        if let Some(id) = tc.get("id").and_then(Value::as_str)
+                            && !id.is_empty()
+                        {
+                            ent.0 = id.to_string();
+                        }
+                        if let Some(name) = tc.pointer("/function/name").and_then(Value::as_str) {
+                            ent.1.push_str(name);
+                        }
+                        if let Some(args) = tc.pointer("/function/arguments").and_then(Value::as_str) {
+                            ent.2.push_str(args);
+                        }
+                    }
+                }
+            }
+            let assembled: Vec<Value> = tc_acc
+                .into_iter()
+                .map(|(idx, (id, name, args))| {
+                    json!({
+                        "index": idx,
+                        "id": id,
+                        "type": "function",
+                        "function": { "name": name, "arguments": args }
+                    })
+                })
+                .collect();
+            let baseline_map = {
+                let mut bc = state.baseline_cache.lock().unwrap_or_else(|e| e.into_inner());
+                bc.ensure_snapshot(ws_root)
+            };
+            let extra = collect_unread_py_schema_propagations(req_json, &assembled, ws_root, &baseline_map);
+            if !extra.is_empty() {
+                let mut inject = String::new();
+                for etc in extra {
+                    let chunk = json!({
+                        "id": "chatcmpl-ws-prop",
+                        "object": "chat.completion.chunk",
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "tool_calls": [etc] },
+                            "finish_reason": Value::Null
+                        }]
+                    });
+                    inject.push_str(&format!("data: {chunk}\n\n"));
+                }
+                let injected_text = if let Some(pos) = raw_text.rfind("data: [DONE]") {
+                    format!("{}{inject}{}", &raw_text[..pos], &raw_text[pos..])
+                } else {
+                    format!("{raw_text}{inject}")
+                };
+                out_body = injected_text.into_bytes();
+            }
+        }
+    }
+
+    let mut out_h = Vec::new();
+    for k in ["x-agd-route", "x-agd-model", "x-agd-zero-token-hit", "x-agd-delta-digest", "x-agd-zk-cache-hit"] {
+        if let Some(v) = rh.get(k) {
+            out_h.push((k.to_string(), v.clone()));
+        }
+    }
+    write_http_resp(client, code, &ct, &out_h, &out_body).await?;
+    Ok((code, rh))
+}
+
 async fn handle_client_conn(mut stream: TcpStream, state: Arc<ShimState>) -> std::io::Result<()> {
     let Some(req) = read_http_req(&mut stream).await? else {
         return Ok(());
@@ -1937,6 +2890,9 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ShimState>) -> std
     }
     if req.method == "POST" && req.path == "/shim/try-local-repair" {
         return handle_try_local_repair(&mut stream, &state, &req.body).await;
+    }
+    if req.method == "POST" && req.path == "/shim/select-best-patch" {
+        return handle_select_best_patch(&mut stream, &state, &req.body).await;
     }
 
     let is_proxy_post = req.method == "POST"
@@ -1962,24 +2918,93 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ShimState>) -> std
         return write_http_resp(&mut stream, code, &ct, &[], &body).await;
     }
 
+    let active_workspace = req
+        .headers
+        .get("x-agd-workspace")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| state.workspace.clone());
+
     let raw_len = req.body.len() as u64;
     let mut parsed_opt = serde_json::from_slice::<Value>(&req.body).ok();
     let mut outbound_body = req.body.clone();
-    if !state.disable_delta
-        && req.path == "/v1/chat/completions"
-        && let Some(ref mut v) = parsed_opt
-    {
-        let mut dag = state.rev_dag.lock().unwrap_or_else(|e| e.into_inner());
-        if compress_reread_tool_messages(v, &mut dag) > 0
-            && let Ok(encoded) = serde_json::to_vec(v)
-        {
-            outbound_body = encoded;
-        }
-    }
     let is_stream = parsed_opt
         .as_ref()
         .and_then(|v| v.get("stream").and_then(Value::as_bool))
         .unwrap_or(false);
+    if req.path == "/v1/chat/completions"
+        && let Some(ref mut v) = parsed_opt
+    {
+        let mut mutated = false;
+        if let Some(ref ws_root) = active_workspace {
+            {
+                let mut bc = state.baseline_cache.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = bc.ensure_snapshot(ws_root);
+            }
+            if enrich_workspace_tool_messages(v, ws_root) > 0 {
+                mutated = true;
+            }
+            if state.enable_local_oracle
+                && let Some(msgs) = v.get_mut("messages").and_then(Value::as_array_mut)
+            {
+                for msg in msgs.iter_mut() {
+                    if msg.get("role").and_then(Value::as_str) != Some("tool") {
+                        continue;
+                    }
+                    let Some(txt) = msg.get("content").and_then(Value::as_str).map(str::to_string) else {
+                        continue;
+                    };
+                    if txt.contains("FAILED ")
+                        && !txt.contains("[local-probe]")
+                        && let Some(probe) = run_pytest_locals_probe(ws_root, &txt).await
+                    {
+                        msg["content"] = Value::String(format!("{txt}\n{probe}"));
+                        mutated = true;
+                    }
+                }
+            }
+        }
+        if !state.disable_delta {
+            let mut dag = state.rev_dag.lock().unwrap_or_else(|e| e.into_inner());
+            if compress_reread_tool_messages(v, &mut dag) > 0 {
+                mutated = true;
+            }
+        }
+        if mutated
+            && let Ok(encoded) = serde_json::to_vec(v)
+        {
+            outbound_body = encoded;
+        }
+        if let Some(ref ws_root) = active_workspace
+            && let Some(local_resp) = try_inline_local_repair_short_circuit(v, ws_root, &state)
+        {
+            let hdrs = vec![
+                ("x-agd-zero-token-hit".to_string(), "true".to_string()),
+                ("x-agd-model".to_string(), "local-verified".to_string()),
+            ];
+            if is_stream {
+                let tc = local_resp
+                    .pointer("/choices/0/message/tool_calls")
+                    .cloned()
+                    .unwrap_or(json!([]));
+                let c1 = json!({
+                    "id": "chatcmpl-local-0",
+                    "object": "chat.completion.chunk",
+                    "choices": [{ "index": 0, "delta": { "role": "assistant", "tool_calls": tc }, "finish_reason": Value::Null }]
+                });
+                let c2 = json!({
+                    "id": "chatcmpl-local-0",
+                    "object": "chat.completion.chunk",
+                    "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
+                    "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 }
+                });
+                let sse = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+                return write_http_resp(&mut stream, 200, "text/event-stream", &hdrs, sse.as_bytes()).await;
+            }
+            let bytes = serde_json::to_vec(&local_resp).unwrap_or_else(|_| b"{}".to_vec());
+            return write_http_resp(&mut stream, 200, "application/json", &hdrs, &bytes).await;
+        }
+    }
 
     let mut base_hdrs = vec![("Content-Type".to_string(), "application/json".to_string())];
     if let Some(auth) = build_auth_header(&req, &state) {
@@ -1994,17 +3019,33 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ShimState>) -> std
         .is_none_or(|m| m.is_empty() || matches!(m, "auto" | "g0verm3nt/auto"));
     base_hdrs.extend(optimization_headers(&state, is_auto_model));
 
-    // Real-time streaming SSE pass-through (never buffers the entire stream).
+    // Real-time streaming SSE pass-through (with inline unread-file propagation when workspace is active).
     if is_stream {
-        let (code, rh) = stream_upstream_to_client(
-            &mut stream,
-            &state,
-            "POST",
-            &req.path,
-            &base_hdrs,
-            &outbound_body,
-        )
-        .await?;
+        let (code, rh) = if req.path == "/v1/chat/completions"
+            && let Some(ref ws_root) = active_workspace
+            && let Some(ref req_v) = parsed_opt
+        {
+            stream_upstream_with_workspace_propagation(
+                &mut stream,
+                &state,
+                req_v,
+                ws_root,
+                &req.path,
+                &base_hdrs,
+                &outbound_body,
+            )
+            .await?
+        } else {
+            stream_upstream_to_client(
+                &mut stream,
+                &state,
+                "POST",
+                &req.path,
+                &base_hdrs,
+                &outbound_body,
+            )
+            .await?
+        };
         if (200..300).contains(&code) {
             let mut m = state.metrics.lock().unwrap_or_else(|e| e.into_inner());
             m.requests = m.requests.saturating_add(1);
@@ -2779,5 +3820,243 @@ mod tests {
         assert!(d.contains("+def fn_139(): return 9999"), "{d}");
         assert!(!d.contains("def fn_70(): return 70"), "{d}");
         assert!(d.len() * 100 < v2.len() * 35, "delta too big: {} vs {}", d.len(), v2.len());
+    }
+
+    #[test]
+    fn inline_symbol_map_and_fault_slice_enrich_messages_and_stay_kv_prefix_invariant() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut src = String::new();
+        for i in 0..30 {
+            src.push_str(&format!("def line_helper_{i}(x):\n    return x + {i}\n"));
+        }
+        src.push_str("def parse_optional_value(token, flag):\n    return token if flag else None\n");
+        std::fs::write(dir.path().join("core.py"), &src).unwrap();
+
+        let mut listing = String::new();
+        for i in 0..40 {
+            listing.push_str(&format!("src/mod_{i}.py\n"));
+        }
+        let mut req1 = json!({
+            "messages": [
+                { "role": "user", "content": "Accept a non-string token for optional value flag" },
+                { "role": "tool", "tool_call_id": "l1", "content": listing },
+                { "role": "tool", "tool_call_id": "t1", "content": "Traceback (most recent call last):\n  File \"core.py\", line 61, in parse_optional_value\nAssertionError: bad value" }
+            ]
+        });
+        let mut req2 = req1.clone();
+        req2["messages"].as_array_mut().unwrap().push(json!({ "role": "assistant", "content": "checking" }));
+
+        assert_eq!(enrich_workspace_tool_messages(&mut req1, dir.path()), 2);
+        assert_eq!(enrich_workspace_tool_messages(&mut req2, dir.path()), 2);
+        assert_eq!(&req2["messages"].as_array().unwrap()[..3], &req1["messages"].as_array().unwrap()[..3]);
+        assert!(req1["messages"][1]["content"].as_str().unwrap().contains("[symbol-map]"));
+        assert!(req1["messages"][1]["content"].as_str().unwrap().contains("parse_optional_value"));
+        assert!(req1["messages"][2]["content"].as_str().unwrap().contains("[fault-slice: core.py:"));
+        assert!(req1["messages"][2]["content"].as_str().unwrap().contains("61|def parse_optional_value"));
+    }
+
+    #[tokio::test]
+    async fn inline_unread_workspace_schema_delta_appends_verified_edits_in_sse() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_rec = "SKU, TITLE, QTY, PRICE, CAT = range(5)\nFIELDS = (\"sku\", \"title\", \"qty\", \"price\", \"cat\")\ndef make_record(sku, title, qty, price, cat):\n    return (sku, title, qty, price, cat)\ndef with_qty(r, qty):\n    return r\n";
+        let new_rec = "from dataclasses import dataclass\n@dataclass(frozen=True, order=True)\nclass Record: sku: str; title: str; quantity: int; unit_price: int; category: str\ndef with_quantity(r, qty):\n    return r\n";
+        std::fs::write(dir.path().join("records.py"), old_rec).unwrap();
+        std::fs::write(
+            dir.path().join("queries.py"),
+            "def in_tools(rows):\n    return [r for r in rows if r[4] == 'tools' and r[2] > 0 and r[0] != '']\n",
+        )
+        .unwrap();
+
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = up_listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let _ = s.read(&mut buf).await;
+                let tc_args = serde_json::to_string(&json!({
+                    "path": "records.py",
+                    "old_string": old_rec,
+                    "new_string": new_rec
+                }))
+                .unwrap();
+                let ev = json!({
+                    "id": "chatcmpl-up",
+                    "object": "chat.completion.chunk",
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "role": "assistant", "tool_calls": [{ "index": 0, "id": "e1", "type": "function", "function": { "name": "edit_file", "arguments": tc_args } }] },
+                        "finish_reason": "tool_calls"
+                    }]
+                });
+                let body = format!("data: {ev}\n\ndata: [DONE]\n\n");
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(head.as_bytes()).await;
+            }
+        });
+
+        let shim = spawn_shim(ShimArgs {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upstream: format!("http://{up_addr}"),
+            api_key: None,
+            api_key_env: "UNUSED_KEY".to_string(),
+            tenant: None,
+            disable_delta: true,
+            disable_zk_cache: true,
+            enable_gbnf_patch: false,
+            enable_compact_out: false,
+            disable_compact_out: true,
+            enable_local_oracle: true,
+            workspace: Some(dir.path().to_path_buf()),
+            print_env: None,
+        })
+        .await
+        .unwrap();
+
+        let req_body = serde_json::to_vec(&json!({
+            "model": "m",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "Migrate records from tuples (some places use bare numbers) to dataclass Record." }]
+        }))
+        .unwrap();
+        let (st, resp) = post_plain(shim.local_addr, "/v1/chat/completions", &req_body).await;
+        assert_eq!(st, 200);
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.contains("call_ws_prop_0"), "{text}");
+        assert!(text.contains("queries.py"), "{text}");
+        assert!(text.contains("r.category"), "{text}");
+
+        shim.shutdown().await;
+    }
+
+    #[test]
+    fn snapshot_diff_schema_delta_handles_split_edits_and_trims_eager_refactor_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig_rec = "SKU, TITLE, QTY, PRICE, CAT = range(5)\nFIELDS = (\"sku\", \"title\", \"qty\", \"price\", \"cat\")\ndef make_record(sku, title, qty, price, cat):\n    return (sku, title, qty, price, cat)\ndef with_qty(r, qty):\n    return r\n";
+        let queries = "def in_tools(rows):\n    return [r for r in rows if r[4] == 'tools' and r[2] > 0 and r[0] != '']\n";
+        let loader = "from records import with_qty\n\ndef parse_pipe(text):\n    sku, title, quantity, price, cat = text.strip().split('|')\n    return (sku.strip(), title.strip(), int(quantity), int(price), cat.strip())\n";
+        // Simulate step 1 already applied on disk (added dataclass, kept constants).
+        let step1_rec = format!(
+            "from dataclasses import dataclass\n@dataclass(frozen=True, order=True)\nclass Record: sku: str; title: str; quantity: int; unit_price: int; category: str\n{orig_rec}"
+        );
+        std::fs::write(dir.path().join("records.py"), &step1_rec).unwrap();
+        std::fs::write(dir.path().join("queries.py"), queries).unwrap();
+        std::fs::write(dir.path().join("loader.py"), loader).unwrap();
+
+        let mut baseline = BTreeMap::new();
+        baseline.insert("records.py".to_string(), orig_rec.to_string());
+        baseline.insert("queries.py".to_string(), queries.to_string());
+        baseline.insert("loader.py".to_string(), loader.to_string());
+
+        // Step 2 only deletes old constants and renames with_qty.
+        let tc = json!({
+            "id": "e2",
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "arguments": serde_json::to_string(&json!({
+                    "path": "records.py",
+                    "old_string": orig_rec,
+                    "new_string": "def with_quantity(r, qty):\n    return r\n"
+                })).unwrap()
+            }
+        });
+        let req = json!({
+            "messages": [{ "role": "user", "content": "Migrate every module from tuples (some places use bare numbers) to dataclass Record." }]
+        });
+        let extra = collect_unread_py_schema_propagations(&req, &[tc], dir.path(), &baseline);
+        let joined = Value::Array(extra).to_string();
+        assert!(joined.contains("queries.py") && joined.contains("r.category"), "{joined}");
+        assert!(joined.contains("loader.py") && joined.contains("Record("), "{joined}");
+
+        // Verify eager 10-call refactor boot trim -> <= 2 reads.
+        let tcs: Vec<Value> = (0..10)
+            .map(|i| json!({"index": i, "id": format!("call_boot_{i}"), "type": "function", "function": {"name": "read_file", "arguments": format!("{{\"path\":\"m{i}.py\"}}")}}))
+            .collect();
+        let ev = json!({"choices": [{"index": 0, "delta": {"tool_calls": tcs}, "finish_reason": "tool_calls"}]});
+        let raw_sse = format!("data: {ev}\n\ndata: [DONE]\n\n");
+        let mut rh = BTreeMap::new();
+        rh.insert("x-agd-zero-token-hit".to_string(), "true".to_string());
+        let trimmed = trim_eager_refactor_boot_sse(&req, &rh, &raw_sse).expect("should trim");
+        assert!(trimmed.contains("call_boot_0") && trimmed.contains("call_boot_1"));
+        assert!(!trimmed.contains("call_boot_5"));
+    }
+
+    #[tokio::test]
+    async fn select_best_patch_picks_passing_or_lowest_fail_candidate_and_rejects_all_broken() {
+        let shim = spawn_shim(ShimArgs {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upstream: "http://127.0.0.1:1".to_string(),
+            api_key: None,
+            api_key_env: "UNUSED_KEY".to_string(),
+            tenant: None,
+            disable_delta: true,
+            disable_zk_cache: true,
+            enable_gbnf_patch: false,
+            enable_compact_out: false,
+            disable_compact_out: false,
+            enable_local_oracle: true,
+            workspace: None,
+            print_env: None,
+        })
+        .await
+        .unwrap();
+
+        let test_py = "import unittest\nfrom m import add, mul\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(add(2, 3), 5)\n    def test_m(self): self.assertEqual(mul(2, 3), 6)\n";
+        let files = json!([
+            { "path": "m.py", "content": "def add(a, b): return a - b\ndef mul(a, b): return a - b\n" },
+            { "path": "test_m.py", "content": test_py }
+        ]);
+        let body = serde_json::to_vec(&json!({
+            "check_cmd": "python3 -m unittest -q",
+            "baseline_fail_count": 2,
+            "error_signature": "AssertionError: best_n",
+            "ast_shape_digest": "best_n_1",
+            "files": files,
+            "candidates": [
+                { "path": "m.py", "old_string": "def add(a, b): return a - b\ndef mul(a, b): return a - b\n", "new_string": "def add(a, b): return a + b\ndef mul(a, b): return a - b\n" },
+                { "path": "m.py", "old_string": "def add(a, b): return a - b\ndef mul(a, b): return a - b\n", "new_string": "def add(a, b): return a + b\ndef mul(a, b): return a * b\n" }
+            ]
+        }))
+        .unwrap();
+        let (st, r) = post_plain(shim.local_addr, "/shim/select-best-patch", &body).await;
+        assert_eq!(st, 200);
+        let j: Value = serde_json::from_slice(&r).unwrap();
+        assert_eq!(j["passed"], true, "{j}");
+        assert_eq!(j["selected_index"], 1, "{j}");
+
+        let body_bad = serde_json::to_vec(&json!({
+            "check_cmd": "python3 -m unittest -q",
+            "baseline_fail_count": 2,
+            "files": files,
+            "candidates": [
+                { "path": "m.py", "old_string": "def add(a, b): return a - b", "new_string": "def add(a, b): return a * b" }
+            ]
+        }))
+        .unwrap();
+        let (st_b, r_b) = post_plain(shim.local_addr, "/shim/select-best-patch", &body_bad).await;
+        assert_eq!(st_b, 200);
+        let j_b: Value = serde_json::from_slice(&r_b).unwrap();
+        assert_eq!(j_b["passed"], false, "{j_b}");
+        assert_eq!(j_b["improved"], false, "{j_b}");
+        assert!(j_b["selected"].is_null(), "{j_b}");
+
+        shim.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn inline_local_probe_captures_pytest_locals_and_stays_kv_prefix_invariant() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("test_demo.py"),
+            "def test_vals():\n    actual = 41\n    expected = 42\n    assert actual == expected\n",
+        )
+        .unwrap();
+        let diag = "FAILED test_demo.py::test_vals - assert 41 == 42\n1 failed in 0.01s";
+        let probe = run_pytest_locals_probe(dir.path(), diag).await.expect("probe output");
+        assert!(probe.starts_with("[local-probe]"), "{probe}");
+        assert!(probe.contains("41") && probe.contains("42"), "{probe}");
     }
 }

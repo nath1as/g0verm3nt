@@ -3044,6 +3044,12 @@ pub async fn handle_chat_completion(
     if meta.epistemic_guard {
         crate::api_limits_v2::inject_contract_conflict_warning(&mut req_json, UsageDialect::OpenAi);
     }
+    let checkpoint_saved = crate::api_limits_v3::crystallize_context_checkpoint(
+        &mut req_json,
+        40_000,
+        18,
+        UsageDialect::OpenAi,
+    );
     let cliff_saved = if let Some(limit) = meta
         .max_context_tokens
         .or_else(|| meta.avoid_long_context_cliff.then_some(190_000))
@@ -3052,8 +3058,11 @@ pub async fn handle_chat_completion(
     } else {
         0
     };
-    let tokens_saved =
-        ((msg_chars_saved.saturating_add(tool_chars_saved).saturating_add(cliff_saved)) / 4) as u64;
+    let tokens_saved = ((msg_chars_saved
+        .saturating_add(tool_chars_saved)
+        .saturating_add(checkpoint_saved)
+        .saturating_add(cliff_saved))
+        / 4) as u64;
 
     // 2. Explicit transparent auto-tiering (never downgrades a user-pinned model name).
     let req_features = crate::jepa_router::extract_request_features(&req_json);

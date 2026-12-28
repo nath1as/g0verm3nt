@@ -527,6 +527,130 @@ pub fn evict_to_context_cliff(
     saved
 }
 
+/// Crystallized context checkpointing above a context cliff:
+/// - No-op (`0`) below `cliff_tokens` OR below `min_messages`, keeping normal turns
+///   100% KV-cache-invariant.
+/// - Above the cliff, keeps `items[0..=1]` (system + original goal), collapses the stale
+///   middle `items[2..len-6]` into one compact neutral `[checkpoint]` message listing
+///   successfully edited files and the latest unresolved error signature, and keeps the
+///   trailing `6` messages verbatim.
+pub fn crystallize_context_checkpoint(
+    req_json: &mut Value,
+    cliff_tokens: usize,
+    min_messages: usize,
+    dialect: UsageDialect,
+) -> usize {
+    if dialect == UsageDialect::OpenAiResponses || cliff_tokens == 0 {
+        return 0;
+    }
+    let Some(msgs) = req_json.get("messages").and_then(Value::as_array) else {
+        return 0;
+    };
+    if msgs.len() < min_messages.max(10) {
+        return 0;
+    }
+    let est_chars: usize = msgs.iter().map(|m| item_text_for_eviction(m).len()).sum();
+    if est_chars / 4 < cliff_tokens {
+        return 0;
+    }
+    let tail_keep = 4usize;
+    let raw_end = msgs.len().saturating_sub(tail_keep);
+    let stride = 10usize;
+    let mut mid_end = 2 + (raw_end.saturating_sub(2) / stride) * stride;
+    while mid_end > 2
+        && msgs
+            .get(mid_end)
+            .and_then(|m| m.get("role"))
+            .and_then(Value::as_str)
+            == Some("tool")
+    {
+        mid_end -= 1;
+    }
+    if mid_end <= 2 {
+        return 0;
+    }
+    let mut edited_files: BTreeSet<String> = BTreeSet::new();
+    let mut latest_err: Option<String> = None;
+    let mut latest_slice: Option<String> = None;
+    for m in &msgs[2..mid_end] {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "assistant"
+            && let Some(tcs) = m.get("tool_calls").and_then(Value::as_array)
+        {
+            for tc in tcs {
+                let name = tc
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(
+                    name.as_str(),
+                    "edit_file" | "write_file" | "replace" | "patch" | "apply_patch" | "str_replace"
+                ) && let Some(raw_args) = tc.pointer("/function/arguments").and_then(Value::as_str)
+                    && let Ok(parsed) = serde_json::from_str::<Value>(raw_args)
+                    && let Some(p) = ["path", "file_path", "filename"]
+                        .into_iter()
+                        .find_map(|k| parsed.get(k).and_then(Value::as_str))
+                {
+                    edited_files.insert(p.to_string());
+                }
+            }
+        }
+        if role == "tool"
+            && let Some(s) = m.get("content").and_then(Value::as_str)
+        {
+            for line in s.lines() {
+                let t = line.trim();
+                if t.starts_with("FAILED ")
+                    || t.starts_with("AssertionError:")
+                    || t.starts_with("TypeError:")
+                    || t.starts_with("error[E")
+                {
+                    latest_err = Some(t.chars().take(120).collect());
+                }
+            }
+            for tag in ["[fault-slice:", "[local-probe]", "[symbol-map]"] {
+                if let Some(pos) = s.find(tag) {
+                    let seg = &s[pos..];
+                    let capped = &seg[..seg.floor_char_boundary(seg.len().min(2_200))];
+                    latest_slice = Some(capped.to_string());
+                }
+            }
+        }
+    }
+    let mut summary = String::from("[checkpoint] Earlier tool turns compacted.");
+    if !edited_files.is_empty() {
+        let files: Vec<String> = edited_files.into_iter().take(20).collect();
+        summary.push_str("\nEdited files: ");
+        summary.push_str(&files.join(", "));
+    }
+    if let Some(err) = latest_err {
+        summary.push_str("\nLatest failure: ");
+        summary.push_str(&err);
+    }
+    if let Some(slice) = latest_slice {
+        summary.push('\n');
+        summary.push_str(&slice);
+    }
+
+    let mid_chars: usize = msgs[2..mid_end]
+        .iter()
+        .map(|m| item_text_for_eviction(m).len())
+        .sum();
+    if mid_chars <= summary.len() + 64 {
+        return 0;
+    }
+
+    let mut rebuilt = Vec::with_capacity(2 + 1 + tail_keep);
+    rebuilt.push(msgs[0].clone());
+    rebuilt.push(msgs[1].clone());
+    rebuilt.push(json!({ "role": "user", "content": summary }));
+    rebuilt.extend(msgs[mid_end..].iter().cloned());
+    let saved = mid_chars.saturating_sub(rebuilt[2]["content"].as_str().map_or(0, str::len));
+    req_json["messages"] = Value::Array(rebuilt);
+    saved
+}
+
 /// 3. Dynamic Anthropic 5-minute vs 1-hour cache TTL arbitrage.
 ///
 /// Uses only the tenant's numeric inter-turn arrival EMA (`gap_ema_secs`):
@@ -969,6 +1093,52 @@ mod tests {
         assert!(joined.contains("[evicted turn #"));
         assert!(joined.contains("target_fn"));
         assert!(!extract_requisite_variety_tokens("error[E0425]: cannot find `my_critical_fn` in src/core.rs").is_empty());
+    }
+
+    #[test]
+    fn crystallize_context_checkpoint_stays_noop_below_cliff_and_compacts_above_cliff() {
+        let big = "line of old read output\n".repeat(120);
+        let mut msgs = vec![
+            json!({ "role": "system", "content": "Be concise." }),
+            json!({ "role": "user", "content": "Fix failing test" }),
+        ];
+        msgs.push(json!({
+            "role": "assistant",
+            "tool_calls": [{ "id": "e1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"src/core.py\",\"old_string\":\"a\",\"new_string\":\"b\"}" } }]
+        }));
+        msgs.push(json!({ "role": "tool", "tool_call_id": "e1", "content": "ok" }));
+        for i in 0..10 {
+            msgs.push(json!({ "role": "tool", "tool_call_id": format!("r{i}"), "content": big.clone() }));
+        }
+        msgs.push(json!({ "role": "tool", "tool_call_id": "f1", "content": "FAILED tests/test_core.py::test_x\n1 failed\n[fault-slice: src/core.py:L1-L5]\n1|def x(): pass" }));
+        for i in 0..12 {
+            msgs.push(json!({ "role": "assistant", "content": format!("step {i}") }));
+        }
+        let mut req = json!({ "messages": msgs.clone() });
+        // Below cliff -> no-op.
+        assert_eq!(crystallize_context_checkpoint(&mut req, 40_000, 18, UsageDialect::OpenAi), 0);
+        // Above cliff -> compacts middle into [checkpoint] preserving edited file, failure & fault slice.
+        let saved = crystallize_context_checkpoint(&mut req, 1_000, 14, UsageDialect::OpenAi);
+        assert!(saved > 5_000, "expected >5000 saved, got {saved}");
+        let out = req["messages"].as_array().unwrap();
+        assert_eq!(out.len(), 8, "2 head + 1 checkpoint + 5 tail (epoch mid_end=22 of 27)");
+        assert_ne!(out[3]["role"].as_str(), Some("tool"));
+        let ck = out[2]["content"].as_str().unwrap();
+        assert!(ck.contains("[checkpoint]"), "{ck}");
+        assert!(ck.contains("src/core.py"), "{ck}");
+        assert!(ck.contains("FAILED tests/test_core.py::test_x"), "{ck}");
+        assert!(ck.contains("[fault-slice: src/core.py:L1-L5]"), "{ck}");
+        // Epoch invariance: appending 2 more trailing assistant messages keeps out[2] byte-for-byte identical.
+        let mut msgs2 = msgs;
+        msgs2.push(json!({ "role": "assistant", "content": "step 12" }));
+        msgs2.push(json!({ "role": "assistant", "content": "step 13" }));
+        let mut req2 = json!({ "messages": msgs2 });
+        let saved2 = crystallize_context_checkpoint(&mut req2, 1_000, 14, UsageDialect::OpenAi);
+        assert_eq!(saved2, saved);
+        let out2 = req2["messages"].as_array().unwrap();
+        assert_eq!(out2.len(), 10, "2 head + 1 checkpoint + 7 tail");
+        assert_eq!(out2[2], out[2], "checkpoint must stay byte-for-byte identical within epoch");
+        assert_ne!(out2[3]["role"].as_str(), Some("tool"));
     }
 
     #[test]

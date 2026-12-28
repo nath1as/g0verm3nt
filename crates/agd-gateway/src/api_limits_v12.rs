@@ -12,7 +12,7 @@ use crate::proxy_accel::SynthesizedToolCall;
 
 const MAX_SCOUT_CALLS: usize = 10;
 const MAX_SCOUT_FILES: usize = 8;
-const MAX_BOOT_STEM_FILES: usize = 12;
+const MAX_BOOT_STEM_FILES: usize = 10;
 const MAX_BOOT_LARGE_REPO_FILES: usize = 6;
 const MAX_BOOT_GLOB_FILES: usize = 16;
 const MAX_BOOT_TOTAL_CALLS: usize = 18;
