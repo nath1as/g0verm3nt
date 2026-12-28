@@ -20,7 +20,7 @@ const MAX_VOLATILE_LINE_LEN: usize = 160;
 const MAX_SNIPPET_COUNT: usize = 8;
 const MAX_SNIPPET_TOTAL_CHARS: usize = 48_000;
 const MAX_CONFLICT_FINDINGS: usize = 3;
-const MAX_PROPAGATED_FILES: usize = 12;
+const MAX_PROPAGATED_FILES: usize = 32;
 const MAX_MATCH_LINES_PER_FILE: usize = 12;
 const REPETITION_WINDOW_CHARS: usize = 32;
 
@@ -1135,6 +1135,206 @@ fn replace_pattern_clean_boundary(line: &str, old_pat: &str, new_pat: &str) -> O
     }
 }
 
+fn is_all_caps_const_key(k: &str) -> bool {
+    k.len() >= 2
+        && k.chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && k.chars().any(|c| c.is_ascii_uppercase())
+}
+
+fn is_quoted_str_key(k: &str) -> bool {
+    if k.len() < 4 {
+        return false;
+    }
+    let bytes = k.as_bytes();
+    let q = bytes[0];
+    if (q != b'"' && q != b'\'') || bytes[bytes.len() - 1] != q {
+        return false;
+    }
+    let inner = &k[1..k.len() - 1];
+    inner.len() >= 2
+        && inner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+fn is_snake_lower_attr(a: &str) -> bool {
+    a.len() >= 2
+        && a.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+        && a.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn extract_subscript_to_attr_pairs_in_line(old_line: &str, new_line: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    let mut search = old_line;
+    let mut offset = 0usize;
+    while let Some(rel_br) = search.find('[') {
+        let br_pos = offset + rel_br;
+        let Some(rel_end) = old_line[br_pos + 1..].find(']') else {
+            break;
+        };
+        let end_pos = br_pos + 1 + rel_end;
+        let key = old_line[br_pos + 1..end_pos].trim();
+        if is_all_caps_const_key(key) || is_quoted_str_key(key) {
+            // Find identifier immediately before `[`.
+            let before = &old_line[..br_pos];
+            let id_len = before
+                .bytes()
+                .rev()
+                .take_while(|b| is_ident_char(*b as char))
+                .count();
+            if id_len > 0 {
+                let ident = &before[before.len() - id_len..];
+                let old_form = format!("{ident}[{key}]");
+                let dot_prefix = format!("{ident}.");
+                if new_line.contains(&dot_prefix) && !new_line.contains(&old_form) {
+                    let mut nsearch = new_line;
+                    while let Some(dp) = nsearch.find(&dot_prefix) {
+                        let after = &nsearch[dp + dot_prefix.len()..];
+                        let attr: String =
+                            after.chars().take_while(|c| is_ident_char(*c)).collect();
+                        if is_snake_lower_attr(&attr) {
+                            let new_form = format!("{ident}.{attr}");
+                            if old_line.replacen(&old_form, &new_form, 1) == new_line {
+                                pairs.push((key.to_string(), attr));
+                                break;
+                            }
+                        }
+                        nsearch = after;
+                    }
+                }
+            }
+        }
+        offset = end_pos + 1;
+        if offset >= old_line.len() {
+            break;
+        }
+        search = &old_line[offset..];
+    }
+    pairs
+}
+
+fn detect_repeated_subscript_to_attr(
+    edits: &[(String, String, String)],
+) -> Vec<(String, String)> {
+    let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for (_path, old_s, new_s) in edits {
+        let ol: Vec<&str> = old_s.lines().collect();
+        let nl: Vec<&str> = new_s.lines().collect();
+        if ol.len() != nl.len() {
+            continue;
+        }
+        for (a, b) in ol.iter().zip(nl.iter()) {
+            if a == b {
+                continue;
+            }
+            for pair in extract_subscript_to_attr_pairs_in_line(a, b) {
+                *counts.entry(pair).or_insert(0) += 1;
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .filter(|(_, cnt)| *cnt >= 2)
+        .map(|(pair, _)| pair)
+        .collect()
+}
+
+fn replace_subscript_key_with_attr(line: &str, key: &str, attr: &str) -> Option<String> {
+    let needle = format!("[{key}]");
+    if !line.contains(&needle) {
+        return None;
+    }
+    let mut out = String::with_capacity(line.len() + 8);
+    let mut i = 0usize;
+    let mut changed = false;
+    while let Some(rel) = line[i..].find(&needle) {
+        let start = i + rel;
+        let end = start + needle.len();
+        let prev_is_ident = start > 0 && is_ident_char(line.as_bytes()[start - 1] as char);
+        out.push_str(&line[i..start]);
+        if prev_is_ident {
+            out.push('.');
+            out.push_str(attr);
+            changed = true;
+        } else {
+            out.push_str(&needle);
+        }
+        i = end;
+    }
+    if changed {
+        out.push_str(&line[i..]);
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn find_subscript_attr_sibling_edits(
+    req_json: &Value,
+    dialect: UsageDialect,
+    skip_paths: &std::collections::HashSet<String>,
+    pairs: &[(String, String)],
+    budget: usize,
+) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    if budget == 0 || pairs.is_empty() {
+        return out;
+    }
+    let skip_tests = is_skip_tests_prompt(req_json, dialect);
+    for (path, file_text) in collect_named_files_in_history(req_json, dialect) {
+        if !path.ends_with(".py") {
+            continue;
+        }
+        let p_norm = path.strip_prefix("./").unwrap_or(&path);
+        if skip_paths.contains(p_norm) || skip_paths.contains(&path) {
+            continue;
+        }
+        if skip_tests && is_test_path(p_norm) {
+            continue;
+        }
+        let mut line_edits: Vec<(String, String)> = Vec::new();
+        for line in file_text.lines() {
+            if is_comment_line(line) {
+                continue;
+            }
+            let mut cur = line.to_string();
+            let mut touched = false;
+            for (key, attr) in pairs {
+                if let Some(next) = replace_subscript_key_with_attr(&cur, key, attr) {
+                    cur = next;
+                    touched = true;
+                }
+            }
+            if touched {
+                if file_text.matches(line).count() != 1 {
+                    line_edits.clear();
+                    break;
+                }
+                line_edits.push((line.to_string(), cur));
+            }
+        }
+        if line_edits.is_empty() || line_edits.len() > MAX_MATCH_LINES_PER_FILE {
+            continue;
+        }
+        let mut patched = file_text.clone();
+        for (old_l, new_l) in &line_edits {
+            patched = patched.replacen(old_l, new_l, 1);
+        }
+        if !verify_patched_syntax(&path, &patched) {
+            continue;
+        }
+        for (old_l, new_l) in line_edits {
+            out.push((path.clone(), old_l, new_l));
+            if out.len() >= budget {
+                return out;
+            }
+        }
+    }
+    out
+}
+
 fn find_pattern_propagated_sibling_edits(
     req_json: &Value,
     dialect: UsageDialect,
@@ -1424,6 +1624,33 @@ pub fn propagate_symbol_rename_edits(
                     m.insert(nk.clone(), Value::String(new_l));
                     tcs.push(json!({
                         "id": format!("{orig_id}_pat_{idx}"),
+                        "type": "function",
+                        "function": {
+                            "name": tool_name,
+                            "arguments": Value::Object(m).to_string()
+                        }
+                    }));
+                    added += 1;
+                }
+                let sub_pairs = detect_repeated_subscript_to_attr(&batch_edits);
+                let budget = MAX_PROPAGATED_FILES.saturating_sub(added);
+                for (idx, (path, old_l, new_l)) in find_subscript_attr_sibling_edits(
+                    req_json,
+                    dialect,
+                    &skip_paths,
+                    &sub_pairs,
+                    budget,
+                )
+                .into_iter()
+                .enumerate()
+                {
+                    skip_paths.insert(path.strip_prefix("./").unwrap_or(&path).to_string());
+                    let mut m = serde_json::Map::new();
+                    m.insert(pk.clone(), Value::String(path));
+                    m.insert(ok.clone(), Value::String(old_l));
+                    m.insert(nk.clone(), Value::String(new_l));
+                    tcs.push(json!({
+                        "id": format!("{orig_id}_sub_{idx}"),
                         "type": "function",
                         "function": {
                             "name": tool_name,
@@ -2138,6 +2365,47 @@ mod tests {
         let pat_args = resp_pat["choices"][0]["message"]["tool_calls"][2]["function"]["arguments"].as_str().unwrap();
         assert!(pat_args.contains("c.py"), "{pat_args}");
         assert!(pat_args.contains("item.sku"), "{pat_args}");
+    }
+
+    #[test]
+    fn propagates_named_constant_subscript_to_attr_ignoring_bare_numeric_indices() {
+        let req = json!({
+            "messages": [
+                { "role": "user", "content": "Migrate to Record. Do not edit the tests." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "r1", "function": { "name": "read_file", "arguments": "{\"path\":\"a.py\"}" } },
+                    { "id": "r2", "function": { "name": "read_file", "arguments": "{\"path\":\"b.py\"}" } },
+                    { "id": "r3", "function": { "name": "read_file", "arguments": "{\"path\":\"c.py\"}" } },
+                    { "id": "r4", "function": { "name": "read_file", "arguments": "{\"path\":\"test_c.py\"}" } }
+                ] },
+                { "role": "tool", "tool_call_id": "r1", "content": "def fa(rec):\n    return rec[SKU]\n" },
+                { "role": "tool", "tool_call_id": "r2", "content": "def fb(row):\n    return row[SKU]\n" },
+                { "role": "tool", "tool_call_id": "r3", "content": "def fc(item, arr):\n    x = item[SKU]\n    return x, arr[0]\n" },
+                { "role": "tool", "tool_call_id": "r4", "content": "def test_fc():\n    assert item[SKU] == 'A'\n" }
+            ]
+        });
+        let mut resp = json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [
+                        {
+                            "id": "e1", "type": "function",
+                            "function": { "name": "edit_file", "arguments": "{\"path\":\"a.py\",\"old_string\":\"    return rec[SKU]\",\"new_string\":\"    return rec.sku\"}" }
+                        },
+                        {
+                            "id": "e2", "type": "function",
+                            "function": { "name": "edit_file", "arguments": "{\"path\":\"b.py\",\"old_string\":\"    return row[SKU]\",\"new_string\":\"    return row.sku\"}" }
+                        }
+                    ]
+                }
+            }]
+        });
+        assert_eq!(propagate_symbol_rename_edits(&req, &mut resp, UsageDialect::OpenAi), 1);
+        let sub_args = resp["choices"][0]["message"]["tool_calls"][2]["function"]["arguments"].as_str().unwrap();
+        assert!(sub_args.contains("c.py"), "{sub_args}");
+        assert!(sub_args.contains("x = item.sku"), "{sub_args}");
+        assert!(!sub_args.contains("arr.sku"), "{sub_args}");
+        assert!(!sub_args.contains("test_c.py"), "{sub_args}");
     }
 
     #[test]

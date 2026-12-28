@@ -632,7 +632,17 @@ pub async fn handle_anthropic_messages(
             .as_deref()
             .is_some_and(|p| p.is_compact_out_disabled(&model_perf_key_a));
     if effective_compact_out_a {
-        let _ = crate::api_limits::number_read_file_tool_outputs(&mut req_json, UsageDialect::Anthropic);
+        let thr_model_a = req_json
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|m| !matches!(*m, "auto" | "g0verm3nt/auto"))
+            .unwrap_or(&cfg.default_model);
+        let min_lines_a = crate::api_limits::adaptive_pipe_line_threshold(thr_model_a);
+        let _ = crate::api_limits::number_read_file_tool_outputs_min_lines(
+            &mut req_json,
+            UsageDialect::Anthropic,
+            min_lines_a,
+        );
     }
     let msg_saved = msg_saved_pre
         .saturating_add(subtract_saved)
@@ -1596,9 +1606,16 @@ pub async fn handle_openai_responses(
             .as_deref()
             .is_some_and(|p| p.is_compact_out_disabled(&model_perf_key_r));
     if effective_compact_out_r {
-        let _ = crate::api_limits::number_read_file_tool_outputs(
+        let thr_model_r = req_json
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|m| !matches!(*m, "auto" | "g0verm3nt/auto"))
+            .unwrap_or(&cfg.default_model);
+        let min_lines_r = crate::api_limits::adaptive_pipe_line_threshold(thr_model_r);
+        let _ = crate::api_limits::number_read_file_tool_outputs_min_lines(
             &mut req_json,
             UsageDialect::OpenAiResponses,
+            min_lines_r,
         );
     }
     let input_saved = input_saved_pre

@@ -13,6 +13,8 @@ use crate::proxy_accel::SynthesizedToolCall;
 const MAX_SCOUT_CALLS: usize = 10;
 const MAX_SCOUT_FILES: usize = 8;
 const MAX_BOOT_STEM_FILES: usize = 10;
+const MAX_BOOT_GLOB_FILES: usize = 16;
+const MAX_BOOT_TOTAL_CALLS: usize = 18;
 const MAX_BOOT_SMALL_WS_CALLS: usize = 8;
 
 const ALLOWLISTED_TEST_CMDS: &[&str] = &[
@@ -32,7 +34,7 @@ fn is_code_ext(path: &str) -> bool {
 }
 
 fn is_scout_doc_or_log_ext(path: &str) -> bool {
-    const EXTS: &[&str] = &[".log", ".md", ".json", ".toml", ".yaml", ".yml"];
+    const EXTS: &[&str] = &[".md", ".json", ".toml", ".yaml", ".yml"];
     EXTS.iter().any(|e| path.ends_with(e))
 }
 
@@ -437,6 +439,164 @@ fn extract_diag_matching_workspace_files(diag: &str, ws_files: &[String]) -> Vec
     out
 }
 
+fn glob_match_star(pat: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pat.split('*').collect();
+    if parts.len() == 1 {
+        return pat == text;
+    }
+    let Some(mut rest) = text.strip_prefix(parts[0]) else {
+        return false;
+    };
+    let last = parts[parts.len() - 1];
+    let Some(end_trimmed) = rest.strip_suffix(last) else {
+        return false;
+    };
+    rest = end_trimmed;
+    for mid in &parts[1..parts.len() - 1] {
+        if mid.is_empty() {
+            continue;
+        }
+        let Some(pos) = rest.find(mid) else {
+            return false;
+        };
+        rest = &rest[pos + mid.len()..];
+    }
+    true
+}
+
+fn parse_numbered_glob_stem(tok: &str) -> Option<(String, u32, String)> {
+    // Parse e.g. `m01_*.py` -> ("m", 1, "_.py")
+    let clean = tok
+        .trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | ';' | '(' | ')' | '[' | ']'))
+        .trim_start_matches("./");
+    let (before_star, after_star) = clean.split_once('*')?;
+    if after_star.contains('*') || before_star.is_empty() {
+        return None;
+    }
+    let mut prefix_end = before_star.len();
+    let sep = if before_star.ends_with('_') || before_star.ends_with('-') {
+        let s = before_star.as_bytes()[before_star.len() - 1] as char;
+        prefix_end -= 1;
+        s.to_string()
+    } else {
+        String::new()
+    };
+    let mut digit_start = prefix_end;
+    let b = before_star.as_bytes();
+    while digit_start > 0 && b[digit_start - 1].is_ascii_digit() {
+        digit_start -= 1;
+    }
+    if digit_start == prefix_end || digit_start == 0 {
+        return None;
+    }
+    let prefix = &before_star[..digit_start];
+    let num: u32 = before_star[digit_start..prefix_end].parse().ok()?;
+    Some((prefix.to_string(), num, format!("{sep}{after_star}")))
+}
+
+fn extract_prompt_glob_matches(prompt: &str, ws_files: &[String]) -> Vec<String> {
+    let pl = prompt.to_ascii_lowercase();
+    let forbid_tests = pl.contains("do not edit the test")
+        || pl.contains("do not change the test")
+        || pl.contains("do not edit test");
+    let allow_tests = !forbid_tests
+        && ["update", "migrate", "edit"]
+            .iter()
+            .any(|k| pl.contains(k));
+
+    let toks: Vec<&str> = prompt
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}')
+        })
+        .map(|t| t.trim_matches(|c: char| matches!(c, '`' | '\'' | '"')).trim_start_matches("./"))
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut matched = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    // 1. Range patterns: `m01_*.py .. m14_*.py`
+    for win in toks.windows(3) {
+        if (win[1] == ".." || win[1] == "-" || win[1].eq_ignore_ascii_case("to"))
+            && let (Some((p1, n1, s1)), Some((p2, n2, s2))) =
+                (parse_numbered_glob_stem(win[0]), parse_numbered_glob_stem(win[2]))
+            && p1 == p2
+            && s1 == s2
+            && n1 <= n2
+            && n2 - n1 <= 64
+        {
+            let (sep, ext) = if let Some(rest) = s1.strip_prefix('_') {
+                ("_", rest)
+            } else if let Some(rest) = s1.strip_prefix('-') {
+                ("-", rest)
+            } else {
+                ("", s1.as_str())
+            };
+            for f in ws_files {
+                if !is_code_ext(f) || is_runner_file(f) {
+                    continue;
+                }
+                if is_test_code_file(f) {
+                    continue;
+                }
+                let base = f.rsplit('/').next().unwrap_or(f);
+                if let Some(after_p) = base.strip_prefix(&p1)
+                    && let Some(before_ext) = after_p.strip_suffix(ext)
+                {
+                    let num_part = if !sep.is_empty() {
+                        before_ext.split_once(sep).map(|(d, _)| d)
+                    } else {
+                        let len = before_ext.bytes().take_while(u8::is_ascii_digit).count();
+                        Some(&before_ext[..len])
+                    };
+                    if let Some(ds) = num_part
+                        && !ds.is_empty()
+                        && let Ok(val) = ds.parse::<u32>()
+                        && (n1..=n2).contains(&val)
+                        && seen.insert(f.clone())
+                    {
+                        matched.push(f.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Standalone simple `*` glob tokens (e.g., `m*.py`, `src/*.rs`).
+    for tok in &toks {
+        if !tok.contains('*')
+            || tok.contains("http")
+            || tok.starts_with('/')
+            || tok.contains("..")
+            || !is_code_ext(tok)
+        {
+            continue;
+        }
+        let is_test_pat = tok.to_ascii_lowercase().contains("test_");
+        if is_test_pat && !allow_tests {
+            continue;
+        }
+        for f in ws_files {
+            if !is_code_ext(f) || is_runner_file(f) {
+                continue;
+            }
+            if is_test_code_file(f) && !is_test_pat {
+                continue;
+            }
+            let base = f.rsplit('/').next().unwrap_or(f);
+            if (glob_match_star(tok, f) || (!tok.contains('/') && glob_match_star(tok, base)))
+                && seen.insert(f.clone())
+            {
+                matched.push(f.clone());
+            }
+        }
+    }
+
+    matched.sort();
+    matched.truncate(MAX_BOOT_GLOB_FILES);
+    matched
+}
+
 fn is_failing_output_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     [
@@ -602,14 +762,21 @@ pub fn try_zero_token_turn1_bootstrap(
             let (Some(cid), Some(txt)) = (cid_opt, txt_opt) else {
                 continue;
             };
-            let Some((name, _)) = scout_calls.get(cid) else {
+            let Some((name, args)) = scout_calls.get(cid) else {
                 continue;
             };
             let nl = name.to_ascii_lowercase();
             if matches!(nl.as_str(), "list_files" | "ls" | "list_dir") {
                 list_text = Some(txt.to_string());
-            } else if matches!(nl.as_str(), "bash" | "shell" | "run_command")
-                && is_failing_output_text(txt)
+            } else if is_failing_output_text(txt)
+                && (matches!(nl.as_str(), "bash" | "shell" | "run_command")
+                    || (matches!(
+                        nl.as_str(),
+                        "read_file" | "read" | "view_file" | "get_file"
+                    ) && ["path", "file_path", "filename"]
+                        .into_iter()
+                        .find_map(|k| args.get(k).and_then(Value::as_str))
+                        .is_some_and(|p| p.ends_with(".log") || p.ends_with(".txt"))))
             {
                 failing_exec_outputs.push(txt.to_string());
             }
@@ -690,9 +857,31 @@ pub fn try_zero_token_turn1_bootstrap(
             }
         }
 
-        // 2. Unread code files referenced in any Turn-0 failing bash output.
+        // 1b. Unread non-test code files matched by prompt glob/range patterns (e.g., `m01_*.py .. m14_*.py`).
+        for f in extract_prompt_glob_matches(&prompt, &ws_files) {
+            if calls.len() >= MAX_BOOT_TOTAL_CALLS {
+                break;
+            }
+            if is_unread(&f, &already_read, &queued) {
+                queued.insert(f.clone());
+                let mut args = serde_json::Map::new();
+                args.insert(pkey.clone(), Value::String(f));
+                calls.push(SynthesizedToolCall {
+                    tool_name: read_tool.clone(),
+                    call_id: format!("call_boot_{idx}"),
+                    arguments: Value::Object(args),
+                    family: "turn1_bootstrap",
+                });
+                idx += 1;
+            }
+        }
+
+        // 2. Unread code files referenced in any Turn-0 failing bash or distilled .log output.
         for diag in &failing_exec_outputs {
             for f in extract_diag_matching_workspace_files(diag, &ws_files) {
+                if calls.len() >= MAX_BOOT_TOTAL_CALLS {
+                    break;
+                }
                 if is_unread(&f, &already_read, &queued) {
                     queued.insert(f.clone());
                     let mut args = serde_json::Map::new();
@@ -1199,12 +1388,58 @@ mod tests {
             .iter()
             .filter_map(|c| c.arguments.get("path").and_then(Value::as_str))
             .collect();
-        assert!(paths.contains(&"logs/nightly.log"), "{paths:?}");
+        assert!(!paths.contains(&"logs/nightly.log"), "must skip huge .log read on turn0: {paths:?}");
         assert!(paths.contains(&"FORMAT.md"), "{paths:?}");
         assert!(paths.contains(&"analyze.py"), "{paths:?}");
         assert!(!paths.contains(&"report.json"), "must skip output target: {paths:?}");
 
         let code_only = extract_all_prompt_code_files(prompt);
         assert_eq!(code_only, vec!["analyze.py".to_string()]);
+    }
+
+    #[test]
+    fn turn1_bootstrap_extracts_tracebacks_from_logs_and_expands_glob_ranges() {
+        let tools = json!([
+            { "type": "function", "function": { "name": "list_files", "parameters": { "type": "object", "properties": {} } } },
+            { "type": "function", "function": { "name": "read_file", "parameters": { "type": "object", "properties": { "path": { "type": "string" } } } } },
+            { "type": "function", "function": { "name": "bash", "parameters": { "type": "object", "properties": { "command": { "type": "string" } } } } }
+        ]);
+        // 1. Traceback inside Turn-0 read of `logs/nightly.log` pre-reads `app/exporter.py`.
+        let log_req = json!({
+            "tools": tools.clone(),
+            "messages": [
+                { "role": "user", "content": "Check `logs/nightly.log` and fix the failure." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "call_scout_0", "type": "function", "function": { "name": "list_files", "arguments": "{}" } },
+                    { "id": "call_scout_1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"logs/nightly.log\"}" } }
+                ] },
+                { "role": "tool", "tool_call_id": "call_scout_0", "content": "logs/nightly.log\napp/exporter.py\ntests/test_exporter.py" },
+                { "role": "tool", "tool_call_id": "call_scout_1", "content": "[100 telemetry/debug log lines elided]\nTraceback (most recent call last):\n  File \"app/exporter.py\", line 12, in run\nKeyError: 'limit'" }
+            ]
+        });
+        let b_log = try_zero_token_turn1_bootstrap(&log_req, UsageDialect::OpenAi).expect("log boot");
+        let log_reads: Vec<&str> = b_log.iter().filter_map(|c| c.arguments.get("path").and_then(Value::as_str)).collect();
+        assert!(log_reads.contains(&"app/exporter.py"), "{log_reads:?}");
+
+        // 2. Glob/range expansion: `m01_*.py .. m14_*.py` loads all 14 modules at zero tokens.
+        let mut listing = String::from("core.py\nlegacy.py\nMIGRATION.md\n");
+        for i in 1..=14 {
+            listing.push_str(&format!("m{i:02}_mod.py\n"));
+            listing.push_str(&format!("test_m{i:02}_mod.py\n"));
+        }
+        let glob_req = json!({
+            "tools": tools,
+            "messages": [
+                { "role": "user", "content": "All fourteen modules `m01_*.py` .. `m14_*.py` still use the legacy API. Do not change `core.py`." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "call_scout_0", "type": "function", "function": { "name": "list_files", "arguments": "{}" } }
+                ] },
+                { "role": "tool", "tool_call_id": "call_scout_0", "content": listing }
+            ]
+        });
+        let b_glob = try_zero_token_turn1_bootstrap(&glob_req, UsageDialect::OpenAi).expect("glob boot");
+        let glob_reads: Vec<&str> = b_glob.iter().filter_map(|c| c.arguments.get("path").and_then(Value::as_str)).collect();
+        assert_eq!(glob_reads.len(), 15, "expected core.py + all 14 modules: {glob_reads:?}");
+        assert!(glob_reads.contains(&"core.py") && glob_reads.contains(&"m01_mod.py") && glob_reads.contains(&"m14_mod.py"));
     }
 }

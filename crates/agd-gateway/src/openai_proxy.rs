@@ -145,6 +145,8 @@ impl std::fmt::Debug for UpstreamOpenAiConfig {
 
 pub(crate) const CONCISE_DIRECTIVE: &str = "\nBe maximally concise: no preamble, no repeating the prompt, no post-edit recap; emit only tool calls or minimal final output. Batch independent read_file/edit_file/write_file/bash tool calls in parallel in one turn; when multiple loaded files have bugs or edits needed, fix all of them together in one batch; do not read test files unless a test fails.";
 
+pub(crate) const BROAD_MIGRATION_HINT: &str = "\nFor uniform migrations across >=6 files, prefer one concise Python codemod script via bash (or one parallel edit batch) then run the test suite.";
+
 /// Per-request routing/metering context (strictly content-free).
 #[derive(Clone, Default)]
 pub struct ProxyRequestMeta {
@@ -2824,7 +2826,17 @@ pub async fn handle_chat_completion(
             .as_deref()
             .is_some_and(|p| p.is_compact_out_disabled(&model_perf_key));
     if effective_compact_out {
-        let _ = crate::api_limits::number_read_file_tool_outputs(&mut req_json, UsageDialect::OpenAi);
+        let thr_model = req_json
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|m| !matches!(*m, "auto" | "g0verm3nt/auto"))
+            .unwrap_or(&cfg.default_model);
+        let min_lines = crate::api_limits::adaptive_pipe_line_threshold(thr_model);
+        let _ = crate::api_limits::number_read_file_tool_outputs_min_lines(
+            &mut req_json,
+            UsageDialect::OpenAi,
+            min_lines,
+        );
     }
     let msg_chars_saved = msg_chars_saved_pre
         .saturating_add(subtract_chars_saved)
@@ -2944,6 +2956,8 @@ pub async fn handle_chat_completion(
     }
 
     // 2b. Output & reasoning token controls (prefix-stable concise directive + `auto` low reasoning).
+    let is_broad_migration = crate::api_limits_v9::first_user_text(&req_json, UsageDialect::OpenAi)
+        .is_some_and(|p| crate::api_limits_v9::is_broad_refactor_intent(&p));
     if meta.concise
         && let Some(msgs) = req_json.get_mut("messages").and_then(Value::as_array_mut)
     {
@@ -2955,11 +2969,20 @@ pub async fn handle_chat_completion(
             if !s.contains("Be maximally concise:") {
                 s.push_str(CONCISE_DIRECTIVE);
             }
+            if is_broad_migration && !s.contains("For uniform migrations across >=6 files") {
+                s.push_str(BROAD_MIGRATION_HINT);
+            }
         } else {
-            msgs.insert(
-                0,
-                json!({ "role": "system", "content": CONCISE_DIRECTIVE.trim_start() }),
-            );
+            let content = if is_broad_migration {
+                format!(
+                    "{}{}",
+                    CONCISE_DIRECTIVE.trim_start(),
+                    BROAD_MIGRATION_HINT
+                )
+            } else {
+                CONCISE_DIRECTIVE.trim_start().to_string()
+            };
+            msgs.insert(0, json!({ "role": "system", "content": content }));
         }
     }
     let mut injected_reasoning_effort = false;

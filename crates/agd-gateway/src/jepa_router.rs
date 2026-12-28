@@ -195,6 +195,7 @@ pub struct RequestFeatures {
     pub error_severity: f32,
     pub deep_cue_score: f32,
     pub repeat_loop: bool,
+    pub has_log_or_traceback: bool,
 }
 
 fn world_model() -> &'static CodeJepaWorldModel {
@@ -462,9 +463,37 @@ pub fn extract_request_features(req_json: &Value) -> RequestFeatures {
         "borrow checker",
         "lifetime",
     ];
+    let is_real_debug_cue = |lower: &str| -> bool {
+        let mut search = lower;
+        let mut saw_real = false;
+        while let Some(pos) = search.find("debug") {
+            let after = &search[pos + "debug".len()..];
+            let is_noisy_desc = [
+                " output",
+                " log",
+                " noise",
+                " print",
+                " message",
+            ]
+            .iter()
+            .any(|suf| after.starts_with(suf));
+            if !is_noisy_desc {
+                saw_real = true;
+                break;
+            }
+            search = after;
+        }
+        saw_real
+    };
     let cue_hits = DEEP_CUES
         .iter()
-        .filter(|cue| user_lower.contains(**cue))
+        .filter(|cue| {
+            if **cue == "debug" {
+                is_real_debug_cue(&user_lower)
+            } else {
+                user_lower.contains(**cue)
+            }
+        })
         .count();
     let is_trivial_rename =
         user_lower.contains("rename") && user_lower.len() < 80 && error_severity == 0.0;
@@ -476,6 +505,10 @@ pub fn extract_request_features(req_json: &Value) -> RequestFeatures {
 
     let repeat_loop =
         latest_tool.contains("[Loop detected:") || latest_tool.contains("<conflict_oscillation>");
+    let latest_tool_l = latest_tool.to_ascii_lowercase();
+    let has_log_or_traceback = user_lower.contains(".log")
+        || latest_tool_l.contains("telemetry/debug log lines elided")
+        || latest_tool_l.contains("traceback (most recent call last)");
 
     RequestFeatures {
         turn_count,
@@ -487,6 +520,7 @@ pub fn extract_request_features(req_json: &Value) -> RequestFeatures {
         error_severity,
         deep_cue_score,
         repeat_loop,
+        has_log_or_traceback,
     }
 }
 
@@ -681,7 +715,7 @@ pub fn cascade_worth_speculating(
     if out_spread >= 5.0 || (in_spread >= 4.0 && std_cached > fast_cached) {
         return true;
     }
-    if has_real_assistant {
+    if has_real_assistant || features.has_log_or_traceback {
         return false;
     }
     if regime == RoutingRegime::SpeculativeDraft
@@ -960,6 +994,42 @@ mod tests {
             &feat_multi,
             false,
             3_000,
+        ));
+    }
+
+    #[test]
+    fn noisy_debug_output_does_not_force_deep_cue_and_log_guard_is_low_spread_only() {
+        let noisy_prompt = json!({
+            "messages": [{ "role": "user", "content": "run_tests.py prints a very large amount of debug output. Fix the failing suites." }]
+        });
+        let f_noisy = extract_request_features(&noisy_prompt);
+        assert_eq!(f_noisy.deep_cue_score, 0.0);
+
+        let real_debug = json!({
+            "messages": [{ "role": "user", "content": "Please debug the race condition in the worker pool." }]
+        });
+        let f_real = extract_request_features(&real_debug);
+        assert!(f_real.deep_cue_score >= 0.5);
+
+        let log_feat = RequestFeatures {
+            has_log_or_traceback: true,
+            ..Default::default()
+        };
+        assert!(!cascade_worth_speculating(
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "hf:zai-org/GLM-5.3-Flash",
+            RoutingRegime::PureFast,
+            &log_feat,
+            false,
+            800,
+        ));
+        assert!(cascade_worth_speculating(
+            "hf:moonshotai/Kimi-K3.1-Pro",
+            "hf:zai-org/GLM-5.3-Flash",
+            RoutingRegime::PureFast,
+            &log_feat,
+            false,
+            800,
         ));
     }
 }

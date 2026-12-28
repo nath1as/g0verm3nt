@@ -1590,6 +1590,7 @@ mod tests {
             error_severity: 0.0,
             deep_cue_score: 0.0,
             repeat_loop: false,
+            has_log_or_traceback: false,
         };
         let mut oai = json!({ "messages": [{ "role": "user", "content": "How many issues?" }] });
         assert!(apply_fast_no_think_controls(&mut oai, UsageDialect::OpenAi, "qwen4-35b-a3b", RoutingRegime::PureFast, &ok_feat, true, false));
