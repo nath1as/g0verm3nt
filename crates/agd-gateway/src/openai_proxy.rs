@@ -143,7 +143,7 @@ impl std::fmt::Debug for UpstreamOpenAiConfig {
     }
 }
 
-pub(crate) const CONCISE_DIRECTIVE: &str = "\nBe maximally concise: no preamble, no repeating the prompt, no post-edit recap; emit only tool calls or minimal final output. Batch independent read_file/edit_file/bash tool calls in parallel in one turn.";
+pub(crate) const CONCISE_DIRECTIVE: &str = "\nBe maximally concise: no preamble, no repeating the prompt, no post-edit recap; emit only tool calls or minimal final output. Batch independent read_file/edit_file/write_file/bash tool calls in parallel in one turn; do not read test files unless a test fails.";
 
 /// Per-request routing/metering context (strictly content-free).
 #[derive(Clone, Default)]
@@ -2535,6 +2535,12 @@ pub async fn handle_chat_completion(
                             &req_json,
                             UsageDialect::OpenAi,
                         )
+                        .or_else(|| {
+                            crate::api_limits_v12::try_zero_token_turn1_bootstrap(
+                                &req_json,
+                                UsageDialect::OpenAi,
+                            )
+                        })
                     })
                     .flatten()
             })
@@ -3028,6 +3034,20 @@ pub async fn handle_chat_completion(
             use_hosted_fast = false;
             req_json["model"] = Value::String(selected_model.clone());
         }
+    }
+    if tier_route == "fast"
+        && !use_hosted_fast
+        && let Some(perf) = meta.endpoint_perf.as_deref()
+        && perf.has_warm_standard_prefix(
+            &meta.tenant_id,
+            prefix_fp,
+            &std_perf_key,
+            now_unix_secs(),
+        )
+    {
+        selected_model = cfg.default_model.clone();
+        tier_route = "standard";
+        req_json["model"] = Value::String(selected_model.clone());
     }
     let primary_provider = if use_hosted_fast {
         None
@@ -3834,9 +3854,7 @@ pub async fn handle_chat_completion(
         let obs_key = format!("{obs_url}|{selected_model}");
         let had_think_leak = if injected_chat_template_kwargs {
             let body_s = String::from_utf8_lossy(&body);
-            body_s.contains("<think>")
-                || body_s.contains("\"reasoning_content\":\"")
-                || (meta.concise && ct_tok >= 64)
+            body_s.contains("<think>") || body_s.contains("\"reasoning_content\":\"")
         } else {
             false
         };

@@ -395,6 +395,26 @@ impl EndpointPerfTracker {
         }
     }
 
+    pub fn has_warm_standard_prefix(
+        &self,
+        tenant_id: &str,
+        prefix_fp: [u8; 32],
+        std_key: &str,
+        now_secs: u64,
+    ) -> bool {
+        let Ok(guard) = self.inner.lock() else {
+            return false;
+        };
+        guard
+            .warm_prefixes
+            .get(&(tenant_id.to_string(), prefix_fp))
+            .is_some_and(|warm| {
+                now_secs.saturating_sub(warm.last_seen_secs) <= WARM_PREFIX_TTL_SECS
+                    && warm.endpoint_key == std_key
+                    && warm.prompt_tokens >= 256
+            })
+    }
+
     pub fn should_prefer_warm_standard(
         &self,
         tenant_id: &str,

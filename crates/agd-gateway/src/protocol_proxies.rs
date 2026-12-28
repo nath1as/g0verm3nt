@@ -429,6 +429,12 @@ pub async fn handle_anthropic_messages(
                             &req_json,
                             UsageDialect::Anthropic,
                         )
+                        .or_else(|| {
+                            crate::api_limits_v12::try_zero_token_turn1_bootstrap(
+                                &req_json,
+                                UsageDialect::Anthropic,
+                            )
+                        })
                     })
                     .flatten()
             })
@@ -1313,6 +1319,12 @@ pub async fn handle_openai_responses(
                     &req_json,
                     UsageDialect::OpenAiResponses,
                 )
+                .or_else(|| {
+                    crate::api_limits_v12::try_zero_token_turn1_bootstrap(
+                        &req_json,
+                        UsageDialect::OpenAiResponses,
+                    )
+                })
             })
             .flatten()
     })

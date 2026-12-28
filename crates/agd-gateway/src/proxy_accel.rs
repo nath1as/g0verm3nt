@@ -1504,6 +1504,12 @@ pub(crate) fn find_all_file_contents_with_paths(
                 | "edit"
                 | "write"
                 | "replace_in_file"
+                | "list_files"
+                | "ls"
+                | "list_dir"
+                | "glob"
+                | "find_files"
+                | "grep"
         )
     };
 

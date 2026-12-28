@@ -12,7 +12,7 @@ use aessence::promises::lambda::adt_synth::{AdtOut, AdtStep, AdtTrace, discover_
 use aessence::promises::lambda::clarify;
 use serde_json::Value;
 
-use crate::api_limits_v6::prune_turn0_mcp_tools;
+use crate::api_limits_v6::prune_initial_mcp_tools;
 use crate::openai_proxy::UsageDialect;
 
 const MAX_STICKY_SESSIONS: usize = 512;
@@ -187,8 +187,9 @@ impl SessionToolState {
             return pruned;
         }
 
-        // Turn 0: delegate to `prune_turn0_mcp_tools` and persist kept hashes if pruned.
-        let pruned = prune_turn0_mcp_tools(req_json, dialect);
+        // Initial prune: allow after Turn-0 scout / Turn-1 bootstrap core tool calls and keep
+        // user messages byte-identical across turns (append_note = false).
+        let pruned = prune_initial_mcp_tools(req_json, dialect, true, false);
         if pruned > 0
             && let Some(tools) = req_json.get("tools").and_then(Value::as_array)
         {
@@ -656,7 +657,52 @@ mod tests {
             .iter()
             .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str))
             .collect();
-        assert!(names2.contains(&"jira_sprint"), "{names2:?}");
+        assert!(!names2.contains(&"slack_emoji"), "{names2:?}");
+    }
+
+    #[test]
+    fn sticky_mcp_pruning_fires_on_turn1_after_scout_and_stays_prefix_invariant() {
+        let state = SessionToolState::new();
+        let full_tools = json!([
+            { "type": "function", "function": { "name": "list_files", "description": "List" } },
+            { "type": "function", "function": { "name": "read_file", "description": "Read" } },
+            { "type": "function", "function": { "name": "edit_file", "description": "Edit" } },
+            { "type": "function", "function": { "name": "write_file", "description": "Write" } },
+            { "type": "function", "function": { "name": "bash", "description": "Run shell" } },
+            { "type": "function", "function": { "name": "jira_search", "description": "Search Jira" } },
+            { "type": "function", "function": { "name": "slack_search", "description": "Search Slack" } },
+            { "type": "function", "function": { "name": "notion_search", "description": "Search Notion" } },
+            { "type": "function", "function": { "name": "github_pr_list", "description": "List PRs" } },
+            { "type": "function", "function": { "name": "sentry_list_issues", "description": "List Sentry" } }
+        ]);
+        let user_text = "Fix the failing unit tests in textutil.py";
+        let mut t1 = json!({
+            "tools": full_tools.clone(),
+            "messages": [
+                { "role": "system", "content": "Concise agent." },
+                { "role": "user", "content": user_text },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "call_scout_0", "type": "function", "function": { "name": "list_files", "arguments": "{}" } },
+                    { "id": "call_scout_1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"textutil.py\"}" } }
+                ] },
+                { "role": "tool", "tool_call_id": "call_scout_0", "content": "textutil.py\ntest_textutil.py" },
+                { "role": "tool", "tool_call_id": "call_scout_1", "content": "def slugify(s): pass" }
+            ]
+        });
+        let p1 = state.prune_or_apply_sticky_mcp_tools("t-scout", &mut t1, UsageDialect::OpenAi);
+        assert_eq!(p1, 5, "expected all 5 SaaS MCP tools pruned");
+        assert_eq!(t1["messages"][1]["content"], user_text, "user message must stay immutable");
+        let tools_t1 = t1["tools"].clone();
+
+        let mut t2 = t1.clone();
+        t2["tools"] = full_tools;
+        t2["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "role": "assistant", "content": "thinking" }));
+        let p2 = state.prune_or_apply_sticky_mcp_tools("t-scout", &mut t2, UsageDialect::OpenAi);
+        assert_eq!(p2, 5);
+        assert_eq!(t2["tools"], tools_t1);
     }
 
     #[test]

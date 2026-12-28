@@ -613,10 +613,22 @@ fn is_safe_readonly_check_cmd(cmd: &str) -> bool {
         "pytest",
         "python3 -m pytest",
         "python -m pytest",
+        "python3 -m unittest",
+        "python -m unittest",
+        "python3 run_tests.py",
+        "python3 run_checks.py",
+        "python run_tests.py",
+        "python run_checks.py",
         "cargo test",
         "cargo check",
+        "cargo nextest",
         "npm test",
+        "npm run test",
         "pnpm test",
+        "vitest",
+        "jest",
+        "npx vitest",
+        "npx jest",
         "go test",
         "tsc --noEmit",
     ];
@@ -757,17 +769,347 @@ fn response_tool_names(resp_json: &Value, dialect: UsageDialect) -> Vec<String> 
     }
 }
 
+fn infer_check_command_from_listing(listing: &str) -> Option<&'static str> {
+    let mut has_cargo = false;
+    let mut has_run_tests = false;
+    let mut has_run_checks = false;
+    let mut has_py_test = false;
+    let mut has_go_mod = false;
+    for raw in listing.lines() {
+        let p = raw.trim().trim_start_matches("./");
+        let base = p.rsplit('/').next().unwrap_or(p);
+        if base == "run_tests.py" {
+            has_run_tests = true;
+        } else if base == "run_checks.py" {
+            has_run_checks = true;
+        } else if base == "Cargo.toml" {
+            has_cargo = true;
+        } else if base == "go.mod" {
+            has_go_mod = true;
+        } else if base.ends_with(".py") && (base.starts_with("test_") || base.ends_with("_test.py"))
+        {
+            has_py_test = true;
+        }
+    }
+    if has_run_tests {
+        Some("python3 run_tests.py")
+    } else if has_run_checks {
+        Some("python3 run_checks.py")
+    } else if has_cargo {
+        Some("cargo test --offline")
+    } else if has_py_test {
+        Some("python3 -m unittest -q")
+    } else if has_go_mod {
+        Some("go test ./...")
+    } else {
+        None
+    }
+}
+
+fn infer_check_command_from_history(req_json: &Value, dialect: UsageDialect) -> Option<String> {
+    if let Some(first_u) = crate::api_limits_v9::first_user_text(req_json, dialect)
+        && let Some(cmd) = crate::api_limits_v12::extract_allowlisted_test_cmd(&first_u)
+    {
+        return Some(cmd.to_string());
+    }
+    let items = match dialect {
+        UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array)?,
+        _ => req_json.get("messages").and_then(Value::as_array)?,
+    };
+    let mut list_ids: HashSet<String> = HashSet::new();
+    for item in items {
+        if let Some(tcs) = item.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                let name = tc
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(name.as_str(), "list_files" | "ls" | "list_dir")
+                    && let Some(id) = tc.get("id").and_then(Value::as_str)
+                {
+                    list_ids.insert(id.to_string());
+                }
+            }
+        }
+        if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+            for b in blocks {
+                if b.get("type").and_then(Value::as_str) == Some("tool_use")
+                    && matches!(
+                        b.get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "list_files" | "ls" | "list_dir"
+                    )
+                    && let Some(id) = b.get("id").and_then(Value::as_str)
+                {
+                    list_ids.insert(id.to_string());
+                }
+            }
+        }
+        if item.get("type").and_then(Value::as_str) == Some("function_call")
+            && matches!(
+                item.get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "list_files" | "ls" | "list_dir"
+            )
+            && let Some(id) = item
+                .get("call_id")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+        {
+            list_ids.insert(id.to_string());
+        }
+    }
+    if list_ids.is_empty() {
+        return None;
+    }
+    for item in items {
+        let out_opt = match dialect {
+            UsageDialect::OpenAi
+                if item.get("role").and_then(Value::as_str) == Some("tool")
+                    && item
+                        .get("tool_call_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| list_ids.contains(id)) =>
+            {
+                item.get("content").and_then(Value::as_str)
+            }
+            UsageDialect::Anthropic => item.get("content").and_then(Value::as_array).and_then(|bs| {
+                bs.iter()
+                    .find(|b| {
+                        b.get("type").and_then(Value::as_str) == Some("tool_result")
+                            && b.get("tool_use_id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| list_ids.contains(id))
+                    })
+                    .and_then(|b| b.get("content").and_then(Value::as_str))
+            }),
+            UsageDialect::OpenAiResponses
+                if item.get("type").and_then(Value::as_str) == Some("function_call_output")
+                    && item
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| list_ids.contains(id)) =>
+            {
+                item.get("output").and_then(Value::as_str)
+            }
+            _ => None,
+        };
+        if let Some(txt) = out_opt
+            && let Some(cmd) = infer_check_command_from_listing(txt)
+        {
+            return Some(cmd.to_string());
+        }
+    }
+    None
+}
+
+fn collect_edit_and_fail_state(
+    req_json: &Value,
+    resp_json: &Value,
+    dialect: UsageDialect,
+) -> (HashSet<String>, bool) {
+    let mut edited = HashSet::new();
+    let mut saw_fail = false;
+    let mut call_meta: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+    let norm_path = |p: &str| p.trim().trim_start_matches("./").to_string();
+    let is_edit_name = |n: &str| {
+        matches!(
+            n.to_ascii_lowercase().as_str(),
+            "edit_file" | "write_file" | "apply_patch" | "str_replace_editor" | "edit" | "write"
+        )
+    };
+    let is_exec_name = |n: &str| {
+        matches!(
+            n.to_ascii_lowercase().as_str(),
+            "bash" | "shell" | "run_command" | "exec" | "execute" | "terminal"
+        )
+    };
+    let extract_path = |v: &Value| {
+        ["path", "file_path", "filename"]
+            .into_iter()
+            .find_map(|k| v.get(k).and_then(Value::as_str))
+            .map(norm_path)
+    };
+
+    if let Some(items) = match dialect {
+        UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array),
+        _ => req_json.get("messages").and_then(Value::as_array),
+    } {
+        for item in items {
+            if let Some(tcs) = item.get("tool_calls").and_then(Value::as_array) {
+                for tc in tcs {
+                    if let Some(id) = tc.get("id").and_then(Value::as_str)
+                        && let Some(name) = tc.pointer("/function/name").and_then(Value::as_str)
+                    {
+                        let path = tc
+                            .pointer("/function/arguments")
+                            .and_then(Value::as_str)
+                            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                            .and_then(|v| extract_path(&v));
+                        call_meta.insert(id.to_string(), (name.to_string(), path));
+                    }
+                }
+            }
+            if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+                for b in blocks {
+                    if b.get("type").and_then(Value::as_str) == Some("tool_use")
+                        && let Some(id) = b.get("id").and_then(Value::as_str)
+                        && let Some(name) = b.get("name").and_then(Value::as_str)
+                    {
+                        let path = b.get("input").and_then(extract_path);
+                        call_meta.insert(id.to_string(), (name.to_string(), path));
+                    }
+                }
+            }
+            if item.get("type").and_then(Value::as_str) == Some("function_call")
+                && let Some(id) = item
+                    .get("call_id")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                && let Some(name) = item.get("name").and_then(Value::as_str)
+            {
+                let path = item
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .and_then(|v| extract_path(&v));
+                call_meta.insert(id.to_string(), (name.to_string(), path));
+            }
+
+            let results: Vec<(Option<&str>, Option<&str>)> = match dialect {
+                UsageDialect::OpenAi
+                    if item.get("role").and_then(Value::as_str) == Some("tool") =>
+                {
+                    vec![(
+                        item.get("tool_call_id").and_then(Value::as_str),
+                        item.get("content").and_then(Value::as_str),
+                    )]
+                }
+                UsageDialect::Anthropic => item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .map(|bs| {
+                        bs.iter()
+                            .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+                            .map(|b| {
+                                (
+                                    b.get("tool_use_id").and_then(Value::as_str),
+                                    b.get("content").and_then(Value::as_str),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                UsageDialect::OpenAiResponses
+                    if item.get("type").and_then(Value::as_str) == Some("function_call_output") =>
+                {
+                    vec![(
+                        item.get("call_id").and_then(Value::as_str),
+                        item.get("output").and_then(Value::as_str),
+                    )]
+                }
+                _ => Vec::new(),
+            };
+            for (cid_opt, txt_opt) in results {
+                let (Some(cid), Some(txt)) = (cid_opt, txt_opt) else {
+                    continue;
+                };
+                let Some((name, path_opt)) = call_meta.get(cid) else {
+                    continue;
+                };
+                let tl = txt.trim().to_ascii_lowercase();
+                if is_edit_name(name)
+                    && !tl.starts_with("error")
+                    && !tl.starts_with("edit failed")
+                    && let Some(p) = path_opt
+                {
+                    edited.insert(p.clone());
+                } else if is_exec_name(name)
+                    && (txt.contains("FAILED")
+                        || txt.contains("AssertionError")
+                        || txt.contains("Traceback")
+                        || txt.contains("error[")
+                        || txt.contains("panicked at")
+                        || txt.contains("[exit 1")
+                        || txt.contains("[exit 2")
+                        || txt.contains("[exit 101"))
+                {
+                    saw_fail = true;
+                }
+            }
+        }
+    }
+
+    // Also include edits emitted in the current response turn.
+    match dialect {
+        UsageDialect::OpenAi => {
+            if let Some(tcs) = resp_json
+                .pointer("/choices/0/message/tool_calls")
+                .and_then(Value::as_array)
+            {
+                for tc in tcs {
+                    let name = tc.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
+                    if is_edit_name(name)
+                        && let Some(raw) = tc.pointer("/function/arguments").and_then(Value::as_str)
+                        && let Ok(v) = serde_json::from_str::<Value>(raw)
+                        && let Some(p) = extract_path(&v)
+                    {
+                        edited.insert(p);
+                    }
+                }
+            }
+        }
+        UsageDialect::Anthropic => {
+            if let Some(blocks) = resp_json.get("content").and_then(Value::as_array) {
+                for b in blocks {
+                    if b.get("type").and_then(Value::as_str) == Some("tool_use")
+                        && is_edit_name(b.get("name").and_then(Value::as_str).unwrap_or(""))
+                        && let Some(p) = b.get("input").and_then(extract_path)
+                    {
+                        edited.insert(p);
+                    }
+                }
+            }
+        }
+        UsageDialect::OpenAiResponses => {
+            if let Some(items) = resp_json.get("output").and_then(Value::as_array) {
+                for it in items {
+                    if it.get("type").and_then(Value::as_str) == Some("function_call")
+                        && is_edit_name(it.get("name").and_then(Value::as_str).unwrap_or(""))
+                        && let Some(raw) = it.get("arguments").and_then(Value::as_str)
+                        && let Ok(v) = serde_json::from_str::<Value>(raw)
+                        && let Some(p) = extract_path(&v)
+                    {
+                        edited.insert(p);
+                    }
+                }
+            }
+        }
+    }
+
+    (edited, saw_fail)
+}
+
 /// 2b. Speculative Edit+Verify Fusion (`X-Agd-Auto-Verify: true`):
 /// when the model emits a clean verified edit and the preceding assistant turn ran a safe
-/// read-only check command, append that exact check command in the same turn.
+/// read-only check command (or the prompt/workspace uniquely identifies one), append that
+/// exact check command in the same turn.
 pub fn maybe_fuse_edit_and_verify(
     req_json: &Value,
     resp_json: &mut Value,
     dialect: UsageDialect,
 ) -> usize {
     // Never interrupt broad multi-file refactors after editing one file.
-    if let Some(first_u) = crate::api_limits_v9::first_user_text(req_json, dialect)
-        && crate::api_limits_v9::is_broad_refactor_intent(&first_u)
+    let first_u_opt = crate::api_limits_v9::first_user_text(req_json, dialect);
+    if let Some(ref first_u) = first_u_opt
+        && crate::api_limits_v9::is_broad_refactor_intent(first_u)
     {
         return 0;
     }
@@ -787,7 +1129,22 @@ pub fn maybe_fuse_edit_and_verify(
     if !verify_semantic_draft(req_json, resp_json, dialect).ok {
         return 0;
     }
-    let Some(cmd) = find_previous_check_command(req_json, dialect, &exec_spec.name) else {
+
+    // Safety guard: on non-failing multi-file tasks, only fuse once every named non-test code
+    // file has been edited/written across history + current response.
+    if let Some(ref first_u) = first_u_opt {
+        let named = crate::api_limits_v12::extract_all_prompt_code_files(first_u);
+        if named.len() >= 2 {
+            let (edited, saw_fail) = collect_edit_and_fail_state(req_json, resp_json, dialect);
+            if !saw_fail && named.iter().any(|f| !edited.contains(f)) {
+                return 0;
+            }
+        }
+    }
+
+    let Some(cmd) = find_previous_check_command(req_json, dialect, &exec_spec.name)
+        .or_else(|| infer_check_command_from_history(req_json, dialect))
+    else {
         return 0;
     };
     let mut args = serde_json::Map::new();
@@ -1193,6 +1550,86 @@ mod tests {
         assert_eq!(tcs.len(), 2);
         assert_eq!(tcs[1]["function"]["name"], "bash");
         assert!(tcs[1]["function"]["arguments"].as_str().unwrap().contains("cargo test --lib"));
+    }
+
+    #[test]
+    fn edit_verify_fusion_supports_python_runners_workspace_inference_and_multifile_guard() {
+        assert!(is_safe_readonly_check_cmd("python3 -m unittest -q"));
+        assert!(is_safe_readonly_check_cmd("python3 run_checks.py"));
+        assert!(is_safe_readonly_check_cmd("python3 run_tests.py"));
+
+        // Workspace-inferred `unittest` fusion when no previous bash command ran.
+        let req_ws = json!({
+            "tools": [
+                { "type": "function", "function": { "name": "list_files", "parameters": { "properties": {} } } },
+                { "type": "function", "function": { "name": "read_file", "parameters": { "properties": { "path": { "type": "string" } } } } },
+                { "type": "function", "function": { "name": "edit_file", "parameters": { "properties": { "path": { "type": "string" }, "old_string": { "type": "string" }, "new_string": { "type": "string" } } } } },
+                { "type": "function", "function": { "name": "bash", "parameters": { "properties": { "command": { "type": "string" } } } } }
+            ],
+            "messages": [
+                { "role": "user", "content": "The unit tests fail. Fix textutil.py." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "l1", "type": "function", "function": { "name": "list_files", "arguments": "{}" } },
+                    { "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"textutil.py\"}" } }
+                ] },
+                { "role": "tool", "tool_call_id": "l1", "content": "textutil.py\ntest_textutil.py" },
+                { "role": "tool", "tool_call_id": "r1", "content": "def slugify(a):\n    return a\n" }
+            ]
+        });
+        let mut resp_edit = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{ "id": "e1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"textutil.py\",\"old_string\":\"return a\",\"new_string\":\"return a.strip()\"}" } }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        assert_eq!(maybe_fuse_edit_and_verify(&req_ws, &mut resp_edit, UsageDialect::OpenAi), 1);
+        let tcs = resp_edit["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+        assert_eq!(tcs.len(), 2);
+        assert!(tcs[1]["function"]["arguments"].as_str().unwrap().contains("python3 -m unittest -q"));
+
+        // Non-failing multi-file task must NOT fuse until all named non-test code files are edited.
+        let req_multi = json!({
+            "tools": req_ws["tools"].clone(),
+            "messages": [
+                { "role": "user", "content": "Move parse_duration from `cli.py` into new module `durations.py`, and update `scheduler.py`." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "l1", "type": "function", "function": { "name": "list_files", "arguments": "{}" } },
+                    { "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"cli.py\"}" } },
+                    { "id": "r2", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"scheduler.py\"}" } }
+                ] },
+                { "role": "tool", "tool_call_id": "l1", "content": "cli.py\nscheduler.py\ntest_cli.py" },
+                { "role": "tool", "tool_call_id": "r1", "content": "def parse_duration(s):\n    return s\n" },
+                { "role": "tool", "tool_call_id": "r2", "content": "from cli import parse_duration\n" }
+            ]
+        });
+        let mut resp_partial = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{ "id": "e1", "type": "function", "function": { "name": "write_file", "arguments": "{\"path\":\"durations.py\",\"content\":\"def f(): pass\"}" } }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        assert_eq!(maybe_fuse_edit_and_verify(&req_multi, &mut resp_partial, UsageDialect::OpenAi), 0);
+
+        let mut resp_complete = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [
+                        { "id": "e1", "type": "function", "function": { "name": "write_file", "arguments": "{\"path\":\"durations.py\",\"content\":\"def parse_duration(s): return s\"}" } },
+                        { "id": "e2", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"cli.py\",\"old_string\":\"def parse_duration(s):\\n    return s\",\"new_string\":\"from durations import parse_duration\"}" } },
+                        { "id": "e3", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"scheduler.py\",\"old_string\":\"from cli import parse_duration\",\"new_string\":\"from durations import parse_duration\"}" } }
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        assert_eq!(maybe_fuse_edit_and_verify(&req_multi, &mut resp_complete, UsageDialect::OpenAi), 1);
     }
 
     #[test]

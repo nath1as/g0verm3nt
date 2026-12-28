@@ -810,14 +810,91 @@ fn tool_desc_of(tool: &Value) -> &str {
         .unwrap_or("")
 }
 
-fn is_core_coding_tool(name: &str) -> bool {
+pub(crate) fn is_core_coding_tool(name: &str) -> bool {
     let l = name.to_ascii_lowercase();
+    const EXTERNAL_PREFIXES: &[&str] = &[
+        "jira_",
+        "slack_",
+        "sentry_",
+        "notion_",
+        "linear_",
+        "github_",
+        "datadog_",
+        "prometheus_",
+        "pagerduty_",
+        "calendar_",
+        "confluence_",
+        "mcp_",
+    ];
+    if EXTERNAL_PREFIXES.iter().any(|p| l.starts_with(p)) {
+        return false;
+    }
+    if matches!(l.as_str(), "ls" | "rg" | "find" | "cat") {
+        return true;
+    }
     [
-        "read", "write", "edit", "str_replace", "bash", "shell", "run", "grep", "glob", "find",
-        "ls", "search", "test", "apply_patch",
+        "read",
+        "write",
+        "edit",
+        "str_replace",
+        "apply_patch",
+        "replace_in_file",
+        "bash",
+        "shell",
+        "run_command",
+        "exec",
+        "terminal",
+        "list_files",
+        "list_dir",
+        "glob",
+        "find_files",
+        "find_by_name",
+        "grep",
+        "ripgrep",
+        "code_search",
+        "file_search",
+        "search_code",
+        "view_file",
+        "get_file",
+        "open_file",
+        "create_file",
     ]
     .iter()
     .any(|k| l.contains(k))
+}
+
+fn collect_history_tool_call_names(req_json: &Value, dialect: UsageDialect) -> Vec<String> {
+    let mut names = Vec::new();
+    let Some(items) = (match dialect {
+        UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array),
+        _ => req_json.get("messages").and_then(Value::as_array),
+    }) else {
+        return names;
+    };
+    for item in items {
+        if let Some(tcs) = item.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                if let Some(n) = tc.pointer("/function/name").and_then(Value::as_str) {
+                    names.push(n.to_string());
+                }
+            }
+        }
+        if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+            for b in blocks {
+                if b.get("type").and_then(Value::as_str) == Some("tool_use")
+                    && let Some(n) = b.get("name").and_then(Value::as_str)
+                {
+                    names.push(n.to_string());
+                }
+            }
+        }
+        if item.get("type").and_then(Value::as_str) == Some("function_call")
+            && let Some(n) = item.get("name").and_then(Value::as_str)
+        {
+            names.push(n.to_string());
+        }
+    }
+    names
 }
 
 fn lexical_tokens(text: &str) -> HashSet<String> {
@@ -832,6 +909,19 @@ fn lexical_tokens(text: &str) -> HashSet<String> {
 /// Never runs after Turn 0 (zero mid-session KV-prefix breaks). Keeps core coding tools plus the
 /// top 4 lexical matches against the user query; summarizes deferred tools in 1 line.
 pub fn prune_turn0_mcp_tools(req_json: &mut Value, dialect: UsageDialect) -> usize {
+    prune_initial_mcp_tools(req_json, dialect, false, true)
+}
+
+/// Initial MCP tool pruning shared by `prune_turn0_mcp_tools` and `SessionToolState`.
+/// When `allow_core_history` is true, allows pruning even after Turn-0 scout / Turn-1 bootstrap
+/// as long as every prior tool call in history is a core coding tool.
+/// Always builds lexical query tokens from `first_user_text` for KV-prefix invariance.
+pub(crate) fn prune_initial_mcp_tools(
+    req_json: &mut Value,
+    dialect: UsageDialect,
+    allow_core_history: bool,
+    append_note: bool,
+) -> usize {
     let tool_count = req_json
         .get("tools")
         .and_then(Value::as_array)
@@ -840,8 +930,7 @@ pub fn prune_turn0_mcp_tools(req_json: &mut Value, dialect: UsageDialect) -> usi
         return 0;
     }
 
-    // Strict Turn-0 guard: no tool results and <= 2 non-system messages.
-    let (non_sys, has_tool_hist, query_text) = match dialect {
+    let (non_sys, has_tool_hist) = match dialect {
         UsageDialect::OpenAiResponses => {
             let Some(items) = req_json.get("input").and_then(Value::as_array) else {
                 return 0;
@@ -852,21 +941,14 @@ pub fn prune_turn0_mcp_tools(req_json: &mut Value, dialect: UsageDialect) -> usi
                     Some("function_call" | "function_call_output")
                 )
             });
-            let mut q = String::new();
-            let mut ns = 0usize;
-            for it in items {
-                let role = it.get("role").and_then(Value::as_str).unwrap_or("");
-                if role != "system" && role != "developer" {
-                    ns += 1;
-                }
-                if role == "user"
-                    && let Some(c) = it.get("content").and_then(Value::as_str)
-                {
-                    q.push(' ');
-                    q.push_str(c);
-                }
-            }
-            (ns, has_th, q)
+            let ns = items
+                .iter()
+                .filter(|it| {
+                    let role = it.get("role").and_then(Value::as_str).unwrap_or("");
+                    role != "system" && role != "developer"
+                })
+                .count();
+            (ns, has_th)
         }
         _ => {
             let Some(msgs) = req_json.get("messages").and_then(Value::as_array) else {
@@ -884,28 +966,30 @@ pub fn prune_turn0_mcp_tools(req_json: &mut Value, dialect: UsageDialect) -> usi
                         })
                     })
             });
-            let mut q = String::new();
-            let mut ns = 0usize;
-            for m in msgs {
-                let role = m.get("role").and_then(Value::as_str).unwrap_or("");
-                if role != "system" && role != "developer" {
-                    ns += 1;
-                }
-                if role == "user"
-                    && let Some(c) = m.get("content").and_then(Value::as_str)
-                {
-                    q.push(' ');
-                    q.push_str(c);
-                }
-            }
-            (ns, has_th, q)
+            let ns = msgs
+                .iter()
+                .filter(|m| {
+                    let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+                    role != "system" && role != "developer"
+                })
+                .count();
+            (ns, has_th)
         }
     };
 
-    if has_tool_hist || non_sys > 2 {
+    if has_tool_hist {
+        if !allow_core_history {
+            return 0;
+        }
+        let hist_names = collect_history_tool_call_names(req_json, dialect);
+        if hist_names.is_empty() || !hist_names.iter().all(|n| is_core_coding_tool(n)) {
+            return 0;
+        }
+    } else if non_sys > 2 {
         return 0;
     }
 
+    let query_text = crate::api_limits_v9::first_user_text(req_json, dialect).unwrap_or_default();
     let q_toks = lexical_tokens(&query_text);
     let Some(Value::Array(tools)) = req_json.get("tools").cloned() else {
         return 0;
@@ -953,22 +1037,24 @@ pub fn prune_turn0_mcp_tools(req_json: &mut Value, dialect: UsageDialect) -> usi
     if let Some(obj) = req_json.as_object_mut() {
         obj.insert("tools".to_string(), Value::Array(kept));
     }
-    let note = format!(
-        "\n[available_tools_deferred: {}]",
-        deferred_names.join(", ")
-    );
-    let items = match dialect {
-        UsageDialect::OpenAiResponses => req_json.get_mut("input").and_then(Value::as_array_mut),
-        _ => req_json.get_mut("messages").and_then(Value::as_array_mut),
-    };
-    if let Some(arr) = items
-        && let Some(u) = arr
-            .iter_mut()
-            .rev()
-            .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
-        && let Some(Value::String(s)) = u.get_mut("content")
-    {
-        s.push_str(&note);
+    if append_note {
+        let note = format!(
+            "\n[available_tools_deferred: {}]",
+            deferred_names.join(", ")
+        );
+        let items = match dialect {
+            UsageDialect::OpenAiResponses => req_json.get_mut("input").and_then(Value::as_array_mut),
+            _ => req_json.get_mut("messages").and_then(Value::as_array_mut),
+        };
+        if let Some(arr) = items
+            && let Some(u) = arr
+                .iter_mut()
+                .rev()
+                .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+            && let Some(Value::String(s)) = u.get_mut("content")
+        {
+            s.push_str(&note);
+        }
     }
     pruned
 }
@@ -1115,5 +1201,21 @@ mod tests {
         assert!(kept_names.contains(&"sentry_list_issues"));
         assert!(!kept_names.contains(&"calendar_book_room"));
         assert!(req["messages"][0]["content"].as_str().unwrap().contains("available_tools_deferred"));
+    }
+
+    #[test]
+    fn core_coding_tool_rejects_external_saas_search_tools() {
+        assert!(!is_core_coding_tool("jira_search"));
+        assert!(!is_core_coding_tool("slack_search"));
+        assert!(!is_core_coding_tool("notion_search"));
+        assert!(!is_core_coding_tool("sentry_list_issues"));
+        assert!(is_core_coding_tool("list_files"));
+        assert!(is_core_coding_tool("read_file"));
+        assert!(is_core_coding_tool("edit_file"));
+        assert!(is_core_coding_tool("write_file"));
+        assert!(is_core_coding_tool("bash"));
+        assert!(is_core_coding_tool("grep"));
+        assert!(is_core_coding_tool("ls"));
+        assert!(is_core_coding_tool("code_search"));
     }
 }

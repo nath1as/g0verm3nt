@@ -10,8 +10,10 @@ use crate::api_limits_v9::{first_user_text, is_broad_refactor_intent};
 use crate::openai_proxy::UsageDialect;
 use crate::proxy_accel::SynthesizedToolCall;
 
-const MAX_SCOUT_CALLS: usize = 6;
-const MAX_SCOUT_FILES: usize = 4;
+const MAX_SCOUT_CALLS: usize = 10;
+const MAX_SCOUT_FILES: usize = 8;
+const MAX_BOOT_STEM_FILES: usize = 10;
+const MAX_BOOT_SMALL_WS_CALLS: usize = 8;
 
 const ALLOWLISTED_TEST_CMDS: &[&str] = &[
     "python3 run_tests.py",
@@ -136,7 +138,7 @@ fn is_turn0(req_json: &Value, dialect: UsageDialect) -> bool {
     has_user
 }
 
-fn extract_allowlisted_test_cmd(prompt: &str) -> Option<&'static str> {
+pub(crate) fn extract_allowlisted_test_cmd(prompt: &str) -> Option<&'static str> {
     let pl = prompt.to_ascii_lowercase();
     ALLOWLISTED_TEST_CMDS
         .iter()
@@ -149,7 +151,41 @@ fn is_runner_file(path: &str) -> bool {
     matches!(base.as_str(), "run_tests.py" | "run_checks.py" | "cases.py")
 }
 
-fn extract_prompt_code_files(prompt: &str) -> Vec<String> {
+fn is_test_code_file(path: &str) -> bool {
+    let pl = path.to_ascii_lowercase();
+    let base = pl.rsplit('/').next().unwrap_or(&pl);
+    pl.starts_with("tests/")
+        || pl.contains("/tests/")
+        || base.starts_with("test_")
+        || base.ends_with("_test.py")
+        || base.ends_with("_test.rs")
+        || base.ends_with("_test.go")
+        || base.ends_with(".test.ts")
+        || base.ends_with(".test.js")
+}
+
+fn is_preceded_by_create_phrase(prompt_lower: &str, token: &str) -> bool {
+    let tok_l = token.to_ascii_lowercase();
+    let Some(pos) = prompt_lower.find(&tok_l) else {
+        return false;
+    };
+    let mut start = pos.saturating_sub(32);
+    while start < pos && !prompt_lower.is_char_boundary(start) {
+        start += 1;
+    }
+    let prefix = &prompt_lower[start..pos];
+    [
+        "new module",
+        "new file",
+        "create ",
+        "into a new",
+        "add a new",
+    ]
+    .iter()
+    .any(|p| prefix.contains(p))
+}
+
+fn extract_raw_prompt_code_files(prompt: &str) -> Vec<String> {
     let mut all = Vec::new();
     let mut seen = BTreeSet::new();
     for raw in prompt.split(|c: char| {
@@ -181,6 +217,23 @@ fn extract_prompt_code_files(prompt: &str) -> Vec<String> {
             all.push(cleaned.to_string());
         }
     }
+    all
+}
+
+/// All non-runner, non-test code filenames explicitly named in the user prompt.
+pub(crate) fn extract_all_prompt_code_files(prompt: &str) -> Vec<String> {
+    extract_raw_prompt_code_files(prompt)
+        .into_iter()
+        .filter(|p| !is_runner_file(p) && !is_test_code_file(p))
+        .collect()
+}
+
+fn extract_prompt_code_files(prompt: &str) -> Vec<String> {
+    let pl = prompt.to_ascii_lowercase();
+    let all: Vec<String> = extract_raw_prompt_code_files(prompt)
+        .into_iter()
+        .filter(|p| !is_preceded_by_create_phrase(&pl, p))
+        .collect();
     let non_runner: Vec<String> = all
         .iter()
         .filter(|p| !is_runner_file(p))
@@ -249,6 +302,420 @@ pub fn try_zero_token_turn0_scout(
                 family: "turn0_scout",
             });
             idx += 1;
+        }
+    }
+
+    (!calls.is_empty()).then_some(calls)
+}
+
+fn extract_quoted_identifiers(prompt: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for delim in ['`', '\'', '"'] {
+        let mut rest = prompt;
+        while let Some(open) = rest.find(delim) {
+            let after = &rest[open + delim.len_utf8()..];
+            let Some(close) = after.find(delim) else {
+                break;
+            };
+            let inner = after[..close].trim();
+            let ident = inner.split('.').next().unwrap_or(inner);
+            if !ident.is_empty()
+                && ident.len() <= 64
+                && ident
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                out.insert(ident.to_ascii_lowercase());
+            }
+            rest = &after[close + delim.len_utf8()..];
+        }
+    }
+    out
+}
+
+fn file_stem_lower(path: &str) -> String {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    base.rsplit_once('.')
+        .map_or(base, |(stem, _)| stem)
+        .to_ascii_lowercase()
+}
+
+fn infer_test_cmd_from_workspace(files: &[String]) -> Option<&'static str> {
+    let mut has_cargo = false;
+    let mut has_run_tests = false;
+    let mut has_run_checks = false;
+    let mut has_py_test = false;
+    let mut has_go_mod = false;
+    for f in files {
+        let base = f.rsplit('/').next().unwrap_or(f);
+        if base == "run_tests.py" {
+            has_run_tests = true;
+        } else if base == "run_checks.py" {
+            has_run_checks = true;
+        } else if base == "Cargo.toml" {
+            has_cargo = true;
+        } else if base == "go.mod" {
+            has_go_mod = true;
+        } else if base.ends_with(".py") && (base.starts_with("test_") || base.ends_with("_test.py"))
+        {
+            has_py_test = true;
+        }
+    }
+    if has_run_tests {
+        Some("python3 run_tests.py")
+    } else if has_run_checks {
+        Some("python3 run_checks.py")
+    } else if has_cargo {
+        Some("cargo test --offline")
+    } else if has_py_test {
+        Some("python3 -m unittest -q")
+    } else if has_go_mod {
+        Some("go test ./...")
+    } else {
+        None
+    }
+}
+
+fn extract_diag_matching_workspace_files(diag: &str, ws_files: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in diag.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '`' | '\'' | '"' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'
+            )
+    }) {
+        let clean = raw
+            .trim_start_matches("./")
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('.');
+        if clean.is_empty() || !is_code_ext(clean) {
+            continue;
+        }
+        let resolved = if let Some(exact) = ws_files.iter().find(|f| f.as_str() == clean) {
+            Some(exact.clone())
+        } else if clean.starts_with('/') {
+            ws_files
+                .iter()
+                .find(|f| clean.ends_with(&format!("/{f}")))
+                .cloned()
+        } else {
+            ws_files
+                .iter()
+                .find(|f| f.rsplit('/').next().unwrap_or(f.as_str()) == clean)
+                .cloned()
+        };
+        if let Some(p) = resolved
+            && seen.insert(p.clone())
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn is_failing_output_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "failed",
+        "assertionerror",
+        "traceback",
+        "error[",
+        "panicked at",
+        "[exit 1",
+        "[exit 2",
+        "[exit 101",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+}
+
+/// Zero-token Turn-1 workspace bootstrap immediately following Turn-0 scout:
+/// infers a read-only test command when Turn 0 didn't run one on a bug-fix prompt, and
+/// pre-loads unread target code files resolved against `list_files` in one parallel batch.
+pub fn try_zero_token_turn1_bootstrap(
+    req_json: &Value,
+    dialect: UsageDialect,
+) -> Option<Vec<SynthesizedToolCall>> {
+    let items = match dialect {
+        UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array)?,
+        _ => req_json.get("messages").and_then(Value::as_array)?,
+    };
+
+    let mut assistant_count = 0usize;
+    let mut scout_calls: BTreeMap<String, (String, Value)> = BTreeMap::new();
+    match dialect {
+        UsageDialect::OpenAiResponses => {
+            let mut saw_fc = false;
+            for item in items {
+                if item.get("role").and_then(Value::as_str) == Some("assistant") {
+                    assistant_count += 1;
+                }
+                if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                    saw_fc = true;
+                    let id = item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)?;
+                    if !id.starts_with("call_scout_") {
+                        return None;
+                    }
+                    let name = item.get("name").and_then(Value::as_str)?;
+                    let args = item
+                        .get("arguments")
+                        .and_then(Value::as_str)
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .unwrap_or(Value::Null);
+                    scout_calls.insert(id.to_string(), (name.to_string(), args));
+                }
+            }
+            if !saw_fc || assistant_count > 1 {
+                return None;
+            }
+        }
+        _ => {
+            for item in items {
+                if item.get("role").and_then(Value::as_str) == Some("assistant") {
+                    assistant_count += 1;
+                    if assistant_count > 1 {
+                        return None;
+                    }
+                    if let Some(tcs) = item.get("tool_calls").and_then(Value::as_array) {
+                        for tc in tcs {
+                            let id = tc.get("id").and_then(Value::as_str)?;
+                            if !id.starts_with("call_scout_") {
+                                return None;
+                            }
+                            let name = tc.pointer("/function/name").and_then(Value::as_str)?;
+                            let args = tc
+                                .pointer("/function/arguments")
+                                .and_then(Value::as_str)
+                                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                                .unwrap_or(Value::Null);
+                            scout_calls.insert(id.to_string(), (name.to_string(), args));
+                        }
+                    }
+                    if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+                        for b in blocks {
+                            if b.get("type").and_then(Value::as_str) == Some("tool_use") {
+                                let id = b.get("id").and_then(Value::as_str)?;
+                                if !id.starts_with("call_scout_") {
+                                    return None;
+                                }
+                                let name = b.get("name").and_then(Value::as_str)?;
+                                let args = b.get("input").cloned().unwrap_or(Value::Null);
+                                scout_calls.insert(id.to_string(), (name.to_string(), args));
+                            }
+                        }
+                    }
+                }
+            }
+            if assistant_count != 1 {
+                return None;
+            }
+        }
+    }
+    if scout_calls.is_empty() {
+        return None;
+    }
+
+    let mut list_text: Option<String> = None;
+    let mut failing_exec_outputs: Vec<String> = Vec::new();
+    let mut ran_exec = false;
+    let mut already_read: BTreeSet<String> = BTreeSet::new();
+    for (name, args) in scout_calls.values() {
+        let nl = name.to_ascii_lowercase();
+        if matches!(nl.as_str(), "bash" | "shell" | "run_command") {
+            ran_exec = true;
+        } else if matches!(
+            nl.as_str(),
+            "read_file" | "read" | "view_file" | "get_file"
+        ) && let Some(p) = ["path", "file_path", "filename"]
+            .into_iter()
+            .find_map(|k| args.get(k).and_then(Value::as_str))
+        {
+            let norm = p.trim_start_matches("./");
+            already_read.insert(norm.to_string());
+            if let Some(base) = norm.rsplit('/').next() {
+                already_read.insert(base.to_string());
+            }
+        }
+    }
+
+    for item in items {
+        let pairs: Vec<(Option<&str>, Option<&str>)> = match dialect {
+            UsageDialect::OpenAi if item.get("role").and_then(Value::as_str) == Some("tool") => {
+                vec![(
+                    item.get("tool_call_id").and_then(Value::as_str),
+                    item.get("content").and_then(Value::as_str),
+                )]
+            }
+            UsageDialect::Anthropic => item
+                .get("content")
+                .and_then(Value::as_array)
+                .map(|bs| {
+                    bs.iter()
+                        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+                        .map(|b| {
+                            (
+                                b.get("tool_use_id").and_then(Value::as_str),
+                                b.get("content").and_then(Value::as_str),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            UsageDialect::OpenAiResponses
+                if item.get("type").and_then(Value::as_str) == Some("function_call_output") =>
+            {
+                vec![(
+                    item.get("call_id").and_then(Value::as_str),
+                    item.get("output").and_then(Value::as_str),
+                )]
+            }
+            _ => Vec::new(),
+        };
+        for (cid_opt, txt_opt) in pairs {
+            let (Some(cid), Some(txt)) = (cid_opt, txt_opt) else {
+                continue;
+            };
+            let Some((name, _)) = scout_calls.get(cid) else {
+                continue;
+            };
+            let nl = name.to_ascii_lowercase();
+            if matches!(nl.as_str(), "list_files" | "ls" | "list_dir") {
+                list_text = Some(txt.to_string());
+            } else if matches!(nl.as_str(), "bash" | "shell" | "run_command")
+                && is_failing_output_text(txt)
+            {
+                failing_exec_outputs.push(txt.to_string());
+            }
+        }
+    }
+
+    let listing = list_text?;
+    let ws_files: Vec<String> = listing
+        .lines()
+        .map(|l| l.trim().trim_start_matches("./"))
+        .filter(|l| !l.is_empty() && !l.contains(' ') && !l.starts_with('('))
+        .map(str::to_string)
+        .collect();
+    if ws_files.is_empty() {
+        return None;
+    }
+
+    let prompt = first_user_text(req_json, dialect)?;
+    let pl = prompt.to_ascii_lowercase();
+    let has_fail_cue = ["fail", "bug", "broken", "fix"]
+        .iter()
+        .any(|kw| pl.contains(kw));
+    let mut calls: Vec<SynthesizedToolCall> = Vec::new();
+    let mut idx = 0usize;
+
+    // A: Infer read-only test command when Turn 0 didn't run one on a bug-fix/failing-test prompt.
+    if !ran_exec
+        && has_fail_cue
+        && let Some(cmd) = infer_test_cmd_from_workspace(&ws_files)
+        && let Some(exec_tool) = find_tool_name(req_json, &["bash", "shell", "run_command"])
+    {
+        let key = find_exec_arg_key(req_json, &exec_tool);
+        let mut args = serde_json::Map::new();
+        args.insert(key, Value::String(cmd.to_string()));
+        calls.push(SynthesizedToolCall {
+            tool_name: exec_tool,
+            call_id: format!("call_boot_{idx}"),
+            arguments: Value::Object(args),
+            family: "turn1_bootstrap",
+        });
+        idx += 1;
+    }
+
+    // B: Pre-load unread target code files resolved against `list_files`.
+    if let Some(read_tool) =
+        find_tool_name(req_json, &["read_file", "read", "view_file", "get_file"])
+    {
+        let pkey = find_read_path_key(req_json, &read_tool);
+        let mut queued: BTreeSet<String> = BTreeSet::new();
+        let is_unread = |p: &str, ar: &BTreeSet<String>, q: &BTreeSet<String>| {
+            let base = p.rsplit('/').next().unwrap_or(p);
+            !ar.contains(p) && !ar.contains(base) && !q.contains(p)
+        };
+
+        // 1. Unread non-test code files matching backticked/quoted identifiers in prompt (up to 10).
+        let quoted = extract_quoted_identifiers(&prompt);
+        let mut stem_added = 0usize;
+        for f in &ws_files {
+            if stem_added >= MAX_BOOT_STEM_FILES {
+                break;
+            }
+            if !is_code_ext(f) || is_runner_file(f) || is_test_code_file(f) {
+                continue;
+            }
+            let stem = file_stem_lower(f);
+            if quoted.contains(&stem) && is_unread(f, &already_read, &queued) {
+                queued.insert(f.clone());
+                let mut args = serde_json::Map::new();
+                args.insert(pkey.clone(), Value::String(f.clone()));
+                calls.push(SynthesizedToolCall {
+                    tool_name: read_tool.clone(),
+                    call_id: format!("call_boot_{idx}"),
+                    arguments: Value::Object(args),
+                    family: "turn1_bootstrap",
+                });
+                idx += 1;
+                stem_added += 1;
+            }
+        }
+
+        // 2. Unread code files referenced in any Turn-0 failing bash output.
+        for diag in &failing_exec_outputs {
+            for f in extract_diag_matching_workspace_files(diag, &ws_files) {
+                if is_unread(&f, &already_read, &queued) {
+                    queued.insert(f.clone());
+                    let mut args = serde_json::Map::new();
+                    args.insert(pkey.clone(), Value::String(f));
+                    calls.push(SynthesizedToolCall {
+                        tool_name: read_tool.clone(),
+                        call_id: format!("call_boot_{idx}"),
+                        arguments: Value::Object(args),
+                        family: "turn1_bootstrap",
+                    });
+                    idx += 1;
+                }
+            }
+        }
+
+        // 3. Small workspace (<= 6 code files excluding runners): pre-load remaining unread code
+        //    files, plus test files if prompt/Turn-0 indicates failing tests (cap 8 calls total).
+        let code_files: Vec<&String> = ws_files
+            .iter()
+            .filter(|f| is_code_ext(f) && !is_runner_file(f))
+            .collect();
+        let include_tests = has_fail_cue || !failing_exec_outputs.is_empty();
+        if code_files.len() <= 6 {
+            for f in code_files {
+                if calls.len() >= MAX_BOOT_SMALL_WS_CALLS {
+                    break;
+                }
+                if is_test_code_file(f) && !include_tests {
+                    continue;
+                }
+                if is_unread(f, &already_read, &queued) {
+                    queued.insert(f.clone());
+                    let mut args = serde_json::Map::new();
+                    args.insert(pkey.clone(), Value::String(f.clone()));
+                    calls.push(SynthesizedToolCall {
+                        tool_name: read_tool.clone(),
+                        call_id: format!("call_boot_{idx}"),
+                        arguments: Value::Object(args),
+                        family: "turn1_bootstrap",
+                    });
+                    idx += 1;
+                }
+            }
         }
     }
 
@@ -336,20 +803,31 @@ pub fn try_zero_token_post_green_reply(
         return None;
     }
 
-    let mut call_meta: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+    let mut call_meta: BTreeMap<String, (String, Option<String>, Option<String>)> =
+        BTreeMap::new();
     let mut edit_succeeded = false;
-    for item in items {
+    let mut edited_paths: BTreeSet<String> = BTreeSet::new();
+    let mut saw_prior_test_failure = false;
+    let extract_path_from_args = |v: &Value| {
+        ["path", "file_path", "filename"]
+            .into_iter()
+            .find_map(|k| v.get(k).and_then(Value::as_str))
+            .map(|p| p.trim().trim_start_matches("./").to_string())
+    };
+    let last_idx = items.len().saturating_sub(1);
+    for (item_idx, item) in items.iter().enumerate() {
         if let Some(tcs) = item.get("tool_calls").and_then(Value::as_array) {
             for tc in tcs {
                 if let Some(id) = tc.get("id").and_then(Value::as_str)
                     && let Some(name) = tc.pointer("/function/name").and_then(Value::as_str)
                 {
-                    let cmd = tc
+                    let parsed = tc
                         .pointer("/function/arguments")
                         .and_then(Value::as_str)
-                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                        .and_then(|v| extract_cmd_from_args(&v));
-                    call_meta.insert(id.to_string(), (name.to_string(), cmd));
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                    let cmd = parsed.as_ref().and_then(extract_cmd_from_args);
+                    let path = parsed.as_ref().and_then(extract_path_from_args);
+                    call_meta.insert(id.to_string(), (name.to_string(), cmd, path));
                 }
             }
         }
@@ -360,7 +838,8 @@ pub fn try_zero_token_post_green_reply(
                     && let Some(name) = b.get("name").and_then(Value::as_str)
                 {
                     let cmd = b.get("input").and_then(extract_cmd_from_args);
-                    call_meta.insert(id.to_string(), (name.to_string(), cmd));
+                    let path = b.get("input").and_then(extract_path_from_args);
+                    call_meta.insert(id.to_string(), (name.to_string(), cmd, path));
                 }
             }
         }
@@ -371,15 +850,16 @@ pub fn try_zero_token_post_green_reply(
                 .and_then(Value::as_str)
             && let Some(name) = item.get("name").and_then(Value::as_str)
         {
-            let cmd = item
+            let parsed = item
                 .get("arguments")
                 .and_then(Value::as_str)
-                .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                .and_then(|v| extract_cmd_from_args(&v));
-            call_meta.insert(id.to_string(), (name.to_string(), cmd));
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            let cmd = parsed.as_ref().and_then(extract_cmd_from_args);
+            let path = parsed.as_ref().and_then(extract_path_from_args);
+            call_meta.insert(id.to_string(), (name.to_string(), cmd, path));
         }
 
-        // Track successful edit/write results.
+        // Track successful edit/write results and prior failing exec runs.
         let result_pairs: Vec<(Option<&str>, Option<&str>)> = match dialect {
             UsageDialect::OpenAi if item.get("role").and_then(Value::as_str) == Some("tool") => {
                 vec![(
@@ -413,20 +893,40 @@ pub fn try_zero_token_post_green_reply(
             _ => Vec::new(),
         };
         for (cid_opt, txt_opt) in result_pairs {
-            if let Some(cid) = cid_opt
-                && let Some((name, _)) = call_meta.get(cid)
-                && is_edit_or_write_name(name)
-                && let Some(txt) = txt_opt
-            {
+            let (Some(cid), Some(txt)) = (cid_opt, txt_opt) else {
+                continue;
+            };
+            let Some((name, _, path_opt)) = call_meta.get(cid) else {
+                continue;
+            };
+            if is_edit_or_write_name(name) {
                 let tl = txt.trim().to_ascii_lowercase();
                 if !tl.starts_with("error") && !tl.starts_with("edit failed") {
                     edit_succeeded = true;
+                    if let Some(p) = path_opt {
+                        edited_paths.insert(p.clone());
+                    }
                 }
+            } else if is_exec_name(name)
+                && item_idx < last_idx
+                && is_failing_output_text(txt)
+            {
+                saw_prior_test_failure = true;
             }
         }
     }
     if !edit_succeeded {
         return None;
+    }
+
+    // Red->Edit->Green OR All-Named-Files-Edited->Green guard:
+    if !saw_prior_test_failure {
+        let expected_files = extract_all_prompt_code_files(&first_u);
+        if !expected_files.is_empty()
+            && expected_files.iter().any(|f| !edited_paths.contains(f))
+        {
+            return None;
+        }
     }
 
     let last = items.last()?;
@@ -464,7 +964,7 @@ pub fn try_zero_token_post_green_reply(
         }
     };
 
-    let (last_name, last_cmd) = call_meta.get(last_cid)?;
+    let (last_name, last_cmd, _) = call_meta.get(last_cid)?;
     if !is_exec_name(last_name) {
         return None;
     }
@@ -539,5 +1039,82 @@ mod tests {
         let mut fail = req.clone();
         fail["messages"][4]["content"] = json!("[exit 1]\nFAILED test_a");
         assert!(try_zero_token_post_green_reply(&fail, UsageDialect::OpenAi).is_none());
+
+        // Non-failing multi-file prompt: must NOT reply early when only one named file was edited.
+        let partial_multi = json!({
+            "messages": [
+                { "role": "user", "content": "Move parse_duration from `cli.py` into new module `durations.py` and update `scheduler.py`." },
+                { "role": "assistant", "tool_calls": [{ "id": "e1", "type": "function", "function": { "name": "write_file", "arguments": "{\"path\":\"durations.py\",\"content\":\"def f(): pass\"}" } }] },
+                { "role": "tool", "tool_call_id": "e1", "content": "ok" },
+                { "role": "assistant", "tool_calls": [{ "id": "b1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"python3 -m unittest -q\"}" } }] },
+                { "role": "tool", "tool_call_id": "b1", "content": "[exit 0]\nRan 3 tests\nOK" }
+            ]
+        });
+        assert!(try_zero_token_post_green_reply(&partial_multi, UsageDialect::OpenAi).is_none());
+    }
+
+    #[test]
+    fn turn0_skips_new_module_files_and_turn1_bootstrap_handles_small_rust_and_refactor_repos() {
+        let tools = json!([
+            { "type": "function", "function": { "name": "list_files", "parameters": { "type": "object", "properties": {} } } },
+            { "type": "function", "function": { "name": "read_file", "parameters": { "type": "object", "properties": { "path": { "type": "string" } } } } },
+            { "type": "function", "function": { "name": "bash", "parameters": { "type": "object", "properties": { "command": { "type": "string" } } } } }
+        ]);
+        let refactor_t0 = json!({
+            "tools": tools.clone(),
+            "messages": [{ "role": "user", "content": "Move helper from `cli.py` into a new module `durations.py` and update `scheduler.py`." }]
+        });
+        let c0 = try_zero_token_turn0_scout(&refactor_t0, UsageDialect::OpenAi).unwrap();
+        let read_paths: Vec<&str> = c0
+            .iter()
+            .filter_map(|c| c.arguments.get("path").and_then(Value::as_str))
+            .collect();
+        assert!(read_paths.contains(&"cli.py") && read_paths.contains(&"scheduler.py"));
+        assert!(!read_paths.contains(&"durations.py"), "must skip newly created module: {read_paths:?}");
+
+        // Turn-1 bootstrap on small failing Python repo infers unittest + loads unread files.
+        let py_t1 = json!({
+            "tools": tools.clone(),
+            "messages": [
+                { "role": "user", "content": "The unit tests fail. Find the bug and fix it." },
+                { "role": "assistant", "tool_calls": [{ "id": "call_scout_0", "type": "function", "function": { "name": "list_files", "arguments": "{}" } }] },
+                { "role": "tool", "tool_call_id": "call_scout_0", "content": "textutil.py\ntest_textutil.py" }
+            ]
+        });
+        let b_py = try_zero_token_turn1_bootstrap(&py_t1, UsageDialect::OpenAi).expect("py boot");
+        assert!(b_py.iter().any(|c| c.tool_name == "bash" && c.arguments["command"] == "python3 -m unittest -q"));
+        assert!(b_py.iter().any(|c| c.arguments.get("path").and_then(Value::as_str) == Some("textutil.py")));
+        assert!(b_py.iter().any(|c| c.arguments.get("path").and_then(Value::as_str) == Some("test_textutil.py")));
+
+        // Turn-1 bootstrap on Rust crate resolves failing files from bash output.
+        let rs_t1 = json!({
+            "tools": tools.clone(),
+            "messages": [
+                { "role": "user", "content": "`cargo test` fails. Fix the bug." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "call_scout_0", "type": "function", "function": { "name": "list_files", "arguments": "{}" } },
+                    { "id": "call_scout_1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"cargo test\"}" } }
+                ] },
+                { "role": "tool", "tool_call_id": "call_scout_0", "content": "Cargo.toml\nsrc/lib.rs\ntests/rounding.rs" },
+                { "role": "tool", "tool_call_id": "call_scout_1", "content": "[exit 101]\npanicked at tests/rounding.rs:5:5\ntest result: FAILED." }
+            ]
+        });
+        let b_rs = try_zero_token_turn1_bootstrap(&rs_t1, UsageDialect::OpenAi).expect("rs boot");
+        let rs_reads: Vec<&str> = b_rs.iter().filter_map(|c| c.arguments.get("path").and_then(Value::as_str)).collect();
+        assert!(rs_reads.contains(&"src/lib.rs") && rs_reads.contains(&"tests/rounding.rs"));
+
+        // Turn-1 bootstrap on refactor repo with backticked bare module stems skips test_*.py.
+        let mod_t1 = json!({
+            "tools": tools,
+            "messages": [
+                { "role": "user", "content": "Migrate every module (`loader`, `queries`, `pricing`, `reports`, `stock`, `merge`, `export`, `validate`, `cli`) to Record." },
+                { "role": "assistant", "tool_calls": [{ "id": "call_scout_0", "type": "function", "function": { "name": "list_files", "arguments": "{}" } }] },
+                { "role": "tool", "tool_call_id": "call_scout_0", "content": "cli.py\nexport.py\nloader.py\nmerge.py\npricing.py\nqueries.py\nrecords.py\nreports.py\nstock.py\nvalidate.py\ntest_cli.py\ntest_loader.py" }
+            ]
+        });
+        let b_mod = try_zero_token_turn1_bootstrap(&mod_t1, UsageDialect::OpenAi).expect("mod boot");
+        let mod_reads: Vec<&str> = b_mod.iter().filter_map(|c| c.arguments.get("path").and_then(Value::as_str)).collect();
+        assert_eq!(mod_reads.len(), 9, "expected all 9 bare module stems: {mod_reads:?}");
+        assert!(!mod_reads.iter().any(|p| p.starts_with("test_")));
     }
 }

@@ -1,0 +1,460 @@
+{
+  "timestamp_utc": "2026-12-28T09:08:21.964491+00:00",
+  "model": "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  "tasks": [
+    "py-fix-failing-test",
+    "py-noisy-output",
+    "py-refactor-two-files",
+    "rs-fix-failing-test",
+    "long-noisy-test-loop",
+    "long-reread-refactor"
+  ],
+  "with_mcp_tools": true,
+  "use_shim": true,
+  "arms": {
+    "direct": {
+      "passed": 5,
+      "total": 6,
+      "pass_at_1_pct": 83.3,
+      "prompt_tokens": 171537,
+      "cached_prompt_tokens": 130560,
+      "uncached_prompt_tokens": 40977,
+      "cache_hit_pct": 76.1,
+      "completion_tokens": 7869,
+      "total_tokens": 179406,
+      "billed_usd": 0.037945,
+      "wall_ms": 143609.3,
+      "zero_token_hits": 0,
+      "zk_cache_hits": 0,
+      "http_errors": 0,
+      "tasks": [
+        {
+          "task": "py-fix-failing-test",
+          "passed": true,
+          "turns": 6,
+          "prompt_tokens": 14095,
+          "cached_prompt_tokens": 10752,
+          "uncached_prompt_tokens": 3343,
+          "cache_hit_pct": 76.3,
+          "completion_tokens": 565,
+          "total_tokens": 14660,
+          "billed_usd": 0.003006,
+          "wall_ms": 18016.0,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214": 6
+          },
+          "detail": "----------------------------------------------------------------------\nRan 5 tests in 0.000s\n\nOK"
+        },
+        {
+          "task": "py-noisy-output",
+          "passed": true,
+          "turns": 6,
+          "prompt_tokens": 15692,
+          "cached_prompt_tokens": 13824,
+          "uncached_prompt_tokens": 1868,
+          "cache_hit_pct": 88.1,
+          "completion_tokens": 778,
+          "total_tokens": 16470,
+          "billed_usd": 0.002469,
+          "wall_ms": 20132.4,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214": 6
+          },
+          "detail": ""
+        },
+        {
+          "task": "py-refactor-two-files",
+          "passed": true,
+          "turns": 7,
+          "prompt_tokens": 17862,
+          "cached_prompt_tokens": 15872,
+          "uncached_prompt_tokens": 1990,
+          "cache_hit_pct": 88.9,
+          "completion_tokens": 840,
+          "total_tokens": 18702,
+          "billed_usd": 0.002678,
+          "wall_ms": 23814.7,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214": 7
+          },
+          "detail": "----------------------------------------------------------------------\nRan 5 tests in 0.000s\n\nOK"
+        },
+        {
+          "task": "rs-fix-failing-test",
+          "passed": true,
+          "turns": 5,
+          "prompt_tokens": 12525,
+          "cached_prompt_tokens": 10752,
+          "uncached_prompt_tokens": 1773,
+          "cache_hit_pct": 85.8,
+          "completion_tokens": 731,
+          "total_tokens": 13256,
+          "billed_usd": 0.002264,
+          "wall_ms": 14633.1,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214": 5
+          },
+          "detail": "ed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 4 tests\n....\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+        },
+        {
+          "task": "long-noisy-test-loop",
+          "passed": true,
+          "turns": 7,
+          "prompt_tokens": 33855,
+          "cached_prompt_tokens": 28160,
+          "uncached_prompt_tokens": 5695,
+          "cache_hit_pct": 83.2,
+          "completion_tokens": 2367,
+          "total_tokens": 36222,
+          "billed_usd": 0.007102,
+          "wall_ms": 34495.7,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214": 7
+          },
+          "detail": ""
+        },
+        {
+          "task": "long-reread-refactor",
+          "passed": false,
+          "turns": 6,
+          "prompt_tokens": 77508,
+          "cached_prompt_tokens": 51200,
+          "uncached_prompt_tokens": 26308,
+          "cache_hit_pct": 66.1,
+          "completion_tokens": 2588,
+          "total_tokens": 80096,
+          "billed_usd": 0.020426,
+          "wall_ms": 32517.4,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214": 6
+          },
+          "detail": "None(pat.search(text), f)\n    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^\nAssertionError: <re.Match object; span=(467, 473), match='r[SKU]'> is not None : /tmp/tmprt2i3hle/cli.py\n\n----------------------------------------------------------------------\nRan 12 tests in 0.005s\n\nFAILED (failures=1, errors=11)"
+        }
+      ]
+    },
+    "gateway_same": {
+      "passed": 6,
+      "total": 6,
+      "pass_at_1_pct": 100.0,
+      "prompt_tokens": 429222,
+      "cached_prompt_tokens": 390528,
+      "uncached_prompt_tokens": 38694,
+      "cache_hit_pct": 91.0,
+      "completion_tokens": 7706,
+      "total_tokens": 436928,
+      "billed_usd": 0.044179,
+      "wall_ms": 121310.2,
+      "zero_token_hits": 15,
+      "zk_cache_hits": 0,
+      "http_errors": 0,
+      "tasks": [
+        {
+          "task": "py-fix-failing-test",
+          "passed": true,
+          "turns": 4,
+          "prompt_tokens": 1518,
+          "cached_prompt_tokens": 0,
+          "uncached_prompt_tokens": 1518,
+          "cache_hit_pct": 0.0,
+          "completion_tokens": 108,
+          "total_tokens": 1626,
+          "billed_usd": 0.00104,
+          "wall_ms": 1979.0,
+          "zero_token_hits": 3,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 4
+          },
+          "detail": "----------------------------------------------------------------------\nRan 5 tests in 0.000s\n\nOK"
+        },
+        {
+          "task": "py-noisy-output",
+          "passed": true,
+          "turns": 3,
+          "prompt_tokens": 1316,
+          "cached_prompt_tokens": 768,
+          "uncached_prompt_tokens": 548,
+          "cache_hit_pct": 58.4,
+          "completion_tokens": 193,
+          "total_tokens": 1509,
+          "billed_usd": 0.000583,
+          "wall_ms": 2537.5,
+          "zero_token_hits": 2,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 3
+          },
+          "detail": ""
+        },
+        {
+          "task": "py-refactor-two-files",
+          "passed": true,
+          "turns": 3,
+          "prompt_tokens": 1264,
+          "cached_prompt_tokens": 768,
+          "uncached_prompt_tokens": 496,
+          "cache_hit_pct": 60.8,
+          "completion_tokens": 606,
+          "total_tokens": 1870,
+          "billed_usd": 0.001048,
+          "wall_ms": 4611.3,
+          "zero_token_hits": 2,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 3
+          },
+          "detail": "----------------------------------------------------------------------\nRan 5 tests in 0.000s\n\nOK"
+        },
+        {
+          "task": "rs-fix-failing-test",
+          "passed": true,
+          "turns": 4,
+          "prompt_tokens": 1617,
+          "cached_prompt_tokens": 768,
+          "uncached_prompt_tokens": 849,
+          "cache_hit_pct": 47.5,
+          "completion_tokens": 122,
+          "total_tokens": 1739,
+          "billed_usd": 0.000679,
+          "wall_ms": 1665.3,
+          "zero_token_hits": 3,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 4
+          },
+          "detail": "ed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 4 tests\n....\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+        },
+        {
+          "task": "long-noisy-test-loop",
+          "passed": true,
+          "turns": 7,
+          "prompt_tokens": 23710,
+          "cached_prompt_tokens": 18432,
+          "uncached_prompt_tokens": 5278,
+          "cache_hit_pct": 77.7,
+          "completion_tokens": 1656,
+          "total_tokens": 25366,
+          "billed_usd": 0.005707,
+          "wall_ms": 21520.3,
+          "zero_token_hits": 2,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 7
+          },
+          "detail": ""
+        },
+        {
+          "task": "long-reread-refactor",
+          "passed": true,
+          "turns": 17,
+          "prompt_tokens": 399797,
+          "cached_prompt_tokens": 369792,
+          "uncached_prompt_tokens": 30005,
+          "cache_hit_pct": 92.5,
+          "completion_tokens": 5021,
+          "total_tokens": 404818,
+          "billed_usd": 0.035122,
+          "wall_ms": 88996.8,
+          "zero_token_hits": 3,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 17
+          },
+          "detail": "rning: unclosed file <_io.TextIOWrapper name='/tmp/tmpbfn8q9i6/validate.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n----------------------------------------------------------------------\nRan 381 tests in 0.012s\n\nOK"
+        }
+      ]
+    },
+    "gateway_cascade": {
+      "passed": 6,
+      "total": 6,
+      "pass_at_1_pct": 100.0,
+      "prompt_tokens": 371840,
+      "cached_prompt_tokens": 338176,
+      "uncached_prompt_tokens": 33664,
+      "cache_hit_pct": 90.9,
+      "completion_tokens": 7445,
+      "total_tokens": 379285,
+      "billed_usd": 0.039278,
+      "wall_ms": 88601.1,
+      "zero_token_hits": 15,
+      "zk_cache_hits": 0,
+      "http_errors": 0,
+      "tasks": [
+        {
+          "task": "py-fix-failing-test",
+          "passed": true,
+          "turns": 4,
+          "prompt_tokens": 1516,
+          "cached_prompt_tokens": 1024,
+          "uncached_prompt_tokens": 492,
+          "cache_hit_pct": 67.5,
+          "completion_tokens": 108,
+          "total_tokens": 1624,
+          "billed_usd": 0.000456,
+          "wall_ms": 1481.8,
+          "zero_token_hits": 3,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "auto": 3,
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 1
+          },
+          "detail": "----------------------------------------------------------------------\nRan 5 tests in 0.000s\n\nOK"
+        },
+        {
+          "task": "py-noisy-output",
+          "passed": true,
+          "turns": 3,
+          "prompt_tokens": 1316,
+          "cached_prompt_tokens": 1280,
+          "uncached_prompt_tokens": 36,
+          "cache_hit_pct": 97.3,
+          "completion_tokens": 193,
+          "total_tokens": 1509,
+          "billed_usd": 0.000292,
+          "wall_ms": 2494.5,
+          "zero_token_hits": 2,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "auto": 2,
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 1
+          },
+          "detail": ""
+        },
+        {
+          "task": "py-refactor-two-files",
+          "passed": true,
+          "turns": 3,
+          "prompt_tokens": 1264,
+          "cached_prompt_tokens": 1152,
+          "uncached_prompt_tokens": 112,
+          "cache_hit_pct": 91.1,
+          "completion_tokens": 605,
+          "total_tokens": 1869,
+          "billed_usd": 0.000828,
+          "wall_ms": 6117.1,
+          "zero_token_hits": 2,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "auto": 2,
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 1
+          },
+          "detail": "----------------------------------------------------------------------\nRan 5 tests in 0.000s\n\nOK"
+        },
+        {
+          "task": "rs-fix-failing-test",
+          "passed": true,
+          "turns": 4,
+          "prompt_tokens": 1617,
+          "cached_prompt_tokens": 896,
+          "uncached_prompt_tokens": 721,
+          "cache_hit_pct": 55.4,
+          "completion_tokens": 135,
+          "total_tokens": 1752,
+          "billed_usd": 0.000621,
+          "wall_ms": 2485.4,
+          "zero_token_hits": 3,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "auto": 3,
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 1
+          },
+          "detail": "ed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 4 tests\n....\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+        },
+        {
+          "task": "long-noisy-test-loop",
+          "passed": true,
+          "turns": 6,
+          "prompt_tokens": 20455,
+          "cached_prompt_tokens": 18048,
+          "uncached_prompt_tokens": 2407,
+          "cache_hit_pct": 88.2,
+          "completion_tokens": 2042,
+          "total_tokens": 22497,
+          "billed_usd": 0.004436,
+          "wall_ms": 20692.3,
+          "zero_token_hits": 1,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "auto": 1,
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 5
+          },
+          "detail": ""
+        },
+        {
+          "task": "long-reread-refactor",
+          "passed": true,
+          "turns": 16,
+          "prompt_tokens": 345672,
+          "cached_prompt_tokens": 315776,
+          "uncached_prompt_tokens": 29896,
+          "cache_hit_pct": 91.4,
+          "completion_tokens": 4362,
+          "total_tokens": 350034,
+          "billed_usd": 0.032645,
+          "wall_ms": 55330.0,
+          "zero_token_hits": 4,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "auto": 4,
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 12
+          },
+          "detail": "rning: unclosed file <_io.TextIOWrapper name='/tmp/tmp0zwvtrrd/validate.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n----------------------------------------------------------------------\nRan 381 tests in 0.011s\n\nOK"
+        }
+      ]
+    }
+  },
+  "deltas": {
+    "gateway_same": {
+      "pass_delta": 1,
+      "prompt_tokens_pct": 150.2,
+      "uncached_prompt_tokens_pct": -5.6,
+      "completion_tokens_pct": -2.1,
+      "total_tokens_pct": 143.5,
+      "billed_usd_pct": 16.4,
+      "wall_ms_pct": -15.5,
+      "cache_hit_pct_direct": 76.1,
+      "cache_hit_pct_arm": 91.0
+    },
+    "gateway_cascade": {
+      "pass_delta": 1,
+      "prompt_tokens_pct": 116.8,
+      "uncached_prompt_tokens_pct": -17.8,
+      "completion_tokens_pct": -5.4,
+      "total_tokens_pct": 111.4,
+      "billed_usd_pct": 3.5,
+      "wall_ms_pct": -38.3,
+      "cache_hit_pct_direct": 76.1,
+      "cache_hit_pct_arm": 90.9
+    }
+  }
+}

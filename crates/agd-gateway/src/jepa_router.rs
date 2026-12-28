@@ -291,7 +291,17 @@ pub fn extract_request_features(req_json: &Value) -> RequestFeatures {
         };
     };
 
-    let turn_count = items.len();
+    let mut turn_count = 0usize;
+    let mut prev_was_tool = false;
+    for m in items {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        let mtype = m.get("type").and_then(Value::as_str).unwrap_or("");
+        let is_tool = role == "tool" || mtype == "function_call_output";
+        if !(is_tool && prev_was_tool) {
+            turn_count += 1;
+        }
+        prev_was_tool = is_tool;
+    }
     let total_chars: usize = items
         .iter()
         .map(|m| {
@@ -301,7 +311,7 @@ pub fn extract_request_features(req_json: &Value) -> RequestFeatures {
 
     let mut latest_user = String::new();
     let mut latest_tool = String::new();
-    let mut prior_error_turns = 0usize;
+    let mut tool_error_sigs: Vec<Option<String>> = Vec::new();
     let mut snippets: Vec<(&'static str, String)> = Vec::new();
     let mut code_snippet_count = 0usize;
 
@@ -314,6 +324,33 @@ pub fn extract_request_features(req_json: &Value) -> RequestFeatures {
         "assert",
     ];
     const COMPILE_PANIC_MARKERS: &[&str] = &["error[", "error TS", "SyntaxError", "panic"];
+    const RUST_TEST_ASSERT_CUES: &[&str] = &[
+        "assertion",
+        "left:",
+        "right:",
+        "test result: FAILED",
+    ];
+
+    let error_signature = |txt: &str| -> Option<String> {
+        for line in txt.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if t.contains("SUMMARY")
+                || t.contains("FAILED")
+                || t.contains("AssertionError")
+                || t.contains("TypeError")
+                || t.contains("NameError")
+                || t.contains("Traceback")
+                || t.contains("panicked at")
+                || t.contains("assertion")
+            {
+                return Some(t.chars().take(120).collect());
+            }
+        }
+        None
+    };
 
     for m in items {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("");
@@ -332,16 +369,7 @@ pub fn extract_request_features(req_json: &Value) -> RequestFeatures {
                     snippets.push((h, txt.clone()));
                 }
             }
-            if !latest_tool.is_empty()
-                && (COMPILE_PANIC_MARKERS
-                    .iter()
-                    .any(|p| latest_tool.contains(p))
-                    || RUNTIME_TEST_MARKERS
-                        .iter()
-                        .any(|p| latest_tool.contains(p)))
-            {
-                prior_error_turns = prior_error_turns.saturating_add(1);
-            }
+            tool_error_sigs.push(error_signature(&txt));
             latest_tool = txt;
         } else if role == "user" {
             let mut txt = String::new();
@@ -357,6 +385,18 @@ pub fn extract_request_features(req_json: &Value) -> RequestFeatures {
             latest_user = txt;
         }
     }
+
+    let latest_sig = error_signature(&latest_tool);
+    let prior_same_error_turns = if let Some(ref sig) = latest_sig {
+        tool_error_sigs
+            .iter()
+            .rev()
+            .skip(1)
+            .filter(|s| s.as_deref() == Some(sig.as_str()))
+            .count()
+    } else {
+        0
+    };
 
     let (mut belnap_both_count, mut belnap_neither_count) = (0usize, 0usize);
     if !snippets.is_empty() && snippets.len() <= 4 && total_chars <= 24_000 {
@@ -374,16 +414,29 @@ pub fn extract_request_features(req_json: &Value) -> RequestFeatures {
         }
     }
 
-    let has_compile_panic = COMPILE_PANIC_MARKERS
+    let has_hard_compile_err = ["error[", "error TS", "SyntaxError"]
         .iter()
         .any(|pat| latest_user.contains(pat) || latest_tool.contains(pat));
-    let has_runtime_test_fail = RUNTIME_TEST_MARKERS
-        .iter()
-        .any(|pat| latest_user.contains(pat) || latest_tool.contains(pat));
+    let has_panic = latest_user.contains("panic") || latest_tool.contains("panic");
+    let is_rust_test_assert_panic = has_panic
+        && !has_hard_compile_err
+        && RUST_TEST_ASSERT_CUES
+            .iter()
+            .any(|cue| latest_tool.contains(cue));
+    let has_compile_panic = has_hard_compile_err
+        || (has_panic && !is_rust_test_assert_panic)
+        || COMPILE_PANIC_MARKERS
+            .iter()
+            .any(|pat| *pat != "panic" && latest_user.contains(pat));
+    let has_runtime_test_fail = is_rust_test_assert_panic
+        || RUNTIME_TEST_MARKERS
+            .iter()
+            .any(|pat| latest_user.contains(pat) || latest_tool.contains(pat))
+        || (latest_tool.contains("SUMMARY") && latest_tool.to_ascii_lowercase().contains("failed"));
     let error_severity = if has_compile_panic {
         1.0
     } else if has_runtime_test_fail {
-        if prior_error_turns == 0 && turn_count < 8 {
+        if prior_same_error_turns == 0 && turn_count < 10 {
             0.55
         } else {
             1.0
@@ -649,6 +702,50 @@ mod tests {
             route_request(&second_test_fail).regime,
             RoutingRegime::DirectStandard
         );
+
+        // Parallel tool batch counts as 1 turn instead of N.
+        let batch_req = json!({
+            "model": "auto",
+            "messages": [
+                { "role": "system", "content": "Concise" },
+                { "role": "user", "content": "Fix bug" },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "s0", "function": { "name": "list_files", "arguments": "{}" } },
+                    { "id": "s1", "function": { "name": "read_file", "arguments": "{\"path\":\"a.py\"}" } }
+                ] },
+                { "role": "tool", "tool_call_id": "s0", "content": "a.py" },
+                { "role": "tool", "tool_call_id": "s1", "content": "1" },
+                { "role": "tool", "tool_call_id": "s2", "content": "2" },
+                { "role": "tool", "tool_call_id": "s3", "content": "3" },
+                { "role": "tool", "tool_call_id": "s4", "content": "4" },
+                { "role": "tool", "tool_call_id": "s5", "content": "5" },
+                { "role": "tool", "tool_call_id": "s6", "content": "6" },
+                { "role": "tool", "tool_call_id": "s7", "content": "7" }
+            ]
+        });
+        assert_eq!(extract_request_features(&batch_req).turn_count, 4);
+
+        // Rust unit-test assertion panic without compile error routes to SpeculativeDraft on first attempt.
+        let rs_assert = json!({
+            "model": "auto",
+            "messages": [
+                { "role": "user", "content": "Fix rounding" },
+                { "role": "tool", "content": "thread 'tests::rounds' panicked at tests/r.rs:5:5:\nassertion `left == right` failed\n  left: 33\n right: 34\ntest result: FAILED. 1 passed; 1 failed" }
+            ]
+        });
+        assert_eq!(route_request(&rs_assert).regime, RoutingRegime::SpeculativeDraft);
+
+        // Progressing multi-suite failure (different signature) stays SpeculativeDraft.
+        let progress_fail = json!({
+            "model": "auto",
+            "messages": [
+                { "role": "user", "content": "Fix suites" },
+                { "role": "tool", "content": "SUMMARY wrap=2 failed, csvline=skipped" },
+                { "role": "assistant", "content": "edited wrap.py" },
+                { "role": "tool", "content": "SUMMARY csvline=1 failed, versions=skipped" }
+            ]
+        });
+        assert_eq!(route_request(&progress_fail).regime, RoutingRegime::SpeculativeDraft);
     }
 
     #[test]
