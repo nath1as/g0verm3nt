@@ -471,66 +471,68 @@ fn collect_named_files_in_history(req_json: &Value, dialect: UsageDialect) -> Ve
 
     let mut by_path: BTreeMap<String, String> = BTreeMap::new();
     for (idx, item) in items.iter().enumerate() {
-        let (call_id, text) = match dialect {
+        let pairs: Vec<(Option<&str>, Option<&str>)> = match dialect {
             UsageDialect::OpenAi => {
                 if item.get("role").and_then(Value::as_str) != Some("tool") {
                     continue;
                 }
-                (
+                vec![(
                     item.get("tool_call_id").and_then(Value::as_str),
                     item.get("content").and_then(Value::as_str),
-                )
+                )]
             }
             UsageDialect::Anthropic => {
                 let Some(blocks) = item.get("content").and_then(Value::as_array) else {
                     continue;
                 };
-                let Some(b) = blocks
+                blocks
                     .iter()
-                    .find(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
-                else {
-                    continue;
-                };
-                (
-                    b.get("tool_use_id").and_then(Value::as_str),
-                    b.get("content").and_then(Value::as_str),
-                )
+                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+                    .map(|b| {
+                        (
+                            b.get("tool_use_id").and_then(Value::as_str),
+                            b.get("content").and_then(Value::as_str),
+                        )
+                    })
+                    .collect()
             }
             UsageDialect::OpenAiResponses => {
                 if item.get("type").and_then(Value::as_str) != Some("function_call_output") {
                     continue;
                 }
-                (
+                vec![(
                     item.get("call_id").and_then(Value::as_str),
                     item.get("output").and_then(Value::as_str),
-                )
+                )]
             }
         };
-        let Some(txt) = text else {
-            continue;
-        };
-        if txt.lines().count() < 2 {
-            continue;
-        }
-        if let Some(cid) = call_id
-            && let Some((name, opt_path)) = call_meta.get(cid)
-        {
-            if is_non_file_name(name) {
+        for (call_id, text) in pairs {
+            let Some(txt) = text else {
+                continue;
+            };
+            if txt.lines().count() < 2 {
                 continue;
             }
-            if is_read_name(name)
-                && let Some(p) = opt_path
-                && !p.is_empty()
+            if let Some(cid) = call_id
+                && let Some((name, opt_path)) = call_meta.get(cid)
             {
-                by_path.insert(p.clone(), txt.to_string());
-                continue;
+                if is_non_file_name(name) {
+                    continue;
+                }
+                if is_read_name(name)
+                    && let Some(p) = opt_path
+                    && !p.is_empty()
+                {
+                    by_path.insert(p.clone(), txt.to_string());
+                    continue;
+                }
             }
-        }
-        if idx > 0
-            && let Some(path) = extract_path_from_prev_call(&items[idx - 1])
-            && !path.is_empty()
-        {
-            by_path.insert(path, txt.to_string());
+            if idx > 0
+                && let Some(path) = extract_path_from_prev_call(&items[idx - 1])
+                && !path.is_empty()
+            {
+                by_path.insert(path, txt.to_string());
+            }
         }
     }
     by_path.into_iter().collect()
@@ -1594,11 +1596,71 @@ fn extract_edit_fields(
     ))
 }
 
-/// 3. Deterministic multi-site symbol-rename propagation.
+fn collect_structural_sibling_edits(
+    req_json: &Value,
+    dialect: UsageDialect,
+    skip_paths: &mut std::collections::HashSet<String>,
+    batch_edits: &[(String, String, String)],
+    batch_writes: &[(String, String)],
+    mut budget: usize,
+) -> Vec<(&'static str, String, String, String)> {
+    let mut out = Vec::new();
+    if budget == 0 {
+        return out;
+    }
+    let moves = collect_moved_symbols_from_batch(batch_edits, batch_writes);
+    for (path, old_l, new_l) in
+        find_moved_import_sibling_edits(req_json, dialect, skip_paths, &moves, budget)
+    {
+        skip_paths.insert(path.strip_prefix("./").unwrap_or(&path).to_string());
+        out.push(("mv", path, old_l, new_l));
+        budget = budget.saturating_sub(1);
+        if budget == 0 {
+            return out;
+        }
+    }
+    let patterns = detect_repeated_cross_file_patterns(batch_edits);
+    for (path, old_l, new_l) in
+        find_pattern_propagated_sibling_edits(req_json, dialect, skip_paths, &patterns, budget)
+    {
+        skip_paths.insert(path.strip_prefix("./").unwrap_or(&path).to_string());
+        out.push(("pat", path, old_l, new_l));
+        budget = budget.saturating_sub(1);
+        if budget == 0 {
+            return out;
+        }
+    }
+    let sub_pairs = detect_repeated_subscript_to_attr(batch_edits);
+    for (path, old_l, new_l) in
+        find_subscript_attr_sibling_edits(req_json, dialect, skip_paths, &sub_pairs, budget)
+    {
+        skip_paths.insert(path.strip_prefix("./").unwrap_or(&path).to_string());
+        out.push(("sub", path, old_l, new_l));
+        budget = budget.saturating_sub(1);
+        if budget == 0 {
+            return out;
+        }
+    }
+    let del_consts = collect_deleted_consts_from_batch(batch_edits);
+    for (path, old_l, new_l) in
+        find_deleted_const_import_sibling_edits(req_json, dialect, skip_paths, &del_consts, budget)
+    {
+        skip_paths.insert(path.strip_prefix("./").unwrap_or(&path).to_string());
+        out.push(("delc", path, old_l, new_l));
+        budget = budget.saturating_sub(1);
+        if budget == 0 {
+            return out;
+        }
+    }
+    out
+}
+
+/// 3. Deterministic multi-site symbol-rename & structural propagation.
 ///
-/// Scans all edit tool calls in the response for single-identifier definition renames and
-/// appends syntax-verified sibling-file edit calls (up to `MAX_PROPAGATED_FILES`), skipping
-/// any file already edited in the same turn and respecting "do not edit the tests".
+/// Scans all edit/write tool calls in the response across all dialects (OpenAI Chat, Anthropic
+/// Messages, OpenAI Responses) and appends syntax-verified sibling-file edit calls (up to
+/// `MAX_PROPAGATED_FILES`), skipping files already edited in the same turn and respecting
+/// "do not edit the tests".
 pub fn propagate_symbol_rename_edits(
     req_json: &Value,
     resp_json: &mut Value,
@@ -1704,101 +1766,24 @@ pub fn propagate_symbol_rename_edits(
                 }
             }
             if let Some((tool_name, orig_id, pk, ok, nk)) = edit_template {
-                let moves = collect_moved_symbols_from_batch(&batch_edits, &batch_writes);
                 let budget = MAX_PROPAGATED_FILES.saturating_sub(added);
-                for (idx, (path, old_l, new_l)) in
-                    find_moved_import_sibling_edits(req_json, dialect, &skip_paths, &moves, budget)
-                        .into_iter()
-                        .enumerate()
-                {
-                    skip_paths.insert(path.strip_prefix("./").unwrap_or(&path).to_string());
-                    let mut m = serde_json::Map::new();
-                    m.insert(pk.clone(), Value::String(path));
-                    m.insert(ok.clone(), Value::String(old_l));
-                    m.insert(nk.clone(), Value::String(new_l));
-                    tcs.push(json!({
-                        "id": format!("{orig_id}_mv_{idx}"),
-                        "type": "function",
-                        "function": {
-                            "name": tool_name,
-                            "arguments": Value::Object(m).to_string()
-                        }
-                    }));
-                    added += 1;
-                }
-                let patterns = detect_repeated_cross_file_patterns(&batch_edits);
-                let budget = MAX_PROPAGATED_FILES.saturating_sub(added);
-                for (idx, (path, old_l, new_l)) in find_pattern_propagated_sibling_edits(
+                for (idx, (tag, path, old_l, new_l)) in collect_structural_sibling_edits(
                     req_json,
                     dialect,
-                    &skip_paths,
-                    &patterns,
+                    &mut skip_paths,
+                    &batch_edits,
+                    &batch_writes,
                     budget,
                 )
                 .into_iter()
                 .enumerate()
                 {
-                    skip_paths.insert(path.strip_prefix("./").unwrap_or(&path).to_string());
                     let mut m = serde_json::Map::new();
                     m.insert(pk.clone(), Value::String(path));
                     m.insert(ok.clone(), Value::String(old_l));
                     m.insert(nk.clone(), Value::String(new_l));
                     tcs.push(json!({
-                        "id": format!("{orig_id}_pat_{idx}"),
-                        "type": "function",
-                        "function": {
-                            "name": tool_name,
-                            "arguments": Value::Object(m).to_string()
-                        }
-                    }));
-                    added += 1;
-                }
-                let sub_pairs = detect_repeated_subscript_to_attr(&batch_edits);
-                let budget = MAX_PROPAGATED_FILES.saturating_sub(added);
-                for (idx, (path, old_l, new_l)) in find_subscript_attr_sibling_edits(
-                    req_json,
-                    dialect,
-                    &skip_paths,
-                    &sub_pairs,
-                    budget,
-                )
-                .into_iter()
-                .enumerate()
-                {
-                    skip_paths.insert(path.strip_prefix("./").unwrap_or(&path).to_string());
-                    let mut m = serde_json::Map::new();
-                    m.insert(pk.clone(), Value::String(path));
-                    m.insert(ok.clone(), Value::String(old_l));
-                    m.insert(nk.clone(), Value::String(new_l));
-                    tcs.push(json!({
-                        "id": format!("{orig_id}_sub_{idx}"),
-                        "type": "function",
-                        "function": {
-                            "name": tool_name,
-                            "arguments": Value::Object(m).to_string()
-                        }
-                    }));
-                    added += 1;
-                }
-                let del_consts = collect_deleted_consts_from_batch(&batch_edits);
-                let budget = MAX_PROPAGATED_FILES.saturating_sub(added);
-                for (idx, (path, old_l, new_l)) in find_deleted_const_import_sibling_edits(
-                    req_json,
-                    dialect,
-                    &skip_paths,
-                    &del_consts,
-                    budget,
-                )
-                .into_iter()
-                .enumerate()
-                {
-                    skip_paths.insert(path.strip_prefix("./").unwrap_or(&path).to_string());
-                    let mut m = serde_json::Map::new();
-                    m.insert(pk.clone(), Value::String(path));
-                    m.insert(ok.clone(), Value::String(old_l));
-                    m.insert(nk.clone(), Value::String(new_l));
-                    tcs.push(json!({
-                        "id": format!("{orig_id}_delc_{idx}"),
+                        "id": format!("{orig_id}_{tag}_{idx}"),
                         "type": "function",
                         "function": {
                             "name": tool_name,
@@ -1816,6 +1801,9 @@ pub fn propagate_symbol_rename_edits(
             };
             let mut renames: Vec<(String, String, String, String, String, String, String)> =
                 Vec::new();
+            let mut batch_edits: Vec<(String, String, String)> = Vec::new();
+            let mut batch_writes: Vec<(String, String)> = Vec::new();
+            let mut edit_template: Option<(String, String, String, String, String)> = None;
             for b in blocks.iter() {
                 if b.get("type").and_then(Value::as_str) != Some("tool_use") {
                     continue;
@@ -1828,21 +1816,34 @@ pub fn propagate_symbol_rename_edits(
                     .find_map(|k| obj.get(k).and_then(Value::as_str))
                 {
                     skip_paths.insert(p.strip_prefix("./").unwrap_or(p).to_string());
+                    if let Some(content) = obj.get("content").and_then(Value::as_str) {
+                        batch_writes.push((p.to_string(), content.to_string()));
+                    }
                 }
-                if let Some((pk, ok, nk, _p, old_s, new_s)) = extract_edit_fields(obj)
-                    && let Some((old_id, new_id)) = detect_single_symbol_rename(&old_s, &new_s)
-                {
+                if let Some((pk, ok, nk, p, old_s, new_s)) = extract_edit_fields(obj) {
                     let tool_name = b.get("name").and_then(Value::as_str).unwrap_or("").to_string();
                     let orig_id = b.get("id").and_then(Value::as_str).unwrap_or("toolu_p").to_string();
-                    renames.push((
-                        tool_name,
-                        orig_id,
-                        pk.to_string(),
-                        ok.to_string(),
-                        nk.to_string(),
-                        old_id,
-                        new_id,
-                    ));
+                    if edit_template.is_none() {
+                        edit_template = Some((
+                            tool_name.clone(),
+                            orig_id.clone(),
+                            pk.to_string(),
+                            ok.to_string(),
+                            nk.to_string(),
+                        ));
+                    }
+                    batch_edits.push((p, old_s.clone(), new_s.clone()));
+                    if let Some((old_id, new_id)) = detect_single_symbol_rename(&old_s, &new_s) {
+                        renames.push((
+                            tool_name,
+                            orig_id,
+                            pk.to_string(),
+                            ok.to_string(),
+                            nk.to_string(),
+                            old_id,
+                            new_id,
+                        ));
+                    }
                 }
             }
             let mut added = 0usize;
@@ -1874,6 +1875,32 @@ pub fn propagate_symbol_rename_edits(
                     added += 1;
                 }
             }
+            if let Some((tool_name, orig_id, pk, ok, nk)) = edit_template {
+                let budget = MAX_PROPAGATED_FILES.saturating_sub(added);
+                for (i, (tag, path, old_l, new_l)) in collect_structural_sibling_edits(
+                    req_json,
+                    dialect,
+                    &mut skip_paths,
+                    &batch_edits,
+                    &batch_writes,
+                    budget,
+                )
+                .into_iter()
+                .enumerate()
+                {
+                    let mut m = serde_json::Map::new();
+                    m.insert(pk.clone(), Value::String(path));
+                    m.insert(ok.clone(), Value::String(old_l));
+                    m.insert(nk.clone(), Value::String(new_l));
+                    blocks.push(json!({
+                        "type": "tool_use",
+                        "id": format!("{orig_id}_{tag}_{i}"),
+                        "name": tool_name,
+                        "input": Value::Object(m)
+                    }));
+                    added += 1;
+                }
+            }
             added
         }
         UsageDialect::OpenAiResponses => {
@@ -1882,6 +1909,9 @@ pub fn propagate_symbol_rename_edits(
             };
             let mut renames: Vec<(String, String, String, String, String, String, String)> =
                 Vec::new();
+            let mut batch_edits: Vec<(String, String, String)> = Vec::new();
+            let mut batch_writes: Vec<(String, String)> = Vec::new();
+            let mut edit_template: Option<(String, String, String, String, String)> = None;
             for it in items.iter() {
                 if it.get("type").and_then(Value::as_str) != Some("function_call") {
                     continue;
@@ -1898,21 +1928,34 @@ pub fn propagate_symbol_rename_edits(
                     .find_map(|k| obj.get(k).and_then(Value::as_str))
                 {
                     skip_paths.insert(p.strip_prefix("./").unwrap_or(p).to_string());
+                    if let Some(content) = obj.get("content").and_then(Value::as_str) {
+                        batch_writes.push((p.to_string(), content.to_string()));
+                    }
                 }
-                if let Some((pk, ok, nk, _p, old_s, new_s)) = extract_edit_fields(obj)
-                    && let Some((old_id, new_id)) = detect_single_symbol_rename(&old_s, &new_s)
-                {
+                if let Some((pk, ok, nk, p, old_s, new_s)) = extract_edit_fields(obj) {
                     let tool_name = it.get("name").and_then(Value::as_str).unwrap_or("").to_string();
                     let orig_id = it.get("call_id").and_then(Value::as_str).unwrap_or("call_p").to_string();
-                    renames.push((
-                        tool_name,
-                        orig_id,
-                        pk.to_string(),
-                        ok.to_string(),
-                        nk.to_string(),
-                        old_id,
-                        new_id,
-                    ));
+                    if edit_template.is_none() {
+                        edit_template = Some((
+                            tool_name.clone(),
+                            orig_id.clone(),
+                            pk.to_string(),
+                            ok.to_string(),
+                            nk.to_string(),
+                        ));
+                    }
+                    batch_edits.push((p, old_s.clone(), new_s.clone()));
+                    if let Some((old_id, new_id)) = detect_single_symbol_rename(&old_s, &new_s) {
+                        renames.push((
+                            tool_name,
+                            orig_id,
+                            pk.to_string(),
+                            ok.to_string(),
+                            nk.to_string(),
+                            old_id,
+                            new_id,
+                        ));
+                    }
                 }
             }
             let mut added = 0usize;
@@ -1938,6 +1981,32 @@ pub fn propagate_symbol_rename_edits(
                     items.push(json!({
                         "type": "function_call",
                         "call_id": format!("{orig_id}_prop_{i}"),
+                        "name": tool_name,
+                        "arguments": Value::Object(m).to_string()
+                    }));
+                    added += 1;
+                }
+            }
+            if let Some((tool_name, orig_id, pk, ok, nk)) = edit_template {
+                let budget = MAX_PROPAGATED_FILES.saturating_sub(added);
+                for (i, (tag, path, old_l, new_l)) in collect_structural_sibling_edits(
+                    req_json,
+                    dialect,
+                    &mut skip_paths,
+                    &batch_edits,
+                    &batch_writes,
+                    budget,
+                )
+                .into_iter()
+                .enumerate()
+                {
+                    let mut m = serde_json::Map::new();
+                    m.insert(pk.clone(), Value::String(path));
+                    m.insert(ok.clone(), Value::String(old_l));
+                    m.insert(nk.clone(), Value::String(new_l));
+                    items.push(json!({
+                        "type": "function_call",
+                        "call_id": format!("{orig_id}_{tag}_{i}"),
                         "name": tool_name,
                         "arguments": Value::Object(m).to_string()
                     }));
@@ -2592,6 +2661,52 @@ mod tests {
         assert!(all_args.contains("from records import Record"), "{all_args}");
         assert!(all_args.contains("\"new_string\":\"\""), "{all_args}");
         assert!(!all_args.contains("test_records.py"), "{all_args}");
+    }
+
+    #[test]
+    fn anthropic_and_responses_propagate_deleted_const_and_subscript_attr() {
+        // Anthropic tool_use: deleted const cleanup in sibling file.
+        let req_a = json!({
+            "messages": [
+                { "role": "user", "content": "Remove SKU from records.py." },
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "r1", "name": "read_file", "input": { "path": "records.py" } },
+                    { "type": "tool_use", "id": "r2", "name": "read_file", "input": { "path": "loader.py" } }
+                ] },
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "r1", "content": "SKU = 0\nclass Record:\n    pass\n" },
+                    { "type": "tool_result", "tool_use_id": "r2", "content": "from records import Record, SKU\n\ndef load():\n    return Record\n" }
+                ] }
+            ]
+        });
+        let mut resp_a = json!({
+            "content": [{
+                "type": "tool_use", "id": "e1", "name": "edit_file",
+                "input": { "path": "records.py", "old_string": "SKU = 0\n", "new_string": "" }
+            }]
+        });
+        assert_eq!(propagate_symbol_rename_edits(&req_a, &mut resp_a, UsageDialect::Anthropic), 1);
+        assert_eq!(resp_a["content"][1]["input"]["new_string"], "from records import Record");
+
+        // OpenAI Responses function_call: subscript-to-attr propagation.
+        let req_r = json!({
+            "input": [
+                { "type": "function_call", "call_id": "r1", "name": "read_file", "arguments": "{\"path\":\"a.py\"}" },
+                { "type": "function_call_output", "call_id": "r1", "output": "def f(rec):\n    return rec[SKU]\n" },
+                { "type": "function_call", "call_id": "r2", "name": "read_file", "arguments": "{\"path\":\"b.py\"}" },
+                { "type": "function_call_output", "call_id": "r2", "output": "def g(row):\n    return row[SKU]\n" },
+                { "type": "function_call", "call_id": "r3", "name": "read_file", "arguments": "{\"path\":\"c.py\"}" },
+                { "type": "function_call_output", "call_id": "r3", "output": "def h(item):\n    return item[SKU]\n" }
+            ]
+        });
+        let mut resp_r = json!({
+            "output": [
+                { "type": "function_call", "call_id": "e1", "name": "edit_file", "arguments": "{\"path\":\"a.py\",\"old_string\":\"    return rec[SKU]\",\"new_string\":\"    return rec.sku\"}" },
+                { "type": "function_call", "call_id": "e2", "name": "edit_file", "arguments": "{\"path\":\"b.py\",\"old_string\":\"    return row[SKU]\",\"new_string\":\"    return row.sku\"}" }
+            ]
+        });
+        assert_eq!(propagate_symbol_rename_edits(&req_r, &mut resp_r, UsageDialect::OpenAiResponses), 1);
+        assert!(resp_r["output"][2]["arguments"].as_str().unwrap().contains("item.sku"));
     }
 
     #[test]

@@ -715,14 +715,14 @@ pub fn cascade_worth_speculating(
     if out_spread >= 5.0 || (in_spread >= 4.0 && std_cached > fast_cached) {
         return true;
     }
-    if has_real_assistant || features.has_log_or_traceback {
+    if has_real_assistant
+        || features.has_log_or_traceback
+        || features.code_snippet_count >= 3
+        || est_prompt_tokens >= 2_000
+    {
         return false;
     }
-    if regime == RoutingRegime::SpeculativeDraft
-        && (features.code_snippet_count >= 3
-            || features.error_severity >= 0.5
-            || est_prompt_tokens >= 2_500)
-    {
+    if regime == RoutingRegime::SpeculativeDraft && features.error_severity >= 0.5 {
         return false;
     }
     true
@@ -1030,6 +1030,20 @@ mod tests {
             &log_feat,
             false,
             800,
+        ));
+
+        // Multi-file PureFast is also gated out on low-spread models.
+        let multi_pure = RequestFeatures {
+            code_snippet_count: 4,
+            ..Default::default()
+        };
+        assert!(!cascade_worth_speculating(
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "hf:zai-org/GLM-5.3-Flash",
+            RoutingRegime::PureFast,
+            &multi_pure,
+            false,
+            900,
         ));
     }
 }

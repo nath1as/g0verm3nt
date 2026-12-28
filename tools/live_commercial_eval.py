@@ -288,6 +288,61 @@ def call_llm(
     raw = resp.read().decode("utf-8", errors="replace")
     conn.close()
     wall_ms = (time.perf_counter() - t0) * 1000.0
+    ctype = rh.get("content-type", "").lower()
+    if "text/event-stream" in ctype:
+        content_parts: list[str] = []
+        tc_acc: dict[int, dict[str, Any]] = {}
+        model_out = model
+        usage_out: dict[str, Any] = {}
+        finish_reason = None
+        for line in raw.splitlines():
+            ls = line.strip()
+            if not ls.startswith("data:"):
+                continue
+            ds = ls[5:].strip()
+            if not ds or ds == "[DONE]":
+                continue
+            try:
+                evt = json.loads(ds)
+            except json.JSONDecodeError:
+                continue
+            if evt.get("model"):
+                model_out = evt["model"]
+            if evt.get("usage"):
+                usage_out = evt["usage"]
+            choices = evt.get("choices") or []
+            if not choices:
+                continue
+            ch0 = choices[0]
+            if ch0.get("finish_reason"):
+                finish_reason = ch0["finish_reason"]
+            delta = ch0.get("delta") or {}
+            if delta.get("content"):
+                content_parts.append(str(delta["content"]))
+            for dtc in delta.get("tool_calls") or []:
+                idx = int(dtc.get("index", 0))
+                slot = tc_acc.setdefault(
+                    idx,
+                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                )
+                if dtc.get("id"):
+                    slot["id"] = dtc["id"]
+                if dtc.get("type"):
+                    slot["type"] = dtc["type"]
+                dfn = dtc.get("function") or {}
+                if dfn.get("name"):
+                    slot["function"]["name"] += str(dfn["name"])
+                if dfn.get("arguments"):
+                    slot["function"]["arguments"] += str(dfn["arguments"])
+        msg: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
+        if tc_acc:
+            msg["tool_calls"] = [tc_acc[k] for k in sorted(tc_acc)]
+        parsed = {
+            "model": model_out,
+            "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
+            "usage": usage_out,
+        }
+        return resp.status, rh, parsed, wall_ms
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError:
@@ -307,6 +362,7 @@ def run_task(
     extra_gw_headers: dict[str, str],
     with_mcp: bool,
     max_turns: int,
+    stream: bool = False,
 ) -> dict[str, Any]:
     meta = tomllib.loads((task_dir / "task.toml").read_text(encoding="utf-8"))
     prompt = meta["prompt"].strip()
@@ -338,13 +394,16 @@ def run_task(
         for turn in range(1, effective_max_turns + 1):
             turns_used = turn
             req_model = "auto" if arm == "gateway_cascade" else model
-            payload = {
+            payload: dict[str, Any] = {
                 "model": req_model,
                 "max_tokens": 2048,
                 "temperature": 0.0,
                 "tools": tools,
                 "messages": messages,
             }
+            if stream:
+                payload["stream"] = True
+                payload["stream_options"] = {"include_usage": True}
             st, rh, data, wms = call_llm(
                 arm, model, payload, syn_key, gateway_port, shim_port, gw_api_key, use_shim, extra_gw_headers
             )
@@ -487,12 +546,14 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--tasks", nargs="+", default=DEFAULT_TASKS)
+    ap.add_argument("--task-dirs", nargs="+", type=Path, default=None)
     ap.add_argument("--arms", nargs="+", default=["direct", "gateway_same"])
     ap.add_argument("--gateway-port", type=int, default=18090)
     ap.add_argument("--shim-port", type=int, default=18088)
     ap.add_argument("--gw-api-key", default="bench-comm-key")
     ap.add_argument("--with-mcp-tools", action="store_true", default=True)
     ap.add_argument("--no-shim", action="store_true", default=False)
+    ap.add_argument("--stream", action="store_true", default=False)
     ap.add_argument("--max-turns", type=int, default=16)
     ap.add_argument("--anthropic-probe", action="store_true", default=False)
     ap.add_argument("--out", type=Path, required=True)
@@ -500,12 +561,19 @@ def main() -> int:
 
     syn_key = load_synthetic_key()
     repo_root = Path(__file__).resolve().parent.parent
+    task_dirs: list[Path] = (
+        list(args.task_dirs)
+        if args.task_dirs
+        else [repo_root / "eval" / "tasks" / t for t in args.tasks]
+    )
+    task_names = [td.name for td in task_dirs]
     report: dict[str, Any] = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "model": args.model,
-        "tasks": args.tasks,
+        "tasks": task_names,
         "with_mcp_tools": args.with_mcp_tools,
         "use_shim": not args.no_shim,
+        "stream": args.stream,
         "arms": {},
     }
     if args.anthropic_probe:
@@ -527,10 +595,10 @@ def main() -> int:
     }
 
     for arm in args.arms:
-        print(f"Running arm={arm} model={args.model} ({len(args.tasks)} tasks)...", flush=True)
+        print(f"Running arm={arm} model={args.model} ({len(task_dirs)} tasks, stream={args.stream})...", flush=True)
         rows = []
-        for tname in args.tasks:
-            tdir = repo_root / "eval" / "tasks" / tname
+        for tdir in task_dirs:
+            tname = tdir.name
             row = run_task(
                 tdir,
                 arm,
@@ -543,6 +611,7 @@ def main() -> int:
                 extra_gw_headers=extra_gw_headers,
                 with_mcp=args.with_mcp_tools,
                 max_turns=args.max_turns,
+                stream=args.stream,
             )
             rows.append(row)
             print(

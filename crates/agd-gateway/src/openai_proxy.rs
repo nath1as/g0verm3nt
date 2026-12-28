@@ -2047,6 +2047,65 @@ pub(crate) async fn post_upstream_json_with_headers(
     post_upstream_json_raw(is_https, host, port, req_bytes).await
 }
 
+pub(crate) async fn post_upstream_sse_stream_with_headers_retry(
+    endpoint_url: &str,
+    extra_headers: &[(String, String)],
+    payload: &Value,
+    tenant_id: String,
+    usage_ledger: Option<Arc<ZdrMeterLedger>>,
+    dialect: UsageDialect,
+    max_retries: usize,
+) -> Result<(u16, String, tokio::sync::mpsc::Receiver<Zeroizing<Vec<u8>>>), ProxyError> {
+    let mut attempt = 0usize;
+    loop {
+        let scanner = SseUsageScanner::with_dialect(tenant_id.clone(), usage_ledger.clone(), dialect);
+        match post_upstream_sse_stream_with_headers(endpoint_url, extra_headers, payload, scanner)
+            .await
+        {
+            Ok((st, ct, rx)) => {
+                if attempt < max_retries && is_transient_upstream_status(st) {
+                    tokio::time::sleep(Duration::from_millis(250 * (1u64 << attempt))).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Ok((st, ct, rx));
+            }
+            Err(e) => {
+                if attempt < max_retries {
+                    tokio::time::sleep(Duration::from_millis(250 * (1u64 << attempt))).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+}
+
+pub(crate) async fn post_upstream_sse_stream_with_retry(
+    endpoint_url: &str,
+    api_key: Option<&Zeroizing<String>>,
+    payload: &Value,
+    tenant_id: String,
+    usage_ledger: Option<Arc<ZdrMeterLedger>>,
+    max_retries: usize,
+) -> Result<(u16, String, tokio::sync::mpsc::Receiver<Zeroizing<Vec<u8>>>), ProxyError> {
+    let mut hdrs = Vec::new();
+    if let Some(k) = api_key {
+        hdrs.push(("Authorization".to_string(), format!("Bearer {}", k.as_str())));
+    }
+    post_upstream_sse_stream_with_headers_retry(
+        endpoint_url,
+        &hdrs,
+        payload,
+        tenant_id,
+        usage_ledger,
+        UsageDialect::OpenAi,
+        max_retries,
+    )
+    .await
+}
+
 pub(crate) async fn post_upstream_sse_stream_with_headers(
     endpoint_url: &str,
     extra_headers: &[(String, String)],
@@ -3409,10 +3468,75 @@ pub async fn handle_chat_completion(
         {
             obj.insert("stream_options".to_string(), json!({ "include_usage": true }));
         }
-        let scanner = SseUsageScanner::new(meta.tenant_id.clone(), meta.usage_ledger.clone());
-        let (status, ct, rx) =
-            post_upstream_sse_stream(endpoint_url, active_api_key, &req_json, scanner)
-                .await?;
+        let sse_retries = if ranked_providers.len() > 1 || cfg.allow_loopback {
+            0
+        } else {
+            2
+        };
+        let sse_res = post_upstream_sse_stream_with_retry(
+            endpoint_url,
+            active_api_key,
+            &req_json,
+            meta.tenant_id.clone(),
+            meta.usage_ledger.clone(),
+            sse_retries,
+        )
+        .await;
+        let (status, ct, rx) = match sse_res {
+            Ok((st, c, rx)) => {
+                if tier_route == "fast"
+                    && (selected_model != cfg.default_model || escalate_url != endpoint_url)
+                    && matches!(st, 429 | 500 | 502 | 503 | 504 | 529)
+                    && crate::egress::validate_egress_url(escalate_url, cfg.allow_loopback).is_ok()
+                {
+                    let mut fb_req = req_json.clone();
+                    fb_req["model"] = Value::String(cfg.default_model.clone());
+                    if let Ok((st_f, ct_f, rx_f)) = post_upstream_sse_stream_with_retry(
+                        escalate_url,
+                        escalate_api_key,
+                        &fb_req,
+                        meta.tenant_id.clone(),
+                        meta.usage_ledger.clone(),
+                        sse_retries,
+                    )
+                    .await
+                    {
+                        req_json = fb_req;
+                        selected_model = cfg.default_model.clone();
+                        tier_route = "standard";
+                        (st_f, ct_f, rx_f)
+                    } else {
+                        (st, c, rx)
+                    }
+                } else {
+                    (st, c, rx)
+                }
+            }
+            Err(e) => {
+                if tier_route == "fast"
+                    && (selected_model != cfg.default_model || escalate_url != endpoint_url)
+                    && crate::egress::validate_egress_url(escalate_url, cfg.allow_loopback).is_ok()
+                {
+                    let mut fb_req = req_json.clone();
+                    fb_req["model"] = Value::String(cfg.default_model.clone());
+                    let res_fb = post_upstream_sse_stream_with_retry(
+                        escalate_url,
+                        escalate_api_key,
+                        &fb_req,
+                        meta.tenant_id.clone(),
+                        meta.usage_ledger.clone(),
+                        sse_retries,
+                    )
+                    .await?;
+                    req_json = fb_req;
+                    selected_model = cfg.default_model.clone();
+                    tier_route = "standard";
+                    res_fb
+                } else {
+                    return Err(e);
+                }
+            }
+        };
         let sse_flags = crate::api_limits_v2::SseTransformFlags {
             compact_out: meta.compact_out,
             auto_propagate: meta.auto_propagate,
@@ -3436,7 +3560,7 @@ pub async fn handle_chat_completion(
                     cfg,
                     meta.tenant_id,
                     meta.usage_ledger,
-                    &req_json,
+                    &orig_req_for_rehydration,
                     selected_model,
                     rx,
                     status,
@@ -3461,7 +3585,7 @@ pub async fn handle_chat_completion(
         }
         let rx_wrapped = if meta.compact_out || meta.auto_propagate || meta.auto_verify || has_req_tools {
             crate::proxy_accel::wrap_openai_sse_tool_transform(
-                req_json.clone(),
+                orig_req_for_rehydration.clone(),
                 selected_model.clone(),
                 rx,
                 sse_flags,

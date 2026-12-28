@@ -10,10 +10,10 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::openai_proxy::{
-    CONCISE_DIRECTIVE, PrivacyPolicy, ProxyBody, ProxyError, ProxyRequestMeta, ProxyResponse,
-    SseUsageScanner, ToolCompactState, UpstreamOpenAiConfig, UsageDialect,
-    compact_schema_value_pub, extract_usage_counts_for_dialect, post_upstream_json_with_headers,
-    post_upstream_json_with_headers_retry, post_upstream_sse_stream_with_headers, to_hex_pub,
+    BROAD_MIGRATION_HINT, CONCISE_DIRECTIVE, PrivacyPolicy, ProxyBody, ProxyError,
+    ProxyRequestMeta, ProxyResponse, ToolCompactState, UpstreamOpenAiConfig, UsageDialect, compact_schema_value_pub, extract_usage_counts_for_dialect,
+    post_upstream_json_with_headers, post_upstream_json_with_headers_retry,
+    post_upstream_sse_stream_with_headers_retry, to_hex_pub,
 };
 
 const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -850,6 +850,8 @@ pub async fn handle_anthropic_messages(
     if meta.clarify_ambiguous {
         crate::api_limits_v7::maybe_append_clarify_directive(&mut req_json, UsageDialect::Anthropic);
     }
+    let is_broad_anth = crate::api_limits_v9::first_user_text(&req_json, UsageDialect::Anthropic)
+        .is_some_and(|p| crate::api_limits_v9::is_broad_refactor_intent(&p));
     if meta.concise
         && let Some(obj) = req_json.as_object_mut()
     {
@@ -858,14 +860,48 @@ pub async fn handle_anthropic_messages(
                 if !s.contains("Be maximally concise:") {
                     s.push_str(CONCISE_DIRECTIVE);
                 }
+                if is_broad_anth && !s.contains("For migrations across >=6 files:") {
+                    s.push_str(BROAD_MIGRATION_HINT);
+                }
             }
             Some(Value::Array(arr)) => {
                 arr.push(json!({ "type": "text", "text": CONCISE_DIRECTIVE.trim_start() }));
+                if is_broad_anth {
+                    arr.push(json!({ "type": "text", "text": BROAD_MIGRATION_HINT.trim_start() }));
+                }
             }
             _ => {
-                obj.insert("system".to_string(), json!(CONCISE_DIRECTIVE.trim_start()));
+                let txt = if is_broad_anth {
+                    format!("{}{}", CONCISE_DIRECTIVE.trim_start(), BROAD_MIGRATION_HINT)
+                } else {
+                    CONCISE_DIRECTIVE.trim_start().to_string()
+                };
+                obj.insert("system".to_string(), json!(txt));
             }
         }
+    }
+    if is_broad_anth
+        && let Some(cur_max) = req_json.get("max_tokens").and_then(Value::as_u64)
+        && (1024..=2048).contains(&cur_max)
+        && req_json
+            .get("messages")
+            .and_then(Value::as_array)
+            .is_some_and(|msgs| {
+                msgs.iter()
+                    .filter(|m| {
+                        m.get("content")
+                            .and_then(Value::as_array)
+                            .is_some_and(|bs| {
+                                bs.iter().any(|b| {
+                                    b.get("type").and_then(Value::as_str) == Some("tool_result")
+                                })
+                            })
+                    })
+                    .count()
+                    >= 4
+            })
+    {
+        req_json["max_tokens"] = json!(4_096);
     }
     if meta.auto_routing
         && !loop_detected
@@ -1026,13 +1062,72 @@ pub async fn handle_anthropic_messages(
         ) > 0;
 
     if stream {
-        let scanner = SseUsageScanner::with_dialect(
-            meta.tenant_id,
-            meta.usage_ledger,
+        let sse_retries_a = if ranked_providers.len() > 1 || cfg.allow_loopback {
+            0
+        } else {
+            2
+        };
+        let (status, ct, rx) = match post_upstream_sse_stream_with_headers_retry(
+            endpoint_url,
+            &hdrs,
+            &req_json,
+            meta.tenant_id.clone(),
+            meta.usage_ledger.clone(),
             UsageDialect::Anthropic,
-        );
-        let (status, ct, rx) =
-            post_upstream_sse_stream_with_headers(endpoint_url, &hdrs, &req_json, scanner).await?;
+            sse_retries_a,
+        )
+        .await
+        {
+            Ok((st, c, rx)) => {
+                if tier_route == "fast"
+                    && selected_model != cfg.default_model
+                    && matches!(st, 429 | 500 | 502 | 503 | 504 | 529)
+                {
+                    let mut fb_req = req_json.clone();
+                    fb_req["model"] = Value::String(cfg.default_model.clone());
+                    if let Ok((st_f, ct_f, rx_f)) = post_upstream_sse_stream_with_headers_retry(
+                        endpoint_url,
+                        &hdrs,
+                        &fb_req,
+                        meta.tenant_id.clone(),
+                        meta.usage_ledger.clone(),
+                        UsageDialect::Anthropic,
+                        sse_retries_a,
+                    )
+                    .await
+                    {
+                        selected_model = cfg.default_model.clone();
+                        tier_route = "standard";
+                        (st_f, ct_f, rx_f)
+                    } else {
+                        (st, c, rx)
+                    }
+                } else {
+                    (st, c, rx)
+                }
+            }
+            Err(e) => {
+                if tier_route == "fast" && selected_model != cfg.default_model {
+                    let mut fb_req = req_json.clone();
+                    fb_req["model"] = Value::String(cfg.default_model.clone());
+                    let r = post_upstream_sse_stream_with_headers_retry(
+                        endpoint_url,
+                        &hdrs,
+                        &fb_req,
+                        meta.tenant_id.clone(),
+                        meta.usage_ledger.clone(),
+                        UsageDialect::Anthropic,
+                        sse_retries_a,
+                    )
+                    .await?;
+                    selected_model = cfg.default_model.clone();
+                    tier_route = "standard";
+                    r
+                } else {
+                    return Err(e);
+                }
+            }
+        };
         let sse_flags = crate::api_limits_v2::SseTransformFlags {
             compact_out: meta.compact_out,
             auto_propagate: meta.auto_propagate,
@@ -1041,7 +1136,7 @@ pub async fn handle_anthropic_messages(
             repair_drift: true,
         };
         let rx_out = crate::api_limits_v2::wrap_anthropic_sse_tool_transform(
-            req_json.clone(),
+            orig_req_anth.clone(),
             rx,
             sse_flags,
         );
@@ -1884,6 +1979,9 @@ pub async fn handle_openai_responses(
     if meta.clarify_ambiguous {
         crate::api_limits_v7::maybe_append_clarify_directive(&mut req_json, UsageDialect::Anthropic);
     }
+    let is_broad_resp =
+        crate::api_limits_v9::first_user_text(&req_json, UsageDialect::OpenAiResponses)
+            .is_some_and(|p| crate::api_limits_v9::is_broad_refactor_intent(&p));
     if meta.concise
         && let Some(obj) = req_json.as_object_mut()
     {
@@ -1892,14 +1990,34 @@ pub async fn handle_openai_responses(
                 if !s.contains("Be maximally concise:") {
                     s.push_str(CONCISE_DIRECTIVE);
                 }
+                if is_broad_resp && !s.contains("For migrations across >=6 files:") {
+                    s.push_str(BROAD_MIGRATION_HINT);
+                }
             }
             _ => {
-                obj.insert(
-                    "instructions".to_string(),
-                    json!(CONCISE_DIRECTIVE.trim_start()),
-                );
+                let txt = if is_broad_resp {
+                    format!("{}{}", CONCISE_DIRECTIVE.trim_start(), BROAD_MIGRATION_HINT)
+                } else {
+                    CONCISE_DIRECTIVE.trim_start().to_string()
+                };
+                obj.insert("instructions".to_string(), json!(txt));
             }
         }
+    }
+    if is_broad_resp
+        && let Some(cur_max) = req_json.get("max_output_tokens").and_then(Value::as_u64)
+        && (1024..=2048).contains(&cur_max)
+        && req_json
+            .get("input")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .filter(|it| it.get("type").and_then(Value::as_str) == Some("function_call_output"))
+                    .count()
+                    >= 4
+            })
+    {
+        req_json["max_output_tokens"] = json!(4_096);
     }
     if meta.auto_routing
         && !loop_detected
@@ -2043,13 +2161,72 @@ pub async fn handle_openai_responses(
         ) > 0;
 
     if stream {
-        let scanner = SseUsageScanner::with_dialect(
-            meta.tenant_id,
-            meta.usage_ledger,
+        let sse_retries_r = if ranked_providers.len() > 1 || cfg.allow_loopback {
+            0
+        } else {
+            2
+        };
+        let (status, ct, rx) = match post_upstream_sse_stream_with_headers_retry(
+            &endpoint_url,
+            &hdrs,
+            &req_json,
+            meta.tenant_id.clone(),
+            meta.usage_ledger.clone(),
             UsageDialect::OpenAiResponses,
-        );
-        let (status, ct, rx) =
-            post_upstream_sse_stream_with_headers(&endpoint_url, &hdrs, &req_json, scanner).await?;
+            sse_retries_r,
+        )
+        .await
+        {
+            Ok((st, c, rx)) => {
+                if tier_route == "fast"
+                    && selected_model != cfg.default_model
+                    && matches!(st, 429 | 500 | 502 | 503 | 504 | 529)
+                {
+                    let mut fb_req = req_json.clone();
+                    fb_req["model"] = Value::String(cfg.default_model.clone());
+                    if let Ok((st_f, ct_f, rx_f)) = post_upstream_sse_stream_with_headers_retry(
+                        &endpoint_url,
+                        &hdrs,
+                        &fb_req,
+                        meta.tenant_id.clone(),
+                        meta.usage_ledger.clone(),
+                        UsageDialect::OpenAiResponses,
+                        sse_retries_r,
+                    )
+                    .await
+                    {
+                        selected_model = cfg.default_model.clone();
+                        tier_route = "standard";
+                        (st_f, ct_f, rx_f)
+                    } else {
+                        (st, c, rx)
+                    }
+                } else {
+                    (st, c, rx)
+                }
+            }
+            Err(e) => {
+                if tier_route == "fast" && selected_model != cfg.default_model {
+                    let mut fb_req = req_json.clone();
+                    fb_req["model"] = Value::String(cfg.default_model.clone());
+                    let r = post_upstream_sse_stream_with_headers_retry(
+                        &endpoint_url,
+                        &hdrs,
+                        &fb_req,
+                        meta.tenant_id.clone(),
+                        meta.usage_ledger.clone(),
+                        UsageDialect::OpenAiResponses,
+                        sse_retries_r,
+                    )
+                    .await?;
+                    selected_model = cfg.default_model.clone();
+                    tier_route = "standard";
+                    r
+                } else {
+                    return Err(e);
+                }
+            }
+        };
         let sse_flags = crate::api_limits_v2::SseTransformFlags {
             compact_out: meta.compact_out,
             auto_propagate: meta.auto_propagate,
@@ -2058,7 +2235,7 @@ pub async fn handle_openai_responses(
             repair_drift: true,
         };
         let rx_out = crate::api_limits_v2::wrap_responses_sse_tool_transform(
-            req_json.clone(),
+            orig_req_resp.clone(),
             rx,
             sse_flags,
         );

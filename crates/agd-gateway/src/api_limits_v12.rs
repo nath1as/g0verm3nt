@@ -13,6 +13,7 @@ use crate::proxy_accel::SynthesizedToolCall;
 const MAX_SCOUT_CALLS: usize = 10;
 const MAX_SCOUT_FILES: usize = 8;
 const MAX_BOOT_STEM_FILES: usize = 10;
+const MAX_BOOT_LARGE_REPO_FILES: usize = 6;
 const MAX_BOOT_GLOB_FILES: usize = 16;
 const MAX_BOOT_TOTAL_CALLS: usize = 18;
 const MAX_BOOT_SMALL_WS_CALLS: usize = 8;
@@ -831,11 +832,23 @@ pub fn try_zero_token_turn1_bootstrap(
             !ar.contains(p) && !ar.contains(base) && !q.contains(p)
         };
 
-        // 1. Unread non-test code files matching backticked/quoted identifiers in prompt (up to 10).
+        // 1. Unread non-test code files matching backticked/quoted identifiers in prompt.
+        // Cap pre-reads on large repos (> 40 files) to avoid flooding Turn-1 context.
+        let is_large_repo = ws_files.len() > 40;
+        let stem_cap = if is_large_repo {
+            MAX_BOOT_LARGE_REPO_FILES
+        } else {
+            MAX_BOOT_STEM_FILES
+        };
+        let total_cap = if is_large_repo {
+            MAX_BOOT_LARGE_REPO_FILES + usize::from(!ran_exec && has_fail_cue)
+        } else {
+            MAX_BOOT_TOTAL_CALLS
+        };
         let quoted = extract_quoted_identifiers(&prompt);
         let mut stem_added = 0usize;
         for f in &ws_files {
-            if stem_added >= MAX_BOOT_STEM_FILES {
+            if stem_added >= stem_cap {
                 break;
             }
             if !is_code_ext(f) || is_runner_file(f) || is_test_code_file(f) {
@@ -859,7 +872,7 @@ pub fn try_zero_token_turn1_bootstrap(
 
         // 1b. Unread non-test code files matched by prompt glob/range patterns (e.g., `m01_*.py .. m14_*.py`).
         for f in extract_prompt_glob_matches(&prompt, &ws_files) {
-            if calls.len() >= MAX_BOOT_TOTAL_CALLS {
+            if calls.len() >= total_cap {
                 break;
             }
             if is_unread(&f, &already_read, &queued) {
@@ -1441,5 +1454,28 @@ mod tests {
         let glob_reads: Vec<&str> = b_glob.iter().filter_map(|c| c.arguments.get("path").and_then(Value::as_str)).collect();
         assert_eq!(glob_reads.len(), 15, "expected core.py + all 14 modules: {glob_reads:?}");
         assert!(glob_reads.contains(&"core.py") && glob_reads.contains(&"m01_mod.py") && glob_reads.contains(&"m14_mod.py"));
+    }
+
+    #[test]
+    fn turn1_bootstrap_caps_preloads_on_large_repos() {
+        let tools = json!([
+            { "type": "function", "function": { "name": "list_files", "parameters": { "type": "object", "properties": {} } } },
+            { "type": "function", "function": { "name": "read_file", "parameters": { "type": "object", "properties": { "path": { "type": "string" } } } } }
+        ]);
+        let mut listing = String::new();
+        for i in 1..=60 {
+            listing.push_str(&format!("pkg/mod_{i:02}.py\n"));
+        }
+        let req = json!({
+            "tools": tools,
+            "messages": [
+                { "role": "user", "content": "Refactor `pkg/mod_*.py` across `mod_01` `mod_02` `mod_03` `mod_04` `mod_05` `mod_06` `mod_07` `mod_08`." },
+                { "role": "assistant", "tool_calls": [{ "id": "call_scout_0", "type": "function", "function": { "name": "list_files", "arguments": "{}" } }] },
+                { "role": "tool", "tool_call_id": "call_scout_0", "content": listing }
+            ]
+        });
+        let boot = try_zero_token_turn1_bootstrap(&req, UsageDialect::OpenAi).expect("large repo boot");
+        let reads: Vec<&str> = boot.iter().filter_map(|c| c.arguments.get("path").and_then(Value::as_str)).collect();
+        assert_eq!(reads.len(), MAX_BOOT_LARGE_REPO_FILES, "expected cap at 6: {reads:?}");
     }
 }
