@@ -513,6 +513,68 @@ fn try_rehydrate_args_object(
         return false;
     }
 
+    // Case D: Multi-hunk pointer DSL (`@BATCH_EDIT` with `===`-separated `@L<start>-L<end>` hunks).
+    if old_val == "@BATCH_EDIT"
+        && let Some(ref hunks_raw) = raw_new_val
+        && let Some(nk) = new_key
+    {
+        let mut hunks: Vec<(usize, usize, String)> = Vec::new();
+        for raw_block in hunks_raw.split("\n===\n") {
+            let block = raw_block.trim_start_matches("===\n").trim_end_matches("\n===");
+            let Some((hdr, body)) = block.split_once('\n') else {
+                return false;
+            };
+            let Some((s, e)) = parse_line_range_token(hdr.trim()) else {
+                return false;
+            };
+            hunks.push((s, e, body.to_string()));
+        }
+        if hunks.is_empty() {
+            return false;
+        }
+        hunks.sort_by_key(|a| std::cmp::Reverse(a.0));
+        // Reject overlapping ranges.
+        for w in hunks.windows(2) {
+            if w[1].1 >= w[0].0 {
+                return false;
+            }
+        }
+        for file_text in find_all_file_contents_in_history_with_last(req_json, dialect, &path, true) {
+            let orig_lines: Vec<&str> = file_text.lines().collect();
+            if hunks.iter().any(|(_, e, _)| *e > orig_lines.len()) {
+                continue;
+            }
+            let min_l = hunks.iter().map(|(s, _, _)| *s).min().unwrap_or(1);
+            let max_l = hunks.iter().map(|(_, e, _)| *e).max().unwrap_or(min_l);
+            let mut new_lines: Vec<String> = orig_lines.iter().map(|s| (*s).to_string()).collect();
+            for (s, e, body) in &hunks {
+                let repl: Vec<String> = body.lines().map(str::to_string).collect();
+                new_lines.splice((s - 1)..*e, repl);
+            }
+            let patched = new_lines.join("\n");
+            if patched == file_text {
+                continue;
+            }
+            if matches!(
+                lang,
+                "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "go" | "java" | "c" | "h" | "cpp"
+            ) && !verify_completion_syntax(&format!("```{lang}\n{patched}\n```")).ok
+            {
+                continue;
+            }
+            let orig_span = orig_lines[(min_l - 1)..max_l].join("\n");
+            if orig_span.is_empty() || file_text.matches(orig_span.as_str()).count() != 1 {
+                continue;
+            }
+            if let Some((old_span, new_span)) = minimal_changed_line_span(&file_text, &patched) {
+                args_obj.insert(old_key.to_string(), Value::String(old_span));
+                args_obj.insert(nk.to_string(), Value::String(new_span));
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Case B: Model quoted verbatim lines that still carry `<n>|` prefixes.
     if let Some(clean_old) = strip_line_pipe_prefixes(&old_val) {
         for file_text in find_all_file_contents_in_history_with_last(req_json, dialect, &path, true) {
@@ -3534,6 +3596,43 @@ mod tests {
             "choices": [{ "message": { "role": "assistant", "tool_calls": [{
                 "id": "e3", "type": "function",
                 "function": { "name": "edit_file", "arguments": "{\"path\":\"m.py\",\"old_string\":\"@REPLACE_ALL:[SKU]\",\"new_string\":\"([broken\"}" }
+            }]}}]
+        });
+        assert_eq!(rehydrate_compact_edit_tool_calls(&req, &mut resp_bad, UsageDialect::OpenAi), 0);
+    }
+
+    #[test]
+    fn rehydrate_batch_edit_expands_multi_hunk_ranges_and_rejects_broken_syntax() {
+        let src = "1|def a():\n2|    return 1\n3|\n4|def b():\n5|    return 2\n6|\n7|def c():\n8|    return 3\n";
+        let req = json!({
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"m.py\"}" } }] },
+                { "role": "tool", "tool_call_id": "r1", "content": src }
+            ]
+        });
+        let mut resp_ok = json!({
+            "choices": [{ "message": { "role": "assistant", "tool_calls": [{
+                "id": "b1", "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "arguments": "{\"path\":\"m.py\",\"old_string\":\"@BATCH_EDIT\",\"new_string\":\"@L2\\n    return 10\\n===\\n@L8\\n    return 30\"}"
+                }
+            }]}}]
+        });
+        assert_eq!(rehydrate_compact_edit_tool_calls(&req, &mut resp_ok, UsageDialect::OpenAi), 1);
+        let args: Value = serde_json::from_str(resp_ok.pointer("/choices/0/message/tool_calls/0/function/arguments").unwrap().as_str().unwrap()).unwrap();
+        let os = args["old_string"].as_str().unwrap();
+        let ns = args["new_string"].as_str().unwrap();
+        assert!(os.contains("return 1") && os.contains("return 3"), "{args}");
+        assert!(ns.contains("return 10") && ns.contains("return 2") && ns.contains("return 30"), "{args}");
+
+        let mut resp_bad = json!({
+            "choices": [{ "message": { "role": "assistant", "tool_calls": [{
+                "id": "b2", "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "arguments": "{\"path\":\"m.py\",\"old_string\":\"@BATCH_EDIT\",\"new_string\":\"@L2\\n    return (10\\n===\\n@L8\\n    return 30\"}"
+                }
             }]}}]
         });
         assert_eq!(rehydrate_compact_edit_tool_calls(&req, &mut resp_bad, UsageDialect::OpenAi), 0);

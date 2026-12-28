@@ -3569,7 +3569,38 @@ pub async fn handle_chat_completion(
                     && crate::egress::validate_egress_url(escalate_url, cfg.allow_loopback).is_ok()
                 {
                     let mut fb_req = req_json.clone();
-                    fb_req["model"] = Value::String(cfg.default_model.clone());
+                    if let Some(ref ot) = orig_tools {
+                        fb_req["tools"] = ot.clone();
+                    }
+                    if injected_chat_template_kwargs
+                        && let Some(obj) = fb_req.as_object_mut()
+                    {
+                        obj.remove("chat_template_kwargs");
+                    }
+                    let tier1_candidate = if use_hosted_fast
+                        && escalate_url != endpoint_url
+                        && !loop_detected
+                        && let Some(ref fm) = cfg.fast_model
+                        && crate::jepa_router::cascade_worth_speculating(
+                            &cfg.default_model,
+                            fm,
+                            routing_regime,
+                            &req_features,
+                            crate::api_limits_v11::has_real_assistant_turn(
+                                &req_json,
+                                UsageDialect::OpenAi,
+                            ),
+                            (prompt_chars_total / 4) as u64,
+                        ) {
+                        Some(fm.clone())
+                    } else {
+                        None
+                    };
+                    let (fb_model, fb_tier) = match tier1_candidate {
+                        Some(fm) => (fm, "fast"),
+                        None => (cfg.default_model.clone(), "standard"),
+                    };
+                    fb_req["model"] = Value::String(fb_model.clone());
                     if let Ok((st_f, ct_f, rx_f)) = post_upstream_sse_stream_with_retry(
                         escalate_url,
                         escalate_api_key,
@@ -3581,8 +3612,8 @@ pub async fn handle_chat_completion(
                     .await
                     {
                         req_json = fb_req;
-                        selected_model = cfg.default_model.clone();
-                        tier_route = "standard";
+                        selected_model = fb_model;
+                        tier_route = fb_tier;
                         (st_f, ct_f, rx_f)
                     } else {
                         (st, c, rx)
@@ -3787,7 +3818,38 @@ pub async fn handle_chat_completion(
                 && crate::egress::validate_egress_url(escalate_url, cfg.allow_loopback).is_ok()
             {
                 let mut fb_req = req_json.clone();
-                fb_req["model"] = Value::String(cfg.default_model.clone());
+                if let Some(ref ot) = orig_tools {
+                    fb_req["tools"] = ot.clone();
+                }
+                if injected_chat_template_kwargs
+                    && let Some(obj) = fb_req.as_object_mut()
+                {
+                    obj.remove("chat_template_kwargs");
+                }
+                let tier1_candidate = if use_hosted_fast
+                    && escalate_url != endpoint_url
+                    && !loop_detected
+                    && let Some(ref fm) = cfg.fast_model
+                    && crate::jepa_router::cascade_worth_speculating(
+                        &cfg.default_model,
+                        fm,
+                        routing_regime,
+                        &req_features,
+                        crate::api_limits_v11::has_real_assistant_turn(
+                            &req_json,
+                            UsageDialect::OpenAi,
+                        ),
+                        (prompt_chars_total / 4) as u64,
+                    ) {
+                    Some(fm.clone())
+                } else {
+                    None
+                };
+                let (fb_model, fb_tier) = match tier1_candidate {
+                    Some(fm) => (fm, "fast"),
+                    None => (cfg.default_model.clone(), "standard"),
+                };
+                fb_req["model"] = Value::String(fb_model.clone());
                 if let Ok((st_f, ct_f, body_f)) = post_upstream_json_with_retry(
                     escalate_url,
                     escalate_api_key,
@@ -3797,9 +3859,9 @@ pub async fn handle_chat_completion(
                 .await
                 {
                     req_json = fb_req;
-                    selected_model = cfg.default_model.clone();
-                    tier_route = "standard";
-                    fast_failed_over_to_standard = true;
+                    selected_model = fb_model;
+                    tier_route = fb_tier;
+                    fast_failed_over_to_standard = fb_tier == "standard";
                     (st_f, ct_f, body_f)
                 } else {
                     (st, c, b)

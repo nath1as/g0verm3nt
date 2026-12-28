@@ -6043,4 +6043,110 @@ mod tests {
 
         handle.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn tier0_503_abstain_fails_over_to_tier1_fast_model_with_restored_tools() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let uds_dir = tempfile::tempdir().unwrap();
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-t0", "tenant-t0");
+
+        let tier0 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tier0_addr = tier0.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = tier0.accept().await {
+                let _ = read_http_request(&mut s).await;
+                let body = br#"{"error":{"message":"escalate_to_standard","type":"local_fast_abstain"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.write_all(body).await;
+            }
+        });
+
+        let seen_tier1 = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen_tier1_c = Arc::clone(&seen_tier1);
+        let tier1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tier1_addr = tier1.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = tier1.accept().await {
+                if let Ok(Some(req)) = read_http_request(&mut s).await
+                    && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req.body)
+                {
+                    seen_tier1_c.lock().await.push(v);
+                }
+                let payload = r#"{"id":"t1-ok","object":"chat.completion","model":"hf:zai-org/GLM-5.3-Flash","choices":[{"index":0,"message":{"role":"assistant","content":"tier1 ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":3}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: data_dir.path().to_path_buf(),
+            uds_dir: uds_dir.path().to_path_buf(),
+            upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig {
+                allow_loopback: true,
+                endpoint_url: Some(format!("http://{tier1_addr}/v1/chat/completions")),
+                fast_endpoint_url: Some(format!("http://{tier0_addr}/v1/chat/completions")),
+                default_model: "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214".to_string(),
+                fast_model: Some("hf:zai-org/GLM-5.3-Flash".to_string()),
+                ..crate::openai_proxy::UpstreamOpenAiConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let handle = spawn_gateway(cfg, verifier).await.unwrap();
+        let addr = handle.local_addr;
+
+        let req_body = serde_json::to_vec(&serde_json::json!({
+            "model": "auto",
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "old_string": { "type": "string" },
+                            "new_string": { "type": "string" }
+                        },
+                        "required": ["path", "old_string", "new_string"]
+                    }
+                }
+            }],
+            "messages": [{ "role": "user", "content": "Say hi" }]
+        }))
+        .unwrap();
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        let h = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer key-t0\r\nX-Agd-Routing: auto\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            req_body.len()
+        );
+        c.write_all(h.as_bytes()).await.unwrap();
+        c.write_all(&req_body).await.unwrap();
+        c.flush().await.unwrap();
+        let mut raw = Vec::new();
+        c.read_to_end(&mut raw).await.unwrap();
+        let resp_s = String::from_utf8_lossy(&raw);
+        assert!(resp_s.starts_with("HTTP/1.1 200 OK"), "{resp_s}");
+        assert!(resp_s.contains("tier1 ok"), "{resp_s}");
+        assert!(
+            resp_s
+                .to_ascii_lowercase()
+                .contains("x-agd-model: hf:zai-org/glm-5.3-flash"),
+            "{resp_s}"
+        );
+        let caps = seen_tier1.lock().await;
+        assert_eq!(caps.len(), 1);
+        assert_eq!(caps[0]["model"], "hf:zai-org/GLM-5.3-Flash");
+        assert!(caps[0].get("chat_template_kwargs").is_none());
+
+        handle.shutdown().await;
+    }
 }

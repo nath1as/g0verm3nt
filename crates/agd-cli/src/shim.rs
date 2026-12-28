@@ -73,6 +73,9 @@ pub struct ShimArgs {
     /// Optional local workspace directory for strictly client-side `POST /shim/symbol-map`.
     #[arg(long)]
     pub workspace: Option<std::path::PathBuf>,
+    /// Optional client-local directory persisting oracle-verified repair templates across restarts.
+    #[arg(long)]
+    pub repair_pool_dir: Option<std::path::PathBuf>,
     /// Print ready-to-paste harness setup snippet (`claude`, `codex`, `cursor`, `cline`, `openai`) and exit.
     #[arg(long)]
     pub print_env: Option<String>,
@@ -219,16 +222,29 @@ impl FileRevisionDag {
     }
 }
 
-/// Volatile in-RAM LRU cache of locally oracle-verified patch templates (zero disk writes).
+/// Client-local LRU cache of oracle-verified patch templates (in-RAM by default;
+/// persists to `pool_dir` only when `--repair-pool-dir` is explicitly configured).
 #[derive(Default)]
 struct VerifiedRepairMemory {
     entries: BTreeMap<[u8; 32], Value>,
     order: VecDeque<[u8; 32]>,
+    pool_dir: Option<std::path::PathBuf>,
 }
 
 const REPAIR_MEM_MAX: usize = 64;
 
 impl VerifiedRepairMemory {
+    fn with_pool_dir(pool_dir: Option<std::path::PathBuf>) -> Self {
+        if let Some(ref dir) = pool_dir {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        Self {
+            entries: BTreeMap::new(),
+            order: VecDeque::new(),
+            pool_dir,
+        }
+    }
+
     fn key(error_sig: &str, ast_shape_digest: &str) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
         h.update(error_sig.trim().as_bytes());
@@ -237,8 +253,22 @@ impl VerifiedRepairMemory {
         *h.finalize().as_bytes()
     }
 
+    fn key_hex(k: &[u8; 32]) -> String {
+        let mut s = String::with_capacity(64);
+        for b in k {
+            s.push_str(&format!("{b:02x}"));
+        }
+        s
+    }
+
     fn insert(&mut self, error_sig: &str, ast_shape_digest: &str, patch: Value) {
         let k = Self::key(error_sig, ast_shape_digest);
+        if let Some(ref dir) = self.pool_dir
+            && let Ok(bytes) = serde_json::to_vec(&patch)
+        {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(dir.join(format!("{}.json", Self::key_hex(&k))), bytes);
+        }
         self.entries.insert(k, patch);
         self.order.retain(|x| x != &k);
         self.order.push_back(k);
@@ -249,9 +279,83 @@ impl VerifiedRepairMemory {
         }
     }
 
-    fn get(&self, error_sig: &str, ast_shape_digest: &str) -> Option<Value> {
+    fn get(&mut self, error_sig: &str, ast_shape_digest: &str) -> Option<Value> {
         let k = Self::key(error_sig, ast_shape_digest);
-        self.entries.get(&k).cloned()
+        if let Some(v) = self.entries.get(&k) {
+            return Some(v.clone());
+        }
+        if let Some(ref dir) = self.pool_dir {
+            let p = dir.join(format!("{}.json", Self::key_hex(&k)));
+            if let Ok(raw) = std::fs::read(&p)
+                && let Ok(v) = serde_json::from_slice::<Value>(&raw)
+            {
+                self.entries.insert(k, v.clone());
+                self.order.retain(|x| x != &k);
+                self.order.push_back(k);
+                return Some(v);
+            }
+        }
+        None
+    }
+}
+
+/// Volatile in-RAM LRU memoization cache for tool-message enrichment suffixes.
+/// Guarantees byte-for-byte KV-prefix invariance after disk edits.
+#[derive(Default)]
+struct EnrichmentCache {
+    entries: BTreeMap<String, String>,
+    order: VecDeque<String>,
+}
+
+const ENRICHMENT_CACHE_MAX: usize = 512;
+
+impl EnrichmentCache {
+    fn key(ws_root: &std::path::Path, tool_call_id: &str, raw_content: &str) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(ws_root.to_string_lossy().as_bytes());
+        h.update(b"\0");
+        h.update(tool_call_id.as_bytes());
+        h.update(b"\0");
+        h.update(raw_content.as_bytes());
+        h.finalize().to_hex().to_string()
+    }
+
+    fn get(&self, key: &str) -> Option<&str> {
+        self.entries.get(key).map(String::as_str)
+    }
+
+    fn insert(&mut self, key: String, suffix: String) {
+        self.entries.insert(key.clone(), suffix);
+        self.order.retain(|x| x != &key);
+        self.order.push_back(key);
+        while self.order.len() > ENRICHMENT_CACHE_MAX {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            }
+        }
+    }
+}
+
+/// Tracks latest failure count per workspace to emit forward-only regression warnings.
+#[derive(Default)]
+struct SessionProgressTracker {
+    last_fail_count: BTreeMap<String, usize>,
+    order: VecDeque<String>,
+}
+
+const PROGRESS_TRACKER_MAX: usize = 64;
+
+impl SessionProgressTracker {
+    fn record_and_check_regression(&mut self, ws_key: &str, cur_fail: usize) -> Option<(usize, usize)> {
+        let prev = self.last_fail_count.insert(ws_key.to_string(), cur_fail);
+        self.order.retain(|x| x != ws_key);
+        self.order.push_back(ws_key.to_string());
+        while self.order.len() > PROGRESS_TRACKER_MAX {
+            if let Some(old) = self.order.pop_front() {
+                self.last_fail_count.remove(&old);
+            }
+        }
+        prev.filter(|&p| cur_fail > p).map(|p| (p, cur_fail))
     }
 }
 
@@ -803,7 +907,7 @@ async fn handle_lookup_repair(
         return write_http_resp(stream, 400, "application/json", &[], b).await;
     }
     let patch_opt = {
-        let mem = state.repair_mem.lock().unwrap_or_else(|e| e.into_inner());
+        let mut mem = state.repair_mem.lock().unwrap_or_else(|e| e.into_inner());
         mem.get(err_sig, shape)
     };
     let Some(patch) = patch_opt else {
@@ -858,7 +962,7 @@ async fn handle_try_local_repair(
         v.get("ast_shape_digest").and_then(Value::as_str),
     ) {
         let patch_opt = {
-            let mem = state.repair_mem.lock().unwrap_or_else(|e| e.into_inner());
+            let mut mem = state.repair_mem.lock().unwrap_or_else(|e| e.into_inner());
             mem.get(err_sig, shape)
         };
         if let Some(patch) = patch_opt {
@@ -1077,6 +1181,8 @@ pub struct ShimState {
     rev_dag: Mutex<FileRevisionDag>,
     repair_mem: Mutex<VerifiedRepairMemory>,
     baseline_cache: Mutex<WorkspaceBaselineCache>,
+    enrichment_cache: Mutex<EnrichmentCache>,
+    progress_tracker: Mutex<SessionProgressTracker>,
     metrics: Mutex<ShimMetrics>,
 }
 
@@ -1222,8 +1328,10 @@ impl ShimState {
             workspace: args.workspace.clone(),
             session_key: generate_session_key(),
             rev_dag: Mutex::new(FileRevisionDag::new()),
-            repair_mem: Mutex::new(VerifiedRepairMemory::default()),
+            repair_mem: Mutex::new(VerifiedRepairMemory::with_pool_dir(args.repair_pool_dir.clone())),
             baseline_cache: Mutex::new(WorkspaceBaselineCache::default()),
+            enrichment_cache: Mutex::new(EnrichmentCache::default()),
+            progress_tracker: Mutex::new(SessionProgressTracker::default()),
             metrics: Mutex::new(ShimMetrics::default()),
         })
     }
@@ -2289,13 +2397,25 @@ fn build_inline_fault_slices(ws_root: &std::path::Path, diag: &str) -> Option<St
         for (idx, l) in lines[s..e].iter().enumerate() {
             block.push_str(&format!("{}|{l}\n", s + idx + 1));
         }
-        // 1-hop callee preview from enclosing function when budget allows.
+        // 2-hop preview: up to 1 direct caller + up to 2 direct callees of enclosing function.
         let model = aessence::code_scope_polyglot::extract_polyglot_model(&[(rel.as_str(), src.as_str())]);
         if let Some(enclosing) = model
             .functions
             .iter()
             .find(|f| f.start_line <= line_no && line_no <= f.end_line)
         {
+            if let Some(caller_edge) = model.calls.iter().find(|c| c.callee == enclosing.symbol)
+                && let Some(caller) = model.functions.iter().find(|f| f.symbol == caller_edge.caller)
+            {
+                let cs = caller.start_line.saturating_sub(1).min(lines.len());
+                let ce = caller.end_line.min(lines.len()).min(cs + 10);
+                if cs < ce && block.len() < 2_050 {
+                    block.push_str(&format!("# caller {} (L{}-L{}):\n", caller.symbol, caller.start_line, caller.end_line));
+                    for (ci, cl) in lines[cs..ce].iter().enumerate() {
+                        block.push_str(&format!("{}|{cl}\n", cs + ci + 1));
+                    }
+                }
+            }
             let mut added_callees = 0usize;
             for edge in model.calls.iter().filter(|c| c.caller == enclosing.symbol) {
                 if added_callees >= 2 {
@@ -2304,7 +2424,7 @@ fn build_inline_fault_slices(ws_root: &std::path::Path, diag: &str) -> Option<St
                 if let Some(callee) = model.functions.iter().find(|f| f.symbol == edge.callee) {
                     let cs = callee.start_line.saturating_sub(1).min(lines.len());
                     let ce = callee.end_line.min(lines.len()).min(cs + 10);
-                    if cs < ce && block.len() < 1_750 {
+                    if cs < ce && block.len() < 2_200 {
                         block.push_str(&format!("# callee {} (L{}-L{}):\n", callee.symbol, callee.start_line, callee.end_line));
                         for (ci, cl) in lines[cs..ce].iter().enumerate() {
                             block.push_str(&format!("{}|{cl}\n", cs + ci + 1));
@@ -2314,8 +2434,8 @@ fn build_inline_fault_slices(ws_root: &std::path::Path, diag: &str) -> Option<St
                 }
             }
         }
-        if out.len() + block.len() > 2_000 {
-            let avail = 2_000usize.saturating_sub(out.len());
+        if out.len() + block.len() > 2_400 {
+            let avail = 2_400usize.saturating_sub(out.len());
             if avail > 64 {
                 out.push_str(&block[..block.floor_char_boundary(avail)]);
             }
@@ -2327,6 +2447,204 @@ fn build_inline_fault_slices(ws_root: &std::path::Path, diag: &str) -> Option<St
         out.push_str(block.trim_end());
     }
     (!out.is_empty()).then_some(out)
+}
+
+fn extract_failure_count(diag: &str) -> Option<usize> {
+    if let Some(pos) = diag.find("FAILED (") {
+        let rest = &diag[pos + 8..];
+        let end = rest.find(')')?;
+        let mut total = 0usize;
+        for part in rest[..end].split(',') {
+            let p = part.trim();
+            for key in ["failures=", "errors="] {
+                if let Some(v) = p.strip_prefix(key)
+                    && let Ok(n) = v.trim().parse::<usize>()
+                {
+                    total = total.saturating_add(n);
+                }
+            }
+        }
+        if total > 0 {
+            return Some(total);
+        }
+    }
+    let mut sum_failed = 0usize;
+    let toks: Vec<&str> = diag.split_whitespace().collect();
+    for w in toks.windows(2) {
+        if let Ok(n) = w[0].parse::<usize>()
+            && (w[1].starts_with("failed") || w[1].starts_with("error"))
+        {
+            sum_failed = sum_failed.saturating_add(n);
+        }
+    }
+    if sum_failed > 0 {
+        return Some(sum_failed);
+    }
+    let line_fails = diag
+        .lines()
+        .filter(|l| {
+            let t = l.trim_start();
+            t.starts_with("FAILED ") || t.starts_with("FAIL ")
+        })
+        .count();
+    (line_fails > 0).then_some(line_fails)
+}
+
+async fn run_fail_fast_all_suites_probe(ws_root: &std::path::Path, diag: &str) -> Option<String> {
+    let (stdout, stderr) = if diag.contains("SKIP suite ") && ws_root.join("cases.py").is_file() {
+        let py = "import importlib, cases\nfor name, entries in cases.SUITES:\n    mod = importlib.import_module(name)\n    for idx, (func, args, expected) in enumerate(entries, 1):\n        try:\n            got = getattr(mod, func)(*args)\n        except Exception as exc:\n            got = f'raised {type(exc).__name__}: {exc}'\n        if got != expected:\n            print(f'FAIL {name}.{func}#{idx} args={args!r} expected={expected!r} got={got!r}')\n";
+        let mut cmd = tokio::process::Command::new("python3");
+        cmd.args(["-c", py])
+            .env("PYTHONPATH", ".")
+            .current_dir(ws_root);
+        let out = tokio::time::timeout(Duration::from_secs(2), cmd.output())
+            .await
+            .ok()?
+            .ok()?;
+        (
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    } else if (diag.contains("stopping after ") || diag.contains("exiting: "))
+        && (diag.contains("FAILED ") || diag.contains("failed"))
+    {
+        let mut cmd = tokio::process::Command::new("pytest");
+        cmd.args(["-q", "-o", "addopts=", "-W", "ignore", "--tb=line"])
+            .env("PYTHONPATH", "src:.")
+            .current_dir(ws_root);
+        let out = tokio::time::timeout(Duration::from_secs(2), cmd.output())
+            .await
+            .ok()?
+            .ok()?;
+        (
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    } else {
+        return None;
+    };
+    let mut keep = Vec::new();
+    let mut budget = 1_500usize;
+    for line in format!("{stdout}\n{stderr}").lines() {
+        let t = line.trim();
+        if (t.starts_with("FAIL ") || t.starts_with("FAILED ") || t.starts_with("ERROR "))
+            && !t.is_empty()
+        {
+            if t.len() + 1 > budget {
+                break;
+            }
+            budget -= t.len() + 1;
+            keep.push(t.to_string());
+        }
+    }
+    if keep.is_empty() {
+        return None;
+    }
+    Some(format!("[local-probe: all-suites]\n{}", keep.join("\n")))
+}
+
+/// Strictly memoized, KV-prefix-invariant local workspace enrichment + oracle probe.
+/// Each tool message suffix is computed at most ONCE and cached verbatim in `enrichment_cache`,
+/// so subsequent disk edits never retroactively mutate historical messages.
+async fn enrich_and_probe_workspace_messages_cached(
+    req_json: &mut Value,
+    ws_root: &std::path::Path,
+    state: &ShimState,
+) -> usize {
+    let Some(msgs) = req_json.get_mut("messages").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let first_user = msgs
+        .iter()
+        .find_map(|m| {
+            if m.get("role").and_then(Value::as_str) == Some("user") {
+                m.get("content").and_then(Value::as_str).map(str::to_string)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+    let ws_key = ws_root.to_string_lossy().to_string();
+    let mut enriched = 0usize;
+    let mut sym_map_added = false;
+    for msg in msgs.iter_mut() {
+        if msg.get("role").and_then(Value::as_str) != Some("tool") {
+            continue;
+        }
+        let Some(content) = msg.get("content").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        let tcid = msg
+            .get("tool_call_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let cache_key = EnrichmentCache::key(ws_root, &tcid, &content);
+        let cached_opt = {
+            let ec = state.enrichment_cache.lock().unwrap_or_else(|e| e.into_inner());
+            ec.get(&cache_key).map(str::to_string)
+        };
+        if let Some(suffix) = cached_opt {
+            if suffix.contains("[symbol-map]") {
+                sym_map_added = true;
+            }
+            if !suffix.is_empty() {
+                msg["content"] = Value::String(format!("{content}{suffix}"));
+                enriched += 1;
+            }
+            continue;
+        }
+        if content.contains("[symbol-map]") {
+            sym_map_added = true;
+        }
+        let mut suffix = String::new();
+        if !sym_map_added && !content.contains("[symbol-map]") && is_file_listing_output(&content) {
+            if let Some(sm) = build_inline_symbol_map(ws_root, &first_user) {
+                suffix.push('\n');
+                suffix.push_str(&sm);
+                sym_map_added = true;
+            }
+        } else {
+            if !content.contains("[fault-slice:")
+                && let Some(fs) = build_inline_fault_slices(ws_root, &content)
+            {
+                suffix.push('\n');
+                suffix.push_str(&fs);
+            }
+            if state.enable_local_oracle && !content.contains("[local-probe") {
+                if let Some(all_p) = run_fail_fast_all_suites_probe(ws_root, &content).await {
+                    suffix.push('\n');
+                    suffix.push_str(&all_p);
+                } else if content.contains("FAILED ")
+                    && let Some(probe) = run_pytest_locals_probe(ws_root, &content).await
+                {
+                    suffix.push('\n');
+                    suffix.push_str(&probe);
+                }
+            }
+            if let Some(cur_fail) = extract_failure_count(&content) {
+                let reg = {
+                    let mut pt = state.progress_tracker.lock().unwrap_or_else(|e| e.into_inner());
+                    pt.record_and_check_regression(&ws_key, cur_fail)
+                };
+                if let Some((prev_fail, now_fail)) = reg {
+                    let delta = now_fail - prev_fail;
+                    suffix.push_str(&format!(
+                        "\n[local-probe: regression +{delta} ({prev_fail} -> {now_fail} failures)]"
+                    ));
+                }
+            }
+        }
+        {
+            let mut ec = state.enrichment_cache.lock().unwrap_or_else(|e| e.into_inner());
+            ec.insert(cache_key, suffix.clone());
+        }
+        if !suffix.is_empty() {
+            msg["content"] = Value::String(format!("{content}{suffix}"));
+            enriched += 1;
+        }
+    }
+    enriched
 }
 
 /// Strictly forward-only local workspace enrichment on `/v1/chat/completions` messages:
@@ -2499,6 +2817,13 @@ fn collect_unread_py_schema_propagations(
             continue;
         };
         let p_norm = p.strip_prefix("./").unwrap_or(p).to_string();
+        let is_edit_tool = matches!(
+            tname,
+            "edit_file" | "write_file" | "replace" | "str_replace" | "patch" | "apply_patch"
+        );
+        if !is_edit_tool {
+            continue;
+        }
         skip_paths.insert(p_norm.clone());
         if matches!(tname, "edit_file" | "replace" | "str_replace" | "patch") {
             edit_tool_name = tname.to_string();
@@ -2579,7 +2904,12 @@ fn collect_unread_py_schema_propagations(
         16,
     );
     let mut extra = Vec::new();
-    let base_idx = tool_calls.len();
+    let base_idx = tool_calls
+        .iter()
+        .filter_map(|tc| tc.get("index").and_then(Value::as_u64))
+        .map(|n| n as usize + 1)
+        .max()
+        .unwrap_or(tool_calls.len());
     for (i, (path, old_s, new_s)) in propagated.into_iter().enumerate() {
         if let Some((_, disk_text)) = ws_files.iter().find(|(rp, _)| rp == &path) {
             let patched = disk_text.replacen(&old_s, &new_s, 1);
@@ -2686,6 +3016,113 @@ fn trim_eager_refactor_boot_sse(req_json: &Value, rh: &BTreeMap<String, String>,
         "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }]
     });
     Some(format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n"))
+}
+
+fn find_shell_tool_name(req_json: &Value) -> Option<String> {
+    let tools = req_json.get("tools").and_then(Value::as_array)?;
+    for t in tools {
+        let Some(name) = t.pointer("/function/name").and_then(Value::as_str) else {
+            continue;
+        };
+        let has_cmd = t.pointer("/function/parameters/properties/command").is_some();
+        if has_cmd && matches!(name, "bash" | "run_command" | "shell" | "exec") {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+async fn verify_batch_refactor_in_tempdir(
+    ws_root: &std::path::Path,
+    assembled: &[Value],
+    extra: &[Value],
+) -> bool {
+    let tmp_path = std::env::temp_dir().join(format!(
+        "agd_batch_tx_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    if std::fs::create_dir_all(&tmp_path).is_err() {
+        return false;
+    }
+    let tmp = OracleTmpGuard(tmp_path);
+    let mut py_paths = Vec::new();
+    collect_local_source_files(ws_root, &mut py_paths, 200);
+    for p in py_paths {
+        if p.extension().and_then(|e| e.to_str()) != Some("py") {
+            continue;
+        }
+        if let Ok(rel) = p.strip_prefix(ws_root)
+            && let Ok(c) = std::fs::read_to_string(&p)
+        {
+            let dst = tmp.0.join(rel);
+            if let Some(par) = dst.parent() {
+                let _ = std::fs::create_dir_all(par);
+            }
+            let _ = std::fs::write(dst, c);
+        }
+    }
+    for tc in assembled.iter().chain(extra.iter()) {
+        let raw_args = tc
+            .pointer("/function/arguments")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Ok(parsed) = serde_json::from_str::<Value>(raw_args) else {
+            return false;
+        };
+        let Some(p) = ["path", "file_path", "filename"]
+            .into_iter()
+            .find_map(|k| parsed.get(k).and_then(Value::as_str))
+        else {
+            continue;
+        };
+        let dst = tmp.0.join(p.strip_prefix("./").unwrap_or(p));
+        if let (Some(old_s), Some(new_s)) = (
+            parsed.get("old_string").and_then(Value::as_str),
+            parsed.get("new_string").and_then(Value::as_str),
+        ) {
+            let Ok(cur) = std::fs::read_to_string(&dst) else {
+                return false;
+            };
+            if !cur.contains(old_s) {
+                return false;
+            }
+            let _ = std::fs::write(&dst, cur.replacen(old_s, new_s, 1));
+        } else if let Some(content) = parsed.get("content").and_then(Value::as_str) {
+            if let Some(par) = dst.parent() {
+                let _ = std::fs::create_dir_all(par);
+            }
+            let _ = std::fs::write(&dst, content);
+        }
+    }
+    let mut cmd = tokio::process::Command::new("python3");
+    cmd.args(["-m", "unittest", "-q"]).current_dir(&tmp.0);
+    matches!(
+        tokio::time::timeout(Duration::from_secs(3), cmd.output()).await,
+        Ok(Ok(out)) if out.status.success()
+    )
+}
+
+fn insert_sse_chunks_before_finish(raw_text: &str, inject: &str) -> String {
+    let mut offset = 0usize;
+    for line in raw_text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with("data:")
+            && (trimmed.contains("\"finish_reason\":\"tool_calls\"")
+                || trimmed.contains("\"finish_reason\": \"tool_calls\""))
+        {
+            return format!("{}{inject}{}", &raw_text[..offset], &raw_text[offset..]);
+        }
+        offset += line.len();
+    }
+    if let Some(pos) = raw_text.rfind("data: [DONE]") {
+        format!("{}{inject}{}", &raw_text[..pos], &raw_text[pos..])
+    } else {
+        format!("{raw_text}{inject}")
+    }
 }
 
 async fn stream_upstream_with_workspace_propagation(
@@ -2837,8 +3274,30 @@ async fn stream_upstream_with_workspace_propagation(
                 let mut bc = state.baseline_cache.lock().unwrap_or_else(|e| e.into_inner());
                 bc.ensure_snapshot(ws_root)
             };
-            let extra = collect_unread_py_schema_propagations(req_json, &assembled, ws_root, &baseline_map);
+            let mut extra = collect_unread_py_schema_propagations(req_json, &assembled, ws_root, &baseline_map);
             if !extra.is_empty() {
+                if state.enable_local_oracle
+                    && extra.len() >= 2
+                    && let Some(shell_tool) = find_shell_tool_name(req_json)
+                    && verify_batch_refactor_in_tempdir(ws_root, &assembled, &extra).await
+                {
+                    let next_idx = assembled
+                        .iter()
+                        .chain(extra.iter())
+                        .filter_map(|tc| tc.get("index").and_then(Value::as_u64))
+                        .map(|n| n as usize + 1)
+                        .max()
+                        .unwrap_or(assembled.len() + extra.len());
+                    extra.push(json!({
+                        "index": next_idx,
+                        "id": "call_ws_verify_0",
+                        "type": "function",
+                        "function": {
+                            "name": shell_tool,
+                            "arguments": "{\"command\":\"python3 -m unittest -q\"}"
+                        }
+                    }));
+                }
                 let mut inject = String::new();
                 for etc in extra {
                     let chunk = json!({
@@ -2852,11 +3311,7 @@ async fn stream_upstream_with_workspace_propagation(
                     });
                     inject.push_str(&format!("data: {chunk}\n\n"));
                 }
-                let injected_text = if let Some(pos) = raw_text.rfind("data: [DONE]") {
-                    format!("{}{inject}{}", &raw_text[..pos], &raw_text[pos..])
-                } else {
-                    format!("{raw_text}{inject}")
-                };
+                let injected_text = insert_sse_chunks_before_finish(&raw_text, &inject);
                 out_body = injected_text.into_bytes();
             }
         }
@@ -2941,27 +3396,8 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ShimState>) -> std
                 let mut bc = state.baseline_cache.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = bc.ensure_snapshot(ws_root);
             }
-            if enrich_workspace_tool_messages(v, ws_root) > 0 {
+            if enrich_and_probe_workspace_messages_cached(v, ws_root, &state).await > 0 {
                 mutated = true;
-            }
-            if state.enable_local_oracle
-                && let Some(msgs) = v.get_mut("messages").and_then(Value::as_array_mut)
-            {
-                for msg in msgs.iter_mut() {
-                    if msg.get("role").and_then(Value::as_str) != Some("tool") {
-                        continue;
-                    }
-                    let Some(txt) = msg.get("content").and_then(Value::as_str).map(str::to_string) else {
-                        continue;
-                    };
-                    if txt.contains("FAILED ")
-                        && !txt.contains("[local-probe]")
-                        && let Some(probe) = run_pytest_locals_probe(ws_root, &txt).await
-                    {
-                        msg["content"] = Value::String(format!("{txt}\n{probe}"));
-                        mutated = true;
-                    }
-                }
             }
         }
         if !state.disable_delta {
@@ -3341,6 +3777,7 @@ mod tests {
             disable_compact_out: false,
             enable_local_oracle: false,
             workspace: None,
+            repair_pool_dir: None,
             print_env: None,
         })
         .await
@@ -3429,6 +3866,7 @@ mod tests {
             disable_compact_out: false,
             enable_local_oracle: false,
             workspace: None,
+            repair_pool_dir: None,
             print_env: None,
         })
         .await
@@ -3575,6 +4013,7 @@ mod tests {
             disable_compact_out: false,
             enable_local_oracle: true,
             workspace: None,
+            repair_pool_dir: None,
             print_env: None,
         })
         .await
@@ -3633,6 +4072,7 @@ mod tests {
             disable_compact_out: false,
             enable_local_oracle: false,
             workspace: Some(dir.path().to_path_buf()),
+            repair_pool_dir: None,
             print_env: None,
         })
         .await
@@ -3667,6 +4107,7 @@ mod tests {
             disable_compact_out: false,
             enable_local_oracle: true,
             workspace: None,
+            repair_pool_dir: None,
             print_env: None,
         })
         .await
@@ -3739,6 +4180,7 @@ mod tests {
             disable_compact_out: false,
             enable_local_oracle: true,
             workspace: None,
+            repair_pool_dir: None,
             print_env: None,
         })
         .await
@@ -3910,6 +4352,7 @@ mod tests {
             disable_compact_out: true,
             enable_local_oracle: true,
             workspace: Some(dir.path().to_path_buf()),
+            repair_pool_dir: None,
             print_env: None,
         })
         .await
@@ -3999,6 +4442,7 @@ mod tests {
             disable_compact_out: false,
             enable_local_oracle: true,
             workspace: None,
+            repair_pool_dir: None,
             print_env: None,
         })
         .await
@@ -4058,5 +4502,260 @@ mod tests {
         let probe = run_pytest_locals_probe(dir.path(), diag).await.expect("probe output");
         assert!(probe.starts_with("[local-probe]"), "{probe}");
         assert!(probe.contains("41") && probe.contains("42"), "{probe}");
+    }
+
+    #[tokio::test]
+    async fn multi_turn_enrichment_cache_preserves_byte_identical_prefix_after_disk_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("mod.py"),
+            "def f(x):\n    return x - 1\n",
+        )
+        .unwrap();
+        let args = ShimArgs {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upstream: "http://127.0.0.1:1".to_string(),
+            api_key: None,
+            api_key_env: "UNUSED_KEY".to_string(),
+            tenant: None,
+            disable_delta: true,
+            disable_zk_cache: true,
+            enable_gbnf_patch: false,
+            enable_compact_out: false,
+            disable_compact_out: false,
+            enable_local_oracle: false,
+            workspace: Some(dir.path().to_path_buf()),
+            repair_pool_dir: None,
+            print_env: None,
+        };
+        let state = ShimState::from_args(&args).unwrap();
+        let mut req1 = json!({
+            "messages": [
+                { "role": "user", "content": "Fix f" },
+                { "role": "assistant", "tool_calls": [{ "id": "t1", "type": "function", "function": { "name": "bash", "arguments": "{}" } }] },
+                { "role": "tool", "tool_call_id": "t1", "content": "Traceback (most recent call last):\n  File \"mod.py\", line 2, in f\nAssertionError: bad" }
+            ]
+        });
+        assert!(enrich_and_probe_workspace_messages_cached(&mut req1, dir.path(), &state).await > 0);
+        let t1_prefix = req1["messages"].as_array().unwrap().clone();
+
+        // Mutate file on disk before Turn 2.
+        std::fs::write(
+            dir.path().join("mod.py"),
+            "def f(x):\n    return x + 999\n",
+        )
+        .unwrap();
+        let mut req2 = json!({
+            "messages": [
+                { "role": "user", "content": "Fix f" },
+                { "role": "assistant", "tool_calls": [{ "id": "t1", "type": "function", "function": { "name": "bash", "arguments": "{}" } }] },
+                { "role": "tool", "tool_call_id": "t1", "content": "Traceback (most recent call last):\n  File \"mod.py\", line 2, in f\nAssertionError: bad" },
+                { "role": "assistant", "content": "editing" }
+            ]
+        });
+        assert!(enrich_and_probe_workspace_messages_cached(&mut req2, dir.path(), &state).await > 0);
+        let t2_msgs = req2["messages"].as_array().unwrap();
+        assert_eq!(t2_msgs[..t1_prefix.len()], t1_prefix[..], "prefix must stay byte-for-byte identical after disk edit");
+    }
+
+    #[tokio::test]
+    async fn fault_slice_includes_caller_and_callee_and_tracks_monotone_regression() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("core.py"),
+            "def leaf(v):\n    return v + 1\n\ndef mid(v):\n    return leaf(v)\n\ndef entry(v):\n    return mid(v)\n",
+        )
+        .unwrap();
+        let diag = "Traceback (most recent call last):\n  File \"core.py\", line 5, in mid\nAssertionError: wrong";
+        let slice = build_inline_fault_slices(dir.path(), diag).expect("fault slice");
+        assert!(slice.contains("# caller entry"), "{slice}");
+        assert!(slice.contains("# callee leaf"), "{slice}");
+
+        let args = ShimArgs {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upstream: "http://127.0.0.1:1".to_string(),
+            api_key: None,
+            api_key_env: "UNUSED_KEY".to_string(),
+            tenant: None,
+            disable_delta: true,
+            disable_zk_cache: true,
+            enable_gbnf_patch: false,
+            enable_compact_out: false,
+            disable_compact_out: false,
+            enable_local_oracle: false,
+            workspace: Some(dir.path().to_path_buf()),
+            repair_pool_dir: None,
+            print_env: None,
+        };
+        let state = ShimState::from_args(&args).unwrap();
+        let mut req = json!({
+            "messages": [
+                { "role": "user", "content": "Fix" },
+                { "role": "tool", "tool_call_id": "f1", "content": "FAILED t.py::a\n2 failed in 0.01s" },
+                { "role": "tool", "tool_call_id": "f2", "content": "FAILED t.py::a\nFAILED t.py::b\n5 failed in 0.01s" }
+            ]
+        });
+        enrich_and_probe_workspace_messages_cached(&mut req, dir.path(), &state).await;
+        let f2 = req["messages"][2]["content"].as_str().unwrap();
+        assert!(f2.contains("[local-probe: regression +3 (2 -> 5 failures)]"), "{f2}");
+    }
+
+    #[tokio::test]
+    async fn schema_propagation_verifies_batch_in_tempdir_and_appends_unittest_call() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("records.py"),
+            "SKU, TITLE, QTY, PRICE, CAT = range(5)\ndef make_record(sku, title, qty, price, cat):\n    return (sku, title, qty, price, cat)\ndef with_qty(r, qty):\n    return r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("m1.py"),
+            "from records import SKU, with_qty\ndef get_sku(r):\n    return with_qty(r, r[SKU])\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("m2.py"),
+            "from records import TITLE\ndef get_title(r):\n    return r[TITLE]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("test_m.py"),
+            "import unittest\nfrom records import Record\nfrom m1 import get_sku\nfrom m2 import get_title\nclass T(unittest.TestCase):\n    def test_ok(self):\n        r = Record('a', 'b', 1, 2, 'c')\n        self.assertEqual(get_sku(r), r)\n        self.assertEqual(get_title(r), 'b')\n",
+        )
+        .unwrap();
+
+        let new_rec = "from dataclasses import dataclass\n@dataclass(frozen=True, order=True)\nclass Record: sku: str; title: str; quantity: int; unit_price: int; category: str\ndef with_quantity(r, qty):\n    return r\n";
+        let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = up.accept().await {
+                let _ = read_http_req(&mut s).await;
+                let c1 = json!({
+                    "id": "u1",
+                    "object": "chat.completion.chunk",
+                    "choices": [{ "index": 0, "delta": { "role": "assistant", "tool_calls": [{
+                        "index": 0,
+                        "id": "e0",
+                        "type": "function",
+                        "function": { "name": "write_file", "arguments": serde_json::to_string(&json!({"path": "records.py", "content": new_rec})).unwrap() }
+                    }]}, "finish_reason": Value::Null }]
+                });
+                let c2 = json!({
+                    "id": "u1",
+                    "object": "chat.completion.chunk",
+                    "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }]
+                });
+                let sse = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let shim = spawn_shim(ShimArgs {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upstream: format!("http://{up_addr}"),
+            api_key: None,
+            api_key_env: "UNUSED_KEY".to_string(),
+            tenant: None,
+            disable_delta: true,
+            disable_zk_cache: true,
+            enable_gbnf_patch: false,
+            enable_compact_out: false,
+            disable_compact_out: true,
+            enable_local_oracle: true,
+            workspace: Some(dir.path().to_path_buf()),
+            repair_pool_dir: None,
+            print_env: None,
+        })
+        .await
+        .unwrap();
+
+        let body = serde_json::to_vec(&json!({
+            "model": "m",
+            "stream": true,
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "parameters": { "type": "object", "properties": { "command": { "type": "string" } } }
+                }
+            }],
+            "messages": [{ "role": "user", "content": "Migrate records tuples to dataclass Record." }]
+        }))
+        .unwrap();
+        let (st, raw) = post_plain(shim.local_addr, "/v1/chat/completions", &body).await;
+        assert_eq!(st, 200);
+        let text = String::from_utf8_lossy(&raw);
+        let verify_pos = text.find("call_ws_verify_0").expect("expected tempdir-verified unittest call");
+        let finish_pos = text.find("\"finish_reason\":\"tool_calls\"").expect("expected finish chunk");
+        assert!(verify_pos < finish_pos, "injected tool calls must precede finish_reason chunk:\n{text}");
+        shim.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fail_fast_all_suites_probe_surfaces_all_skipped_modules_in_one_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("m1.py"), "def f(x): return x - 1\n").unwrap();
+        std::fs::write(dir.path().join("m2.py"), "def g(x): return x * 3\n").unwrap();
+        std::fs::write(
+            dir.path().join("cases.py"),
+            "SUITES = [('m1', [('f', (2,), 3)]), ('m2', [('g', (2,), 4)])]\n",
+        )
+        .unwrap();
+        let diag = "FAIL m1.f#1\nSKIP suite m2: suite m1 failed\n";
+        let probe = run_fail_fast_all_suites_probe(dir.path(), diag).await.expect("all-suites probe");
+        assert!(probe.starts_with("[local-probe: all-suites]"), "{probe}");
+        assert!(probe.contains("FAIL m1.f#1") && probe.contains("FAIL m2.g#1"), "{probe}");
+    }
+
+    #[tokio::test]
+    async fn repair_pool_dir_persists_and_reloads_verified_patch_across_restarts() {
+        let pool_dir = tempfile::tempdir().unwrap();
+        let patch = json!({ "path": "m.py", "old_string": "a - b", "new_string": "a + b" });
+        {
+            let mut mem = VerifiedRepairMemory::with_pool_dir(Some(pool_dir.path().to_path_buf()));
+            mem.insert("AssertionError: -1 != 3", "shape_abc", patch.clone());
+        }
+        let mut reloaded = VerifiedRepairMemory::with_pool_dir(Some(pool_dir.path().to_path_buf()));
+        assert_eq!(reloaded.get("AssertionError: -1 != 3", "shape_abc"), Some(patch));
+    }
+
+    #[test]
+    fn read_file_does_not_suppress_schema_propagation_and_indices_stay_disjoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_rec = "SKU, TITLE, QTY, PRICE, CAT = range(5)\ndef make_record(sku, title, qty, price, cat):\n    return (sku, title, qty, price, cat)\ndef with_qty(r, qty):\n    return r\n";
+        let new_rec = "from dataclasses import dataclass\n@dataclass(frozen=True, order=True)\nclass Record: sku: str; title: str; quantity: int; unit_price: int; category: str\ndef with_quantity(r, qty):\n    return r\n";
+        let cli_py = "from records import SKU\ndef first(r):\n    return r[SKU]\n";
+        std::fs::write(dir.path().join("records.py"), old_rec).unwrap();
+        std::fs::write(dir.path().join("cli.py"), cli_py).unwrap();
+
+        let mut baseline = BTreeMap::new();
+        baseline.insert("records.py".to_string(), old_rec.to_string());
+        baseline.insert("cli.py".to_string(), cli_py.to_string());
+
+        let req = json!({
+            "messages": [{ "role": "user", "content": "Migrate records tuples to dataclass Record." }]
+        });
+        let tool_calls = vec![
+            json!({
+                "index": 0,
+                "id": "e0",
+                "type": "function",
+                "function": { "name": "write_file", "arguments": serde_json::to_string(&json!({"path": "records.py", "content": new_rec})).unwrap() }
+            }),
+            json!({
+                "index": 2,
+                "id": "r0",
+                "type": "function",
+                "function": { "name": "read_file", "arguments": "{\"path\":\"cli.py\"}" }
+            }),
+        ];
+        let extra = collect_unread_py_schema_propagations(&req, &tool_calls, dir.path(), &baseline);
+        assert_eq!(extra.len(), 1, "read_file('cli.py') must not skip propagating cli.py: {extra:?}");
+        assert_eq!(extra[0]["index"].as_u64(), Some(3), "must pick max existing index + 1 (3), got {extra:?}");
+        assert!(extra[0]["function"]["arguments"].as_str().unwrap().contains("cli.py"), "{extra:?}");
     }
 }

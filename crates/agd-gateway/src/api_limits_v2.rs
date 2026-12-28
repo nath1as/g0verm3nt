@@ -1865,6 +1865,51 @@ fn extract_schema_deltas(
                 }
             }
         }
+        // 1-to-1 elimination pass: if a prefix+arity group has exactly one unmatched old helper
+        // and one unmatched new helper, pair them cleanly.
+        let mut unmatched_old_groups: std::collections::BTreeMap<(&str, usize), Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (on, op) in &old_defs {
+            if new_defs.iter().any(|(nn, _)| nn == on)
+                || on.starts_with("make_")
+                || helper_renames.iter().any(|(oh, _)| oh == on)
+            {
+                continue;
+            }
+            if let Some((pref, _)) = on.split_once('_')
+                && !pref.is_empty()
+            {
+                unmatched_old_groups
+                    .entry((pref, *op))
+                    .or_default()
+                    .push(on.clone());
+            }
+        }
+        let mut unmatched_new_groups: std::collections::BTreeMap<(&str, usize), Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (nn, np) in &new_defs {
+            if old_defs.iter().any(|(oo, _)| oo == nn)
+                || helper_renames.iter().any(|(_, nh)| nh == nn)
+            {
+                continue;
+            }
+            if let Some((pref, _)) = nn.split_once('_')
+                && !pref.is_empty()
+            {
+                unmatched_new_groups
+                    .entry((pref, *np))
+                    .or_default()
+                    .push(nn.clone());
+            }
+        }
+        for (key, olds) in unmatched_old_groups {
+            if olds.len() == 1
+                && let Some(news) = unmatched_new_groups.get(&key)
+                && news.len() == 1
+            {
+                helper_renames.push((olds[0].clone(), news[0].clone()));
+            }
+        }
         if const_to_field.is_empty()
             && factory_to_ctor.is_none()
             && helper_renames.is_empty()
