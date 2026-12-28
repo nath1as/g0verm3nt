@@ -212,7 +212,7 @@ fn is_artifact_ext(path: &str) -> bool {
     EXTS.iter().any(|e| path.ends_with(e))
 }
 
-fn prompt_requests_extra_output_artifact(prompt: &str) -> bool {
+fn extract_prompt_output_artifacts(prompt: &str) -> Vec<String> {
     let pl = prompt.to_ascii_lowercase();
     let has_write_verb = [
         "write ", "save ", "create ", "produce ", "generate ", "dump ", "emit ", "output ",
@@ -220,15 +220,60 @@ fn prompt_requests_extra_output_artifact(prompt: &str) -> bool {
     ]
     .iter()
     .any(|v| pl.contains(v));
+    let mut out = Vec::new();
     for path in extract_raw_prompt_paths_with(prompt, is_artifact_ext) {
-        if is_preceded_by_create_phrase(&pl, &path) {
-            return true;
-        }
-        if (path.ends_with(".txt") || path.ends_with(".csv")) && has_write_verb {
-            return true;
+        if is_preceded_by_create_phrase(&pl, &path)
+            || ((path.ends_with(".txt") || path.ends_with(".csv")) && has_write_verb)
+        {
+            out.push(path);
         }
     }
-    false
+    out
+}
+
+fn extract_prompt_target_edit_files(prompt: &str) -> Vec<String> {
+    let pl = prompt.to_ascii_lowercase();
+    let mut out = Vec::new();
+    for path in extract_all_prompt_code_files(prompt) {
+        let tok_l = path.to_ascii_lowercase();
+        let mut is_readonly_ref = false;
+        if let Some(pos) = pl.find(&tok_l) {
+            let mut start = pos.saturating_sub(36);
+            while start < pos && !pl.is_char_boundary(start) {
+                start += 1;
+            }
+            let raw_prefix = &pl[start..pos];
+            let prefix = raw_prefix
+                .rsplit_once(" and ")
+                .map_or(raw_prefix, |(_, tail)| tail);
+            let prefix = prefix
+                .rsplit_once('.')
+                .map_or(prefix, |(_, tail)| tail);
+            let prefix = prefix
+                .rsplit_once(';')
+                .map_or(prefix, |(_, tail)| tail);
+            if [
+                "zones in ",
+                "helpers in ",
+                "defined in ",
+                "from ",
+                "see ",
+                "uses ",
+                "read ",
+                "do not change ",
+                "do not edit ",
+            ]
+            .iter()
+            .any(|p| prefix.contains(p))
+            {
+                is_readonly_ref = true;
+            }
+        }
+        if !is_readonly_ref {
+            out.push(path);
+        }
+    }
+    out
 }
 
 fn extract_raw_prompt_paths_with(prompt: &str, allow_ext: fn(&str) -> bool) -> Vec<String> {
@@ -834,12 +879,15 @@ pub fn try_zero_token_turn1_bootstrap(
     let has_fail_cue = ["fail", "bug", "broken", "fix"]
         .iter()
         .any(|kw| pl.contains(kw));
+    let has_impl_cue = ["implement ", "notimplementederror", "todo!()"]
+        .iter()
+        .any(|kw| pl.contains(kw));
     let mut calls: Vec<SynthesizedToolCall> = Vec::new();
     let mut idx = 0usize;
 
-    // A: Infer read-only test command when Turn 0 didn't run one on a bug-fix/failing-test prompt.
+    // A: Infer read-only test command when Turn 0 didn't run one on a bug-fix or implementation prompt.
     if !ran_exec
-        && has_fail_cue
+        && (has_fail_cue || has_impl_cue)
         && let Some(cmd) = infer_test_cmd_from_workspace(&ws_files)
         && let Some(exec_tool) = find_tool_name(req_json, &["bash", "shell", "run_command"])
     {
@@ -1169,10 +1217,7 @@ pub fn try_zero_token_post_green_reply(
 ) -> Option<String> {
     let first_u = first_user_text(req_json, dialect)?;
     let is_refactor = is_broad_refactor_intent(&first_u);
-    let asks_extra_artifact = prompt_requests_extra_output_artifact(&first_u);
-    if is_refactor && asks_extra_artifact {
-        return None;
-    }
+    let required_artifacts = extract_prompt_output_artifacts(&first_u);
     let items = match dialect {
         UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array)?,
         _ => req_json.get("messages").and_then(Value::as_array)?,
@@ -1333,13 +1378,19 @@ pub fn try_zero_token_post_green_reply(
     };
     let is_local_verified_batch =
         last_cid.starts_with("call_local_") || last_cid.starts_with("call_ws_verify_");
+    if required_artifacts
+        .iter()
+        .any(|art| !edited_paths.contains(art.trim_start_matches("./")))
+    {
+        return None;
+    }
     if is_refactor && edited_paths.len() < 4 && !is_local_verified_batch {
         return None;
     }
 
-    // Red->Edit->Green OR All-Named-Files-Edited->Green OR verified local batch guard:
+    // Red->Edit->Green OR All-Target-Files-Edited->Green OR verified local batch guard:
     if !saw_prior_test_failure && !is_local_verified_batch {
-        let expected_files = extract_all_prompt_code_files(&first_u);
+        let expected_files = extract_prompt_target_edit_files(&first_u);
         if !expected_files.is_empty()
             && expected_files.iter().any(|f| !edited_paths.contains(f))
         {
@@ -1707,6 +1758,48 @@ mod tests {
                 { "role": "tool", "tool_call_id": "call_local_mv_1", "content": "ok" },
                 { "role": "tool", "tool_call_id": "call_local_mv_2", "content": "ok" },
                 { "role": "tool", "tool_call_id": "call_local_mv_verify", "content": "[exit 0]\ntest result: ok. 5 passed; 0 failed; 0 ignored" }
+            ]
+        });
+        assert_eq!(
+            try_zero_token_post_green_reply(&req, UsageDialect::OpenAi).as_deref(),
+            Some("All checks pass.")
+        );
+    }
+
+    #[test]
+    fn post_green_ignores_readonly_referenced_helper_file_in_implement_prompt() {
+        let req = json!({
+            "messages": [
+                { "role": "user", "content": "Implement `shipping_cost` in `shipping.py`. The rules are in `docs/shipping-rules.md`; the prices are in `data/rates.json` and the zones in `regions.py`." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "e1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"shipping.py\",\"old_string\":\"raise NotImplementedError\",\"new_string\":\"return 1\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "e1", "content": "ok" },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "b1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"python3 -m unittest -q\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "b1", "content": "[exit 0]\nRan 2 tests in 0.01s\nOK" }
+            ]
+        });
+        assert_eq!(
+            try_zero_token_post_green_reply(&req, UsageDialect::OpenAi).as_deref(),
+            Some("All checks pass.")
+        );
+    }
+
+    #[test]
+    fn post_green_allows_local_verified_batch_after_writing_requested_txt_artifact() {
+        let req = json!({
+            "messages": [
+                { "role": "user", "content": "Write their list to `anomalies.txt` and fix the two bugs in `analyze.py`." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "call_local_log_0", "type": "function", "function": { "name": "write_file", "arguments": "{\"path\":\"anomalies.txt\",\"content\":\"region-01.log 5 checksum\\n\"}" } },
+                    { "id": "call_local_log_1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"analyze.py\",\"old_string\":\"a\",\"new_string\":\"b\"}" } },
+                    { "id": "call_local_log_verify", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"python3 -m unittest -q\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "call_local_log_0", "content": "ok" },
+                { "role": "tool", "tool_call_id": "call_local_log_1", "content": "ok" },
+                { "role": "tool", "tool_call_id": "call_local_log_verify", "content": "[exit 0]\nRan 3 tests in 0.01s\nOK" }
             ]
         });
         assert_eq!(

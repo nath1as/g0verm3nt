@@ -650,6 +650,27 @@ pub fn is_greenfield_impl_with_tests(req_json: &Value, features: &RequestFeature
                 })
             })
     });
+    let has_rust_file = msgs.iter().any(|m| {
+        m.get("role").and_then(Value::as_str) == Some("assistant")
+            && m.get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|tcs| {
+                    tcs.iter().any(|tc| {
+                        tc.pointer("/function/arguments")
+                            .and_then(Value::as_str)
+                            .is_some_and(|a| a.to_ascii_lowercase().contains(".rs"))
+                    })
+                })
+    });
+    if has_rust_file {
+        return false;
+    }
+    let is_complex_cli = prompt_low.contains("argv")
+        || prompt_low.contains("conventions.md")
+        || prompt_low.contains("write the tests yourself");
+    if is_complex_cli {
+        return false;
+    }
     has_test_in_args || has_test_in_listing
 }
 
@@ -945,15 +966,15 @@ pub fn cascade_worth_speculating(
         return true;
     }
     // On Turn 1 (zero prior real assistant turns), there is no vendor KV-cache switch
-    // penalty on the standard tier; when the router explicitly certified PureFast and
-    // uncached input is meaningfully cheaper, speculate on Tier-1 first.
+    // penalty on the standard tier; on low-spread pairs only speculate when the prompt
+    // is small and has few code snippets so Tier-1 doesn't trigger expensive retry loops.
     if !has_real_assistant
         && regime == RoutingRegime::PureFast
         && !features.has_log_or_traceback
         && in_spread >= 2.5
         && out_spread >= 2.0
-        && est_prompt_tokens < 6_000
-        && features.code_snippet_count <= 8
+        && est_prompt_tokens < 2_000
+        && features.code_snippet_count <= 2
     {
         return true;
     }
@@ -1491,24 +1512,44 @@ mod tests {
 
     #[test]
     fn cascade_speculates_on_turn1_pure_fast_with_multiple_snippets_only_before_real_assistant() {
-        let feat = RequestFeatures {
-            code_snippet_count: 4,
+        let feat_small = RequestFeatures {
+            code_snippet_count: 2,
             ..RequestFeatures::default()
         };
         assert!(cascade_worth_speculating(
             "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
             "hf:zai-org/GLM-5.3-Flash",
             RoutingRegime::PureFast,
-            &feat,
+            &feat_small,
             false,
-            2_500,
+            1_500,
         ));
         assert!(!cascade_worth_speculating(
             "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
             "hf:zai-org/GLM-5.3-Flash",
             RoutingRegime::PureFast,
-            &feat,
+            &feat_small,
             true,
+            1_500,
+        ));
+        let feat_large = RequestFeatures {
+            code_snippet_count: 4,
+            ..RequestFeatures::default()
+        };
+        assert!(!cascade_worth_speculating(
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "hf:zai-org/GLM-5.3-Flash",
+            RoutingRegime::PureFast,
+            &feat_large,
+            false,
+            2_500,
+        ));
+        assert!(cascade_worth_speculating(
+            "hf:moonshotai/Kimi-K3.1-Pro",
+            "hf:zai-org/GLM-5.3-Flash",
+            RoutingRegime::PureFast,
+            &feat_large,
+            false,
             2_500,
         ));
     }

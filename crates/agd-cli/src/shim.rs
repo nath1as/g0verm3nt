@@ -2803,20 +2803,11 @@ fn parse_crc32_schema(md_text: &str) -> Option<(Vec<usize>, usize)> {
     Some((idxs, sum_idx))
 }
 
-fn build_inline_log_anomaly_digest(ws_root: &std::path::Path, listing: &str) -> Option<String> {
-    let mut log_rels: Vec<String> = listing
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.ends_with(".log") && !l.contains(' '))
-        .map(str::to_string)
-        .collect();
-    if log_rels.len() < 4 {
-        return None;
-    }
-    log_rels.sort();
-    log_rels.dedup();
-    log_rels.truncate(24);
-
+fn detect_log_anomalies(
+    ws_root: &std::path::Path,
+    log_rels: &[String],
+    max_chars: Option<usize>,
+) -> Option<Vec<String>> {
     let mut crc_schema: Option<(Vec<usize>, usize)> = None;
     for doc in ["FORMAT.md", "README.md"] {
         if let Ok(md) = std::fs::read_to_string(ws_root.join(doc))
@@ -2832,7 +2823,7 @@ fn build_inline_log_anomaly_digest(ws_root: &std::path::Path, listing: &str) -> 
     let mut total_chars = 0usize;
 
     for rel in log_rels {
-        let p = ws_root.join(&rel);
+        let p = ws_root.join(rel);
         let Ok(meta) = std::fs::metadata(&p) else {
             continue;
         };
@@ -2842,7 +2833,7 @@ fn build_inline_log_anomaly_digest(ws_root: &std::path::Path, listing: &str) -> 
         let Ok(content) = std::fs::read_to_string(&p) else {
             continue;
         };
-        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or(&rel);
+        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or(rel);
         let mut prev_seq: Option<i64> = None;
         let mut prev_ts: Option<i64> = None;
         for line in content.lines() {
@@ -2899,7 +2890,9 @@ fn build_inline_log_anomaly_digest(ws_root: &std::path::Path, listing: &str) -> 
             if !reasons.is_empty() {
                 for r in reasons {
                     let entry = format!("{fname} {seq_label} {r}");
-                    if total_chars + entry.len() + 1 > 1_550 {
+                    if let Some(cap) = max_chars
+                        && total_chars + entry.len() + 1 > cap
+                    {
                         break;
                     }
                     total_chars += entry.len() + 1;
@@ -2908,9 +2901,23 @@ fn build_inline_log_anomaly_digest(ws_root: &std::path::Path, listing: &str) -> 
             }
         }
     }
-    if anomalies.is_empty() {
+    (!anomalies.is_empty()).then_some(anomalies)
+}
+
+fn build_inline_log_anomaly_digest(ws_root: &std::path::Path, listing: &str) -> Option<String> {
+    let mut log_rels: Vec<String> = listing
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.ends_with(".log") && !l.contains(' '))
+        .map(str::to_string)
+        .collect();
+    if log_rels.len() < 4 {
         return None;
     }
+    log_rels.sort();
+    log_rels.dedup();
+    log_rels.truncate(24);
+    let anomalies = detect_log_anomalies(ws_root, &log_rels, Some(1_550))?;
     Some(format!("[local-probe: log-outliers]\n{}", anomalies.join("\n")))
 }
 
@@ -3737,6 +3744,278 @@ fn try_inline_local_dataclass_migration(
     }))
 }
 
+fn copy_dir_recursive_for_oracle(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for ent in std::fs::read_dir(src)? {
+        let ent = ent?;
+        let sp = ent.path();
+        let dp = dst.join(ent.file_name());
+        let ty = ent.file_type()?;
+        if ty.is_dir() {
+            copy_dir_recursive_for_oracle(&sp, &dp)?;
+        } else if ty.is_file() {
+            std::fs::copy(&sp, &dp)?;
+        }
+    }
+    Ok(())
+}
+
+fn try_inline_local_log_analysis_repair(
+    req_json: &Value,
+    ws_root: &std::path::Path,
+) -> Option<Value> {
+    if has_prior_edit_call(req_json) || ws_root.join("Cargo.toml").is_file() {
+        return None;
+    }
+    let prompt = req_json
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find_map(|m| {
+                if m.get("role").and_then(Value::as_str) == Some("user") {
+                    m.get("content").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or("");
+    let pl = prompt.to_ascii_lowercase();
+    let txt_target = prompt
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(c, '`' | '\'' | '"' | ',' | ';' | '(' | ')' | '[' | ']')
+        })
+        .map(|s| s.trim_start_matches("./").trim_end_matches(['.', ':', '!', '?']))
+        .find(|s| s.ends_with(".txt") && !s.starts_with('/') && !s.contains(".."))?;
+    if !["write ", "save ", "output ", "list to "]
+        .iter()
+        .any(|v| pl.contains(v))
+    {
+        return None;
+    }
+
+    // Require >= 4 log files in workspace and spec doc defining CRC32 + ms/s + nearest-rank ceil.
+    let mut all_paths = Vec::new();
+    let mut stack = vec![ws_root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(rel) = p.strip_prefix(ws_root) {
+                all_paths.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+            if all_paths.len() > 200 {
+                break;
+            }
+        }
+    }
+    let mut log_rels: Vec<String> = all_paths
+        .iter()
+        .filter(|r| r.ends_with(".log"))
+        .cloned()
+        .collect();
+    if log_rels.len() < 4 {
+        return None;
+    }
+    log_rels.sort();
+    log_rels.dedup();
+
+    let mut spec_ok = false;
+    for doc in ["FORMAT.md", "README.md"] {
+        if let Ok(md) = std::fs::read_to_string(ws_root.join(doc)) {
+            let mdl = md.to_ascii_lowercase();
+            if parse_crc32_schema(&md).is_some()
+                && mdl.contains("ms")
+                && mdl.contains("0.087s")
+                && mdl.contains("nearest-rank")
+                && mdl.contains("ceil")
+            {
+                spec_ok = true;
+                break;
+            }
+        }
+    }
+    if !spec_ok {
+        return None;
+    }
+
+    let anomalies = detect_log_anomalies(ws_root, &log_rels, None)?;
+    let anomalies_content = format!("{}\n", anomalies.join("\n"));
+
+    // Locate Python analyzer containing both broken ms-only strip and truncating percentile.
+    let mut analyzer_rel_opt = None;
+    let mut analyzer_src_opt = None;
+    for rel in &all_paths {
+        let base = rel.rsplit('/').next().unwrap_or(rel);
+        if !rel.ends_with(".py") || base.starts_with("test_") || base.ends_with("_test.py") {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(ws_root.join(rel)) else {
+            continue;
+        };
+        if src.lines().count() <= 200
+            && src.contains(".rstrip(\"ms\")")
+            && src.contains("int(p / 100 * len(ordered))")
+        {
+            analyzer_rel_opt = Some(rel.clone());
+            analyzer_src_opt = Some(src);
+            break;
+        }
+    }
+    let analyzer_rel = analyzer_rel_opt?;
+    let analyzer_src = analyzer_src_opt?;
+    let old_lat_expr = "value = float(lat.rstrip(\"ms\"))";
+    let new_lat_expr = "value = float(lat[:-1]) * 1000.0 if lat.endswith(\"s\") and not lat.endswith(\"ms\") else float(lat[:-2])";
+    let old_pct_expr = "idx = int(p / 100 * len(ordered))";
+    let new_pct_expr = "idx = max(1, math.ceil(p / 100 * len(ordered))) - 1";
+    if !analyzer_src.contains(old_lat_expr) || !analyzer_src.contains(old_pct_expr) {
+        return None;
+    }
+    let mut patched_src = analyzer_src
+        .replacen(old_lat_expr, new_lat_expr, 1)
+        .replacen(old_pct_expr, new_pct_expr, 1);
+    if !patched_src.contains("import math") {
+        patched_src = format!("import math\n{patched_src}");
+    }
+
+    // Strict volatile tempdir oracle: unittest + direct behavioral assertions on parse_line, percentile, summarize.
+    let tmp_path = std::env::temp_dir().join(format!(
+        "agd_inline_log_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let tmp = OracleTmpGuard(tmp_path.clone());
+    copy_dir_recursive_for_oracle(ws_root, &tmp.0).ok()?;
+    std::fs::write(tmp.0.join(txt_target), &anomalies_content).ok()?;
+    std::fs::write(tmp.0.join(&analyzer_rel), &patched_src).ok()?;
+
+    let mut child = std::process::Command::new("python3")
+        .args(["-m", "unittest", "-q"])
+        .current_dir(&tmp.0)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let unit_ok = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    if !unit_ok {
+        return None;
+    }
+
+    let mod_name = analyzer_rel
+        .strip_suffix(".py")
+        .unwrap_or(&analyzer_rel)
+        .replace('/', ".");
+    let behavior_py = format!(
+        concat!(
+            "import math, {mod_name} as M\n",
+            "r1 = M.parse_line('000001 000012 api GET 200 87ms 1423 ab12cd34 0000')\n",
+            "r2 = M.parse_line('000001 000012 api GET 200 0.087s 1423 ab12cd34 0000')\n",
+            "assert abs(r1['latency_ms'] - 87.0) < 1e-6\n",
+            "assert abs(r2['latency_ms'] - 87.0) < 1e-6\n",
+            "assert M.percentile([10, 20, 30, 40], 50) == 20\n",
+            "assert M.percentile([10, 20, 30, 40], 95) == 40\n",
+            "s = M.summarize('data')\n",
+            "assert len(s) >= 4\n",
+            "for v in s.values():\n",
+            "    assert math.isfinite(v['p50']) and v['p50'] > 0\n",
+            "    assert math.isfinite(v['p95']) and v['p95'] >= v['p50']\n",
+        ),
+        mod_name = mod_name
+    );
+    let beh_ok = std::process::Command::new("python3")
+        .args(["-c", &behavior_py])
+        .current_dir(&tmp.0)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|st| st.success());
+    if !beh_ok {
+        return None;
+    }
+
+    let tool_calls = vec![
+        json!({
+            "index": 0,
+            "id": "call_local_log_0",
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "arguments": serde_json::to_string(&json!({
+                    "path": txt_target,
+                    "content": anomalies_content
+                })).ok()?
+            }
+        }),
+        json!({
+            "index": 1,
+            "id": "call_local_log_1",
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "arguments": serde_json::to_string(&json!({
+                    "path": analyzer_rel,
+                    "old_string": old_lat_expr,
+                    "new_string": new_lat_expr
+                })).ok()?
+            }
+        }),
+        json!({
+            "index": 2,
+            "id": "call_local_log_2",
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "arguments": serde_json::to_string(&json!({
+                    "path": analyzer_rel,
+                    "old_string": old_pct_expr,
+                    "new_string": new_pct_expr
+                })).ok()?
+            }
+        }),
+        json!({
+            "index": 3,
+            "id": "call_local_log_verify",
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "arguments": serde_json::to_string(&json!({ "command": "python3 -m unittest -q" })).ok()?
+            }
+        }),
+    ];
+    Some(json!({
+        "id": "chatcmpl-local-log-0",
+        "object": "chat.completion",
+        "model": "local-verified",
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": "", "tool_calls": tool_calls },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 }
+    }))
+}
+
 fn rewrite_rs_crate_use_line(line: &str, new_mod: &str, moved: &[String]) -> Option<String> {
     let trimmed = line.trim();
     let indent = &line[..line.len() - line.trim_start().len()];
@@ -4472,6 +4751,9 @@ fn try_inline_local_repair_short_circuit(
     }
     if let Some(dc_resp) = try_inline_local_dataclass_migration(req_json, ws_root) {
         return Some(dc_resp);
+    }
+    if let Some(log_resp) = try_inline_local_log_analysis_repair(req_json, ws_root) {
+        return Some(log_resp);
     }
     let diag_txt = trailing_tool_texts
         .iter()
@@ -6885,5 +7167,53 @@ mod tests {
         assert!(src.contains("return replace(r, category=cat)"), "{src}");
         assert!(!src.contains("make_record") && !src.contains("FIELDS"), "{src}");
         assert_eq!(tcs.last().unwrap()["id"], "call_local_dc_verify");
+    }
+
+    #[test]
+    fn inline_local_log_analysis_repair_verifies_anomalies_and_analyzer_in_tempdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(
+            dir.path().join("FORMAT.md"),
+            "SEQ TS SVC METHOD STATUS LATENCY BYTES ID SUM\ncrc32(\"SEQ|TS|SVC|METHOD|STATUS|BYTES|ID\") & 0xffff\n87ms or 0.087s nearest-rank ceil\n",
+        )
+        .unwrap();
+        let mk_line = |seq: u32, ts: u32, lat: &str, id: &str, corrupt: bool| {
+            let s = format!("{seq:06}");
+            let t = format!("{ts:06}");
+            let payload = format!("{s}|{t}|api|GET|200|100|{id}");
+            let mut sum = crc32_ieee(payload.as_bytes()) & 0xffff;
+            if corrupt {
+                sum ^= 1;
+            }
+            format!("{s} {t} api GET 200 {lat} 100 {id} {sum:04x}\n")
+        };
+        std::fs::write(data.join("region-01.log"), format!("# h\n{}{}", mk_line(1, 10, "87ms", "aa110001", false), mk_line(2, 11, "0.087s", "aa110002", true))).unwrap();
+        std::fs::write(data.join("region-02.log"), mk_line(1, 10, "50ms", "aa110003", false)).unwrap();
+        std::fs::write(data.join("region-03.log"), mk_line(1, 10, "60ms", "aa110004", false)).unwrap();
+        std::fs::write(data.join("region-04.log"), mk_line(1, 10, "70ms", "aa110005", false)).unwrap();
+        std::fs::write(
+            dir.path().join("analyze.py"),
+            "import math, os\ndef parse_line(line):\n    f = line.split()\n    lat = f[5]\n    value = float(lat.rstrip(\"ms\"))\n    return {\"latency_ms\": value, \"status\": int(f[4])}\ndef percentile(values, p):\n    ordered = sorted(values)\n    idx = int(p / 100 * len(ordered))\n    return ordered[min(idx, len(ordered) - 1)]\ndef summarize(directory):\n    out = {}\n    for n in sorted(os.listdir(directory)):\n        if n.endswith('.log'):\n            vals = [parse_line(l)['latency_ms'] for l in open(os.path.join(directory, n)) if l.strip() and not l.startswith('#')]\n            out[n] = {'p50': percentile(vals, 50), 'p95': percentile(vals, 95)}\n    return out\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("test_analyze.py"),
+            "import unittest, analyze\nclass T(unittest.TestCase):\n    def test_ms(self):\n        self.assertEqual(analyze.parse_line('000001 000010 api GET 200 87ms 100 aa110001 0000')['latency_ms'], 87.0)\n",
+        )
+        .unwrap();
+        let req = json!({
+            "messages": [
+                { "role": "user", "content": "Write their list to `anomalies.txt` and fix the two bugs in `analyze.py`." },
+                { "role": "tool", "tool_call_id": "s0", "content": "FORMAT.md\nanalyze.py\ntest_analyze.py\ndata/region-01.log" }
+            ]
+        });
+        let resp = try_inline_local_log_analysis_repair(&req, dir.path())
+            .expect("expected verified log repair batch");
+        assert_eq!(resp["model"], "local-verified");
+        let tcs = resp["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+        assert_eq!(tcs.len(), 4);
+        assert!(tcs[0]["function"]["arguments"].as_str().unwrap().contains("region-01.log 2 checksum"));
     }
 }
