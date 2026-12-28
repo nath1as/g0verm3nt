@@ -728,6 +728,49 @@ pub fn cascade_worth_speculating(
     true
 }
 
+/// Additive 3-tier routing helper backed by `aessence::tiny_models` (`TinyCascadeRouter`
+/// + `TinyToolPolicy`), strictly respecting oracle and price-spread guardrails.
+#[allow(clippy::too_many_arguments)]
+pub fn route_with_tiny_cascade(
+    req_json: &Value,
+    standard_model: &str,
+    fast_model: &str,
+    has_test_oracle: bool,
+    has_listed_files: bool,
+    has_read_target: bool,
+    fast_fail_streak: u32,
+    est_prompt_tokens: usize,
+) -> (aessence::tiny_models::TierDecision, [f32; 3]) {
+    let feats = extract_request_features(req_json);
+    let (in_spread, out_spread) = match (
+        estimate_model_price_usd_per_mtok(standard_model),
+        estimate_model_price_usd_per_mtok(fast_model),
+    ) {
+        (Some((si, _, so)), Some((fi, _, fo))) if fi > 0.0 && fo > 0.0 => {
+            ((si / fi) as f32, (so / fo) as f32)
+        }
+        _ => (1.0, 1.0),
+    };
+    let mut tf = [0.0f32; aessence::tiny_models::TOOL_FEAT_DIM];
+    tf[0] = f32::from(u8::from(has_listed_files));
+    tf[1] = f32::from(u8::from(has_read_target));
+    tf[2] = f32::from(u8::from(feats.has_log_or_traceback));
+    tf[6] = f32::from(u8::from(feats.code_snippet_count >= 3));
+    let (_, policy_conf, _) =
+        aessence::tiny_models::TinyToolPolicy::pretrained_default().predict(&tf);
+
+    let mut cf = [0.0f32; aessence::tiny_models::CASCADE_FEAT_DIM];
+    cf[0] = in_spread.clamp(0.0, 10.0);
+    cf[1] = out_spread.clamp(0.0, 10.0);
+    cf[2] = f32::from(u8::from(has_test_oracle));
+    cf[3] = policy_conf;
+    cf[4] = (est_prompt_tokens as f32 / 4_000.0).clamp(0.0, 10.0);
+    cf[5] = f32::from(u8::from(feats.has_log_or_traceback));
+    cf[6] = (fast_fail_streak as f32 / 3.0).clamp(0.0, 1.0);
+    cf[7] = (feats.code_snippet_count as f32 / 10.0).clamp(0.0, 2.0);
+    aessence::tiny_models::TinyCascadeRouter::pretrained_default().route(&cf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1045,5 +1088,36 @@ mod tests {
             false,
             900,
         ));
+    }
+
+    #[test]
+    fn tiny_cascade_router_respects_oracle_and_spread_guards() {
+        let req = json!({
+            "messages": [{ "role": "user", "content": "fix traceback\nTraceback (most recent call last):\nKeyError: 'x'" }]
+        });
+        let (t_safe, _) = route_with_tiny_cascade(
+            &req,
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "hf:zai-org/GLM-5.3-Flash",
+            false,
+            true,
+            true,
+            2,
+            2500,
+        );
+        assert_eq!(t_safe, aessence::tiny_models::TierDecision::Tier2FrontierApi);
+
+        let simple = json!({ "messages": [{ "role": "user", "content": "rename helper" }] });
+        let (t_opt, _) = route_with_tiny_cascade(
+            &simple,
+            "hf:moonshotai/Kimi-K3.1-Pro",
+            "hf:zai-org/GLM-5.3-Flash",
+            true,
+            false,
+            false,
+            0,
+            200,
+        );
+        assert_ne!(t_opt, aessence::tiny_models::TierDecision::Tier2FrontierApi);
     }
 }

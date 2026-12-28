@@ -846,32 +846,56 @@ pub fn try_zero_token_turn1_bootstrap(
             MAX_BOOT_TOTAL_CALLS
         };
         let quoted = extract_quoted_identifiers(&prompt);
-        let mut stem_added = 0usize;
-        for f in &ws_files {
-            if stem_added >= stem_cap {
-                break;
-            }
+        let span_ret = aessence::tiny_models::TinySpanRetriever::pretrained_default();
+        let mut stem_candidates: Vec<(usize, String, f32)> = Vec::new();
+        for (oi, f) in ws_files.iter().enumerate() {
             if !is_code_ext(f) || is_runner_file(f) || is_test_code_file(f) {
                 continue;
             }
             let stem = file_stem_lower(f);
             if quoted.contains(&stem) && is_unread(f, &already_read, &queued) {
-                queued.insert(f.clone());
-                let mut args = serde_json::Map::new();
-                args.insert(pkey.clone(), Value::String(f.clone()));
-                calls.push(SynthesizedToolCall {
-                    tool_name: read_tool.clone(),
-                    call_id: format!("call_boot_{idx}"),
-                    arguments: Value::Object(args),
-                    family: "turn1_bootstrap",
-                });
-                idx += 1;
-                stem_added += 1;
+                let sc = if is_large_repo {
+                    span_ret.score(&prompt, f, "")
+                } else {
+                    0.0
+                };
+                stem_candidates.push((oi, f.clone(), sc));
             }
+        }
+        if is_large_repo && stem_candidates.len() > stem_cap {
+            stem_candidates.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        }
+        for (_, f, _) in stem_candidates.into_iter().take(stem_cap) {
+            queued.insert(f.clone());
+            let mut args = serde_json::Map::new();
+            args.insert(pkey.clone(), Value::String(f));
+            calls.push(SynthesizedToolCall {
+                tool_name: read_tool.clone(),
+                call_id: format!("call_boot_{idx}"),
+                arguments: Value::Object(args),
+                family: "turn1_bootstrap",
+            });
+            idx += 1;
         }
 
         // 1b. Unread non-test code files matched by prompt glob/range patterns (e.g., `m01_*.py .. m14_*.py`).
-        for f in extract_prompt_glob_matches(&prompt, &ws_files) {
+        let mut glob_candidates: Vec<(usize, String, f32)> = extract_prompt_glob_matches(&prompt, &ws_files)
+            .into_iter()
+            .enumerate()
+            .filter(|(_, f)| is_unread(f, &already_read, &queued))
+            .map(|(oi, f)| {
+                let sc = if is_large_repo {
+                    span_ret.score(&prompt, &f, "")
+                } else {
+                    0.0
+                };
+                (oi, f, sc)
+            })
+            .collect();
+        if is_large_repo && glob_candidates.len() > total_cap.saturating_sub(calls.len()) {
+            glob_candidates.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        }
+        for (_, f, _) in glob_candidates {
             if calls.len() >= total_cap {
                 break;
             }
@@ -879,6 +903,47 @@ pub fn try_zero_token_turn1_bootstrap(
                 queued.insert(f.clone());
                 let mut args = serde_json::Map::new();
                 args.insert(pkey.clone(), Value::String(f));
+                calls.push(SynthesizedToolCall {
+                    tool_name: read_tool.clone(),
+                    call_id: format!("call_boot_{idx}"),
+                    arguments: Value::Object(args),
+                    family: "turn1_bootstrap",
+                });
+                idx += 1;
+            }
+        }
+
+        // 1c. Natural-language fallback when quoted stems & globs found nothing on a multi-file repo.
+        let non_test_code_count = ws_files
+            .iter()
+            .filter(|f| is_code_ext(f) && !is_runner_file(f) && !is_test_code_file(f))
+            .count();
+        if queued.is_empty() && non_test_code_count >= 4 {
+            let p_low = prompt.to_ascii_lowercase();
+            let wants_tests = p_low.contains("test")
+                || p_low.contains("pytest")
+                || p_low.contains("unittest")
+                || p_low.contains("assert");
+            let mut nl_cands: Vec<(usize, &String, f32)> = ws_files
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| {
+                    is_code_ext(f)
+                        && !is_runner_file(f)
+                        && (wants_tests || !is_test_code_file(f))
+                        && is_unread(f, &already_read, &queued)
+                })
+                .map(|(oi, f)| (oi, f, span_ret.score(&prompt, f, "")))
+                .filter(|(_, _, sc)| *sc >= 0.35)
+                .collect();
+            nl_cands.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+            for (_, f, _) in nl_cands.into_iter().take(2) {
+                if calls.len() >= total_cap {
+                    break;
+                }
+                queued.insert(f.clone());
+                let mut args = serde_json::Map::new();
+                args.insert(pkey.clone(), Value::String(f.clone()));
                 calls.push(SynthesizedToolCall {
                     tool_name: read_tool.clone(),
                     call_id: format!("call_boot_{idx}"),
@@ -1477,5 +1542,32 @@ mod tests {
         let boot = try_zero_token_turn1_bootstrap(&req, UsageDialect::OpenAi).expect("large repo boot");
         let reads: Vec<&str> = boot.iter().filter_map(|c| c.arguments.get("path").and_then(Value::as_str)).collect();
         assert_eq!(reads.len(), MAX_BOOT_LARGE_REPO_FILES, "expected cap at 6: {reads:?}");
+    }
+
+    #[test]
+    fn turn1_bootstrap_uses_tiny_span_retriever_on_natural_language_large_repo() {
+        let tools = json!([
+            { "type": "function", "function": { "name": "list_files", "parameters": { "type": "object", "properties": {} } } },
+            { "type": "function", "function": { "name": "read_file", "parameters": { "type": "object", "properties": { "path": { "type": "string" } } } } }
+        ]);
+        let mut listing = String::from("src/click/termui.py\nsrc/click/formatting.py\nsrc/click/core.py\nsrc/click/parser.py\n");
+        for i in 0..56 {
+            listing.push_str(&format!("src/click/extra_{i:02}.py\n"));
+        }
+        let req = json!({
+            "tools": tools,
+            "messages": [
+                { "role": "user", "content": "Accept a non-string value after an optional-value option" },
+                { "role": "assistant", "tool_calls": [{ "id": "call_scout_0", "type": "function", "function": { "name": "list_files", "arguments": "{}" } }] },
+                { "role": "tool", "tool_call_id": "call_scout_0", "content": listing }
+            ]
+        });
+        let boot = try_zero_token_turn1_bootstrap(&req, UsageDialect::OpenAi).expect("nl retriever boot");
+        let reads: Vec<&str> = boot.iter().filter_map(|c| c.arguments.get("path").and_then(Value::as_str)).collect();
+        assert!(!reads.is_empty() && reads.len() <= 2, "expected 1..=2 preloads: {reads:?}");
+        assert!(
+            reads.contains(&"src/click/core.py") && reads.contains(&"src/click/parser.py"),
+            "expected core.py and parser.py to rank top: {reads:?}"
+        );
     }
 }
