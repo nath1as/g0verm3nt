@@ -81,6 +81,7 @@ dependencies = [
 name = "agd-cli"
 version = "0.1.0"
 dependencies = [
+ "aessence",
  "agd-aex",
  "agd-core",
  "agd-gateway",
