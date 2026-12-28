@@ -749,6 +749,7 @@ fn compact_tool_text(
         }
         let candidate = best_diff.unwrap_or_else(|| stripped.clone());
         let ast_folded = if candidate.lines().count() >= AST_FOLD_MIN_LINES
+            && !crate::api_limits_v9::is_broad_refactor_intent(query_context)
             && let Some(hint) = infer_code_hint(&candidate)
         {
             let mut enriched_ctx = query_context.to_string();
@@ -767,6 +768,9 @@ fn compact_tool_text(
         };
         if let Some(folded) = ast_folded {
             folded
+        } else if infer_code_hint(&candidate).is_some() && candidate.len() <= 24_000 {
+            // Never blindly head+tail truncate readable source code files on first read.
+            candidate
         } else {
             elide_tool_output(&candidate, None, cfg).content
         }
@@ -1183,7 +1187,14 @@ pub fn select_model_tier(
     if decision.use_fast {
         (fast_model.to_string(), "fast")
     } else {
-        (cfg.default_model.clone(), "standard")
+        let std_model = if is_auto_model {
+            cfg.default_model.clone()
+        } else {
+            req_model
+                .map(str::to_string)
+                .unwrap_or_else(|| cfg.default_model.clone())
+        };
+        (std_model, "standard")
     }
 }
 
@@ -2177,6 +2188,12 @@ async fn post_upstream_json_raw(
                         {
                             break;
                         }
+                        if hdrs.is_chunked
+                            && decode_chunked_body_checked(&body_raw)
+                                .is_ok_and(|(_, done)| done)
+                        {
+                            break;
+                        }
                         let n = tls
                             .read(&mut buf[..])
                             .map_err(|e| ProxyError::Transport(format!("tls read failed: {e}")))?;
@@ -2190,9 +2207,6 @@ async fn post_upstream_json_raw(
                             ));
                         }
                         body_raw.extend_from_slice(&buf[..n]);
-                        if hdrs.is_chunked && body_raw.windows(5).any(|w| w == b"0\r\n\r\n") {
-                            break;
-                        }
                     }
                 }
                 let (body_out, clean_for_pool) = if hdrs.is_chunked {
@@ -2247,6 +2261,11 @@ async fn post_upstream_json_raw(
             {
                 break;
             }
+            if hdrs.is_chunked
+                && decode_chunked_body_checked(&body_raw).is_ok_and(|(_, done)| done)
+            {
+                break;
+            }
             let n = tokio::time::timeout(
                 Duration::from_secs(UPSTREAM_TIMEOUT_SECS),
                 stream.read(&mut buf[..]),
@@ -2262,9 +2281,6 @@ async fn post_upstream_json_raw(
                 return Err(ProxyError::Transport("upstream response too large".to_string()));
             }
             body_raw.extend_from_slice(&buf[..n]);
-            if hdrs.is_chunked && body_raw.windows(5).any(|w| w == b"0\r\n\r\n") {
-                break;
-            }
         }
     }
     let (body_out, clean_for_pool) = if hdrs.is_chunked {
@@ -2792,8 +2808,16 @@ pub async fn handle_chat_completion(
         }
     }
     let mut injected_reasoning_effort = false;
+    // Skip dynamic `reasoning_effort` injection on Synthetic / `hf:` endpoints where changing
+    // `reasoning_effort` renders into the system preamble and busts 20x KV-cache prefixes.
+    let skip_dynamic_effort = cfg
+        .endpoint_url
+        .as_deref()
+        .is_some_and(|u| u.to_ascii_lowercase().contains("synthetic"))
+        || selected_model.starts_with("hf:");
     if (meta.auto_routing || is_auto_model)
         && !loop_detected
+        && !skip_dynamic_effort
         && req_json.get("reasoning_effort").is_none()
         && let Some(obj) = req_json.as_object_mut()
     {
@@ -4352,5 +4376,30 @@ mod tests {
         assert!(!resp.truncation_escalated);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         let _ = srv.await;
+    }
+
+    #[test]
+    fn broad_refactor_preserves_full_python_source_while_deduping_rereads_and_eliding_logs() {
+        let py_file: String = (0..180)
+            .map(|i| format!("def mod_fn_{i}(rec):\n    return rec[{i}] + {i}\n\n"))
+            .collect();
+        assert!(py_file.len() > 7_000 && py_file.len() < 24_000);
+        let noisy_log: String = (0..300)
+            .map(|i| format!("DEBUG line {i}: worker heartbeat payload={i:04} status=pending\n"))
+            .collect();
+        assert!(noisy_log.len() > 10_000);
+
+        let mut msgs = vec![
+            json!({ "role": "user", "content": "Migrate every module to a frozen dataclass." }),
+            json!({ "role": "tool", "tool_call_id": "t1", "content": py_file }),
+            json!({ "role": "tool", "tool_call_id": "t2", "content": noisy_log }),
+            json!({ "role": "tool", "tool_call_id": "t3", "content": py_file }),
+        ];
+        let saved = compact_openai_messages(&mut msgs);
+        assert!(saved > 5_000, "expected log + dup savings, got {saved}");
+        let first_py = msgs[1]["content"].as_str().unwrap();
+        assert!(first_py.contains("def mod_fn_90("), "middle of source file must be preserved");
+        assert!(msgs[2]["content"].as_str().unwrap().len() < noisy_log.len());
+        assert!(msgs[3]["content"].as_str().unwrap().contains("[unchanged:"));
     }
 }

@@ -972,6 +972,28 @@ pub fn focus_slice_large_code_tools(req_json: &mut Value, dialect: UsageDialect)
     focus_slice_large_code_tools_anchored(req_json, dialect, false)
 }
 
+/// Returns `true` when the user prompt requests a broad cross-module or whole-file refactor
+/// where hiding unreferenced symbols would break migration completeness.
+pub(crate) fn is_broad_refactor_intent(query: &str) -> bool {
+    let l = query.to_ascii_lowercase();
+    [
+        "migrate",
+        "every module",
+        "all files",
+        "all functions",
+        "each module",
+        "every file",
+        "across ",
+        "change the representation",
+        "dataclass",
+        "throughout",
+        "refactor",
+        "rename ",
+    ]
+    .iter()
+    .any(|kw| l.contains(kw))
+}
+
 /// 3b. Line-anchored sparse slicing that preserves original 1-based line numbers on kept lines
 /// (`{line_no}: {text}`) so GBNF `L<n>`/`D<n>`/`I<n>` patches compose cleanly with slicing.
 pub fn focus_slice_large_code_tools_anchored(
@@ -982,6 +1004,9 @@ pub fn focus_slice_large_code_tools_anchored(
     let Some(query) = latest_user_text(req_json, dialect) else {
         return 0;
     };
+    if is_broad_refactor_intent(&query) {
+        return 0;
+    }
     let diag = latest_tool_output_text(req_json, dialect).filter(|t| {
         let l = t.to_ascii_lowercase();
         l.contains("error") || l.contains("failed") || l.contains("panic") || l.contains("assert")
@@ -1713,5 +1738,33 @@ mod tests {
         assert!(!new_s.is_empty());
         let patched = code.replacen(old_s, new_s, 1);
         assert!(patched.contains("    pct\n"));
+    }
+
+    #[test]
+    fn broad_refactor_intent_skips_focus_slicing_and_subtraction() {
+        assert!(is_broad_refactor_intent(
+            "Migrate every module to a frozen dataclass."
+        ));
+        assert!(is_broad_refactor_intent("Refactor pricing across modules"));
+        assert!(!is_broad_refactor_intent("Fix parse_listen_port for port 0"));
+        let pad_fns: String = (0..12)
+            .map(|i| {
+                format!(
+                    "pub fn helper_{i}(x: i64) -> i64 {{\n    let y = x + {i};\n    y * 2\n}}\n\n"
+                )
+            })
+            .collect();
+        let mut req = json!({
+            "messages": [
+                { "role": "user", "content": "Migrate every module to a dataclass" },
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}" } }] },
+                { "role": "tool", "tool_call_id": "r1", "content": pad_fns },
+                { "role": "user", "content": "Migrate every module to a dataclass" }
+            ]
+        });
+        assert_eq!(
+            focus_slice_large_code_tools_anchored(&mut req, UsageDialect::OpenAi, false),
+            0
+        );
     }
 }

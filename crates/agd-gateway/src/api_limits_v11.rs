@@ -239,6 +239,9 @@ fn path_stem_lower(path: &str) -> String {
 ///    (zero path/stem/symbol/reference overlap) with a 1-line stub.
 pub fn subtract_irrelevant_code_files(req_json: &mut Value, dialect: UsageDialect) -> usize {
     let (query, diag) = latest_user_and_diag(req_json, dialect);
+    if crate::api_limits_v9::is_broad_refactor_intent(&query) {
+        return 0;
+    }
     let context_l = format!("{query}\n{diag}").to_ascii_lowercase();
     let goal_tokens = extract_strong_tokens(&context_l);
     if goal_tokens.is_empty() {

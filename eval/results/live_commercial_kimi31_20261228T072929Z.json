@@ -1,0 +1,397 @@
+{
+  "timestamp_utc": "2026-12-28T07:29:29.655869+00:00",
+  "model": "hf:moonshotai/Kimi-K3.1-Pro",
+  "tasks": [
+    "py-fix-failing-test",
+    "py-noisy-output",
+    "py-refactor-two-files",
+    "rs-fix-failing-test",
+    "long-noisy-test-loop"
+  ],
+  "with_mcp_tools": true,
+  "use_shim": true,
+  "arms": {
+    "direct": {
+      "passed": 5,
+      "total": 5,
+      "pass_at_1_pct": 100.0,
+      "prompt_tokens": 90835,
+      "cached_prompt_tokens": 57344,
+      "uncached_prompt_tokens": 33491,
+      "cache_hit_pct": 63.1,
+      "completion_tokens": 4997,
+      "total_tokens": 95832,
+      "billed_usd": 0.128421,
+      "wall_ms": 110705.8,
+      "zero_token_hits": 0,
+      "zk_cache_hits": 0,
+      "http_errors": 0,
+      "tasks": [
+        {
+          "task": "py-fix-failing-test",
+          "passed": true,
+          "turns": 5,
+          "prompt_tokens": 9340,
+          "cached_prompt_tokens": 4096,
+          "uncached_prompt_tokens": 5244,
+          "cache_hit_pct": 43.9,
+          "completion_tokens": 387,
+          "total_tokens": 9727,
+          "billed_usd": 0.015177,
+          "wall_ms": 12684.8,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "moonshotai/Kimi-K3.1-Pro": 5
+          },
+          "detail": "----------------------------------------------------------------------\nRan 5 tests in 0.000s\n\nOK"
+        },
+        {
+          "task": "py-noisy-output",
+          "passed": true,
+          "turns": 5,
+          "prompt_tokens": 38060,
+          "cached_prompt_tokens": 25600,
+          "uncached_prompt_tokens": 12460,
+          "cache_hit_pct": 67.3,
+          "completion_tokens": 672,
+          "total_tokens": 38732,
+          "billed_usd": 0.03676,
+          "wall_ms": 18882.5,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "moonshotai/Kimi-K3.1-Pro": 5
+          },
+          "detail": ""
+        },
+        {
+          "task": "py-refactor-two-files",
+          "passed": true,
+          "turns": 5,
+          "prompt_tokens": 11605,
+          "cached_prompt_tokens": 7168,
+          "uncached_prompt_tokens": 4437,
+          "cache_hit_pct": 61.8,
+          "completion_tokens": 937,
+          "total_tokens": 12542,
+          "billed_usd": 0.019678,
+          "wall_ms": 23520.8,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "moonshotai/Kimi-K3.1-Pro": 5
+          },
+          "detail": "----------------------------------------------------------------------\nRan 5 tests in 0.000s\n\nOK"
+        },
+        {
+          "task": "rs-fix-failing-test",
+          "passed": true,
+          "turns": 5,
+          "prompt_tokens": 11462,
+          "cached_prompt_tokens": 7168,
+          "uncached_prompt_tokens": 4294,
+          "cache_hit_pct": 62.5,
+          "completion_tokens": 877,
+          "total_tokens": 12339,
+          "billed_usd": 0.018792,
+          "wall_ms": 19274.2,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "moonshotai/Kimi-K3.1-Pro": 5
+          },
+          "detail": "ed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 4 tests\n....\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+        },
+        {
+          "task": "long-noisy-test-loop",
+          "passed": true,
+          "turns": 5,
+          "prompt_tokens": 20368,
+          "cached_prompt_tokens": 13312,
+          "uncached_prompt_tokens": 7056,
+          "cache_hit_pct": 65.4,
+          "completion_tokens": 2124,
+          "total_tokens": 22492,
+          "billed_usd": 0.038014,
+          "wall_ms": 36343.5,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "moonshotai/Kimi-K3.1-Pro": 5
+          },
+          "detail": ""
+        }
+      ]
+    },
+    "gateway_same": {
+      "passed": 5,
+      "total": 5,
+      "pass_at_1_pct": 100.0,
+      "prompt_tokens": 77622,
+      "cached_prompt_tokens": 45056,
+      "uncached_prompt_tokens": 32566,
+      "cache_hit_pct": 58.0,
+      "completion_tokens": 4930,
+      "total_tokens": 82552,
+      "billed_usd": 0.123443,
+      "wall_ms": 117405.5,
+      "zero_token_hits": 0,
+      "zk_cache_hits": 0,
+      "http_errors": 0,
+      "tasks": [
+        {
+          "task": "py-fix-failing-test",
+          "passed": true,
+          "turns": 6,
+          "prompt_tokens": 9391,
+          "cached_prompt_tokens": 3072,
+          "uncached_prompt_tokens": 6319,
+          "cache_hit_pct": 32.7,
+          "completion_tokens": 462,
+          "total_tokens": 9853,
+          "billed_usd": 0.017872,
+          "wall_ms": 17129.7,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:moonshotai/Kimi-K3.1-Pro": 6
+          },
+          "detail": "----------------------------------------------------------------------\nRan 5 tests in 0.000s\n\nOK"
+        },
+        {
+          "task": "py-noisy-output",
+          "passed": true,
+          "turns": 4,
+          "prompt_tokens": 6154,
+          "cached_prompt_tokens": 2048,
+          "uncached_prompt_tokens": 4106,
+          "cache_hit_pct": 33.3,
+          "completion_tokens": 324,
+          "total_tokens": 6478,
+          "billed_usd": 0.011862,
+          "wall_ms": 8643.0,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:moonshotai/Kimi-K3.1-Pro": 4
+          },
+          "detail": ""
+        },
+        {
+          "task": "py-refactor-two-files",
+          "passed": true,
+          "turns": 7,
+          "prompt_tokens": 11372,
+          "cached_prompt_tokens": 5120,
+          "uncached_prompt_tokens": 6252,
+          "cache_hit_pct": 45.0,
+          "completion_tokens": 690,
+          "total_tokens": 12062,
+          "billed_usd": 0.020428,
+          "wall_ms": 16786.8,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:moonshotai/Kimi-K3.1-Pro": 7
+          },
+          "detail": "----------------------------------------------------------------------\nRan 5 tests in 0.000s\n\nOK"
+        },
+        {
+          "task": "rs-fix-failing-test",
+          "passed": true,
+          "turns": 5,
+          "prompt_tokens": 7788,
+          "cached_prompt_tokens": 3072,
+          "uncached_prompt_tokens": 4716,
+          "cache_hit_pct": 39.4,
+          "completion_tokens": 595,
+          "total_tokens": 8383,
+          "billed_usd": 0.015996,
+          "wall_ms": 13457.6,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:moonshotai/Kimi-K3.1-Pro": 5
+          },
+          "detail": "ed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 4 tests\n....\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+        },
+        {
+          "task": "long-noisy-test-loop",
+          "passed": true,
+          "turns": 9,
+          "prompt_tokens": 42917,
+          "cached_prompt_tokens": 31744,
+          "uncached_prompt_tokens": 11173,
+          "cache_hit_pct": 74.0,
+          "completion_tokens": 2859,
+          "total_tokens": 45776,
+          "billed_usd": 0.057285,
+          "wall_ms": 61388.4,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:moonshotai/Kimi-K3.1-Pro": 9
+          },
+          "detail": ""
+        }
+      ]
+    },
+    "gateway_cascade": {
+      "passed": 5,
+      "total": 5,
+      "pass_at_1_pct": 100.0,
+      "prompt_tokens": 48400,
+      "cached_prompt_tokens": 28416,
+      "uncached_prompt_tokens": 19984,
+      "cache_hit_pct": 58.7,
+      "completion_tokens": 3592,
+      "total_tokens": 51992,
+      "billed_usd": 0.065363,
+      "wall_ms": 85025.6,
+      "zero_token_hits": 0,
+      "zk_cache_hits": 0,
+      "http_errors": 0,
+      "tasks": [
+        {
+          "task": "py-fix-failing-test",
+          "passed": true,
+          "turns": 5,
+          "prompt_tokens": 6645,
+          "cached_prompt_tokens": 2880,
+          "uncached_prompt_tokens": 3765,
+          "cache_hit_pct": 43.3,
+          "completion_tokens": 254,
+          "total_tokens": 6899,
+          "billed_usd": 0.006911,
+          "wall_ms": 12994.1,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:zai-org/GLM-5.3-Flash": 3,
+            "hf:moonshotai/Kimi-K3.1-Pro": 2
+          },
+          "detail": "----------------------------------------------------------------------\nRan 5 tests in 0.000s\n\nOK"
+        },
+        {
+          "task": "py-noisy-output",
+          "passed": true,
+          "turns": 5,
+          "prompt_tokens": 7467,
+          "cached_prompt_tokens": 4416,
+          "uncached_prompt_tokens": 3051,
+          "cache_hit_pct": 59.1,
+          "completion_tokens": 305,
+          "total_tokens": 7772,
+          "billed_usd": 0.005573,
+          "wall_ms": 12376.0,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:zai-org/GLM-5.3-Flash": 4,
+            "hf:moonshotai/Kimi-K3.1-Pro": 1
+          },
+          "detail": ""
+        },
+        {
+          "task": "py-refactor-two-files",
+          "passed": true,
+          "turns": 6,
+          "prompt_tokens": 9355,
+          "cached_prompt_tokens": 6272,
+          "uncached_prompt_tokens": 3083,
+          "cache_hit_pct": 67.0,
+          "completion_tokens": 564,
+          "total_tokens": 9919,
+          "billed_usd": 0.007416,
+          "wall_ms": 13588.7,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:zai-org/GLM-5.3-Flash": 3,
+            "hf:moonshotai/Kimi-K3.1-Pro": 3
+          },
+          "detail": "----------------------------------------------------------------------\nRan 5 tests in 0.000s\n\nOK"
+        },
+        {
+          "task": "rs-fix-failing-test",
+          "passed": true,
+          "turns": 5,
+          "prompt_tokens": 6154,
+          "cached_prompt_tokens": 3584,
+          "uncached_prompt_tokens": 2570,
+          "cache_hit_pct": 58.2,
+          "completion_tokens": 672,
+          "total_tokens": 6826,
+          "billed_usd": 0.01021,
+          "wall_ms": 16592.7,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:zai-org/GLM-5.3-Flash": 3,
+            "hf:moonshotai/Kimi-K3.1-Pro": 2
+          },
+          "detail": "ed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 4 tests\n....\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+        },
+        {
+          "task": "long-noisy-test-loop",
+          "passed": true,
+          "turns": 5,
+          "prompt_tokens": 18779,
+          "cached_prompt_tokens": 11264,
+          "uncached_prompt_tokens": 7515,
+          "cache_hit_pct": 60.0,
+          "completion_tokens": 1797,
+          "total_tokens": 20576,
+          "billed_usd": 0.035253,
+          "wall_ms": 29474.1,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:moonshotai/Kimi-K3.1-Pro": 5
+          },
+          "detail": ""
+        }
+      ]
+    }
+  },
+  "deltas": {
+    "gateway_same": {
+      "pass_delta": 0,
+      "prompt_tokens_pct": -14.5,
+      "uncached_prompt_tokens_pct": -2.8,
+      "completion_tokens_pct": -1.3,
+      "total_tokens_pct": -13.9,
+      "billed_usd_pct": -3.9,
+      "wall_ms_pct": 6.1,
+      "cache_hit_pct_direct": 63.1,
+      "cache_hit_pct_arm": 58.0
+    },
+    "gateway_cascade": {
+      "pass_delta": 0,
+      "prompt_tokens_pct": -46.7,
+      "uncached_prompt_tokens_pct": -40.3,
+      "completion_tokens_pct": -28.1,
+      "total_tokens_pct": -45.7,
+      "billed_usd_pct": -49.1,
+      "wall_ms_pct": -23.2,
+      "cache_hit_pct_direct": 63.1,
+      "cache_hit_pct_arm": 58.7
+    }
+  }
+}

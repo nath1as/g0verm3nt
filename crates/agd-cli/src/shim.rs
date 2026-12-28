@@ -1010,9 +1010,8 @@ fn build_auth_header(req: &ParsedHttpReq, state: &ShimState) -> Option<(String, 
     }
 }
 
-fn optimization_headers(state: &ShimState) -> Vec<(String, String)> {
+fn optimization_headers(state: &ShimState, is_auto_model: bool) -> Vec<(String, String)> {
     let mut h = vec![
-        ("X-Agd-Routing".to_string(), "auto".to_string()),
         ("X-Agd-Concise".to_string(), "true".to_string()),
         ("X-Agd-Compact-Out".to_string(), "true".to_string()),
         ("X-Agd-Stabilize-Prefix".to_string(), "true".to_string()),
@@ -1025,6 +1024,9 @@ fn optimization_headers(state: &ShimState) -> Vec<(String, String)> {
         ("X-Agd-Micro-Schema".to_string(), "true".to_string()),
         ("X-Agd-Ssa-Plan".to_string(), "true".to_string()),
     ];
+    if is_auto_model {
+        h.insert(0, ("X-Agd-Routing".to_string(), "auto".to_string()));
+    }
     if !state.disable_zk_cache {
         h.push(("X-Agd-Zk-Cache".to_string(), "true".to_string()));
         h.push((
@@ -1189,7 +1191,11 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ShimState>) -> std
     if let Some(av) = req.headers.get("anthropic-version") {
         base_hdrs.push(("Anthropic-Version".to_string(), av.clone()));
     }
-    base_hdrs.extend(optimization_headers(&state));
+    let is_auto_model = parsed_opt
+        .as_ref()
+        .and_then(|v| v.get("model").and_then(Value::as_str))
+        .is_none_or(|m| m.is_empty() || matches!(m, "auto" | "g0verm3nt/auto"));
+    base_hdrs.extend(optimization_headers(&state, is_auto_model));
 
     // Real-time streaming SSE pass-through (never buffers the entire stream).
     if is_stream {

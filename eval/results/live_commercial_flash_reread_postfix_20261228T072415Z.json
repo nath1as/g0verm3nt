@@ -1,0 +1,49 @@
+{
+  "timestamp_utc": "2026-12-28T07:22:56.429739+00:00",
+  "model": "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  "tasks": [
+    "long-reread-refactor"
+  ],
+  "with_mcp_tools": true,
+  "use_shim": true,
+  "arms": {
+    "gateway_same": {
+      "passed": 1,
+      "total": 1,
+      "pass_at_1_pct": 100.0,
+      "prompt_tokens": 529799,
+      "cached_prompt_tokens": 496640,
+      "uncached_prompt_tokens": 33159,
+      "cache_hit_pct": 93.7,
+      "completion_tokens": 3411,
+      "total_tokens": 533210,
+      "billed_usd": 0.038888,
+      "wall_ms": 78245.6,
+      "zero_token_hits": 1,
+      "zk_cache_hits": 0,
+      "http_errors": 0,
+      "tasks": [
+        {
+          "task": "long-reread-refactor",
+          "passed": true,
+          "turns": 23,
+          "prompt_tokens": 529799,
+          "cached_prompt_tokens": 496640,
+          "uncached_prompt_tokens": 33159,
+          "cache_hit_pct": 93.7,
+          "completion_tokens": 3411,
+          "total_tokens": 533210,
+          "billed_usd": 0.038888,
+          "wall_ms": 78245.6,
+          "zero_token_hits": 1,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 23
+          },
+          "detail": "rning: unclosed file <_io.TextIOWrapper name='/tmp/tmp8bukhp68/validate.py' mode='r' encoding='UTF-8'>\n  text = open(f).read()\nResourceWarning: Enable tracemalloc to get the object allocation traceback\n----------------------------------------------------------------------\nRan 381 tests in 0.012s\n\nOK"
+        }
+      ]
+    }
+  }
+}

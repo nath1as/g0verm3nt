@@ -395,6 +395,14 @@ fn try_zero_token_non_tool_synth(req_json: &Value, dialect: UsageDialect) -> Opt
     crate::openai_proxy::try_zero_token_chat_intercept(&synthetic_req)
 }
 
+fn anthropic_auth_header(endpoint_url: &str, key: &str) -> (String, String) {
+    if endpoint_url.to_ascii_lowercase().contains("synthetic") {
+        ("Authorization".to_string(), format!("Bearer {key}"))
+    } else {
+        ("x-api-key".to_string(), key.to_string())
+    }
+}
+
 /// Handle `POST /v1/messages` (Anthropic Messages / Claude Code) strictly in volatile RAM.
 pub async fn handle_anthropic_messages(
     req_body: &[u8],
@@ -876,7 +884,7 @@ pub async fn handle_anthropic_messages(
         cfg.anthropic_version.clone(),
     )];
     if let Some(k) = active_api_key {
-        hdrs.push(("x-api-key".to_string(), k.as_str().to_string()));
+        hdrs.push(anthropic_auth_header(endpoint_url, k.as_str()));
     }
 
     let orig_tools_anth = req_json.get("tools").cloned();
@@ -953,7 +961,7 @@ pub async fn handle_anthropic_messages(
                         cfg.anthropic_version.clone(),
                     )];
                     if let Some(k) = backup.api_key.as_ref().or(cfg.api_key.as_ref()) {
-                        bh.push(("x-api-key".to_string(), k.as_str().to_string()));
+                        bh.push(anthropic_auth_header(&backup.endpoint_url, k.as_str()));
                     }
                     post_upstream_json_with_headers(&backup.endpoint_url, &bh, &req_json).await?
                 } else {
@@ -972,7 +980,7 @@ pub async fn handle_anthropic_messages(
                 cfg.anthropic_version.clone(),
             )];
             if let Some(k) = backup.api_key.as_ref().or(cfg.api_key.as_ref()) {
-                bh.push(("x-api-key".to_string(), k.as_str().to_string()));
+                bh.push(anthropic_auth_header(&backup.endpoint_url, k.as_str()));
             }
             if let Ok((st_b, ct_b, body_b)) =
                 post_upstream_json_with_headers(&backup.endpoint_url, &bh, &req_json).await
@@ -2294,5 +2302,17 @@ mod tests {
         .unwrap();
         assert!(resp_r.zero_token_hit);
         assert_eq!(resp_r.status, 200);
+    }
+
+    #[test]
+    fn anthropic_auth_header_uses_bearer_for_synthetic_and_x_api_key_for_anthropic() {
+        assert_eq!(
+            anthropic_auth_header("https://api.synthetic.new/anthropic/v1/messages", "k1"),
+            ("Authorization".to_string(), "Bearer k1".to_string())
+        );
+        assert_eq!(
+            anthropic_auth_header("https://api.anthropic.com/v1/messages", "k2"),
+            ("x-api-key".to_string(), "k2".to_string())
+        );
     }
 }
