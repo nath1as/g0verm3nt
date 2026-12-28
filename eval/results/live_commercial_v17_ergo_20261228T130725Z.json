@@ -1,0 +1,264 @@
+{
+  "timestamp_utc": "2026-12-28T13:23:15.342804+00:00",
+  "model": "hf:Amazon-FMR/Ergo",
+  "tasks": [
+    "py-fix-failing-test",
+    "py-noisy-output",
+    "py-refactor-two-files",
+    "rs-fix-failing-test",
+    "long-noisy-test-loop"
+  ],
+  "with_mcp_tools": true,
+  "use_shim": true,
+  "arms": {
+    "direct": {
+      "passed": 4,
+      "total": 5,
+      "pass_at_1_pct": 80.0,
+      "prompt_tokens": 56774,
+      "cached_prompt_tokens": 44800,
+      "uncached_prompt_tokens": 11974,
+      "cache_hit_pct": 78.9,
+      "completion_tokens": 5896,
+      "total_tokens": 62670,
+      "billed_usd": 0.031007,
+      "wall_ms": 125132.8,
+      "zero_token_hits": 0,
+      "zk_cache_hits": 0,
+      "http_errors": 0,
+      "tasks": [
+        {
+          "task": "py-fix-failing-test",
+          "passed": true,
+          "turns": 6,
+          "prompt_tokens": 11453,
+          "cached_prompt_tokens": 10624,
+          "uncached_prompt_tokens": 829,
+          "cache_hit_pct": 92.8,
+          "completion_tokens": 494,
+          "total_tokens": 11947,
+          "billed_usd": 0.00263,
+          "wall_ms": 17222.5,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "Amazon-FMR/Ergo": 6
+          },
+          "detail": "----------------------------------------------------------------------\nRan 5 tests in 0.000s\n\nOK"
+        },
+        {
+          "task": "py-noisy-output",
+          "passed": true,
+          "turns": 5,
+          "prompt_tokens": 10306,
+          "cached_prompt_tokens": 9984,
+          "uncached_prompt_tokens": 322,
+          "cache_hit_pct": 96.9,
+          "completion_tokens": 824,
+          "total_tokens": 11130,
+          "billed_usd": 0.003094,
+          "wall_ms": 19300.0,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "Amazon-FMR/Ergo": 5
+          },
+          "detail": ""
+        },
+        {
+          "task": "py-refactor-two-files",
+          "passed": true,
+          "turns": 5,
+          "prompt_tokens": 10377,
+          "cached_prompt_tokens": 8640,
+          "uncached_prompt_tokens": 1737,
+          "cache_hit_pct": 83.3,
+          "completion_tokens": 740,
+          "total_tokens": 11117,
+          "billed_usd": 0.004216,
+          "wall_ms": 18898.8,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "Amazon-FMR/Ergo": 5
+          },
+          "detail": "----------------------------------------------------------------------\nRan 5 tests in 0.000s\n\nOK"
+        },
+        {
+          "task": "rs-fix-failing-test",
+          "passed": true,
+          "turns": 5,
+          "prompt_tokens": 11394,
+          "cached_prompt_tokens": 8960,
+          "uncached_prompt_tokens": 2434,
+          "cache_hit_pct": 78.6,
+          "completion_tokens": 1642,
+          "total_tokens": 13036,
+          "billed_usd": 0.007629,
+          "wall_ms": 32624.6,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "Amazon-FMR/Ergo": 5
+          },
+          "detail": "ed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 4 tests\n....\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+        },
+        {
+          "task": "long-noisy-test-loop",
+          "passed": false,
+          "turns": 3,
+          "prompt_tokens": 13244,
+          "cached_prompt_tokens": 6592,
+          "uncached_prompt_tokens": 6652,
+          "cache_hit_pct": 49.8,
+          "completion_tokens": 2196,
+          "total_tokens": 15440,
+          "billed_usd": 0.013438,
+          "wall_ms": 37086.9,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "Amazon-FMR/Ergo": 3
+          },
+          "detail": ""
+        }
+      ]
+    },
+    "gateway_same": {
+      "passed": 5,
+      "total": 5,
+      "pass_at_1_pct": 100.0,
+      "prompt_tokens": 21899,
+      "cached_prompt_tokens": 19520,
+      "uncached_prompt_tokens": 2379,
+      "cache_hit_pct": 89.1,
+      "completion_tokens": 3034,
+      "total_tokens": 24933,
+      "billed_usd": 0.012067,
+      "wall_ms": 49062.3,
+      "zero_token_hits": 14,
+      "zk_cache_hits": 0,
+      "http_errors": 0,
+      "tasks": [
+        {
+          "task": "py-fix-failing-test",
+          "passed": true,
+          "turns": 4,
+          "prompt_tokens": 0,
+          "cached_prompt_tokens": 0,
+          "uncached_prompt_tokens": 0,
+          "cache_hit_pct": 0.0,
+          "completion_tokens": 0,
+          "total_tokens": 0,
+          "billed_usd": 0.0,
+          "wall_ms": 169.5,
+          "zero_token_hits": 4,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:Amazon-FMR/Ergo": 4
+          },
+          "detail": "----------------------------------------------------------------------\nRan 5 tests in 0.000s\n\nOK"
+        },
+        {
+          "task": "py-noisy-output",
+          "passed": true,
+          "turns": 3,
+          "prompt_tokens": 0,
+          "cached_prompt_tokens": 0,
+          "uncached_prompt_tokens": 0,
+          "cache_hit_pct": 0.0,
+          "completion_tokens": 0,
+          "total_tokens": 0,
+          "billed_usd": 0.0,
+          "wall_ms": 173.0,
+          "zero_token_hits": 3,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:Amazon-FMR/Ergo": 3
+          },
+          "detail": ""
+        },
+        {
+          "task": "py-refactor-two-files",
+          "passed": true,
+          "turns": 3,
+          "prompt_tokens": 1085,
+          "cached_prompt_tokens": 1024,
+          "uncached_prompt_tokens": 61,
+          "cache_hit_pct": 94.4,
+          "completion_tokens": 543,
+          "total_tokens": 1628,
+          "billed_usd": 0.001721,
+          "wall_ms": 8935.0,
+          "zero_token_hits": 2,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:Amazon-FMR/Ergo": 3
+          },
+          "detail": "----------------------------------------------------------------------\nRan 5 tests in 0.000s\n\nOK"
+        },
+        {
+          "task": "rs-fix-failing-test",
+          "passed": true,
+          "turns": 4,
+          "prompt_tokens": 0,
+          "cached_prompt_tokens": 0,
+          "uncached_prompt_tokens": 0,
+          "cache_hit_pct": 0.0,
+          "completion_tokens": 0,
+          "total_tokens": 0,
+          "billed_usd": 0.0,
+          "wall_ms": 210.8,
+          "zero_token_hits": 4,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:Amazon-FMR/Ergo": 4
+          },
+          "detail": "ed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 4 tests\n....\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+        },
+        {
+          "task": "long-noisy-test-loop",
+          "passed": true,
+          "turns": 5,
+          "prompt_tokens": 20814,
+          "cached_prompt_tokens": 18496,
+          "uncached_prompt_tokens": 2318,
+          "cache_hit_pct": 88.9,
+          "completion_tokens": 2491,
+          "total_tokens": 23305,
+          "billed_usd": 0.010346,
+          "wall_ms": 39574.0,
+          "zero_token_hits": 1,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:Amazon-FMR/Ergo": 5
+          },
+          "detail": ""
+        }
+      ]
+    }
+  },
+  "deltas": {
+    "gateway_same": {
+      "pass_delta": 1,
+      "prompt_tokens_pct": -61.4,
+      "uncached_prompt_tokens_pct": -80.1,
+      "completion_tokens_pct": -48.5,
+      "total_tokens_pct": -60.2,
+      "billed_usd_pct": -61.1,
+      "wall_ms_pct": -60.8,
+      "cache_hit_pct_direct": 78.9,
+      "cache_hit_pct_arm": 89.1
+    }
+  }
+}

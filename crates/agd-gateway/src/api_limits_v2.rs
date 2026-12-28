@@ -1271,6 +1271,127 @@ fn replace_subscript_key_with_attr(line: &str, key: &str, attr: &str) -> Option<
     }
 }
 
+fn extract_top_level_all_caps_consts(text: &str) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    for line in text.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        if let Some((lhs, rhs)) = line.split_once('=') {
+            if rhs.starts_with('=') {
+                continue;
+            }
+            let name = lhs.trim();
+            if is_all_caps_const_key(name) {
+                out.insert(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn collect_deleted_consts_from_batch(edits: &[(String, String, String)]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (path, old_s, new_s) in edits {
+        if !path.ends_with(".py") {
+            continue;
+        }
+        let Some(mod_stem) = module_stem_of(path) else {
+            continue;
+        };
+        let old_c = extract_top_level_all_caps_consts(old_s);
+        let new_c = extract_top_level_all_caps_consts(new_s);
+        for name in old_c.difference(&new_c) {
+            if seen.insert((mod_stem.clone(), name.clone())) {
+                out.push((mod_stem.clone(), name.clone()));
+            }
+        }
+    }
+    out
+}
+
+fn find_deleted_const_import_sibling_edits(
+    req_json: &Value,
+    dialect: UsageDialect,
+    skip_paths: &std::collections::HashSet<String>,
+    deleted: &[(String, String)],
+    budget: usize,
+) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    if budget == 0 || deleted.is_empty() {
+        return out;
+    }
+    let skip_tests = is_skip_tests_prompt(req_json, dialect);
+    for (path, file_text) in collect_named_files_in_history(req_json, dialect) {
+        if !path.ends_with(".py") {
+            continue;
+        }
+        let p_norm = path.strip_prefix("./").unwrap_or(&path);
+        if skip_paths.contains(p_norm) || skip_paths.contains(&path) {
+            continue;
+        }
+        if skip_tests && is_test_path(p_norm) {
+            continue;
+        }
+        let mut line_edits: Vec<(String, String)> = Vec::new();
+        for line in file_text.lines() {
+            let trimmed = line.trim_start();
+            let indent = &line[..line.len() - trimmed.len()];
+            for (mod_stem, _) in deleted {
+                let prefix = format!("from {mod_stem} import ");
+                let Some(imported) = trimmed.strip_prefix(&prefix) else {
+                    continue;
+                };
+                if imported.contains('(') || imported.contains(')') {
+                    continue;
+                }
+                let del_names: std::collections::BTreeSet<&str> = deleted
+                    .iter()
+                    .filter(|(m, _)| m == mod_stem)
+                    .map(|(_, c)| c.as_str())
+                    .collect();
+                let items: Vec<&str> = imported.split(',').map(str::trim).collect();
+                let is_deleted = |it: &str| {
+                    let base = it.split_once(" as ").map_or(it, |(b, _)| b.trim());
+                    del_names.contains(base)
+                };
+                if !items.iter().any(|it| is_deleted(it)) {
+                    continue;
+                }
+                if file_text.matches(line).count() != 1 {
+                    continue;
+                }
+                let kept: Vec<&str> = items.iter().copied().filter(|it| !is_deleted(it)).collect();
+                let new_line = if kept.is_empty() {
+                    String::new()
+                } else {
+                    format!("{indent}from {mod_stem} import {}", kept.join(", "))
+                };
+                line_edits.push((line.to_string(), new_line));
+                break;
+            }
+        }
+        if line_edits.is_empty() || line_edits.len() > MAX_MATCH_LINES_PER_FILE {
+            continue;
+        }
+        let mut patched = file_text.clone();
+        for (old_l, new_l) in &line_edits {
+            patched = patched.replacen(old_l, new_l, 1);
+        }
+        if !verify_patched_syntax(&path, &patched) {
+            continue;
+        }
+        for (old_l, new_l) in line_edits {
+            out.push((path.clone(), old_l, new_l));
+            if out.len() >= budget {
+                return out;
+            }
+        }
+    }
+    out
+}
+
 fn find_subscript_attr_sibling_edits(
     req_json: &Value,
     dialect: UsageDialect,
@@ -1651,6 +1772,33 @@ pub fn propagate_symbol_rename_edits(
                     m.insert(nk.clone(), Value::String(new_l));
                     tcs.push(json!({
                         "id": format!("{orig_id}_sub_{idx}"),
+                        "type": "function",
+                        "function": {
+                            "name": tool_name,
+                            "arguments": Value::Object(m).to_string()
+                        }
+                    }));
+                    added += 1;
+                }
+                let del_consts = collect_deleted_consts_from_batch(&batch_edits);
+                let budget = MAX_PROPAGATED_FILES.saturating_sub(added);
+                for (idx, (path, old_l, new_l)) in find_deleted_const_import_sibling_edits(
+                    req_json,
+                    dialect,
+                    &skip_paths,
+                    &del_consts,
+                    budget,
+                )
+                .into_iter()
+                .enumerate()
+                {
+                    skip_paths.insert(path.strip_prefix("./").unwrap_or(&path).to_string());
+                    let mut m = serde_json::Map::new();
+                    m.insert(pk.clone(), Value::String(path));
+                    m.insert(ok.clone(), Value::String(old_l));
+                    m.insert(nk.clone(), Value::String(new_l));
+                    tcs.push(json!({
+                        "id": format!("{orig_id}_delc_{idx}"),
                         "type": "function",
                         "function": {
                             "name": tool_name,
@@ -2406,6 +2554,44 @@ mod tests {
         assert!(sub_args.contains("x = item.sku"), "{sub_args}");
         assert!(!sub_args.contains("arr.sku"), "{sub_args}");
         assert!(!sub_args.contains("test_c.py"), "{sub_args}");
+    }
+
+    #[test]
+    fn propagates_deleted_all_caps_constant_import_cleanup_and_protects_tests() {
+        let req = json!({
+            "messages": [
+                { "role": "user", "content": "Remove SKU, QTY, FIELDS from records.py. Do not edit the tests." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "r1", "function": { "name": "read_file", "arguments": "{\"path\":\"records.py\"}" } },
+                    { "id": "r2", "function": { "name": "read_file", "arguments": "{\"path\":\"loader.py\"}" } },
+                    { "id": "r3", "function": { "name": "read_file", "arguments": "{\"path\":\"export.py\"}" } },
+                    { "id": "r4", "function": { "name": "read_file", "arguments": "{\"path\":\"test_records.py\"}" } }
+                ] },
+                { "role": "tool", "tool_call_id": "r1", "content": "SKU = 0\nQTY = 2\nFIELDS = ('sku', 'qty')\n" },
+                { "role": "tool", "tool_call_id": "r2", "content": "from records import Record, SKU, QTY\n\ndef load():\n    return Record\n" },
+                { "role": "tool", "tool_call_id": "r3", "content": "from records import FIELDS\n\ndef hdr():\n    return []\n" },
+                { "role": "tool", "tool_call_id": "r4", "content": "from records import SKU, FIELDS\n" }
+            ]
+        });
+        let mut resp = json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [{
+                        "id": "e1", "type": "function",
+                        "function": {
+                            "name": "edit_file",
+                            "arguments": "{\"path\":\"records.py\",\"old_string\":\"SKU = 0\\nQTY = 2\\nFIELDS = ('sku', 'qty')\\n\",\"new_string\":\"\"}"
+                        }
+                    }]
+                }
+            }]
+        });
+        assert_eq!(propagate_symbol_rename_edits(&req, &mut resp, UsageDialect::OpenAi), 2);
+        let tcs = resp["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+        let all_args: String = tcs[1..].iter().map(|tc| tc["function"]["arguments"].as_str().unwrap()).collect::<Vec<_>>().join(" | ");
+        assert!(all_args.contains("from records import Record"), "{all_args}");
+        assert!(all_args.contains("\"new_string\":\"\""), "{all_args}");
+        assert!(!all_args.contains("test_records.py"), "{all_args}");
     }
 
     #[test]

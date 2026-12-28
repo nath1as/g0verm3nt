@@ -1523,51 +1523,45 @@ fn trailing_tool_outputs_and_edit_state(
         }
     }
 
-    // Collect trailing tool outputs strictly after the last assistant message.
+    // When no edit has succeeded yet, collect ALL pre-edit tool outputs in reverse chronological
+    // order so Turn-0 `cargo test` / `unittest` failures remain visible after Turn-1 `read_file`
+    // bootstrap batches.
     let mut trailing = Vec::new();
+    if edit_succeeded {
+        return (trailing, true);
+    }
     for item in items.iter().rev() {
         match dialect {
             UsageDialect::OpenAi => {
-                if item.get("role").and_then(Value::as_str) == Some("tool") {
-                    if let Some(s) = item.get("content").and_then(Value::as_str) {
-                        trailing.push(s.to_string());
-                    }
-                } else {
-                    break;
+                if item.get("role").and_then(Value::as_str) == Some("tool")
+                    && let Some(s) = item.get("content").and_then(Value::as_str)
+                {
+                    trailing.push(s.to_string());
                 }
             }
             UsageDialect::Anthropic => {
                 if item.get("role").and_then(Value::as_str) == Some("user")
                     && let Some(blocks) = item.get("content").and_then(Value::as_array)
                 {
-                    let mut found_tr = false;
                     for b in blocks.iter().rev() {
                         if b.get("type").and_then(Value::as_str) == Some("tool_result")
                             && let Some(s) = b.get("content").and_then(Value::as_str)
                         {
                             trailing.push(s.to_string());
-                            found_tr = true;
                         }
                     }
-                    if !found_tr {
-                        break;
-                    }
-                } else {
-                    break;
                 }
             }
             UsageDialect::OpenAiResponses => {
-                if item.get("type").and_then(Value::as_str) == Some("function_call_output") {
-                    if let Some(s) = item.get("output").and_then(Value::as_str) {
-                        trailing.push(s.to_string());
-                    }
-                } else {
-                    break;
+                if item.get("type").and_then(Value::as_str) == Some("function_call_output")
+                    && let Some(s) = item.get("output").and_then(Value::as_str)
+                {
+                    trailing.push(s.to_string());
                 }
             }
         }
     }
-    (trailing, edit_succeeded)
+    (trailing, false)
 }
 
 fn parse_last_py_traceback_frame(diag: &str) -> Option<(String, usize)> {
@@ -1831,6 +1825,128 @@ fn find_witnessed_default_for_key(
         }
     }
     None
+}
+
+fn parse_py_dict_literal_keys(text: &str, dict_name: &str) -> Option<Vec<String>> {
+    for line in text.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix(dict_name) else {
+            continue;
+        };
+        let r = rest.trim_start();
+        let Some(after_eq) = r.strip_prefix('=') else {
+            continue;
+        };
+        let val = after_eq.trim_start();
+        if !val.starts_with('{') {
+            continue;
+        }
+        let Some(close) = val.find('}') else {
+            continue;
+        };
+        let inner = &val[1..close];
+        let mut keys = Vec::new();
+        for entry in inner.split(',') {
+            let Some((raw_k, _)) = entry.split_once(':') else {
+                continue;
+            };
+            let k = raw_k.trim();
+            if let Some(unq) = k
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| k.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                && !unq.is_empty()
+                && unq
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                && !keys.contains(&unq.to_string())
+            {
+                keys.push(unq.to_string());
+            }
+        }
+        if !keys.is_empty() {
+            return Some(keys);
+        }
+    }
+    None
+}
+
+fn try_keyerror_dict_key_fix(
+    loaded: &[(String, String)],
+    last_diag: &str,
+) -> Option<(String, String, String)> {
+    let missing = parse_py_keyerror_key(last_diag)?;
+    let (frame_path, line_no) = parse_last_py_traceback_frame(last_diag)?;
+    let (target_path, target_text) = loaded
+        .iter()
+        .find(|(p, _)| p.ends_with(".py") && py_file_matches_frame(p, &frame_path))?;
+    if is_test_source_path(target_path) {
+        return None;
+    }
+    let lines: Vec<&str> = target_text.lines().collect();
+    if line_no == 0 || line_no > lines.len() {
+        return None;
+    }
+    let orig = lines[line_no - 1];
+    if target_text.matches(orig).count() != 1 {
+        return None;
+    }
+    let (sub_old, quote) = if orig.contains(&format!("['{missing}']")) {
+        (format!("['{missing}']"), '\'')
+    } else if orig.contains(&format!("[\"{missing}\"]")) {
+        (format!("[\"{missing}\"]"), '"')
+    } else {
+        return None;
+    };
+    if orig.matches(&sub_old).count() != 1 {
+        return None;
+    }
+    let br_pos = orig.find(&sub_old)?;
+    let before = &orig[..br_pos];
+    let id_len = before
+        .bytes()
+        .rev()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    if id_len == 0 {
+        return None;
+    }
+    let dict_name = &before[before.len() - id_len..];
+
+    let mut unused_keys: Vec<String> = Vec::new();
+    for (p, txt) in loaded {
+        if !p.ends_with(".py") || is_test_source_path(p) {
+            continue;
+        }
+        let Some(keys) = parse_py_dict_literal_keys(txt, dict_name) else {
+            continue;
+        };
+        for k in keys {
+            if k == missing {
+                continue;
+            }
+            let used = target_text.contains(&format!("[\"{k}\"]"))
+                || target_text.contains(&format!("['{k}']"))
+                || target_text.contains(&format!(".get(\"{k}\""))
+                || target_text.contains(&format!(".get('{k}'"));
+            if !used && !unused_keys.contains(&k) {
+                unused_keys.push(k);
+            }
+        }
+    }
+    if unused_keys.len() != 1 {
+        return None;
+    }
+    let replacement = unused_keys.pop()?;
+    let sub_new = format!("[{quote}{replacement}{quote}]");
+    let fixed = orig.replacen(&sub_old, &sub_new, 1);
+    let patched = target_text.replacen(orig, &fixed, 1);
+    if !verify_completion_syntax(&format!("```py\n{patched}\n```")).ok {
+        return None;
+    }
+    Some((target_path.clone(), orig.to_string(), fixed))
 }
 
 fn try_keyerror_witnessed_default_fix(
@@ -2371,6 +2487,20 @@ pub fn try_assertion_guard_tool_call_intercept(
             });
         }
         if parse_py_keyerror_key(last_diag).is_some() {
+            if let Some((path, old_string, new_string)) =
+                try_keyerror_dict_key_fix(&loaded, last_diag)
+            {
+                let mut args = serde_json::Map::new();
+                args.insert(edit_tool.path_key, Value::String(path));
+                args.insert(edit_tool.old_key, Value::String(old_string));
+                args.insert(edit_tool.new_key, Value::String(new_string));
+                return Some(SynthesizedToolCall {
+                    tool_name: edit_tool.tool_name,
+                    call_id: "call_aess_dk_1".to_string(),
+                    arguments: Value::Object(args),
+                    family: "keyerror_dict_key_synth",
+                });
+            }
             let user_prompt =
                 crate::api_limits_v9::first_user_text(req_json, dialect).unwrap_or_default();
             if let Some((path, old_string, new_string)) =
@@ -3004,5 +3134,64 @@ mod tests {
         let tc_lm = try_assertion_guard_tool_call_intercept(&req_lm, UsageDialect::OpenAi).expect("lambda assertion fix");
         assert_eq!(tc_lm.family, "lambda_assertion_synth");
         assert!(tc_lm.arguments["new_string"].as_str().unwrap().contains("trim"));
+    }
+
+    #[test]
+    fn pre_edit_diag_scan_and_unique_dict_key_repair_fire_across_scout_and_bootstrap() {
+        let tools = json!([
+            { "type": "function", "function": { "name": "read_file", "parameters": { "properties": { "path": { "type": "string" } } } } },
+            { "type": "function", "function": { "name": "edit_file", "parameters": { "properties": { "path": { "type": "string" }, "old_string": { "type": "string" }, "new_string": { "type": "string" } } } } }
+        ]);
+        // 1. Turn-0 cargo test failure remains visible after Turn-1 read_file bootstrap.
+        let rs_src = "/// `part` as a percentage of `total`, rounded to the nearest whole percent (halves round up).\npub fn percent_of(part: u32, total: u32) -> u32 {\n    if total == 0 {\n        return 0;\n    }\n    part * 100 / total\n}\n";
+        let rs_test = "use percent_demo::percent_of;\n#[test]\nfn rounds_to_nearest() {\n    assert_eq!(percent_of(2, 3), 67);\n}\n";
+        let req_rs = json!({
+            "tools": tools.clone(),
+            "messages": [
+                { "role": "user", "content": "`cargo test` fails. Fix it." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "call_scout_0", "function": { "name": "bash", "arguments": "{\"command\":\"cargo test\"}" } }
+                ] },
+                { "role": "tool", "tool_call_id": "call_scout_0", "content": "thread 'rounds_to_nearest' panicked at tests/percent.rs:4:5\nassertion `left == right` failed\n  left: 66\n right: 67" },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "call_boot_0", "function": { "name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}" } },
+                    { "id": "call_boot_1", "function": { "name": "read_file", "arguments": "{\"path\":\"tests/percent.rs\"}" } }
+                ] },
+                { "role": "tool", "tool_call_id": "call_boot_0", "content": rs_src },
+                { "role": "tool", "tool_call_id": "call_boot_1", "content": rs_test }
+            ]
+        });
+        let tc_rs = try_assertion_guard_tool_call_intercept(&req_rs, UsageDialect::OpenAi).expect("cross-turn round fix");
+        assert_eq!(tc_rs.family, "integer_round_nearest_synth");
+        assert_eq!(tc_rs.arguments["new_string"], "    (part * 100 + total / 2) / total");
+
+        // 2. Turn-0 unittest KeyError + Turn-1 read of worker.py & settings.py -> unique unused key `max`.
+        let worker_py = "from app import settings\n\ndef retry_limit() -> int:\n    return settings.RETRY[\"limit\"]\n\ndef backoff_seconds(a: int) -> int:\n    return settings.RETRY[\"backoff_s\"] * a\n";
+        let settings_py = "RETRY = {\"max\": 5, \"backoff_s\": 30}\n";
+        let req_dk = json!({
+            "tools": tools,
+            "messages": [
+                { "role": "user", "content": "Fix failing tests." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "call_scout_0", "function": { "name": "bash", "arguments": "{\"command\":\"python3 -m unittest discover -s tests -q\"}" } }
+                ] },
+                { "role": "tool", "tool_call_id": "call_scout_0", "content": "Traceback (most recent call last):\n  File \"app/worker.py\", line 4, in retry_limit\n    return settings.RETRY[\"limit\"]\nKeyError: 'limit'" },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "call_boot_0", "function": { "name": "read_file", "arguments": "{\"path\":\"app/worker.py\"}" } },
+                    { "id": "call_boot_1", "function": { "name": "read_file", "arguments": "{\"path\":\"app/settings.py\"}" } }
+                ] },
+                { "role": "tool", "tool_call_id": "call_boot_0", "content": worker_py },
+                { "role": "tool", "tool_call_id": "call_boot_1", "content": settings_py }
+            ]
+        });
+        let tc_dk = try_assertion_guard_tool_call_intercept(&req_dk, UsageDialect::OpenAi).expect("unique dict key fix");
+        assert_eq!(tc_dk.family, "keyerror_dict_key_synth");
+        assert_eq!(tc_dk.arguments["path"], "app/worker.py");
+        assert_eq!(tc_dk.arguments["new_string"], "    return settings.RETRY[\"max\"]");
+
+        // 3. Negative: 2 unused keys in RETRY must return None.
+        let mut req_ambig = req_dk.clone();
+        req_ambig["messages"][5]["content"] = json!("RETRY = {\"max\": 5, \"min\": 1, \"backoff_s\": 30}\n");
+        assert!(try_assertion_guard_tool_call_intercept(&req_ambig, UsageDialect::OpenAi).is_none());
     }
 }

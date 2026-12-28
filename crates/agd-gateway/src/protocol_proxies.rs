@@ -13,7 +13,7 @@ use crate::openai_proxy::{
     CONCISE_DIRECTIVE, PrivacyPolicy, ProxyBody, ProxyError, ProxyRequestMeta, ProxyResponse,
     SseUsageScanner, ToolCompactState, UpstreamOpenAiConfig, UsageDialect,
     compact_schema_value_pub, extract_usage_counts_for_dialect, post_upstream_json_with_headers,
-    post_upstream_sse_stream_with_headers, to_hex_pub,
+    post_upstream_json_with_headers_retry, post_upstream_sse_stream_with_headers, to_hex_pub,
 };
 
 const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -1062,8 +1062,13 @@ pub async fn handle_anthropic_messages(
     }
 
     let t_req0 = std::time::Instant::now();
+    let transient_retries_a = if ranked_providers.len() > 1 || cfg.allow_loopback {
+        0
+    } else {
+        2
+    };
     let (mut status, mut ct, mut body) =
-        match post_upstream_json_with_headers(endpoint_url, &hdrs, &req_json).await {
+        match post_upstream_json_with_headers_retry(endpoint_url, &hdrs, &req_json, transient_retries_a).await {
             Ok((st, c, b)) => {
                 if let Some(p) = primary_provider
                     && let Some(h) = meta.provider_health.as_deref()
@@ -1074,7 +1079,30 @@ pub async fn handle_anthropic_messages(
                         h.record_success(&p.provider_id, t_req0.elapsed().as_secs_f64() * 1000.0);
                     }
                 }
-                (st, c, b)
+                if tier_route == "fast"
+                    && selected_model != cfg.default_model
+                    && matches!(st, 429 | 500 | 502 | 503 | 504 | 529)
+                {
+                    let mut fb_req = req_json.clone();
+                    fb_req["model"] = Value::String(cfg.default_model.clone());
+                    if let Ok((st_f, ct_f, body_f)) = post_upstream_json_with_headers_retry(
+                        endpoint_url,
+                        &hdrs,
+                        &fb_req,
+                        transient_retries_a,
+                    )
+                    .await
+                    {
+                        req_json = fb_req;
+                        selected_model = cfg.default_model.clone();
+                        tier_route = "standard";
+                        (st_f, ct_f, body_f)
+                    } else {
+                        (st, c, b)
+                    }
+                } else {
+                    (st, c, b)
+                }
             }
             Err(e) => {
                 if let Some(p) = primary_provider
@@ -1082,7 +1110,21 @@ pub async fn handle_anthropic_messages(
                 {
                     h.record_failure(&p.provider_id, now_secs);
                 }
-                if !use_hosted_fast && ranked_providers.len() > 1 {
+                if tier_route == "fast" && selected_model != cfg.default_model {
+                    let mut fb_req = req_json.clone();
+                    fb_req["model"] = Value::String(cfg.default_model.clone());
+                    let res_fb = post_upstream_json_with_headers_retry(
+                        endpoint_url,
+                        &hdrs,
+                        &fb_req,
+                        transient_retries_a,
+                    )
+                    .await?;
+                    req_json = fb_req;
+                    selected_model = cfg.default_model.clone();
+                    tier_route = "standard";
+                    res_fb
+                } else if !use_hosted_fast && ranked_providers.len() > 1 {
                     let backup = ranked_providers[1];
                     crate::egress::validate_egress_url(&backup.endpoint_url, cfg.allow_loopback)
                         .map_err(|ee| ProxyError::EgressBlocked(ee.to_string()))?;
@@ -2037,8 +2079,13 @@ pub async fn handle_openai_responses(
     }
 
     let t_req0 = std::time::Instant::now();
+    let transient_retries_r = if ranked_providers.len() > 1 || cfg.allow_loopback {
+        0
+    } else {
+        2
+    };
     let (mut status, mut ct, mut body) =
-        match post_upstream_json_with_headers(&endpoint_url, &hdrs, &req_json).await {
+        match post_upstream_json_with_headers_retry(&endpoint_url, &hdrs, &req_json, transient_retries_r).await {
             Ok((st, c, b)) => {
                 if let Some(p) = primary_provider
                     && let Some(h) = meta.provider_health.as_deref()
@@ -2049,7 +2096,30 @@ pub async fn handle_openai_responses(
                         h.record_success(&p.provider_id, t_req0.elapsed().as_secs_f64() * 1000.0);
                     }
                 }
-                (st, c, b)
+                if tier_route == "fast"
+                    && selected_model != cfg.default_model
+                    && matches!(st, 429 | 500 | 502 | 503 | 504 | 529)
+                {
+                    let mut fb_req = req_json.clone();
+                    fb_req["model"] = Value::String(cfg.default_model.clone());
+                    if let Ok((st_f, ct_f, body_f)) = post_upstream_json_with_headers_retry(
+                        &endpoint_url,
+                        &hdrs,
+                        &fb_req,
+                        transient_retries_r,
+                    )
+                    .await
+                    {
+                        req_json = fb_req;
+                        selected_model = cfg.default_model.clone();
+                        tier_route = "standard";
+                        (st_f, ct_f, body_f)
+                    } else {
+                        (st, c, b)
+                    }
+                } else {
+                    (st, c, b)
+                }
             }
             Err(e) => {
                 if let Some(p) = primary_provider
@@ -2057,7 +2127,21 @@ pub async fn handle_openai_responses(
                 {
                     h.record_failure(&p.provider_id, now_secs);
                 }
-                if !use_hosted_fast && ranked_providers.len() > 1 {
+                if tier_route == "fast" && selected_model != cfg.default_model {
+                    let mut fb_req = req_json.clone();
+                    fb_req["model"] = Value::String(cfg.default_model.clone());
+                    let res_fb = post_upstream_json_with_headers_retry(
+                        &endpoint_url,
+                        &hdrs,
+                        &fb_req,
+                        transient_retries_r,
+                    )
+                    .await?;
+                    req_json = fb_req;
+                    selected_model = cfg.default_model.clone();
+                    tier_route = "standard";
+                    res_fb
+                } else if !use_hosted_fast && ranked_providers.len() > 1 {
                     let backup = ranked_providers[1];
                     crate::egress::validate_egress_url(&backup.endpoint_url, cfg.allow_loopback)
                         .map_err(|ee| ProxyError::EgressBlocked(ee.to_string()))?;

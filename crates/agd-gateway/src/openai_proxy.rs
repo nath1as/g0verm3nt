@@ -145,7 +145,7 @@ impl std::fmt::Debug for UpstreamOpenAiConfig {
 
 pub(crate) const CONCISE_DIRECTIVE: &str = "\nBe maximally concise: no preamble, no repeating the prompt, no post-edit recap; emit only tool calls or minimal final output. Batch independent read_file/edit_file/write_file/bash tool calls in parallel in one turn; when multiple loaded files have bugs or edits needed, fix all of them together in one batch; do not read test files unless a test fails.";
 
-pub(crate) const BROAD_MIGRATION_HINT: &str = "\nFor uniform migrations across >=6 files, prefer one concise Python codemod script via bash (or one parallel edit batch) then run the test suite.";
+pub(crate) const BROAD_MIGRATION_HINT: &str = "\nFor migrations across >=6 files: edit shared core/types first, then run one concise Python codemod script via bash to update all remaining modules in one step, then run the test suite.";
 
 /// Per-request routing/metering context (strictly content-free).
 #[derive(Clone, Default)]
@@ -1967,6 +1967,68 @@ pub(crate) fn build_upstream_http_request_with_headers(
     build_upstream_http_request_with_encoding(is_https, host, port, path, extra_headers, payload, false)
 }
 
+fn is_transient_upstream_status(status: u16) -> bool {
+    matches!(status, 429 | 502 | 503 | 504 | 529)
+}
+
+pub(crate) async fn post_upstream_json_with_headers_retry(
+    endpoint_url: &str,
+    extra_headers: &[(String, String)],
+    payload: &Value,
+    max_retries: usize,
+) -> Result<(u16, String, Zeroizing<Vec<u8>>), ProxyError> {
+    let mut attempt = 0usize;
+    loop {
+        match post_upstream_json_with_headers(endpoint_url, extra_headers, payload).await {
+            Ok((st, ct, body)) => {
+                if attempt < max_retries && is_transient_upstream_status(st) {
+                    tokio::time::sleep(Duration::from_millis(250 * (1u64 << attempt))).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Ok((st, ct, body));
+            }
+            Err(e) => {
+                if attempt < max_retries {
+                    tokio::time::sleep(Duration::from_millis(250 * (1u64 << attempt))).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+}
+
+pub(crate) async fn post_upstream_json_with_retry(
+    endpoint_url: &str,
+    api_key: Option<&Zeroizing<String>>,
+    payload: &Value,
+    max_retries: usize,
+) -> Result<(u16, String, Zeroizing<Vec<u8>>), ProxyError> {
+    let mut attempt = 0usize;
+    loop {
+        match post_upstream_json(endpoint_url, api_key, payload).await {
+            Ok((st, ct, body)) => {
+                if attempt < max_retries && is_transient_upstream_status(st) {
+                    tokio::time::sleep(Duration::from_millis(250 * (1u64 << attempt))).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Ok((st, ct, body));
+            }
+            Err(e) => {
+                if attempt < max_retries {
+                    tokio::time::sleep(Duration::from_millis(250 * (1u64 << attempt))).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+}
+
 pub(crate) async fn post_upstream_json_with_headers(
     endpoint_url: &str,
     extra_headers: &[(String, String)],
@@ -2969,7 +3031,7 @@ pub async fn handle_chat_completion(
             if !s.contains("Be maximally concise:") {
                 s.push_str(CONCISE_DIRECTIVE);
             }
-            if is_broad_migration && !s.contains("For uniform migrations across >=6 files") {
+            if is_broad_migration && !s.contains("For migrations across >=6 files:") {
                 s.push_str(BROAD_MIGRATION_HINT);
             }
         } else {
@@ -3463,6 +3525,11 @@ pub async fn handle_chat_completion(
     } else {
         None
     };
+    let transient_retries = if ranked_providers.len() > 1 || cfg.allow_loopback {
+        0
+    } else {
+        2
+    };
     let primary_res = if let Some((backup, hedge_ms)) = hedge_backup {
         let req_p = req_json.clone();
         let req_b = req_json.clone();
@@ -3497,37 +3564,83 @@ pub async fn handle_chat_completion(
             }
         }
     } else {
-        post_upstream_json(endpoint_url, active_api_key, &req_json).await
+        post_upstream_json_with_retry(endpoint_url, active_api_key, &req_json, transient_retries)
+            .await
     };
+    let mut fast_failed_over_to_standard = false;
     let (mut status, mut ct, mut body) = match primary_res {
-            Ok((st, c, b)) => {
-                if let Some(h) = meta.provider_health.as_deref() {
-                    let pid = primary_provider.map_or("default", |p| p.provider_id.as_str());
-                    if matches!(st, 429 | 529 | 500..=599) {
-                        h.record_failure(pid, now_unix_secs());
-                    } else {
-                        h.record_success(pid, t_req0.elapsed().as_secs_f64() * 1000.0);
-                    }
+        Ok((st, c, b)) => {
+            if let Some(h) = meta.provider_health.as_deref() {
+                let pid = primary_provider.map_or("default", |p| p.provider_id.as_str());
+                if matches!(st, 429 | 529 | 500..=599) {
+                    h.record_failure(pid, now_unix_secs());
+                } else {
+                    h.record_success(pid, t_req0.elapsed().as_secs_f64() * 1000.0);
                 }
+            }
+            if tier_route == "fast"
+                && (selected_model != cfg.default_model || escalate_url != endpoint_url)
+                && matches!(st, 429 | 500 | 502 | 503 | 504 | 529)
+                && crate::egress::validate_egress_url(escalate_url, cfg.allow_loopback).is_ok()
+            {
+                let mut fb_req = req_json.clone();
+                fb_req["model"] = Value::String(cfg.default_model.clone());
+                if let Ok((st_f, ct_f, body_f)) = post_upstream_json_with_retry(
+                    escalate_url,
+                    escalate_api_key,
+                    &fb_req,
+                    transient_retries,
+                )
+                .await
+                {
+                    req_json = fb_req;
+                    selected_model = cfg.default_model.clone();
+                    tier_route = "standard";
+                    fast_failed_over_to_standard = true;
+                    (st_f, ct_f, body_f)
+                } else {
+                    (st, c, b)
+                }
+            } else {
                 (st, c, b)
             }
-            Err(e) => {
-                if let Some(p) = primary_provider
-                    && let Some(h) = meta.provider_health.as_deref()
-                {
-                    h.record_failure(&p.provider_id, now_unix_secs());
-                }
-                if !use_hosted_fast && ranked_providers.len() > 1 {
-                    let backup = ranked_providers[1];
-                    crate::egress::validate_egress_url(&backup.endpoint_url, cfg.allow_loopback)
-                        .map_err(|ee| ProxyError::EgressBlocked(ee.to_string()))?;
-                    post_upstream_json(&backup.endpoint_url, backup.api_key.as_ref(), &req_json)
-                        .await?
-                } else {
-                    return Err(e);
-                }
+        }
+        Err(e) => {
+            if let Some(p) = primary_provider
+                && let Some(h) = meta.provider_health.as_deref()
+            {
+                h.record_failure(&p.provider_id, now_unix_secs());
             }
-        };
+            if tier_route == "fast"
+                && (selected_model != cfg.default_model || escalate_url != endpoint_url)
+                && crate::egress::validate_egress_url(escalate_url, cfg.allow_loopback).is_ok()
+            {
+                let mut fb_req = req_json.clone();
+                fb_req["model"] = Value::String(cfg.default_model.clone());
+                let res_fb = post_upstream_json_with_retry(
+                    escalate_url,
+                    escalate_api_key,
+                    &fb_req,
+                    transient_retries,
+                )
+                .await?;
+                req_json = fb_req;
+                selected_model = cfg.default_model.clone();
+                tier_route = "standard";
+                fast_failed_over_to_standard = true;
+                res_fb
+            } else if !use_hosted_fast && ranked_providers.len() > 1 {
+                let backup = ranked_providers[1];
+                crate::egress::validate_egress_url(&backup.endpoint_url, cfg.allow_loopback)
+                    .map_err(|ee| ProxyError::EgressBlocked(ee.to_string()))?;
+                post_upstream_json(&backup.endpoint_url, backup.api_key.as_ref(), &req_json)
+                    .await?
+            } else {
+                return Err(e);
+            }
+        }
+    };
+    let _ = fast_failed_over_to_standard;
     if !use_hosted_fast
         && ranked_providers.len() > 1
         && matches!(status, 429 | 529 | 500..=599)
@@ -4637,5 +4750,37 @@ mod tests {
         assert!(first_py.contains("def mod_fn_90("), "middle of source file must be preserved");
         assert!(msgs[2]["content"].as_str().unwrap().len() < noisy_log.len());
         assert!(msgs[3]["content"].as_str().unwrap().contains("[unchanged:"));
+    }
+
+    #[tokio::test]
+    async fn post_upstream_json_with_retry_recovers_from_503_and_502() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for (code, body) in [
+                ("503 Service Unavailable", r#"{"error":"busy"}"#),
+                ("502 Bad Gateway", r#"{"error":"bad_gw"}"#),
+                ("200 OK", r#"{"ok":true}"#),
+            ] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        let url = format!("http://{addr}/v1/chat/completions");
+        let (st, _ct, body) = post_upstream_json_with_retry(&url, None, &json!({"a":1}), 2)
+            .await
+            .expect("retry should succeed on 3rd attempt");
+        assert_eq!(st, 200);
+        assert!(String::from_utf8_lossy(&body).contains("\"ok\":true"));
+        srv.await.unwrap();
     }
 }
