@@ -2842,7 +2842,17 @@ async fn enrich_and_probe_workspace_messages_cached(
         }
         let mut suffix = String::new();
         if !sym_map_added && !content.contains("[symbol-map]") && is_file_listing_output(&content) {
-            if let Some(sm) = build_inline_symbol_map(ws_root, &first_user) {
+            let listing_file_count = content
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.contains(' '))
+                .count();
+            let skip_tiny_sym_map = listing_file_count <= 5
+                && !is_broad_refactor_prompt(&first_user)
+                && read_path_by_id.len() >= 2;
+            if !skip_tiny_sym_map
+                && let Some(sm) = build_inline_symbol_map(ws_root, &first_user)
+            {
                 suffix.push('\n');
                 suffix.push_str(&sm);
                 if is_broad_refactor_prompt(&first_user) {

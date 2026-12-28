@@ -811,6 +811,44 @@ pub fn is_spec_guided_first_draft(req_json: &Value, features: &RequestFeatures) 
     })
 }
 
+/// Identify high-risk Rust or complex CLI/specification tasks that should go directly
+/// to the standard tier rather than falling through to low-spread fast-tier speculation.
+fn is_high_risk_fast_tier_task(req_json: &Value) -> bool {
+    let Some(msgs) = req_json.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    let prompt_low = msgs
+        .iter()
+        .find_map(|m| {
+            if m.get("role").and_then(Value::as_str) == Some("user") {
+                m.get("content").and_then(Value::as_str)
+            } else {
+                None
+            }
+        })
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if prompt_low.contains("argv")
+        || prompt_low.contains("conventions.md")
+        || prompt_low.contains("write the tests yourself")
+        || prompt_low.contains("command line")
+    {
+        return true;
+    }
+    msgs.iter().any(|m| {
+        m.get("role").and_then(Value::as_str) == Some("assistant")
+            && m.get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|tcs| {
+                    tcs.iter().any(|tc| {
+                        tc.pointer("/function/arguments")
+                            .and_then(Value::as_str)
+                            .is_some_and(|a| a.to_ascii_lowercase().contains(".rs"))
+                    })
+                })
+    })
+}
+
 /// Evaluate routing with optional content-free online self-calibration (`OnlineRouterCalibrator`).
 /// Hard safety gates (`repeat_loop`, `turn_count >= 10`, `total_chars > 24_000`, `error_severity >= 1.0`,
 /// `deep_cue_score >= 0.5`, `belnap_both_count > 0`) are never relaxed.
@@ -894,7 +932,8 @@ pub fn route_request_calibrated(
         || f.total_chars > 24_000
         || f.error_severity >= 1.0
         || f.deep_cue_score >= 0.5
-        || f.belnap_both_count > 0;
+        || f.belnap_both_count > 0
+        || is_high_risk_fast_tier_task(req_json);
 
     if must_escalate {
         return RouterDecision {
@@ -1591,6 +1630,33 @@ mod tests {
         });
         let f = extract_request_features(&req);
         assert!(!is_spec_guided_first_draft(&req, &f));
+    }
+
+    #[test]
+    fn route_request_escalates_rust_and_complex_cli_tasks_to_standard() {
+        let cli_req = json!({
+            "messages": [
+                { "role": "user", "content": "Complete `inventory_cli.py`: `main(argv, out=None)` follows `CONVENTIONS.md`. Write the tests yourself." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "s0", "type": "function", "function": { "name": "list_files", "arguments": "{}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "s0", "content": "CONVENTIONS.md\ninventory_cli.py" }
+            ]
+        });
+        let dec_cli = route_request(&cli_req);
+        assert!(!dec_cli.use_fast && dec_cli.regime == RoutingRegime::DirectStandard, "{dec_cli:?}");
+
+        let rs_req = json!({
+            "messages": [
+                { "role": "user", "content": "Implement `parse` in `src/lib.rs`." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "r1", "content": "pub fn parse() { todo!() }" }
+            ]
+        });
+        let dec_rs = route_request(&rs_req);
+        assert!(!dec_rs.use_fast && dec_rs.regime == RoutingRegime::DirectStandard, "{dec_rs:?}");
     }
 
     #[test]

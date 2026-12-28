@@ -1150,6 +1150,55 @@ fn is_allowlisted_check_invocation(cmd: &str) -> bool {
     .any(|kw| cl.contains(kw))
 }
 
+fn is_read_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "read_file" | "read" | "view_file" | "get_file"
+    )
+}
+
+fn extract_edit_blob_from_args(v: &Value) -> Option<String> {
+    ["new_string", "new_str", "new_text", "replacement", "content"]
+        .into_iter()
+        .find_map(|k| v.get(k).and_then(Value::as_str))
+        .map(str::to_string)
+}
+
+fn extract_prompt_required_callables(prompt: &str) -> Vec<String> {
+    const IGNORE: &[&str] = &[
+        "int", "str", "dict", "list", "set", "tuple", "len", "print", "range", "open", "json",
+        "sum", "min", "max", "abs", "sorted", "type", "repr", "bool", "float", "bytes", "none",
+    ];
+    let mut out = Vec::new();
+    let mut rest = prompt;
+    while let Some(open) = rest.find('`') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('`') else {
+            break;
+        };
+        let span = after[..close].trim();
+        rest = &after[close + 1..];
+        let Some((before_paren, _)) = span.split_once('(') else {
+            continue;
+        };
+        let raw_ident = before_paren
+            .trim()
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if raw_ident.len() >= 3
+            && raw_ident.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            && raw_ident.as_bytes()[0].is_ascii_lowercase()
+            && !IGNORE.contains(&raw_ident)
+            && !out.contains(&raw_ident.to_string())
+        {
+            out.push(raw_ident.to_string());
+        }
+    }
+    out
+}
+
 fn is_edit_or_write_name(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
@@ -1226,10 +1275,12 @@ pub fn try_zero_token_post_green_reply(
         return None;
     }
 
-    let mut call_meta: BTreeMap<String, (String, Option<String>, Option<String>)> =
-        BTreeMap::new();
+    type CallMeta = (String, Option<String>, Option<String>, Option<String>);
+    let mut call_meta: BTreeMap<String, CallMeta> = BTreeMap::new();
     let mut edit_succeeded = false;
     let mut edited_paths: BTreeSet<String> = BTreeSet::new();
+    let mut edited_texts: BTreeMap<String, String> = BTreeMap::new();
+    let mut read_texts: BTreeMap<String, String> = BTreeMap::new();
     let mut saw_prior_test_failure = false;
     let extract_path_from_args = |v: &Value| {
         ["path", "file_path", "filename"]
@@ -1250,7 +1301,8 @@ pub fn try_zero_token_post_green_reply(
                         .and_then(|s| serde_json::from_str::<Value>(s).ok());
                     let cmd = parsed.as_ref().and_then(extract_cmd_from_args);
                     let path = parsed.as_ref().and_then(extract_path_from_args);
-                    call_meta.insert(id.to_string(), (name.to_string(), cmd, path));
+                    let blob = parsed.as_ref().and_then(extract_edit_blob_from_args);
+                    call_meta.insert(id.to_string(), (name.to_string(), cmd, path, blob));
                 }
             }
         }
@@ -1262,7 +1314,8 @@ pub fn try_zero_token_post_green_reply(
                 {
                     let cmd = b.get("input").and_then(extract_cmd_from_args);
                     let path = b.get("input").and_then(extract_path_from_args);
-                    call_meta.insert(id.to_string(), (name.to_string(), cmd, path));
+                    let blob = b.get("input").and_then(extract_edit_blob_from_args);
+                    call_meta.insert(id.to_string(), (name.to_string(), cmd, path, blob));
                 }
             }
         }
@@ -1279,7 +1332,8 @@ pub fn try_zero_token_post_green_reply(
                 .and_then(|s| serde_json::from_str::<Value>(s).ok());
             let cmd = parsed.as_ref().and_then(extract_cmd_from_args);
             let path = parsed.as_ref().and_then(extract_path_from_args);
-            call_meta.insert(id.to_string(), (name.to_string(), cmd, path));
+            let blob = parsed.as_ref().and_then(extract_edit_blob_from_args);
+            call_meta.insert(id.to_string(), (name.to_string(), cmd, path, blob));
         }
 
         // Track successful edit/write results and prior failing exec runs.
@@ -1319,7 +1373,7 @@ pub fn try_zero_token_post_green_reply(
             let (Some(cid), Some(txt)) = (cid_opt, txt_opt) else {
                 continue;
             };
-            let Some((name, _, path_opt)) = call_meta.get(cid) else {
+            let Some((name, _, path_opt, blob_opt)) = call_meta.get(cid) else {
                 continue;
             };
             if is_edit_or_write_name(name) {
@@ -1328,7 +1382,15 @@ pub fn try_zero_token_post_green_reply(
                     edit_succeeded = true;
                     if let Some(p) = path_opt {
                         edited_paths.insert(p.clone());
+                        if let Some(b) = blob_opt {
+                            edited_texts.entry(p.clone()).or_default().push_str(b);
+                            edited_texts.entry(p.clone()).or_default().push('\n');
+                        }
                     }
+                }
+            } else if is_read_name(name) {
+                if let Some(p) = path_opt {
+                    read_texts.entry(p.clone()).or_default().push_str(txt);
                 }
             } else if is_exec_name(name)
                 && item_idx < last_idx
@@ -1398,7 +1460,52 @@ pub fn try_zero_token_post_green_reply(
         }
     }
 
-    let (last_name, last_cmd, _) = call_meta.get(last_cid)?;
+    // 3-part scoped-necessity soundness guards for non-local-oracle batches:
+    if !is_local_verified_batch {
+        let pl = first_u.to_ascii_lowercase();
+        // Guard A: every callable signature named in backticks in the prompt must be defined.
+        if !edited_texts.is_empty() {
+            for sym in extract_prompt_required_callables(&first_u) {
+                let pat1 = format!("def {sym}(");
+                let pat2 = format!("def {sym} (");
+                let pat3 = format!("fn {sym}(");
+                let in_edit = edited_texts
+                    .values()
+                    .any(|b| b.contains(&pat1) || b.contains(&pat2) || b.contains(&pat3));
+                let already_impl = read_texts.values().any(|orig| {
+                    orig.contains(&pat1)
+                        && !orig.contains("NotImplementedError")
+                        && !orig.contains("todo!()")
+                });
+                if !in_edit && !already_impl {
+                    return None;
+                }
+            }
+        }
+        // Guard B: uncovered starter test suite (hidden tests / user asked to write tests).
+        if pl.contains("write the tests yourself")
+            || pl.contains("will be run")
+            || (pl.contains("more cases will be checked") && !saw_prior_test_failure)
+        {
+            let added_test = edited_paths.iter().any(|p| is_test_code_file(p));
+            if !added_test {
+                return None;
+            }
+        }
+        // Guard C: docstring `Raise ValueError` contract preservation on Python files.
+        for (path, new_blob) in &edited_texts {
+            if path.ends_with(".py")
+                && let Some(orig_src) = read_texts.get(path)
+            {
+                let orig_count = orig_src.to_ascii_lowercase().matches("raise valueerror").count();
+                if orig_count >= 2 && new_blob.matches("ValueError").count() < orig_count {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let (last_name, last_cmd, _, _) = call_meta.get(last_cid)?;
     if !is_exec_name(last_name) {
         return None;
     }
@@ -1804,6 +1911,82 @@ mod tests {
         });
         assert_eq!(
             try_zero_token_post_green_reply(&req, UsageDialect::OpenAi).as_deref(),
+            Some("All checks pass.")
+        );
+    }
+
+    #[test]
+    fn post_green_abstains_when_prompt_requested_callable_not_yet_defined() {
+        let req = json!({
+            "messages": [
+                { "role": "user", "content": "Add `low_stock(threshold)` and `save(path)` to `inventory.py`." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "e1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"inventory.py\",\"old_string\":\"a\",\"new_string\":\"def low_stock(self, threshold):\\n    return []\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "e1", "content": "ok" },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "b1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"python3 -m unittest -q\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "b1", "content": "[exit 0]\nRan 4 tests in 0.01s\nOK" }
+            ]
+        });
+        assert!(try_zero_token_post_green_reply(&req, UsageDialect::OpenAi).is_none());
+
+        let mut complete = req;
+        complete["messages"][1]["tool_calls"][0]["function"]["arguments"] = json!(
+            "{\"path\":\"inventory.py\",\"old_string\":\"a\",\"new_string\":\"def low_stock(self, threshold):\\n    return []\\ndef save(self, path):\\n    pass\"}"
+        );
+        assert_eq!(
+            try_zero_token_post_green_reply(&complete, UsageDialect::OpenAi).as_deref(),
+            Some("All checks pass.")
+        );
+    }
+
+    #[test]
+    fn post_green_abstains_when_prompt_says_write_tests_yourself_and_no_test_added() {
+        let req = json!({
+            "messages": [
+                { "role": "user", "content": "Complete `inventory_cli.py`: `main(argv, out=None)`. A test file `test_cli.py` will be run; write the tests yourself." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "e1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"inventory_cli.py\",\"old_string\":\"raise NotImplementedError\",\"new_string\":\"def main(argv, out=None): return 0\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "e1", "content": "ok" },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "b1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"python3 -m unittest -q\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "b1", "content": "[exit 0]\nRan 8 tests in 0.01s\nOK" }
+            ]
+        });
+        assert!(try_zero_token_post_green_reply(&req, UsageDialect::OpenAi).is_none());
+    }
+
+    #[test]
+    fn post_green_abstains_when_docstring_valueerror_contracts_missing_in_edit() {
+        let req_missing = json!({
+            "messages": [
+                { "role": "user", "content": "Implement `roman.py`." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"roman.py\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "r1", "content": "def to_roman(n):\n    \"\"\"Raise ValueError outside range.\"\"\"\n    raise NotImplementedError\ndef from_roman(s):\n    \"\"\"Raise ValueError if invalid.\"\"\"\n    raise NotImplementedError\n" },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "e1", "type": "function", "function": { "name": "write_file", "arguments": "{\"path\":\"roman.py\",\"content\":\"def to_roman(n):\\n    if n < 1: raise ValueError()\\n    return 'I'\\ndef from_roman(s):\\n    return 1\\n\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "e1", "content": "ok" },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "b1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"python3 -m unittest -q\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "b1", "content": "[exit 0]\nRan 2 tests in 0.01s\nOK" }
+            ]
+        });
+        assert!(try_zero_token_post_green_reply(&req_missing, UsageDialect::OpenAi).is_none());
+
+        let mut req_ok = req_missing;
+        req_ok["messages"][3]["tool_calls"][0]["function"]["arguments"] = json!(
+            "{\"path\":\"roman.py\",\"content\":\"def to_roman(n):\\n    if n < 1: raise ValueError()\\n    return 'I'\\ndef from_roman(s):\\n    if not s: raise ValueError()\\n    return 1\\n\"}"
+        );
+        assert_eq!(
+            try_zero_token_post_green_reply(&req_ok, UsageDialect::OpenAi).as_deref(),
             Some("All checks pass.")
         );
     }
