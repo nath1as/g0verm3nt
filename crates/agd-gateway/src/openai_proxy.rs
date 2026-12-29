@@ -3369,6 +3369,7 @@ pub async fn handle_chat_completion(
         && !use_hosted_fast
         && (prompt_chars_total / 4) >= 2_048
         && crate::api_limits_v11::has_real_assistant_turn(&req_json, UsageDialect::OpenAi)
+        && crate::jepa_router::warm_standard_beats_cold_fast(&cfg.default_model, &selected_model)
         && let Some(perf) = meta.endpoint_perf.as_deref()
         && perf.has_warm_standard_prefix(
             &meta.tenant_id,
@@ -3674,7 +3675,7 @@ pub async fn handle_chat_completion(
         if should_speculate_sse {
             let (st_out, ct_out, rx_out, model_out, route_out, escalated) =
                 crate::proxy_accel::maybe_cascade_or_transform_openai_sse(
-                    endpoint_url,
+                    escalate_url,
                     cfg,
                     meta.tenant_id,
                     meta.usage_ledger,

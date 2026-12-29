@@ -147,12 +147,43 @@ fn is_turn0(req_json: &Value, dialect: UsageDialect) -> bool {
     has_user
 }
 
-pub(crate) fn extract_allowlisted_test_cmd(prompt: &str) -> Option<&'static str> {
+pub(crate) fn extract_allowlisted_test_cmd(prompt: &str) -> Option<String> {
+    const SAFE_PREFIXES: &[&str] = &[
+        "pytest ",
+        "python3 -m pytest ",
+        "python3 -m unittest ",
+        "python3 -w error::deprecationwarning -m unittest",
+        "python3 run_tests.py",
+        "python3 run_checks.py",
+        "cargo test",
+    ];
+    let mut rest = prompt;
+    while let Some(open) = rest.find('`') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('`') else {
+            break;
+        };
+        let span = after[..close].trim();
+        rest = &after[close + 1..];
+        if !span.is_empty()
+            && span.len() <= 160
+            && !span.contains('\n')
+            && !span.contains('\r')
+            && !span.contains("&&")
+            && !span.contains("||")
+            && !has_unquoted_shell_meta(span)
+        {
+            let lower = span.to_ascii_lowercase();
+            if SAFE_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+                return Some(span.to_string());
+            }
+        }
+    }
     let pl = prompt.to_ascii_lowercase();
     ALLOWLISTED_TEST_CMDS
         .iter()
         .find(|&&cmd| pl.contains(cmd))
-        .copied()
+        .map(|&cmd| cmd.to_string())
 }
 
 fn is_runner_file(path: &str) -> bool {
@@ -377,7 +408,7 @@ pub fn try_zero_token_turn0_scout(
     {
         let key = find_exec_arg_key(req_json, &exec_tool);
         let mut args = serde_json::Map::new();
-        args.insert(key, Value::String(cmd.to_string()));
+        args.insert(key, Value::String(cmd));
         calls.push(SynthesizedToolCall {
             tool_name: exec_tool,
             call_id: format!("call_scout_{idx}"),
@@ -2286,5 +2317,41 @@ mod tests {
             "{\"command\":\"python3 -m unittest -q && echo ok\"}"
         );
         assert!(try_zero_token_post_green_reply(&with_echo, UsageDialect::OpenAi).is_none());
+    }
+
+    #[test]
+    fn extract_allowlisted_test_cmd_preserves_targeted_backticked_args_and_rejects_meta() {
+        assert_eq!(
+            extract_allowlisted_test_cmd(
+                "Fix the option bug and verify with `pytest -p no:asyncio tests/test_arguments.py`."
+            )
+            .as_deref(),
+            Some("pytest -p no:asyncio tests/test_arguments.py")
+        );
+        assert_eq!(
+            extract_allowlisted_test_cmd(
+                "Run `pytest -p no:asyncio tests/test_api.py -k 'not valid_tests'`."
+            )
+            .as_deref(),
+            Some("pytest -p no:asyncio tests/test_api.py -k 'not valid_tests'")
+        );
+        // Shell metacharacters must be rejected from the backticked span (falling back to bare cmd or None).
+        assert_eq!(
+            extract_allowlisted_test_cmd("Run `pytest tests/a.py; rm -rf /`.").as_deref(),
+            Some("pytest")
+        );
+        assert_eq!(
+            extract_allowlisted_test_cmd("Run `pytest tests/a.py | cat`.").as_deref(),
+            Some("pytest")
+        );
+        assert_eq!(
+            extract_allowlisted_test_cmd("Run `cargo test && echo hi`.").as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            extract_allowlisted_test_cmd("Run `python3 -m pytest $(whoami)`.").as_deref(),
+            Some("pytest")
+        );
+        assert!(extract_allowlisted_test_cmd("Run `echo hello`.").is_none());
     }
 }

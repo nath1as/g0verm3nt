@@ -810,7 +810,7 @@ fn infer_check_command_from_history(req_json: &Value, dialect: UsageDialect) -> 
     if let Some(first_u) = crate::api_limits_v9::first_user_text(req_json, dialect)
         && let Some(cmd) = crate::api_limits_v12::extract_allowlisted_test_cmd(&first_u)
     {
-        return Some(cmd.to_string());
+        return Some(cmd);
     }
     let items = match dialect {
         UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array)?,

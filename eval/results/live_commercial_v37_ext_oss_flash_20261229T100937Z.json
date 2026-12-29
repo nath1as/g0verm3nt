@@ -1,0 +1,287 @@
+{
+  "timestamp_utc": "2026-12-29T10:24:43.802200+00:00",
+  "model": "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  "tasks": [
+    "click-74f01919",
+    "click-b15f2827",
+    "toml-16a64414"
+  ],
+  "with_mcp_tools": true,
+  "use_shim": true,
+  "stream": true,
+  "arms": {
+    "direct": {
+      "passed": 1,
+      "total": 3,
+      "pass_at_1_pct": 33.3,
+      "prompt_tokens": 390579,
+      "cached_prompt_tokens": 352896,
+      "uncached_prompt_tokens": 37683,
+      "cache_hit_pct": 90.4,
+      "completion_tokens": 6026,
+      "total_tokens": 396605,
+      "billed_usd": 0.040427,
+      "wall_ms": 108753.5,
+      "zero_token_hits": 0,
+      "zk_cache_hits": 0,
+      "http_errors": 0,
+      "tasks": [
+        {
+          "task": "click-74f01919",
+          "passed": false,
+          "turns": 10,
+          "prompt_tokens": 128203,
+          "cached_prompt_tokens": 111872,
+          "uncached_prompt_tokens": 16331,
+          "cache_hit_pct": 87.3,
+          "completion_tokens": 2973,
+          "total_tokens": 131176,
+          "billed_usd": 0.016722,
+          "wall_ms": 35318.9,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214": 10
+          },
+          "detail": "._base_utils import _split_opt\nE   ModuleNotFoundError: No module named 'click._base_utils'\n=========================== short test summary info ============================\nERROR tests/test_arguments.py\n!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!\n1 error in 0.08s"
+        },
+        {
+          "task": "click-b15f2827",
+          "passed": false,
+          "turns": 16,
+          "prompt_tokens": 234619,
+          "cached_prompt_tokens": 217472,
+          "uncached_prompt_tokens": 17147,
+          "cache_hit_pct": 92.7,
+          "completion_tokens": 2420,
+          "total_tokens": 237039,
+          "billed_usd": 0.019716,
+          "wall_ms": 55828.9,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214": 16
+          },
+          "detail": "ck._base_utils import _split_opt\nE   ModuleNotFoundError: No module named 'click._base_utils'\n=========================== short test summary info ============================\nERROR tests/test_options.py\n!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!\n1 error in 0.08s"
+        },
+        {
+          "task": "toml-16a64414",
+          "passed": true,
+          "turns": 6,
+          "prompt_tokens": 27757,
+          "cached_prompt_tokens": 23552,
+          "uncached_prompt_tokens": 4205,
+          "cache_hit_pct": 84.9,
+          "completion_tokens": 633,
+          "total_tokens": 28390,
+          "billed_usd": 0.003989,
+          "wall_ms": 17605.7,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214": 6
+          },
+          "detail": ".....................                                                    [100%]\n21 passed, 2 deselected in 0.03s"
+        }
+      ]
+    },
+    "gateway_same": {
+      "passed": 1,
+      "total": 3,
+      "pass_at_1_pct": 33.3,
+      "prompt_tokens": 291201,
+      "cached_prompt_tokens": 268288,
+      "uncached_prompt_tokens": 22913,
+      "cache_hit_pct": 92.1,
+      "completion_tokens": 4265,
+      "total_tokens": 295466,
+      "billed_usd": 0.026914,
+      "wall_ms": 83487.0,
+      "zero_token_hits": 7,
+      "zk_cache_hits": 0,
+      "http_errors": 0,
+      "tasks": [
+        {
+          "task": "click-74f01919",
+          "passed": false,
+          "turns": 20,
+          "prompt_tokens": 199565,
+          "cached_prompt_tokens": 185216,
+          "uncached_prompt_tokens": 14349,
+          "cache_hit_pct": 92.8,
+          "completion_tokens": 1987,
+          "total_tokens": 201552,
+          "billed_usd": 0.01655,
+          "wall_ms": 46472.5,
+          "zero_token_hits": 2,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 20
+          },
+          "detail": "._base_utils import _split_opt\nE   ModuleNotFoundError: No module named 'click._base_utils'\n=========================== short test summary info ============================\nERROR tests/test_arguments.py\n!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!\n1 error in 0.09s"
+        },
+        {
+          "task": "click-b15f2827",
+          "passed": false,
+          "turns": 20,
+          "prompt_tokens": 81866,
+          "cached_prompt_tokens": 75520,
+          "uncached_prompt_tokens": 6346,
+          "cache_hit_pct": 92.2,
+          "completion_tokens": 1819,
+          "total_tokens": 83685,
+          "billed_usd": 0.008256,
+          "wall_ms": 31329.1,
+          "zero_token_hits": 2,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 20
+          },
+          "detail": "ck._base_utils import _split_opt\nE   ModuleNotFoundError: No module named 'click._base_utils'\n=========================== short test summary info ============================\nERROR tests/test_options.py\n!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!\n1 error in 0.09s"
+        },
+        {
+          "task": "toml-16a64414",
+          "passed": true,
+          "turns": 7,
+          "prompt_tokens": 9770,
+          "cached_prompt_tokens": 7552,
+          "uncached_prompt_tokens": 2218,
+          "cache_hit_pct": 77.3,
+          "completion_tokens": 459,
+          "total_tokens": 10229,
+          "billed_usd": 0.002108,
+          "wall_ms": 5685.4,
+          "zero_token_hits": 3,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 7
+          },
+          "detail": ".....................                                                    [100%]\n21 passed, 2 deselected in 0.03s"
+        }
+      ]
+    },
+    "gateway_cascade": {
+      "passed": 1,
+      "total": 3,
+      "pass_at_1_pct": 33.3,
+      "prompt_tokens": 257158,
+      "cached_prompt_tokens": 236032,
+      "uncached_prompt_tokens": 21126,
+      "cache_hit_pct": 91.8,
+      "completion_tokens": 5255,
+      "total_tokens": 262413,
+      "billed_usd": 0.026063,
+      "wall_ms": 79890.4,
+      "zero_token_hits": 7,
+      "zk_cache_hits": 0,
+      "http_errors": 0,
+      "tasks": [
+        {
+          "task": "click-74f01919",
+          "passed": false,
+          "turns": 20,
+          "prompt_tokens": 171005,
+          "cached_prompt_tokens": 157568,
+          "uncached_prompt_tokens": 13437,
+          "cache_hit_pct": 92.1,
+          "completion_tokens": 2977,
+          "total_tokens": 173982,
+          "billed_usd": 0.016362,
+          "wall_ms": 44196.9,
+          "zero_token_hits": 2,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "auto": 2,
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 18
+          },
+          "detail": "._base_utils import _split_opt\nE   ModuleNotFoundError: No module named 'click._base_utils'\n=========================== short test summary info ============================\nERROR tests/test_arguments.py\n!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!\n1 error in 0.10s"
+        },
+        {
+          "task": "click-b15f2827",
+          "passed": false,
+          "turns": 20,
+          "prompt_tokens": 78901,
+          "cached_prompt_tokens": 72960,
+          "uncached_prompt_tokens": 5941,
+          "cache_hit_pct": 92.5,
+          "completion_tokens": 1984,
+          "total_tokens": 80885,
+          "billed_usd": 0.008134,
+          "wall_ms": 30481.1,
+          "zero_token_hits": 2,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "auto": 2,
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 18
+          },
+          "detail": "ck._base_utils import _split_opt\nE   ModuleNotFoundError: No module named 'click._base_utils'\n=========================== short test summary info ============================\nERROR tests/test_options.py\n!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!\n1 error in 0.07s"
+        },
+        {
+          "task": "toml-16a64414",
+          "passed": true,
+          "turns": 6,
+          "prompt_tokens": 7252,
+          "cached_prompt_tokens": 5504,
+          "uncached_prompt_tokens": 1748,
+          "cache_hit_pct": 75.9,
+          "completion_tokens": 294,
+          "total_tokens": 7546,
+          "billed_usd": 0.001567,
+          "wall_ms": 5212.4,
+          "zero_token_hits": 3,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "auto": 3,
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 3
+          },
+          "detail": ".....................                                                    [100%]\n21 passed, 2 deselected in 0.04s"
+        }
+      ]
+    }
+  },
+  "anthropic_probe": {
+    "status": 200,
+    "wall_ms": 1747.3,
+    "usage": {
+      "input_tokens": 38,
+      "output_tokens": 10,
+      "cache_creation_input_tokens": 38,
+      "cache_read_input_tokens": 0
+    },
+    "route": "standard",
+    "error": null
+  },
+  "deltas": {
+    "gateway_same": {
+      "pass_delta": 0,
+      "prompt_tokens_pct": -25.4,
+      "uncached_prompt_tokens_pct": -39.2,
+      "completion_tokens_pct": -29.2,
+      "total_tokens_pct": -25.5,
+      "billed_usd_pct": -33.4,
+      "wall_ms_pct": -23.2,
+      "cache_hit_pct_direct": 90.4,
+      "cache_hit_pct_arm": 92.1
+    },
+    "gateway_cascade": {
+      "pass_delta": 0,
+      "prompt_tokens_pct": -34.2,
+      "uncached_prompt_tokens_pct": -43.9,
+      "completion_tokens_pct": -12.8,
+      "total_tokens_pct": -33.8,
+      "billed_usd_pct": -35.5,
+      "wall_ms_pct": -26.5,
+      "cache_hit_pct_direct": 90.4,
+      "cache_hit_pct_arm": 91.8
+    }
+  }
+}

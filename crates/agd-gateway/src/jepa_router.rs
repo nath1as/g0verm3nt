@@ -274,6 +274,95 @@ fn infer_hint(text: &str) -> Option<&'static str> {
     }
 }
 
+fn collect_tool_call_meta(
+    items: &[Value],
+) -> std::collections::HashMap<String, (String, Option<String>)> {
+    let extract_path = |v: &Value| -> Option<String> {
+        ["path", "file_path", "filename"]
+            .into_iter()
+            .find_map(|k| v.get(k).and_then(Value::as_str))
+            .map(str::to_string)
+    };
+    let mut map = std::collections::HashMap::new();
+    for m in items {
+        if let Some(tcs) = m.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                if let Some(id) = tc.get("id").and_then(Value::as_str)
+                    && let Some(name) = tc.pointer("/function/name").and_then(Value::as_str)
+                {
+                    let path = tc
+                        .pointer("/function/arguments")
+                        .and_then(Value::as_str)
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .and_then(|v| extract_path(&v));
+                    map.insert(id.to_string(), (name.to_ascii_lowercase(), path));
+                }
+            }
+        }
+        if let Some(blocks) = m.get("content").and_then(Value::as_array) {
+            for b in blocks {
+                if b.get("type").and_then(Value::as_str) == Some("tool_use")
+                    && let Some(id) = b.get("id").and_then(Value::as_str)
+                    && let Some(name) = b.get("name").and_then(Value::as_str)
+                {
+                    let path = b.get("input").and_then(extract_path);
+                    map.insert(id.to_string(), (name.to_ascii_lowercase(), path));
+                }
+            }
+        }
+        if m.get("type").and_then(Value::as_str) == Some("function_call")
+            && let Some(id) = m
+                .get("call_id")
+                .or_else(|| m.get("id"))
+                .and_then(Value::as_str)
+            && let Some(name) = m.get("name").and_then(Value::as_str)
+        {
+            let path = m
+                .get("arguments")
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|v| extract_path(&v));
+            map.insert(id.to_string(), (name.to_ascii_lowercase(), path));
+        }
+    }
+    map
+}
+
+fn is_readonly_file_or_list_tool(name: &str, path: Option<&str>) -> bool {
+    match name {
+        "list_files" | "ls" | "list_dir" => true,
+        "read_file" | "read" | "view_file" | "get_file" | "open_file" => {
+            path.is_none_or(|p| !p.to_ascii_lowercase().ends_with(".log"))
+        }
+        _ => false,
+    }
+}
+
+fn is_synthetic_bootstrap_assistant_msg(msg: &Value) -> bool {
+    if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+        return false;
+    }
+    let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) else {
+        return false;
+    };
+    !tcs.is_empty()
+        && tcs.iter().all(|tc| {
+            tc.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.starts_with("call_scout_") || id.starts_with("call_boot_"))
+        })
+}
+
+fn is_stub_only_not_implemented(txt: &str) -> bool {
+    txt.contains("NotImplementedError")
+        && !txt.contains("AssertionError")
+        && !txt.contains("SyntaxError")
+        && !txt.contains("TypeError")
+        && !txt.contains("NameError")
+        && !txt.contains("error[")
+        && !txt.contains("panicked at")
+}
+
 /// Extract structural difficulty signals from an OpenAI Chat, OpenAI Responses, or Anthropic
 /// Messages JSON request.
 pub fn extract_request_features(req_json: &Value) -> RequestFeatures {
@@ -294,6 +383,8 @@ pub fn extract_request_features(req_json: &Value) -> RequestFeatures {
         };
     };
 
+    let tool_meta = collect_tool_call_meta(items);
+
     let mut turn_count = 0usize;
     let mut prev_was_tool = false;
     for m in items {
@@ -313,7 +404,8 @@ pub fn extract_request_features(req_json: &Value) -> RequestFeatures {
         .sum();
 
     let mut latest_user = String::new();
-    let mut latest_tool = String::new();
+    let mut latest_any_tool = String::new();
+    let mut latest_exec_tool = String::new();
     let mut tool_error_sigs: Vec<Option<String>> = Vec::new();
     let mut snippets: Vec<(&'static str, String)> = Vec::new();
     let mut code_snippet_count = 0usize;
@@ -325,6 +417,14 @@ pub fn extract_request_features(req_json: &Value) -> RequestFeatures {
         "NameError",
         "AssertionError",
         "assert",
+    ];
+    const USER_TEST_FAIL_MARKERS: &[&str] = &[
+        "AssertionError",
+        "FAILED",
+        "Traceback",
+        "TypeError",
+        "NameError",
+        "assertion failed",
     ];
     const COMPILE_PANIC_MARKERS: &[&str] = &["error[", "error TS", "SyntaxError", "panic"];
     const RUST_TEST_ASSERT_CUES: &[&str] = &[
@@ -372,24 +472,84 @@ pub fn extract_request_features(req_json: &Value) -> RequestFeatures {
                     snippets.push((h, txt.clone()));
                 }
             }
-            tool_error_sigs.push(error_signature(&txt));
-            latest_tool = txt;
+            let call_id = m
+                .get("tool_call_id")
+                .or_else(|| m.get("call_id"))
+                .and_then(Value::as_str);
+            let is_readonly = call_id
+                .and_then(|id| tool_meta.get(id))
+                .is_some_and(|(name, path)| is_readonly_file_or_list_tool(name, path.as_deref()));
+            if !is_readonly {
+                if !is_stub_only_not_implemented(&txt) {
+                    tool_error_sigs.push(error_signature(&txt));
+                }
+                latest_exec_tool = txt.clone();
+            }
+            latest_any_tool = txt;
         } else if role == "user" {
             let mut txt = String::new();
-            if let Some(c) = m.get("content") {
-                collect_text(c, &mut txt, 4_096);
-            }
-            if let Some(h) = infer_hint(&txt) {
-                code_snippet_count += 1;
-                if snippets.len() < 4 {
-                    snippets.push((h, txt.clone()));
+            if let Some(blocks) = m.get("content").and_then(Value::as_array) {
+                let mut saw_tool_result = false;
+                for b in blocks {
+                    if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                        saw_tool_result = true;
+                        let mut tr_txt = String::new();
+                        if let Some(c) = b.get("content") {
+                            collect_text(c, &mut tr_txt, 8_192);
+                        }
+                        if let Some(h) = infer_hint(&tr_txt) {
+                            code_snippet_count += 1;
+                            if snippets.len() < 4 {
+                                snippets.push((h, tr_txt.clone()));
+                            }
+                        }
+                        let tid = b.get("tool_use_id").and_then(Value::as_str);
+                        let is_readonly = tid
+                            .and_then(|id| tool_meta.get(id))
+                            .is_some_and(|(name, path)| {
+                                is_readonly_file_or_list_tool(name, path.as_deref())
+                            });
+                        if !is_readonly {
+                            if !is_stub_only_not_implemented(&tr_txt) {
+                                tool_error_sigs.push(error_signature(&tr_txt));
+                            }
+                            latest_exec_tool = tr_txt.clone();
+                        }
+                        latest_any_tool = tr_txt;
+                    } else {
+                        collect_text(b, &mut txt, 4_096);
+                    }
                 }
+                if !saw_tool_result && let Some(h) = infer_hint(&txt) {
+                    code_snippet_count += 1;
+                    if snippets.len() < 4 {
+                        snippets.push((h, txt.clone()));
+                    }
+                }
+                if !txt.is_empty() {
+                    latest_user = txt;
+                }
+            } else {
+                if let Some(c) = m.get("content") {
+                    collect_text(c, &mut txt, 4_096);
+                }
+                if let Some(h) = infer_hint(&txt) {
+                    code_snippet_count += 1;
+                    if snippets.len() < 4 {
+                        snippets.push((h, txt.clone()));
+                    }
+                }
+                latest_user = txt;
             }
-            latest_user = txt;
         }
     }
 
-    let latest_sig = error_signature(&latest_tool);
+    let latest_exec_is_stub = is_stub_only_not_implemented(&latest_exec_tool);
+    let latest_sig = if latest_exec_is_stub {
+        None
+    } else {
+        error_signature(&latest_exec_tool)
+    };
     let prior_same_error_turns = if let Some(ref sig) = latest_sig {
         tool_error_sigs
             .iter()
@@ -417,25 +577,34 @@ pub fn extract_request_features(req_json: &Value) -> RequestFeatures {
         }
     }
 
+    let exec_for_errors = if latest_exec_is_stub {
+        ""
+    } else {
+        latest_exec_tool.as_str()
+    };
     let has_hard_compile_err = ["error[", "error TS", "SyntaxError"]
         .iter()
-        .any(|pat| latest_user.contains(pat) || latest_tool.contains(pat));
-    let has_panic = latest_user.contains("panic") || latest_tool.contains("panic");
+        .any(|pat| latest_user.contains(pat) || exec_for_errors.contains(pat));
+    let has_panic = latest_user.contains("panic") || exec_for_errors.contains("panic");
     let is_rust_test_assert_panic = has_panic
         && !has_hard_compile_err
         && RUST_TEST_ASSERT_CUES
             .iter()
-            .any(|cue| latest_tool.contains(cue));
+            .any(|cue| exec_for_errors.contains(cue));
     let has_compile_panic = has_hard_compile_err
         || (has_panic && !is_rust_test_assert_panic)
         || COMPILE_PANIC_MARKERS
             .iter()
             .any(|pat| *pat != "panic" && latest_user.contains(pat));
     let has_runtime_test_fail = is_rust_test_assert_panic
+        || USER_TEST_FAIL_MARKERS
+            .iter()
+            .any(|pat| latest_user.contains(pat))
         || RUNTIME_TEST_MARKERS
             .iter()
-            .any(|pat| latest_user.contains(pat) || latest_tool.contains(pat))
-        || (latest_tool.contains("SUMMARY") && latest_tool.to_ascii_lowercase().contains("failed"));
+            .any(|pat| exec_for_errors.contains(pat))
+        || (exec_for_errors.contains("SUMMARY")
+            && exec_for_errors.to_ascii_lowercase().contains("failed"));
     let error_severity = if has_compile_panic {
         1.0
     } else if has_runtime_test_fail {
@@ -444,7 +613,7 @@ pub fn extract_request_features(req_json: &Value) -> RequestFeatures {
         } else {
             1.0
         }
-    } else if latest_tool.contains("warning:") {
+    } else if exec_for_errors.contains("warning:") {
         0.35
     } else {
         0.0
@@ -506,8 +675,8 @@ pub fn extract_request_features(req_json: &Value) -> RequestFeatures {
     };
 
     let repeat_loop =
-        latest_tool.contains("[Loop detected:") || latest_tool.contains("<conflict_oscillation>");
-    let latest_tool_l = latest_tool.to_ascii_lowercase();
+        latest_any_tool.contains("[Loop detected:") || latest_any_tool.contains("<conflict_oscillation>");
+    let latest_tool_l = latest_any_tool.to_ascii_lowercase();
     let has_log_or_traceback = user_lower.contains(".log")
         || latest_tool_l.contains("telemetry/debug log lines elided")
         || latest_tool_l.contains("traceback (most recent call last)");
@@ -916,9 +1085,11 @@ pub fn extract_trajectory_steps(req_json: &Value) -> Vec<TrajectoryStep> {
     let Some(msgs) = req_json.get("messages").and_then(Value::as_array) else {
         return Vec::new();
     };
+    let tool_meta = collect_tool_call_meta(msgs);
     let mut steps: Vec<TrajectoryStep> = Vec::new();
     let mut cur_action = RepairAction::ZeroTokenCompile;
     let mut has_action = false;
+    let mut in_synthetic_turn = false;
     let mut cur_fail = 0.0f32;
     let mut cur_comp = 0.0f32;
     let mut cur_sig: Option<String> = None;
@@ -963,6 +1134,11 @@ pub fn extract_trajectory_steps(req_json: &Value) -> Vec<TrajectoryStep> {
     for m in msgs {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("");
         if role == "assistant" {
+            if is_synthetic_bootstrap_assistant_msg(m) {
+                in_synthetic_turn = true;
+                continue;
+            }
+            in_synthetic_turn = false;
             if has_action {
                 flush(
                     &mut steps,
@@ -996,8 +1172,19 @@ pub fn extract_trajectory_steps(req_json: &Value) -> Vec<TrajectoryStep> {
                     }
                 }
             }
-        } else if role == "tool" && has_action {
+        } else if role == "tool" && has_action && !in_synthetic_turn {
+            let is_readonly = m
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .and_then(|id| tool_meta.get(id))
+                .is_some_and(|(name, path)| is_readonly_file_or_list_tool(name, path.as_deref()));
+            if is_readonly {
+                continue;
+            }
             let txt = m.get("content").and_then(Value::as_str).unwrap_or("");
+            if is_stub_only_not_implemented(txt) {
+                continue;
+            }
             for line in txt.lines() {
                 let t = line.trim();
                 if t.contains("error[E") || t.contains("SyntaxError") || t.contains("error TS") {
@@ -1237,6 +1424,21 @@ pub fn estimate_model_price_usd_per_mtok(model: &str) -> Option<(f64, f64, f64)>
     }
 }
 
+/// Return `true` when keeping a warm KV prefix on `std_model` is cheaper than
+/// sending a cold uncached prefill to `fast_model`.
+pub fn warm_standard_beats_cold_fast(std_model: &str, fast_model: &str) -> bool {
+    if std_model == fast_model {
+        return true;
+    }
+    let (Some((_, std_cached, std_out)), Some((fast_in, _, fast_out))) = (
+        estimate_model_price_usd_per_mtok(std_model),
+        estimate_model_price_usd_per_mtok(fast_model),
+    ) else {
+        return true;
+    };
+    std_cached < fast_in && (std_out / fast_out.max(0.01)) < 5.0
+}
+
 /// Price-spread-aware cascade gate.
 ///
 /// Against expensive frontier tiers (`out_spread >= 5x` or `in_spread >= 4x`), speculating on
@@ -1264,8 +1466,12 @@ pub fn cascade_worth_speculating(
     let in_spread = std_in / fast_in.max(0.01);
     let kv_switch_penalty = has_real_assistant && est_prompt_tokens >= 3_000;
     let multi_bug_loop = features.has_log_or_traceback && features.code_snippet_count >= 3;
+    let allow_high_spread_turn1_spec =
+        !has_real_assistant && out_spread >= 5.0 && features.error_severity < 1.0;
     if regime == RoutingRegime::SpeculativeDraft
-        && (features.error_severity >= 0.5 || multi_bug_loop || kv_switch_penalty)
+        && (multi_bug_loop
+            || kv_switch_penalty
+            || (features.error_severity >= 0.5 && !allow_high_spread_turn1_spec))
     {
         return false;
     }
@@ -2032,5 +2238,61 @@ mod tests {
         }));
         let feat2 = extract_request_features(&after_llm);
         assert!(!is_greenfield_impl_with_tests(&after_llm, &feat2));
+    }
+
+    #[test]
+    fn read_file_test_contents_and_bootstrap_turns_do_not_poison_router() {
+        let req = serde_json::json!({
+            "messages": [
+                { "role": "system", "content": "Be concise." },
+                { "role": "user", "content": "Complete `helper.py` so `test_helper.py` passes." },
+                { "role": "assistant", "tool_calls": [{ "id": "call_scout_0", "type": "function", "function": { "name": "list_files", "arguments": "{}" } }] },
+                { "role": "tool", "tool_call_id": "call_scout_0", "content": "helper.py\ntest_helper.py" },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "call_boot_0", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"python3 -m unittest -q\"}" } },
+                    { "id": "call_boot_1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"test_helper.py\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "call_boot_0", "content": "[exit 1]\nTraceback (most recent call last):\n  File \"helper.py\", line 2, in f\n    raise NotImplementedError\nNotImplementedError" },
+                { "role": "tool", "tool_call_id": "call_boot_1", "content": "def test_bad():\n    assert False\n    # AssertionError SyntaxError FAILED\n" }
+            ]
+        });
+        let feat = extract_request_features(&req);
+        assert_eq!(feat.error_severity, 0.0, "read_file test source must not set error_severity: {feat:?}");
+        assert!(extract_trajectory_steps(&req).is_empty(), "synthetic bootstrap turns must emit 0 trajectory steps");
+        let dec = route_request(&req);
+        assert!(dec.use_fast && dec.regime == RoutingRegime::PureFast, "expected PureFast: {dec:?}");
+    }
+
+    #[test]
+    fn warm_standard_price_gate_and_high_spread_turn1_spec() {
+        assert!(warm_standard_beats_cold_fast(
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash",
+            "hf:zai-org/GLM-5.3-Flash"
+        ));
+        assert!(!warm_standard_beats_cold_fast(
+            "hf:moonshotai/Kimi-K3.1-Pro",
+            "hf:zai-org/GLM-5.3-Flash"
+        ));
+
+        let feats = RequestFeatures {
+            error_severity: 0.55,
+            ..RequestFeatures::default()
+        };
+        assert!(cascade_worth_speculating(
+            "hf:moonshotai/Kimi-K3.1-Pro",
+            "hf:zai-org/GLM-5.3-Flash",
+            RoutingRegime::SpeculativeDraft,
+            &feats,
+            false,
+            1_500
+        ));
+        assert!(!cascade_worth_speculating(
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash",
+            "hf:zai-org/GLM-5.3-Flash",
+            RoutingRegime::SpeculativeDraft,
+            &feats,
+            false,
+            1_500
+        ));
     }
 }

@@ -465,6 +465,76 @@ fn collect_declared_tool_names(req_json: &Value) -> HashSet<String> {
     set
 }
 
+fn is_edit_or_write_tool_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "edit_file"
+            | "write_file"
+            | "apply_patch"
+            | "str_replace_editor"
+            | "edit"
+            | "write"
+            | "replace"
+            | "replace_in_file"
+    )
+}
+
+fn collect_modified_paths_in_history(req_json: &Value, dialect: UsageDialect) -> HashSet<String> {
+    let mut set = HashSet::new();
+    let items = match dialect {
+        UsageDialect::OpenAiResponses => req_json.get("input").and_then(Value::as_array),
+        _ => req_json.get("messages").and_then(Value::as_array),
+    };
+    let Some(items) = items else {
+        return set;
+    };
+    let insert_path = |set: &mut HashSet<String>, v: &Value| {
+        if let Some(p) = ["path", "file_path", "filename"]
+            .into_iter()
+            .find_map(|k| v.get(k).and_then(Value::as_str))
+        {
+            let norm = p.trim().trim_start_matches("./");
+            if !norm.is_empty() {
+                set.insert(norm.to_string());
+            }
+        }
+    };
+    for m in items {
+        if let Some(tcs) = m.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                let name = tc
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if is_edit_or_write_tool_name(name)
+                    && let Some(raw) = tc.pointer("/function/arguments").and_then(Value::as_str)
+                    && let Ok(v) = serde_json::from_str::<Value>(raw)
+                {
+                    insert_path(&mut set, &v);
+                }
+            }
+        }
+        if let Some(blocks) = m.get("content").and_then(Value::as_array) {
+            for b in blocks {
+                if b.get("type").and_then(Value::as_str) == Some("tool_use")
+                    && is_edit_or_write_tool_name(b.get("name").and_then(Value::as_str).unwrap_or(""))
+                    && let Some(inp) = b.get("input")
+                {
+                    insert_path(&mut set, inp);
+                }
+            }
+        }
+        if m.get("type").and_then(Value::as_str) == Some("function_call")
+            && is_edit_or_write_tool_name(m.get("name").and_then(Value::as_str).unwrap_or(""))
+            && let Some(raw) = m.get("arguments").and_then(Value::as_str)
+            && let Ok(v) = serde_json::from_str::<Value>(raw)
+        {
+            insert_path(&mut set, &v);
+        }
+    }
+    set
+}
+
 fn collect_prior_tool_corpus(req_json: &Value, dialect: UsageDialect) -> String {
     let mut out = String::new();
     let items = match dialect {
@@ -473,6 +543,14 @@ fn collect_prior_tool_corpus(req_json: &Value, dialect: UsageDialect) -> String 
     };
     let Some(items) = items else {
         return out;
+    };
+    let append_written_text = |out: &mut String, v: &Value| {
+        for k in ["new_string", "new_str", "new_text", "replacement", "content"] {
+            if let Some(s) = v.get(k).and_then(Value::as_str) {
+                out.push_str(s);
+                out.push('\n');
+            }
+        }
     };
     for m in items {
         if let Some(s) = m.get("content").and_then(Value::as_str) {
@@ -488,11 +566,38 @@ fn collect_prior_tool_corpus(req_json: &Value, dialect: UsageDialect) -> String 
                     out.push_str(s);
                     out.push('\n');
                 }
+                if b.get("type").and_then(Value::as_str) == Some("tool_use")
+                    && is_edit_or_write_tool_name(b.get("name").and_then(Value::as_str).unwrap_or(""))
+                    && let Some(inp) = b.get("input")
+                {
+                    append_written_text(&mut out, inp);
+                }
             }
         }
         if let Some(s) = m.get("output").and_then(Value::as_str) {
             out.push_str(s);
             out.push('\n');
+        }
+        if let Some(tcs) = m.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                let name = tc
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if is_edit_or_write_tool_name(name)
+                    && let Some(raw) = tc.pointer("/function/arguments").and_then(Value::as_str)
+                    && let Ok(v) = serde_json::from_str::<Value>(raw)
+                {
+                    append_written_text(&mut out, &v);
+                }
+            }
+        }
+        if m.get("type").and_then(Value::as_str) == Some("function_call")
+            && is_edit_or_write_tool_name(m.get("name").and_then(Value::as_str).unwrap_or(""))
+            && let Some(raw) = m.get("arguments").and_then(Value::as_str)
+            && let Ok(v) = serde_json::from_str::<Value>(raw)
+        {
+            append_written_text(&mut out, &v);
         }
     }
     out
@@ -503,6 +608,7 @@ fn verify_tool_call_args_against_request(
     args_str: &str,
     declared_tools: &HashSet<String>,
     corpus: &str,
+    modified_paths: &HashSet<String>,
 ) -> bool {
     if !declared_tools.is_empty() && !declared_tools.contains(tool_name) {
         return false;
@@ -511,11 +617,22 @@ fn verify_tool_call_args_against_request(
         return false;
     };
     if let Some(obj) = parsed.as_object() {
+        let target_norm = ["path", "file_path", "filename"]
+            .into_iter()
+            .find_map(|k| obj.get(k).and_then(Value::as_str))
+            .map(|p| p.trim().trim_start_matches("./"));
+        let is_previously_modified = target_norm.is_some_and(|tp| {
+            let base = tp.rsplit('/').next().unwrap_or(tp);
+            modified_paths.iter().any(|mp| {
+                mp == tp || mp.ends_with(&format!("/{tp}")) || tp.ends_with(&format!("/{mp}")) || mp.rsplit('/').next().unwrap_or(mp) == base
+            })
+        });
         for key in ["old_string", "old_str", "old_text"] {
             if let Some(Value::String(old)) = obj.get(key)
                 && old.len() >= 8
                 && !corpus.is_empty()
                 && !corpus.contains(old.as_str())
+                && !is_previously_modified
             {
                 return false;
             }
@@ -534,6 +651,7 @@ pub fn repair_nonstream_tool_calls(
 ) -> (usize, bool) {
     let declared = collect_declared_tool_names(req_json);
     let corpus = collect_prior_tool_corpus(req_json, dialect);
+    let modified_paths = collect_modified_paths_in_history(req_json, dialect);
     let mut repairs = 0usize;
     let mut all_valid = true;
 
@@ -560,7 +678,13 @@ pub fn repair_nonstream_tool_calls(
                             all_valid = false;
                         }
                     }
-                    if !verify_tool_call_args_against_request(&name, args, &declared, &corpus) {
+                    if !verify_tool_call_args_against_request(
+                        &name,
+                        args,
+                        &declared,
+                        &corpus,
+                        &modified_paths,
+                    ) {
                         all_valid = false;
                     }
                 } else {
@@ -591,7 +715,13 @@ pub fn repair_nonstream_tool_calls(
                             all_valid = false;
                         }
                     }
-                    if !verify_tool_call_args_against_request(&name, args, &declared, &corpus) {
+                    if !verify_tool_call_args_against_request(
+                        &name,
+                        args,
+                        &declared,
+                        &corpus,
+                        &modified_paths,
+                    ) {
                         all_valid = false;
                     }
                 } else {
@@ -712,6 +842,7 @@ pub async fn maybe_cascade_or_repair_openai_sse(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transform_openai_calls(
     req_json: &Value,
     stream_id: &str,
@@ -720,6 +851,7 @@ fn transform_openai_calls(
     flags: crate::api_limits_v2::SseTransformFlags,
     declared: &HashSet<String>,
     corpus: &str,
+    modified_paths: &HashSet<String>,
 ) -> (bool, bool) {
     let mut synthetic = json!({
         "id": stream_id,
@@ -746,7 +878,7 @@ fn transform_openai_calls(
             UsageDialect::OpenAi,
         );
     }
-    let mut all_valid = !calls.is_empty();
+    let mut syntax_ok = !calls.is_empty();
     if let Some(tcs) = synthetic
         .pointer_mut("/choices/0/message/tool_calls")
         .and_then(Value::as_array_mut)
@@ -763,28 +895,50 @@ fn transform_openai_calls(
                         *args = fixed;
                         changed += 1;
                     } else {
-                        all_valid = false;
+                        syntax_ok = false;
                     }
                 }
             } else {
-                all_valid = false;
+                syntax_ok = false;
             }
             if !declared.is_empty() && !declared.contains(&name) {
-                all_valid = false;
+                syntax_ok = false;
             }
         }
     }
-    if flags.compact_out && changed > 0 && !all_valid {
+    if flags.compact_out && changed > 0 && !syntax_ok {
         changed += crate::api_limits::rehydrate_compact_edit_tool_calls(
             req_json,
             &mut synthetic,
             UsageDialect::OpenAi,
         );
+        if let Some(tcs) = synthetic
+            .pointer("/choices/0/message/tool_calls")
+            .and_then(Value::as_array)
+        {
+            syntax_ok = !tcs.is_empty()
+                && tcs.iter().all(|tc| {
+                    let name = tc.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
+                    let args = tc.pointer("/function/arguments").and_then(Value::as_str).unwrap_or("");
+                    (declared.is_empty() || declared.contains(name))
+                        && serde_json::from_str::<Value>(args).is_ok()
+                });
+        }
     }
-    // Verify after re-hydration so `@L<start>-L<end>` never triggers false escalation.
-    if let Some(tcs) = synthetic
-        .pointer("/choices/0/message/tool_calls")
-        .and_then(Value::as_array)
+    // Repair indentation/target drift BEFORE corpus verification so snapped edits aren't falsely escalated.
+    if syntax_ok && flags.repair_drift {
+        changed += crate::api_limits_v5::repair_edit_target_drift(
+            req_json,
+            &mut synthetic,
+            UsageDialect::OpenAi,
+        );
+    }
+    // Verify after re-hydration & drift repair so `@L<start>-L<end>` and snapped edits pass cleanly.
+    let mut all_valid = syntax_ok;
+    if syntax_ok
+        && let Some(tcs) = synthetic
+            .pointer("/choices/0/message/tool_calls")
+            .and_then(Value::as_array)
     {
         all_valid = !tcs.is_empty();
         for tc in tcs {
@@ -796,19 +950,13 @@ fn transform_openai_calls(
                 .pointer("/function/arguments")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if !verify_tool_call_args_against_request(name, args, declared, corpus) {
+            if !verify_tool_call_args_against_request(name, args, declared, corpus, modified_paths)
+            {
                 all_valid = false;
             }
         }
     }
     if all_valid {
-        if flags.repair_drift {
-            changed += crate::api_limits_v5::repair_edit_target_drift(
-                req_json,
-                &mut synthetic,
-                UsageDialect::OpenAi,
-            );
-        }
         if flags.enable_parallel_read_batch {
             changed += crate::api_limits::maybe_batch_parallel_reads(
                 req_json,
@@ -830,13 +978,12 @@ fn transform_openai_calls(
                 UsageDialect::OpenAi,
             );
         }
-        if changed > 0
-            && !crate::api_limits_v3::verify_semantic_draft(
-                req_json,
-                &synthetic,
-                UsageDialect::OpenAi,
-            )
-            .ok
+        if !crate::api_limits_v3::verify_semantic_draft(
+            req_json,
+            &synthetic,
+            UsageDialect::OpenAi,
+        )
+        .ok
         {
             all_valid = false;
         }
@@ -910,6 +1057,7 @@ pub async fn maybe_cascade_or_transform_openai_sse(
 
     let declared = collect_declared_tool_names(req_json);
     let corpus = collect_prior_tool_corpus(req_json, UsageDialect::OpenAi);
+    let modified_paths = collect_modified_paths_in_history(req_json, UsageDialect::OpenAi);
 
     let mut rx = fast_rx;
     let mut buffered: Vec<Zeroizing<Vec<u8>>> = Vec::new();
@@ -1095,6 +1243,7 @@ pub async fn maybe_cascade_or_transform_openai_sse(
             flags,
             &declared,
             &corpus,
+            &modified_paths,
         );
         if all_valid {
             let (out_tx, out_rx) = tokio::sync::mpsc::channel(16);
@@ -1247,6 +1396,7 @@ pub fn wrap_openai_sse_tool_transform(
     let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Zeroizing<Vec<u8>>>(64);
     let declared = collect_declared_tool_names(&req_json);
     let corpus = collect_prior_tool_corpus(&req_json, UsageDialect::OpenAi);
+    let modified_paths = collect_modified_paths_in_history(&req_json, UsageDialect::OpenAi);
 
     tokio::spawn(async move {
         let mut buffering_tools = false;
@@ -1334,6 +1484,7 @@ pub fn wrap_openai_sse_tool_transform(
             flags,
             &declared,
             &corpus,
+            &modified_paths,
         );
         if changed && all_valid {
             let fr = finish_reason.as_deref().unwrap_or("tool_calls");
@@ -3528,5 +3679,111 @@ mod tests {
             combined.push_str(&String::from_utf8_lossy(&c));
         }
         assert!(combined.contains("\"completion_tokens\":125"), "{combined}");
+    }
+
+    #[test]
+    fn transform_openai_calls_snaps_drifted_edit_before_verify_and_tracks_followup_edits() {
+        let req = json!({
+            "tools": [
+                { "type": "function", "function": { "name": "edit_file", "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "old_string": { "type": "string" }, "new_string": { "type": "string" } } } } }
+            ],
+            "messages": [
+                { "role": "user", "content": "Fix greet.py" },
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"greet.py\"}" } }] },
+                { "role": "tool", "tool_call_id": "r1", "content": "def greet(name):\n    return 'hi ' + name\n" }
+            ]
+        });
+        let declared = collect_declared_tool_names(&req);
+        let corpus = collect_prior_tool_corpus(&req, UsageDialect::OpenAi);
+        let modified = collect_modified_paths_in_history(&req, UsageDialect::OpenAi);
+        let mut calls = vec![SseToolAccum {
+            id: "e1".to_string(),
+            name: "edit_file".to_string(),
+            arguments: json!({
+                "path": "greet.py",
+                "old_string": "        return 'hi ' + name",
+                "new_string": "        return 'hello ' + name"
+            })
+            .to_string(),
+        }];
+        let flags = crate::api_limits_v2::SseTransformFlags {
+            compact_out: false,
+            auto_propagate: false,
+            enable_parallel_read_batch: false,
+            auto_verify: false,
+            repair_drift: true,
+        };
+        let (changed, all_valid) = transform_openai_calls(
+            &req,
+            "s1",
+            "fast",
+            &mut calls,
+            flags,
+            &declared,
+            &corpus,
+            &modified,
+        );
+        assert!(changed && all_valid, "drifted edit should snap before verify: changed={changed} valid={all_valid} args={}", calls[0].arguments);
+        assert!(calls[0].arguments.contains("    return 'hello ' + name"), "{}", calls[0].arguments);
+
+        // Follow-up edit referencing text produced by a prior edit_file passes corpus grounding.
+        let req_followup = json!({
+            "tools": [
+                { "type": "function", "function": { "name": "edit_file", "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "old_string": { "type": "string" }, "new_string": { "type": "string" } } } } }
+            ],
+            "messages": [
+                { "role": "user", "content": "Update greet.py again" },
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"greet.py\"}" } }] },
+                { "role": "tool", "tool_call_id": "r1", "content": "def greet(name):\n    return 'hi ' + name\n" },
+                { "role": "assistant", "tool_calls": [{ "id": "e1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"greet.py\",\"old_string\":\"    return 'hi ' + name\",\"new_string\":\"    return 'welcome ' + name\"}" } }] },
+                { "role": "tool", "tool_call_id": "e1", "content": "ok" }
+            ]
+        });
+        let declared_f = collect_declared_tool_names(&req_followup);
+        let corpus_f = collect_prior_tool_corpus(&req_followup, UsageDialect::OpenAi);
+        let modified_f = collect_modified_paths_in_history(&req_followup, UsageDialect::OpenAi);
+        assert!(verify_tool_call_args_against_request(
+            "edit_file",
+            &json!({"path":"greet.py","old_string":"    return 'welcome ' + name","new_string":"    return 'yo ' + name"}).to_string(),
+            &declared_f,
+            &corpus_f,
+            &modified_f,
+        ));
+    }
+
+    #[test]
+    fn transform_openai_calls_rejects_unmodified_broken_write_file_draft() {
+        let req = json!({
+            "tools": [
+                { "type": "function", "function": { "name": "write_file", "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "content": { "type": "string" } } } } }
+            ],
+            "messages": [{ "role": "user", "content": "Write bad.py" }]
+        });
+        let declared = collect_declared_tool_names(&req);
+        let corpus = collect_prior_tool_corpus(&req, UsageDialect::OpenAi);
+        let modified = collect_modified_paths_in_history(&req, UsageDialect::OpenAi);
+        let mut calls = vec![SseToolAccum {
+            id: "w1".to_string(),
+            name: "write_file".to_string(),
+            arguments: json!({ "path": "bad.py", "content": "def f(\n    return 1\n" }).to_string(),
+        }];
+        let flags = crate::api_limits_v2::SseTransformFlags {
+            compact_out: false,
+            auto_propagate: false,
+            enable_parallel_read_batch: false,
+            auto_verify: false,
+            repair_drift: false,
+        };
+        let (changed, all_valid) = transform_openai_calls(
+            &req,
+            "s2",
+            "fast",
+            &mut calls,
+            flags,
+            &declared,
+            &corpus,
+            &modified,
+        );
+        assert!(!changed && !all_valid, "broken unmodified write_file must fail semantic draft check");
     }
 }
