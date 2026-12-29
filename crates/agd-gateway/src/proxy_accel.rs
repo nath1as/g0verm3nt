@@ -1525,6 +1525,43 @@ pub(crate) fn paths_match_suffix(history_path: &str, diag_path: &str) -> bool {
     hb == db && !hb.is_empty()
 }
 
+/// Strip forward-only synthetic enrichment suffixes appended by the local shim or gateway
+/// so file history matching, drift snapping, and syntax verification see clean source text.
+pub(crate) fn strip_synthetic_enrichment_suffix(text: &str) -> &str {
+    const MARKERS: &[&str] = &[
+        "\n[local-hint:",
+        "\n[symbol-map]",
+        "\n[fault-slice:",
+        "\n[local-probe",
+        "\n[Loop detected:",
+        "\n<next_probe",
+        "\n<conflict_oscillation>",
+    ];
+    for lead in [
+        "[local-hint:",
+        "[symbol-map]",
+        "[fault-slice:",
+        "[local-probe",
+        "[Loop detected:",
+        "<next_probe",
+        "<conflict_oscillation>",
+    ] {
+        if text.starts_with(lead) {
+            return "";
+        }
+    }
+    let mut earliest: Option<usize> = None;
+    for marker in MARKERS {
+        if let Some(pos) = text.find(marker) {
+            earliest = Some(earliest.map_or(pos, |e| e.min(pos)));
+        }
+    }
+    match earliest {
+        Some(pos) => &text[..pos],
+        None => text,
+    }
+}
+
 pub(crate) fn find_all_file_contents_with_paths(
     req_json: &Value,
     dialect: UsageDialect,
@@ -1625,69 +1662,73 @@ pub(crate) fn find_all_file_contents_with_paths(
         if !include_last && idx + 1 == len {
             continue;
         }
-        let (call_id, text) = match dialect {
+        let pairs: Vec<(Option<&str>, Option<&str>)> = match dialect {
             UsageDialect::OpenAi => {
                 if item.get("role").and_then(Value::as_str) != Some("tool") {
                     continue;
                 }
-                (
+                vec![(
                     item.get("tool_call_id").and_then(Value::as_str),
                     item.get("content").and_then(Value::as_str),
-                )
+                )]
             }
             UsageDialect::Anthropic => {
                 let Some(blocks) = item.get("content").and_then(Value::as_array) else {
                     continue;
                 };
-                let Some(b) = blocks
+                blocks
                     .iter()
-                    .find(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
-                else {
-                    continue;
-                };
-                (
-                    b.get("tool_use_id").and_then(Value::as_str),
-                    b.get("content").and_then(Value::as_str),
-                )
+                    .rev()
+                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+                    .map(|b| {
+                        (
+                            b.get("tool_use_id").and_then(Value::as_str),
+                            b.get("content").and_then(Value::as_str),
+                        )
+                    })
+                    .collect()
             }
             UsageDialect::OpenAiResponses => {
                 if item.get("type").and_then(Value::as_str) != Some("function_call_output") {
                     continue;
                 }
-                (
+                vec![(
                     item.get("call_id").and_then(Value::as_str),
                     item.get("output").and_then(Value::as_str),
-                )
+                )]
             }
         };
-        let Some(txt) = text else {
-            continue;
-        };
-        if txt.lines().count() < 2 {
-            continue;
-        }
-
-        if let Some(cid) = call_id
-            && let Some((name, opt_path)) = call_meta.get(cid)
-        {
-            if is_non_file_name(name) {
+        for (call_id, text) in pairs {
+            let Some(raw_txt) = text else {
+                continue;
+            };
+            let txt = strip_synthetic_enrichment_suffix(raw_txt);
+            if txt.lines().count() < 2 {
                 continue;
             }
-            if is_read_name(name) {
-                if let Some(hp) = opt_path.as_deref()
-                    && paths_match_suffix(hp, target_path)
-                {
-                    primary.push((hp.to_string(), txt.to_string()));
+
+            if let Some(cid) = call_id
+                && let Some((name, opt_path)) = call_meta.get(cid)
+            {
+                if is_non_file_name(name) {
+                    continue;
                 }
-                continue;
+                if is_read_name(name) {
+                    if let Some(hp) = opt_path.as_deref()
+                        && paths_match_suffix(hp, target_path)
+                    {
+                        primary.push((hp.to_string(), txt.to_string()));
+                    }
+                    continue;
+                }
             }
-        }
 
-        let prev_mentions_path = idx > 0
-            && serde_json::to_string(&items[idx - 1])
-                .is_ok_and(|s| s.contains(target_path) || s.contains(basename));
-        if prev_mentions_path || txt.contains(target_path) {
-            fallback.push((target_path.to_string(), txt.to_string()));
+            let prev_mentions_path = idx > 0
+                && serde_json::to_string(&items[idx - 1])
+                    .is_ok_and(|s| s.contains(target_path) || s.contains(basename));
+            if prev_mentions_path || txt.contains(target_path) {
+                fallback.push((target_path.to_string(), txt.to_string()));
+            }
         }
     }
     primary.extend(fallback);
@@ -3242,5 +3283,38 @@ mod tests {
             .expect("must intercept python off-by-one behind trailing user fix message");
         assert_eq!(tc_py.tool_name, "edit_file");
         assert!(tc_py.arguments["new_string"].as_str().unwrap().contains("while i <= n:"));
+    }
+
+    #[test]
+    fn file_history_strips_local_hint_and_reads_all_anthropic_parallel_tool_results() {
+        let req_oai = json!({
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"inventory_cli.py\"}" } }] },
+                { "role": "tool", "tool_call_id": "r1", "content": "def main(argv):\n    raise NotImplementedError\n[local-hint: validate every invalid, boundary, and wrong-type input]" }
+            ]
+        });
+        let found = find_all_file_contents_in_history_with_last(&req_oai, UsageDialect::OpenAi, "inventory_cli.py", true);
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].contains("[local-hint:"), "hint leaked into file history: {}", found[0]);
+        assert!(found[0].contains("raise NotImplementedError"));
+
+        let req_anth = json!({
+            "messages": [
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "t1", "name": "read_file", "input": { "path": "a.py" } },
+                    { "type": "tool_use", "id": "t2", "name": "read_file", "input": { "path": "b.py" } }
+                ]},
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "t1", "content": "def a():\n    return 1\n" },
+                    { "type": "tool_result", "tool_use_id": "t2", "content": "def b():\n    return 2\n[local-hint: check b]" }
+                ]}
+            ]
+        });
+        let fa = find_all_file_contents_in_history_with_last(&req_anth, UsageDialect::Anthropic, "a.py", true);
+        let fb = find_all_file_contents_in_history_with_last(&req_anth, UsageDialect::Anthropic, "b.py", true);
+        assert_eq!(fa.len(), 1);
+        assert_eq!(fb.len(), 1);
+        assert!(fa[0].contains("def a():"));
+        assert!(fb[0].contains("def b():") && !fb[0].contains("[local-hint:"));
     }
 }

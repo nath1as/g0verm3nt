@@ -1320,6 +1320,117 @@ fn output_is_clean_green(text: &str) -> bool {
     text.lines().any(|l| l.trim() == "OK") && text.contains("Ran ")
 }
 
+fn has_unquoted_shell_meta(cmd: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    let bytes = cmd.as_bytes();
+    for i in 0..bytes.len() {
+        let b = bytes[i];
+        if escape {
+            escape = false;
+            continue;
+        }
+        if b == b'\\' && !in_single {
+            escape = true;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if in_single || in_double {
+            if b == b'`' || (b == b'$' && bytes.get(i + 1) == Some(&b'(')) {
+                return true;
+            }
+            continue;
+        }
+        if matches!(b, b'|' | b'>' | b'<' | b';' | b'`')
+            || (b == b'$' && bytes.get(i + 1) == Some(&b'('))
+        {
+            return true;
+        }
+    }
+    in_single || in_double
+}
+
+fn split_unquoted_and(cmd: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    let mut start = 0usize;
+    let bytes = cmd.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escape {
+            escape = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && !in_single {
+            escape = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && b == b'&' && bytes.get(i + 1) == Some(&b'&') {
+            out.push(cmd[start..i].trim());
+            i += 2;
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    out.push(cmd[start..].trim());
+    out
+}
+
+fn classify_clean_check_command(
+    cmd: &str,
+    prompt_l: &str,
+    edited_paths: &BTreeSet<String>,
+    req_callables: &[String],
+) -> (bool, bool) {
+    let t = cmd.trim();
+    if t.is_empty() || has_unquoted_shell_meta(t) {
+        return (false, false);
+    }
+    let segments = split_unquoted_and(t);
+    if segments.is_empty() || segments.len() > 3 || segments.iter().any(|s| s.is_empty()) {
+        return (false, false);
+    }
+    let mut any_allow = false;
+    let mut any_self = false;
+    for seg in segments {
+        let allow_ok = is_allowlisted_check_invocation(seg)
+            && ["run_tests.py", "run_checks.py"]
+                .iter()
+                .all(|s| !prompt_l.contains(s) || seg.to_ascii_lowercase().contains(s));
+        let self_ok = is_clean_inline_self_test(seg, edited_paths, req_callables);
+        if !allow_ok && !self_ok {
+            return (false, false);
+        }
+        any_allow |= allow_ok;
+        any_self |= self_ok;
+    }
+    (any_allow, any_self)
+}
+
 /// 2. Zero-token post-green completion: when a non-refactor task has at least one successful
 ///    edit/write and the very last tool result is a clean exit-0 pass of an allowlisted test
 ///    runner matching any explicit runner named in Turn 0, return `"All checks pass."` at
@@ -1475,15 +1586,10 @@ pub fn try_zero_token_post_green_reply(
                     && output_is_clean_green(txt)
                     && let Some(c) = cmd_opt.as_deref()
                 {
-                    let matches_specific = ["run_tests.py", "run_checks.py"]
-                        .iter()
-                        .all(|s| !prompt_l.contains(s) || c.to_ascii_lowercase().contains(s));
-                    if is_allowlisted_check_invocation(c) && matches_specific {
-                        saw_allowlisted_green_after_edits = true;
-                    }
-                    if is_clean_inline_self_test(c, &edited_paths, &req_callables) {
-                        saw_self_test_green_after_edits = true;
-                    }
+                    let (allow_ok, self_ok) =
+                        classify_clean_check_command(c, &prompt_l, &edited_paths, &req_callables);
+                    saw_allowlisted_green_after_edits |= allow_ok;
+                    saw_self_test_green_after_edits |= self_ok;
                 }
             }
         }
@@ -1598,18 +1704,10 @@ pub fn try_zero_token_post_green_reply(
         return None;
     }
     let cmd = last_cmd.as_deref()?;
-    let is_allowlisted_last = is_allowlisted_check_invocation(cmd);
-    let is_inline_self_test_last = is_clean_inline_self_test(cmd, &edited_paths, &req_callables)
-        && saw_allowlisted_green_after_edits;
-    if !is_allowlisted_last && !is_inline_self_test_last {
+    let (last_allow, last_self) =
+        classify_clean_check_command(cmd, &prompt_l, &edited_paths, &req_callables);
+    if !last_allow && !(last_self && saw_allowlisted_green_after_edits) {
         return None;
-    }
-    if is_allowlisted_last {
-        for specific in ["run_tests.py", "run_checks.py"] {
-            if prompt_l.contains(specific) && !cmd.to_ascii_lowercase().contains(specific) {
-                return None;
-            }
-        }
     }
     if !output_is_clean_green(last_txt) {
         return None;
@@ -2161,5 +2259,32 @@ mod tests {
         );
         failing["messages"][6]["content"] = json!("[exit 1]\nAssertionError");
         assert!(try_zero_token_post_green_reply(&failing, UsageDialect::OpenAi).is_none());
+    }
+
+    #[test]
+    fn post_green_fires_on_combined_unittest_and_inline_self_test_chain() {
+        let req = json!({
+            "messages": [
+                { "role": "user", "content": "Complete `inventory_cli.py`: `main(argv, out=None)`. A test file `test_cli.py` will be run; write the tests yourself." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "e1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"inventory_cli.py\",\"old_string\":\"raise NotImplementedError\",\"new_string\":\"def main(argv, out=None): return 0\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "e1", "content": "ok" },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "b1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"python3 -m unittest -q && python3 -c \\\"import inventory_cli; assert inventory_cli.main([]) == 2\\\"\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "b1", "content": "[exit 0]\nRan 8 tests in 0.01s\nOK" }
+            ]
+        });
+        assert_eq!(
+            try_zero_token_post_green_reply(&req, UsageDialect::OpenAi).as_deref(),
+            Some("All checks pass.")
+        );
+
+        let mut with_echo = req;
+        with_echo["messages"][3]["tool_calls"][0]["function"]["arguments"] = json!(
+            "{\"command\":\"python3 -m unittest -q && echo ok\"}"
+        );
+        assert!(try_zero_token_post_green_reply(&with_echo, UsageDialect::OpenAi).is_none());
     }
 }

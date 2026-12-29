@@ -1233,6 +1233,15 @@ fn reindent_uniform(new_s: &str, old_indent: &str, file_indent: &str) -> String 
     if old_indent == file_indent {
         return new_s.to_string();
     }
+    let new_indent = leading_ws(
+        new_s
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or(""),
+    );
+    if new_indent == file_indent || new_indent != old_indent {
+        return new_s.to_string();
+    }
     let mut out = Vec::new();
     for line in new_s.lines() {
         if line.trim().is_empty() {
@@ -1249,6 +1258,19 @@ fn reindent_uniform(new_s: &str, old_indent: &str, file_indent: &str) -> String 
         joined.push('\n');
     }
     joined
+}
+
+fn introduces_py_top_level_return(orig: &str, candidate_new: &str, file_indent: &str) -> bool {
+    if file_indent.is_empty() {
+        return false;
+    }
+    let is_col0_return = |l: &str| {
+        let trimmed = l.trim_end();
+        trimmed == "return" || trimmed.starts_with("return ") || trimmed.starts_with("return\t")
+    };
+    let orig_col0 = orig.lines().filter(|l| is_col0_return(l)).count();
+    let cand_col0 = candidate_new.lines().filter(|l| is_col0_return(l)).count();
+    cand_col0 > orig_col0
 }
 
 fn snap_single_edit_obj(
@@ -1296,12 +1318,32 @@ fn snap_single_edit_obj(
     if !latest.contains(&snapped) {
         return false;
     }
+    let candidate_new = obj
+        .get(new_k)
+        .and_then(Value::as_str)
+        .map(|ns| reindent_uniform(ns, &old_indent, &file_indent));
+    if let Some(ref cn) = candidate_new {
+        let lang = path.rsplit('.').next().unwrap_or("txt");
+        if matches!(
+            lang,
+            "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "go" | "java" | "c" | "h" | "cpp"
+        ) {
+            if lang == "py" && introduces_py_top_level_return(&snapped, cn, &file_indent) {
+                return false;
+            }
+            let patched = latest.replacen(&snapped, cn, 1);
+            if !aessence::code_epistemology::verify_completion_syntax(&format!(
+                "```{lang}\n{patched}\n```"
+            ))
+            .ok
+            {
+                return false;
+            }
+        }
+    }
     obj.insert(old_k.to_string(), Value::String(snapped));
-    if let Some(new_s) = obj.get(new_k).and_then(Value::as_str).map(str::to_string) {
-        obj.insert(
-            new_k.to_string(),
-            Value::String(reindent_uniform(&new_s, &old_indent, &file_indent)),
-        );
+    if let Some(cn) = candidate_new {
+        obj.insert(new_k.to_string(), Value::String(cn));
     }
     true
 }
@@ -1705,6 +1747,65 @@ mod tests {
             repair_edit_target_drift(&ambig_req, &mut ambig_resp, UsageDialect::OpenAi),
             0
         );
+    }
+
+    #[test]
+    fn existence_drift_never_double_indents_or_dedents_return_to_column_zero() {
+        // Case A: model uses 6 spaces on old_string (file has 4), already includes file_indent (4) on new_string.
+        let req_a = json!({
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"inventory_cli.py\"}" } }] },
+                { "role": "tool", "tool_call_id": "r1", "content": "def main():\n    raise NotImplementedError\n" }
+            ]
+        });
+        let mut resp_a = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "e1",
+                        "type": "function",
+                        "function": {
+                            "name": "edit_file",
+                            "arguments": "{\"path\":\"inventory_cli.py\",\"old_string\":\"      raise NotImplementedError\",\"new_string\":\"    return 0\"}"
+                        }
+                    }]
+                }
+            }]
+        });
+        assert_eq!(repair_edit_target_drift(&req_a, &mut resp_a, UsageDialect::OpenAi), 1);
+        let args_a: Value = serde_json::from_str(
+            resp_a["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(args_a["old_string"], "    raise NotImplementedError");
+        assert_eq!(args_a["new_string"], "    return 0");
+
+        // Case B: mismatched indentation shifting `return` to column 0 must be refused.
+        let req_b = json!({
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"inventory_cli.py\"}" } }] },
+                { "role": "tool", "tool_call_id": "r1", "content": "def main():\n    x = 1\n    return x\n" }
+            ]
+        });
+        let mut resp_b = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "e1",
+                        "type": "function",
+                        "function": {
+                            "name": "edit_file",
+                            "arguments": "{\"path\":\"inventory_cli.py\",\"old_string\":\"        x = 1\\n        return x\",\"new_string\":\"return 0\"}"
+                        }
+                    }]
+                }
+            }]
+        });
+        assert_eq!(repair_edit_target_drift(&req_b, &mut resp_b, UsageDialect::OpenAi), 0);
     }
 
     #[test]

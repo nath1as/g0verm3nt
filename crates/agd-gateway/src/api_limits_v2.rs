@@ -3886,19 +3886,31 @@ struct AnthToolAccum {
     partial_json: String,
 }
 
-fn build_anthropic_tool_use_sse(model: &str, blocks: &[Value], stop_reason: &str) -> Zeroizing<Vec<u8>> {
-    let start = json!({
-        "type": "message_start",
-        "message": {
-            "id": "msg_agd_sse",
-            "type": "message",
-            "role": "assistant",
-            "model": model,
-            "content": [],
-            "usage": { "input_tokens": 0, "output_tokens": 0 }
-        }
-    });
-    let mut out = format!("event: message_start\ndata: {start}\n\n");
+fn build_anthropic_tool_use_sse(
+    model: &str,
+    blocks: &[Value],
+    stop_reason: &str,
+    omit_message_start: bool,
+    start_usage: Option<&Value>,
+    delta_usage: Option<&Value>,
+) -> Zeroizing<Vec<u8>> {
+    let mut out = String::new();
+    if !omit_message_start {
+        let start = json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_agd_sse",
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": [],
+                "usage": start_usage
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "input_tokens": 0, "output_tokens": 0 }))
+            }
+        });
+        out.push_str(&format!("event: message_start\ndata: {start}\n\n"));
+    }
     for (idx, b) in blocks.iter().enumerate() {
         let id = b.get("id").and_then(Value::as_str).unwrap_or("toolu_0");
         let name = b.get("name").and_then(Value::as_str).unwrap_or("");
@@ -3924,7 +3936,9 @@ fn build_anthropic_tool_use_sse(model: &str, blocks: &[Value], stop_reason: &str
     let md = json!({
         "type": "message_delta",
         "delta": { "stop_reason": stop_reason },
-        "usage": { "output_tokens": 0 }
+        "usage": delta_usage
+            .cloned()
+            .unwrap_or_else(|| json!({ "output_tokens": 0 }))
     });
     out.push_str(&format!(
         "event: message_delta\ndata: {md}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
@@ -3952,6 +3966,9 @@ pub fn wrap_anthropic_sse_tool_transform(
 
     tokio::spawn(async move {
         let mut buffering_tools = false;
+        let mut sent_message_start = false;
+        let mut start_usage: Option<Value> = None;
+        let mut delta_usage: Option<Value> = None;
         let mut buffered_chunks: Vec<Zeroizing<Vec<u8>>> = Vec::new();
         let mut tail = String::new();
         let mut tool_blocks: BTreeMap<usize, AnthToolAccum> = BTreeMap::new();
@@ -3965,6 +3982,18 @@ pub fn wrap_anthropic_sse_tool_transform(
                 {
                     buffering_tools = true;
                 } else {
+                    if text.contains("message_start") {
+                        sent_message_start = true;
+                        for line in text.lines() {
+                            if let Some(rest) = line.strip_prefix("data:")
+                                && let Ok(v) = serde_json::from_str::<Value>(rest.trim())
+                                && v.get("type").and_then(Value::as_str) == Some("message_start")
+                                && let Some(u) = v.pointer("/message/usage")
+                            {
+                                start_usage = Some(u.clone());
+                            }
+                        }
+                    }
                     if out_tx.send(chunk).await.is_err() {
                         return;
                     }
@@ -3980,6 +4009,11 @@ pub fn wrap_anthropic_sse_tool_transform(
                         && let Ok(v) = serde_json::from_str::<Value>(rest.trim())
                     {
                         match v.get("type").and_then(Value::as_str) {
+                            Some("message_start") => {
+                                if let Some(u) = v.pointer("/message/usage") {
+                                    start_usage = Some(u.clone());
+                                }
+                            }
                             Some("content_block_start") => {
                                 if v.pointer("/content_block/type").and_then(Value::as_str)
                                     == Some("tool_use")
@@ -4018,6 +4052,9 @@ pub fn wrap_anthropic_sse_tool_transform(
                                     v.pointer("/delta/stop_reason").and_then(Value::as_str)
                                 {
                                     stop_reason = sr.to_string();
+                                }
+                                if let Some(u) = v.get("usage") {
+                                    delta_usage = Some(u.clone());
                                 }
                             }
                             _ => {}
@@ -4080,7 +4117,14 @@ pub fn wrap_anthropic_sse_tool_transform(
             && draft_ok
             && let Some(blocks) = synthetic.get("content").and_then(Value::as_array)
         {
-            let sse = build_anthropic_tool_use_sse(&model, blocks, &stop_reason);
+            let sse = build_anthropic_tool_use_sse(
+                &model,
+                blocks,
+                &stop_reason,
+                sent_message_start,
+                start_usage.as_ref(),
+                delta_usage.as_ref(),
+            );
             let _ = out_tx.send(sse).await;
         } else {
             for b in buffered_chunks {
@@ -4937,5 +4981,58 @@ mod tests {
         assert!(t_e.2.contains("import core"), "{t_e:?}");
         assert!(t_e.2.contains("core.Settings('acme', 'EUR', 2, ' ', 3, '~', False, ('a', 'b'))"), "{t_e:?}");
         assert!(!t_e.2.contains("legacy"), "{t_e:?}");
+    }
+
+    #[tokio::test]
+    async fn wrap_anthropic_sse_tool_transform_preserves_upstream_usage_and_avoids_dup_message_start() {
+        let req = json!({
+            "model": "claude-sonnet-4-5",
+            "tools": [
+                { "name": "read_file", "input_schema": { "type": "object", "properties": { "path": { "type": "string" } } } },
+                { "name": "edit_file", "input_schema": { "type": "object", "properties": { "path": { "type": "string" }, "old_string": { "type": "string" }, "new_string": { "type": "string" } } } }
+            ],
+            "messages": [
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "r1", "name": "read_file", "input": { "path": "a.py" } }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "r1", "content": "def f():\n    return 1\n" }] }
+            ]
+        });
+        let (tx, rx) = tokio::sync::mpsc::channel::<Zeroizing<Vec<u8>>>(16);
+        let c1 = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[],\"usage\":{\"input_tokens\":420,\"cache_read_input_tokens\":128,\"output_tokens\":1}}}\n\n"
+        );
+        let c2 = concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"edit_file\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.py\\\",\\\"old_string\\\":\\\"@L1-L2\\\",\\\"new_string\\\":\\\"def f():\\\\n    return 2\\\"}\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":55}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        tx.send(Zeroizing::new(c1.as_bytes().to_vec())).await.unwrap();
+        tx.send(Zeroizing::new(c2.as_bytes().to_vec())).await.unwrap();
+        drop(tx);
+
+        let flags = SseTransformFlags {
+            compact_out: true,
+            auto_propagate: false,
+            enable_parallel_read_batch: false,
+            auto_verify: false,
+            repair_drift: false,
+        };
+        let mut wrx = wrap_anthropic_sse_tool_transform(req, rx, flags);
+        let mut combined = String::new();
+        while let Some(chunk) = wrx.recv().await {
+            combined.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        assert_eq!(combined.matches("event: message_start").count(), 1, "{combined}");
+        assert!(combined.contains("\"input_tokens\":420"), "{combined}");
+        assert!(combined.contains("\"cache_read_input_tokens\":128"), "{combined}");
+        assert!(combined.contains("\"output_tokens\":55"), "{combined}");
+        assert!(combined.contains("return 1"), "expected @L1-L2 rehydration: {combined}");
     }
 }

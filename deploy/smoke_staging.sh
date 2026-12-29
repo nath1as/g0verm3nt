@@ -102,4 +102,73 @@ POISON_CODE="$(curl -sS -o "${POISON_BODY}" -w '%{http_code}' \
 require_status "405" "${POISON_CODE}" "POST /v1/shared/public_motifs/poison"
 echo "PASS [POST /v1/shared/public_motifs/poison]: HTTP 405 (read-only shared pool enforced)"
 
+# 6. POST /v1/messages (Anthropic Messages, Rust gcd spec) -> 200 zero-token hit
+ANTH_REQ='{"model":"claude-sonnet-4-5","max_tokens":256,"messages":[{"role":"user","content":"#[test] fn t_gcd() { assert_eq!(gcd(12, 18), 6); assert_eq!(gcd(7, 5), 1); assert_eq!(gcd(0, 9), 9); }"}]}'
+ANTH_HDR="${TMP_DIR}/anth.hdr"
+ANTH_BODY="${TMP_DIR}/anth.body"
+ANTH_CODE="$(curl -sS -D "${ANTH_HDR}" -o "${ANTH_BODY}" -w '%{http_code}' \
+  -H "x-api-key: ${AGD_API_KEY}" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "Content-Type: application/json" \
+  -d "${ANTH_REQ}" \
+  "${GATEWAY_URL}/v1/messages")"
+require_status "200" "${ANTH_CODE}" "POST /v1/messages"
+assert_header_ci "${ANTH_HDR}" "X-Agd-Zdr" "enforced" "POST /v1/messages"
+assert_header_ci "${ANTH_HDR}" "X-Agd-Zero-Token-Hit" "true" "POST /v1/messages"
+if ! grep -q "pub fn gcd" "${ANTH_BODY}"; then
+  echo "FAIL [POST /v1/messages]: expected synthesized 'pub fn gcd' in body" >&2
+  cat "${ANTH_BODY}" >&2
+  exit 1
+fi
+echo "PASS [POST /v1/messages]: HTTP 200, X-Agd-Zdr: enforced, X-Agd-Zero-Token-Hit: true"
+
+# 7. POST /v1/responses (OpenAI Responses, Rust gcd spec) -> 200 zero-token hit
+RESP_REQ='{"model":"qwen4-35b-a3b","input":[{"role":"user","content":"#[test] fn t_gcd() { assert_eq!(gcd(12, 18), 6); assert_eq!(gcd(7, 5), 1); assert_eq!(gcd(0, 9), 9); }"}]}'
+RESP_HDR="${TMP_DIR}/resp.hdr"
+RESP_BODY="${TMP_DIR}/resp.body"
+RESP_CODE="$(curl -sS -D "${RESP_HDR}" -o "${RESP_BODY}" -w '%{http_code}' \
+  -H "Authorization: Bearer ${AGD_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d "${RESP_REQ}" \
+  "${GATEWAY_URL}/v1/responses")"
+require_status "200" "${RESP_CODE}" "POST /v1/responses"
+assert_header_ci "${RESP_HDR}" "X-Agd-Zdr" "enforced" "POST /v1/responses"
+assert_header_ci "${RESP_HDR}" "X-Agd-Zero-Token-Hit" "true" "POST /v1/responses"
+if ! grep -q "pub fn gcd" "${RESP_BODY}"; then
+  echo "FAIL [POST /v1/responses]: expected synthesized 'pub fn gcd' in body" >&2
+  cat "${RESP_BODY}" >&2
+  exit 1
+fi
+echo "PASS [POST /v1/responses]: HTTP 200, X-Agd-Zdr: enforced, X-Agd-Zero-Token-Hit: true"
+
+# 8-9. Tenant-scoped signed savings receipt & billing summary (when AGD_TENANT is set)
+AGD_TENANT="${AGD_TENANT:-}"
+if [[ -n "${AGD_TENANT}" ]]; then
+  RCPT_BODY="${TMP_DIR}/rcpt.body"
+  RCPT_CODE="$(curl -sS -o "${RCPT_BODY}" -w '%{http_code}' \
+    -H "Authorization: Bearer ${AGD_API_KEY}" \
+    "${GATEWAY_URL}/v1/zdr/savings/${AGD_TENANT}")"
+  require_status "200" "${RCPT_CODE}" "GET /v1/zdr/savings/${AGD_TENANT}"
+  if ! grep -q '"signature_b64"' "${RCPT_BODY}" || ! grep -q '"public_key_b64"' "${RCPT_BODY}"; then
+    echo "FAIL [GET /v1/zdr/savings/${AGD_TENANT}]: missing signature_b64 or public_key_b64" >&2
+    cat "${RCPT_BODY}" >&2
+    exit 1
+  fi
+  echo "PASS [GET /v1/zdr/savings/${AGD_TENANT}]: HTTP 200 signed receipt verified"
+
+  BILL_BODY="${TMP_DIR}/bill.body"
+  BILL_CODE="$(curl -sS -o "${BILL_BODY}" -w '%{http_code}' \
+    -H "Authorization: Bearer ${AGD_API_KEY}" \
+    "${GATEWAY_URL}/v1/billing/${AGD_TENANT}")"
+  require_status "200" "${BILL_CODE}" "GET /v1/billing/${AGD_TENANT}"
+  if ! grep -q '"summary"' "${BILL_BODY}" || ! grep -q '"stripe_meter_events"' "${BILL_BODY}"; then
+    echo "FAIL [GET /v1/billing/${AGD_TENANT}]: missing summary or stripe_meter_events" >&2
+    cat "${BILL_BODY}" >&2
+    exit 1
+  fi
+  echo "PASS [GET /v1/billing/${AGD_TENANT}]: HTTP 200 billing summary + stripe_meter_events"
+else
+  echo "SKIP [receipt/billing checks]: AGD_TENANT not set"
+fi
+
 echo "ALL STAGING SMOKE CHECKS PASSED"
