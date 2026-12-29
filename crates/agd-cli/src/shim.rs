@@ -2594,6 +2594,44 @@ async fn run_fail_fast_all_suites_probe(ws_root: &std::path::Path, diag: &str) -
 /// AST-guided outline + relevant-function slicing for large code reads (`>= 12 KB` and
 /// `>= 320 lines`). Preserves exact line numbers (including optional `N|` pipe prefixes)
 /// for `@L` edit pointers while collapsing cold functions to signature + range stub.
+fn build_inline_contract_hint(rel_path: &str, content: &str) -> Option<&'static str> {
+    let base = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let base_l = base.to_ascii_lowercase();
+    let rel_l = rel_path.to_ascii_lowercase();
+    if base_l.starts_with("test_")
+        || base_l.ends_with("_test.py")
+        || base_l.ends_with("_test.rs")
+        || rel_l.contains("/tests/")
+        || rel_l.starts_with("tests/")
+    {
+        return None;
+    }
+    if (rel_l.ends_with(".py") || rel_l.ends_with(".rs"))
+        && (content.contains("NotImplementedError") || content.contains("todo!()"))
+        && ["ValueError", "invalid", "outside", "Error", "Err("]
+            .iter()
+            .any(|k| content.contains(k))
+    {
+        return Some(
+            "[local-hint: validate every invalid, boundary, and wrong-type input stated in docstrings before returning]",
+        );
+    }
+    if rel_l.ends_with(".md")
+        && !base.eq_ignore_ascii_case("readme.md")
+        && content.len() <= 12_000
+        && ["Error", "exit code", "sorted", "JSON", "format"]
+            .iter()
+            .filter(|k| content.contains(**k))
+            .count()
+            >= 2
+    {
+        return Some(
+            "[local-hint: implement every format, sorting, boundary, and error rule in this spec in one edit, then verify all cases in one combined command]",
+        );
+    }
+    None
+}
+
 fn distill_large_code_read(rel_path: &str, content: &str, query: &str) -> Option<String> {
     const MIN_BYTES: usize = 12_000;
     const MIN_LINES: usize = 320;
@@ -2841,6 +2879,13 @@ async fn enrich_and_probe_workspace_messages_cached(
             sym_map_added = true;
         }
         let mut suffix = String::new();
+        if !content.contains("[local-hint:")
+            && let Some(rel_p) = read_path_by_id.get(&tcid)
+            && let Some(hint) = build_inline_contract_hint(rel_p, &content)
+        {
+            suffix.push('\n');
+            suffix.push_str(hint);
+        }
         if !sym_map_added && !content.contains("[symbol-map]") && is_file_listing_output(&content) {
             let listing_file_count = content
                 .lines()
@@ -7451,5 +7496,22 @@ mod tests {
         assert!(sliced.len() < (big.len() * 70) / 100, "big={} sliced={}", big.len(), sliced.len());
         assert!(sliced.contains("def parse_option(value, flags, ctx):"), "{sliced}");
         assert!(sliced.contains("omitted; read line range to expand"), "{sliced}");
+    }
+
+    #[test]
+    fn inline_contract_hint_targets_stubs_and_specs_and_skips_tests_and_readme() {
+        let py_stub = "def to_roman(n: int) -> str:\n    \"\"\"Raise ValueError outside range.\"\"\"\n    raise NotImplementedError\n";
+        assert!(build_inline_contract_hint("roman.py", py_stub).is_some());
+
+        let rs_stub = "/// Returns Err(...) on invalid input.\npub fn parse(s: &str) -> Result<i32, String> {\n    todo!()\n}\n";
+        assert!(build_inline_contract_hint("src/lib.rs", rs_stub).is_some());
+
+        let spec_md = "# Conventions\n- All errors are InventoryError.\n- Output is sorted by SKU.\n";
+        assert!(build_inline_contract_hint("CONVENTIONS.md", spec_md).is_some());
+
+        assert!(build_inline_contract_hint("test_roman.py", py_stub).is_none());
+        assert!(build_inline_contract_hint("tests/foo.rs", rs_stub).is_none());
+        assert!(build_inline_contract_hint("README.md", spec_md).is_none());
+        assert!(build_inline_contract_hint("roman.py", "def to_roman(n):\n    return 'I'\n").is_none());
     }
 }

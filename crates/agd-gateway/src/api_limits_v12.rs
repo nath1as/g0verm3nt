@@ -1150,6 +1150,70 @@ fn is_allowlisted_check_invocation(cmd: &str) -> bool {
     .any(|kw| cl.contains(kw))
 }
 
+fn is_clean_inline_self_test(
+    cmd: &str,
+    edited_paths: &BTreeSet<String>,
+    req_callables: &[String],
+) -> bool {
+    let t = cmd.trim();
+    if t.is_empty()
+        || t.contains('|')
+        || t.contains('>')
+        || t.contains('<')
+        || t.contains("||")
+        || t.contains('`')
+        || t.contains("$(")
+    {
+        return false;
+    }
+    let tl = t.to_ascii_lowercase();
+    if tl.starts_with("rm ") || tl.starts_with("mv ") || tl.starts_with("git ") {
+        return false;
+    }
+    let mut after_env = t;
+    while let Some(first_tok) = after_env.split_whitespace().next() {
+        if first_tok.starts_with("PYTHONPATH=") {
+            after_env = after_env[first_tok.len()..].trim_start();
+        } else {
+            break;
+        }
+    }
+    let after_env_l = after_env.to_ascii_lowercase();
+    let is_py_c = after_env_l.starts_with("python3 -c ")
+        || after_env_l.starts_with("python -c ")
+        || after_env_l.starts_with("python3 -c\"")
+        || after_env_l.starts_with("python -c\"")
+        || after_env_l.starts_with("python3 -c'")
+        || after_env_l.starts_with("python -c'");
+    if !is_py_c {
+        return false;
+    }
+    const CUES: &[&str] = &[
+        "assert",
+        "unittest",
+        "main(",
+        "print(",
+        "==",
+        "!=",
+        "Error",
+        "exit",
+    ];
+    if !CUES.iter().any(|cue| t.contains(cue)) {
+        return false;
+    }
+    let refs_edited_stem = edited_paths
+        .iter()
+        .filter(|p| p.ends_with(".py") && !is_test_code_file(p))
+        .any(|p| {
+            let stem = file_stem_lower(p);
+            !stem.is_empty() && tl.contains(&stem)
+        });
+    let refs_callable = req_callables
+        .iter()
+        .any(|sym| !sym.is_empty() && tl.contains(&sym.to_ascii_lowercase()));
+    refs_edited_stem || refs_callable
+}
+
 fn is_read_name(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
@@ -1265,6 +1329,8 @@ pub fn try_zero_token_post_green_reply(
     dialect: UsageDialect,
 ) -> Option<String> {
     let first_u = first_user_text(req_json, dialect)?;
+    let prompt_l = first_u.to_ascii_lowercase();
+    let req_callables = extract_prompt_required_callables(&first_u);
     let is_refactor = is_broad_refactor_intent(&first_u);
     let required_artifacts = extract_prompt_output_artifacts(&first_u);
     let items = match dialect {
@@ -1282,6 +1348,8 @@ pub fn try_zero_token_post_green_reply(
     let mut edited_texts: BTreeMap<String, String> = BTreeMap::new();
     let mut read_texts: BTreeMap<String, String> = BTreeMap::new();
     let mut saw_prior_test_failure = false;
+    let mut saw_allowlisted_green_after_edits = false;
+    let mut saw_self_test_green_after_edits = false;
     let extract_path_from_args = |v: &Value| {
         ["path", "file_path", "filename"]
             .into_iter()
@@ -1373,7 +1441,7 @@ pub fn try_zero_token_post_green_reply(
             let (Some(cid), Some(txt)) = (cid_opt, txt_opt) else {
                 continue;
             };
-            let Some((name, _, path_opt, blob_opt)) = call_meta.get(cid) else {
+            let Some((name, cmd_opt, path_opt, blob_opt)) = call_meta.get(cid) else {
                 continue;
             };
             if is_edit_or_write_name(name) {
@@ -1386,17 +1454,37 @@ pub fn try_zero_token_post_green_reply(
                             edited_texts.entry(p.clone()).or_default().push_str(b);
                             edited_texts.entry(p.clone()).or_default().push('\n');
                         }
+                        if !is_test_code_file(p) {
+                            saw_allowlisted_green_after_edits = false;
+                            saw_self_test_green_after_edits = false;
+                        }
+                    } else {
+                        saw_allowlisted_green_after_edits = false;
+                        saw_self_test_green_after_edits = false;
                     }
                 }
             } else if is_read_name(name) {
                 if let Some(p) = path_opt {
                     read_texts.entry(p.clone()).or_default().push_str(txt);
                 }
-            } else if is_exec_name(name)
-                && item_idx < last_idx
-                && is_failing_output_text(txt)
-            {
-                saw_prior_test_failure = true;
+            } else if is_exec_name(name) {
+                if item_idx < last_idx && is_failing_output_text(txt) {
+                    saw_prior_test_failure = true;
+                }
+                if edit_succeeded
+                    && output_is_clean_green(txt)
+                    && let Some(c) = cmd_opt.as_deref()
+                {
+                    let matches_specific = ["run_tests.py", "run_checks.py"]
+                        .iter()
+                        .all(|s| !prompt_l.contains(s) || c.to_ascii_lowercase().contains(s));
+                    if is_allowlisted_check_invocation(c) && matches_specific {
+                        saw_allowlisted_green_after_edits = true;
+                    }
+                    if is_clean_inline_self_test(c, &edited_paths, &req_callables) {
+                        saw_self_test_green_after_edits = true;
+                    }
+                }
             }
         }
     }
@@ -1465,7 +1553,7 @@ pub fn try_zero_token_post_green_reply(
         let pl = first_u.to_ascii_lowercase();
         // Guard A: every callable signature named in backticks in the prompt must be defined.
         if !edited_texts.is_empty() {
-            for sym in extract_prompt_required_callables(&first_u) {
+            for sym in &req_callables {
                 let pat1 = format!("def {sym}(");
                 let pat2 = format!("def {sym} (");
                 let pat3 = format!("fn {sym}(");
@@ -1488,7 +1576,7 @@ pub fn try_zero_token_post_green_reply(
             || (pl.contains("more cases will be checked") && !saw_prior_test_failure)
         {
             let added_test = edited_paths.iter().any(|p| is_test_code_file(p));
-            if !added_test {
+            if !added_test && !saw_self_test_green_after_edits {
                 return None;
             }
         }
@@ -1510,13 +1598,17 @@ pub fn try_zero_token_post_green_reply(
         return None;
     }
     let cmd = last_cmd.as_deref()?;
-    if !is_allowlisted_check_invocation(cmd) {
+    let is_allowlisted_last = is_allowlisted_check_invocation(cmd);
+    let is_inline_self_test_last = is_clean_inline_self_test(cmd, &edited_paths, &req_callables)
+        && saw_allowlisted_green_after_edits;
+    if !is_allowlisted_last && !is_inline_self_test_last {
         return None;
     }
-    let prompt_l = first_u.to_ascii_lowercase();
-    for specific in ["run_tests.py", "run_checks.py"] {
-        if prompt_l.contains(specific) && !cmd.to_ascii_lowercase().contains(specific) {
-            return None;
+    if is_allowlisted_last {
+        for specific in ["run_tests.py", "run_checks.py"] {
+            if prompt_l.contains(specific) && !cmd.to_ascii_lowercase().contains(specific) {
+                return None;
+            }
         }
     }
     if !output_is_clean_green(last_txt) {
@@ -1989,5 +2081,85 @@ mod tests {
             try_zero_token_post_green_reply(&req_ok, UsageDialect::OpenAi).as_deref(),
             Some("All checks pass.")
         );
+    }
+
+    #[test]
+    fn post_green_fires_after_allowlisted_green_plus_clean_inline_self_test() {
+        let req = json!({
+            "messages": [
+                { "role": "user", "content": "Complete `inventory_cli.py`: `main(argv, out=None)`. A test file `test_cli.py` will be run; write the tests yourself." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "e1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"inventory_cli.py\",\"old_string\":\"raise NotImplementedError\",\"new_string\":\"def main(argv, out=None): return 0\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "e1", "content": "ok" },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "b1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"python3 -m unittest -q\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "b1", "content": "[exit 0]\nRan 8 tests in 0.01s\nOK" },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "b2", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"python3 -c \\\"import inventory_cli; assert inventory_cli.main([]) == 2\\\"\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "b2", "content": "[exit 0]\n" }
+            ]
+        });
+        assert_eq!(
+            try_zero_token_post_green_reply(&req, UsageDialect::OpenAi).as_deref(),
+            Some("All checks pass.")
+        );
+    }
+
+    #[test]
+    fn post_green_resets_after_subsequent_code_edit() {
+        let req = json!({
+            "messages": [
+                { "role": "user", "content": "Complete `inventory_cli.py`: `main(argv, out=None)`. A test file `test_cli.py` will be run; write the tests yourself." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "e1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"inventory_cli.py\",\"old_string\":\"raise NotImplementedError\",\"new_string\":\"def main(argv, out=None): return 0\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "e1", "content": "ok" },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "b1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"python3 -m unittest -q\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "b1", "content": "[exit 0]\nRan 8 tests in 0.01s\nOK" },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "e2", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"inventory_cli.py\",\"old_string\":\"return 0\",\"new_string\":\"return 2\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "e2", "content": "ok" },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "b2", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"python3 -c \\\"import inventory_cli; assert inventory_cli.main([]) == 2\\\"\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "b2", "content": "[exit 0]\n" }
+            ]
+        });
+        assert!(try_zero_token_post_green_reply(&req, UsageDialect::OpenAi).is_none());
+    }
+
+    #[test]
+    fn post_green_rejects_failing_or_piped_inline_self_test() {
+        let base = json!({
+            "messages": [
+                { "role": "user", "content": "Complete `inventory_cli.py`: `main(argv, out=None)`. A test file `test_cli.py` will be run; write the tests yourself." },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "e1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"inventory_cli.py\",\"old_string\":\"raise NotImplementedError\",\"new_string\":\"def main(argv, out=None): return 0\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "e1", "content": "ok" },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "b1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"python3 -m unittest -q\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "b1", "content": "[exit 0]\nRan 8 tests in 0.01s\nOK" },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "b2", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"python3 -c \\\"import inventory_cli; assert inventory_cli.main([]) == 2\\\" | tail -n 5\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "b2", "content": "[exit 0]\n" }
+            ]
+        });
+        assert!(try_zero_token_post_green_reply(&base, UsageDialect::OpenAi).is_none());
+
+        let mut failing = base;
+        failing["messages"][5]["tool_calls"][0]["function"]["arguments"] = json!(
+            "{\"command\":\"python3 -c \\\"import inventory_cli; assert inventory_cli.main([]) == 2\\\"\"}"
+        );
+        failing["messages"][6]["content"] = json!("[exit 1]\nAssertionError");
+        assert!(try_zero_token_post_green_reply(&failing, UsageDialect::OpenAi).is_none());
     }
 }

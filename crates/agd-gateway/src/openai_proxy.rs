@@ -143,7 +143,7 @@ impl std::fmt::Debug for UpstreamOpenAiConfig {
     }
 }
 
-pub(crate) const CONCISE_DIRECTIVE: &str = "\nBe maximally concise: no preamble, no repeating the prompt, no post-edit recap; emit only tool calls or minimal final output. Batch independent read_file/edit_file/write_file/bash tool calls in parallel in one turn; when multiple loaded files have bugs or edits needed, fix all of them together in one batch; do not read test files unless a test fails.";
+pub(crate) const CONCISE_DIRECTIVE: &str = "\nBe maximally concise: no preamble, no repeating the prompt, no post-edit recap; emit only tool calls or minimal final output. Batch independent read_file/edit_file/write_file/bash tool calls in parallel in one turn; when multiple loaded files have bugs or edits needed, fix all of them together in one batch; do not read test files unless a test fails. If extra self-testing is needed, run one combined verification command covering all edge cases and stop once it passes.";
 
 pub(crate) const BROAD_MIGRATION_HINT: &str = "\nFor migrations across >=6 files: edit shared core/types first, then run one concise Python codemod script via bash to update all remaining modules in one step, then run the test suite.";
 
