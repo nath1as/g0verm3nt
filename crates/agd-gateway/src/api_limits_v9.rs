@@ -788,6 +788,10 @@ pub fn apply_fast_no_think_controls(
     match dialect {
         UsageDialect::OpenAi => {
             let ml = model.to_ascii_lowercase();
+            let is_code_synth = has_edit_or_code_synth_intent(req_json, dialect);
+            if ml.contains("glm") && is_code_synth {
+                return false;
+            }
             let supports_toggle = use_hosted_fast
                 || ml.contains("qwen")
                 || ml.contains("deepseek")
@@ -1607,6 +1611,11 @@ mod tests {
         let mut resp = json!({ "reasoning": { "effort": "medium" }, "input": [{ "role": "user", "content": "Count items." }] });
         assert!(apply_fast_no_think_controls(&mut resp, UsageDialect::OpenAiResponses, "gpt-5", RoutingRegime::PureFast, &ok_feat, false, false));
         assert_eq!(resp.pointer("/reasoning/effort").and_then(Value::as_str), Some("minimal"));
+
+        let mut glm_synth = json!({ "messages": [{ "role": "user", "content": "Implement roman.py" }] });
+        assert!(!apply_fast_no_think_controls(&mut glm_synth, UsageDialect::OpenAi, "hf:zai-org/GLM-5.3-Flash", RoutingRegime::PureFast, &ok_feat, false, true));
+        let mut glm_query = json!({ "messages": [{ "role": "user", "content": "How many issues?" }] });
+        assert!(apply_fast_no_think_controls(&mut glm_query, UsageDialect::OpenAi, "hf:zai-org/GLM-5.3-Flash", RoutingRegime::PureFast, &ok_feat, false, true));
     }
 
     #[test]

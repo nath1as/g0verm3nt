@@ -606,12 +606,40 @@ pub fn is_post_green_summary_turn(req_json: &Value) -> bool {
 /// Detect a first-attempt greenfield implementation request accompanied by visible tests
 /// (`NotImplementedError`, `todo!()`, or `"implement "`), safe to speculate on Tier-1 fast tier.
 pub fn is_greenfield_impl_with_tests(req_json: &Value, features: &RequestFeatures) -> bool {
-    if features.turn_count > 4 || features.total_chars > 24_000 {
+    if features.total_chars > 24_000 {
+        return false;
+    }
+    if features.turn_count > 4
+        && crate::api_limits_v11::has_real_assistant_turn(
+            req_json,
+            crate::openai_proxy::UsageDialect::OpenAi,
+        )
+    {
         return false;
     }
     let Some(msgs) = req_json.get("messages").and_then(Value::as_array) else {
         return false;
     };
+    let has_prior_edit = msgs.iter().any(|m| {
+        m.get("role").and_then(Value::as_str) == Some("assistant")
+            && m.get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|tcs| {
+                    tcs.iter().any(|tc| {
+                        let name = tc
+                            .pointer("/function/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        matches!(
+                            name,
+                            "edit_file" | "write_file" | "replace" | "str_replace" | "patch" | "apply_patch"
+                        )
+                    })
+                })
+    });
+    if has_prior_edit {
+        return false;
+    }
     let prompt_low = msgs
         .iter()
         .find_map(|m| {
@@ -648,27 +676,22 @@ pub fn is_greenfield_impl_with_tests(req_json: &Value, features: &RequestFeature
     let has_tool_failure = msgs.iter().any(|m| {
         m.get("role").and_then(Value::as_str) == Some("tool")
             && m.get("content").and_then(Value::as_str).is_some_and(|s| {
-                s.contains("Traceback")
-                    || s.contains("FAILED ")
-                    || s.contains("AssertionError")
-                    || s.contains("panicked at")
-                    || s.contains("error[E")
+                let is_stub_only = s.contains("NotImplementedError")
+                    && !s.contains("AssertionError")
+                    && !s.contains("SyntaxError")
+                    && !s.contains("TypeError")
+                    && !s.contains("NameError");
+                !is_stub_only
+                    && (s.contains("Traceback")
+                        || s.contains("FAILED ")
+                        || s.contains("AssertionError")
+                        || s.contains("panicked at")
+                        || s.contains("error[E"))
             })
     });
     if has_tool_failure {
         return false;
     }
-    let prompt_low = msgs
-        .iter()
-        .find_map(|m| {
-            if m.get("role").and_then(Value::as_str) == Some("user") {
-                m.get("content").and_then(Value::as_str)
-            } else {
-                None
-            }
-        })
-        .unwrap_or("")
-        .to_ascii_lowercase();
     let asks_impl = prompt_low.contains("notimplementederror")
         || prompt_low.contains("todo!()")
         || prompt_low.contains("implement ")
@@ -705,34 +728,13 @@ pub fn is_greenfield_impl_with_tests(req_json: &Value, features: &RequestFeature
                 })
             })
     });
-    let has_rust_file = msgs.iter().any(|m| {
-        m.get("role").and_then(Value::as_str) == Some("assistant")
-            && m.get("tool_calls")
-                .and_then(Value::as_array)
-                .is_some_and(|tcs| {
-                    tcs.iter().any(|tc| {
-                        tc.pointer("/function/arguments")
-                            .and_then(Value::as_str)
-                            .is_some_and(|a| a.to_ascii_lowercase().contains(".rs"))
-                    })
-                })
-    });
-    if has_rust_file {
-        return false;
-    }
-    let is_complex_cli = prompt_low.contains("argv")
-        || prompt_low.contains("conventions.md")
-        || prompt_low.contains("write the tests yourself");
-    if is_complex_cli {
-        return false;
-    }
     has_test_in_args || has_test_in_listing
 }
 
 /// Detect a Turn-1 spec-guided first draft (no prior real assistant turn, no tool failure,
 /// at least one `.md` specification file read, and a visible test file), safe to speculate on Tier-1.
 pub fn is_spec_guided_first_draft(req_json: &Value, features: &RequestFeatures) -> bool {
-    if features.turn_count > 4 || features.total_chars > 24_000 {
+    if features.total_chars > 24_000 {
         return false;
     }
     if crate::api_limits_v11::has_real_assistant_turn(
@@ -780,11 +782,17 @@ pub fn is_spec_guided_first_draft(req_json: &Value, features: &RequestFeatures) 
     let has_tool_failure = msgs.iter().any(|m| {
         m.get("role").and_then(Value::as_str) == Some("tool")
             && m.get("content").and_then(Value::as_str).is_some_and(|s| {
-                s.contains("Traceback")
-                    || s.contains("FAILED ")
-                    || s.contains("AssertionError")
-                    || s.contains("panicked at")
-                    || s.contains("error[E")
+                let is_stub_only = s.contains("NotImplementedError")
+                    && !s.contains("AssertionError")
+                    && !s.contains("SyntaxError")
+                    && !s.contains("TypeError")
+                    && !s.contains("NameError");
+                !is_stub_only
+                    && (s.contains("Traceback")
+                        || s.contains("FAILED ")
+                        || s.contains("AssertionError")
+                        || s.contains("panicked at")
+                        || s.contains("error[E"))
             })
     });
     if has_tool_failure {
@@ -835,7 +843,7 @@ pub fn is_spec_guided_first_draft(req_json: &Value, features: &RequestFeatures) 
 
 /// Identify high-risk Rust or complex CLI/specification tasks that should go directly
 /// to the standard tier rather than falling through to low-spread fast-tier speculation.
-fn is_high_risk_fast_tier_task(req_json: &Value) -> bool {
+pub fn is_high_risk_fast_tier_task(req_json: &Value) -> bool {
     let Some(msgs) = req_json.get("messages").and_then(Value::as_array) else {
         return false;
     };
@@ -1993,5 +2001,36 @@ mod tests {
         });
         let dec = route_request(&req);
         assert!(!dec.use_fast, "large repo spec-guided draft must escalate to standard tier: {dec:?}");
+    }
+
+    #[test]
+    fn greenfield_impl_survives_turn0_scout_and_turn1_boot_with_notimplemented_traceback() {
+        let req_turn2 = serde_json::json!({
+            "messages": [
+                { "role": "system", "content": "Be concise." },
+                { "role": "user", "content": "`roman.py` has two functions that raise NotImplementedError. Implement them so that `test_roman.py` passes." },
+                { "role": "assistant", "tool_calls": [{ "id": "call_scout_0", "type": "function", "function": { "name": "list_files", "arguments": "{}" } }] },
+                { "role": "tool", "tool_call_id": "call_scout_0", "content": "roman.py\ntest_roman.py" },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "call_boot_0", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"python3 -m unittest -q\"}" } },
+                    { "id": "call_boot_1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"roman.py\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "call_boot_0", "content": "[exit 1]\nTraceback (most recent call last):\n  File \"roman.py\", line 5, in to_roman\n    raise NotImplementedError\nNotImplementedError" },
+                { "role": "tool", "tool_call_id": "call_boot_1", "content": "def to_roman(n):\n    raise NotImplementedError\n" }
+            ]
+        });
+        let feat = extract_request_features(&req_turn2);
+        assert_eq!(feat.turn_count, 6);
+        assert!(is_greenfield_impl_with_tests(&req_turn2, &feat));
+        let dec = route_request(&req_turn2);
+        assert!(dec.use_fast, "post-bootstrap greenfield stub must route to fast tier: {dec:?}");
+
+        let mut after_llm = req_turn2;
+        after_llm["messages"].as_array_mut().unwrap().push(serde_json::json!({
+            "role": "assistant",
+            "tool_calls": [{ "id": "call_llm_1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"roman.py\",\"old_string\":\"a\",\"new_string\":\"b\"}" } }]
+        }));
+        let feat2 = extract_request_features(&after_llm);
+        assert!(!is_greenfield_impl_with_tests(&after_llm, &feat2));
     }
 }

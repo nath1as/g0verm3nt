@@ -3091,7 +3091,10 @@ pub async fn handle_chat_completion(
     } else {
         select_model_tier(&req_json, cfg, meta.auto_routing)
     };
-    if loop_detected && tier_route == "fast" {
+    if (loop_detected
+        || crate::jepa_router::is_high_risk_fast_tier_task(&orig_req_for_rehydration))
+        && tier_route == "fast"
+    {
         selected_model = cfg.default_model.clone();
         tier_route = "standard";
     }

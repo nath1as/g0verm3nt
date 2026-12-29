@@ -1,0 +1,275 @@
+{
+  "timestamp_utc": "2026-12-29T09:39:05.340102+00:00",
+  "model": "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  "tasks": [
+    "click-74f01919",
+    "click-b15f2827",
+    "toml-16a64414"
+  ],
+  "with_mcp_tools": true,
+  "use_shim": true,
+  "stream": true,
+  "arms": {
+    "direct": {
+      "passed": 1,
+      "total": 3,
+      "pass_at_1_pct": 33.3,
+      "prompt_tokens": 384338,
+      "cached_prompt_tokens": 344960,
+      "uncached_prompt_tokens": 39378,
+      "cache_hit_pct": 89.8,
+      "completion_tokens": 11739,
+      "total_tokens": 396077,
+      "billed_usd": 0.048062,
+      "wall_ms": 174792.7,
+      "zero_token_hits": 0,
+      "zk_cache_hits": 0,
+      "http_errors": 0,
+      "tasks": [
+        {
+          "task": "click-74f01919",
+          "passed": false,
+          "turns": 11,
+          "prompt_tokens": 78562,
+          "cached_prompt_tokens": 68224,
+          "uncached_prompt_tokens": 10338,
+          "cache_hit_pct": 86.8,
+          "completion_tokens": 5015,
+          "total_tokens": 83577,
+          "billed_usd": 0.014268,
+          "wall_ms": 59529.7,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214": 11
+          },
+          "detail": "n_pair[False-pair-then-optional]\nFAILED tests/test_arguments.py::test_variadic_then_pair[True-required-pair]\nFAILED tests/test_arguments.py::test_variadic_then_pair[True-optional-then-pair]\nFAILED tests/test_arguments.py::test_variadic_then_pair[True-pair-then-optional]\n6 failed, 221 passed in 0.28s"
+        },
+        {
+          "task": "click-b15f2827",
+          "passed": false,
+          "turns": 20,
+          "prompt_tokens": 254337,
+          "cached_prompt_tokens": 232320,
+          "uncached_prompt_tokens": 22017,
+          "cache_hit_pct": 91.3,
+          "completion_tokens": 3758,
+          "total_tokens": 258095,
+          "billed_usd": 0.024689,
+          "wall_ms": 73313.7,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214": 20
+          },
+          "detail": "TypeError(\"object of type 'int' has no len()\")>.exception\n\ntests/test_options.py:1180: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_options.py::test_optional_value_accepts_a_non_string_token\n1 failed, 747 passed, 1 xfailed in 0.49s"
+        },
+        {
+          "task": "toml-16a64414",
+          "passed": true,
+          "turns": 11,
+          "prompt_tokens": 51439,
+          "cached_prompt_tokens": 44416,
+          "uncached_prompt_tokens": 7023,
+          "cache_hit_pct": 86.3,
+          "completion_tokens": 2966,
+          "total_tokens": 54405,
+          "billed_usd": 0.009105,
+          "wall_ms": 41949.3,
+          "zero_token_hits": 0,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214": 11
+          },
+          "detail": ".....................                                                    [100%]\n21 passed, 2 deselected in 0.05s"
+        }
+      ]
+    },
+    "gateway_same": {
+      "passed": 1,
+      "total": 3,
+      "pass_at_1_pct": 33.3,
+      "prompt_tokens": 231722,
+      "cached_prompt_tokens": 211072,
+      "uncached_prompt_tokens": 20650,
+      "cache_hit_pct": 91.1,
+      "completion_tokens": 4524,
+      "total_tokens": 236246,
+      "billed_usd": 0.024151,
+      "wall_ms": 102370.5,
+      "zero_token_hits": 7,
+      "zk_cache_hits": 0,
+      "http_errors": 0,
+      "tasks": [
+        {
+          "task": "click-74f01919",
+          "passed": false,
+          "turns": 20,
+          "prompt_tokens": 104688,
+          "cached_prompt_tokens": 97280,
+          "uncached_prompt_tokens": 7408,
+          "cache_hit_pct": 92.9,
+          "completion_tokens": 2030,
+          "total_tokens": 106718,
+          "billed_usd": 0.009799,
+          "wall_ms": 47187.2,
+          "zero_token_hits": 2,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 20
+          },
+          "detail": "n_pair[False-pair-then-optional]\nFAILED tests/test_arguments.py::test_variadic_then_pair[True-required-pair]\nFAILED tests/test_arguments.py::test_variadic_then_pair[True-optional-then-pair]\nFAILED tests/test_arguments.py::test_variadic_then_pair[True-pair-then-optional]\n6 failed, 221 passed in 0.39s"
+        },
+        {
+          "task": "click-b15f2827",
+          "passed": false,
+          "turns": 20,
+          "prompt_tokens": 103319,
+          "cached_prompt_tokens": 94080,
+          "uncached_prompt_tokens": 9239,
+          "cache_hit_pct": 91.1,
+          "completion_tokens": 1885,
+          "total_tokens": 105204,
+          "billed_usd": 0.010628,
+          "wall_ms": 44068.1,
+          "zero_token_hits": 2,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 20
+          },
+          "detail": "TypeError(\"object of type 'int' has no len()\")>.exception\n\ntests/test_options.py:1180: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_options.py::test_optional_value_accepts_a_non_string_token\n1 failed, 747 passed, 1 xfailed in 0.49s"
+        },
+        {
+          "task": "toml-16a64414",
+          "passed": true,
+          "turns": 9,
+          "prompt_tokens": 23715,
+          "cached_prompt_tokens": 19712,
+          "uncached_prompt_tokens": 4003,
+          "cache_hit_pct": 83.1,
+          "completion_tokens": 609,
+          "total_tokens": 24324,
+          "billed_usd": 0.003724,
+          "wall_ms": 11115.2,
+          "zero_token_hits": 3,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 9
+          },
+          "detail": ".....................                                                    [100%]\n21 passed, 2 deselected in 0.04s"
+        }
+      ]
+    },
+    "gateway_cascade": {
+      "passed": 1,
+      "total": 3,
+      "pass_at_1_pct": 33.3,
+      "prompt_tokens": 266775,
+      "cached_prompt_tokens": 244096,
+      "uncached_prompt_tokens": 22679,
+      "cache_hit_pct": 91.5,
+      "completion_tokens": 7185,
+      "total_tokens": 273960,
+      "billed_usd": 0.029552,
+      "wall_ms": 111086.5,
+      "zero_token_hits": 9,
+      "zk_cache_hits": 0,
+      "http_errors": 0,
+      "tasks": [
+        {
+          "task": "click-74f01919",
+          "passed": false,
+          "turns": 20,
+          "prompt_tokens": 166399,
+          "cached_prompt_tokens": 150144,
+          "uncached_prompt_tokens": 16255,
+          "cache_hit_pct": 90.2,
+          "completion_tokens": 4721,
+          "total_tokens": 171120,
+          "billed_usd": 0.019923,
+          "wall_ms": 60863.1,
+          "zero_token_hits": 4,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "auto": 4,
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 16
+          },
+          "detail": "n_pair[False-pair-then-optional]\nFAILED tests/test_arguments.py::test_variadic_then_pair[True-required-pair]\nFAILED tests/test_arguments.py::test_variadic_then_pair[True-optional-then-pair]\nFAILED tests/test_arguments.py::test_variadic_then_pair[True-pair-then-optional]\n6 failed, 221 passed in 0.20s"
+        },
+        {
+          "task": "click-b15f2827",
+          "passed": false,
+          "turns": 20,
+          "prompt_tokens": 72791,
+          "cached_prompt_tokens": 68992,
+          "uncached_prompt_tokens": 3799,
+          "cache_hit_pct": 94.8,
+          "completion_tokens": 1626,
+          "total_tokens": 74417,
+          "billed_usd": 0.0063,
+          "wall_ms": 31347.3,
+          "zero_token_hits": 2,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "auto": 2,
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 18
+          },
+          "detail": "TypeError(\"object of type 'int' has no len()\")>.exception\n\ntests/test_options.py:1180: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_options.py::test_optional_value_accepts_a_non_string_token\n1 failed, 747 passed, 1 xfailed in 0.49s"
+        },
+        {
+          "task": "toml-16a64414",
+          "passed": true,
+          "turns": 9,
+          "prompt_tokens": 27585,
+          "cached_prompt_tokens": 24960,
+          "uncached_prompt_tokens": 2625,
+          "cache_hit_pct": 90.5,
+          "completion_tokens": 838,
+          "total_tokens": 28423,
+          "billed_usd": 0.003329,
+          "wall_ms": 18876.1,
+          "zero_token_hits": 3,
+          "zk_cache_hits": 0,
+          "http_errors": 0,
+          "models_used": {
+            "auto": 3,
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": 6
+          },
+          "detail": ".....................                                                    [100%]\n21 passed, 2 deselected in 0.04s"
+        }
+      ]
+    }
+  },
+  "deltas": {
+    "gateway_same": {
+      "pass_delta": 0,
+      "prompt_tokens_pct": -39.7,
+      "uncached_prompt_tokens_pct": -47.6,
+      "completion_tokens_pct": -61.5,
+      "total_tokens_pct": -40.4,
+      "billed_usd_pct": -49.8,
+      "wall_ms_pct": -41.4,
+      "cache_hit_pct_direct": 89.8,
+      "cache_hit_pct_arm": 91.1
+    },
+    "gateway_cascade": {
+      "pass_delta": 0,
+      "prompt_tokens_pct": -30.6,
+      "uncached_prompt_tokens_pct": -42.4,
+      "completion_tokens_pct": -38.8,
+      "total_tokens_pct": -30.8,
+      "billed_usd_pct": -38.5,
+      "wall_ms_pct": -36.4,
+      "cache_hit_pct_direct": 89.8,
+      "cache_hit_pct_arm": 91.5
+    }
+  }
+}

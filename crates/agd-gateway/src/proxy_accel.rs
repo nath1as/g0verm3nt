@@ -246,7 +246,7 @@ fn has_two_cycle_oscillation(seq: &[[u8; 32]]) -> bool {
 /// (`0` KV-cache prefix breaks) and returns `true`.
 pub fn detect_and_break_repeat_loop(req_json: &mut Value, dialect: UsageDialect) -> bool {
     const HINT: &str =
-        "\n[Loop detected: identical failing tool call repeated; change strategy before retrying.]";
+        "\n[Loop detected: identical failing tool call repeated; change strategy before retrying (if edit_file failed to match, call write_file with the full updated file).]";
     const OSC_HINT: &str =
         "\n<conflict_oscillation>Oscillating between two conflicting states (A -> B -> A); address both constraints jointly before editing.</conflict_oscillation>";
 
