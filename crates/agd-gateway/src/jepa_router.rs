@@ -1102,8 +1102,10 @@ pub fn route_request_calibrated(
     }
 
     // First-attempt greenfield or spec-guided implementations with visible tests speculate on Tier-1 fast tier.
+    let high_risk = is_high_risk_fast_tier_task(req_json);
     if !f.repeat_loop
         && !voe_violation
+        && !high_risk
         && (is_greenfield_impl_with_tests(req_json, &f)
             || is_spec_guided_first_draft(req_json, &f))
     {
@@ -1125,7 +1127,7 @@ pub fn route_request_calibrated(
         || f.error_severity >= 1.0
         || f.deep_cue_score >= 0.5
         || f.belnap_both_count > 0
-        || is_high_risk_fast_tier_task(req_json);
+        || high_risk;
 
     if must_escalate {
         return RouterDecision {
@@ -1968,5 +1970,28 @@ mod tests {
         });
         let dec = route_request(&req);
         assert!(!dec.use_fast, "large repo listing (>40 files) must escalate to standard tier: {dec:?}");
+    }
+
+    #[test]
+    fn large_repo_spec_guided_prompt_still_escalates_to_standard() {
+        let listing = (0..45)
+            .map(|i| format!("src/click/mod_{i:02}.py"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let req = serde_json::json!({
+            "messages": [
+                { "role": "user", "content": "Accept a non-string value after an optional-value option" },
+                { "role": "assistant", "tool_calls": [
+                    { "id": "l1", "type": "function", "function": { "name": "list_files", "arguments": "{}" } },
+                    { "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"CHANGES.md\"}" } },
+                    { "id": "r2", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"tests/test_options.py\"}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "l1", "content": listing },
+                { "role": "tool", "tool_call_id": "r1", "content": "# Changes\n" },
+                { "role": "tool", "tool_call_id": "r2", "content": "def test_opt(): pass\n" }
+            ]
+        });
+        let dec = route_request(&req);
+        assert!(!dec.use_fast, "large repo spec-guided draft must escalate to standard tier: {dec:?}");
     }
 }

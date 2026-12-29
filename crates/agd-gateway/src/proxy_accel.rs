@@ -17,7 +17,7 @@ use crate::openai_proxy::{
     post_upstream_sse_stream,
 };
 
-const MAX_SSE_PROBE_BYTES: usize = 16_384;
+const MAX_SSE_PROBE_BYTES: usize = 262_144;
 const SSE_TEXT_FLUSH_THRESHOLD: usize = 512;
 
 /// Native zero-token synthesized edit tool call ready to emit in JSON or SSE.
@@ -1031,8 +1031,20 @@ pub async fn maybe_cascade_or_transform_openai_sse(
     }
 
     let build_escalated_req = || {
+        const SSA_LINE: &str = "\nIf uncertain or missing required context, output HALT_RESIDUAL(\"<short reason>\") instead of guessing.";
+        const SSA_TRIM: &str = "If uncertain or missing required context, output HALT_RESIDUAL(\"<short reason>\") instead of guessing.";
         let mut escalated = optimized_req_for_escalation.clone();
         escalated["model"] = Value::String(cfg.default_model.clone());
+        if let Some(msgs) = escalated.get_mut("messages").and_then(Value::as_array_mut) {
+            for m in msgs.iter_mut() {
+                if matches!(m.get("role").and_then(Value::as_str), Some("system" | "developer"))
+                    && let Some(Value::String(s)) = m.get_mut("content")
+                    && s.contains("HALT_RESIDUAL(")
+                {
+                    *s = s.replace(SSA_LINE, "").replace(SSA_TRIM, "");
+                }
+            }
+        }
         if let Some(obj) = escalated.as_object_mut() {
             obj.remove("enable_thinking");
             obj.remove("chat_template_kwargs");
@@ -3390,7 +3402,11 @@ mod tests {
             "tools": [
                 { "type": "function", "function": { "name": "edit_file", "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "old_string": { "type": "string" }, "new_string": { "type": "string" } } } } }
             ],
-            "messages": orig_req["messages"].clone()
+            "messages": [
+                { "role": "system", "content": "Be concise.\nIf uncertain or missing required context, output HALT_RESIDUAL(\"<short reason>\") instead of guessing." },
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"a.py\"}" } }] },
+                { "role": "tool", "tool_call_id": "r1", "content": "def f():\n    return 1\n" }
+            ]
         });
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         tx.send(Zeroizing::new(
@@ -3429,6 +3445,7 @@ mod tests {
         assert!(!sent_to_std.contains("jira_search"), "expected pruned optimized payload: {sent_to_std}");
         assert!(!sent_to_std.contains("enable_thinking"), "expected thinking override stripped: {sent_to_std}");
         assert!(!sent_to_std.contains("chat_template_kwargs"), "expected chat_template_kwargs stripped: {sent_to_std}");
+        assert!(!sent_to_std.contains("HALT_RESIDUAL("), "expected SSA abstention directive stripped: {sent_to_std}");
 
         let mut combined = String::new();
         while let Some(c) = out_rx.recv().await {
@@ -3436,5 +3453,80 @@ mod tests {
         }
         assert!(combined.contains("return 1"), "expected @L1-L2 rehydration on escalated stream: {combined}");
         assert!(combined.contains("\"prompt_tokens\":310"), "expected honest usage preserved: {combined}");
+    }
+
+    #[tokio::test]
+    async fn sse_cascade_accepts_large_valid_fast_tool_call_above_16kb_without_false_escalation() {
+        let cfg = UpstreamOpenAiConfig {
+            default_model: "std".to_string(),
+            fast_model: Some("fast".to_string()),
+            allow_loopback: true,
+            ..UpstreamOpenAiConfig::default()
+        };
+        let orig_req = json!({
+            "model": "fast",
+            "tools": [
+                { "type": "function", "function": { "name": "write_file", "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "content": { "type": "string" } } } } }
+            ],
+            "messages": [{ "role": "user", "content": "Write helper.py" }]
+        });
+        let (tx, rx) = tokio::sync::mpsc::channel(256);
+        tx.send(Zeroizing::new(
+            b"data: {\"id\":\"f_big\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"tc_big\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"helper.py\\\",\\\"content\\\":\\\"\"}}]}}]}\n\n".to_vec(),
+        ))
+        .await
+        .unwrap();
+        let mut total_bytes = 0usize;
+        for i in 0..200 {
+            let chunk = format!(
+                "data: {{\"id\":\"f_big\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":\"x{i} = {i}\\\\n\"}}}}]}}}}]}}\n\n"
+            );
+            total_bytes += chunk.len();
+            tx.send(Zeroizing::new(chunk.into_bytes())).await.unwrap();
+        }
+        assert!(total_bytes > 20_000, "fixture must exceed old 16KB probe cap: {total_bytes}");
+        tx.send(Zeroizing::new(
+            b"data: {\"id\":\"f_big\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n".to_vec(),
+        ))
+        .await
+        .unwrap();
+        tx.send(Zeroizing::new(
+            b"data: {\"id\":\"f_big\",\"choices\":[],\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":125,\"total_tokens\":625}}\n\n".to_vec(),
+        ))
+        .await
+        .unwrap();
+        tx.send(Zeroizing::new(b"data: [DONE]\n\n".to_vec())).await.unwrap();
+        drop(tx);
+
+        let flags = crate::api_limits_v2::SseTransformFlags {
+            compact_out: true,
+            auto_propagate: false,
+            enable_parallel_read_batch: false,
+            auto_verify: false,
+            repair_drift: false,
+        };
+        let (_, _, mut out_rx, model, route, escalated) = maybe_cascade_or_transform_openai_sse(
+            "http://127.0.0.1:9/v1/chat/completions",
+            &cfg,
+            "t".to_string(),
+            None,
+            &orig_req,
+            &orig_req,
+            "fast".to_string(),
+            rx,
+            200,
+            "text/event-stream".to_string(),
+            flags,
+        )
+        .await
+        .unwrap();
+        assert!(!escalated, "valid >16KB fast tool call must not escalate");
+        assert_eq!(model, "fast");
+        assert_eq!(route, "fast");
+        let mut combined = String::new();
+        while let Some(c) = out_rx.recv().await {
+            combined.push_str(&String::from_utf8_lossy(&c));
+        }
+        assert!(combined.contains("\"completion_tokens\":125"), "{combined}");
     }
 }

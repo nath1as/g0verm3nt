@@ -1204,21 +1204,26 @@ pub fn compute_prompt_cache_key(tenant_id: &str, req_json: &Value) -> String {
         p_hasher.update(&bytes);
     }
     p_hasher.update(b"\0");
+    if let Some(sys) = req_json.get("system")
+        && let Ok(bytes) = serde_json::to_vec(sys)
+    {
+        p_hasher.update(&bytes);
+        p_hasher.update(b"\0");
+    }
+    if let Some(instr) = req_json.get("instructions")
+        && let Ok(bytes) = serde_json::to_vec(instr)
+    {
+        p_hasher.update(&bytes);
+        p_hasher.update(b"\0");
+    }
     if let Some(msgs) = req_json.get("messages").and_then(Value::as_array) {
-        let mut saw_first_user = false;
         for m in msgs {
             let role = m.get("role").and_then(Value::as_str).unwrap_or("");
-            if role == "system" || role == "developer" {
-                if let Ok(bytes) = serde_json::to_vec(m) {
-                    p_hasher.update(&bytes);
-                    p_hasher.update(b"\0");
-                }
-            } else if role == "user" && !saw_first_user {
-                saw_first_user = true;
-                if let Ok(bytes) = serde_json::to_vec(m) {
-                    p_hasher.update(&bytes);
-                    p_hasher.update(b"\0");
-                }
+            if (role == "system" || role == "developer")
+                && let Ok(bytes) = serde_json::to_vec(m)
+            {
+                p_hasher.update(&bytes);
+                p_hasher.update(b"\0");
             }
         }
     }
@@ -4675,7 +4680,25 @@ mod tests {
         let k1 = compute_prompt_cache_key("tenant-a", &t1);
         let k2 = compute_prompt_cache_key("tenant-a", &t2);
         let kb = compute_prompt_cache_key("tenant-b", &t1);
+        let t_other_user = json!({
+            "model": "gpt-4.1-mini",
+            "tools": [{ "name": "bash" }],
+            "messages": [
+                { "role": "system", "content": "SECRET_PROMPT_XYZ" },
+                { "role": "user", "content": "completely different second task" }
+            ]
+        });
+        let t_other_sys = json!({
+            "model": "gpt-4.1-mini",
+            "tools": [{ "name": "bash" }],
+            "messages": [
+                { "role": "system", "content": "OTHER_SYSTEM_PROMPT" },
+                { "role": "user", "content": "first ask" }
+            ]
+        });
         assert_eq!(k1, k2);
+        assert_eq!(k1, compute_prompt_cache_key("tenant-a", &t_other_user));
+        assert_ne!(k1, compute_prompt_cache_key("tenant-a", &t_other_sys));
         assert_ne!(k1, kb);
         assert!(k1.len() <= 64);
         assert!(!k1.contains("SECRET"));

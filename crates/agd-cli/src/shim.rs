@@ -2626,7 +2626,7 @@ fn build_inline_contract_hint(rel_path: &str, content: &str) -> Option<&'static 
             >= 2
     {
         return Some(
-            "[local-hint: implement every format, sorting, boundary, and error rule in this spec in one edit, then verify all cases in one combined command]",
+            "[local-hint: implement every format, sorting, boundary (including zero/empty cases vs stricter helpers), and error rule in this spec in one edit, then verify all cases in one combined command]",
         );
     }
     None
