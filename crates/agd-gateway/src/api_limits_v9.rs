@@ -240,6 +240,23 @@ fn has_edit_or_code_synth_intent(req_json: &Value, dialect: UsageDialect) -> boo
         return false;
     };
     let lower = user.to_ascii_lowercase();
+    let explicit_readonly = [
+        "do not edit",
+        "do not modify",
+        "without modifying",
+        "without changing",
+        "read-only",
+        "answer only",
+        "reply with",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    let strong_edit_verb = ["fix ", "implement ", "refactor ", "write a ", "write function"]
+        .iter()
+        .any(|kw| lower.contains(kw));
+    if explicit_readonly && !strong_edit_verb {
+        return false;
+    }
     has_edit_or_fix_intent(&lower)
         || [
             "implement ",

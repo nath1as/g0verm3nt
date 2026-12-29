@@ -4,7 +4,7 @@
 //! (`X-Agd-Zk-Cache`), and the full optimization header profile for unmodified OpenAI,
 //! Anthropic, and Responses coding harnesses.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -76,6 +76,9 @@ pub struct ShimArgs {
     /// Optional client-local directory persisting oracle-verified repair templates across restarts.
     #[arg(long)]
     pub repair_pool_dir: Option<std::path::PathBuf>,
+    /// Optional client-local persistent content-addressed repo/repair store directory.
+    #[arg(long)]
+    pub aex_store_dir: Option<std::path::PathBuf>,
     /// Print ready-to-paste harness setup snippet (`claude`, `codex`, `cursor`, `cline`, `openai`) and exit.
     #[arg(long)]
     pub print_env: Option<String>,
@@ -229,12 +232,21 @@ struct VerifiedRepairMemory {
     entries: BTreeMap<[u8; 32], Value>,
     order: VecDeque<[u8; 32]>,
     pool_dir: Option<std::path::PathBuf>,
+    aex_store: Option<std::sync::Arc<Mutex<agd_aex::AexBackend>>>,
 }
 
 const REPAIR_MEM_MAX: usize = 64;
 
 impl VerifiedRepairMemory {
+    #[cfg(test)]
     fn with_pool_dir(pool_dir: Option<std::path::PathBuf>) -> Self {
+        Self::with_backends(pool_dir, None)
+    }
+
+    fn with_backends(
+        pool_dir: Option<std::path::PathBuf>,
+        aex_store: Option<std::sync::Arc<Mutex<agd_aex::AexBackend>>>,
+    ) -> Self {
         if let Some(ref dir) = pool_dir {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -242,6 +254,7 @@ impl VerifiedRepairMemory {
             entries: BTreeMap::new(),
             order: VecDeque::new(),
             pool_dir,
+            aex_store,
         }
     }
 
@@ -263,11 +276,17 @@ impl VerifiedRepairMemory {
 
     fn insert(&mut self, error_sig: &str, ast_shape_digest: &str, patch: Value) {
         let k = Self::key(error_sig, ast_shape_digest);
-        if let Some(ref dir) = self.pool_dir
-            && let Ok(bytes) = serde_json::to_vec(&patch)
-        {
-            let _ = std::fs::create_dir_all(dir);
-            let _ = std::fs::write(dir.join(format!("{}.json", Self::key_hex(&k))), bytes);
+        let hex = Self::key_hex(&k);
+        if let Ok(bytes) = serde_json::to_vec(&patch) {
+            if let Some(ref dir) = self.pool_dir {
+                let _ = std::fs::create_dir_all(dir);
+                let _ = std::fs::write(dir.join(format!("{hex}.json")), &bytes);
+            }
+            if let Some(ref store) = self.aex_store
+                && let Ok(guard) = store.lock()
+            {
+                let _ = guard.apperception_put(&[(format!("repair/{hex}"), bytes)]);
+            }
         }
         self.entries.insert(k, patch);
         self.order.retain(|x| x != &k);
@@ -284,8 +303,9 @@ impl VerifiedRepairMemory {
         if let Some(v) = self.entries.get(&k) {
             return Some(v.clone());
         }
+        let hex = Self::key_hex(&k);
         if let Some(ref dir) = self.pool_dir {
-            let p = dir.join(format!("{}.json", Self::key_hex(&k)));
+            let p = dir.join(format!("{hex}.json"));
             if let Ok(raw) = std::fs::read(&p)
                 && let Ok(v) = serde_json::from_slice::<Value>(&raw)
             {
@@ -294,6 +314,17 @@ impl VerifiedRepairMemory {
                 self.order.push_back(k);
                 return Some(v);
             }
+        }
+        if let Some(ref store) = self.aex_store
+            && let Ok(guard) = store.lock()
+            && let Ok(rows) = guard.apperception_scan(&format!("repair/{hex}"), 1, true)
+            && let Some((_, raw)) = rows.into_iter().next()
+            && let Ok(v) = serde_json::from_slice::<Value>(&raw)
+        {
+            self.entries.insert(k, v.clone());
+            self.order.retain(|x| x != &k);
+            self.order.push_back(k);
+            return Some(v);
         }
         None
     }
@@ -1180,6 +1211,8 @@ pub struct ShimState {
     session_key: Zeroizing<String>,
     rev_dag: Mutex<FileRevisionDag>,
     repair_mem: Mutex<VerifiedRepairMemory>,
+    aex_store: Option<std::sync::Arc<Mutex<agd_aex::AexBackend>>>,
+    repo_model_cache: Mutex<BTreeMap<[u8; 32], aessence::code_scope::CodeModel>>,
     baseline_cache: Mutex<WorkspaceBaselineCache>,
     enrichment_cache: Mutex<EnrichmentCache>,
     progress_tracker: Mutex<SessionProgressTracker>,
@@ -1313,6 +1346,12 @@ impl ShimState {
             .or_else(|| std::env::var(&args.api_key_env).ok())
             .filter(|s| !s.trim().is_empty())
             .map(Zeroizing::new);
+        let aex_store = args.aex_store_dir.as_ref().and_then(|dir| {
+            let _ = std::fs::create_dir_all(dir);
+            agd_aex::AexBackend::open(dir)
+                .ok()
+                .map(|be| Arc::new(Mutex::new(be)))
+        });
         Ok(Self {
             upstream,
             tls_config: build_tls_client_config(),
@@ -1328,7 +1367,12 @@ impl ShimState {
             workspace: args.workspace.clone(),
             session_key: generate_session_key(),
             rev_dag: Mutex::new(FileRevisionDag::new()),
-            repair_mem: Mutex::new(VerifiedRepairMemory::with_pool_dir(args.repair_pool_dir.clone())),
+            repair_mem: Mutex::new(VerifiedRepairMemory::with_backends(
+                args.repair_pool_dir.clone(),
+                aex_store.clone(),
+            )),
+            aex_store,
+            repo_model_cache: Mutex::new(BTreeMap::new()),
             baseline_cache: Mutex::new(WorkspaceBaselineCache::default()),
             enrichment_cache: Mutex::new(EnrichmentCache::default()),
             progress_tracker: Mutex::new(SessionProgressTracker::default()),
@@ -2632,10 +2676,97 @@ fn build_inline_contract_hint(rel_path: &str, content: &str) -> Option<&'static 
     None
 }
 
+fn extract_traceback_lines_for_path(query: &str, rel_path: &str) -> Vec<usize> {
+    let base = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let mut lines = Vec::new();
+    for raw in query.lines() {
+        let t = raw.trim();
+        // Python: File ".../core.py", line 1420, in ...
+        if let Some(pos) = t.find("\", line ")
+            && let Some(file_pos) = t[..pos].rfind('"')
+        {
+            let fpart = &t[file_pos + 1..pos];
+            if (fpart == rel_path || fpart.ends_with(&format!("/{rel_path}")) || fpart.ends_with(base))
+                && let Some(num_tok) = t[pos + 8..].split(|c: char| !c.is_ascii_digit()).next()
+                && let Ok(ln) = num_tok.parse::<usize>()
+                && ln > 0
+                && !lines.contains(&ln)
+            {
+                lines.push(ln);
+            }
+        }
+        // pytest/mypy/rustc: path/to/file.py:123: or --> src/lib.rs:123:4
+        let clean = t.strip_prefix("--> ").unwrap_or(t);
+        if let Some((fpath, rest)) = clean.split_once(':')
+            && (fpath == rel_path || fpath.ends_with(&format!("/{rel_path}")) || fpath.rsplit('/').next() == Some(base))
+            && let Some(num_tok) = rest.split(|c: char| !c.is_ascii_digit()).next()
+            && let Ok(ln) = num_tok.parse::<usize>()
+            && ln > 0
+            && !lines.contains(&ln)
+        {
+            lines.push(ln);
+        }
+    }
+    lines
+}
+
+fn extract_or_load_polyglot_model(
+    state: Option<&ShimState>,
+    rel_path: &str,
+    raw_src: &str,
+) -> aessence::code_scope::CodeModel {
+    let mut h = blake3::Hasher::new();
+    h.update(rel_path.as_bytes());
+    h.update(b"\0");
+    h.update(raw_src.as_bytes());
+    let key = *h.finalize().as_bytes();
+    if let Some(st) = state
+        && let Ok(guard) = st.repo_model_cache.lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return cached.clone();
+    }
+    let model = aessence::code_scope_polyglot::extract_polyglot_model(&[(rel_path, raw_src)]);
+    if let Some(st) = state {
+        if let Ok(mut guard) = st.repo_model_cache.lock() {
+            if guard.len() >= 256
+                && let Some(first_k) = guard.keys().next().copied()
+            {
+                guard.remove(&first_k);
+            }
+            guard.insert(key, model.clone());
+        }
+        if let Some(ref store) = st.aex_store
+            && let Ok(guard) = store.lock()
+        {
+            let spans: Vec<Value> = model
+                .functions
+                .iter()
+                .map(|f| json!({ "s": f.symbol, "a": f.start_line, "b": f.end_line }))
+                .collect();
+            if let Ok(bytes) = serde_json::to_vec(&spans) {
+                let hex = VerifiedRepairMemory::key_hex(&key);
+                let _ = guard.apperception_put(&[(format!("repo_model/{hex}"), bytes)]);
+            }
+        }
+    }
+    model
+}
+
+#[cfg(test)]
 fn distill_large_code_read(rel_path: &str, content: &str, query: &str) -> Option<String> {
+    distill_large_code_read_cached(None, rel_path, content, query)
+}
+
+fn distill_large_code_read_cached(
+    state: Option<&ShimState>,
+    rel_path: &str,
+    content: &str,
+    query: &str,
+) -> Option<String> {
     const MIN_BYTES: usize = 12_000;
-    const MIN_LINES: usize = 320;
-    const FN_BUDGET_BYTES: usize = 6_000;
+    const MIN_LINES: usize = 300;
+    const FN_BUDGET_BYTES: usize = 10_000;
 
     if content.len() < MIN_BYTES || content.contains("# [L") {
         return None;
@@ -2676,9 +2807,57 @@ fn distill_large_code_read(rel_path: &str, content: &str, query: &str) -> Option
         orig_lines.clone()
     };
     let raw_src = raw_lines.join("\n");
-    let model = aessence::code_scope_polyglot::extract_polyglot_model(&[(rel_path, raw_src.as_str())]);
+    let model = extract_or_load_polyglot_model(state, rel_path, raw_src.as_str());
     if model.functions.len() < 6 {
         return None;
+    }
+
+    let tb_lines = extract_traceback_lines_for_path(query, rel_path);
+    let bodies: Vec<String> = model
+        .functions
+        .iter()
+        .map(|f| {
+            let s = f.start_line.saturating_sub(1).min(raw_lines.len());
+            let e = f.end_line.min(raw_lines.len()).max(s);
+            raw_lines[s..e].join("\n")
+        })
+        .collect();
+    let short_syms: Vec<String> = model
+        .functions
+        .iter()
+        .map(|f| {
+            f.symbol
+                .rsplit("::")
+                .next()
+                .unwrap_or(&f.symbol)
+                .rsplit('.')
+                .next()
+                .unwrap_or(&f.symbol)
+                .to_string()
+        })
+        .collect();
+    let is_tb_seed: Vec<bool> = model
+        .functions
+        .iter()
+        .map(|f| tb_lines.iter().any(|&ln| ln >= f.start_line && ln <= f.end_line))
+        .collect();
+    let mut is_neighbor = vec![false; model.functions.len()];
+    for (si, &seed) in is_tb_seed.iter().enumerate() {
+        if !seed {
+            continue;
+        }
+        let s_sym = &short_syms[si];
+        let s_body = &bodies[si];
+        for (gi, g_sym) in short_syms.iter().enumerate() {
+            if gi == si || is_tb_seed[gi] {
+                continue;
+            }
+            if (g_sym.len() >= 4 && s_body.contains(g_sym.as_str()))
+                || (s_sym.len() >= 4 && bodies[gi].contains(s_sym.as_str()))
+            {
+                is_neighbor[gi] = true;
+            }
+        }
     }
 
     let retriever = aessence::tiny_models::TinySpanRetriever::pretrained_default();
@@ -2688,13 +2867,16 @@ fn distill_large_code_read(rel_path: &str, content: &str, query: &str) -> Option
         .iter()
         .enumerate()
         .map(|(i, f)| {
-            let s = f.start_line.saturating_sub(1).min(raw_lines.len());
-            let e = f.end_line.min(raw_lines.len()).max(s);
-            let slice = raw_lines[s..e].join("\n");
-            let mut sc = retriever.score(query, &f.symbol, &slice);
+            let slice = &bodies[i];
+            let mut sc = retriever.score(query, &f.symbol, slice);
             let sym_l = f.symbol.to_ascii_lowercase();
             if sym_l.len() >= 3 && q_low.contains(&sym_l) {
                 sc += 10.0;
+            }
+            if is_tb_seed[i] {
+                sc += 50.0;
+            } else if is_neighbor[i] {
+                sc += 20.0;
             }
             (i, sc, slice.len())
         })
@@ -2780,6 +2962,32 @@ fn distill_large_code_read(rel_path: &str, content: &str, query: &str) -> Option
     }
 }
 
+fn read_tool_supports_line_range(req_json: &Value) -> bool {
+    let Some(tools) = req_json.get("tools").and_then(Value::as_array) else {
+        return false;
+    };
+    tools.iter().any(|t| {
+        let name = t
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .or_else(|| t.get("name").and_then(Value::as_str))
+            .unwrap_or("");
+        if !matches!(name, "read_file" | "read" | "view_file" | "get_file") {
+            return false;
+        }
+        let props = t
+            .pointer("/function/parameters/properties")
+            .or_else(|| t.pointer("/input_schema/properties"))
+            .or_else(|| t.pointer("/parameters/properties"))
+            .and_then(Value::as_object);
+        props.is_some_and(|p| {
+            ["start_line", "end_line", "offset", "limit", "from_line", "to_line"]
+                .iter()
+                .any(|k| p.contains_key(*k))
+        })
+    })
+}
+
 /// Strictly memoized, KV-prefix-invariant local workspace enrichment + oracle probe.
 /// Each tool message suffix is computed at most ONCE and cached verbatim in `enrichment_cache`,
 /// so subsequent disk edits never retroactively mutate historical messages.
@@ -2788,6 +2996,7 @@ async fn enrich_and_probe_workspace_messages_cached(
     ws_root: &std::path::Path,
     state: &ShimState,
 ) -> usize {
+    let can_expand_ranges = read_tool_supports_line_range(req_json);
     let Some(msgs) = req_json.get_mut("messages").and_then(Value::as_array_mut) else {
         return 0;
     };
@@ -2802,6 +3011,7 @@ async fn enrich_and_probe_workspace_messages_cached(
         })
         .unwrap_or_default();
     let mut read_path_by_id: BTreeMap<String, String> = BTreeMap::new();
+    let mut ranged_read_ids: BTreeSet<String> = BTreeSet::new();
     let mut latest_diag = String::new();
     for m in msgs.iter() {
         if let Some(tcs) = m.get("tool_calls").and_then(Value::as_array) {
@@ -2816,6 +3026,12 @@ async fn enrich_and_probe_workspace_messages_cached(
                         .find_map(|k| aj.get(k).and_then(Value::as_str))
                 {
                     read_path_by_id.insert(id.to_string(), p.to_string());
+                    if ["start_line", "end_line", "offset", "limit", "from_line", "to_line"]
+                        .into_iter()
+                        .any(|k| aj.get(k).is_some_and(|v| !v.is_null()))
+                    {
+                        ranged_read_ids.insert(id.to_string());
+                    }
                 }
             }
         } else if m.get("role").and_then(Value::as_str) == Some("tool")
@@ -2866,8 +3082,10 @@ async fn enrich_and_probe_workspace_messages_cached(
             continue;
         }
         if let Some(rel_p) = read_path_by_id.get(&tcid)
+            && can_expand_ranges
+            && !ranged_read_ids.contains(&tcid)
             && content.len() >= 12_000
-            && let Some(sliced) = distill_large_code_read(rel_p, &content, &slice_query)
+            && let Some(sliced) = distill_large_code_read_cached(Some(state), rel_p, &content, &slice_query)
         {
             let mut ec = state.enrichment_cache.lock().unwrap_or_else(|e| e.into_inner());
             ec.insert(cache_key, format!("\x00REPLACE:{sliced}"));
@@ -4833,7 +5051,488 @@ fn generate_py_module_candidates(src: &str) -> Vec<String> {
     cands
 }
 
-fn try_inline_local_python_repair(ws_root: &std::path::Path, last_txt: &str) -> Option<Value> {
+fn is_safe_pytest_cmd_str(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.len() > 200
+        || s.contains('\n')
+        || s.contains('\r')
+        || s.contains("&&")
+        || s.contains("||")
+        || s.contains(";;")
+        || s.contains("$(")
+    {
+        return false;
+    }
+    let mut in_single = false;
+    let mut in_double = false;
+    for b in s.bytes() {
+        match b {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'`' => return false,
+            b';' | b'|' | b'>' | b'<' | b'&' if !in_single && !in_double => return false,
+            _ => {}
+        }
+    }
+    if in_single || in_double {
+        return false;
+    }
+    let mut cur = s;
+    if let Some(rest) = cur.strip_prefix("PYTHONPATH=") {
+        let Some((val, after)) = rest.split_once(char::is_whitespace) else {
+            return false;
+        };
+        if val.is_empty()
+            || val.contains("..")
+            || !val
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b':' | b'-'))
+        {
+            return false;
+        }
+        cur = after.trim_start();
+    }
+    let low = cur.to_ascii_lowercase();
+    low.starts_with("pytest ")
+        || low == "pytest"
+        || low.starts_with("python3 -m pytest ")
+        || low == "python3 -m pytest"
+}
+
+fn split_quoted_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '\\' if in_double => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    args
+}
+
+fn extract_safe_pytest_cmd(req_json: &Value, prompt: &str) -> Option<String> {
+    if let Some(msgs) = req_json.get("messages").and_then(Value::as_array) {
+        for m in msgs.iter().rev() {
+            if m.get("role").and_then(Value::as_str) != Some("assistant") {
+                continue;
+            }
+            let Some(tcs) = m.get("tool_calls").and_then(Value::as_array) else {
+                continue;
+            };
+            for tc in tcs.iter().rev() {
+                let name = tc
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !matches!(name.as_str(), "bash" | "shell" | "run_command" | "exec") {
+                    continue;
+                }
+                let Some(arg_raw) = tc.pointer("/function/arguments").and_then(Value::as_str) else {
+                    continue;
+                };
+                if let Ok(v) = serde_json::from_str::<Value>(arg_raw)
+                    && let Some(cmd) = ["command", "cmd", "CommandLine"]
+                        .into_iter()
+                        .find_map(|k| v.get(k).and_then(Value::as_str))
+                    && is_safe_pytest_cmd_str(cmd)
+                {
+                    return Some(cmd.trim().to_string());
+                }
+            }
+        }
+    }
+    let mut rest = prompt;
+    while let Some(open) = rest.find('`') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('`') else {
+            break;
+        };
+        let span = after[..close].trim();
+        rest = &after[close + 1..];
+        if is_safe_pytest_cmd_str(span) {
+            return Some(span.to_string());
+        }
+    }
+    None
+}
+
+fn try_inline_local_python_cegar_protocol(
+    req_json: &Value,
+    prompt: &str,
+    ws_root: &std::path::Path,
+    last_txt: &str,
+) -> Option<Value> {
+    let extracted_pytest = extract_safe_pytest_cmd(req_json, prompt);
+    let run_check_in_dir = |dir: &std::path::Path, tb_file: &str| -> Option<String> {
+        let test_path = ws_root.join("tests");
+        let has_root_py_test = std::fs::read_dir(ws_root).is_ok_and(|rd| {
+            rd.flatten().any(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                n.starts_with("test_") && n.ends_with(".py")
+            })
+        });
+        let (cmd_args, verify_cmd): (Vec<String>, String) = if let Some(ref py_cmd) = extracted_pytest {
+            let mut tokens = split_quoted_args(py_cmd);
+            if tokens.first().is_some_and(|t| t.starts_with("PYTHONPATH=")) {
+                tokens.remove(0);
+            }
+            if tokens.first().is_some_and(|t| t.eq_ignore_ascii_case("pytest")) {
+                tokens.remove(0);
+            } else if tokens.len() >= 3
+                && tokens[0] == "python3"
+                && tokens[1] == "-m"
+                && tokens[2].eq_ignore_ascii_case("pytest")
+            {
+                tokens.drain(0..3);
+            }
+            let mut args = vec!["-m".into(), "pytest".into()];
+            args.extend(tokens);
+            (args, py_cmd.clone())
+        } else if test_path.is_dir()
+            && (last_txt.contains("::test_")
+                || last_txt.contains("FAILED tests/")
+                || last_txt.contains("pytest"))
+        {
+            let target = last_txt
+                .split_whitespace()
+                .find(|t| t.starts_with("tests/test_") && t.contains(".py"))
+                .map(|t| {
+                    t.split("::")
+                        .next()
+                        .unwrap_or(t)
+                        .trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | ',' | ')'))
+                })
+                .unwrap_or("tests/");
+            let args = vec![
+                "-m".into(),
+                "pytest".into(),
+                "-p".into(),
+                "no:asyncio".into(),
+                target.into(),
+                "-q".into(),
+            ];
+            let vcmd = format!("pytest -p no:asyncio {target} -q");
+            (args, vcmd)
+        } else if ws_root.join("run_tests.py").is_file() {
+            (vec!["run_tests.py".into()], "python3 run_tests.py".into())
+        } else if tb_file.contains("test_") || test_path.is_dir() || has_root_py_test {
+            (
+                vec!["-m".into(), "unittest".into(), "-q".into()],
+                "python3 -m unittest -q".into(),
+            )
+        } else {
+            return None;
+        };
+        let mut cmd = std::process::Command::new("python3");
+        cmd.args(&cmd_args).current_dir(dir);
+        let pp = format!("{}:{}", dir.join("src").display(), dir.display());
+        cmd.env("PYTHONPATH", pp);
+        cmd.output().ok().filter(|o| o.status.success()).map(|_| verify_cmd)
+    };
+
+    fn copy_small_ws_for_cegar(
+        src: &std::path::Path,
+        dst: &std::path::Path,
+        files_left: &mut usize,
+        bytes_left: &mut u64,
+    ) -> std::io::Result<()> {
+        if *files_left == 0 || *bytes_left == 0 {
+            return Ok(());
+        }
+        std::fs::create_dir_all(dst)?;
+        for ent in std::fs::read_dir(src)? {
+            if *files_left == 0 || *bytes_left == 0 {
+                break;
+            }
+            let ent = ent?;
+            let name = ent.file_name().to_string_lossy().to_string();
+            if matches!(
+                name.as_str(),
+                ".git" | "target" | "node_modules" | "__pycache__" | ".pytest_cache" | ".venv" | "venv"
+            ) {
+                continue;
+            }
+            let sp = ent.path();
+            let dp = dst.join(&name);
+            let ty = ent.file_type()?;
+            if ty.is_dir() {
+                copy_small_ws_for_cegar(&sp, &dp, files_left, bytes_left)?;
+            } else if ty.is_file() {
+                let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                if sz <= *bytes_left {
+                    std::fs::copy(&sp, &dp)?;
+                    *files_left = files_left.saturating_sub(1);
+                    *bytes_left = bytes_left.saturating_sub(sz);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let copy_py_ws = |dst_root: &std::path::Path| {
+        let mut files_left = 256usize;
+        let mut bytes_left = 8u64 * 1024 * 1024;
+        let _ = copy_small_ws_for_cegar(ws_root, dst_root, &mut files_left, &mut bytes_left);
+    };
+
+    // Pattern A: Missing __deepcopy__ on a Python class failing copy.deepcopy()
+    if last_txt.contains("deepcopy")
+        && (last_txt.contains("TypeError") || last_txt.contains("AttributeError"))
+    {
+        let mut py_files = Vec::new();
+        collect_local_source_files(ws_root, &mut py_files, 96);
+        for p in py_files {
+            if p.extension().and_then(|e| e.to_str()) != Some("py") {
+                continue;
+            }
+            let Ok(rel) = p.strip_prefix(ws_root) else { continue };
+            let rel_s = rel.to_string_lossy().to_string();
+            if rel_s.contains("test_") || rel_s.starts_with("tests/") {
+                continue;
+            }
+            let Ok(src) = std::fs::read_to_string(&p) else { continue };
+            if src.contains("def __deepcopy__") || !src.contains("class ") {
+                continue;
+            }
+            let lines: Vec<&str> = src.lines().collect();
+            let mut class_idx = None;
+            let mut init_attr = None;
+            let mut class_name = String::new();
+            for (i, line) in lines.iter().enumerate() {
+                if let Some(rest) = line.strip_prefix("class ")
+                    && let Some(cname) = rest.split(['(', ':', ' ']).next()
+                    && !cname.is_empty()
+                    && last_txt.contains(cname)
+                {
+                    class_idx = Some(i);
+                    class_name = cname.to_string();
+                    break;
+                }
+            }
+            let Some(ci) = class_idx else { continue };
+            let mut insert_at = lines.len();
+            let mut method_indent = "    ".to_string();
+            let mut in_init = false;
+            for (j, line) in lines.iter().enumerate().skip(ci + 1) {
+                let t = line.trim();
+                if !t.is_empty() && !line.starts_with(' ') && !line.starts_with('\t') {
+                    insert_at = j;
+                    break;
+                }
+                if t.starts_with("def ") {
+                    method_indent = line
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .collect();
+                    in_init = t.starts_with("def __init__(");
+                } else if in_init
+                    && let Some(rest) = t.strip_prefix("self.")
+                    && let Some((attr, _)) = rest.split_once('=')
+                {
+                    let a = attr.trim();
+                    if !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        init_attr = Some(a.to_string());
+                        in_init = false;
+                    }
+                }
+            }
+            let snippet = match init_attr {
+                Some(ref attr) => format!(
+                    "\n{method_indent}def __deepcopy__(self, memo):\n{method_indent}    return self.__class__(self.{attr})\n"
+                ),
+                None => format!(
+                    "\n{method_indent}def __deepcopy__(self, memo):\n{method_indent}    cls = self.__class__\n{method_indent}    result = cls.__new__(cls)\n{method_indent}    memo[id(self)] = result\n{method_indent}    for k, v in self.__dict__.items():\n{method_indent}        setattr(result, k, v)\n{method_indent}    return result\n"
+                ),
+            };
+            let mut new_lines: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
+            new_lines.insert(insert_at, snippet);
+            let new_src = new_lines.join("\n") + if src.ends_with('\n') { "\n" } else { "" };
+            let _ = class_name;
+
+            let tmp_path = std::env::temp_dir().join(format!(
+                "agd_cegar_dc_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            if std::fs::create_dir_all(&tmp_path).is_err() {
+                return None;
+            }
+            let tmp = OracleTmpGuard(tmp_path);
+            copy_py_ws(&tmp.0);
+            let dst_file = tmp.0.join(&rel_s);
+            if std::fs::write(&dst_file, &new_src).is_ok()
+                && let Some(verify_cmd) = run_check_in_dir(&tmp.0, &rel_s)
+            {
+                let args = serde_json::to_string(&json!({
+                    "path": rel_s,
+                    "old_string": src,
+                    "new_string": new_src
+                }))
+                .ok()?;
+                let verify_args = serde_json::to_string(&json!({ "command": verify_cmd })).ok()?;
+                return Some(json!({
+                    "id": "chatcmpl-local-cegar-dc",
+                    "object": "chat.completion",
+                    "model": "local-verified",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_local_cegar_0",
+                                    "type": "function",
+                                    "function": { "name": "edit_file", "arguments": args }
+                                },
+                                {
+                                    "index": 1,
+                                    "id": "call_local_cegar_verify",
+                                    "type": "function",
+                                    "function": { "name": "bash", "arguments": verify_args }
+                                }
+                            ]
+                        },
+                        "finish_reason": "tool_calls"
+                    }],
+                    "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 }
+                }));
+            }
+        }
+    }
+
+    // Pattern B: Missing stdlib module import (`NameError: name '<sym>' is not defined`)
+    if let Some(pos) = last_txt.find("NameError: name '")
+        && let Some(end) = last_txt[pos + 17..].find('\'')
+    {
+        let sym = &last_txt[pos + 17..pos + 17 + end];
+        const STDLIB: &[&str] = &[
+            "re", "json", "math", "os", "sys", "copy", "datetime", "collections",
+            "itertools", "functools", "pathlib", "csv", "io",
+        ];
+        if STDLIB.contains(&sym) {
+            let mut rel_target: Option<String> = None;
+            for line in last_txt.lines().rev() {
+                if let Some(lp) = line.find("\", line ")
+                    && let Some(fp) = line[..lp].rfind('"')
+                {
+                    let f = &line[fp + 1..lp];
+                    if f.ends_with(".py") {
+                        let base = f.rsplit('/').next().unwrap_or(f);
+                        let rel_opt = f
+                            .strip_prefix(&format!("{}/", ws_root.display()))
+                            .map(str::to_string)
+                            .or_else(|| ws_root.join(f).is_file().then(|| f.to_string()))
+                            .or_else(|| ws_root.join(base).is_file().then(|| base.to_string()));
+                        if let Some(r) = rel_opt
+                            && !r.contains("test_")
+                        {
+                            rel_target = Some(r);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(rel_s) = rel_target
+                && let Ok(src) = std::fs::read_to_string(ws_root.join(&rel_s))
+                && !src.contains(&format!("import {sym}"))
+            {
+                let old_first = src.lines().next().unwrap_or("").to_string();
+                let new_src = format!("import {sym}\n{src}");
+                let tmp_path = std::env::temp_dir().join(format!(
+                    "agd_cegar_imp_{}_{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                ));
+                if std::fs::create_dir_all(&tmp_path).is_err() {
+                    return None;
+                }
+                let tmp = OracleTmpGuard(tmp_path);
+                copy_py_ws(&tmp.0);
+                if std::fs::write(tmp.0.join(&rel_s), &new_src).is_ok()
+                    && let Some(verify_cmd) = run_check_in_dir(&tmp.0, &rel_s)
+                {
+                    let new_first = format!("import {sym}\n{old_first}");
+                    let args = serde_json::to_string(&json!({
+                        "path": rel_s,
+                        "old_string": old_first,
+                        "new_string": new_first
+                    }))
+                    .ok()?;
+                    let verify_args =
+                        serde_json::to_string(&json!({ "command": verify_cmd })).ok()?;
+                    return Some(json!({
+                        "id": "chatcmpl-local-cegar-imp",
+                        "object": "chat.completion",
+                        "model": "local-verified",
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_local_cegar_imp",
+                                        "type": "function",
+                                        "function": { "name": "edit_file", "arguments": args }
+                                    },
+                                    {
+                                        "index": 1,
+                                        "id": "call_local_cegar_verify",
+                                        "type": "function",
+                                        "function": { "name": "bash", "arguments": verify_args }
+                                    }
+                                ]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 }
+                    }));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn try_inline_local_python_repair(
+    req_json: &Value,
+    prompt: &str,
+    ws_root: &std::path::Path,
+    last_txt: &str,
+) -> Option<Value> {
+    if let Some(proto) = try_inline_local_python_cegar_protocol(req_json, prompt, ws_root, last_txt)
+    {
+        return Some(proto);
+    }
     if !ws_root.join("cases.py").is_file() || !ws_root.join("run_tests.py").is_file() {
         return None;
     }
@@ -5029,7 +5728,7 @@ fn try_inline_local_repair_short_circuit(
         return None;
     }
     if !ws_root.join("Cargo.toml").is_file() {
-        return try_inline_local_python_repair(ws_root, diag_txt);
+        return try_inline_local_python_repair(req_json, prompt, ws_root, diag_txt);
     }
     if !(diag_txt.contains("FAILED") || diag_txt.contains("panicked at") || diag_txt.contains("error[E")) {
         return None;
@@ -6143,6 +6842,7 @@ mod tests {
             enable_local_oracle: false,
             workspace: None,
             repair_pool_dir: None,
+            aex_store_dir: None,
             print_env: None,
         })
         .await
@@ -6232,6 +6932,7 @@ mod tests {
             enable_local_oracle: false,
             workspace: None,
             repair_pool_dir: None,
+            aex_store_dir: None,
             print_env: None,
         })
         .await
@@ -6379,6 +7080,7 @@ mod tests {
             enable_local_oracle: true,
             workspace: None,
             repair_pool_dir: None,
+            aex_store_dir: None,
             print_env: None,
         })
         .await
@@ -6438,6 +7140,7 @@ mod tests {
             enable_local_oracle: false,
             workspace: Some(dir.path().to_path_buf()),
             repair_pool_dir: None,
+            aex_store_dir: None,
             print_env: None,
         })
         .await
@@ -6473,6 +7176,7 @@ mod tests {
             enable_local_oracle: true,
             workspace: None,
             repair_pool_dir: None,
+            aex_store_dir: None,
             print_env: None,
         })
         .await
@@ -6546,6 +7250,7 @@ mod tests {
             enable_local_oracle: true,
             workspace: None,
             repair_pool_dir: None,
+            aex_store_dir: None,
             print_env: None,
         })
         .await
@@ -6718,6 +7423,7 @@ mod tests {
             enable_local_oracle: true,
             workspace: Some(dir.path().to_path_buf()),
             repair_pool_dir: None,
+            aex_store_dir: None,
             print_env: None,
         })
         .await
@@ -6808,6 +7514,7 @@ mod tests {
             enable_local_oracle: true,
             workspace: None,
             repair_pool_dir: None,
+            aex_store_dir: None,
             print_env: None,
         })
         .await
@@ -6891,6 +7598,7 @@ mod tests {
             enable_local_oracle: false,
             workspace: Some(dir.path().to_path_buf()),
             repair_pool_dir: None,
+            aex_store_dir: None,
             print_env: None,
         };
         let state = ShimState::from_args(&args).unwrap();
@@ -6950,6 +7658,7 @@ mod tests {
             enable_local_oracle: false,
             workspace: Some(dir.path().to_path_buf()),
             repair_pool_dir: None,
+            aex_store_dir: None,
             print_env: None,
         };
         let state = ShimState::from_args(&args).unwrap();
@@ -7033,6 +7742,7 @@ mod tests {
             enable_local_oracle: true,
             workspace: Some(dir.path().to_path_buf()),
             repair_pool_dir: None,
+            aex_store_dir: None,
             print_env: None,
         })
         .await
@@ -7158,7 +7868,12 @@ mod tests {
         )
         .unwrap();
 
-        let resp = try_inline_local_python_repair(dir.path(), "FAIL wrap.fit\nSKIP suite dates")
+        let resp = try_inline_local_python_repair(
+            &json!({}),
+            "",
+            dir.path(),
+            "FAIL wrap.fit\nSKIP suite dates",
+        )
             .expect("expected verified multi-module local repair");
         assert_eq!(resp["usage"]["total_tokens"], 0);
         let tcs = resp["choices"][0]["message"]["tool_calls"].as_array().unwrap();
@@ -7180,6 +7895,7 @@ mod tests {
             enable_local_oracle: true,
             workspace: Some(dir.path().to_path_buf()),
             repair_pool_dir: None,
+            aex_store_dir: None,
             print_env: None,
         };
         let state = ShimState::from_args(&args).unwrap();
@@ -7513,5 +8229,265 @@ mod tests {
         assert!(build_inline_contract_hint("tests/foo.rs", rs_stub).is_none());
         assert!(build_inline_contract_hint("README.md", spec_md).is_none());
         assert!(build_inline_contract_hint("roman.py", "def to_roman(n):\n    return 'I'\n").is_none());
+    }
+
+    #[test]
+    fn aex_repo_dag_persists_models_and_repairs_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("aex_store");
+        let args = ShimArgs {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upstream: "http://127.0.0.1:9".to_string(),
+            api_key: None,
+            api_key_env: "AGD_API_KEY".to_string(),
+            tenant: None,
+            disable_delta: false,
+            disable_zk_cache: false,
+            enable_gbnf_patch: false,
+            enable_compact_out: false,
+            disable_compact_out: false,
+            enable_local_oracle: false,
+            workspace: None,
+            repair_pool_dir: None,
+            aex_store_dir: Some(store_dir.clone()),
+            print_env: None,
+        };
+        {
+            let st = ShimState::from_args(&args).unwrap();
+            assert!(st.aex_store.is_some());
+            let mut mem = st.repair_mem.lock().unwrap();
+            mem.insert("AssertionError: x", "sig-v1", json!({"path":"a.py","old":"1","new":"2"}));
+        }
+        {
+            let st2 = ShimState::from_args(&args).unwrap();
+            let mut mem2 = st2.repair_mem.lock().unwrap();
+            let loaded = mem2.get("AssertionError: x", "sig-v1").expect("repair must persist across restart via aex_store");
+            assert_eq!(loaded["path"], "a.py");
+        }
+    }
+
+    #[tokio::test]
+    async fn distill_large_code_read_prioritizes_traceback_line_and_intra_file_callee() {
+        let mut lines = Vec::new();
+        let mut ln = 1usize;
+        for i in 0..10 {
+            let name = if i == 5 {
+                "failing_entry".to_string()
+            } else if i == 2 {
+                "helper_target".to_string()
+            } else {
+                format!("cold_func_{i}")
+            };
+            lines.push(format!("{ln}|def {name}(value, ctx):"));
+            ln += 1;
+            for j in 0..38 {
+                let stmt = if i == 5 && j == 10 {
+                    "    res = helper_target(value, ctx)".to_string()
+                } else {
+                    format!("    step_{j} = f'work item {j} in function {name}' + str(value)")
+                };
+                lines.push(format!("{ln}|{stmt}"));
+                ln += 1;
+            }
+            lines.push(format!("{ln}|    return 0"));
+            ln += 1;
+        }
+        let big = lines.join("\n");
+        assert!(big.len() >= 12_000 && lines.len() >= 300);
+        let tb_query = "Traceback:\n  File \"core.py\", line 212, in failing_entry\nAssertionError";
+        let sliced = distill_large_code_read("core.py", &big, tb_query).expect("expected causal slice");
+        assert!(sliced.len() < (big.len() * 75) / 100);
+        assert!(sliced.contains("def failing_entry(value, ctx):"));
+        assert!(sliced.contains("def helper_target(value, ctx):"));
+        assert!(sliced.contains("omitted; read line range to expand"));
+
+        // Targeted ranged read_file must never be collapsed by enrich_messages_with_workspace_context
+        let ws = tempfile::tempdir().unwrap();
+        let args = ShimArgs {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upstream: "http://127.0.0.1:9".to_string(),
+            api_key: None,
+            api_key_env: "AGD_API_KEY".to_string(),
+            tenant: None,
+            disable_delta: false,
+            disable_zk_cache: false,
+            enable_gbnf_patch: false,
+            enable_compact_out: false,
+            disable_compact_out: false,
+            enable_local_oracle: false,
+            workspace: Some(ws.path().to_path_buf()),
+            repair_pool_dir: None,
+            aex_store_dir: None,
+            print_env: None,
+        };
+        let st = ShimState::from_args(&args).unwrap();
+        // Tool-schema capability guard + ranged read preservation:
+        // 1. When read_file declares start_line/end_line: ranged read stays verbatim, full read collapses.
+        let mut req_ranged = json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "start_line": { "type": "integer" },
+                            "end_line": { "type": "integer" }
+                        }
+                    }
+                }
+            }],
+            "messages": [
+                { "role": "user", "content": "fix failing_entry" },
+                { "role": "assistant", "tool_calls": [
+                    {
+                        "id": "call_ranged",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": "{\"path\":\"core.py\",\"start_line\":1,\"end_line\":400}"
+                        }
+                    },
+                    {
+                        "id": "call_full_expandable",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": "{\"path\":\"core.py\"}"
+                        }
+                    }
+                ]},
+                { "role": "tool", "tool_call_id": "call_ranged", "content": big },
+                { "role": "tool", "tool_call_id": "call_full_expandable", "content": big }
+            ]
+        });
+        let _ = enrich_and_probe_workspace_messages_cached(&mut req_ranged, ws.path(), &st).await;
+        assert_eq!(req_ranged["messages"][2]["content"].as_str().unwrap(), big);
+        assert!(
+            req_ranged["messages"][3]["content"]
+                .as_str()
+                .unwrap()
+                .contains("omitted; read line range to expand")
+        );
+
+        // 2. When read_file only declares path (no line-range params), full read must NOT collapse.
+        let mut req_no_range = json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": { "path": { "type": "string" } }
+                    }
+                }
+            }],
+            "messages": [
+                { "role": "user", "content": "fix failing_entry" },
+                { "role": "assistant", "tool_calls": [{
+                    "id": "call_full_only",
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "arguments": "{\"path\":\"core.py\"}"
+                    }
+                }]},
+                { "role": "tool", "tool_call_id": "call_full_only", "content": big }
+            ]
+        });
+        let _ = enrich_and_probe_workspace_messages_cached(&mut req_no_range, ws.path(), &st).await;
+        assert_eq!(req_no_range["messages"][2]["content"].as_str().unwrap(), big);
+    }
+
+    #[test]
+    fn local_python_cegar_synthesizes_and_verifies_missing_deepcopy_and_nameerror_import() {
+        let td1 = tempfile::tempdir().unwrap();
+        std::fs::write(
+            td1.path().join("tzmod.py"),
+            "class MyTz:\n    def __init__(self, raw_offset):\n        self._raw_offset = raw_offset\n",
+        )
+        .unwrap();
+        std::fs::write(
+            td1.path().join("test_tz.py"),
+            "import copy, unittest\nfrom tzmod import MyTz\nclass T(unittest.TestCase):\n    def test_dc(self):\n        x = MyTz('+02:00')\n        y = copy.deepcopy(x)\n        self.assertEqual(y._raw_offset, '+02:00')\n",
+        )
+        .unwrap();
+        let empty_req = json!({});
+        let diag_dc = "ERROR: test_dc (test_tz.T)\nTypeError: MyTz.__init__() missing 1 required positional argument: 'raw_offset' during deepcopy";
+        let fix_dc = try_inline_local_python_cegar_protocol(&empty_req, "", td1.path(), diag_dc)
+            .expect("expected verified __deepcopy__ synthesis");
+        assert!(fix_dc["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap()
+            .contains("def __deepcopy__"));
+
+        let td2 = tempfile::tempdir().unwrap();
+        std::fs::write(
+            td2.path().join("calc.py"),
+            "def sq(x):\n    return math.isqrt(x)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            td2.path().join("test_calc.py"),
+            "import unittest\nfrom calc import sq\nclass T(unittest.TestCase):\n    def test_sq(self):\n        self.assertEqual(sq(9), 3)\n",
+        )
+        .unwrap();
+        let diag_imp = "Traceback (most recent call last):\n  File \"calc.py\", line 2, in sq\nNameError: name 'math' is not defined";
+        let fix_imp = try_inline_local_python_cegar_protocol(&empty_req, "", td2.path(), diag_imp)
+            .expect("expected verified stdlib import synthesis");
+        assert!(fix_imp["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap()
+            .contains("import math"));
+
+        // Pytest-style test (no unittest.TestCase) where tool output omits the word "pytest"
+        let td3 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(td3.path().join("tests")).unwrap();
+        std::fs::write(
+            td3.path().join("tzmod.py"),
+            "class MyTz:\n    def __init__(self, raw_offset):\n        self._raw_offset = raw_offset\n",
+        )
+        .unwrap();
+        std::fs::write(
+            td3.path().join("test.toml"),
+            "title = \"fixture\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            td3.path().join("tests/test_api.py"),
+            "import copy, pathlib\nfrom tzmod import MyTz\ndef test_deepcopy():\n    assert pathlib.Path('test.toml').is_file()\n    x = MyTz('+02:00')\n    y = copy.deepcopy(x)\n    assert y._raw_offset == '+02:00'\ndef test_slow():\n    assert False\n",
+        )
+        .unwrap();
+        let req_pt = json!({
+            "messages": [
+                { "role": "user", "content": "Fix tests/test_api.py." },
+                { "role": "assistant", "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "bash",
+                        "arguments": "{\"command\": \"pytest -p no:asyncio tests/test_api.py -k 'not slow'\"}"
+                    }
+                }]},
+                { "role": "tool", "tool_call_id": "call_1", "content": "FAILED tests/test_api.py::test_deepcopy - TypeError: MyTz.__init__() missing 1 required positional argument: 'raw_offset'" }
+            ]
+        });
+        let diag_pt = "FAILED tests/test_api.py::test_deepcopy - TypeError: MyTz.__init__() missing 1 required positional argument: 'raw_offset' during deepcopy";
+        let fix_pt = try_inline_local_python_cegar_protocol(&req_pt, "", td3.path(), diag_pt)
+            .expect("expected verified pytest __deepcopy__ synthesis");
+        let tcs = fix_pt["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .unwrap();
+        assert_eq!(tcs.len(), 2, "must fuse edit_file + verify bash call");
+        assert!(tcs[0]["function"]["arguments"]
+            .as_str()
+            .unwrap()
+            .contains("def __deepcopy__"));
+        assert_eq!(tcs[1]["id"], "call_local_cegar_verify");
+        assert!(tcs[1]["function"]["arguments"]
+            .as_str()
+            .unwrap()
+            .contains("not slow"));
     }
 }

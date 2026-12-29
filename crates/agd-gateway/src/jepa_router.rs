@@ -1439,6 +1439,104 @@ pub fn warm_standard_beats_cold_fast(std_model: &str, fast_model: &str) -> bool 
     std_cached < fast_in && (std_out / fast_out.max(0.01)) < 5.0
 }
 
+/// Return `true` when a high-spread Turn-1 high-risk codegen request should use
+/// the Architect (Frontier spec) -> Editor (Fast/Tier-0 tool calls) split.
+pub fn should_run_architect_editor_split(
+    req_json: &Value,
+    std_model: &str,
+    fast_model: &str,
+    features: &RequestFeatures,
+    high_risk: bool,
+    use_hosted_fast: bool,
+) -> bool {
+    if !high_risk || features.repeat_loop || features.total_chars > 12_000 {
+        return false;
+    }
+    if std_model == fast_model && !use_hosted_fast {
+        return false;
+    }
+    if !use_hosted_fast {
+        let (Some((_, _, std_out)), Some((_, _, fast_out))) = (
+            estimate_model_price_usd_per_mtok(std_model),
+            estimate_model_price_usd_per_mtok(fast_model),
+        ) else {
+            return false;
+        };
+        if std_out / fast_out.max(0.01) < 5.0 {
+            return false;
+        }
+    }
+    if crate::api_limits_v11::has_real_assistant_turn(
+        req_json,
+        crate::openai_proxy::UsageDialect::OpenAi,
+    ) {
+        return false;
+    }
+    let has_edit_or_write_tool = req_json
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| {
+            tools.iter().any(|t| {
+                let name = t
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .or_else(|| t.get("name").and_then(Value::as_str))
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                matches!(name.as_str(), "edit_file" | "write_file" | "replace" | "str_replace")
+            })
+        });
+    if !has_edit_or_write_tool {
+        return false;
+    }
+    let Some(msgs) = req_json.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    let max_listing_files = msgs
+        .iter()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+        .filter_map(|m| m.get("content").and_then(Value::as_str))
+        .map(|txt| {
+            txt.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.contains(' ') && (l.contains('/') || l.contains('.')))
+                .count()
+        })
+        .max()
+        .unwrap_or(0);
+    if max_listing_files > 20 {
+        return false;
+    }
+    let prompt_low = msgs
+        .iter()
+        .find_map(|m| {
+            if m.get("role").and_then(Value::as_str) == Some("user") {
+                m.get("content").and_then(Value::as_str)
+            } else {
+                None
+            }
+        })
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if use_hosted_fast
+        && (features.total_chars > 10_000
+            || prompt_low.contains(".rs")
+            || prompt_low.contains("cargo "))
+    {
+        return false;
+    }
+    [
+        "implement ",
+        "complete ",
+        "notimplementederror",
+        "todo!()",
+        "add ",
+        "write ",
+    ]
+    .iter()
+    .any(|kw| prompt_low.contains(kw))
+}
+
 /// Price-spread-aware cascade gate.
 ///
 /// Against expensive frontier tiers (`out_spread >= 5x` or `in_spread >= 4x`), speculating on
@@ -2293,6 +2391,83 @@ mod tests {
             &feats,
             false,
             1_500
+        ));
+    }
+
+    #[test]
+    fn architect_editor_split_triggers_only_on_high_spread_turn1_high_risk_codegen() {
+        let req = serde_json::json!({
+            "tools": [
+                { "type": "function", "function": { "name": "edit_file", "parameters": { "type": "object", "properties": {} } } }
+            ],
+            "messages": [
+                { "role": "user", "content": "Implement the CLI in `inventory_cli.py` using `argv`." },
+                { "role": "assistant", "tool_calls": [{ "id": "call_scout_0", "type": "function", "function": { "name": "list_files", "arguments": "{}" } }] },
+                { "role": "tool", "tool_call_id": "call_scout_0", "content": "inventory_cli.py\nCONVENTIONS.md\ntest_cli.py" }
+            ]
+        });
+        let f = extract_request_features(&req);
+        assert!(is_high_risk_fast_tier_task(&req));
+        assert!(should_run_architect_editor_split(
+            &req,
+            "hf:moonshotai/Kimi-K3.1-Pro",
+            "hf:zai-org/GLM-5.3-Flash",
+            &f,
+            true,
+            false
+        ));
+        assert!(!should_run_architect_editor_split(
+            &req,
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash",
+            "hf:zai-org/GLM-5.3-Flash",
+            &f,
+            true,
+            false
+        ));
+        assert!(should_run_architect_editor_split(
+            &req,
+            "hf:moonshotai/Kimi-K3.1-Pro",
+            "local-gpu",
+            &f,
+            true,
+            true
+        ));
+        let mut f_big = f.clone();
+        f_big.total_chars = 12_001;
+        assert!(!should_run_architect_editor_split(
+            &req,
+            "hf:moonshotai/Kimi-K3.1-Pro",
+            "hf:zai-org/GLM-5.3-Flash",
+            &f_big,
+            true,
+            false
+        ));
+        let req_rs = serde_json::json!({
+            "tools": [
+                { "type": "function", "function": { "name": "edit_file", "parameters": { "type": "object", "properties": {} } } }
+            ],
+            "messages": [
+                { "role": "user", "content": "Implement the parser in `src/lib.rs` and run cargo test." },
+                { "role": "assistant", "tool_calls": [{ "id": "call_scout_0", "type": "function", "function": { "name": "list_files", "arguments": "{}" } }] },
+                { "role": "tool", "tool_call_id": "call_scout_0", "content": "Cargo.toml\nsrc/lib.rs" }
+            ]
+        });
+        let f_rs = extract_request_features(&req_rs);
+        assert!(!should_run_architect_editor_split(
+            &req_rs,
+            "hf:moonshotai/Kimi-K3.1-Pro",
+            "local-gpu",
+            &f_rs,
+            true,
+            true
+        ));
+        assert!(!should_run_architect_editor_split(
+            &req,
+            "hf:moonshotai/Kimi-K3.1-Pro",
+            "hf:zai-org/GLM-5.3-Flash",
+            &f,
+            false,
+            false
         ));
     }
 }

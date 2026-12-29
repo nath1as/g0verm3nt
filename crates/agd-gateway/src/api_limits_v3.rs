@@ -601,6 +601,150 @@ pub fn evict_to_context_cliff(
     saved
 }
 
+/// Dead-branch negative-witness pruning for long multi-turn sessions.
+///
+/// Leaves all requests with `< 12` messages or `< 3` superseded failed exec outputs or
+/// `< 4_000` projected chars saved completely untouched (`0` KV-cache prefix breaks).
+/// When triggered, replaces each superseded failing exec output in `msgs[2..len-6]` with
+/// a compact 1-line negative witness and compacts superseded large edit confirmation prose.
+pub fn prune_superseded_failed_branches(req_json: &mut Value, dialect: UsageDialect) -> usize {
+    if dialect != UsageDialect::OpenAi {
+        return 0;
+    }
+    let Some(msgs) = req_json.get("messages").and_then(Value::as_array) else {
+        return 0;
+    };
+    if msgs.len() < 12 {
+        return 0;
+    }
+    let scan_end = msgs.len().saturating_sub(6);
+    if scan_end <= 2 {
+        return 0;
+    }
+
+    let mut exec_ids: BTreeSet<String> = BTreeSet::new();
+    let mut edit_path_by_id: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    let mut last_edit_idx: Option<usize> = None;
+    let mut last_edit_path: Option<String> = None;
+
+    for (idx, m) in msgs.iter().enumerate() {
+        if m.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(tcs) = m.get("tool_calls").and_then(Value::as_array) else {
+            continue;
+        };
+        for tc in tcs {
+            let name = tc
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let id = tc.get("id").and_then(Value::as_str).unwrap_or("");
+            if matches!(name.as_str(), "bash" | "shell" | "run_command" | "exec" | "terminal") {
+                if !id.is_empty() {
+                    exec_ids.insert(id.to_string());
+                }
+            } else if matches!(
+                name.as_str(),
+                "edit_file" | "write_file" | "replace" | "str_replace" | "apply_patch" | "edit" | "write"
+            ) {
+                last_edit_idx = Some(idx);
+                if let Some(raw) = tc.pointer("/function/arguments").and_then(Value::as_str)
+                    && let Ok(v) = serde_json::from_str::<Value>(raw)
+                    && let Some(p) = ["path", "file_path", "filename"]
+                        .into_iter()
+                        .find_map(|k| v.get(k).and_then(Value::as_str))
+                {
+                    let norm = p.trim().trim_start_matches("./").to_string();
+                    last_edit_path = Some(norm.clone());
+                    if !id.is_empty() {
+                        edit_path_by_id.insert(id.to_string(), norm);
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(final_edit_idx) = last_edit_idx else {
+        return 0;
+    };
+
+    const FAIL_MARKERS: &[&str] = &[
+        "FAILED",
+        "AssertionError",
+        "Traceback",
+        "error[E",
+        "panicked at",
+        "[exit 1",
+        "[exit 2",
+        "[exit 101",
+    ];
+
+    let mut replacements: Vec<(usize, String)> = Vec::new();
+    let mut superseded_fail_count = 0usize;
+    let mut projected_saved = 0usize;
+
+    for (idx, m) in msgs.iter().enumerate().take(scan_end).skip(2) {
+        if m.get("role").and_then(Value::as_str) != Some("tool") {
+            continue;
+        }
+        let Some(txt) = m.get("content").and_then(Value::as_str) else {
+            continue;
+        };
+        if txt.starts_with("[prior failed attempt on ") {
+            continue;
+        }
+        let tcid = m.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
+        if idx < final_edit_idx && exec_ids.contains(tcid) && FAIL_MARKERS.iter().any(|mk| txt.contains(mk)) {
+            superseded_fail_count += 1;
+            if txt.len() > 220 {
+                let first_err = txt
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| FAIL_MARKERS.iter().any(|mk| l.contains(mk)) || l.contains("Error:"))
+                    .unwrap_or("check failed");
+                let short_err: String = first_err.chars().take(110).collect();
+                let path_hint = last_edit_path.as_deref().unwrap_or("target");
+                let witness = format!(
+                    "[prior failed attempt on {path_hint}: {short_err}; try a different approach]"
+                );
+                if witness.len() < txt.len() {
+                    projected_saved = projected_saved.saturating_add(txt.len() - witness.len());
+                    replacements.push((idx, witness));
+                }
+            }
+        } else if idx < final_edit_idx && edit_path_by_id.contains_key(tcid) && txt.len() > 500 {
+            let p = edit_path_by_id
+                .get(tcid)
+                .map(String::as_str)
+                .unwrap_or("file");
+            let note = format!("[prior edit result on {p} superseded]");
+            if note.len() < txt.len() {
+                projected_saved = projected_saved.saturating_add(txt.len() - note.len());
+                replacements.push((idx, note));
+            }
+        }
+    }
+
+    if superseded_fail_count < 3 || projected_saved < 4_000 {
+        return 0;
+    }
+
+    let Some(msgs_mut) = req_json.get_mut("messages").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let mut saved = 0usize;
+    for (idx, witness) in replacements {
+        if let Some(Value::String(s)) = msgs_mut[idx].get_mut("content") {
+            saved = saved.saturating_add(s.len().saturating_sub(witness.len()));
+            *s = witness;
+        }
+    }
+    saved
+}
+
 /// Crystallized context checkpointing above a context cliff:
 /// - No-op (`0`) below `cliff_tokens` OR below `min_messages`, keeping normal turns
 ///   100% KV-cache-invariant.
@@ -1315,5 +1459,53 @@ mod tests {
             }] } }]
         });
         assert!(verify_semantic_draft(&req, &clean, UsageDialect::OpenAi).ok);
+    }
+
+    #[test]
+    fn prune_superseded_failed_branches_collapses_dead_loops_and_preserves_short_sessions() {
+        let short_req = json!({
+            "messages": [
+                { "role": "system", "content": "sys" },
+                { "role": "user", "content": "fix" },
+                { "role": "assistant", "tool_calls": [{ "id": "b1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"pytest\"}" } }] },
+                { "role": "tool", "tool_call_id": "b1", "content": format!("FAILED test_a\n{}", "x".repeat(2000)) },
+                { "role": "assistant", "tool_calls": [{ "id": "e1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"a.py\",\"old_string\":\"1\",\"new_string\":\"2\"}" } }] },
+                { "role": "tool", "tool_call_id": "e1", "content": "ok" }
+            ]
+        });
+        let mut s_copy = short_req;
+        assert_eq!(prune_superseded_failed_branches(&mut s_copy, UsageDialect::OpenAi), 0);
+
+        let big_fail = format!("FAILED tests/test_core.py::test_opt\nAssertionError: mismatch\n{}", "trace line\n".repeat(180));
+        let mut long_req = json!({
+            "messages": [
+                { "role": "system", "content": "sys" },
+                { "role": "user", "content": "fix core.py" },
+                { "role": "assistant", "tool_calls": [{ "id": "b1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"pytest\"}" } }] },
+                { "role": "tool", "tool_call_id": "b1", "content": big_fail },
+                { "role": "assistant", "tool_calls": [{ "id": "e1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"core.py\",\"old_string\":\"1\",\"new_string\":\"2\"}" } }] },
+                { "role": "tool", "tool_call_id": "e1", "content": "ok" },
+                { "role": "assistant", "tool_calls": [{ "id": "b2", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"pytest\"}" } }] },
+                { "role": "tool", "tool_call_id": "b2", "content": big_fail },
+                { "role": "assistant", "tool_calls": [{ "id": "e2", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"core.py\",\"old_string\":\"2\",\"new_string\":\"3\"}" } }] },
+                { "role": "tool", "tool_call_id": "e2", "content": "ok" },
+                { "role": "assistant", "tool_calls": [{ "id": "b3", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"pytest\"}" } }] },
+                { "role": "tool", "tool_call_id": "b3", "content": big_fail },
+                { "role": "assistant", "tool_calls": [{ "id": "e3", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"core.py\",\"old_string\":\"3\",\"new_string\":\"4\"}" } }] },
+                { "role": "tool", "tool_call_id": "e3", "content": "ok" },
+                { "role": "assistant", "tool_calls": [{ "id": "b4", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"pytest\"}" } }] },
+                { "role": "tool", "tool_call_id": "b4", "content": "FAILED latest tail" },
+                { "role": "assistant", "content": "tail" },
+                { "role": "user", "content": "continue" },
+                { "role": "assistant", "content": "ok" },
+                { "role": "tool", "tool_call_id": "b5", "content": "latest" }
+            ]
+        });
+        let saved = prune_superseded_failed_branches(&mut long_req, UsageDialect::OpenAi);
+        assert!(saved > 4_000, "expected >4000 chars saved, got {saved}");
+        let pruned_msg = long_req["messages"][3]["content"].as_str().unwrap();
+        assert!(pruned_msg.starts_with("[prior failed attempt on core.py:"), "{pruned_msg}");
+        // Trailing 6 messages remain untouched.
+        assert_eq!(long_req["messages"][15]["content"], "FAILED latest tail");
     }
 }

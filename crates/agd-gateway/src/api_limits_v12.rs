@@ -147,6 +147,21 @@ fn is_turn0(req_json: &Value, dialect: UsageDialect) -> bool {
     has_user
 }
 
+fn strip_safe_env_prefix(span: &str) -> &str {
+    let mut cur = span.trim();
+    if let Some(rest) = cur.strip_prefix("PYTHONPATH=")
+        && let Some((val, after)) = rest.split_once(char::is_whitespace)
+        && !val.is_empty()
+        && !val.contains("..")
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b':' | b'-'))
+    {
+        cur = after.trim_start();
+    }
+    cur
+}
+
 pub(crate) fn extract_allowlisted_test_cmd(prompt: &str) -> Option<String> {
     const SAFE_PREFIXES: &[&str] = &[
         "pytest ",
@@ -173,7 +188,7 @@ pub(crate) fn extract_allowlisted_test_cmd(prompt: &str) -> Option<String> {
             && !span.contains("||")
             && !has_unquoted_shell_meta(span)
         {
-            let lower = span.to_ascii_lowercase();
+            let lower = strip_safe_env_prefix(span).to_ascii_lowercase();
             if SAFE_PREFIXES.iter().any(|p| lower.starts_with(p)) {
                 return Some(span.to_string());
             }
@@ -2350,6 +2365,22 @@ mod tests {
         );
         assert_eq!(
             extract_allowlisted_test_cmd("Run `python3 -m pytest $(whoami)`.").as_deref(),
+            Some("pytest")
+        );
+        assert_eq!(
+            extract_allowlisted_test_cmd(
+                "Run `PYTHONPATH=src pytest -p no:asyncio tests/test_arguments.py`."
+            )
+            .as_deref(),
+            Some("PYTHONPATH=src pytest -p no:asyncio tests/test_arguments.py")
+        );
+        assert_eq!(
+            extract_allowlisted_test_cmd("Run `PYTHONPATH=../etc pytest tests/a.py`.").as_deref(),
+            Some("pytest")
+        );
+        assert_eq!(
+            extract_allowlisted_test_cmd("Run `PYTHONPATH=src;rm -rf / pytest tests/a.py`.")
+                .as_deref(),
             Some("pytest")
         );
         assert!(extract_allowlisted_test_cmd("Run `echo hello`.").is_none());

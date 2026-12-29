@@ -748,6 +748,17 @@ fn build_repaired_tool_call_sse(
     finish_reason: &str,
     usage: Option<&Value>,
 ) -> Zeroizing<Vec<u8>> {
+    build_repaired_tool_call_sse_extra(id, model, calls, finish_reason, usage, None)
+}
+
+fn build_repaired_tool_call_sse_extra(
+    id: &str,
+    model: &str,
+    calls: &[SseToolAccum],
+    finish_reason: &str,
+    usage: Option<&Value>,
+    split_usage: Option<&Value>,
+) -> Zeroizing<Vec<u8>> {
     let mut out = String::new();
     for (idx, tc) in calls.iter().enumerate() {
         let chunk = json!({
@@ -787,7 +798,7 @@ fn build_repaired_tool_call_sse(
     });
     out.push_str(&format!("data: {done}\n\n"));
     if let Some(u) = usage {
-        let usage_chunk = json!({
+        let mut usage_chunk = json!({
             "id": id,
             "object": "chat.completion.chunk",
             "created": 0,
@@ -795,10 +806,42 @@ fn build_repaired_tool_call_sse(
             "choices": [],
             "usage": u
         });
+        if let Some(su) = split_usage {
+            usage_chunk["agd_split_usage"] = su.clone();
+        }
         out.push_str(&format!("data: {usage_chunk}\n\n"));
     }
     out.push_str("data: [DONE]\n\n");
     Zeroizing::new(out.into_bytes())
+}
+
+/// Emit an OpenAI Chat SSE stream for already-assembled JSON `tool_calls` with honest
+/// optional `usage` and `agd_split_usage` metadata.
+pub(crate) fn build_json_tool_calls_sse_with_split(
+    id: &str,
+    model: &str,
+    tool_calls: &[Value],
+    finish_reason: &str,
+    usage: Option<&Value>,
+    split_usage: Option<&Value>,
+) -> Zeroizing<Vec<u8>> {
+    let acc: Vec<SseToolAccum> = tool_calls
+        .iter()
+        .map(|tc| SseToolAccum {
+            id: tc.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+            name: tc
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            arguments: tc
+                .pointer("/function/arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("{}")
+                .to_string(),
+        })
+        .collect();
+    build_repaired_tool_call_sse_extra(id, model, &acc, finish_reason, usage, split_usage)
 }
 
 /// Streaming buffered tool-call speculative cascade + in-flight JSON auto-repair for OpenAI

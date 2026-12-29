@@ -34,6 +34,7 @@ PRICING_USD_PER_MTOK: dict[str, tuple[float, float, float]] = {
     "hf:moonshotai/Kimi-K3.1-Pro": (2.00, 0.20, 10.00),
     "hf:zai-org/GLM-5.3-Flash": (0.15, 0.04, 0.50),
     "hf:zai-org/GLM-5.3": (1.40, 0.26, 4.40),
+    "local-gpu": (0.0, 0.0, 0.0),
 }
 
 DEFAULT_TASKS = [
@@ -297,6 +298,7 @@ def call_llm(
         tc_acc: dict[int, dict[str, Any]] = {}
         model_out = model
         usage_out: dict[str, Any] = {}
+        split_usage_out: dict[str, Any] | None = None
         finish_reason = None
         for line in raw.splitlines():
             ls = line.strip()
@@ -313,6 +315,8 @@ def call_llm(
                 model_out = evt["model"]
             if evt.get("usage"):
                 usage_out = evt["usage"]
+            if evt.get("agd_split_usage"):
+                split_usage_out = evt["agd_split_usage"]
             choices = evt.get("choices") or []
             if not choices:
                 continue
@@ -345,6 +349,8 @@ def call_llm(
             "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
             "usage": usage_out,
         }
+        if split_usage_out:
+            parsed["agd_split_usage"] = split_usage_out
         return resp.status, rh, parsed, wall_ms
     try:
         parsed = json.loads(raw)
@@ -416,17 +422,34 @@ def run_task(
                 break
             is_zth = rh.get("x-agd-zero-token-hit") == "true"
             is_zk = rh.get("x-agd-zk-cache-hit") == "true"
+            split_u = data.get("agd_split_usage") if isinstance(data.get("agd_split_usage"), dict) else None
             used_model = rh.get("x-agd-model") or data.get("model") or model
-            models_used[used_model] = models_used.get(used_model, 0) + 1
             if is_zth:
                 zth += 1
             if is_zk:
                 zk_hits += 1
-            pt, cached, ct = (0, 0, 0) if (is_zth or is_zk) else extract_vendor_usage(data)
-            tot_pt += pt
-            tot_cached += cached
-            tot_ct += ct
-            tot_usd += billed_usd(used_model if used_model in PRICING_USD_PER_MTOK else model, pt, cached, ct)
+            if split_u and not (is_zth or is_zk):
+                am = str(split_u.get("architect_model") or model)
+                apt = int(split_u.get("architect_prompt_tokens") or 0)
+                aca = int(split_u.get("architect_cached_tokens") or 0)
+                act = int(split_u.get("architect_completion_tokens") or 0)
+                em = str(split_u.get("editor_model") or used_model)
+                ept = int(split_u.get("editor_prompt_tokens") or 0)
+                eca = int(split_u.get("editor_cached_tokens") or 0)
+                ect = int(split_u.get("editor_completion_tokens") or 0)
+                models_used[f"split:{am}+{em}"] = models_used.get(f"split:{am}+{em}", 0) + 1
+                tot_pt += apt + ept
+                tot_cached += aca + eca
+                tot_ct += act + ect
+                tot_usd += billed_usd(am if am in PRICING_USD_PER_MTOK else model, apt, aca, act)
+                tot_usd += billed_usd(em if em in PRICING_USD_PER_MTOK else model, ept, eca, ect)
+            else:
+                models_used[used_model] = models_used.get(used_model, 0) + 1
+                pt, cached, ct = (0, 0, 0) if (is_zth or is_zk) else extract_vendor_usage(data)
+                tot_pt += pt
+                tot_cached += cached
+                tot_ct += ct
+                tot_usd += billed_usd(used_model if used_model in PRICING_USD_PER_MTOK else model, pt, cached, ct)
 
             choice = (data.get("choices") or [{}])[0]
             msg = choice.get("message") or {}

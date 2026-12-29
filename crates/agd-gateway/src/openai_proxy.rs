@@ -143,7 +143,7 @@ impl std::fmt::Debug for UpstreamOpenAiConfig {
     }
 }
 
-pub(crate) const CONCISE_DIRECTIVE: &str = "\nBe maximally concise: no preamble, no repeating the prompt, no post-edit recap; emit only tool calls or minimal final output. Batch independent read_file/edit_file/write_file/bash tool calls in parallel in one turn; when multiple loaded files have bugs or edits needed, fix all of them together in one batch; do not read test files unless a test fails. If extra self-testing is needed, run one combined verification command covering all edge cases and stop once it passes.";
+pub(crate) const CONCISE_DIRECTIVE: &str = "\nBe maximally concise: no preamble, no repeating the prompt, no post-edit recap; emit only tool calls or minimal final output. Batch independent read_file/edit_file/write_file/bash tool calls in parallel in one turn; when multiple loaded files have bugs or edits needed, fix all of them together in one batch; do not read test files unless a test fails. If extra self-testing is needed, run one combined verification command covering all edge cases and stop once it passes. Keep internal reasoning brief; do not restate file contents or requirements before calling tools.";
 
 pub(crate) const BROAD_MIGRATION_HINT: &str = "\nFor migrations across >=6 files: edit shared core/types first, then run one concise Python codemod script via bash to update all remaining modules in one step, then run the test suite.";
 
@@ -2745,6 +2745,328 @@ async fn post_upstream_sse_stream_raw(
     Ok((status, content_type, chunk_rx))
 }
 
+#[derive(Debug, Default, Clone)]
+struct SplitAttemptUsage {
+    arch_model: String,
+    arch_pt: u64,
+    arch_ca: u64,
+    arch_ct: u64,
+    editor_model: String,
+    edit_pt: u64,
+    edit_ca: u64,
+    edit_ct: u64,
+}
+
+impl SplitAttemptUsage {
+    fn has_spent_tokens(&self) -> bool {
+        self.arch_pt > 0
+            || self.arch_ca > 0
+            || self.arch_ct > 0
+            || self.edit_pt > 0
+            || self.edit_ca > 0
+            || self.edit_ct > 0
+    }
+
+    fn to_json_with_main(&self, main_pt: u64, main_ca: u64, main_ct: u64) -> Value {
+        json!({
+            "architect_model": self.arch_model,
+            "architect_prompt_tokens": self.arch_pt.saturating_add(main_pt),
+            "architect_cached_tokens": self.arch_ca.saturating_add(main_ca),
+            "architect_completion_tokens": self.arch_ct.saturating_add(main_ct),
+            "editor_model": self.editor_model,
+            "editor_prompt_tokens": self.edit_pt,
+            "editor_cached_tokens": self.edit_ca,
+            "editor_completion_tokens": self.edit_ct,
+        })
+    }
+}
+
+enum ArchitectSplitOutcome {
+    Accepted(ProxyResponse),
+    Fallback(SplitAttemptUsage),
+}
+
+fn wrap_sse_with_prior_split_usage(
+    mut upstream: tokio::sync::mpsc::Receiver<Zeroizing<Vec<u8>>>,
+    prior: SplitAttemptUsage,
+    fallback_model: String,
+) -> tokio::sync::mpsc::Receiver<Zeroizing<Vec<u8>>> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Zeroizing<Vec<u8>>>(64);
+    tokio::spawn(async move {
+        let mut buf = String::new();
+        let mut emitted_split = false;
+        while let Some(chunk) = upstream.recv().await {
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(pos) = buf.find('\n') {
+                let line = buf[..=pos].to_string();
+                buf.drain(..=pos);
+                let trimmed = line.trim();
+                if let Some(payload) = trimmed.strip_prefix("data:").map(str::trim) {
+                    if payload == "[DONE]" {
+                        if !emitted_split {
+                            let su = prior.to_json_with_main(0, 0, 0);
+                            let extra = json!({
+                                "id": "chatcmpl-split-fb",
+                                "object": "chat.completion.chunk",
+                                "created": 0,
+                                "model": fallback_model,
+                                "choices": [],
+                                "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 },
+                                "agd_split_usage": su,
+                            });
+                            if tx
+                                .send(Zeroizing::new(format!("data: {extra}\n\n").into_bytes()))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            emitted_split = true;
+                        }
+                        if tx.send(Zeroizing::new(line.into_bytes())).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    if !emitted_split
+                        && payload.starts_with('{')
+                        && let Ok(mut evt) = serde_json::from_str::<Value>(payload)
+                        && evt.get("usage").is_some_and(Value::is_object)
+                    {
+                        let (mpt, mca, mct) = extract_usage_counts(&evt);
+                        evt["agd_split_usage"] = prior.to_json_with_main(mpt, mca, mct);
+                        emitted_split = true;
+                        let out = format!("data: {evt}\n");
+                        if tx.send(Zeroizing::new(out.into_bytes())).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                }
+                if tx.send(Zeroizing::new(line.into_bytes())).await.is_err() {
+                    return;
+                }
+            }
+        }
+        if !buf.is_empty() {
+            let _ = tx.send(Zeroizing::new(buf.into_bytes())).await;
+        }
+    });
+    rx
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_architect_editor_split_openai(
+    arch_url: &str,
+    arch_key: Option<&Zeroizing<String>>,
+    editor_url: &str,
+    editor_key: Option<&Zeroizing<String>>,
+    editor_model: &str,
+    cfg: &UpstreamOpenAiConfig,
+    orig_req: &Value,
+    opt_req: &Value,
+    meta: &ProxyRequestMeta,
+    stream: bool,
+    tokens_saved: u64,
+) -> ArchitectSplitOutcome {
+    let mut spent = SplitAttemptUsage {
+        arch_model: cfg.default_model.clone(),
+        editor_model: editor_model.to_string(),
+        ..SplitAttemptUsage::default()
+    };
+    if crate::egress::validate_egress_url(editor_url, cfg.allow_loopback).is_err() {
+        return ArchitectSplitOutcome::Fallback(spent);
+    }
+
+    // Stage 1: Frontier Architect emits concise spec only (no tools, capped output).
+    let mut arch_req = opt_req.clone();
+    arch_req["model"] = Value::String(cfg.default_model.clone());
+    arch_req["stream"] = Value::Bool(false);
+    arch_req["max_tokens"] = json!(640);
+    if let Some(obj) = arch_req.as_object_mut() {
+        obj.remove("stream_options");
+        obj.remove("tools");
+        obj.remove("tool_choice");
+    }
+    if let Some(msgs) = arch_req.get_mut("messages").and_then(Value::as_array_mut) {
+        msgs.push(json!({
+            "role": "user",
+            "content": "Provide ONLY a concise bulleted implementation spec (exact signatures, edge cases, invariants, return/error rules) in <=12 short bullets so another engineer can write the code. Do NOT write full source code."
+        }));
+    }
+    let Ok((st_a, _, body_a)) = post_upstream_json_with_retry(arch_url, arch_key, &arch_req, 1).await
+    else {
+        return ArchitectSplitOutcome::Fallback(spent);
+    };
+    if !(200..300).contains(&st_a) {
+        return ArchitectSplitOutcome::Fallback(spent);
+    }
+    let Ok(parsed_a) = serde_json::from_slice::<Value>(&body_a) else {
+        return ArchitectSplitOutcome::Fallback(spent);
+    };
+    let (pt_a, ca_a, ct_a) = extract_usage_counts(&parsed_a);
+    spent.arch_pt = pt_a;
+    spent.arch_ca = ca_a;
+    spent.arch_ct = ct_a;
+    if let Some(ledger) = meta.usage_ledger.as_deref() {
+        ledger.record_usage_delta(&meta.tenant_id, pt_a, ca_a, ct_a);
+    }
+    let Some(arch_spec) = parsed_a
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+    else {
+        return ArchitectSplitOutcome::Fallback(spent);
+    };
+    if arch_spec.len() < 40 || arch_spec.len() > 4_000 {
+        return ArchitectSplitOutcome::Fallback(spent);
+    }
+
+    // Stage 2: Fast/Tier-0 Editor writes the actual tool call(s) under full verification.
+    let mut edit_req = opt_req.clone();
+    edit_req["model"] = Value::String(editor_model.to_string());
+    edit_req["stream"] = Value::Bool(false);
+    if let Some(obj) = edit_req.as_object_mut() {
+        obj.remove("stream_options");
+        obj.remove("chat_template_kwargs");
+        obj.remove("enable_thinking");
+    }
+    if let Some(msgs) = edit_req.get_mut("messages").and_then(Value::as_array_mut) {
+        msgs.push(json!({
+            "role": "user",
+            "content": format!("Follow this exact implementation spec (every edge case and convention) and emit the edit_file/write_file tool call(s) now:\n{arch_spec}")
+        }));
+    }
+    let Ok((st_e, _, body_e)) =
+        post_upstream_json_with_retry(editor_url, editor_key, &edit_req, 1).await
+    else {
+        return ArchitectSplitOutcome::Fallback(spent);
+    };
+    if !(200..300).contains(&st_e) {
+        return ArchitectSplitOutcome::Fallback(spent);
+    }
+    let Ok(mut parsed_e) = serde_json::from_slice::<Value>(&body_e) else {
+        return ArchitectSplitOutcome::Fallback(spent);
+    };
+    let (pt_e, ca_e, ct_e) = extract_usage_counts(&parsed_e);
+    spent.edit_pt = pt_e;
+    spent.edit_ca = ca_e;
+    spent.edit_ct = ct_e;
+    if let Some(ledger) = meta.usage_ledger.as_deref() {
+        ledger.record_usage_delta(&meta.tenant_id, pt_e, ca_e, ct_e);
+    }
+
+    let _ = crate::api_limits::rehydrate_compact_edit_tool_calls(
+        orig_req,
+        &mut parsed_e,
+        UsageDialect::OpenAi,
+    );
+    let _ = crate::api_limits_v5::repair_edit_target_drift(
+        orig_req,
+        &mut parsed_e,
+        UsageDialect::OpenAi,
+    );
+    let (_, all_valid) =
+        crate::proxy_accel::repair_nonstream_tool_calls(orig_req, &mut parsed_e, UsageDialect::OpenAi);
+    if !all_valid {
+        return ArchitectSplitOutcome::Fallback(spent);
+    }
+    let has_edit_or_write = parsed_e
+        .pointer("/choices/0/message/tool_calls")
+        .and_then(Value::as_array)
+        .is_some_and(|tcs| {
+            tcs.iter().any(|tc| {
+                let n = tc
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                matches!(
+                    n.as_str(),
+                    "edit_file" | "write_file" | "replace" | "str_replace" | "apply_patch"
+                )
+            })
+        });
+    if !has_edit_or_write {
+        return ArchitectSplitOutcome::Fallback(spent);
+    }
+    if meta.auto_verify {
+        let _ = crate::api_limits_v5::maybe_fuse_edit_and_verify(
+            orig_req,
+            &mut parsed_e,
+            UsageDialect::OpenAi,
+        );
+    }
+    if !crate::api_limits_v3::verify_semantic_draft(orig_req, &parsed_e, UsageDialect::OpenAi).ok {
+        return ArchitectSplitOutcome::Fallback(spent);
+    }
+
+    let split_usage = spent.to_json_with_main(0, 0, 0);
+    parsed_e["model"] = Value::String(editor_model.to_string());
+    parsed_e["agd_split_usage"] = split_usage.clone();
+
+    let total_pt = pt_a.saturating_add(pt_e);
+    let total_ca = ca_a.saturating_add(ca_e);
+    let total_ct = ct_a.saturating_add(ct_e);
+    if stream {
+        let id = parsed_e
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("chatcmpl-split");
+        let tcs = parsed_e
+            .pointer("/choices/0/message/tool_calls")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let fr = parsed_e
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("tool_calls");
+        let usage = parsed_e.get("usage");
+        let sse = crate::proxy_accel::build_json_tool_calls_sse_with_split(
+            id,
+            editor_model,
+            tcs,
+            fr,
+            usage,
+            Some(&split_usage),
+        );
+        return ArchitectSplitOutcome::Accepted(ProxyResponse {
+            status: 200,
+            content_type: "text/event-stream".to_string(),
+            body: ProxyBody::Buffered(sse),
+            route: "fast".to_string(),
+            selected_model: editor_model.to_string(),
+            zero_token_hit: false,
+            truncation_escalated: false,
+            prompt_tokens: total_pt,
+            cached_prompt_tokens: total_ca,
+            completion_tokens: total_ct,
+            tokens_saved,
+            virtual_tool_hops: 0,
+        });
+    }
+
+    let Ok(raw_vec) = serde_json::to_vec(&parsed_e) else {
+        return ArchitectSplitOutcome::Fallback(spent);
+    };
+    let body = Zeroizing::new(raw_vec);
+    ArchitectSplitOutcome::Accepted(ProxyResponse {
+        status: 200,
+        content_type: "application/json".to_string(),
+        body: ProxyBody::Buffered(body),
+        route: "fast".to_string(),
+        selected_model: editor_model.to_string(),
+        zero_token_hit: false,
+        truncation_escalated: false,
+        prompt_tokens: total_pt,
+        cached_prompt_tokens: total_ca,
+        completion_tokens: total_ct,
+        tokens_saved,
+        virtual_tool_hops: 0,
+    })
+}
+
 /// Full amplified ZDR chat completion pipeline (strictly in volatile RAM).
 pub async fn handle_chat_completion(
     req_body: &[u8],
@@ -3049,6 +3371,8 @@ pub async fn handle_chat_completion(
     if meta.epistemic_guard {
         crate::api_limits_v2::inject_contract_conflict_warning(&mut req_json, UsageDialect::OpenAi);
     }
+    let branch_pruned_saved =
+        crate::api_limits_v3::prune_superseded_failed_branches(&mut req_json, UsageDialect::OpenAi);
     let checkpoint_saved = crate::api_limits_v3::crystallize_context_checkpoint(
         &mut req_json,
         40_000,
@@ -3065,6 +3389,7 @@ pub async fn handle_chat_completion(
     };
     let tokens_saved = ((msg_chars_saved
         .saturating_add(tool_chars_saved)
+        .saturating_add(branch_pruned_saved)
         .saturating_add(checkpoint_saved)
         .saturating_add(cliff_saved))
         / 4) as u64;
@@ -3434,30 +3759,92 @@ pub async fn handle_chat_completion(
     }
 
     // 5b2. Raise default 1024..=2048 max_tokens headroom on broad multi-file refactors (>=4 files)
-    // so sibling edits batch into fewer turns and avoid repeated cached-prefix replays.
+    // and high-risk tool-calling codegen on reasoning-capable models so thinking + tool calls
+    // don't truncate mid-flight at 2048 tokens.
     if let Some(cur_max) = req_json.get("max_tokens").and_then(Value::as_u64)
         && (1024..=2048).contains(&cur_max)
-        && crate::api_limits_v9::first_user_text(&req_json, UsageDialect::OpenAi)
-            .is_some_and(|p| crate::api_limits_v9::is_broad_refactor_intent(&p))
+        && req_json
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
     {
         let target_max = (cfg.max_output_tokens_cap as u64).min(4_096);
         if target_max > cur_max {
-            let loaded_code_count = req_json
-                .get("messages")
-                .and_then(Value::as_array)
-                .map(|msgs| {
-                    msgs.iter()
-                        .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
-                        .filter(|m| {
-                            m.get("content")
-                                .and_then(Value::as_str)
-                                .is_some_and(|s| infer_code_hint(s).is_some())
-                        })
-                        .count()
-                })
-                .unwrap_or(0);
-            if loaded_code_count >= 4 {
+            let is_broad_loaded = crate::api_limits_v9::first_user_text(&req_json, UsageDialect::OpenAi)
+                .is_some_and(|p| crate::api_limits_v9::is_broad_refactor_intent(&p))
+                && req_json
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .is_some_and(|msgs| {
+                        msgs.iter()
+                            .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+                            .filter(|m| {
+                                m.get("content")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| infer_code_hint(s).is_some())
+                            })
+                            .count()
+                            >= 4
+                    });
+            let sel_low = selected_model.to_ascii_lowercase();
+            let is_reasoning_model = [
+                "deepseek", "kimi", "glm", "qwen", "qwq", "minimax",
+            ]
+            .iter()
+            .any(|k| sel_low.contains(k));
+            let is_high_risk_reasoning = is_reasoning_model
+                && crate::jepa_router::is_high_risk_fast_tier_task(&orig_req_for_rehydration);
+            if is_broad_loaded || is_high_risk_reasoning {
                 req_json["max_tokens"] = json!(target_max);
+            }
+        }
+    }
+
+    // 5b3. Drop-in Architect (Frontier concise spec) -> Editor (Fast/Tier-0 tool calls) split
+    // on high-spread Turn-1 high-risk codegen turns, billing BOTH upstream calls honestly.
+    let split_fast_url = cfg
+        .fast_endpoint_url
+        .as_deref()
+        .filter(|u| !u.is_empty());
+    let split_fast_model = cfg.fast_model.as_deref().unwrap_or(&selected_model);
+    let mut prior_split_fallback: Option<SplitAttemptUsage> = None;
+    if is_auto_model
+        && cfg.enable_speculative_cascade
+        && tier_route == "standard"
+        && (cfg.fast_model.is_some() || split_fast_url.is_some())
+        && crate::jepa_router::should_run_architect_editor_split(
+            &orig_req_for_rehydration,
+            &cfg.default_model,
+            split_fast_model,
+            &req_features,
+            crate::jepa_router::is_high_risk_fast_tier_task(&orig_req_for_rehydration),
+            split_fast_url.is_some(),
+        )
+    {
+        match try_architect_editor_split_openai(
+            escalate_url,
+            escalate_api_key,
+            split_fast_url.unwrap_or(escalate_url),
+            if split_fast_url.is_some() {
+                cfg.fast_api_key.as_ref().or(cfg.api_key.as_ref())
+            } else {
+                escalate_api_key
+            },
+            split_fast_model,
+            cfg,
+            &orig_req_for_rehydration,
+            &req_json,
+            &meta,
+            stream,
+            tokens_saved,
+        )
+        .await
+        {
+            ArchitectSplitOutcome::Accepted(split_resp) => return Ok(split_resp),
+            ArchitectSplitOutcome::Fallback(spent) => {
+                if spent.has_spent_tokens() {
+                    prior_split_fallback = Some(spent);
+                }
             }
         }
     }
@@ -3468,7 +3855,12 @@ pub async fn handle_chat_completion(
     }
     let orig_tools = req_json.get("tools").cloned();
     let injected_chat_template_kwargs =
-        (meta.no_think_fast || meta.auto_routing || is_auto_model)
+        (meta.no_think_fast
+            || meta.auto_routing
+            || is_auto_model
+            || (meta.concise
+                && routing_regime == crate::jepa_router::RoutingRegime::PureFast
+                && req_features.error_severity == 0.0))
             && !loop_detected
             && crate::api_limits_v9::apply_fast_no_think_controls(
                 &mut req_json,
@@ -3713,10 +4105,15 @@ pub async fn handle_chat_completion(
         } else {
             rx
         };
+        let rx_final = if let Some(prior) = prior_split_fallback {
+            wrap_sse_with_prior_split_usage(rx_wrapped, prior, selected_model.clone())
+        } else {
+            rx_wrapped
+        };
         return Ok(ProxyResponse {
             status,
             content_type: ct,
-            body: ProxyBody::Stream(rx_wrapped),
+            body: ProxyBody::Stream(rx_final),
             route: tier_route.to_string(),
             selected_model,
             zero_token_hit: false,
@@ -4438,6 +4835,26 @@ pub async fn handle_chat_completion(
         "application/json".to_string()
     };
 
+    if let Some(ref prior) = prior_split_fallback {
+        if (200..300).contains(&status)
+            && let Ok(mut out_val) = serde_json::from_slice::<Value>(&body)
+        {
+            out_val["agd_split_usage"] = prior.to_json_with_main(pt, cached_pt, ct_tok);
+            if let Ok(b) = serde_json::to_vec(&out_val) {
+                body = Zeroizing::new(b);
+            }
+        }
+        pt = pt
+            .saturating_add(prior.arch_pt)
+            .saturating_add(prior.edit_pt);
+        cached_pt = cached_pt
+            .saturating_add(prior.arch_ca)
+            .saturating_add(prior.edit_ca);
+        ct_tok = ct_tok
+            .saturating_add(prior.arch_ct)
+            .saturating_add(prior.edit_ct);
+    }
+
     Ok(ProxyResponse {
         status,
         content_type: resp_ct,
@@ -5103,5 +5520,109 @@ mod tests {
         assert_eq!(&t2[..t1.len()], &t1[..], "prefix must remain byte-identical across turns");
         assert!(t1[4]["content"].as_str().unwrap().contains("[hint] Repeated identical failure"));
         assert!(t1[2]["tool_calls"][0]["function"]["arguments"].as_str().unwrap().contains("[applied:"));
+    }
+
+    #[tokio::test]
+    async fn architect_editor_split_bills_honestly_and_falls_back_on_broken_edit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            // 1. Architect call (no tools, max_tokens=448)
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut b1 = vec![0u8; 8192];
+            let n1 = s1.read(&mut b1).await.unwrap();
+            let r1 = String::from_utf8_lossy(&b1[..n1]);
+            assert!(!r1.contains("\"tools\":"), "architect call must strip tools: {r1}");
+            assert!(r1.contains("\"max_tokens\":640"), "architect call must cap max_tokens: {r1}");
+            let resp1 = json!({
+                "id": "arch1",
+                "model": "hf:moonshotai/Kimi-K3.1-Pro",
+                "choices": [{ "index": 0, "message": { "role": "assistant", "content": "- Implement helper(x) returning x + 1\n- Raise ValueError on negative input\n- Keep signature unchanged" }, "finish_reason": "stop" }],
+                "usage": { "prompt_tokens": 200, "completion_tokens": 30, "total_tokens": 230 }
+            }).to_string();
+            let h1 = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp1}", resp1.len());
+            s1.write_all(h1.as_bytes()).await.unwrap();
+
+            // 2. Editor call (valid edit_file)
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let mut b2 = vec![0u8; 8192];
+            let n2 = s2.read(&mut b2).await.unwrap();
+            let r2 = String::from_utf8_lossy(&b2[..n2]);
+            assert!(r2.contains("Implement helper(x)"), "editor must receive spec: {r2}");
+            let resp2 = json!({
+                "id": "edit1",
+                "model": "hf:zai-org/GLM-5.3-Flash",
+                "choices": [{ "index": 0, "message": { "role": "assistant", "content": null, "tool_calls": [{ "id": "tc1", "type": "function", "function": { "name": "write_file", "arguments": "{\"path\":\"h.py\",\"content\":\"def helper(x):\\n    return x + 1\\n\"}" } }] }, "finish_reason": "tool_calls" }],
+                "usage": { "prompt_tokens": 240, "completion_tokens": 25, "total_tokens": 265 }
+            }).to_string();
+            let h2 = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp2}", resp2.len());
+            s2.write_all(h2.as_bytes()).await.unwrap();
+
+            // 3. Architect call for fallback case
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let mut b3 = vec![0u8; 8192];
+            let _ = s3.read(&mut b3).await.unwrap();
+            s3.write_all(h1.as_bytes()).await.unwrap();
+
+            // 4. Editor call returning broken syntax -> must return None
+            let (mut s4, _) = listener.accept().await.unwrap();
+            let mut b4 = vec![0u8; 8192];
+            let _ = s4.read(&mut b4).await.unwrap();
+            let resp4 = json!({
+                "id": "edit2",
+                "model": "hf:zai-org/GLM-5.3-Flash",
+                "choices": [{ "index": 0, "message": { "role": "assistant", "content": null, "tool_calls": [{ "id": "tc2", "type": "function", "function": { "name": "write_file", "arguments": "{\"path\":\"h.py\",\"content\":\"def helper(x:\\n    return (x\\n\"}" } }] }, "finish_reason": "tool_calls" }],
+                "usage": { "prompt_tokens": 240, "completion_tokens": 25, "total_tokens": 265 }
+            }).to_string();
+            let h4 = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp4}", resp4.len());
+            s4.write_all(h4.as_bytes()).await.unwrap();
+        });
+
+        let url = format!("http://{addr}/v1/chat/completions");
+        let cfg = UpstreamOpenAiConfig {
+            default_model: "hf:moonshotai/Kimi-K3.1-Pro".to_string(),
+            fast_model: Some("hf:zai-org/GLM-5.3-Flash".to_string()),
+            allow_loopback: true,
+            ..UpstreamOpenAiConfig::default()
+        };
+        let req = json!({
+            "model": "auto",
+            "tools": [{ "type": "function", "function": { "name": "write_file", "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "content": { "type": "string" } } } } }],
+            "messages": [{ "role": "user", "content": "Implement helper in h.py" }]
+        });
+        let meta = ProxyRequestMeta {
+            tenant_id: "t-split".to_string(),
+            ..ProxyRequestMeta::default()
+        };
+        let ArchitectSplitOutcome::Accepted(ok) = try_architect_editor_split_openai(
+            &url, None, &url, None, "hf:zai-org/GLM-5.3-Flash", &cfg, &req, &req, &meta, false, 0,
+        )
+        .await
+        else {
+            panic!("valid editor output should succeed");
+        };
+        assert_eq!(ok.selected_model, "hf:zai-org/GLM-5.3-Flash");
+        assert_eq!(ok.prompt_tokens, 440);
+        assert_eq!(ok.completion_tokens, 55);
+        let ProxyBody::Buffered(raw) = ok.body else { panic!("expected buffered body") };
+        let parsed: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(parsed["agd_split_usage"]["architect_prompt_tokens"], 200);
+        assert_eq!(parsed["agd_split_usage"]["editor_completion_tokens"], 25);
+
+        let ArchitectSplitOutcome::Fallback(spent) = try_architect_editor_split_openai(
+            &url, None, &url, None, "hf:zai-org/GLM-5.3-Flash", &cfg, &req, &req, &meta, false, 0,
+        )
+        .await
+        else {
+            panic!("broken editor output must fall back cleanly");
+        };
+        assert_eq!(spent.arch_pt, 200);
+        assert_eq!(spent.arch_ct, 30);
+        assert_eq!(spent.edit_pt, 240);
+        assert_eq!(spent.edit_ct, 25);
+        srv.await.unwrap();
     }
 }
