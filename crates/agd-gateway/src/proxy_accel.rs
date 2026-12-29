@@ -702,6 +702,7 @@ pub async fn maybe_cascade_or_repair_openai_sse(
         tenant_id,
         usage_ledger,
         req_json,
+        req_json,
         selected_model,
         fast_rx,
         fast_status,
@@ -879,6 +880,7 @@ pub async fn maybe_cascade_or_transform_openai_sse(
     tenant_id: String,
     usage_ledger: Option<std::sync::Arc<crate::openai_proxy::ZdrMeterLedger>>,
     req_json: &Value,
+    optimized_req_for_escalation: &Value,
     selected_model: String,
     fast_rx: tokio::sync::mpsc::Receiver<Zeroizing<Vec<u8>>>,
     fast_status: u16,
@@ -1028,26 +1030,43 @@ pub async fn maybe_cascade_or_transform_openai_sse(
         }
     }
 
+    let build_escalated_req = || {
+        let mut escalated = optimized_req_for_escalation.clone();
+        escalated["model"] = Value::String(cfg.default_model.clone());
+        if let Some(obj) = escalated.as_object_mut() {
+            obj.remove("enable_thinking");
+            obj.remove("chat_template_kwargs");
+            if cfg.inject_prompt_cache_key {
+                let key = compute_prompt_cache_key(&tenant_id, &Value::Object(obj.clone()));
+                obj.insert("prompt_cache_key".to_string(), Value::String(key));
+            }
+        }
+        escalated
+    };
+
     if early_abort {
         // Close upstream fast socket immediately and replay on standard model.
         drop(rx);
         drop(buffered);
-        let mut escalated = req_json.clone();
-        escalated["model"] = Value::String(cfg.default_model.clone());
-        if cfg.inject_prompt_cache_key {
-            let key = compute_prompt_cache_key(&tenant_id, &escalated);
-            if let Some(obj) = escalated.as_object_mut() {
-                obj.insert("prompt_cache_key".to_string(), Value::String(key));
-            }
-        }
+        let escalated = build_escalated_req();
         let scanner = SseUsageScanner::new(tenant_id, usage_ledger);
         let (st2, ct2, rx2) =
             post_upstream_sse_stream(endpoint_url, cfg.api_key.as_ref(), &escalated, scanner)
                 .await?;
+        let rx_wrapped = if flags.any() {
+            wrap_openai_sse_tool_transform(
+                req_json.clone(),
+                cfg.default_model.clone(),
+                rx2,
+                flags,
+            )
+        } else {
+            rx2
+        };
         return Ok((
             st2,
             ct2,
-            rx2,
+            rx_wrapped,
             cfg.default_model.clone(),
             "standard".to_string(),
             true,
@@ -1178,21 +1197,24 @@ pub async fn maybe_cascade_or_transform_openai_sse(
     // Drop fast stream silently and replay on standard model.
     drop(rx);
     drop(buffered);
-    let mut escalated = req_json.clone();
-    escalated["model"] = Value::String(cfg.default_model.clone());
-    if cfg.inject_prompt_cache_key {
-        let key = compute_prompt_cache_key(&tenant_id, &escalated);
-        if let Some(obj) = escalated.as_object_mut() {
-            obj.insert("prompt_cache_key".to_string(), Value::String(key));
-        }
-    }
+    let escalated = build_escalated_req();
     let scanner = SseUsageScanner::new(tenant_id, usage_ledger);
     let (st2, ct2, rx2) =
         post_upstream_sse_stream(endpoint_url, cfg.api_key.as_ref(), &escalated, scanner).await?;
+    let rx_wrapped = if flags.any() {
+        wrap_openai_sse_tool_transform(
+            req_json.clone(),
+            cfg.default_model.clone(),
+            rx2,
+            flags,
+        )
+    } else {
+        rx2
+    };
     Ok((
         st2,
         ct2,
-        rx2,
+        rx_wrapped,
         cfg.default_model.clone(),
         "standard".to_string(),
         true,
@@ -2951,6 +2973,7 @@ mod tests {
             "t".to_string(),
             None,
             &json!({ "model": "fast", "messages": [{ "role": "user", "content": "hi" }] }),
+            &json!({ "model": "fast", "messages": [{ "role": "user", "content": "hi" }] }),
             "fast".to_string(),
             rx,
             200,
@@ -3316,5 +3339,102 @@ mod tests {
         assert_eq!(fb.len(), 1);
         assert!(fa[0].contains("def a():"));
         assert!(fb[0].contains("def b():") && !fb[0].contains("[local-hint:"));
+    }
+
+    #[tokio::test]
+    async fn sse_cascade_escalation_uses_optimized_payload_and_wraps_standard_tool_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                let _ = seen_tx.send(req_str);
+                let body = concat!(
+                    "data: {\"id\":\"std1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"tc_1\",\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"a.py\\\",\\\"old_string\\\":\\\"@L1-L2\\\",\\\"new_string\\\":\\\"def f():\\\\n    return 2\\\"}\"}}]}}]}\n\n",
+                    "data: {\"id\":\"std1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: {\"id\":\"std1\",\"choices\":[],\"usage\":{\"prompt_tokens\":310,\"completion_tokens\":22,\"total_tokens\":332}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let cfg = UpstreamOpenAiConfig {
+            default_model: "std".to_string(),
+            fast_model: Some("fast".to_string()),
+            allow_loopback: true,
+            ..UpstreamOpenAiConfig::default()
+        };
+        let orig_req = json!({
+            "model": "fast",
+            "tools": [
+                { "type": "function", "function": { "name": "edit_file", "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "old_string": { "type": "string" }, "new_string": { "type": "string" } } } } },
+                { "type": "function", "function": { "name": "jira_search", "parameters": { "type": "object", "properties": {} } } }
+            ],
+            "messages": [
+                { "role": "assistant", "tool_calls": [{ "id": "r1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"a.py\"}" } }] },
+                { "role": "tool", "tool_call_id": "r1", "content": "def f():\n    return 1\n" }
+            ]
+        });
+        let opt_req = json!({
+            "model": "fast",
+            "enable_thinking": false,
+            "chat_template_kwargs": { "thinking": false },
+            "tools": [
+                { "type": "function", "function": { "name": "edit_file", "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "old_string": { "type": "string" }, "new_string": { "type": "string" } } } } }
+            ],
+            "messages": orig_req["messages"].clone()
+        });
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(Zeroizing::new(
+            b"data: {\"id\":\"f1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"bad\",\"type\":\"function\",\"function\":{\"name\":\"hallucinated_tool\",\"arguments\":\"{}\"}}]}}]}\n\n".to_vec(),
+        ))
+        .await
+        .unwrap();
+        drop(tx);
+        let flags = crate::api_limits_v2::SseTransformFlags {
+            compact_out: true,
+            auto_propagate: false,
+            enable_parallel_read_batch: false,
+            auto_verify: false,
+            repair_drift: false,
+        };
+        let (_, _, mut out_rx, model, route, escalated) = maybe_cascade_or_transform_openai_sse(
+            &format!("http://{addr}/v1/chat/completions"),
+            &cfg,
+            "t".to_string(),
+            None,
+            &orig_req,
+            &opt_req,
+            "fast".to_string(),
+            rx,
+            200,
+            "text/event-stream".to_string(),
+            flags,
+        )
+        .await
+        .unwrap();
+        assert!(escalated);
+        assert_eq!(model, "std");
+        assert_eq!(route, "standard");
+
+        let sent_to_std = seen_rx.await.unwrap();
+        assert!(!sent_to_std.contains("jira_search"), "expected pruned optimized payload: {sent_to_std}");
+        assert!(!sent_to_std.contains("enable_thinking"), "expected thinking override stripped: {sent_to_std}");
+        assert!(!sent_to_std.contains("chat_template_kwargs"), "expected chat_template_kwargs stripped: {sent_to_std}");
+
+        let mut combined = String::new();
+        while let Some(c) = out_rx.recv().await {
+            combined.push_str(&String::from_utf8_lossy(&c));
+        }
+        assert!(combined.contains("return 1"), "expected @L1-L2 rehydration on escalated stream: {combined}");
+        assert!(combined.contains("\"prompt_tokens\":310"), "expected honest usage preserved: {combined}");
     }
 }

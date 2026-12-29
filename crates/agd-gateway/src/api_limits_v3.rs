@@ -171,6 +171,54 @@ fn check_single_edit_draft(
     None
 }
 
+fn extract_write_pair(args: &serde_json::Map<String, Value>) -> Option<(String, String)> {
+    if ["old_string", "old_str", "old_text"]
+        .iter()
+        .any(|k| args.contains_key(*k))
+    {
+        return None;
+    }
+    let path = ["path", "file_path", "filename"]
+        .into_iter()
+        .find_map(|k| args.get(k).and_then(Value::as_str))?
+        .to_string();
+    let content = args.get("content").and_then(Value::as_str)?.to_string();
+    Some((path, content))
+}
+
+fn check_single_write_draft(path: &str, content: &str) -> Option<String> {
+    let lang = path.rsplit('.').next().unwrap_or("txt");
+    if !matches!(
+        lang,
+        "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "go" | "java" | "c" | "h" | "cpp"
+    ) {
+        return None;
+    }
+    let syn = verify_completion_syntax(&format!("```{lang}\n{content}\n```"));
+    if !syn.ok {
+        return Some(format!(
+            "draft check failed: syntax issue introduced in {path}"
+        ));
+    }
+    if lang == "rs" && has_duplicate_bare_rust_tail_expr(content) {
+        return Some(format!(
+            "draft check failed: consecutive bare expressions missing semicolon in {path}"
+        ));
+    }
+    let report = check_belnap_contracts(&[(path, content)]);
+    if let Some(c) = report
+        .findings
+        .iter()
+        .find(|f| f.status == ContractStatus::Contradiction)
+    {
+        let sym = c.symbol.as_str();
+        return Some(format!(
+            "draft check failed: conflicting definition introduced on `{sym}` in {path}"
+        ));
+    }
+    None
+}
+
 /// 1. Verifier-guided semantic speculative decoding gate.
 ///
 /// Validates fast-tier edit tool calls (existence of `old_string`, post-patch syntax, and no new
@@ -194,14 +242,23 @@ pub fn verify_semantic_draft(
                     if let Some(raw_args) = tc.pointer("/function/arguments").and_then(Value::as_str)
                         && let Ok(parsed) = serde_json::from_str::<Value>(raw_args)
                         && let Some(obj) = parsed.as_object()
-                        && let Some((path, old_s, new_s)) = extract_edit_triple(obj)
-                        && let Some(ce) =
-                            check_single_edit_draft(req_json, dialect, &path, &old_s, &new_s)
                     {
-                        return SemanticDraftCheck {
-                            ok: false,
-                            counterexample: Some(ce),
-                        };
+                        if let Some((path, old_s, new_s)) = extract_edit_triple(obj)
+                            && let Some(ce) =
+                                check_single_edit_draft(req_json, dialect, &path, &old_s, &new_s)
+                        {
+                            return SemanticDraftCheck {
+                                ok: false,
+                                counterexample: Some(ce),
+                            };
+                        } else if let Some((path, content)) = extract_write_pair(obj)
+                            && let Some(ce) = check_single_write_draft(&path, &content)
+                        {
+                            return SemanticDraftCheck {
+                                ok: false,
+                                counterexample: Some(ce),
+                            };
+                        }
                     }
                 }
             }
@@ -226,15 +283,23 @@ pub fn verify_semantic_draft(
                 for b in blocks {
                     if b.get("type").and_then(Value::as_str) == Some("tool_use") {
                         saw_tool = true;
-                        if let Some(obj) = b.get("input").and_then(Value::as_object)
-                            && let Some((path, old_s, new_s)) = extract_edit_triple(obj)
-                            && let Some(ce) =
-                                check_single_edit_draft(req_json, dialect, &path, &old_s, &new_s)
-                        {
-                            return SemanticDraftCheck {
-                                ok: false,
-                                counterexample: Some(ce),
-                            };
+                        if let Some(obj) = b.get("input").and_then(Value::as_object) {
+                            if let Some((path, old_s, new_s)) = extract_edit_triple(obj)
+                                && let Some(ce) =
+                                    check_single_edit_draft(req_json, dialect, &path, &old_s, &new_s)
+                            {
+                                return SemanticDraftCheck {
+                                    ok: false,
+                                    counterexample: Some(ce),
+                                };
+                            } else if let Some((path, content)) = extract_write_pair(obj)
+                                && let Some(ce) = check_single_write_draft(&path, &content)
+                            {
+                                return SemanticDraftCheck {
+                                    ok: false,
+                                    counterexample: Some(ce),
+                                };
+                            }
                         }
                     }
                 }
@@ -264,14 +329,23 @@ pub fn verify_semantic_draft(
                         if let Some(raw_args) = it.get("arguments").and_then(Value::as_str)
                             && let Ok(parsed) = serde_json::from_str::<Value>(raw_args)
                             && let Some(obj) = parsed.as_object()
-                            && let Some((path, old_s, new_s)) = extract_edit_triple(obj)
-                            && let Some(ce) =
-                                check_single_edit_draft(req_json, dialect, &path, &old_s, &new_s)
                         {
-                            return SemanticDraftCheck {
-                                ok: false,
-                                counterexample: Some(ce),
-                            };
+                            if let Some((path, old_s, new_s)) = extract_edit_triple(obj)
+                                && let Some(ce) =
+                                    check_single_edit_draft(req_json, dialect, &path, &old_s, &new_s)
+                            {
+                                return SemanticDraftCheck {
+                                    ok: false,
+                                    counterexample: Some(ce),
+                                };
+                            } else if let Some((path, content)) = extract_write_pair(obj)
+                                && let Some(ce) = check_single_write_draft(&path, &content)
+                            {
+                                return SemanticDraftCheck {
+                                    ok: false,
+                                    counterexample: Some(ce),
+                                };
+                            }
                         }
                     }
                 }
@@ -1199,5 +1273,47 @@ mod tests {
         assert_eq!(rs.verified_equivalence_pct, Some(75.0));
         rs.verified_equivalence_pct = Some(100.0);
         assert!(!verify_savings_receipt(&rs));
+    }
+
+    #[test]
+    fn verify_semantic_draft_rejects_write_file_with_duplicate_def_or_syntax_error() {
+        let req = json!({ "messages": [{ "role": "user", "content": "Write inventory_cli.py" }] });
+        let dup_def = json!({
+            "choices": [{ "message": { "role": "assistant", "tool_calls": [{
+                "id": "w1",
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "arguments": "{\"path\":\"inventory_cli.py\",\"content\":\"def main(argv):\\n    return 0\\n\\ndef main(argv):\\n    return 2\\n\"}"
+                }
+            }] } }]
+        });
+        let c_dup = verify_semantic_draft(&req, &dup_def, UsageDialect::OpenAi);
+        assert!(!c_dup.ok, "duplicate def main must fail semantic check: {c_dup:?}");
+
+        let bad_syn = json!({
+            "choices": [{ "message": { "role": "assistant", "tool_calls": [{
+                "id": "w2",
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "arguments": "{\"path\":\"inventory_cli.py\",\"content\":\"def main(argv:\\n    return (0\\n\"}"
+                }
+            }] } }]
+        });
+        let c_syn = verify_semantic_draft(&req, &bad_syn, UsageDialect::OpenAi);
+        assert!(!c_syn.ok, "broken syntax write_file must fail semantic check: {c_syn:?}");
+
+        let clean = json!({
+            "choices": [{ "message": { "role": "assistant", "tool_calls": [{
+                "id": "w3",
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "arguments": "{\"path\":\"inventory_cli.py\",\"content\":\"def main(argv):\\n    return 0\\n\"}"
+                }
+            }] } }]
+        });
+        assert!(verify_semantic_draft(&req, &clean, UsageDialect::OpenAi).ok);
     }
 }

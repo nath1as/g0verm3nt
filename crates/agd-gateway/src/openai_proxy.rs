@@ -3671,6 +3671,7 @@ pub async fn handle_chat_completion(
                     meta.tenant_id,
                     meta.usage_ledger,
                     &orig_req_for_rehydration,
+                    &req_json,
                     selected_model,
                     rx,
                     status,

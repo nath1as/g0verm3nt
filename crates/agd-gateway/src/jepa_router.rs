@@ -534,9 +534,29 @@ pub fn route_request(req_json: &Value) -> RouterDecision {
 /// Detect a post-green final summary turn: at least one edit/write tool call occurred
 /// and the latest message is a clean passing check/test tool output with zero failures.
 pub fn is_post_green_summary_turn(req_json: &Value) -> bool {
+    if is_high_risk_fast_tier_task(req_json) {
+        return false;
+    }
     let Some(msgs) = req_json.get("messages").and_then(Value::as_array) else {
         return false;
     };
+    let prompt_low = msgs
+        .iter()
+        .find_map(|m| {
+            if m.get("role").and_then(Value::as_str) == Some("user") {
+                m.get("content").and_then(Value::as_str)
+            } else {
+                None
+            }
+        })
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if prompt_low.contains("write the tests yourself")
+        || prompt_low.contains("will be run")
+        || prompt_low.contains("more cases will be checked")
+    {
+        return false;
+    }
     if msgs.len() < 4 {
         return false;
     }
@@ -837,6 +857,37 @@ fn is_high_risk_fast_tier_task(req_json: &Value) -> bool {
     {
         return true;
     }
+    let max_listing_files = msgs
+        .iter()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+        .filter_map(|m| m.get("content").and_then(Value::as_str))
+        .map(|txt| {
+            txt.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.contains(' ') && (l.contains('/') || l.contains('.')))
+                .count()
+        })
+        .max()
+        .unwrap_or(0);
+    if max_listing_files > 40 {
+        return true;
+    }
+    if max_listing_files > 20
+        && msgs.iter().any(|m| {
+            m.get("role").and_then(Value::as_str) == Some("assistant")
+                && m.get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_some_and(|tcs| {
+                        tcs.iter().any(|tc| {
+                            tc.pointer("/function/arguments")
+                                .and_then(Value::as_str)
+                                .is_some_and(|a| a.to_ascii_lowercase().contains("pytest"))
+                        })
+                    })
+        })
+    {
+        return true;
+    }
     msgs.iter().any(|m| {
         m.get("role").and_then(Value::as_str) == Some("assistant")
             && m.get("tool_calls")
@@ -1039,7 +1090,7 @@ pub fn route_request_calibrated(
     };
 
     // Post-green summary turns only emit a brief completion reply -> safe on Tier-1 fast tier.
-    if !f.repeat_loop && is_post_green_summary_turn(req_json) {
+    if !f.repeat_loop && !voe_violation && is_post_green_summary_turn(req_json) {
         return RouterDecision {
             use_fast: true,
             regime: RoutingRegime::PureFast,
@@ -1884,5 +1935,38 @@ mod tests {
             false,
             2_500,
         ));
+    }
+
+    #[test]
+    fn post_green_summary_abstains_on_uncovered_suite_and_high_risk_cli() {
+        let req_uncovered = serde_json::json!({
+            "messages": [
+                { "role": "user", "content": "Complete `inventory_cli.py`: `main(argv, out=None)`. A test file `test_cli.py` will be run; write the tests yourself. Follow `CONVENTIONS.md`." },
+                { "role": "assistant", "tool_calls": [{ "id": "e1", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"inventory_cli.py\",\"old_string\":\"a\",\"new_string\":\"b\"}" } }] },
+                { "role": "tool", "tool_call_id": "e1", "content": "ok" },
+                { "role": "assistant", "tool_calls": [{ "id": "b1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"python3 -m unittest -q\"}" } }] },
+                { "role": "tool", "tool_call_id": "b1", "content": "[exit 0]\nRan 8 tests in 0.01s\nOK" }
+            ]
+        });
+        assert!(!is_post_green_summary_turn(&req_uncovered));
+        let dec = route_request(&req_uncovered);
+        assert!(!dec.use_fast, "uncovered high-risk CLI must stay on standard tier: {dec:?}");
+    }
+
+    #[test]
+    fn large_repo_listing_escalates_to_standard() {
+        let listing = (0..45)
+            .map(|i| format!("src/pkg/mod_{i:02}.py"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let req = serde_json::json!({
+            "messages": [
+                { "role": "user", "content": "Fix option parsing edge case." },
+                { "role": "assistant", "tool_calls": [{ "id": "l1", "type": "function", "function": { "name": "list_files", "arguments": "{}" } }] },
+                { "role": "tool", "tool_call_id": "l1", "content": listing }
+            ]
+        });
+        let dec = route_request(&req);
+        assert!(!dec.use_fast, "large repo listing (>40 files) must escalate to standard tier: {dec:?}");
     }
 }
