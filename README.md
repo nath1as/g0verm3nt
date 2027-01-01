@@ -1,5 +1,11 @@
 # xenosynthesis
 
+<p align="center">
+  <img src="web/static/xenosynthesis.png" width="280" height="280" alt="xenosynthesis — a cloud of particles forming a wireframe globe" />
+  <br />
+  <a href="web/static/xenosynthesis.gif?raw=true">View animation (GIF, 25 MB)</a>
+</p>
+
 xenosynthesis is the project behind the hosted API and the local Golem terminal interface. The agathodaemon harness runs in Rust and uses [aeXistence](../aeXistence) for storage.
 
 Instead of disposable, project-bound chat sessions, **`agathodaemon`** runs a single always-on local daemon (`agathodaemond`) backed by `aexistence`'s **Present / History / Future** ontology:

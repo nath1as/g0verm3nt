@@ -6,13 +6,21 @@
 	/>
 </svelte:head>
 
-<h1>Drop-in ZDR coding API.</h1>
-<p class="lead">
-	Drop-in proxies for OpenAI (<code>POST /v1/chat/completions</code>, <code>POST /v1/responses</code>) and Anthropic
-	(<code>POST /v1/messages</code>) — works with Cursor, Claude Code, Codex, Cline, Aider, OpenCode, and
-	<code>golem</code>. Structurally Zero Data Retention, zero training on customer data, and built for higher pass rates
-	with dramatically fewer tokens.
-</p>
+<div class="intro">
+	<div>
+		<h1>Drop-in ZDR coding API.</h1>
+		<p class="lead">
+			Drop-in proxies for OpenAI (<code>POST /v1/chat/completions</code>, <code>POST /v1/responses</code>) and Anthropic
+			(<code>POST /v1/messages</code>) — works with Cursor, Claude Code, Codex, Cline, Aider, OpenCode, and
+			<code>golem</code>. Structurally Zero Data Retention, zero training on customer data, and built for higher pass rates
+			with dramatically fewer tokens.
+		</p>
+	</div>
+	<a class="logo" href="/xenosynthesis.gif" type="image/gif">
+		<img src="/xenosynthesis.png" width="640" height="640" alt="xenosynthesis" />
+		View animation (GIF, 25 MB)
+	</a>
+</div>
 
 <p class="row">
 	<a class="btn" href="/docs">API quickstart</a>
@@ -99,3 +107,35 @@
 	<a class="btn" href="/docs">Read the API docs</a>
 	<a class="btn secondary" href="/dashboard">Open dashboard</a>
 </p>
+
+<style>
+	.intro {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) 16rem;
+		align-items: center;
+		gap: 1rem;
+		overflow-wrap: anywhere;
+	}
+	.logo {
+		text-align: center;
+		font-size: 0.85rem;
+		color: var(--muted);
+	}
+	.logo img {
+		display: block;
+		width: 100%;
+		height: auto;
+		mix-blend-mode: screen;
+	}
+	@media (max-width: 42rem) {
+		.intro {
+			grid-template-columns: minmax(0, 1fr);
+			gap: 0;
+		}
+		.logo {
+			grid-row: 1;
+			justify-self: center;
+			width: min(12rem, 100%);
+		}
+	}
+</style>
