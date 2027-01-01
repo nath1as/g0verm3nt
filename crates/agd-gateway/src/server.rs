@@ -75,6 +75,8 @@ impl Default for GatewayConfig {
     }
 }
 
+mod decisions;
+
 pub struct GatewayState {
     pub verifier: TokenVerifier,
     pub registry: TenantRegistry,
@@ -84,6 +86,7 @@ pub struct GatewayState {
     pub coalesce_pool: Arc<crate::api_limits_v4::CoalesceAndIdempotencyPool>,
     pub prefix_pool: Arc<crate::api_limits_v6::PrefixCoalescePool>,
     pub session_tools: Arc<crate::api_limits_v7::SessionToolState>,
+    decisions: decisions::Cache,
     pub router_calibrator: Arc<crate::api_limits_v6::OnlineRouterCalibrator>,
     pub shadow_tracker: Arc<crate::api_limits_v8::ShadowEquivalenceTracker>,
     pub endpoint_perf: Arc<crate::api_limits_v11::EndpointPerfTracker>,
@@ -123,6 +126,7 @@ impl GatewayState {
             coalesce_pool: Arc::new(crate::api_limits_v4::CoalesceAndIdempotencyPool::new()),
             prefix_pool: Arc::new(crate::api_limits_v6::PrefixCoalescePool::new()),
             session_tools: Arc::new(crate::api_limits_v7::SessionToolState::new()),
+            decisions: decisions::Cache::default(),
             router_calibrator: Arc::new(crate::api_limits_v6::OnlineRouterCalibrator::new()),
             shadow_tracker: Arc::new(crate::api_limits_v8::ShadowEquivalenceTracker::new()),
             endpoint_perf: Arc::new(crate::api_limits_v11::EndpointPerfTracker::new()),
@@ -1577,6 +1581,16 @@ async fn handle_misc_authed_route(
     client_accepts_gzip: bool,
 ) -> std::io::Result<()> {
 
+    if req.method == "POST" && req.path == "/v1/decisions" {
+        if enforce_spend_and_rate_limits(stream, state, &auth.tenant_id, &req.headers, req.body.len())
+            .await?
+            .is_none()
+        {
+            return Ok(());
+        }
+        return decisions::serve(stream, state, &req, &auth.tenant_id, client_accepts_gzip).await;
+    }
+
     if req.method == "POST" && req.path == "/v1/jobs/repair" {
         let parsed: RepairJobRequest = match serde_json::from_slice(&req.body) {
             Ok(v) => v,
@@ -1947,6 +1961,7 @@ async fn handle_misc_authed_route(
         }
         return match delete_tenant(state, tenant_id).await {
             Ok(receipt) => {
+                state.decisions.purge_tenant(tenant_id);
                 state.zdr_meter.purge_tenant(tenant_id);
                 state.coalesce_pool.purge_tenant(tenant_id);
                 state.prefix_pool.purge_tenant(tenant_id);
@@ -2354,6 +2369,8 @@ mod tests {
     use std::time::Instant;
     use tempfile::TempDir;
     use tokio::net::UnixListener;
+
+    include!("server/decision_tests.rs");
 
     async fn http_call_with_headers(
         addr: SocketAddr,

@@ -1,0 +1,352 @@
+mod decision_http {
+    use super::*;
+    use serde_json::{Value, json};
+    type Log = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+    async fn fixture(tmp: &TempDir) -> (GatewayHandle, Log, JoinHandle<()>) {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = upstream.local_addr().unwrap();
+        let log = Log::default();
+        let requests = log.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = upstream.accept().await.unwrap();
+                let req = read_http_request(&mut socket).await.unwrap().unwrap();
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body["model"], "fixture");
+                assert_eq!(body["provider"]["data_collection"], "deny");
+                assert_eq!(body["provider"]["zdr"], true);
+                assert!(!req.headers.contains_key("x-agd-session-key"));
+                let questions: Vec<[String; 2]> =
+                    serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+                let mut model = "fixture";
+                let mut answers: Vec<Option<bool>> = questions
+                    .iter()
+                    .map(|q| match q[1].as_str() {
+                        "unknown" => None,
+                        "wrong model" => {
+                            model = "other";
+                            Some(true)
+                        }
+                        "requested" | "late" => Some(true),
+                        _ => Some(false),
+                    })
+                    .collect();
+                if questions[0][1] == "malformed" {
+                    answers.pop();
+                }
+                requests.lock().unwrap().push(req.body.to_vec());
+                let response = json!({"model":model,"choices":[{"finish_reason":"stop",
+                "message":{"role":"assistant","content":json!(answers).to_string()}}],
+                "usage":{"prompt_tokens":42,"completion_tokens":4}})
+                .to_string();
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    response.len()
+                );
+                socket.write_all(headers.as_bytes()).await.unwrap();
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let mut verifier = TokenVerifier::new();
+        verifier.add_api_key("key-a", "tenant-a");
+        verifier.add_api_key("key-b", "tenant-b");
+        let config = GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: tmp.path().join("data"),
+            uds_dir: tmp.path().join("uds"),
+            upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig {
+                endpoint_url: Some(format!("http://{addr}/v1/chat/completions")),
+                default_model: "fixture".into(),
+                allow_loopback: true,
+                ..Default::default()
+            },
+            ..GatewayConfig::default()
+        };
+        (spawn_gateway(config, verifier).await.unwrap(), log, task)
+    }
+
+    const AUTH: [(&str, &str); 3] = [
+        ("X-Api-Key", "key-a"),
+        ("X-Agd-Zk-Cache", "true"),
+        ("X-Agd-Session-Key", "client-session-key-123"),
+    ];
+
+    fn sample() -> Value {
+        json!({"model":"fixture","scope":"internal","subject":"case-7","allow_provider":["email","parcel","noise"],
+        "inputs":{"pending":true,
+            "email":{"source":"inbox","revision":"1","criterion":"Buyer requested review","text":"requested"},
+            "parcel":{"source":"carrier","revision":"1","criterion":"Delivery delayed","text":"on time"},
+            "noise":{"source":"survey","revision":"1","criterion":"Unrelated","text":"private detail"}},
+        "goals":{"review":"pending ? (email ? Bool(true) : parcel) : Bool(false)"}})
+    }
+
+    async fn post(addr: SocketAddr, body: &Value, headers: &[(&str, &str)], code: u16) -> Value {
+        let (status, response) = http_call_with_headers(
+            addr,
+            "POST",
+            "/v1/decisions",
+            headers,
+            Some(&serde_json::to_vec(body).unwrap()),
+        )
+        .await;
+        assert_eq!(status, code, "{}", String::from_utf8_lossy(&response));
+        serde_json::from_slice(&response).unwrap()
+    }
+
+    #[tokio::test]
+    async fn decision_documented_preview_and_local_answer() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, log, task) = fixture(&tmp).await;
+        let mut examples = include_str!("../../DECISIONS.md")
+            .split("```json")
+            .skip(1)
+            .map(|s| serde_json::from_str::<Value>(s.split("```").next().unwrap()).unwrap());
+        let mut input = examples.next().unwrap();
+        let expected = examples.next().unwrap();
+        assert_eq!(
+            post(handle.local_addr, &input, &AUTH[..1], 200).await,
+            expected
+        );
+        input["inputs"]["pending"] = json!(false);
+        input["allow_provider"] = json!(["email", "parcel"]);
+        let closed = post(handle.local_addr, &input, &AUTH[..1], 200).await;
+        assert_eq!(
+            closed["goals"]["review"],
+            json!({"value":false,"grounds":[["pending"]]})
+        );
+        assert!(log.lock().unwrap().is_empty());
+        handle.shutdown().await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn decision_replay_against_eager_batches() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, log, task) = fixture(&tmp).await;
+        let addr = handle.local_addr;
+        let mut r = sample();
+        r["allow_provider"] = json!([]);
+        let preview = post(addr, &r, &AUTH, 200).await;
+        assert_eq!(
+            preview["slots"],
+            json!(["email", "noise", "parcel", "pending"])
+        );
+        assert_eq!(preview["required"]["email"]["worlds"], json!([8, 9]));
+        assert_eq!(preview["required"]["parcel"]["worlds"], json!([8, 12]));
+        assert!(preview["goals"]["review"].is_null());
+        assert!(log.lock().unwrap().is_empty());
+        r["allow_provider"] = json!(["email", "parcel", "noise"]);
+        let mut trace = vec![r.clone()];
+        r["inputs"]["parcel"]["revision"] = json!("2");
+        r["inputs"]["parcel"]["text"] = json!("late");
+        trace.push(r.clone());
+        r["inputs"]["pending"] = json!(false);
+        trace.push(r.clone());
+        r["inputs"]["pending"] = json!(true);
+        r["inputs"]["email"]["text"] = json!("withdrawn");
+        trace.push(r.clone());
+        r["goals"]["review"] = json!("parcel ? Bool(false) : Bool(true)");
+        trace.push(r.clone());
+        let mut results = vec![];
+        for (i, input) in trace.iter().enumerate() {
+            let receipt = post(addr, input, &AUTH, 200).await;
+            results.push(receipt["goals"]["review"]["value"].clone());
+            if i == 0 {
+                assert_eq!(
+                    receipt["goals"]["review"]["grounds"],
+                    json!([["email", "pending"]])
+                );
+            }
+            if i == 1 {
+                assert_eq!(receipt["reused"], json!(["email"]));
+            }
+            if i == 4 {
+                assert_eq!(receipt["reused"], json!(["email", "parcel"]));
+            }
+            let sent = if i == 0 || i == 3 {
+                json!(["email", "parcel"])
+            } else {
+                json!([])
+            };
+            assert_eq!(receipt["sent"], sent);
+        }
+        let summary = handle.state.zdr_meter.summarize("tenant-a");
+        assert_eq!(
+            (
+                summary.prompt_tokens,
+                summary.completion_tokens,
+                summary.zero_token_hits
+            ),
+            (84, 8, 3)
+        );
+        let residual = std::mem::take(&mut *log.lock().unwrap());
+        assert_eq!(residual.len(), 2);
+        for bytes in &residual {
+            let wire = std::str::from_utf8(bytes).unwrap();
+            for hidden in [
+                "case-7",
+                "private detail",
+                "inbox",
+                "pending",
+                "internal",
+                "carrier",
+            ] {
+                assert!(!wire.contains(hidden));
+            }
+        }
+        // Policy only. Keep the same goals and disable session reuse.
+        for (i, input) in trace.iter().enumerate() {
+            let planned = post(addr, input, &AUTH[..1], 200).await;
+            assert_eq!(planned["goals"]["review"]["value"], results[i]);
+        }
+        let planned = std::mem::take(&mut *log.lock().unwrap());
+        assert_eq!(planned.len(), 4);
+        // Demand every record and check the same goal, with and without reuse.
+        for (i, input) in trace.iter_mut().enumerate() {
+            for name in ["email", "parcel", "noise"] {
+                input["goals"][name] = json!(name);
+            }
+            let full = post(addr, input, &AUTH[..1], 200).await;
+            assert_eq!(full["sent"], json!(["email", "noise", "parcel"]));
+            assert_eq!(full["goals"]["review"]["value"], results[i]);
+        }
+        assert_eq!(json!(results), json!([true, true, false, true, false]));
+        let eager = std::mem::take(&mut *log.lock().unwrap());
+        assert_eq!(eager.len(), 5);
+        let mut fresh = AUTH;
+        fresh[2].1 = "another-session-key";
+        for (i, input) in trace.iter().enumerate() {
+            let full = post(addr, input, &fresh, 200).await;
+            assert_eq!(full["goals"]["review"]["value"], results[i]);
+        }
+        let cached = std::mem::take(&mut *log.lock().unwrap());
+        assert_eq!(cached.len(), 3);
+        let size = |batches: &[Vec<u8>]| batches.iter().map(Vec::len).sum::<usize>();
+        for (label, batches, count) in [
+            ("eager", &eager, 15),
+            ("policy", &planned, 7),
+            ("reuse", &cached, 5),
+            ("both", &residual, 4),
+        ] {
+            let records: usize = batches
+                .iter()
+                .map(|bytes| {
+                    let payload: Value = serde_json::from_slice(bytes).unwrap();
+                    serde_json::from_str::<Vec<[String; 2]>>(
+                        payload["messages"][1]["content"].as_str().unwrap(),
+                    )
+                    .unwrap()
+                    .len()
+                })
+                .sum();
+            assert_eq!(records, count);
+            eprintln!(
+                "{label} {} calls, {records} records, {} bytes",
+                batches.len(),
+                size(batches)
+            );
+        }
+        assert!(size(&residual) < size(&planned) && size(&residual) < size(&cached));
+        handle.shutdown().await;
+        task.abort();
+    }
+    #[tokio::test]
+    async fn decision_scope_changes_and_parallel_reuse() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, log, task) = fixture(&tmp).await;
+        let addr = handle.local_addr;
+        let mut r = sample();
+        let (a, b) = tokio::join!(post(addr, &r, &AUTH, 200), post(addr, &r, &AUTH, 200));
+        assert_eq!(a["goals"], b["goals"]);
+        assert_eq!(log.lock().unwrap().len(), 1);
+        r["allow_provider"] = json!([]);
+        for key in ["scope", "subject"] {
+            let mut changed = r.clone();
+            changed[key] = json!("changed");
+            assert_eq!(post(addr, &changed, &AUTH, 200).await["reused"], json!([]));
+        }
+        for key in ["revision", "source", "criterion", "text"] {
+            let mut changed = r.clone();
+            changed["inputs"]["email"][key] = json!("changed");
+            let preview = post(addr, &changed, &AUTH, 200).await;
+            assert_eq!(preview["reused"], json!(["parcel"]));
+            assert_eq!(preview["required"]["email"]["goal"], "review");
+            if key == "revision" {
+                changed["allow_provider"] = json!(["email"]);
+                assert_eq!(
+                    post(addr, &changed, &AUTH, 200).await["sent"],
+                    json!(["email"])
+                );
+            }
+        }
+        for (i, key) in [(0, "key-b"), (2, "another-session-key")] {
+            let mut headers = AUTH;
+            headers[i].1 = key;
+            assert_eq!(post(addr, &r, &headers, 200).await["reused"], json!([]));
+        }
+        assert_eq!(post(addr, &r, &AUTH[..1], 200).await["reused"], json!([]));
+        assert_eq!(
+            post(addr, &r, &AUTH, 200).await["reused"],
+            json!(["email", "parcel"])
+        );
+        handle.state.decisions.purge_tenant("tenant-a");
+        r["allow_provider"] = json!(["email"]);
+        let broadened = post(addr, &r, &AUTH, 200).await;
+        assert_eq!(broadened["sent"], json!([]));
+        assert_eq!(broadened["required"].as_object().unwrap().len(), 2);
+        assert_eq!(post(addr, &r, &AUTH, 200).await["reused"], json!([]));
+        assert_eq!(log.lock().unwrap().len(), 2);
+        handle.shutdown().await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn decision_denials_and_partial_responses_do_not_seed_reuse() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, log, task) = fixture(&tmp).await;
+        let addr = handle.local_addr;
+        let mut r = sample();
+        post(addr, &r, &[], 401).await;
+        post(addr, &r, &AUTH[..2], 400).await;
+        post(addr, &r, &[AUTH[0], ("X-Agd-Max-Usd", "0")], 402).await;
+        r["goals"]["review"] = json!("missing");
+        post(addr, &r, &AUTH, 400).await;
+        let duplicate = serde_json::to_string(&sample())
+            .unwrap()
+            .replace("\"pending\":true", "\"pending\":false,\"pending\":true");
+        assert_eq!(
+            http_call_with_headers(
+                addr,
+                "POST",
+                "/v1/decisions",
+                &AUTH,
+                Some(duplicate.as_bytes())
+            )
+            .await
+            .0,
+            400
+        );
+        assert!(log.lock().unwrap().is_empty());
+        let mut r = sample();
+        for bad in ["malformed", "wrong model"] {
+            r["inputs"]["email"]["text"] = json!(bad);
+            post(addr, &r, &AUTH, 502).await;
+        }
+        r["inputs"]["email"]["text"] = json!("unknown");
+        let open = post(addr, &r, &AUTH, 200).await;
+        assert_eq!(open["abstained"], json!(["email"]));
+        assert_eq!(open["evidence"], json!({"pending":true,"parcel":false}));
+        assert!(open["goals"]["review"].is_null());
+        assert_eq!(
+            post(addr, &sample(), &AUTH, 200).await["sent"],
+            json!(["email", "parcel"])
+        );
+        assert_eq!(
+            handle.state.zdr_meter.summarize("tenant-a").prompt_tokens,
+            4 * 42
+        );
+        handle.shutdown().await;
+        task.abort();
+    }
+}

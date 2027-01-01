@@ -12,6 +12,7 @@ Instead of disposable, project-bound chat sessions, **`agathodaemon`** runs a si
 - **Generic Extension Surface** = configurable lifecycle hooks (`Wake`, `PreTurn`, pure `Stop` vetoes, `PostYield`, `Sleep` + crash-safe epoch-rotated JSONL mirror), lock-free `agd infer --no-hooks` (`AGD_NO_HOOKS=1`), and durable scheduled `Intention`s with zero-token-cost Rest.
 - **Protected Kernel & Computer Access** = declarative `policy.toml` capability rules, scoped `TaintLevel` attenuation + `/clean`, 3-tier precision secret redactor, fail-closed Linux `bwrap`/Landlock sandboxing, durable pre-dispatch receipts, `hashline`/`apply_patch`, speculative `preview_edit` in isolated `Future` worktrees, cross-epoch MinHash `shard_recall`, idle `Sleep` memory consolidation, `rg`+`git` dirty-aware worktrees + 3-way merge gate, JSON-RPC 2.0 stdio + Streamable HTTP MCP client (discovery digest pinning), and `computer-use-linux` AT-SPI desktop control with active-window allowlists.
 - **Interface (`agd` / `agathodaemond`)** = `0600` Unix-socket daemon (`SO_PEERCRED` UID verified) + flicker-free differential ANSI 3-lane TUI (`Now` / `Next` / `Ambient` attention lanes, KV-cache sparkline, inspector drawer, slash command palette, `steer` / `followUp` queues) + CLI (`agd`) + containerized SWE-bench driver (`tools/swebench_smoke.py --mode agd`).
+- **[Aessence decisions](crates/agd-gateway/DECISIONS.md)** let the gateway answer Boolean policies locally, reuse scoped aeXistence observations and ask a provider only about approved records that can change the result.
 
 ## Quick Start
 

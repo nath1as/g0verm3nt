@@ -31,6 +31,7 @@ use std::sync::Mutex;
 mod handle;
 mod matching;
 mod notes;
+pub mod observations;
 mod recall;
 mod scan;
 pub mod shared_pool;
