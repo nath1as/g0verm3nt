@@ -1195,12 +1195,18 @@ mod decision_http {
         );
         let p = chat_post(addr, &body, &preview, 200).await;
         assert_eq!(p["first_batch"], json!(["b", "c"]));
+        assert_eq!(p["adaptive"]["candidate"], p["first_batch"]);
+        assert_eq!(p["adaptive"]["recent_trials"], 0);
         assert_eq!(p["evidence"], json!({}));
         assert!(p["goals"]["answer"].is_null());
         let reply = chat_post(addr, &body, &run, 200).await;
         assert_eq!(reply["choices"][0]["message"]["content"], "Yes");
         let sent = std::mem::take(&mut *log.lock().unwrap());
         assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].len(),
+            p["adaptive"]["candidate_bytes"].as_u64().unwrap() as usize
+        );
         let payload: Value = serde_json::from_slice(&sent[0]).unwrap();
         let pairs: Vec<[String; 2]> =
             serde_json::from_str(payload["messages"][1]["content"].as_str().unwrap()).unwrap();
@@ -1218,18 +1224,95 @@ mod decision_http {
             let body = queue_question("any", &[text, "Queue Amber 1000"]);
             let p = chat_post(addr, &body, &preview, 200).await;
             assert_eq!(p["first_batch"], json!(["b"]));
+            assert_eq!(p["adaptive"]["recent_trials"], 0);
             let reply = chat_post(addr, &body, &run, status).await;
             if status == 200 {
                 assert_eq!(reply["choices"][0]["message"]["content"], "Unknown");
             }
             assert_eq!(std::mem::take(&mut *log.lock().unwrap()).len(), 2);
-            assert_eq!(
-                chat_post(addr, &body, &preview, 200).await["reused"],
-                json!([])
-            );
+            assert_eq!(chat_post(addr, &body, &preview, 200).await, p);
         }
         handle.shutdown().await;
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn decision_adaptive_replays_skipped_openings_after_one_sided_misses() {
+        let mut totals = Vec::new();
+        // All arms pay for training. Amber then fails eight times without
+        // any positive examples that could trigger the reversal detector.
+        // Subsequent fresh records restore the original signal.
+        for strategy in ["1", "32", "adaptive"] {
+            let tmp = TempDir::new().unwrap();
+            let (handle, log, task) = fixture(&tmp).await;
+            let addr = handle.local_addr;
+            let mut run = vec![
+                AUTH[0],
+                AUTH[1],
+                AUTH[2],
+                ("X-Agd-Concepts", "only"),
+                ("X-Agd-Concept-Order", "learned"),
+            ];
+            chat_post(addr, &training_question(), &run, 200).await;
+            let warm = std::mem::take(&mut *log.lock().unwrap());
+            assert_eq!(warm.len(), 1);
+            let (mut calls, mut bytes) = (1, warm[0].len());
+            run.push(("X-Agd-Concept-Batch", strategy));
+            let mut preview = run.clone();
+            preview[3].1 = "preview";
+            for step in 0..32usize {
+                let hit = step >= 8;
+                let amber = format!("Queue Amber {}", if hit { 200 + step } else { 1000 + step });
+                let blue = format!("Queue Blue {} {}", r#"λ\""#, 300 + step);
+                let body = queue_question("any", &[&blue, &amber]);
+                let p = chat_post(addr, &body, &preview, 200).await;
+                assert!(log.lock().unwrap().is_empty());
+                let answer = chat_post(addr, &body, &run, 200).await;
+                assert_eq!(
+                    answer["choices"][0]["message"]["content"],
+                    if hit { "Yes" } else { "No" }
+                );
+                let sent = std::mem::take(&mut *log.lock().unwrap());
+                let size = sent.iter().map(Vec::len).sum::<usize>();
+                calls += sent.len();
+                bytes += size;
+                if strategy == "adaptive" {
+                    let advice = &p["adaptive"];
+                    assert_eq!(advice["candidate"], json!(["b"]));
+                    assert_eq!(advice["recent_trials"], step.min(8));
+                    assert_eq!(advice["recent_settled"], step.saturating_sub(8).min(8));
+                    let split = advice["split"].as_bool().unwrap();
+                    if step == 0 || step >= 16 {
+                        assert!(split);
+                    } else if step <= 8 {
+                        assert!(!split);
+                    }
+                    let expected = if split {
+                        assert_eq!(p["first_batch"], json!(["b"]));
+                        assert_eq!(p["reordered"], true);
+                        assert_eq!(sent[0].len(), advice["candidate_bytes"]);
+                        if hit {
+                            "candidate_bytes"
+                        } else {
+                            "max_split_bytes"
+                        }
+                    } else {
+                        assert_eq!(p["first_batch"], json!(["a", "b"]));
+                        assert_eq!(p["reordered"], false);
+                        "one_batch_bytes"
+                    };
+                    assert_eq!(advice[expected], size);
+                }
+            }
+            eprintln!("one-sided {strategy}: {calls} calls, {bytes} bytes");
+            totals.push((calls, bytes));
+            handle.shutdown().await;
+            task.abort();
+        }
+        assert_eq!(totals[0].0, 41);
+        assert_eq!(totals[1].0, 33);
+        assert_eq!(totals[2].0, 34);
+        assert!(totals[2].1 < totals[0].1 && totals[2].1 < totals[1].1);
     }
 
     #[tokio::test]

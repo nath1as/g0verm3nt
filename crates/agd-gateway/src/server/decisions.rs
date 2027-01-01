@@ -215,15 +215,8 @@ struct Usage {
     completion_tokens: u64,
 }
 
-async fn ask(
-    state: &GatewayState,
-    tenant: &str,
-    pairs: &[(&str, &str)],
-) -> Result<(Vec<Option<bool>>, Usage), Failure> {
+fn classifier_payload(state: &GatewayState, pairs: &[(&str, &str)]) -> Result<Value, Failure> {
     let cfg = &state.upstream_openai;
-    let offline = (503, "decision provider unavailable");
-    let url = cfg.endpoint_url.as_deref().ok_or(offline)?;
-    validate_egress_url(url, cfg.allow_loopback).map_err(|_| offline)?;
     let mut payload = json!({
         "model":cfg.default_model, "temperature":0.0,
         "max_tokens":cfg.max_output_tokens_cap.min(128),
@@ -241,6 +234,19 @@ async fn ask(
             payload["provider"]["zdr"] = json!(true);
         }
     }
+    Ok(payload)
+}
+
+async fn ask(
+    state: &GatewayState,
+    tenant: &str,
+    pairs: &[(&str, &str)],
+) -> Result<(Vec<Option<bool>>, Usage), Failure> {
+    let cfg = &state.upstream_openai;
+    let offline = (503, "decision provider unavailable");
+    let url = cfg.endpoint_url.as_deref().ok_or(offline)?;
+    validate_egress_url(url, cfg.allow_loopback).map_err(|_| offline)?;
+    let payload = classifier_payload(state, pairs)?;
     let (status, _, body) = post_upstream_json(url, cfg.api_key.as_ref(), &payload)
         .await
         .map_err(|_| UPSTREAM)?;
@@ -522,6 +528,7 @@ async fn evaluate(
     let mut usage = Usage::default();
     let mut calls = 0usize;
     let mut first = Vec::new();
+    let mut proposal = None;
     // The full initial batch is the one-round proof. After any reply,
     // a slot that had no flip witness cannot gain one under stronger facts.
     while !batch.is_empty() {
@@ -541,7 +548,10 @@ async fn evaluate(
                 Batch::Adaptive if calls == 0 && batch.len() > 1 => {
                     if let Some(rank) = &prior {
                         let policy = ThresholdPolicy::new(weights, needed).map_err(|_| INVALID)?;
-                        (take, reordered) = rank.opening(&mut batch, &r.inputs, &policy, &facts)?;
+                        proposal = rank.opening(state, &batch, &r.inputs, &policy, &facts)?;
+                        if let Some(plan) = &proposal {
+                            (take, reordered) = plan.apply(&mut batch);
+                        }
                     }
                 }
                 // A failed prediction gets one exact residual batch.
@@ -604,10 +614,23 @@ async fn evaluate(
         && abstained.is_empty()
         && let Some(s) = session
     {
+        // Even when we sent the full batch, replay the proposed subset on
+        // its own. Only the exact prior evidence and actual labels count.
+        let trial = if let Some(plan) = &proposal {
+            let mut opening = facts[..reused_count].to_vec();
+            opening.extend(
+                facts[reused_count..]
+                    .iter()
+                    .filter(|(i, _)| plan.slots.contains(i)),
+            );
+            Some((plan, policy.residual(&opening)?.is_empty()))
+        } else {
+            None
+        };
         // Publish once, only after every round in this request succeeded.
         s.publish(scope, &reused_keys, &accepted)?;
         if let Some(rank) = prior {
-            s.hints.learn(rank, &facts[reused_count..]);
+            s.hints.learn(rank, &facts[reused_count..], trial);
         }
     } else if calls == 0 && witnesses.is_empty() && !preview {
         state.zdr_meter.record(tenant, true, false, 0, 0, 0, 0);
@@ -620,6 +643,9 @@ async fn evaluate(
         receipt["calls"] = json!(calls);
         receipt["first_batch"] = json!(first);
         receipt["reordered"] = json!(reordered);
+        if preview && let Some(plan) = proposal {
+            receipt["adaptive"] = plan.preview(&slots);
+        }
     }
     Ok(receipt)
 }

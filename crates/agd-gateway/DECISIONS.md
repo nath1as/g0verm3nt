@@ -418,6 +418,62 @@ This caps provider calls at two. A wrong forecast can still cost an extra
 round and another copy of the classifier prompt. Preview shows the planned
 `first_batch` without treating any forecast as evidence.
 
+#### When to split a batch
+
+The gateway tries a smaller candidate once in a new group. Then it uses
+the last eight completed trials for that question in the private session.
+Single-record and multi-record candidates have separate histories, as
+do positive and negative forecasts. The gateway replays each candidate
+against the prior evidence and just the observed labels for its slots.
+This works even when it chose to send the full batch. No extra call is
+needed. A trial succeeds if the candidate alone settles either answer.
+Abstentions, failed requests, previews and exact hits add no trials.
+Resetting a question's ordering hints clears its history too.
+
+When a smaller candidate exists, the preview includes an `adaptive`
+object. Its `candidate` lists proposed slots. The actual `first_batch`
+may still be the full batch. All sizes measure serialized upstream
+JSON request bodies, including the configured model and privacy fields.
+
+| Field | Meaning |
+|---|---|
+| `candidate_bytes` | Bytes for the proposed opening |
+| `one_batch_bytes` | Bytes to ask all currently necessary questions together |
+| `max_split_bytes` | Bytes for the opening plus a second call covering every remaining record |
+| `recent_settled`, `recent_trials` | Sufficient openings and total trials in this group |
+| `split` | Whether the proposed opening will be used under this snapshot |
+
+For each historical success, credit the difference between the current
+one-batch and candidate sizes. For each miss, charge the difference
+between the maximum split size and the one-batch size. Split only if
+the credit exceeds the charge. Ties take one call. A follow-up can be
+smaller if some records become irrelevant. The estimate assumes a
+record would have received the same label in a smaller batch. A real
+classifier may change its reply, and recent outcomes may mislead.
+
+#### Replay after one-sided misses
+
+```sh
+nice -n 19 ionice -c 3 cargo test -j1 --locked --offline -p agd-gateway --lib decision_adaptive -- --nocapture
+```
+
+Each arm starts with the same eight training records. On eight fresh
+pairs, the predicted positive record and the other record are both
+negative. These replies give no mixed sample to the reversal detector.
+On the next 24 pairs the predicted record is positive again. The test
+checks the answer on every request and compares the adaptive preview
+with actual HTTP bodies, including quotes, backslashes and Unicode.
+
+| Strategy | Provider calls including training | Upstream JSON bytes |
+|---|---:|---:|
+| Learned order, one record per round | 41 | 18,492 |
+| One batch per request | 33 | 16,772 |
+| Adaptive batches with replay | 34 | 16,161 |
+
+The first miss costs an extra call. Replaying full batches lets the
+gateway resume splitting when the signal returns. These figures measure
+a scripted workload. They do not predict token charges or latency.
+
 #### Replay with a reversed signal
 
 ```sh

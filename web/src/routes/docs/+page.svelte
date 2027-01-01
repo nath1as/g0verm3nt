@@ -20,17 +20,21 @@ codex --model Qwen4-35B-A3B
 # Aider
 aider --openai-api-base "${baseUrl}" --openai-api-key "$XENOSYNTHESIS_API_KEY" --model openai/Qwen4-35B-A3B`;
 
-	const pythonSdkSnippet = `from openai import OpenAI
-
-client = OpenAI(
-    base_url="${baseUrl}",
-    api_key="YOUR_XENOSYNTHESIS_API_KEY",
-)
-
-resp = client.chat.completions.create(
-    model="Qwen4-35B-A3B",
-    messages=[{"role": "user", "content": "Explain ownership transfer in Rust."}],
-)`;
+	const previewSnippet = `curl -i ${baseUrl}/chat/completions \\
+  -H "Authorization: Bearer $XENOSYNTHESIS_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -H "X-Agd-Concepts: preview" \\
+  -H "X-Agd-Concept-Order: learned" \\
+  -H "X-Agd-Concept-Batch: adaptive" \\
+  -H "X-Agd-Zk-Cache: true" \\
+  -H "X-Agd-Session-Key: $XENOSYNTHESIS_SESSION_KEY" \\
+  -d '{
+    "model": "Qwen4-35B-A3B",
+    "messages": [{
+      "role": "user",
+      "content": "Are any of these tickets urgent?\\n- Checkout is down.\\n- Send a receipt."
+    }]
+  }'`;
 
 	const cursorClineSnippet = `# Cursor / Cline / OpenCode / Claude Code (OpenAI-compatible provider)
 Base URL: ${baseUrl}
@@ -73,9 +77,8 @@ curl -H "Authorization: Bearer $XENOSYNTHESIS_API_KEY" ${baseUrl}/models`;
 <h3>1. <code>curl</code> (inspect privacy &amp; savings headers)</h3>
 <pre><code>{curlSnippet}</code></pre>
 
-<h3>2. OpenAI SDK, Codex &amp; Aider</h3>
+<h3>2. Codex &amp; Aider</h3>
 <pre><code>{sdkEnvSnippet}</code></pre>
-<pre><code>{pythonSdkSnippet}</code></pre>
 
 <h3>3. Cursor, Cline, OpenCode &amp; Claude Code</h3>
 <p>
@@ -97,10 +100,29 @@ curl -H "Authorization: Bearer $XENOSYNTHESIS_API_KEY" ${baseUrl}/models`;
 </p>
 <pre><code>{golemSnippet}</code></pre>
 
+<h2 id="adaptive">Preview an independent record question</h2>
+<p>
+	Ask about up to 32 independent records in one user message. Use your gateway’s configured default model.
+	Set <code>XENOSYNTHESIS_SESSION_KEY</code> to a private random secret of at least 16 bytes.
+	Use a separate key for each data owner and interpretation of the question.
+</p>
+<pre><code>{previewSnippet}</code></pre>
+<p>
+	<code>preview</code> shows the planned <code>first_batch</code> without calling the classifier.
+	A fresh session starts with the full set of necessary records. When prior results suggest a smaller batch,
+	<code>adaptive</code> shows the proposed records, recent outcomes and upstream JSON sizes in bytes.
+	<code>split</code> indicates whether the gateway would try the smaller batch first.
+</p>
+<p>
+	Change <code>preview</code> to <code>only</code> to authorize up to two provider calls covering any listed
+	records. The gateway checks the plan again and returns <code>Yes</code>, <code>No</code> or <code>Unknown</code>.
+	This opt-in session reuses keyed observation digests and ordering statistics within a five-minute window.
+	Check <code>usage</code> for reported tokens. Request bytes alone cannot establish billing savings.
+</p>
+
 <h2>Response headers</h2>
 <p>
-	Every <code>POST /v1/chat/completions</code> response returns explicit headers confirming privacy isolation and token
-	savings:
+	Available headers depend on the chat route.
 </p>
 <table>
 	<thead>
@@ -120,7 +142,11 @@ curl -H "Authorization: Bearer $XENOSYNTHESIS_API_KEY" ${baseUrl}/models`;
 		</tr>
 		<tr>
 			<td><code>X-Agd-Route</code></td>
-			<td>Indicates the service tier used for the request (<code>fast</code> or <code>standard</code>).</td>
+			<td>Identifies the selected route. Independent record questions use <code>aessence-concepts</code>.</td>
+		</tr>
+		<tr>
+			<td><code>X-Agd-Concepts-Calls</code></td>
+			<td>Number of classifier calls made for this question. Previews and local answers use zero.</td>
 		</tr>
 		<tr>
 			<td><code>X-Agd-Tokens-Saved</code></td>
