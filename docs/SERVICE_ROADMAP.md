@@ -1,11 +1,11 @@
-# g0verm3nt Hosted Service Roadmap
+# xenosynthesis Hosted Service Roadmap
 
 *Date: 2026-12-26. Status: Active execution roadmap — **Milestones 1–5 COMPLETE** (all specs implemented, verified, and pushed).*
 *Scope: Product, architecture, engineering milestones, and verification gates. Licensing and open-sourcing are intentionally out of scope for this document.*
 
 ## 1. Executive Summary
 
-**g0verm3nt** is a **Verified Coding & Token-Amplification Engine**. It unifies two completed foundations:
+**xenosynthesis** is a **Verified Coding & Token-Amplification Engine**. It unifies two completed foundations:
 
 1. **Mind / Hands Hosted Architecture** (`docs/GOLEM-HOSTED-PLAN.md`, `docs/INFRASTRUCTURE.md`):
    - Thin client (`golem`) executes file/shell hands on the user's machine behind local permissions and approvals (`agd-effector`, `agd-permissions`).

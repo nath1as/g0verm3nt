@@ -21,7 +21,7 @@ This is what the architecture already calls a child `Present` (a "hand"): an iso
 
 The mind can open, message and ask the state of threads through tools (`thread_open`, `thread_send`, `thread_status`, `thread_list`). So "go and fix the tests in ~/Code/proj" said in the system thread makes the mind open (or continue) the thread for that work and hand it the brief, and the user can watch from above or step in.
 
-**Finding the right thread.** Before opening a new one the mind looks for an existing thread that this work belongs to, by folder, by name and by similarity of the brief to each thread's memory (aeXistence's nearest-match index). It says which it chose in one line (`continuing thread g0verm3nt` / `new thread: parser rewrite`), and the user can correct it (`:thread move`, `:thread new`).
+**Finding the right thread.** Before opening a new one the mind looks for an existing thread that this work belongs to, by folder, by name and by similarity of the brief to each thread's memory (aeXistence's nearest-match index). It says which it chose in one line (`continuing thread xenosynthesis` / `new thread: parser rewrite`), and the user can correct it (`:thread move`, `:thread new`).
 
 ## 3. How the user gets to a thread
 

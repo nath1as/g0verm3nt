@@ -111,7 +111,7 @@ Inside the worktree CEGAR gate (`if let Some(ref cmd) = verify_cmd`):
 
 ## 5. Measured Results
 
-### Unit Tests & Static Checks (`g0verm3nt` + `aessence`)
+### Unit Tests & Static Checks (`xenosynthesis` + `aessence`)
 - `agd-runtime` `cegar` unit tests: **13/13 passed** (`0.97 s`), including:
   - `truncation_escalation_doubles_until_cap`
   - `cegar_budget_trips_on_tokens_and_wall_ms`

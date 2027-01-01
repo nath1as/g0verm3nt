@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::openai_proxy::{
+    is_auto_alias,
     BROAD_MIGRATION_HINT, CONCISE_DIRECTIVE, PrivacyPolicy, ProxyBody, ProxyError,
     ProxyRequestMeta, ProxyResponse, ToolCompactState, UpstreamOpenAiConfig, UsageDialect, compact_schema_value_pub, extract_usage_counts_for_dialect,
     post_upstream_json_with_headers, post_upstream_json_with_headers_retry,
@@ -337,7 +338,7 @@ fn select_anthropic_tier_with(
         .get("model")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
-    let is_auto_model = matches!(req_model, Some("auto" | "g0verm3nt/auto"));
+    let is_auto_model = req_model.is_some_and(is_auto_alias);
     let allow_auto = is_auto_model || explicit_auto_header;
 
     let Some(fast_model) = cfg.fast_model.as_deref().filter(|s| !s.is_empty()) else {
@@ -677,7 +678,7 @@ pub async fn handle_anthropic_messages(
         req_json
             .get("model")
             .and_then(Value::as_str)
-            .filter(|m| !matches!(*m, "auto" | "g0verm3nt/auto"))
+            .filter(|m| !is_auto_alias(m))
             .unwrap_or(&cfg.default_model)
     );
     if let Some(perf) = meta.endpoint_perf.as_deref() {
@@ -698,7 +699,7 @@ pub async fn handle_anthropic_messages(
         let thr_model_a = req_json
             .get("model")
             .and_then(Value::as_str)
-            .filter(|m| !matches!(*m, "auto" | "g0verm3nt/auto"))
+            .filter(|m| !is_auto_alias(m))
             .unwrap_or(&cfg.default_model);
         let min_lines_a = crate::api_limits::adaptive_pipe_line_threshold(thr_model_a);
         let _ = crate::api_limits::number_read_file_tool_outputs_min_lines(
@@ -1769,7 +1770,7 @@ pub async fn handle_openai_responses(
         req_json
             .get("model")
             .and_then(Value::as_str)
-            .filter(|m| !matches!(*m, "auto" | "g0verm3nt/auto"))
+            .filter(|m| !is_auto_alias(m))
             .unwrap_or(&cfg.default_model)
     );
     if let Some(perf) = meta.endpoint_perf.as_deref() {
@@ -1790,7 +1791,7 @@ pub async fn handle_openai_responses(
         let thr_model_r = req_json
             .get("model")
             .and_then(Value::as_str)
-            .filter(|m| !matches!(*m, "auto" | "g0verm3nt/auto"))
+            .filter(|m| !is_auto_alias(m))
             .unwrap_or(&cfg.default_model);
         let min_lines_r = crate::api_limits::adaptive_pipe_line_threshold(thr_model_r);
         let _ = crate::api_limits::number_read_file_tool_outputs_min_lines(

@@ -1,4 +1,4 @@
-# Government: Computational Shard Formal Model
+# xenosynthesis Computational Shard Formal Model
 
 Version: 0.3 — specification with proof sketches
 

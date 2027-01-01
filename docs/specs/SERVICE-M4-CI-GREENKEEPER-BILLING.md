@@ -16,7 +16,7 @@ Close the autonomous revenue loop: automatically turn failing GitHub CI runs int
 - Execution flow:
   1. Enqueue headless repair job via M3 runner with tenant `CegarBudget` and `--unshare-net` sandbox.
   2. Run M2 diagnostic compactor + 0-token repairer first; escalate to M1 hardened CEGAR loop only if needed.
-  3. On oracle pass (`CegarReceipt.passed == true`), push minimal patch to branch `g0verm3nt/fix-<short_sha>`, open draft/ready PR, and post a structured PR comment containing:
+  3. On oracle pass (`CegarReceipt.passed == true`), push minimal patch to branch `xenosynthesis/fix-<short_sha>`, open draft/ready PR, and post a structured PR comment containing:
      - Failure signature (`error_fingerprint`)
      - Repair route (`zero_token` vs. `cegar_patch` vs. `truncation_escalated`)
      - Token cost, wall time, and attempts
@@ -48,7 +48,7 @@ Close the autonomous revenue loop: automatically turn failing GitHub CI runs int
 ## 4. Measured Results
 
 ### Implementation (`crates/agd-gateway`, zero new crates.io downloads, `#![forbid(unsafe_code)]`)
-- **`webhook.rs`:** Constant-time `ring::hmac::HMAC_SHA256` GitHub `X-Hub-Signature-256` verifier, `check_suite`/`workflow_run` parser filtered to `conclusion == "failure"`, idempotent `WebhookDeduper`, and `format_pr_plan` (emits `g0verm3nt/fix-<short8>` PR proposal with `error_fingerprint`, route, tokens, `wall_ms`, attempts, and verified BLAKE3 `receipt_hash` **only** when `passed && verify_hash()`).
+- **`webhook.rs`:** Constant-time `ring::hmac::HMAC_SHA256` GitHub `X-Hub-Signature-256` verifier, `check_suite`/`workflow_run` parser filtered to `conclusion == "failure"`, idempotent `WebhookDeduper`, and `format_pr_plan` (emits `xenosynthesis/fix-<short8>` PR proposal with `error_fingerprint`, route, tokens, `wall_ms`, attempts, and verified BLAKE3 `receipt_hash` **only** when `passed && verify_hash()`).
 - **`billing.rs`:** Idempotent in-memory + durable append-only `<tenant_root>/billing_ledger.jsonl` ledger (`BillingEntry`, `BillingSummary`, `StripeMeterEvent`, `reconcile_against_receipts`). *Caveat:* `CegarReceipt` tracks aggregate `total_tokens`, so it is recorded under `llm_tokens_prompt` with `llm_tokens_completion = 0`.
 - **`lifecycle.rs` (`T5`):** `export_tenant` (`TenantExportBundle`) and `delete_tenant` (zero-overwrites, syncs, unlinks `tenants/<tenant_id>/`, purges in-memory jobs/billing, and marks tenant deleted so subsequent tokens receive `403 {"error":"tenant_deleted"}` across every authenticated HTTP route and `/ws`).
 - **Routes wired in `server.rs` / `main.rs`:** `POST /v1/webhooks/github` (`--github-webhook-secret`), `GET /v1/billing/:tenant_id`, `GET /v1/tenants/:tenant_id/export`, `DELETE /v1/tenants/:tenant_id`.

@@ -1195,7 +1195,7 @@ pub fn try_apply_presolved_discover(
     }
 }
 
-/// Tool suite exposing Aessence's pure deterministic symbolic engines inside `g0verm3nt`.
+/// Tool suite exposing Aessence's pure deterministic symbolic engines inside `xenosynthesis`.
 #[derive(Clone, Default)]
 pub struct AessenceToolSuite {
     analytic_guard: Option<Arc<Mutex<AnalyticGuard>>>,

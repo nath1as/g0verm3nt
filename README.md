@@ -1,6 +1,6 @@
-# agathodaemon
+# xenosynthesis
 
-A lean, personal, computer-wide AI **Continuum** harness in Rust, built on [`aexistence`](../aeXistence) (`cnt` → `aex`).
+xenosynthesis is the project behind the hosted API and the local Golem terminal interface. The agathodaemon harness runs in Rust and uses [aeXistence](../aeXistence) for storage.
 
 Instead of disposable, project-bound chat sessions, **`agathodaemon`** runs a single always-on local daemon (`agathodaemond`) backed by `aexistence`'s **Present / History / Future** ontology:
 

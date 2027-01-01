@@ -1,6 +1,7 @@
 target/
 .government/
 .g0verm3nt/
+.xenosynthesis/
 .agathodaemon/
 __pycache__/
 *.py[cod]

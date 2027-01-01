@@ -1,4 +1,4 @@
-//! Bridge between `g0verm3nt` (`agathodaemond` + `golem`) and the local self-updating
+//! Bridge between `xenosynthesis` (`agathodaemond` + `golem`) and the local self-updating
 //! `aessence_conceptd` conceptual inference / wake-sleep daemon.
 //!
 //! Enforces all host-side epistemic & security guardrails without delegating policy
@@ -12,7 +12,7 @@
 //! 3. **Content-addressed provenance**: every emitted [`VerifiedExperience`] carries
 //!    a canonical BLAKE3 digest.
 //! 4. **Immutable gate & host authority**: [`route_concept_reply`] keeps escalation,
-//!    clarification, and policy decisions strictly inside `g0verm3nt`.
+//!    clarification, and policy decisions strictly inside `xenosynthesis`.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
@@ -40,7 +40,7 @@ pub const DEFAULT_MIN_CONFIDENCE: f64 = 0.70;
 /// Default clash probability ceiling before escalating to the teacher model.
 pub const DEFAULT_CLASH_THRESHOLD: f64 = 0.35;
 
-/// Configuration connecting `g0verm3nt` to a local `aessence_conceptd` daemon.
+/// Configuration connecting `xenosynthesis` to a local `aessence_conceptd` daemon.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConceptBridgeConfig {
     pub daemon_base_url: String,
@@ -239,7 +239,7 @@ pub enum ConceptRouteDecision {
     },
 }
 
-/// Apply `g0verm3nt`'s immutable epistemic routing gate to a conceptual daemon evaluation.
+/// Apply `xenosynthesis`'s immutable epistemic routing gate to a conceptual daemon evaluation.
 ///
 /// Contradictions (`distinction` or high `clash_prob`) are never averaged away locally:
 /// they always escalate. `outstanding` verdicts with an info-gain target request targeted

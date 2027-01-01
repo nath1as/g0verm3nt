@@ -284,7 +284,7 @@ pub fn format_pr_plan(event: &GitHubCiEvent, job: &JobRecord) -> Option<PrPropos
     }
 
     let short_sha: String = event.head_sha.chars().take(8).collect();
-    let branch = format!("g0verm3nt/fix-{short_sha}");
+    let branch = format!("xenosynthesis/fix-{short_sha}");
     let title = format!(
         "fix(ci): autonomous repair for {} ({short_sha})",
         event.repo
@@ -304,7 +304,7 @@ pub fn format_pr_plan(event: &GitHubCiEvent, job: &JobRecord) -> Option<PrPropos
         .unwrap_or("none");
 
     let comment_markdown = format!(
-        "### g0verm3nt Verified CI Repair\n\n\
+        "### xenosynthesis Verified CI Repair\n\n\
          - **Repository:** `{}` (`{}`)\n\
          - **Failure Signature (`error_fingerprint`):** `{}`\n\
          - **Repair Route:** `{}`\n\
@@ -442,7 +442,7 @@ mod tests {
         };
 
         let proposal = format_pr_plan(&ev, &job).unwrap();
-        assert_eq!(proposal.branch, "g0verm3nt/fix-deadbeef");
+        assert_eq!(proposal.branch, "xenosynthesis/fix-deadbeef");
         assert_eq!(proposal.receipt_hash, receipt.receipt_hash);
         assert!(proposal.comment_markdown.contains("zero_token"));
         assert!(proposal.comment_markdown.contains("error_fingerprint"));

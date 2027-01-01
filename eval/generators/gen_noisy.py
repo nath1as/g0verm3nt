@@ -1,5 +1,5 @@
 import os, sys, shutil, importlib
-ROOT = "/home/nathias/Code/g0verm3nt/eval/tasks/long-noisy-test-loop"
+ROOT = "/home/nathias/Code/xenosynthesis/eval/tasks/long-noisy-test-loop"
 
 GOOD = {}
 GOOD["wrap.py"] = '''"""Greedy word wrapping."""

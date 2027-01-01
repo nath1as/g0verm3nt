@@ -6516,7 +6516,7 @@ async fn handle_client_conn(mut stream: TcpStream, state: Arc<ShimState>) -> std
     let is_auto_model = parsed_opt
         .as_ref()
         .and_then(|v| v.get("model").and_then(Value::as_str))
-        .is_none_or(|m| m.is_empty() || matches!(m, "auto" | "g0verm3nt/auto"));
+        .is_none_or(|m| m.is_empty() || matches!(m, "auto" | "xenosynthesis/auto" | "g0verm3nt/auto"));
     base_hdrs.extend(optimization_headers(&state, is_auto_model));
 
     // Real-time streaming SSE pass-through (with inline unread-file propagation when workspace is active).

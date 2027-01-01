@@ -1,5 +1,5 @@
 import os, re, sys, shutil, importlib, random, hashlib, dataclasses
-ROOT = "/home/nathias/Code/g0verm3nt/eval/tasks/long-reread-refactor"
+ROOT = "/home/nathias/Code/xenosynthesis/eval/tasks/long-reread-refactor"
 FIELDS = ["sku", "title", "quantity", "unit_price", "category"]
 OLDNAME = {"quantity": "QTY", "unit_price": "PRICE", "category": "CAT", "sku": "SKU", "title": "TITLE"}
 CATS = ["tools", "toys", "food", "books", "garden", "paint", "pets", "sport"]

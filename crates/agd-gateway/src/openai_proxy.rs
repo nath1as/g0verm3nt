@@ -1268,8 +1268,12 @@ fn collect_latest_text(v: &Value, out: &mut String) {
     }
 }
 
+pub(crate) fn is_auto_alias(model: &str) -> bool {
+    matches!(model, "auto" | "xenosynthesis/auto" | "g0verm3nt/auto")
+}
+
 /// Explicit transparent auto-tiering. Never downgrades a user-pinned model name.
-/// Only routes when `cfg.fast_model` is configured AND (`model` is `"auto"` / `"g0verm3nt/auto"`
+/// Only routes when `cfg.fast_model` is configured AND (`model` is `"auto"` / `"xenosynthesis/auto"`
 /// OR `explicit_auto_header` is true).
 pub fn select_model_tier(
     req_json: &Value,
@@ -1291,7 +1295,7 @@ pub(crate) fn select_model_tier_with(
         .get("model")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
-    let is_auto_model = matches!(req_model, Some("auto" | "g0verm3nt/auto"));
+    let is_auto_model = req_model.is_some_and(is_auto_alias);
     let allow_auto = is_auto_model || explicit_auto_header;
 
     let Some(fast_model) = cfg.fast_model.as_deref().filter(|s| !s.is_empty()) else {
@@ -1636,7 +1640,7 @@ pub fn build_models_list_json(default_model: &str, fast_model: Option<&str>) -> 
         "id": default_model,
         "object": "model",
         "created": created,
-        "owned_by": "g0verm3nt",
+        "owned_by": "xenosynthesis",
         "zdr": true,
         "training": false
     })];
@@ -1645,7 +1649,7 @@ pub fn build_models_list_json(default_model: &str, fast_model: Option<&str>) -> 
             "id": "auto",
             "object": "model",
             "created": created,
-            "owned_by": "g0verm3nt",
+            "owned_by": "xenosynthesis",
             "zdr": true,
             "training": false
         }));
@@ -1655,7 +1659,7 @@ pub fn build_models_list_json(default_model: &str, fast_model: Option<&str>) -> 
             "id": fast,
             "object": "model",
             "created": created,
-            "owned_by": "g0verm3nt",
+            "owned_by": "xenosynthesis",
             "zdr": true,
             "training": false
         }));
@@ -3336,7 +3340,7 @@ pub async fn handle_chat_completion(
         req_json
             .get("model")
             .and_then(Value::as_str)
-            .filter(|m| !matches!(*m, "auto" | "g0verm3nt/auto"))
+            .filter(|m| !is_auto_alias(m))
             .unwrap_or(&cfg.default_model)
     );
     if let Some(perf) = meta.endpoint_perf.as_deref() {
@@ -3357,7 +3361,7 @@ pub async fn handle_chat_completion(
         let thr_model = req_json
             .get("model")
             .and_then(Value::as_str)
-            .filter(|m| !matches!(*m, "auto" | "g0verm3nt/auto"))
+            .filter(|m| !is_auto_alias(m))
             .unwrap_or(&cfg.default_model);
         let min_lines = crate::api_limits::adaptive_pipe_line_threshold(thr_model);
         let _ = crate::api_limits::number_read_file_tool_outputs_min_lines(
@@ -3412,10 +3416,7 @@ pub async fn handle_chat_completion(
     );
     let req_bucket = crate::api_limits_v6::feature_bucket(&req_features);
     let routing_regime = decision.regime;
-    let is_auto_model = matches!(
-        req_json.get("model").and_then(Value::as_str),
-        Some("auto" | "g0verm3nt/auto")
-    );
+    let is_auto_model = req_json.get("model").and_then(Value::as_str).is_some_and(is_auto_alias);
     // A calibrated refusal is final for this request revision.
     let (mut selected_model, mut tier_route) =
         select_model_tier_with(&req_json, cfg, meta.auto_routing, || decision.use_fast);
@@ -5179,6 +5180,13 @@ mod tests {
             "model": "auto",
             "messages": [{ "role": "user", "content": "Summarize this function briefly." }]
         });
+        for alias in ["xenosynthesis/auto", "g0verm3nt/auto"] {
+            let mut branded = simple.clone();
+            branded["model"] = json!(alias);
+            assert_eq!(select_model_tier(&branded, &cfg, false), select_model_tier(&simple, &cfg, false));
+        }
+        let listing = build_models_list_json(&cfg.default_model, cfg.fast_model.as_deref());
+        assert!(listing["data"].as_array().unwrap().iter().all(|m| m["owned_by"] == "xenosynthesis"));
         assert_eq!(
             select_model_tier(&simple, &cfg, false),
             ("gpt-4.1-mini".to_string(), "fast")

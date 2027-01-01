@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use agd_runtime::jepa_planner::{CodeJepaWorldModel, calibrate_from_eval_result_json};
 
 fn main() {
-    let results_dir = PathBuf::from("/home/nathias/Code/g0verm3nt/eval/results");
-    let out_path = PathBuf::from("/home/nathias/Code/g0verm3nt/eval/jepa_router_calibrated.json");
+    let eval = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../eval");
+    let results_dir = eval.join("results");
+    let out_path = eval.join("jepa_router_calibrated.json");
 
     let mut files: Vec<PathBuf> = std::fs::read_dir(&results_dir)
         .expect("read eval/results")

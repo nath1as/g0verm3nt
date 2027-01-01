@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1
 # Multi-stage build for agd-gateway, agd, and agathodaemond.
 #
-# Build from the parent workspace root containing `g0verm3nt/`, `aeXistence/`,
-# and `aessence/` (referenced via Cargo path dependencies in g0verm3nt/Cargo.toml):
-#   docker build -f g0verm3nt/deploy/Containerfile -t agd-gateway:staging .
+# Build from the parent workspace root containing `xenosynthesis/`, `aeXistence/`,
+# and `aessence/` (referenced via Cargo path dependencies in xenosynthesis/Cargo.toml):
+#   docker build -f xenosynthesis/deploy/Containerfile -t agd-gateway:staging .
 
 FROM rust:1.88-slim AS builder
 
@@ -14,11 +14,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy workspace crates and local path dependencies
-COPY g0verm3nt ./g0verm3nt
+COPY xenosynthesis ./xenosynthesis
 COPY aeXistence ./aeXistence
 COPY aessence ./aessence
 
-WORKDIR /workspace/g0verm3nt
+WORKDIR /workspace/xenosynthesis
 
 RUN cargo build --release --locked -p agd-gateway -p agd-cli \
     && strip target/release/agd-gateway target/release/agd target/release/agathodaemond
@@ -34,9 +34,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd --system --gid agd --home-dir /var/lib/agd --shell /usr/sbin/nologin agd \
     && install -d -o agd -g agd -m 0750 /var/lib/agd /var/lib/agd/shared /run/agd /etc/agd
 
-COPY --from=builder /workspace/g0verm3nt/target/release/agd-gateway /usr/local/bin/agd-gateway
-COPY --from=builder /workspace/g0verm3nt/target/release/agd /usr/local/bin/agd
-COPY --from=builder /workspace/g0verm3nt/target/release/agathodaemond /usr/local/bin/agathodaemond
+COPY --from=builder /workspace/xenosynthesis/target/release/agd-gateway /usr/local/bin/agd-gateway
+COPY --from=builder /workspace/xenosynthesis/target/release/agd /usr/local/bin/agd
+COPY --from=builder /workspace/xenosynthesis/target/release/agathodaemond /usr/local/bin/agathodaemond
 
 USER agd
 WORKDIR /var/lib/agd

@@ -3054,7 +3054,7 @@ mod tests {
 
         let proposal: PrProposal =
             serde_json::from_value(resp["pr_proposal"].clone()).unwrap();
-        assert_eq!(proposal.branch, "g0verm3nt/fix-abc12345");
+        assert_eq!(proposal.branch, "xenosynthesis/fix-abc12345");
         assert_eq!(proposal.receipt_hash, receipt.receipt_hash);
         assert!(proposal.comment_markdown.contains(&receipt.receipt_hash));
         assert!(proposal.comment_markdown.contains("zero_token"));

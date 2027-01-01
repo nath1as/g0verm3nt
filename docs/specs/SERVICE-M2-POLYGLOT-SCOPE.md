@@ -5,7 +5,7 @@
 
 ## 1. Objective
 
-Expand `aessence` fault localization and `g0verm3nt` zero-token compiler/lint repair beyond Rust to **TypeScript/JavaScript** and **Python**, unlocking the largest addressable CI Green-Keeper and hosted `golem` market while preserving `#![forbid(unsafe_code)]` and zero Python runtime dependencies in our own binaries.
+Expand `aessence` fault localization and `xenosynthesis` zero-token compiler/lint repair beyond Rust to **TypeScript/JavaScript** and **Python**, unlocking the largest addressable CI Green-Keeper and hosted `golem` market while preserving `#![forbid(unsafe_code)]` and zero Python runtime dependencies in our own binaries.
 
 ## 2. Components
 
@@ -53,7 +53,7 @@ Expand `aessence` fault localization and `g0verm3nt` zero-token compiler/lint re
 - `cargo test --lib code_scope`: **15/15 passed** (`0.00 s`) — 11 existing + 4 new polyglot tests (TS & Python multi-file top-4 fault localization + `<aessence_fault_slice>`, mixed Rust+TS+Python merge, and `tsc`/`mypy` diagnostic parsing).
 - `cargo clippy --lib -- -D warnings`: zero warnings in `code_scope_polyglot.rs` and `parse_diagnostic_failures` (15 pre-existing errors remain in untouched files: `code_scope.rs:448` and `promises/lambda/*`).
 
-### `g0verm3nt` (`crates/agd-runtime`)
+### `xenosynthesis` (`crates/agd-runtime`)
 - Extended `cegar.rs` with `OracleKind`, `strip_ansi`, temp-path/timing fingerprint normalization, `compact_polyglot_diagnostic` (delegated from `compact_compiler_diagnostic`), and polyglot `build_cegar_fault_slice_for_workspace` (using `extract_polyglot_model` and skipping `target`, `.git`, `node_modules`, `.venv`, `__pycache__`, `dist`, `build`).
 - Added `polyglot_repair.rs` (`PolyglotRepairReceipt`, `try_ts_zero_token_repair`, `try_python_zero_token_repair`, `try_polyglot_zero_token_repair`) and wired it into `orchestration_tools.rs::try_worker_zero_token_rescue`.
 - `cargo test --lib -p agd-runtime cegar`: **16/16 passed** (`0.16 s`), including `polyglot_compactor_handles_tsc_and_vitest_with_stable_fingerprints`, `polyglot_compactor_handles_pytest_ruff_and_mypy_with_stable_fingerprints`, and `build_cegar_fault_slice_supports_ts_and_python_workspaces`.

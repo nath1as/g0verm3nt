@@ -1,5 +1,5 @@
 import os, random, shutil, zlib, sys, json, subprocess
-ROOT = "/home/nathias/Code/g0verm3nt/eval/tasks/long-investigate-logs"
+ROOT = "/home/nathias/Code/xenosynthesis/eval/tasks/long-investigate-logs"
 def W(p, t):
     p = os.path.join(ROOT, p); os.makedirs(os.path.dirname(p), exist_ok=True); open(p, "w").write(t)
 

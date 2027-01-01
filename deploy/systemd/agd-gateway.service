@@ -1,6 +1,6 @@
 [Unit]
 Description=agathodaemon multi-tenant hosted gateway (agd-gateway)
-Documentation=https://github.com/agathodaemon/g0verm3nt
+Documentation=https://github.com/nath1as/xenosynthesis
 After=network-online.target
 Wants=network-online.target
 

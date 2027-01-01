@@ -15,11 +15,11 @@ This directory provides a self-contained single-node staging deployment kit for 
 
 ## 1. Container Deployment
 
-Because `g0verm3nt/Cargo.toml` uses sibling path dependencies (`../aeXistence/aex`, `../aeXistence/aex-home-s3`, `../aessence/crates/aessence`), build from the parent directory containing `g0verm3nt/`, `aeXistence/`, and `aessence/`:
+Because `xenosynthesis/Cargo.toml` uses sibling path dependencies (`../aeXistence/aex`, `../aeXistence/aex-home-s3`, `../aessence/crates/aessence`), build from the parent directory containing `xenosynthesis/`, `aeXistence/`, and `aessence/`:
 
 ```bash
 cd /path/to/workspace-root
-docker build -f g0verm3nt/deploy/Containerfile -t agd-gateway:staging .
+docker build -f xenosynthesis/deploy/Containerfile -t agd-gateway:staging .
 ```
 
 Run with host directories mounted for durable Continuum state and per-tenant UDS sockets:
