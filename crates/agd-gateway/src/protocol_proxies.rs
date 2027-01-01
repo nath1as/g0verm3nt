@@ -321,6 +321,18 @@ pub fn select_anthropic_model_tier(
     explicit_auto_header: bool,
     loop_detected: bool,
 ) -> (String, &'static str) {
+    select_anthropic_tier_with(req_json, cfg, explicit_auto_header, loop_detected, || {
+        crate::jepa_router::route_request(req_json).use_fast
+    })
+}
+
+fn select_anthropic_tier_with(
+    req_json: &Value,
+    cfg: &UpstreamAnthropicConfig,
+    explicit_auto_header: bool,
+    loop_detected: bool,
+    use_fast: impl FnOnce() -> bool,
+) -> (String, &'static str) {
     let req_model = req_json
         .get("model")
         .and_then(Value::as_str)
@@ -348,10 +360,61 @@ pub fn select_anthropic_model_tier(
         };
         return (m, "standard");
     }
-    if crate::jepa_router::route_request(req_json).use_fast {
+    if use_fast() {
         (fast_model.to_string(), "fast")
     } else {
         (cfg.default_model.clone(), "standard")
+    }
+}
+
+/// Preserve the existing compact JSON bytes / 4 estimate without allocating
+/// a second copy of the full conversation.
+fn estimate_wire_tokens(request: &Value) -> u64 {
+    #[derive(Default)]
+    struct Count(u64);
+    impl std::io::Write for Count {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(data.len() as u64);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut bytes = Count::default();
+    serde_json::to_writer(&mut bytes, request).expect("JSON value into an infallible counter");
+    bytes.0 / 4
+}
+
+/// The selection and the price gate see one immutable request. Discard its
+/// analysis before any prompt rewrite, provider call or later control pass.
+fn select_priced_tier(
+    request: &Value,
+    dialect: UsageDialect,
+    standard: &str,
+    fast_endpoint: Option<&str>,
+    select: impl FnOnce(&dyn Fn() -> bool) -> (String, &'static str),
+) -> (String, &'static str) {
+    let analysis = std::cell::OnceCell::new();
+    let snapshot =
+        || analysis.get_or_init(|| crate::jepa_router::route_snapshot(request, None, None));
+    let selected = select(&|| snapshot().1.use_fast);
+    if selected.1 != "fast" || fast_endpoint.is_some_and(|url| !url.is_empty()) {
+        return selected;
+    }
+    let (features, decision) = snapshot();
+    if crate::jepa_router::cascade_with_probes(
+        standard,
+        &selected.0,
+        decision.regime,
+        features,
+        || crate::api_limits_v11::has_real_assistant_turn(request, dialect),
+        || estimate_wire_tokens(request),
+    ) {
+        selected
+    } else {
+        (standard.to_owned(), "standard")
     }
 }
 
@@ -673,31 +736,13 @@ pub async fn handle_anthropic_messages(
     let tokens_saved =
         ((msg_saved.saturating_add(tool_saved).saturating_add(cliff_saved)) / 4) as u64;
 
-    let (mut selected_model, mut tier_route) =
-        select_anthropic_model_tier(&req_json, cfg, meta.auto_routing, loop_detected);
-    if tier_route == "fast"
-        && cfg
-            .fast_endpoint_url
-            .as_deref()
-            .is_none_or(|u| u.is_empty())
-    {
-        let dec = crate::jepa_router::route_request(&req_json);
-        let feat = crate::jepa_router::extract_request_features(&req_json);
-        let has_real =
-            crate::api_limits_v11::has_real_assistant_turn(&req_json, UsageDialect::Anthropic);
-        let est_pt = (req_json.to_string().len() / 4) as u64;
-        if !crate::jepa_router::cascade_worth_speculating(
-            &cfg.default_model,
-            &selected_model,
-            dec.regime,
-            &feat,
-            has_real,
-            est_pt,
-        ) {
-            selected_model = cfg.default_model.clone();
-            tier_route = "standard";
-        }
-    }
+    let (mut selected_model, mut tier_route) = select_priced_tier(
+        &req_json,
+        UsageDialect::Anthropic,
+        &cfg.default_model,
+        cfg.fast_endpoint_url.as_deref(),
+        |fast| select_anthropic_tier_with(&req_json, cfg, meta.auto_routing, loop_detected, fast),
+    );
     req_json["model"] = Value::String(selected_model.clone());
 
     if let Some(pool) = meta.shared_pool.as_deref()
@@ -929,8 +974,7 @@ pub async fn handle_anthropic_messages(
         }
     }
     if meta.no_think_fast || meta.auto_routing {
-        let dec = crate::jepa_router::route_request(&req_json);
-        let feat = crate::jepa_router::extract_request_features(&req_json);
+        let (feat, dec) = crate::jepa_router::route_snapshot(&req_json, None, None);
         crate::api_limits_v9::apply_fast_no_think_controls(
             &mut req_json,
             UsageDialect::Anthropic,
@@ -1790,37 +1834,22 @@ pub async fn handle_openai_responses(
     let tokens_saved =
         ((input_saved.saturating_add(tool_saved).saturating_add(cliff_saved)) / 4) as u64;
 
-    let (mut selected_model, mut tier_route) =
-        crate::openai_proxy::select_model_tier(&req_json, cfg, meta.auto_routing);
-    if loop_detected && tier_route == "fast" {
-        selected_model = cfg.default_model.clone();
-        tier_route = "standard";
-    }
-    if tier_route == "fast"
-        && cfg
-            .fast_endpoint_url
-            .as_deref()
-            .is_none_or(|u| u.is_empty())
-    {
-        let dec = crate::jepa_router::route_request(&req_json);
-        let feat = crate::jepa_router::extract_request_features(&req_json);
-        let has_real = crate::api_limits_v11::has_real_assistant_turn(
-            &req_json,
-            UsageDialect::OpenAiResponses,
-        );
-        let est_pt = (req_json.to_string().len() / 4) as u64;
-        if !crate::jepa_router::cascade_worth_speculating(
-            &cfg.default_model,
-            &selected_model,
-            dec.regime,
-            &feat,
-            has_real,
-            est_pt,
-        ) {
-            selected_model = cfg.default_model.clone();
-            tier_route = "standard";
-        }
-    }
+    let (mut selected_model, mut tier_route) = select_priced_tier(
+        &req_json,
+        UsageDialect::OpenAiResponses,
+        &cfg.default_model,
+        cfg.fast_endpoint_url.as_deref(),
+        |fast| {
+            let selected = crate::openai_proxy::select_model_tier_with(
+                &req_json, cfg, meta.auto_routing, fast,
+            );
+            if loop_detected && selected.1 == "fast" {
+                (cfg.default_model.clone(), "standard")
+            } else {
+                selected
+            }
+        },
+    );
     req_json["model"] = Value::String(selected_model.clone());
 
     if let Some(pool) = meta.shared_pool.as_deref()
@@ -2032,8 +2061,7 @@ pub async fn handle_openai_responses(
     }
 
     if meta.no_think_fast || meta.auto_routing {
-        let dec = crate::jepa_router::route_request(&req_json);
-        let feat = crate::jepa_router::extract_request_features(&req_json);
+        let (feat, dec) = crate::jepa_router::route_snapshot(&req_json, None, None);
         crate::api_limits_v9::apply_fast_no_think_controls(
             &mut req_json,
             UsageDialect::OpenAiResponses,
@@ -2626,6 +2654,45 @@ pub async fn handle_openai_responses(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cascade_size_preserves_json_escaping_and_token_boundaries() {
+        for n in [0, 7999, 8000, 11999, 12000, 64000] {
+            let req =
+                json!({"input":[{"role":"user","content":["λ\n\"\\", "x".repeat(n)]}],"value":1.5});
+            assert_eq!(estimate_wire_tokens(&req), req.to_string().len() as u64 / 4);
+        }
+    }
+
+    #[test]
+    fn priced_tier_uses_only_the_current_revision_in_both_protocols() {
+        for (dialect, key) in [
+            (UsageDialect::OpenAiResponses, "input"),
+            (UsageDialect::Anthropic, "messages"),
+        ] {
+            let mut req = json!({key:[{"role":"user","content":"Hi"}]});
+            let route = |req: &Value| {
+                select_priced_tier(req, dialect, "deepseek-chat", None, |fast| {
+                    assert!(fast());
+                    ("glm-5.3-flash".into(), "fast")
+                })
+            };
+            assert_eq!(route(&req).1, "fast");
+            req[key]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"role":"assistant","content":"Hello"}));
+            assert_eq!(route(&req).1, "standard");
+            assert_eq!(
+                select_priced_tier(&req, dialect, "deepseek-chat", Some("hosted"), |_| (
+                    "glm-5.3-flash".into(),
+                    "fast"
+                ))
+                .1,
+                "fast"
+            );
+        }
+    }
 
     #[test]
     fn anthropic_compaction_preserves_prefix_and_cache_control() {

@@ -12,6 +12,8 @@ use agd_runtime::jepa_planner::{
 };
 use serde_json::Value;
 
+mod cascade;
+
 /// 3-regime routing action produced strictly in volatile RAM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoutingRegime {
@@ -1227,8 +1229,26 @@ pub fn route_request_calibrated(
     calibrator: Option<&crate::api_limits_v6::OnlineRouterCalibrator>,
     fast_model: Option<&str>,
 ) -> RouterDecision {
-    let f = extract_request_features(req_json);
+    route_snapshot(req_json, calibrator, fast_model).1
+}
 
+/// Keep features and the decision together for one immutable request revision.
+pub(crate) fn route_snapshot(
+    req_json: &Value,
+    calibrator: Option<&crate::api_limits_v6::OnlineRouterCalibrator>,
+    fast_model: Option<&str>,
+) -> (RequestFeatures, RouterDecision) {
+    let features = extract_request_features(req_json);
+    let decision = decide_route(req_json, &features, calibrator, fast_model);
+    (features, decision)
+}
+
+fn decide_route(
+    req_json: &Value,
+    f: &RequestFeatures,
+    calibrator: Option<&crate::api_limits_v6::OnlineRouterCalibrator>,
+    fast_model: Option<&str>,
+) -> RouterDecision {
     let state = CodeStateFeatures {
         num_fns: (f.code_snippet_count as f32 * 2.0 + 1.0).min(16.0),
         num_sites: (f.turn_count as f32).min(16.0),
@@ -1301,8 +1321,8 @@ pub fn route_request_calibrated(
     if !f.repeat_loop
         && !voe_violation
         && !high_risk
-        && (is_greenfield_impl_with_tests(req_json, &f)
-            || is_spec_guided_first_draft(req_json, &f))
+        && (is_greenfield_impl_with_tests(req_json, f)
+            || is_spec_guided_first_draft(req_json, f))
     {
         return RouterDecision {
             use_fast: true,
@@ -1345,7 +1365,7 @@ pub fn route_request_calibrated(
     let fast_confidence = (1.0 - blast_penalty).clamp(0.0, 0.99);
 
     let delta = match (calibrator, fast_model) {
-        (Some(cal), Some(m)) => cal.threshold_delta(m, crate::api_limits_v6::feature_bucket(&f)),
+        (Some(cal), Some(m)) => cal.threshold_delta(m, crate::api_limits_v6::feature_bucket(f)),
         _ => 0.0,
     };
     let pure_thr = (0.65 + delta).clamp(0.50, 0.90);
@@ -1551,6 +1571,24 @@ pub fn cascade_worth_speculating(
     has_real_assistant: bool,
     est_prompt_tokens: u64,
 ) -> bool {
+    cascade_with_probes(
+        std_model,
+        fast_model,
+        regime,
+        features,
+        || has_real_assistant,
+        || est_prompt_tokens,
+    )
+}
+
+pub(crate) fn cascade_with_probes(
+    std_model: &str,
+    fast_model: &str,
+    regime: RoutingRegime,
+    features: &RequestFeatures,
+    has_real_assistant: impl FnOnce() -> bool,
+    est_prompt_tokens: impl FnOnce() -> u64,
+) -> bool {
     if std_model == fast_model {
         return true;
     }
@@ -1562,56 +1600,28 @@ pub fn cascade_worth_speculating(
     };
     let out_spread = std_out / fast_out.max(0.01);
     let in_spread = std_in / fast_in.max(0.01);
-    let kv_switch_penalty = has_real_assistant && est_prompt_tokens >= 3_000;
-    let multi_bug_loop = features.has_log_or_traceback && features.code_snippet_count >= 3;
-    let allow_high_spread_turn1_spec =
-        !has_real_assistant && out_spread >= 5.0 && features.error_severity < 1.0;
-    if regime == RoutingRegime::SpeculativeDraft
-        && (multi_bug_loop
-            || kv_switch_penalty
-            || (features.error_severity >= 0.5 && !allow_high_spread_turn1_spec))
-    {
-        return false;
-    }
-    if out_spread >= 5.0 || (in_spread >= 4.0 && std_cached > fast_cached) {
-        return true;
-    }
-    // On Turn 1 (zero prior real assistant turns), there is no vendor KV-cache switch
-    // penalty on the standard tier; on low-spread pairs only speculate when the prompt
-    // is small and has few code snippets so Tier-1 doesn't trigger expensive retry loops.
-    if !has_real_assistant
-        && regime == RoutingRegime::PureFast
-        && !features.has_log_or_traceback
-        && in_spread >= 2.5
-        && out_spread >= 2.0
-        && est_prompt_tokens < 2_000
-        && features.code_snippet_count <= 2
-    {
-        return true;
-    }
-    if has_real_assistant
-        || features.has_log_or_traceback
-        || features.code_snippet_count >= 3
-        || est_prompt_tokens >= 2_000
-    {
-        return false;
-    }
-    if regime == RoutingRegime::SpeculativeDraft {
-        let mut cf = [0.0f32; aessence::tiny_models::CASCADE_FEAT_DIM];
-        cf[0] = (in_spread as f32).clamp(0.0, 10.0);
-        cf[1] = (out_spread as f32).clamp(0.0, 10.0);
-        cf[2] = 0.0;
-        cf[3] = 0.5;
-        cf[4] = (est_prompt_tokens as f32 / 4_000.0).clamp(0.0, 10.0);
-        cf[5] = f32::from(u8::from(features.has_log_or_traceback));
-        cf[6] = f32::from(u8::from(features.error_severity >= 0.5));
-        cf[7] = (features.code_snippet_count as f32 / 10.0).clamp(0.0, 2.0);
-        let (tier, _) = aessence::tiny_models::TinyCascadeRouter::pretrained_default().route(&cf);
-        if tier == aessence::tiny_models::TierDecision::Tier2FrontierApi {
-            return false;
-        }
-    }
-    true
+    cascade::decide(
+        regime,
+        features,
+        out_spread >= 5.0,
+        in_spread >= 4.0 && std_cached > fast_cached,
+        has_real_assistant,
+        est_prompt_tokens,
+        |est_prompt_tokens| {
+            let mut cf = [0.0f32; aessence::tiny_models::CASCADE_FEAT_DIM];
+            cf[0] = (in_spread as f32).clamp(0.0, 10.0);
+            cf[1] = (out_spread as f32).clamp(0.0, 10.0);
+            cf[2] = 0.0;
+            cf[3] = 0.5;
+            cf[4] = (est_prompt_tokens as f32 / 4_000.0).clamp(0.0, 10.0);
+            cf[5] = f32::from(u8::from(features.has_log_or_traceback));
+            cf[6] = f32::from(u8::from(features.error_severity >= 0.5));
+            cf[7] = (features.code_snippet_count as f32 / 10.0).clamp(0.0, 2.0);
+            let (tier, _) =
+                aessence::tiny_models::TinyCascadeRouter::pretrained_default().route(&cf);
+            tier != aessence::tiny_models::TierDecision::Tier2FrontierApi
+        },
+    )
 }
 
 /// Additive 3-tier routing helper backed by `aessence::tiny_models` (`TinyCascadeRouter`

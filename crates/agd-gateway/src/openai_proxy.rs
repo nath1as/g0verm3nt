@@ -1276,6 +1276,17 @@ pub fn select_model_tier(
     cfg: &UpstreamOpenAiConfig,
     explicit_auto_header: bool,
 ) -> (String, &'static str) {
+    select_model_tier_with(req_json, cfg, explicit_auto_header, || {
+        crate::jepa_router::route_request(req_json).use_fast
+    })
+}
+
+pub(crate) fn select_model_tier_with(
+    req_json: &Value,
+    cfg: &UpstreamOpenAiConfig,
+    explicit_auto_header: bool,
+    use_fast: impl FnOnce() -> bool,
+) -> (String, &'static str) {
     let req_model = req_json
         .get("model")
         .and_then(Value::as_str)
@@ -1301,8 +1312,7 @@ pub fn select_model_tier(
         return (model, "standard");
     }
 
-    let decision = crate::jepa_router::route_request(req_json);
-    if decision.use_fast {
+    if use_fast() {
         (fast_model.to_string(), "fast")
     } else {
         let std_model = if is_auto_model {
@@ -3395,27 +3405,20 @@ pub async fn handle_chat_completion(
         / 4) as u64;
 
     // 2. Explicit transparent auto-tiering (never downgrades a user-pinned model name).
-    let req_features = crate::jepa_router::extract_request_features(&req_json);
-    let req_bucket = crate::api_limits_v6::feature_bucket(&req_features);
-    let decision = crate::jepa_router::route_request_calibrated(
+    let (req_features, decision) = crate::jepa_router::route_snapshot(
         &req_json,
         meta.router_calibrator.as_deref(),
         cfg.fast_model.as_deref(),
     );
+    let req_bucket = crate::api_limits_v6::feature_bucket(&req_features);
     let routing_regime = decision.regime;
     let is_auto_model = matches!(
         req_json.get("model").and_then(Value::as_str),
         Some("auto" | "g0verm3nt/auto")
     );
-    let (mut selected_model, mut tier_route) = if is_auto_model && decision.use_fast {
-        if let Some(ref fm) = cfg.fast_model {
-            (fm.clone(), "fast")
-        } else {
-            select_model_tier(&req_json, cfg, meta.auto_routing)
-        }
-    } else {
-        select_model_tier(&req_json, cfg, meta.auto_routing)
-    };
+    // A calibrated refusal is final for this request revision.
+    let (mut selected_model, mut tier_route) =
+        select_model_tier_with(&req_json, cfg, meta.auto_routing, || decision.use_fast);
     if (loop_detected
         || crate::jepa_router::is_high_risk_fast_tier_task(&orig_req_for_rehydration))
         && tier_route == "fast"
@@ -3677,13 +3680,13 @@ pub async fn handle_chat_completion(
     }
     if tier_route == "fast"
         && !use_hosted_fast
-        && !crate::jepa_router::cascade_worth_speculating(
+        && !crate::jepa_router::cascade_with_probes(
             &cfg.default_model,
             &selected_model,
             routing_regime,
             &req_features,
-            crate::api_limits_v11::has_real_assistant_turn(&req_json, UsageDialect::OpenAi),
-            (prompt_chars_total / 4) as u64,
+            || crate::api_limits_v11::has_real_assistant_turn(&req_json, UsageDialect::OpenAi),
+            || (prompt_chars_total / 4) as u64,
         )
     {
         selected_model = cfg.default_model.clone();
@@ -3982,16 +3985,16 @@ pub async fn handle_chat_completion(
                         && escalate_url != endpoint_url
                         && !loop_detected
                         && let Some(ref fm) = cfg.fast_model
-                        && crate::jepa_router::cascade_worth_speculating(
+                        && crate::jepa_router::cascade_with_probes(
                             &cfg.default_model,
                             fm,
                             routing_regime,
                             &req_features,
-                            crate::api_limits_v11::has_real_assistant_turn(
+                            || crate::api_limits_v11::has_real_assistant_turn(
                                 &req_json,
                                 UsageDialect::OpenAi,
                             ),
-                            (prompt_chars_total / 4) as u64,
+                            || (prompt_chars_total / 4) as u64,
                         ) {
                         Some(fm.clone())
                     } else {
@@ -4237,16 +4240,16 @@ pub async fn handle_chat_completion(
                     && escalate_url != endpoint_url
                     && !loop_detected
                     && let Some(ref fm) = cfg.fast_model
-                    && crate::jepa_router::cascade_worth_speculating(
+                    && crate::jepa_router::cascade_with_probes(
                         &cfg.default_model,
                         fm,
                         routing_regime,
                         &req_features,
-                        crate::api_limits_v11::has_real_assistant_turn(
+                        || crate::api_limits_v11::has_real_assistant_turn(
                             &req_json,
                             UsageDialect::OpenAi,
                         ),
-                        (prompt_chars_total / 4) as u64,
+                        || (prompt_chars_total / 4) as u64,
                     ) {
                     Some(fm.clone())
                 } else {
@@ -5124,6 +5127,45 @@ mod tests {
         assert!(k1.len() <= 64);
         assert!(!k1.contains("SECRET"));
         assert!(!k1.contains("tenant-a"));
+    }
+
+    #[test]
+    fn calibrated_refusal_cannot_be_reopened_by_auto_tiering() {
+        let cfg = UpstreamOpenAiConfig {
+            default_model: "standard".into(),
+            fast_model: Some("fast".into()),
+            ..Default::default()
+        };
+        let messages: Vec<_> = (0..7)
+            .map(|i| json!({"role":"user","content":format!("{i} {}", "a".repeat(2800))}))
+            .collect();
+        let mut req = json!({"model":"auto","messages":messages,"tools":vec![json!({});12]});
+        let cal = crate::api_limits_v6::OnlineRouterCalibrator::new();
+        let (features, initial) = crate::jepa_router::route_snapshot(&req, None, None);
+        assert!(initial.use_fast, "{initial:?}");
+        for _ in 0..8 {
+            cal.record_outcome(
+                "fast",
+                crate::api_limits_v6::feature_bucket(&features),
+                true,
+                0.0,
+            );
+        }
+        let (_, calibrated) = crate::jepa_router::route_snapshot(&req, Some(&cal), Some("fast"));
+        assert!(!calibrated.use_fast, "{calibrated:?}");
+        assert_eq!(
+            select_model_tier_with(&req, &cfg, false, || calibrated.use_fast).1,
+            "standard"
+        );
+        req["model"] = json!("pinned");
+        assert_eq!(
+            select_model_tier_with(&req, &cfg, false, || panic!("pinned model")),
+            ("pinned".into(), "standard")
+        );
+        assert_eq!(
+            select_model_tier_with(&req, &cfg, true, || calibrated.use_fast),
+            ("pinned".into(), "standard")
+        );
     }
 
     #[test]

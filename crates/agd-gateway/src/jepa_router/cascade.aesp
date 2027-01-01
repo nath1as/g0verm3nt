@@ -1,0 +1,16 @@
+# A draft may fail and require a second, expensive prefill.
+# A settled offer permits fast or retains standard.
+# None requests a tiny local prediction on the remaining cases.
+expensiveSwitch = prior ? longPrompt : Bool(false)
+bugLoop = hasLog ? manySnippets : Bool(false)
+firstDraft = prior ? Bool(false) : wideOutput ? belowHard : Bool(false)
+riskyError = warning ? (firstDraft ? Bool(false) : Bool(true)) : Bool(false)
+risk = expensiveSwitch ? Bool(true) : bugLoop ? Bool(true) : riskyError
+blocked = draft ? risk : Bool(false)
+wide = wideOutput ? Bool(true) : wideInput
+heavy = prior ? Bool(true) : hasLog ? Bool(true) : manySnippets ? Bool(true) : largePrompt
+standard = Some(Int(0))
+fast = Some(Int(1))
+offer = blocked ? standard : wide ? fast : heavy ? standard : draft ? None : fast
+# Stable host codes for standard, fast and a residual question.
+decision = foldOption(Int(2))(action => action)(offer)
