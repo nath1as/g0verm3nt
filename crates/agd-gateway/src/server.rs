@@ -480,8 +480,8 @@ fn accepts_gzip(headers: &BTreeMap<String, String>) -> bool {
         .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"))
 }
 
-const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, Content-Encoding, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-Agd-Routing, X-Agd-Concise, X-Agd-Compact-Out, X-Agd-Stabilize-Prefix, X-Agd-Epistemic-Guard, X-Agd-Auto-Propagate, X-Agd-Max-Context-Tokens, X-Agd-Avoid-Long-Context-Cliff, X-Agd-Dedup-Calls, X-Agd-Tight-Output, X-Agd-Idempotency-Key, X-Agd-Max-Usd, X-Agd-Adaptive-Triage, X-Agd-Auto-Verify, X-Agd-Plan-Batch, X-Agd-Hedge-Ms, X-Agd-Coherence-Gate, X-Agd-Prune-Tools, X-Agd-Prefix-Coalesce, X-Agd-Clarify-Ambiguous, X-Agd-Virtual-Tools, X-Agd-Enforce-Compact-Schema, X-Agd-Shadow-Sample, X-Agd-Delta-Base, X-Agd-Session-Key, X-Agd-Gbnf-Patch, X-Agd-No-Think-Fast, X-Agd-Focus-Slice, X-Agd-Zero-Token-Queries, X-Agd-Diag-Automaton, X-Agd-Ssa-Plan, X-Agd-Micro-Schema, X-Agd-Zk-Cache, X-Agd-Auto-Scout, X-Agd-Post-Green";
-const CORS_EXPOSE_HEADERS: &str = "X-Agd-Zdr, X-Agd-Training, X-Agd-Route, X-Agd-Model, X-Agd-Tokens-Saved, X-Agd-Cost-Saved-Usd, X-Agd-Zero-Token-Hit, X-Agd-Cache-Hit-Pct, X-Agd-Budget-Mode, X-Agd-Virtual-Hops, X-Agd-Delta-Digest, X-Agd-Zk-Cache-Hit, Retry-After";
+const CORS_ALLOW_HEADERS: &str = "X-Agd-Concepts, Authorization, Content-Type, Content-Encoding, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-Agd-Routing, X-Agd-Concise, X-Agd-Compact-Out, X-Agd-Stabilize-Prefix, X-Agd-Epistemic-Guard, X-Agd-Auto-Propagate, X-Agd-Max-Context-Tokens, X-Agd-Avoid-Long-Context-Cliff, X-Agd-Dedup-Calls, X-Agd-Tight-Output, X-Agd-Idempotency-Key, X-Agd-Max-Usd, X-Agd-Adaptive-Triage, X-Agd-Auto-Verify, X-Agd-Plan-Batch, X-Agd-Hedge-Ms, X-Agd-Coherence-Gate, X-Agd-Prune-Tools, X-Agd-Prefix-Coalesce, X-Agd-Clarify-Ambiguous, X-Agd-Virtual-Tools, X-Agd-Enforce-Compact-Schema, X-Agd-Shadow-Sample, X-Agd-Delta-Base, X-Agd-Session-Key, X-Agd-Gbnf-Patch, X-Agd-No-Think-Fast, X-Agd-Focus-Slice, X-Agd-Zero-Token-Queries, X-Agd-Diag-Automaton, X-Agd-Ssa-Plan, X-Agd-Micro-Schema, X-Agd-Zk-Cache, X-Agd-Auto-Scout, X-Agd-Post-Green";
+const CORS_EXPOSE_HEADERS: &str = "X-Agd-Concepts-Sent, X-Agd-Concepts-Reused, X-Agd-Zdr, X-Agd-Training, X-Agd-Route, X-Agd-Model, X-Agd-Tokens-Saved, X-Agd-Cost-Saved-Usd, X-Agd-Zero-Token-Hit, X-Agd-Cache-Hit-Pct, X-Agd-Budget-Mode, X-Agd-Virtual-Hops, X-Agd-Delta-Digest, X-Agd-Zk-Cache-Hit, Retry-After";
 
 async fn write_raw_response_maybe_gzip(
     stream: &mut TcpStream,
@@ -832,6 +832,25 @@ async fn serve_proxy_endpoint(
     else {
         return Ok(false);
     };
+    if req.path == "/v1/chat/completions"
+        && req.headers.contains_key("x-agd-concepts")
+        && let Some(result) = decisions::chat(state, tenant_id, req).await
+    {
+        return match result {
+            Ok((headers, body)) => {
+                let headers: Vec<_> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                write_raw_response_maybe_gzip_ka(
+                    stream, 200, "application/json", &headers, &body, client_accepts_gzip, keep_alive,
+                )
+                .await?;
+                Ok(keep_alive)
+            }
+            Err((code, message)) => {
+                write_error(stream, code, message).await?;
+                Ok(false)
+            }
+        };
+    }
     let idemp_key = req
         .headers
         .get("x-agd-idempotency-key")
@@ -1525,6 +1544,15 @@ async fn handle_single_request(
     };
     if state.registry.is_deleted(&auth.tenant_id) {
         write_error(stream, 403, "tenant_deleted").await?;
+        return Ok(false);
+    }
+
+    // A client asking for a local preview must never hit another provider route.
+    if req.method == "POST"
+        && req.path != "/v1/chat/completions"
+        && req.headers.contains_key("x-agd-concepts")
+    {
+        write_error(stream, 400, "X-Agd-Concepts requires /v1/chat/completions").await?;
         return Ok(false);
     }
 

@@ -2,7 +2,7 @@
 
 `POST /v1/decisions` evaluates one or more Boolean goals on named inputs.
 Supply a Boolean when the application knows a fact. Supply a record and
-a criterion when a classifier might need to read it. Ordinary chat is unchanged.
+a criterion when a classifier might need to read it. For ordinary chat see [extracting questions from chat](#extracting-questions-from-chat).
 The sibling Aessence checkout needs commit `4ed7036` or later.
 
 ## Preview a decision
@@ -171,3 +171,113 @@ assistant envelopes settles 69 correctly, leaves two open and rejects
 one truncated response. The extra three follow from known parts of
 abstaining replies. This offline result assumes otherwise acceptable
 envelopes and leaves the original live score unchanged.
+
+## Extracting questions from chat
+
+Use `POST /v1/chat/completions` with the usual authentication. Add
+`X-Agd-Concepts: preview` to see the inferred question and the Aessence
+expression without contacting the provider. Replace `fixture` with your
+gateway's default chat model.
+
+```json
+{
+  "model": "fixture",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Are any of these tickets urgent?\n- Production checkout is down.\n- Please send my receipt."
+    }
+  ]
+}
+```
+
+The preview assigns `a` and `b` in first-occurrence order. It asks
+`Is this ticket urgent?` for each record and compiles `a?Bool(true):b`.
+It includes the original list positions, the exact expression, evidence,
+minimal grounds and a pair of possible assignments for each missing
+observation. Changing *any* to *all* changes the expression to
+`a?b:Bool(false)`. The observations remain useful.
+
+| X-Agd-Concepts | Recognized request | Unsupported chat |
+|---|---|---|
+| Omitted | Existing chat behavior | Existing chat behavior |
+| `preview` | Local decision receipt | HTTP 400 |
+| `only` | Execute the extracted decision | HTTP 400 |
+| `auto` | Execute the extracted decision | Existing chat behavior, potentially forwarding the full prompt |
+
+Both execution modes authorize **any listed record** needed at execution
+time. A preview reserves no observations. For individual disclosure
+limits use `/v1/decisions` with an explicit allowlist. Once extraction
+succeeds, a provider error ends the request without a second chat call.
+
+Execution returns a chat completion containing `Yes`, `No` or `Unknown`.
+The last means both outcomes remain possible. Usage reflects provider
+work. The response headers `X-Agd-Concepts-Sent` and
+`X-Agd-Concepts-Reused` count distinct observations. Local answers have
+zero provider tokens.
+
+To reuse classifications across requests, also set `X-Agd-Zk-Cache: true`
+and a private random `X-Agd-Session-Key` as above. Use a separate session
+per authority and interpretation. The cache isolates chat from explicit
+decisions. Identity follows the exact record and singular question
+through reordering, duplication, edits to other records and changes of
+threshold. Duplicate rows vote separately and share one classification.
+Changing the record, noun or predicate requires fresh evidence.
+
+### Supported English questions
+
+Send one plain user message, optionally with `temperature: 0`,
+`stream: false` and `n: 1`. The first line holds one question. Put one
+to six records on subsequent lines with `- ` or `* ` bullets. A single
+record may omit its bullet. The following are examples.
+
+```text
+Are at least 2 of these reviews positive?
+- I really like it.
+- It arrived broken.
+- I really like it.
+
+Does this email request a refund?
+Please credit my card for the damaged item.
+
+Do all of these reports contain the exact text "E42"?
+- checkout E42
+- billing E42
+```
+
+- Use `Is this`, `Does this`, `Are any of these`, `Do all of these`,
+  `Is each of these`, or `Are at least N of these` and corresponding
+  verb forms. N is a nonnegative integer.
+- Use review, ticket, email, message, comment, record, document, report,
+  item, order, invoice, request, post or note, with a final s for lists.
+- Use urgent, positive, negative, neutral, overdue, spam, critical,
+  resolved, unresolved, approved, rejected, paid, unpaid, refundable,
+  actionable, late or damaged. A verb question can use mention, report,
+  request, recommend or describe with a simple object.
+- `contain the exact text "…"` performs case-sensitive substring matching
+  locally. The quoted text must be nonempty and contain no escapes.
+- Additional chat history, tools, streaming, other body options and
+  transformation headers stay outside this extraction path.
+
+Opt in only for independent records. The syntax check cannot prove
+that a sentence is self-contained or that a model will classify it
+correctly. Relational questions, explanations and conversational memory
+belong on the ordinary path.
+
+### Measuring extraction overhead
+
+Run the offline HTTP comparison with a scripted provider.
+
+```sh
+nice -n 19 ionice -c 3 cargo test -j1 --locked --offline -p agd-gateway --lib decision_chat_replay -- --nocapture
+```
+
+| Seven ticket questions | Calls | First request bytes | Total request bytes |
+|---|---:|---:|---:|
+| Ordinary chat with exact caching enabled | 7 | 420 | 2,810 |
+| Extracted with observation reuse | 3 | 675 | 1,654 |
+
+These figures count upstream JSON bodies. The first call pays for the
+classification instructions. Reuse offsets that overhead in this trace.
+A single request can cost more. The scripted replies test routing and
+recombination. Live model accuracy and billed savings need separate tests.

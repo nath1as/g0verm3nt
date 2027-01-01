@@ -6,6 +6,9 @@ use agd_aex::observations::History;
 use serde_json::{Value, json};
 use std::time::Instant;
 
+mod extraction;
+pub(super) use extraction::chat;
+
 type Digest = [u8; 32];
 type Failure = (u16, &'static str);
 const INVALID: Failure = (400, "invalid decision request");
@@ -211,6 +214,22 @@ async fn decide(state: &GatewayState, tenant: &str, req: &HttpRequest) -> Result
         return Err((413, "decision body too large"));
     }
     let r: Request = serde_json::from_slice(&req.body).map_err(|_| INVALID)?;
+    evaluate(state, tenant, &req.headers, r, Origin::Explicit).await
+}
+
+#[derive(Clone, Copy)]
+enum Origin {
+    Explicit,
+    IndependentRecords { preview: bool },
+}
+
+async fn evaluate(
+    state: &GatewayState,
+    tenant: &str,
+    headers: &BTreeMap<String, String>,
+    r: Request,
+    origin: Origin,
+) -> Result<Value, Failure> {
     let cfg = &state.upstream_openai;
     let valid = |s: &str| !s.trim().is_empty() && s.len() <= 256;
     let valid_input = |input: &Input| match input {
@@ -240,13 +259,16 @@ async fn decide(state: &GatewayState, tenant: &str, req: &HttpRequest) -> Result
     let expressions: Vec<_> = r.goals.values().map(String::as_str).collect();
     let policy = BooleanPolicy::compile(&slots, &expressions).map_err(|_| INVALID)?;
     let mut scope = [0; 32];
-    let mut guard = if header_bool(&req.headers, "x-agd-zk-cache") {
-        let secret = req
-            .headers
+    let mut guard = if header_bool(headers, "x-agd-zk-cache") {
+        let secret = headers
             .get("x-agd-session-key")
             .filter(|s| s.len() >= 16)
             .ok_or(INVALID)?;
-        let key = blake3::derive_key("agd decisions v1", secret.as_bytes());
+        let domain = match origin {
+            Origin::Explicit => "agd decisions v1",
+            Origin::IndependentRecords { .. } => "agd chat independent records v1",
+        };
+        let key = blake3::derive_key(domain, secret.as_bytes());
         scope = *blake3::keyed_hash(
             &key,
             &serde_json::to_vec(&(
@@ -277,7 +299,13 @@ async fn decide(state: &GatewayState, tenant: &str, req: &HttpRequest) -> Result
             Input::Ask(p) => {
                 if let Some(s) = &session {
                     for b in [false, true] {
-                        let bytes = serde_json::to_vec(&(name, p, b)).map_err(|_| INVALID)?;
+                        // List positions are local aliases. The record and predicate
+                        // identify a question across reordering and aggregation.
+                        let identity = match origin {
+                            Origin::Explicit => name.as_str(),
+                            Origin::IndependentRecords { .. } => "",
+                        };
+                        let bytes = serde_json::to_vec(&(identity, p, b)).map_err(|_| INVALID)?;
                         keys[i][b as usize] = *blake3::keyed_hash(&scope, &bytes).as_bytes();
                     }
                     if let Some(value) = s.history.lookup(&keys[i]).map_err(|_| STORE)? {
@@ -331,7 +359,7 @@ async fn decide(state: &GatewayState, tenant: &str, req: &HttpRequest) -> Result
             s.history.accept(&accepted).map_err(|_| STORE)?;
             s.rows += accepted.len();
         }
-    } else if batch.is_empty() {
+    } else if batch.is_empty() && !matches!(origin, Origin::IndependentRecords { preview: true }) {
         state.zdr_meter.record(tenant, true, false, 0, 0, 0, 0);
     }
     let mut goals = BTreeMap::new();

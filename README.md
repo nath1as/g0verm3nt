@@ -13,6 +13,7 @@ Instead of disposable, project-bound chat sessions, **`agathodaemon`** runs a si
 - **Protected Kernel & Computer Access** = declarative `policy.toml` capability rules, scoped `TaintLevel` attenuation + `/clean`, 3-tier precision secret redactor, fail-closed Linux `bwrap`/Landlock sandboxing, durable pre-dispatch receipts, `hashline`/`apply_patch`, speculative `preview_edit` in isolated `Future` worktrees, cross-epoch MinHash `shard_recall`, idle `Sleep` memory consolidation, `rg`+`git` dirty-aware worktrees + 3-way merge gate, JSON-RPC 2.0 stdio + Streamable HTTP MCP client (discovery digest pinning), and `computer-use-linux` AT-SPI desktop control with active-window allowlists.
 - **Interface (`agd` / `agathodaemond`)** = `0600` Unix-socket daemon (`SO_PEERCRED` UID verified) + flicker-free differential ANSI 3-lane TUI (`Now` / `Next` / `Ambient` attention lanes, KV-cache sparkline, inspector drawer, slash command palette, `steer` / `followUp` queues) + CLI (`agd`) + containerized SWE-bench driver (`tools/swebench_smoke.py --mode agd`).
 - **[Aessence decisions](crates/agd-gateway/DECISIONS.md)** let the gateway answer Boolean policies locally, reuse scoped aeXistence observations and ask a provider only about approved records that can change the result.
+- **[Chat extraction](crates/agd-gateway/DECISIONS.md#extracting-questions-from-chat)** recognizes independent record questions in ordinary chat requests and reuses individual classifications across changes to the list or threshold.
 
 ## Quick Start
 

@@ -119,6 +119,15 @@ mod decision_http {
             closed["goals"]["review"],
             json!({"value":false,"grounds":[["pending"]]})
         );
+        let preview = chat_post(
+            handle.local_addr,
+            &examples.next().unwrap(),
+            &[AUTH[0], ("X-Agd-Concepts", "preview")],
+            200,
+        )
+        .await;
+        assert_eq!(preview["expression"], "a?Bool(true):b");
+        assert_eq!(preview["criterion"], "Is this ticket urgent?");
         assert!(log.lock().unwrap().is_empty());
         handle.shutdown().await;
         task.abort();
@@ -483,5 +492,280 @@ mod decision_http {
         eprintln!("{correct} correct, {open} open, {rejected} rejected");
         assert_eq!((correct, open, rejected), (69, 2, 1));
         handle.shutdown().await;
+    }
+
+    fn chat_request(text: &str) -> Value {
+        json!({"model":"fixture","messages":[{"role":"user","content":text}],"temperature":0.0})
+    }
+
+    async fn chat_post(
+        addr: SocketAddr,
+        body: &Value,
+        headers: &[(&str, &str)],
+        code: u16,
+    ) -> Value {
+        let (status, response) = http_call_with_headers(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            headers,
+            Some(&serde_json::to_vec(body).unwrap()),
+        )
+        .await;
+        assert_eq!(status, code, "{}", String::from_utf8_lossy(&response));
+        serde_json::from_slice(&response).unwrap()
+    }
+
+    #[tokio::test]
+    async fn decision_chat_reuses_the_record_across_changed_positions_and_questions() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, log, task) = fixture(&tmp).await;
+        let addr = handle.local_addr;
+        let preview = [AUTH[0], AUTH[1], AUTH[2], ("X-Agd-Concepts", "preview")];
+        let run = [AUTH[0], AUTH[1], AUTH[2], ("X-Agd-Concepts", "auto")];
+        let first = chat_request("Are any of these tickets urgent?\n- requested\n- on time");
+        let p = chat_post(addr, &first, &preview, 200).await;
+        assert_eq!(p["criterion"], "Is this ticket urgent?");
+        assert_eq!(p["positions"], json!(["a", "b"]));
+        assert_eq!(p["required"]["b"]["worlds"], json!([0, 2]));
+        assert!(log.lock().unwrap().is_empty());
+        let reply = chat_post(addr, &first, &run, 200).await;
+        assert_eq!(reply["object"], "chat.completion");
+        assert_eq!(reply["choices"][0]["message"]["content"], "Yes");
+        assert_eq!(reply["usage"]["total_tokens"], 46);
+        let all = chat_request("Are all of these tickets urgent?\n- on time\n- never transmitted");
+        let reply = chat_post(addr, &all, &run, 200).await;
+        assert_eq!(reply["choices"][0]["message"]["content"], "No");
+        assert_eq!(reply["usage"]["total_tokens"], 0);
+        let two = chat_request(
+            "Are at least 2 of these tickets urgent?\n- never transmitted\n- requested\n- requested",
+        );
+        let p = chat_post(addr, &two, &preview, 200).await;
+        assert_eq!(p["positions"], json!(["a", "b", "b"]));
+        assert_eq!(p["goals"]["answer"]["grounds"], json!([["b"]]));
+        assert_eq!(
+            handle.state.zdr_meter.summarize("tenant-a").zero_token_hits,
+            1
+        );
+        assert_eq!(p["reused"], json!(["b"]));
+        let reply = chat_post(addr, &two, &run, 200).await;
+        assert_eq!(reply["choices"][0]["message"]["content"], "Yes");
+        assert_eq!(log.lock().unwrap().len(), 1);
+        let change =
+            chat_request("Are at least 2 of these tickets urgent?\n- on time\n- late\n- requested");
+        let reply = chat_post(addr, &change, &run, 200).await;
+        assert_eq!(reply["choices"][0]["message"]["content"], "Yes");
+        let payload: Value = serde_json::from_slice(&log.lock().unwrap()[1]).unwrap();
+        let pairs: Value =
+            serde_json::from_str(payload["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(pairs, json!([["Is this ticket urgent?", "late"]]));
+        for prompt in [
+            "Is this ticket resolved?\nlate",
+            "Is this email urgent?\nlate",
+            "Is this ticket urgent?\nLate",
+        ] {
+            let p = chat_post(addr, &chat_request(prompt), &preview, 200).await;
+            assert_eq!(p["reused"], json!([]));
+        }
+        let single = chat_request("Is this ticket urgent?\nlate");
+        assert_eq!(
+            chat_post(addr, &single, &preview, 200).await["reused"],
+            json!(["a"])
+        );
+        let no_cache = [AUTH[0], ("X-Agd-Concepts", "preview")];
+        assert_eq!(
+            chat_post(addr, &single, &no_cache, 200).await["reused"],
+            json!([])
+        );
+        let partial = chat_request("Does this ticket mention an outage?\nunknown");
+        let reply = chat_post(addr, &partial, &run, 200).await;
+        assert_eq!(reply["choices"][0]["message"]["content"], "Unknown");
+        assert_eq!(
+            chat_post(addr, &partial, &preview, 200).await["reused"],
+            json!([])
+        );
+        let bad = chat_request("Does this ticket mention an outage?\nmalformed");
+        chat_post(addr, &bad, &run, 502).await;
+        assert_eq!(log.lock().unwrap().len(), 4);
+        handle.shutdown().await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn decision_chat_exact_text_and_rejection_are_local() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, log, task) = fixture(&tmp).await;
+        let addr = handle.local_addr;
+        let run = [AUTH[0], ("X-Agd-Concepts", "only")];
+        for (predicate, want) in [
+            ("any of", "Yes"),
+            ("all of", "No"),
+            ("at least 2 of", "Yes"),
+        ] {
+            let question = format!(
+                "Do {predicate} these reports contain the exact text \"E42\"?\n\n- error E42\n- e42\n- error E42"
+            );
+            let reply = chat_post(addr, &chat_request(&question), &run, 200).await;
+            assert_eq!(reply["choices"][0]["message"]["content"], want);
+        }
+        for question in [
+            "Are all these reviews identical?\n- a\n- b",
+            "Are any of these tickets urgent?\n- a\nAlso tell me why",
+            "Are any of these tickets urgent? Explain?\n- a",
+            "Are any of these tickets urgent?\n- a\n- b\n- c\n- d\n- e\n- f\n- g",
+            "Is this review positive?\n- a\n- b",
+            "Do any of these emails mention each other?\n- a\n- b",
+        ] {
+            chat_post(addr, &chat_request(question), &run, 400).await;
+        }
+        let simple = chat_request("Is this review positive?\nGreat.");
+        for path in ["/v1/messages", "/v1/responses", "/v1/decisions"] {
+            let (code, _) = http_call_with_headers(
+                addr,
+                "POST",
+                path,
+                &[AUTH[0], ("X-Agd-Concepts", "preview")],
+                Some(&serde_json::to_vec(&simple).unwrap()),
+            )
+            .await;
+            assert_eq!(code, 400);
+        }
+        for (k, v) in [
+            ("stream", json!(true)),
+            ("temperature", json!(1)),
+            ("model", json!("other")),
+            ("tools", json!([])),
+            ("n", json!(2)),
+            ("response_format", json!({"type":"json_object"})),
+        ] {
+            let mut r = simple.clone();
+            r[k] = v;
+            chat_post(addr, &r, &run, 400).await;
+        }
+        let mut history = simple.clone();
+        history["messages"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"role":"system","content":"Only explain."}));
+        chat_post(addr, &history, &run, 400).await;
+        chat_post(addr, &simple, &[run[1]], 401).await;
+        chat_post(
+            addr,
+            &simple,
+            &[run[0], run[1], ("X-Agd-Max-Usd", "0")],
+            402,
+        )
+        .await;
+        assert!(log.lock().unwrap().is_empty());
+        handle.shutdown().await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn decision_chat_replay_against_ordinary_chat() {
+        let tmp = TempDir::new().unwrap();
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let handle = gateway(&tmp, upstream.local_addr().unwrap(), "fixture").await;
+        let addr = handle.local_addr;
+        let records = [
+            "Production checkout is down for all users. Please escalate immediately.",
+            "Could you update my invoice address at your convenience?",
+            "No rush, please send me a copy of the January invoice.",
+            "A critical delivery is blocked and must be released immediately.",
+            "If possible, could we change the font in the weekly newsletter?",
+        ];
+        let trace = [
+            ("any", &[0, 1, 2][..], "Yes"),
+            ("all", &[2, 0, 3], "No"),
+            ("any", &[4, 0], "Yes"),
+            ("at least 2", &[2, 0, 3], "Yes"),
+            ("all", &[3, 0], "Yes"),
+            ("any", &[4, 2], "No"),
+            ("at least 2", &[4, 1, 0], "No"),
+        ];
+        let cases: Vec<_> = trace
+            .iter()
+            .map(|(quantifier, rows, expected)| {
+                let mut s = format!("Are {quantifier} of these tickets urgent?");
+                for &i in *rows {
+                    s.push_str("\n- ");
+                    s.push_str(records[i]);
+                }
+                (s, *expected)
+            })
+            .collect();
+        let direct = cases.clone();
+        let log = Log::default();
+        let requests = log.clone();
+        let provider = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = upstream.accept().await.unwrap();
+                let req = read_http_request(&mut socket).await.unwrap().unwrap();
+                let payload: Value = serde_json::from_slice(&req.body).unwrap();
+                let messages = payload["messages"].as_array().unwrap();
+                let text = messages.last().unwrap()["content"].as_str().unwrap();
+                let content = if text.starts_with('[') {
+                    let pairs: Vec<[String; 2]> = serde_json::from_str(text).unwrap();
+                    let labels: Vec<_> = pairs
+                        .iter()
+                        .map(|[question, record]| {
+                            assert_eq!(question, "Is this ticket urgent?");
+                            assert!(records.contains(&record.as_str()));
+                            record == records[0] || record == records[3]
+                        })
+                        .collect();
+                    json!(labels).to_string()
+                } else if text == "Summarize my tickets." {
+                    "ordinary reply".to_owned()
+                } else {
+                    direct
+                        .iter()
+                        .find(|(prompt, _)| prompt == text)
+                        .unwrap()
+                        .1
+                        .to_owned()
+                };
+                requests.lock().unwrap().push(req.body);
+                let response = crate::openai_proxy::build_openai_completion_json(
+                    "fixture", "fixture", &content, 42, 4, "stop",
+                )
+                .to_string();
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    response.len()
+                );
+                socket.write_all(headers.as_bytes()).await.unwrap();
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let run = [AUTH[0], AUTH[1], AUTH[2], ("X-Agd-Concepts", "auto")];
+        let mut totals = vec![];
+        for headers in [&AUTH[..], &run[..]] {
+            for (prompt, expected) in &cases {
+                let answer = chat_post(addr, &chat_request(prompt), headers, 200).await;
+                assert_eq!(answer["choices"][0]["message"]["content"], *expected);
+            }
+            let bodies = std::mem::take(&mut *log.lock().unwrap());
+            totals.push((
+                bodies.len(),
+                bodies[0].len(),
+                bodies.iter().map(Vec::len).sum::<usize>(),
+            ));
+        }
+        eprintln!(
+            "chat (calls, first bytes, total bytes) ordinary {:?}, extracted {:?}",
+            totals[0], totals[1]
+        );
+        assert_eq!((totals[0].0, totals[1].0), (7, 3));
+        assert!(totals[1].2 < totals[0].2);
+        // Unsupported text falls through with every byte of the user's message.
+        let fallback = chat_post(addr, &chat_request("Summarize my tickets."), &run, 200).await;
+        assert_eq!(
+            fallback["choices"][0]["message"]["content"],
+            "ordinary reply"
+        );
+        assert_eq!(log.lock().unwrap().len(), 1);
+        handle.shutdown().await;
+        provider.abort();
     }
 }
