@@ -232,13 +232,19 @@ async fn decide(state: &GatewayState, tenant: &str, req: &HttpRequest) -> Result
 }
 
 #[derive(Clone, Copy)]
+enum Batch {
+    Fixed(usize),
+    Adaptive,
+}
+
+#[derive(Clone, Copy)]
 enum Origin<'a> {
     Explicit,
     IndependentRecords {
         preview: bool,
         weights: &'a [usize],
         needed: usize,
-        batch_size: usize,
+        batch: Batch,
     },
 }
 
@@ -450,13 +456,9 @@ async fn evaluate(
         };
         witnesses.insert(slots[w.slot], json!({"goal":goal,"worlds":w.worlds}));
     }
-    let (size, preview) = match origin {
-        Origin::Explicit => (6, false),
-        Origin::IndependentRecords {
-            batch_size,
-            preview,
-            ..
-        } => (batch_size, preview),
+    let (strategy, preview) = match origin {
+        Origin::Explicit => (Batch::Fixed(6), false),
+        Origin::IndependentRecords { batch, preview, .. } => (batch, preview),
     };
     let mut sent = Vec::new();
     let mut abstained = Vec::new();
@@ -467,17 +469,29 @@ async fn evaluate(
     // The full initial batch is the one-round proof. After any reply,
     // a slot that had no flip witness cannot gain one under stronger facts.
     while !batch.is_empty() {
+        let mut take = batch.len();
         if let Origin::IndependentRecords {
             weights, needed, ..
         } = origin
-            && batch.len() > size
         {
-            batch.sort_by_key(|w| std::cmp::Reverse(weights[w.slot]));
-            if let Some(rank) = &prior {
-                reordered |= rank.order(&mut batch, size, weights, needed, &facts);
+            match strategy {
+                Batch::Fixed(size) if size < batch.len() => {
+                    take = size;
+                    batch.sort_by_key(|w| std::cmp::Reverse(weights[w.slot]));
+                    if let Some(rank) = &prior {
+                        reordered |= rank.order(&mut batch, size, weights, needed, &facts);
+                    }
+                }
+                Batch::Adaptive if calls == 0 && batch.len() > 1 => {
+                    if let Some(rank) = &prior {
+                        let policy = ThresholdPolicy::new(weights, needed).map_err(|_| INVALID)?;
+                        (take, reordered) = rank.opening(&mut batch, &r.inputs, &policy, &facts)?;
+                    }
+                }
+                // A failed prediction gets one exact residual batch.
+                _ => {}
             }
         }
-        let take = size.min(batch.len());
         let round = &batch[..take];
         if calls == 0 {
             first = round.iter().map(|w| slots[w.slot]).collect();

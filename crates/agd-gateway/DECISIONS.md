@@ -3,7 +3,7 @@
 `POST /v1/decisions` evaluates one or more Boolean goals on named inputs.
 Supply a Boolean when the application knows a fact. Supply a record and
 a criterion when a classifier might need to read it. For ordinary chat see [extracting questions from chat](#extracting-questions-from-chat).
-The sibling Aessence checkout needs commit `62da607` or later.
+The sibling Aessence checkout needs commit `eb1eead` or later.
 
 ## Preview a decision
 
@@ -275,6 +275,8 @@ at a time. When the remaining questions exceed the batch size, the
 gateway prioritizes larger multiplicities and breaks ties by first
 appearance. It checks the remaining questions again after every round.
 This ordering is a heuristic. A small batch can increase latency and cost.
+For a learned first batch with at most one follow-up, see
+[adaptive batches](#adaptive-batches).
 
 Previews show `threshold.needed`, the vote counts in `threshold.weights`
 in slot order, the simultaneous witnesses in `required` and the proposed
@@ -381,6 +383,37 @@ sampling, noisy labels and changes in vocabulary can make this ordering
 worse. Earlier exact observations retain their original scope. Rotate
 the session key if their interpretation changes.
 
+### Adaptive batches
+
+For repeated questions with uneven record sizes, use the same private
+session headers and replace the numeric batch size with `adaptive`.
+
+```http
+X-Agd-Concepts: only
+X-Agd-Concept-Order: learned
+X-Agd-Concept-Batch: adaptive
+X-Agd-Zk-Cache: true
+X-Agd-Session-Key: <private random secret of at least 16 bytes>
+```
+
+The gateway proposes a first batch from the records still capable of
+changing the answer. Positive and negative scores forecast the respective
+votes. Zero scores make no forecast. Given the exact evidence, Aessence
+finds a minimum-byte subset whose predicted replies would settle the
+threshold even if every other vote went against them. A repeated record
+contributes its full vote count for one classification. Two short records
+can cost less than a long one with two votes. The price includes both
+layers of JSON escaping. Ties favor fewer records, then the smaller slot
+mask. The optimization covers opening request bytes only.
+
+If even all forecasts together would leave the question open, the gateway
+sends the ordinary full batch. After a partial opening, the gateway checks
+the actual replies including abstentions. If necessary it requests all
+remaining pivotal records together, subject to spend and rate limits.
+This caps provider calls at two. A wrong forecast can still cost an extra
+round and another copy of the classifier prompt. Preview shows the planned
+`first_batch` without treating any forecast as evidence.
+
 #### Replay with a reversed signal
 
 ```sh
@@ -399,9 +432,12 @@ predictive within each phase.
 | One record at a time in list order | 72 | 36 | 109 | 48,372 |
 | One record at a time in learned order | 16 | 16 | 33 | 14,879 |
 | One batch per request | 16 | 8 | 25 | 19,548 |
+| Adaptive batches | 16 | 9 | 26 | 12,429 |
 
 On the first reversal, learned ordering took eight calls while list
-order took one. All 24 follow-up answers matched the fixture in each
+order took one. Adaptive batching took two calls and 1,183 bytes on
+that request, compared with one call and 791 bytes for a full batch.
+All 24 follow-up answers matched the fixture in each
 strategy. The default single batch still made the fewest calls overall.
 The replay measures request traffic. It provides no live pricing,
 latency or accuracy estimate.

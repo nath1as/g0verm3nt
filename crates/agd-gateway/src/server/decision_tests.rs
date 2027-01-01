@@ -1110,6 +1110,76 @@ mod decision_http {
     }
 
     #[tokio::test]
+    async fn decision_adaptive_prices_votes_and_checks_real_replies() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, log, task) = fixture(&tmp).await;
+        let addr = handle.local_addr;
+        let mut run = AUTH.to_vec();
+        run.push(("X-Agd-Concepts", "only"));
+        run.push(("X-Agd-Concept-Batch", "adaptive"));
+        chat_post(addr, &training_question(), &run, 400).await;
+        run.push(("X-Agd-Concept-Order", "learned"));
+        let mut preview = run.clone();
+        preview[3].1 = "preview";
+        let cold = chat_post(addr, &training_question(), &preview, 200).await;
+        assert_eq!(cold["first_batch"].as_array().unwrap().len(), 8);
+        assert!(log.lock().unwrap().is_empty());
+        chat_post(addr, &training_question(), &run, 200).await;
+        assert_eq!(std::mem::take(&mut *log.lock().unwrap()).len(), 1);
+
+        // A single, twice-weighted row costs more after JSON escaping
+        // than two short ones. No forecast appears among the evidence.
+        let costly = format!("Queue Amber {} 9", "\"".repeat(40));
+        let body = queue_question(
+            "at least 2",
+            &[
+                &costly,
+                &costly,
+                "Queue Amber 10",
+                "Queue Amber 11",
+                "Queue Blue 12",
+            ],
+        );
+        let p = chat_post(addr, &body, &preview, 200).await;
+        assert_eq!(p["first_batch"], json!(["b", "c"]));
+        assert_eq!(p["evidence"], json!({}));
+        assert!(p["goals"]["answer"].is_null());
+        let reply = chat_post(addr, &body, &run, 200).await;
+        assert_eq!(reply["choices"][0]["message"]["content"], "Yes");
+        let sent = std::mem::take(&mut *log.lock().unwrap());
+        assert_eq!(sent.len(), 1);
+        let payload: Value = serde_json::from_slice(&sent[0]).unwrap();
+        let pairs: Vec<[String; 2]> =
+            serde_json::from_str(payload["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            pairs.iter().map(|p| p[1].as_str()).collect::<Vec<_>>(),
+            ["Queue Amber 10", "Queue Amber 11"]
+        );
+        let cached = chat_post(addr, &body, &preview, 200).await;
+        assert_eq!(cached["reused"], json!(["b", "c"]));
+        assert_eq!(cached["first_batch"], json!([]));
+
+        // A reversed label followed by an invalid or abstaining fallback
+        // cannot commit the opening. The caller sees the failure or Unknown.
+        for (text, status) in [("wrong model", 502), ("unknown", 200)] {
+            let body = queue_question("any", &[text, "Queue Amber 1000"]);
+            let p = chat_post(addr, &body, &preview, 200).await;
+            assert_eq!(p["first_batch"], json!(["b"]));
+            let reply = chat_post(addr, &body, &run, status).await;
+            if status == 200 {
+                assert_eq!(reply["choices"][0]["message"]["content"], "Unknown");
+            }
+            assert_eq!(std::mem::take(&mut *log.lock().unwrap()).len(), 2);
+            assert_eq!(
+                chat_post(addr, &body, &preview, 200).await["reused"],
+                json!([])
+            );
+        }
+        handle.shutdown().await;
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn decision_learned_order_replay_and_reversal() {
         let tmp = TempDir::new().unwrap();
         let (handle, log, task) = fixture(&tmp).await;
@@ -1117,14 +1187,18 @@ mod decision_http {
         let mut traces = Vec::new();
         // All arms pay for the same unbatched opening. Every later ID is
         // new. Alternate any/all, rotating the decisive row through all slots.
-        let strategies = ["stable", "learned", "one batch"];
+        let strategies = ["stable", "learned", "one batch", "adaptive"];
         for strategy in strategies {
             let mut headers = AUTH.to_vec();
             headers.push(("X-Agd-Concepts", "only"));
             if strategy != "stable" {
                 headers[0].1 = "key-b";
             }
-            if strategy == "learned" {
+            if strategy == "adaptive" {
+                headers[2].1 = "adaptive-batch-session";
+                headers.push(("X-Agd-Concept-Order", "learned"));
+                headers.push(("X-Agd-Concept-Batch", "adaptive"));
+            } else if strategy == "learned" {
                 headers.push(("X-Agd-Concept-Order", "learned"));
             } else if strategy == "one batch" {
                 headers[2].1 = "one-batch-control-session";
@@ -1132,7 +1206,7 @@ mod decision_http {
             chat_post(addr, &training_question(), &headers, 200).await;
             let warm = std::mem::take(&mut *log.lock().unwrap());
             assert_eq!(warm.len(), 1);
-            if strategy != "one batch" {
+            if matches!(strategy, "stable" | "learned") {
                 headers.push(("X-Agd-Concept-Batch", "1"));
             }
             let mut trace = vec![(warm.len(), warm[0].len())];
@@ -1188,6 +1262,11 @@ mod decision_http {
         assert_eq!((traces[0][17].0, traces[1][17].0), (1, 8));
         assert_eq!(traces[1][18].0, 2, "discard the contradicted prior");
         assert_eq!(traces[1].last().unwrap().0, 1, "learn the reversed pattern");
+        assert_eq!(traces[3][..17], traces[1][..17]);
+        assert_eq!(traces[3][17].0, 2);
+        assert!(traces[3].iter().all(|&(calls, _)| calls <= 2));
+        assert!(sum(&traces[3]).0 < sum(&traces[1]).0);
+        assert!(sum(&traces[3]).1 < sum(&traces[1]).1);
         handle.shutdown().await;
         task.abort();
     }

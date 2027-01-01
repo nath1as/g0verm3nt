@@ -308,17 +308,19 @@ pub(in super::super) async fn chat(
             return Some(Err((400, "learned order requires a private cache session")));
         }
     }
-    let batch_size = match req.headers.get("x-agd-concept-batch") {
-        None => NAMES.len(),
+    let batch = match req.headers.get("x-agd-concept-batch").map(String::as_str) {
+        None => Batch::Fixed(NAMES.len()),
+        Some("adaptive") if req.headers.contains_key("x-agd-concept-order") => Batch::Adaptive,
+        Some("adaptive") => return Some(Err((400, "adaptive batch requires learned order"))),
         Some(s) => match s.parse::<usize>() {
-            Ok(n) if (1..=NAMES.len()).contains(&n) => n,
+            Ok(n) if (1..=NAMES.len()).contains(&n) => Batch::Fixed(n),
             _ => return Some(Err((400, "invalid X-Agd-Concept-Batch size"))),
         },
     };
     let Some(plan) = extract(req, &state.upstream_openai.default_model, preview) else {
         return (mode != "auto").then_some(Err((400, "unsupported independent-record question")));
     };
-    Some(execute(state, tenant, req, plan, preview, batch_size).await)
+    Some(execute(state, tenant, req, plan, preview, batch).await)
 }
 
 async fn execute(
@@ -327,7 +329,7 @@ async fn execute(
     req: &HttpRequest,
     plan: Plan,
     preview: bool,
-    batch_size: usize,
+    batch: Batch,
 ) -> Result<Reply, Failure> {
     let Plan {
         request,
@@ -346,7 +348,7 @@ async fn execute(
             preview,
             weights: &weights,
             needed,
-            batch_size,
+            batch,
         },
     )
     .await?;
