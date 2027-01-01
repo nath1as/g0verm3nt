@@ -29,6 +29,11 @@ mod decision_http {
                             Some(true)
                         }
                         "requested" | "late" => Some(true),
+                        text if text.starts_with("Queue ") => {
+                            let id: usize =
+                                text.split_whitespace().last().unwrap().parse().unwrap();
+                            Some(text.starts_with("Queue Amber ") ^ (id >= 1000))
+                        }
                         _ => Some(false),
                     })
                     .collect();
@@ -956,6 +961,233 @@ mod decision_http {
             handle.state.zdr_meter.summarize("tenant-a").prompt_tokens,
             5 * 42
         );
+        handle.shutdown().await;
+        task.abort();
+    }
+
+    fn queue_question(quantifier: &str, text: &[&str]) -> Value {
+        chat_request(&format!(
+            "Are {quantifier} of these tickets urgent?\n- {}",
+            text.join("\n- ")
+        ))
+    }
+
+    fn training_question() -> Value {
+        queue_question(
+            "any",
+            &[
+                "Queue Amber 1",
+                "Queue Blue 2",
+                "Queue Amber 3",
+                "Queue Blue 4",
+                "Queue Blue 5",
+                "Queue Amber 6",
+                "Queue Blue 7",
+                "Queue Amber 8",
+            ],
+        )
+    }
+
+    #[tokio::test]
+    async fn decision_learned_order_changes_only_the_plan() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, log, task) = fixture(&tmp).await;
+        let addr = handle.local_addr;
+        let order = ("X-Agd-Concept-Order", "learned");
+        let run = [AUTH[0], AUTH[1], AUTH[2], ("X-Agd-Concepts", "only"), order];
+        let mut preview = run.to_vec();
+        preview[3].1 = "preview";
+        preview.push(("X-Agd-Concept-Batch", "1"));
+        let fresh = queue_question("any", &["Queue Blue 10", "Queue Amber 11", "Queue Blue 12"]);
+        let cold = chat_post(addr, &fresh, &preview, 200).await;
+        assert_eq!(cold["first_batch"], json!(["a"]));
+        chat_post(addr, &fresh, &[AUTH[0], order], 400).await;
+        chat_post(addr, &fresh, &[AUTH[0], run[3], order], 400).await;
+        chat_post(
+            addr,
+            &fresh,
+            &[
+                AUTH[0],
+                AUTH[1],
+                AUTH[2],
+                run[3],
+                ("X-Agd-Concept-Order", "bad"),
+            ],
+            400,
+        )
+        .await;
+        // A partly answered request cannot train, even on the valid entries.
+        let partial = queue_question(
+            "any",
+            &[
+                "Queue Amber 21",
+                "Queue Amber 22",
+                "Queue Blue 23",
+                "Queue Blue 24",
+                "unknown",
+            ],
+        );
+        chat_post(addr, &partial, &run, 200).await;
+        assert_eq!(chat_post(addr, &fresh, &preview, 200).await, cold);
+        // A preview never trains, and regular session caching does not opt in.
+        chat_post(addr, &training_question(), &preview, 200).await;
+        chat_post(
+            addr,
+            &queue_question(
+                "any",
+                &[
+                    "Queue Amber 51",
+                    "Queue Amber 52",
+                    "Queue Blue 53",
+                    "Queue Blue 54",
+                ],
+            ),
+            &run[..4],
+            200,
+        )
+        .await;
+        assert_eq!(chat_post(addr, &fresh, &preview, 200).await, cold);
+        chat_post(addr, &training_question(), &run, 200).await;
+        let learned = chat_post(addr, &fresh, &preview, 200).await;
+        assert_eq!(learned["first_batch"], json!(["b"]));
+        assert_eq!(learned["reordered"], true);
+        for field in [
+            "required",
+            "evidence",
+            "reused",
+            "goals",
+            "positions",
+            "expression",
+            "threshold",
+        ] {
+            assert_eq!(learned[field], cold[field], "{field}");
+        }
+        let all = queue_question(
+            "all",
+            &["Queue Amber 30", "Queue Blue 31", "Queue Amber 32"],
+        );
+        assert_eq!(
+            chat_post(addr, &all, &preview, 200).await["first_batch"],
+            json!(["b"])
+        );
+        let equal = queue_question(
+            "at least 2",
+            &["Queue Blue 34", "Queue Amber 35", "Queue Blue 36"],
+        );
+        assert_eq!(
+            chat_post(addr, &equal, &preview, 200).await["first_batch"],
+            json!(["a"])
+        );
+        let heavy = queue_question("any", &["Queue Amber 35", "Queue Blue 34", "Queue Blue 34"]);
+        assert_eq!(
+            chat_post(addr, &heavy, &preview, 200).await["first_batch"],
+            json!(["b"])
+        );
+        let other =
+            chat_request("Are any of these tickets resolved?\n- Queue Blue 10\n- Queue Amber 11");
+        assert_eq!(
+            chat_post(addr, &other, &preview, 200).await["reordered"],
+            false
+        );
+        for (i, key) in [(0, "key-b"), (2, "another-client-key-123")] {
+            let mut headers = preview.clone();
+            headers[i].1 = key;
+            assert_eq!(chat_post(addr, &fresh, &headers, 200).await, cold);
+        }
+        assert_eq!(log.lock().unwrap().len(), 3);
+        let mut once = run.to_vec();
+        once.push(("X-Agd-Concept-Batch", "1"));
+        let reply = chat_post(addr, &fresh, &once, 200).await;
+        assert_eq!(reply["choices"][0]["message"]["content"], "Yes");
+        assert_eq!(log.lock().unwrap().len(), 4);
+        let settled = chat_post(addr, &fresh, &preview, 200).await;
+        assert_eq!(settled["evidence"], json!({"b":true}));
+        assert_eq!(settled["goals"]["answer"]["grounds"], json!([["b"]]));
+        handle.state.decisions.purge_tenant("tenant-a");
+        assert_eq!(chat_post(addr, &fresh, &preview, 200).await, cold);
+        handle.shutdown().await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn decision_learned_order_replay_and_reversal() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, log, task) = fixture(&tmp).await;
+        let addr = handle.local_addr;
+        let mut traces = Vec::new();
+        // All arms pay for the same unbatched opening. Every later ID is
+        // new. Alternate any/all, rotating the decisive row through all slots.
+        let strategies = ["stable", "learned", "one batch"];
+        for strategy in strategies {
+            let mut headers = AUTH.to_vec();
+            headers.push(("X-Agd-Concepts", "only"));
+            if strategy != "stable" {
+                headers[0].1 = "key-b";
+            }
+            if strategy == "learned" {
+                headers.push(("X-Agd-Concept-Order", "learned"));
+            } else if strategy == "one batch" {
+                headers[2].1 = "one-batch-control-session";
+            }
+            chat_post(addr, &training_question(), &headers, 200).await;
+            let warm = std::mem::take(&mut *log.lock().unwrap());
+            assert_eq!(warm.len(), 1);
+            if strategy != "one batch" {
+                headers.push(("X-Agd-Concept-Batch", "1"));
+            }
+            let mut trace = vec![(warm.len(), warm[0].len())];
+            for (base, steps) in [(100, 16), (1000, 8)] {
+                for step in 0..steps {
+                    let any = step % 2 == 0;
+                    let hit = if base == 100 { step / 2 } else { step };
+                    let rows: Vec<_> = (0..8)
+                        .map(|pos| {
+                            let positive = (pos == hit) == any;
+                            let label = if positive ^ (base >= 1000) {
+                                "Amber"
+                            } else {
+                                "Blue"
+                            };
+                            format!("Queue {label} {}", base + step * 8 + pos)
+                        })
+                        .collect();
+                    let body = queue_question(
+                        if any { "any" } else { "all" },
+                        &rows.iter().map(String::as_str).collect::<Vec<_>>(),
+                    );
+                    let reply = chat_post(addr, &body, &headers, 200).await;
+                    assert_eq!(
+                        reply["choices"][0]["message"]["content"],
+                        if any { "Yes" } else { "No" }
+                    );
+                    let sent = std::mem::take(&mut *log.lock().unwrap());
+                    assert!(!sent.is_empty(), "a forecast cannot settle a new row");
+                    assert_eq!(reply["usage"]["prompt_tokens"], 42 * sent.len());
+                    trace.push((sent.len(), sent.iter().map(Vec::len).sum()));
+                }
+            }
+            traces.push(trace);
+        }
+        let sum =
+            |rows: &[(usize, usize)]| rows.iter().fold((0, 0), |(a, b), (n, m)| (a + n, b + m));
+        for (label, trace) in strategies.iter().zip(&traces) {
+            eprintln!(
+                "{label} (calls, bytes) opening {:?}, fresh {:?}, reversal {:?}, first reversal {:?}, total {:?}",
+                trace[0],
+                sum(&trace[1..17]),
+                sum(&trace[17..]),
+                trace[17],
+                sum(trace)
+            );
+        }
+        assert_eq!(traces[0][0], traces[1][0]);
+        assert_eq!(traces[0][0], traces[2][0]);
+        assert_eq!(sum(&traces[2]).0, 25);
+        assert_eq!(sum(&traces[0][1..17]).0, 72);
+        assert_eq!(sum(&traces[1][1..17]).0, 16);
+        assert_eq!((traces[0][17].0, traces[1][17].0), (1, 8));
+        assert_eq!(traces[1][18].0, 2, "discard the contradicted prior");
+        assert_eq!(traces[1].last().unwrap().0, 1, "learn the reversed pattern");
         handle.shutdown().await;
         task.abort();
     }

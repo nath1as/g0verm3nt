@@ -178,6 +178,7 @@ fn extract(req: &HttpRequest, model: &str, preview: bool) -> Option<Plan> {
                         | "x-agd-session-key"
                         | "x-agd-max-usd"
                         | "x-agd-concept-batch"
+                        | "x-agd-concept-order"
                 )
         })
     {
@@ -294,6 +295,19 @@ pub(in super::super) async fn chat(
         return Some(Err((400, "invalid X-Agd-Concepts mode")));
     }
     let preview = mode == "preview";
+    if let Some(order) = req.headers.get("x-agd-concept-order") {
+        if order != "learned" {
+            return Some(Err((400, "invalid X-Agd-Concept-Order")));
+        }
+        if !header_bool(&req.headers, "x-agd-zk-cache")
+            || req
+                .headers
+                .get("x-agd-session-key")
+                .is_none_or(|key| key.len() < 16)
+        {
+            return Some(Err((400, "learned order requires a private cache session")));
+        }
+    }
     let batch_size = match req.headers.get("x-agd-concept-batch") {
         None => NAMES.len(),
         Some(s) => match s.parse::<usize>() {
@@ -337,6 +351,7 @@ async fn execute(
     )
     .await?;
     let receipt_calls = receipt["calls"].as_u64().unwrap_or(0);
+    let reordered = receipt["reordered"].as_bool().unwrap_or(false);
     let sent = receipt["sent"].as_array().unwrap().len();
     let reused = receipt["reused"].as_array().unwrap().len();
     let model = &state.upstream_openai.default_model;
@@ -378,6 +393,7 @@ async fn execute(
         ("X-Agd-Concepts-Sent", sent.to_string()),
         ("X-Agd-Concepts-Reused", reused.to_string()),
         ("X-Agd-Concepts-Calls", receipt_calls.to_string()),
+        ("X-Agd-Concepts-Reordered", reordered.to_string()),
         ("X-Agd-Zero-Token-Hit", (sent == 0 && !preview).to_string()),
     ];
     Ok((

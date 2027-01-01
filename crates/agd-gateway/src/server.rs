@@ -480,8 +480,8 @@ fn accepts_gzip(headers: &BTreeMap<String, String>) -> bool {
         .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"))
 }
 
-const CORS_ALLOW_HEADERS: &str = "X-Agd-Concepts, X-Agd-Concept-Batch, Authorization, Content-Type, Content-Encoding, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-Agd-Routing, X-Agd-Concise, X-Agd-Compact-Out, X-Agd-Stabilize-Prefix, X-Agd-Epistemic-Guard, X-Agd-Auto-Propagate, X-Agd-Max-Context-Tokens, X-Agd-Avoid-Long-Context-Cliff, X-Agd-Dedup-Calls, X-Agd-Tight-Output, X-Agd-Idempotency-Key, X-Agd-Max-Usd, X-Agd-Adaptive-Triage, X-Agd-Auto-Verify, X-Agd-Plan-Batch, X-Agd-Hedge-Ms, X-Agd-Coherence-Gate, X-Agd-Prune-Tools, X-Agd-Prefix-Coalesce, X-Agd-Clarify-Ambiguous, X-Agd-Virtual-Tools, X-Agd-Enforce-Compact-Schema, X-Agd-Shadow-Sample, X-Agd-Delta-Base, X-Agd-Session-Key, X-Agd-Gbnf-Patch, X-Agd-No-Think-Fast, X-Agd-Focus-Slice, X-Agd-Zero-Token-Queries, X-Agd-Diag-Automaton, X-Agd-Ssa-Plan, X-Agd-Micro-Schema, X-Agd-Zk-Cache, X-Agd-Auto-Scout, X-Agd-Post-Green";
-const CORS_EXPOSE_HEADERS: &str = "X-Agd-Concepts-Calls, X-Agd-Concepts-Sent, X-Agd-Concepts-Reused, X-Agd-Zdr, X-Agd-Training, X-Agd-Route, X-Agd-Model, X-Agd-Tokens-Saved, X-Agd-Cost-Saved-Usd, X-Agd-Zero-Token-Hit, X-Agd-Cache-Hit-Pct, X-Agd-Budget-Mode, X-Agd-Virtual-Hops, X-Agd-Delta-Digest, X-Agd-Zk-Cache-Hit, Retry-After";
+const CORS_ALLOW_HEADERS: &str = "X-Agd-Concepts, X-Agd-Concept-Batch, X-Agd-Concept-Order, Authorization, Content-Type, Content-Encoding, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-Agd-Routing, X-Agd-Concise, X-Agd-Compact-Out, X-Agd-Stabilize-Prefix, X-Agd-Epistemic-Guard, X-Agd-Auto-Propagate, X-Agd-Max-Context-Tokens, X-Agd-Avoid-Long-Context-Cliff, X-Agd-Dedup-Calls, X-Agd-Tight-Output, X-Agd-Idempotency-Key, X-Agd-Max-Usd, X-Agd-Adaptive-Triage, X-Agd-Auto-Verify, X-Agd-Plan-Batch, X-Agd-Hedge-Ms, X-Agd-Coherence-Gate, X-Agd-Prune-Tools, X-Agd-Prefix-Coalesce, X-Agd-Clarify-Ambiguous, X-Agd-Virtual-Tools, X-Agd-Enforce-Compact-Schema, X-Agd-Shadow-Sample, X-Agd-Delta-Base, X-Agd-Session-Key, X-Agd-Gbnf-Patch, X-Agd-No-Think-Fast, X-Agd-Focus-Slice, X-Agd-Zero-Token-Queries, X-Agd-Diag-Automaton, X-Agd-Ssa-Plan, X-Agd-Micro-Schema, X-Agd-Zk-Cache, X-Agd-Auto-Scout, X-Agd-Post-Green";
+const CORS_EXPOSE_HEADERS: &str = "X-Agd-Concepts-Calls, X-Agd-Concepts-Reordered, X-Agd-Concepts-Sent, X-Agd-Concepts-Reused, X-Agd-Zdr, X-Agd-Training, X-Agd-Route, X-Agd-Model, X-Agd-Tokens-Saved, X-Agd-Cost-Saved-Usd, X-Agd-Zero-Token-Hit, X-Agd-Cache-Hit-Pct, X-Agd-Budget-Mode, X-Agd-Virtual-Hops, X-Agd-Delta-Digest, X-Agd-Zk-Cache-Hit, Retry-After";
 
 async fn write_raw_response_maybe_gzip(
     stream: &mut TcpStream,
@@ -1548,10 +1548,12 @@ async fn handle_single_request(
     }
 
     // A client asking for a local preview must never hit another provider route.
-    if req.method == "POST" && req.headers.contains_key("x-agd-concept-batch")
+    if req.method == "POST"
+        && (req.headers.contains_key("x-agd-concept-batch")
+            || req.headers.contains_key("x-agd-concept-order"))
         && !req.headers.contains_key("x-agd-concepts")
     {
-        write_error(stream, 400, "X-Agd-Concept-Batch requires X-Agd-Concepts").await?;
+        write_error(stream, 400, "concept options require X-Agd-Concepts").await?;
         return Ok(false);
     }
     if req.method == "POST"

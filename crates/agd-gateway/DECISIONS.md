@@ -331,3 +331,77 @@ Run the comparison with the local scripted classifier.
 ```sh
 nice -n 19 ionice -c 3 cargo test -j1 --locked --offline -p agd-gateway --lib decision_wide -- --nocapture
 ```
+
+### Learning which record to ask about first
+
+Use this option for repeated independent classifications with a stable
+vocabulary. The following headers enable single-record rounds and
+learning. Supply the session key privately and use a separate random
+key per authority.
+
+```http
+X-Agd-Concepts: only
+X-Agd-Concept-Batch: 1
+X-Agd-Concept-Order: learned
+X-Agd-Zk-Cache: true
+X-Agd-Session-Key: <private random secret of at least 16 bytes>
+```
+
+With `preview`, inspect `first_batch` and `reordered` without making a
+call or training. The `X-Agd-Concepts-Reordered` response header reports
+whether the learned ranking changed the proposed or sent order for
+any round. The default order remains stable. Omitting the order header
+disables both learning and the use of learned hints. The exact cache
+remains independent. A request using the learned option without a
+private cache session returns HTTP 400.
+
+Aessence first identifies the records that can affect the answer.
+Larger multiplicities retain priority. Among equal weights, the
+gateway favors the polarity requiring fewer additional votes. For
+*any*, a likely positive comes first. For *all*, a likely negative
+comes first. Equal distances keep the original order. Each answer
+still requires the ordinary sufficient grounds. Ordering cannot add
+evidence, skip verification or settle a new record by prediction.
+
+The session keeps aggregate counts for keyed word digests, scoped by
+the model, prompt, source, revision and exact question. Each distinct
+new record contributes up to 24 different lowercase words from its
+first 64 alphanumeric tokens, ignoring words over 48 bytes. The score
+compares word frequencies among positive and negative readings. It
+requires at least two records of each polarity and ignores words seen
+only once. The session stores no raw vocabulary. These counts are
+sensitive derived data and expire with the observation history.
+
+Only complete successful requests update counts. Cache hits, duplicate
+positions, abstaining requests and failed rounds contribute nothing.
+When newly observed positives score lower on average than negatives
+in the same request, the gateway replaces that question's counts with
+the new sample. A one-sided sample cannot detect a reversal. Selective
+sampling, noisy labels and changes in vocabulary can make this ordering
+worse. Earlier exact observations retain their original scope. Rotate
+the session key if their interpretation changes.
+
+#### Replay with a reversed signal
+
+```sh
+nice -n 19 ionice -c 3 cargo test -j1 --locked --offline -p agd-gateway --lib decision_learned -- --nocapture
+```
+
+Each strategy pays for one opening batch of eight labeled tickets, then
+receives 16 fresh lists and eight more after the two queue labels swap
+meaning. Every ticket ID is new. Each list has a single decisive row,
+rotated through all eight positions. The questions alternate between
+*any* and *all*. The scripted classifier makes the queue label perfectly
+predictive within each phase.
+
+| Strategy | Fresh calls | Calls after reversal | Total calls including opening | Upstream JSON bytes |
+|---|---:|---:|---:|---:|
+| One record at a time in list order | 72 | 36 | 109 | 48,372 |
+| One record at a time in learned order | 16 | 16 | 33 | 14,879 |
+| One batch per request | 16 | 8 | 25 | 19,548 |
+
+On the first reversal, learned ordering took eight calls while list
+order took one. All 24 follow-up answers matched the fixture in each
+strategy. The default single batch still made the fewest calls overall.
+The replay measures request traffic. It provides no live pricing,
+latency or accuracy estimate.

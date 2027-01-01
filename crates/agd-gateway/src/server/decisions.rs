@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::time::Instant;
 
 mod extraction;
+mod ordering;
 pub(super) use extraction::chat;
 
 type Digest = [u8; 32];
@@ -19,6 +20,7 @@ struct Session {
     opened: Instant,
     rows: usize,
     history: History,
+    hints: ordering::Hints,
 }
 type Entry = Arc<tokio::sync::Mutex<Option<Session>>>;
 
@@ -40,6 +42,7 @@ impl Cache {
                 opened: Instant::now(),
                 rows: 0,
                 history: History::new(scope).map_err(|_| STORE)?,
+                hints: ordering::Hints::default(),
             });
         }
         Ok(locked)
@@ -421,6 +424,21 @@ async fn evaluate(
         }
     }
     let mut batch = policy.residual(&facts)?;
+    // Keep a single pre-request model for all rounds, including previews.
+    let prior = if matches!(origin, Origin::IndependentRecords { .. })
+        && headers
+            .get("x-agd-concept-order")
+            .is_some_and(|s| s == "learned")
+        && !batch.is_empty()
+    {
+        session
+            .as_ref()
+            .and_then(|s| s.hints.prepare(&scope, &r.inputs))
+    } else {
+        None
+    };
+    let reused_count = facts.len();
+    let mut reordered = false;
     let approved = batch
         .iter()
         .all(|w| r.allow_provider.iter().any(|s| s == slots[w.slot]));
@@ -449,10 +467,15 @@ async fn evaluate(
     // The full initial batch is the one-round proof. After any reply,
     // a slot that had no flip witness cannot gain one under stronger facts.
     while !batch.is_empty() {
-        if let Origin::IndependentRecords { weights, .. } = origin
+        if let Origin::IndependentRecords {
+            weights, needed, ..
+        } = origin
             && batch.len() > size
         {
             batch.sort_by_key(|w| std::cmp::Reverse(weights[w.slot]));
+            if let Some(rank) = &prior {
+                reordered |= rank.order(&mut batch, size, weights, needed, &facts);
+            }
         }
         let take = size.min(batch.len());
         let round = &batch[..take];
@@ -514,6 +537,9 @@ async fn evaluate(
         // Publish once, only after every round in this request succeeded.
         s.history.accept(&accepted).map_err(|_| STORE)?;
         s.rows += accepted.len();
+        if let Some(rank) = prior {
+            s.hints.learn(rank, &facts[reused_count..]);
+        }
     } else if calls == 0 && witnesses.is_empty() && !preview {
         state.zdr_meter.record(tenant, true, false, 0, 0, 0, 0);
     }
@@ -524,6 +550,7 @@ async fn evaluate(
     if matches!(origin, Origin::IndependentRecords { .. }) {
         receipt["calls"] = json!(calls);
         receipt["first_batch"] = json!(first);
+        receipt["reordered"] = json!(reordered);
     }
     Ok(receipt)
 }
