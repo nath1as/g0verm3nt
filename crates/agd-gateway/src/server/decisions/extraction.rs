@@ -26,9 +26,15 @@ struct Plan {
     // Preserve multiplicity when equal records share one observation.
     positions: Vec<&'static str>,
     criterion: String,
+    weights: Vec<usize>,
+    needed: usize,
 }
 
-const NAMES: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+// Lexical order must agree with the order used for multiplicities and masks.
+const NAMES: [&str; ThresholdPolicy::MAX_VOTES] = [
+    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s",
+    "t", "u", "v", "w", "x", "y", "z", "z1", "z2", "z3", "z4", "z5", "z6",
+];
 const NOUNS: &[&str] = &[
     "review", "ticket", "email", "message", "comment", "record", "document", "report", "item",
     "order", "invoice", "request", "post", "note",
@@ -167,7 +173,11 @@ fn extract(req: &HttpRequest, model: &str, preview: bool) -> Option<Plan> {
             k.starts_with("x-agd-")
                 && !matches!(
                     k.as_str(),
-                    "x-agd-concepts" | "x-agd-zk-cache" | "x-agd-session-key" | "x-agd-max-usd"
+                    "x-agd-concepts"
+                        | "x-agd-zk-cache"
+                        | "x-agd-session-key"
+                        | "x-agd-max-usd"
+                        | "x-agd-concept-batch"
                 )
         })
     {
@@ -185,8 +195,11 @@ fn extract(req: &HttpRequest, model: &str, preview: bool) -> Option<Plan> {
     }
     let mut lines = msg.content.lines();
     let line = lines.next()?;
-    let rows: Vec<_> = lines.skip_while(|s| s.is_empty()).take(7).collect();
-    if !(1..=6).contains(&rows.len()) {
+    let rows: Vec<_> = lines
+        .skip_while(|s| s.is_empty())
+        .take(NAMES.len() + 1)
+        .collect();
+    if !(1..=NAMES.len()).contains(&rows.len()) {
         return None;
     }
     let (noun, is, predicate, needed) = question(line, rows.len())?;
@@ -246,7 +259,13 @@ fn extract(req: &HttpRequest, model: &str, preview: bool) -> Option<Plan> {
         };
         inputs.insert(NAMES[i].to_owned(), input);
     }
-    let goals = BTreeMap::from([("answer".into(), threshold(&weights, 0, needed))]);
+    // Keep the original small-expression preview. Larger questions go
+    // straight to the count solver, without expanding an expression tree.
+    let goals = if rows.len() <= 6 {
+        BTreeMap::from([("answer".into(), threshold(&weights, 0, needed))])
+    } else {
+        BTreeMap::new()
+    };
     Some(Plan {
         request: Request {
             scope: "chat".into(),
@@ -258,6 +277,8 @@ fn extract(req: &HttpRequest, model: &str, preview: bool) -> Option<Plan> {
         },
         positions,
         criterion,
+        weights,
+        needed,
     })
 }
 
@@ -273,10 +294,17 @@ pub(in super::super) async fn chat(
         return Some(Err((400, "invalid X-Agd-Concepts mode")));
     }
     let preview = mode == "preview";
+    let batch_size = match req.headers.get("x-agd-concept-batch") {
+        None => NAMES.len(),
+        Some(s) => match s.parse::<usize>() {
+            Ok(n) if (1..=NAMES.len()).contains(&n) => n,
+            _ => return Some(Err((400, "invalid X-Agd-Concept-Batch size"))),
+        },
+    };
     let Some(plan) = extract(req, &state.upstream_openai.default_model, preview) else {
         return (mode != "auto").then_some(Err((400, "unsupported independent-record question")));
     };
-    Some(execute(state, tenant, req, plan, preview).await)
+    Some(execute(state, tenant, req, plan, preview, batch_size).await)
 }
 
 async fn execute(
@@ -285,21 +313,30 @@ async fn execute(
     req: &HttpRequest,
     plan: Plan,
     preview: bool,
+    batch_size: usize,
 ) -> Result<Reply, Failure> {
     let Plan {
         request,
         positions,
         criterion,
+        weights,
+        needed,
     } = plan;
-    let expression = request.goals["answer"].clone();
+    let expression = request.goals.get("answer").cloned();
     let mut receipt = evaluate(
         state,
         tenant,
         &req.headers,
         request,
-        Origin::IndependentRecords { preview },
+        Origin::IndependentRecords {
+            preview,
+            weights: &weights,
+            needed,
+            batch_size,
+        },
     )
     .await?;
+    let receipt_calls = receipt["calls"].as_u64().unwrap_or(0);
     let sent = receipt["sent"].as_array().unwrap().len();
     let reused = receipt["reused"].as_array().unwrap().len();
     let model = &state.upstream_openai.default_model;
@@ -307,6 +344,7 @@ async fn execute(
         receipt["positions"] = json!(positions);
         receipt["criterion"] = json!(criterion);
         receipt["expression"] = json!(expression);
+        receipt["threshold"] = json!({"needed":needed, "weights":weights});
         receipt
     } else {
         let content = match receipt["goals"]["answer"]["value"].as_bool() {
@@ -339,6 +377,7 @@ async fn execute(
         ("X-Agd-Route", "aessence-concepts".into()),
         ("X-Agd-Concepts-Sent", sent.to_string()),
         ("X-Agd-Concepts-Reused", reused.to_string()),
+        ("X-Agd-Concepts-Calls", receipt_calls.to_string()),
         ("X-Agd-Zero-Token-Hit", (sent == 0 && !preview).to_string()),
     ];
     Ok((

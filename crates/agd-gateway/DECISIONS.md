@@ -3,7 +3,7 @@
 `POST /v1/decisions` evaluates one or more Boolean goals on named inputs.
 Supply a Boolean when the application knows a fact. Supply a record and
 a criterion when a classifier might need to read it. For ordinary chat see [extracting questions from chat](#extracting-questions-from-chat).
-The sibling Aessence checkout needs commit `4ed7036` or later.
+The sibling Aessence checkout needs commit `62da607` or later.
 
 ## Preview a decision
 
@@ -113,7 +113,8 @@ the tenant's scopes.
 
 ## Bounds and replay
 
-Use up to six inputs and one to sixteen goals. Input names start with
+The explicit decisions endpoint accepts up to six inputs and one to
+sixteen goals. Input names start with
 an ASCII letter and contain up to 64 ASCII letters, digits or underscores.
 Use declared names, `Bool(true)`, `Bool(false)`, parentheses and `? :`
 in expressions of at most 512 bytes. Scope, subject, model, goal name,
@@ -176,7 +177,7 @@ envelopes and leaves the original live score unchanged.
 
 Use `POST /v1/chat/completions` with the usual authentication. Add
 `X-Agd-Concepts: preview` to see the inferred question and the Aessence
-expression without contacting the provider. Replace `fixture` with your
+plan without contacting the provider. Replace `fixture` with your
 gateway's default chat model.
 
 ```json
@@ -208,7 +209,7 @@ observation. Changing *any* to *all* changes the expression to
 Both execution modes authorize **any listed record** needed at execution
 time. A preview reserves no observations. For individual disclosure
 limits use `/v1/decisions` with an explicit allowlist. Once extraction
-succeeds, a provider error ends the request without a second chat call.
+succeeds, a provider error ends the request without a fallback chat call.
 
 Execution returns a chat completion containing `Yes`, `No` or `Unknown`.
 The last means both outcomes remain possible. Usage reflects provider
@@ -228,7 +229,7 @@ Changing the record, noun or predicate requires fresh evidence.
 
 Send one plain user message, optionally with `temperature: 0`,
 `stream: false` and `n: 1`. The first line holds one question. Put one
-to six records on subsequent lines with `- ` or `* ` bullets. A single
+to 32 records on subsequent lines with `- ` or `* ` bullets. A single
 record may omit its bullet. The following are examples.
 
 ```text
@@ -264,6 +265,40 @@ that a sentence is self-contained or that a model will classify it
 correctly. Relational questions, explanations and conversational memory
 belong on the ordinary path.
 
+### Choosing how many records to send at once
+
+The default sends all indispensable questions in **one provider call**
+if the answer is open. To allow multiple rounds, set
+`X-Agd-Concept-Batch` to an integer from 1 through 32 alongside
+`X-Agd-Concepts`. For example, `4` sends up to four distinct records
+at a time. When the remaining questions exceed the batch size, the
+gateway prioritizes larger multiplicities and breaks ties by first
+appearance. It checks the remaining questions again after every round.
+This ordering is a heuristic. A small batch can increase latency and cost.
+
+Previews show `threshold.needed`, the vote counts in `threshold.weights`
+in slot order, the simultaneous witnesses in `required` and the proposed
+`first_batch`. Above six rows, `expression` is null. Aessence computes
+reachable vote totals directly. For a settled large list it returns
+one minimum-cardinality ground with `ground_mode` set to `one_minimum`.
+This avoids enumerating every possible assignment and every tied proof.
+For example, if eight identical tickets and seven distinct others need
+eight positive votes, only the repeated ticket can change the answer.
+
+Each further round checks tenant status, spend and rate limits. The
+`X-Agd-Concepts-Calls` response header counts classifier calls. Usage
+sums reported tokens from all rounds. A failed later round leaves prior
+work metered. The gateway commits new observations together only when
+all rounds succeeded with no abstentions.
+
+An abstaining record stays unknown and is never retried in that request.
+Aessence checks the two extremes in which every abstention is false or
+every abstention is true. A remaining input can change the report only
+if it can flip one of those two outcomes. Neither hypothetical extreme
+enters evidence. For example, with vote weights 2, 2, 1 and a threshold
+of 3, if both double votes abstain, the last record can be skipped.
+Either reply leaves the result unknown.
+
 ### Measuring extraction overhead
 
 Run the offline HTTP comparison with a scripted provider.
@@ -281,3 +316,18 @@ These figures count upstream JSON bodies. The first call pays for the
 classification instructions. Reuse offsets that overhead in this trace.
 A single request can cost more. The scripted replies test routing and
 recombination. Live model accuracy and billed savings need separate tests.
+
+The 32-ticket replay compares the same cold question under two batch
+sizes. It asks whether any ticket is urgent.
+
+| First urgent ticket | One call, bytes | Groups of four, calls | Records sent in groups | Bytes in groups |
+|---|---:|---:|---:|---:|
+| First | 3,557 | 1 | 4 | 735 |
+| Last | 3,556 | 8 | 32 | 6,300 |
+| None | 3,614 | 8 | 32 | 6,358 |
+
+Run the comparison with the local scripted classifier.
+
+```sh
+nice -n 19 ionice -c 3 cargo test -j1 --locked --offline -p agd-gateway --lib decision_wide -- --nocapture
+```

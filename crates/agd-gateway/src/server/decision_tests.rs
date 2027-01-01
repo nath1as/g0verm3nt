@@ -23,7 +23,7 @@ mod decision_http {
                 let mut answers: Vec<Option<bool>> = questions
                     .iter()
                     .map(|q| match q[1].as_str() {
-                        "unknown" => None,
+                        "unknown" | "uncertain" => None,
                         "wrong model" => {
                             model = "other";
                             Some(true)
@@ -612,7 +612,6 @@ mod decision_http {
             "Are all these reviews identical?\n- a\n- b",
             "Are any of these tickets urgent?\n- a\nAlso tell me why",
             "Are any of these tickets urgent? Explain?\n- a",
-            "Are any of these tickets urgent?\n- a\n- b\n- c\n- d\n- e\n- f\n- g",
             "Is this review positive?\n- a\n- b",
             "Do any of these emails mention each other?\n- a\n- b",
         ] {
@@ -767,5 +766,197 @@ mod decision_http {
         assert_eq!(log.lock().unwrap().len(), 1);
         handle.shutdown().await;
         provider.abort();
+    }
+    fn tickets(n: usize, hit: Option<usize>) -> Value {
+        let mut question = String::from("Are any of these tickets urgent?");
+        for i in 0..n {
+            if hit == Some(i) {
+                question.push_str("\n- requested");
+            } else {
+                question.push_str(&format!(
+                    "\n- Ticket {i}. Please send another copy of the receipt when convenient."
+                ));
+            }
+        }
+        chat_request(&question)
+    }
+
+    #[tokio::test]
+    async fn decision_wide_batches_measure_early_and_late_answers() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, log, task) = fixture(&tmp).await;
+        let addr = handle.local_addr;
+        let ordinary = [AUTH[0], ("X-Agd-Concepts", "only")];
+        let adaptive = [ordinary[0], ordinary[1], ("X-Agd-Concept-Batch", "4")];
+        let preview = [ordinary[0], ("X-Agd-Concepts", "preview"), adaptive[2]];
+        let p = chat_post(addr, &tickets(32, None), &preview, 200).await;
+        assert!(p["expression"].is_null());
+        assert_eq!(p["required"].as_object().unwrap().len(), 32);
+        assert_eq!(p["required"]["z6"]["worlds"], json!([0, 2147483648u64]));
+        assert_eq!(p["first_batch"], json!(["a", "b", "c", "d"]));
+        chat_post(addr, &tickets(33, None), &adaptive, 400).await;
+        for size in ["33", "0", "invalid"] {
+            chat_post(
+                addr,
+                &tickets(32, None),
+                &[ordinary[0], ordinary[1], ("X-Agd-Concept-Batch", size)],
+                400,
+            )
+            .await;
+        }
+        chat_post(addr, &tickets(32, None), &[ordinary[0], adaptive[2]], 400).await;
+        assert!(log.lock().unwrap().is_empty());
+        for hit in [Some(0), Some(31), None] {
+            let input = tickets(32, hit);
+            let mut traffic = Vec::new();
+            for headers in [&ordinary[..], &adaptive[..]] {
+                let response = chat_post(addr, &input, headers, 200).await;
+                let expected = if hit.is_some() { "Yes" } else { "No" };
+                assert_eq!(response["choices"][0]["message"]["content"], expected);
+                let bodies = std::mem::take(&mut *log.lock().unwrap());
+                assert_eq!(response["usage"]["prompt_tokens"], 42 * bodies.len());
+                assert_eq!(response["usage"]["completion_tokens"], 4 * bodies.len());
+                let mut records = Vec::new();
+                for b in &bodies {
+                    let body: Value = serde_json::from_slice(b).unwrap();
+                    let pairs: Vec<[String; 2]> =
+                        serde_json::from_str(body["messages"][1]["content"].as_str().unwrap())
+                            .unwrap();
+                    records.extend(pairs);
+                }
+                let stats = (
+                    bodies.len(),
+                    records.len(),
+                    bodies.iter().map(Vec::len).sum::<usize>(),
+                );
+                records.sort_unstable();
+                records.dedup();
+                assert_eq!(records.len(), stats.1);
+                traffic.push(stats);
+            }
+            eprintln!(
+                "ticket hit {hit:?} (calls, records, bytes) one round {:?}, groups of four {:?}",
+                traffic[0], traffic[1]
+            );
+            assert_eq!((traffic[0].0, traffic[0].1), (1, 32));
+            if hit == Some(0) {
+                assert_eq!((traffic[1].0, traffic[1].1), (1, 4));
+                assert!(traffic[1].2 < traffic[0].2);
+            } else {
+                assert_eq!((traffic[1].0, traffic[1].1), (8, 32));
+                assert!(traffic[1].2 > traffic[0].2);
+            }
+        }
+        handle.shutdown().await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn decision_wide_vote_gaps_reuse_and_abstention() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, log, task) = fixture(&tmp).await;
+        let addr = handle.local_addr;
+        let mut headers = AUTH.to_vec();
+        headers.push(("X-Agd-Concepts", "preview"));
+        headers.push(("X-Agd-Concept-Batch", "1"));
+        let gap = chat_request(&format!(
+            "Are at least 8 of these tickets urgent?{}{}",
+            "\n- requested".repeat(8),
+            "\n- a\n- b\n- c\n- d\n- e\n- f\n- g"
+        ));
+        let p = chat_post(addr, &gap, &headers, 200).await;
+        assert_eq!(p["threshold"]["weights"], json!([8, 1, 1, 1, 1, 1, 1, 1]));
+        assert_eq!(p["required"].as_object().unwrap().len(), 1);
+        assert_eq!(p["first_batch"], json!(["a"]));
+        headers[3].1 = "only";
+        let result = chat_post(addr, &gap, &headers, 200).await;
+        assert_eq!(result["choices"][0]["message"]["content"], "Yes");
+        headers[3].1 = "preview";
+        let settled = chat_post(addr, &tickets(32, Some(31)), &headers, 200).await;
+        assert_eq!(settled["goals"]["answer"]["grounds"], json!([["z6"]]));
+        assert_eq!(settled["required"], json!({}));
+        let unresolved = chat_request(
+            "Are at least 3 of these tickets urgent?\n- irrelevant\n- unknown\n- unknown\n- uncertain\n- uncertain",
+        );
+        let p = chat_post(addr, &unresolved, &headers, 200).await;
+        assert_eq!(p["first_batch"], json!(["b"]));
+        headers[3].1 = "only";
+        let result = chat_post(addr, &unresolved, &headers, 200).await;
+        assert_eq!(result["choices"][0]["message"]["content"], "Unknown");
+        assert_eq!(result["usage"]["total_tokens"], 92);
+        assert_eq!(log.lock().unwrap().len(), 3);
+        assert!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .all(|body| !std::str::from_utf8(body).unwrap().contains("irrelevant"))
+        );
+        handle.shutdown().await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn decision_second_round_respects_remaining_rate_capacity() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, log, task) = fixture(&tmp).await;
+        let limiter = &handle.state.rate_limiter;
+        for _ in 1..limiter.config().default_rpm {
+            limiter
+                .check_and_record_request("tenant-a", 1, now_unix_secs())
+                .unwrap();
+        }
+        let headers = [
+            AUTH[0],
+            ("X-Agd-Concepts", "only"),
+            ("X-Agd-Concept-Batch", "1"),
+        ];
+        chat_post(handle.local_addr, &tickets(8, None), &headers, 429).await;
+        assert_eq!(log.lock().unwrap().len(), 1);
+        assert_eq!(
+            handle.state.zdr_meter.summarize("tenant-a").prompt_tokens,
+            42
+        );
+        handle.shutdown().await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn decision_batch_failure_never_commits_a_prefix() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, log, task) = fixture(&tmp).await;
+        let addr = handle.local_addr;
+        let run = [
+            AUTH[0],
+            AUTH[1],
+            AUTH[2],
+            ("X-Agd-Concepts", "only"),
+            ("X-Agd-Concept-Batch", "1"),
+        ];
+        let preview = [AUTH[0], AUTH[1], AUTH[2], ("X-Agd-Concepts", "preview")];
+        let mut capped = run.to_vec();
+        capped.push(("X-Agd-Max-Usd", "0.000000001"));
+        chat_post(addr, &tickets(8, Some(7)), &capped, 402).await;
+        assert_eq!(log.lock().unwrap().len(), 1);
+        assert_eq!(
+            chat_post(addr, &tickets(8, None), &preview, 200).await["reused"],
+            json!([])
+        );
+        for (text, code) in [("malformed", 502), ("unknown", 200)] {
+            let prompt = chat_request(&format!(
+                "Are any of these tickets urgent?\n- ordinary\n- {text}"
+            ));
+            chat_post(addr, &prompt, &run, code).await;
+            assert_eq!(
+                chat_post(addr, &prompt, &preview, 200).await["reused"],
+                json!([])
+            );
+        }
+        assert_eq!(log.lock().unwrap().len(), 5);
+        assert_eq!(
+            handle.state.zdr_meter.summarize("tenant-a").prompt_tokens,
+            5 * 42
+        );
+        handle.shutdown().await;
+        task.abort();
     }
 }

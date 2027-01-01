@@ -1,7 +1,7 @@
 //! One simultaneous observation batch for a set of bounded Aessence goals.
 use super::*;
 use crate::openai_proxy::{UsageDialect, extract_usage_counts_for_dialect, post_upstream_json};
-use aessence::decision::BooleanPolicy;
+use aessence::decision::{BooleanPolicy, RequiredSlot, ThresholdDecision, ThresholdPolicy};
 use agd_aex::observations::History;
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -156,11 +156,18 @@ fn decode(v: &Value, model: &str, count: usize) -> Result<Vec<Option<bool>>, Fai
     Ok(answers)
 }
 
+#[derive(Default, Serialize)]
+struct Usage {
+    prompt_tokens: u64,
+    cached_prompt_tokens: u64,
+    completion_tokens: u64,
+}
+
 async fn ask(
     state: &GatewayState,
     tenant: &str,
     pairs: &[(&str, &str)],
-) -> Result<(Vec<Option<bool>>, Value), Failure> {
+) -> Result<(Vec<Option<bool>>, Usage), Failure> {
     let cfg = &state.upstream_openai;
     let offline = (503, "decision provider unavailable");
     let url = cfg.endpoint_url.as_deref().ok_or(offline)?;
@@ -205,7 +212,11 @@ async fn ask(
     let answers = decode(&v, &cfg.default_model, pairs.len())?;
     Ok((
         answers,
-        json!({"prompt_tokens":prompt,"cached_prompt_tokens":cached,"completion_tokens":completion}),
+        Usage {
+            prompt_tokens: prompt,
+            cached_prompt_tokens: cached,
+            completion_tokens: completion,
+        },
     ))
 }
 
@@ -218,9 +229,89 @@ async fn decide(state: &GatewayState, tenant: &str, req: &HttpRequest) -> Result
 }
 
 #[derive(Clone, Copy)]
-enum Origin {
+enum Origin<'a> {
     Explicit,
-    IndependentRecords { preview: bool },
+    IndependentRecords {
+        preview: bool,
+        weights: &'a [usize],
+        needed: usize,
+        batch_size: usize,
+    },
+}
+
+enum Policy {
+    Expressions(BooleanPolicy),
+    Count(ThresholdPolicy),
+}
+
+impl Policy {
+    fn residual(&self, facts: &[(usize, bool)]) -> Result<Vec<RequiredSlot>, Failure> {
+        match self {
+            Self::Expressions(p) => p.residual(facts).map_err(|_| INVALID),
+            Self::Count(p) => match p.decide(facts).map_err(|_| INVALID)? {
+                ThresholdDecision::Settled { .. } => Ok(Vec::new()),
+                ThresholdDecision::Open { required } => Ok(required),
+            },
+        }
+    }
+
+    fn answers(
+        &self,
+        r: &Request,
+        slots: &[&str],
+        facts: &[(usize, bool)],
+    ) -> Result<Value, Failure> {
+        let names = |ids: &[usize]| ids.iter().map(|&i| slots[i]).collect::<Vec<_>>();
+        match self {
+            Self::Expressions(p) => {
+                let mut goals = BTreeMap::new();
+                for (name, table) in r.goals.keys().zip(p.goals()) {
+                    let answer = match table.condition(facts).map_err(|_| INVALID)? {
+                        Some(c) => {
+                            let grounds: Vec<_> = c.grounds().iter().map(|g| names(g)).collect();
+                            json!({"value":c.value(),"grounds":grounds})
+                        }
+                        None => Value::Null,
+                    };
+                    goals.insert(name, answer);
+                }
+                Ok(json!(goals))
+            }
+            Self::Count(p) => Ok(match p.decide(facts).map_err(|_| INVALID)? {
+                ThresholdDecision::Settled { value, ground } => {
+                    json!({"answer":{"value":value,"grounds":[names(&ground)],"ground_mode":"one_minimum"}})
+                }
+                ThresholdDecision::Open { .. } => json!({"answer":null}),
+            }),
+        }
+    }
+}
+
+// Each additional paid round must pass the same tenant limits as a fresh call.
+fn authorize_next_round(
+    state: &GatewayState,
+    tenant: &str,
+    headers: &BTreeMap<String, String>,
+    pairs: &[(&str, &str)],
+) -> Result<(), Failure> {
+    if state.registry.is_deleted(tenant) {
+        return Err((403, "tenant_deleted"));
+    }
+    if let Some(cap) = headers
+        .get("x-agd-max-usd")
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        && matches!(
+            crate::api_limits_v5::evaluate_budget_action(&state.zdr_meter.summarize(tenant), cap),
+            crate::api_limits_v5::BudgetAction::Exceeded { .. }
+        )
+    {
+        return Err((402, "spend cap exceeded"));
+    }
+    let bytes = serde_json::to_vec(pairs).map_err(|_| INVALID)?.len() + PROMPT.len();
+    state
+        .rate_limiter
+        .check_and_record_request(tenant, (bytes / 4) as u64, now_unix_secs())
+        .map_err(|_| (429, "decision round rate limited"))
 }
 
 async fn evaluate(
@@ -228,9 +319,13 @@ async fn evaluate(
     tenant: &str,
     headers: &BTreeMap<String, String>,
     r: Request,
-    origin: Origin,
+    origin: Origin<'_>,
 ) -> Result<Value, Failure> {
     let cfg = &state.upstream_openai;
+    let limit = match origin {
+        Origin::Explicit => 6,
+        Origin::IndependentRecords { .. } => ThresholdPolicy::MAX_VOTES,
+    };
     let valid = |s: &str| !s.trim().is_empty() && s.len() <= 256;
     let valid_input = |input: &Input| match input {
         Input::Known(_) => true,
@@ -247,7 +342,7 @@ async fn evaluate(
         || r.model != cfg.default_model
         || !r.goals.keys().all(|s| valid(s))
         || !r.inputs.values().all(valid_input)
-        || r.allow_provider.len() > 6
+        || r.allow_provider.len() > limit
         || !r
             .allow_provider
             .iter()
@@ -256,8 +351,17 @@ async fn evaluate(
         return Err(INVALID);
     }
     let slots: Vec<_> = r.inputs.keys().map(String::as_str).collect();
-    let expressions: Vec<_> = r.goals.values().map(String::as_str).collect();
-    let policy = BooleanPolicy::compile(&slots, &expressions).map_err(|_| INVALID)?;
+    let policy = match origin {
+        Origin::IndependentRecords {
+            weights, needed, ..
+        } if r.goals.is_empty() => {
+            Policy::Count(ThresholdPolicy::new(weights, needed).map_err(|_| INVALID)?)
+        }
+        _ => {
+            let expressions: Vec<_> = r.goals.values().map(String::as_str).collect();
+            Policy::Expressions(BooleanPolicy::compile(&slots, &expressions).map_err(|_| INVALID)?)
+        }
+    };
     let mut scope = [0; 32];
     let mut guard = if header_bool(headers, "x-agd-zk-cache") {
         let secret = headers
@@ -316,72 +420,112 @@ async fn evaluate(
             }
         }
     }
-    let batch = policy.residual(&facts).map_err(|_| INVALID)?;
-    // An expired session can broaden the plan between preview and execution.
-    // Never send a larger batch than the caller approved.
+    let mut batch = policy.residual(&facts)?;
     let approved = batch
         .iter()
         .all(|w| r.allow_provider.iter().any(|s| s == slots[w.slot]));
     let mut witnesses = BTreeMap::new();
-    let mut pairs = Vec::new();
-    let mut sent = Vec::new();
     for w in &batch {
-        let name = slots[w.slot];
-        let Input::Ask(p) = &r.inputs[name] else {
-            return Err(INVALID);
+        let goal = match &policy {
+            Policy::Count(_) => "answer",
+            Policy::Expressions(_) => r.goals.keys().nth(w.goal).ok_or(INVALID)?.as_str(),
         };
-        witnesses.insert(
-            name,
-            json!({"goal":r.goals.keys().nth(w.goal),"worlds":w.worlds}),
-        );
-        if approved {
+        witnesses.insert(slots[w.slot], json!({"goal":goal,"worlds":w.worlds}));
+    }
+    let (size, preview) = match origin {
+        Origin::Explicit => (6, false),
+        Origin::IndependentRecords {
+            batch_size,
+            preview,
+            ..
+        } => (batch_size, preview),
+    };
+    let mut sent = Vec::new();
+    let mut abstained = Vec::new();
+    let mut accepted = Vec::new();
+    let mut usage = Usage::default();
+    let mut calls = 0usize;
+    let mut first = Vec::new();
+    // The full initial batch is the one-round proof. After any reply,
+    // a slot that had no flip witness cannot gain one under stronger facts.
+    while !batch.is_empty() {
+        if let Origin::IndependentRecords { weights, .. } = origin
+            && batch.len() > size
+        {
+            batch.sort_by_key(|w| std::cmp::Reverse(weights[w.slot]));
+        }
+        let take = size.min(batch.len());
+        let round = &batch[..take];
+        if calls == 0 {
+            first = round.iter().map(|w| slots[w.slot]).collect();
+        }
+        if !approved || preview {
+            break;
+        }
+        let mut pairs = Vec::with_capacity(take);
+        for w in round {
+            let name = slots[w.slot];
+            let Input::Ask(p) = &r.inputs[name] else {
+                return Err(INVALID);
+            };
             sent.push(name);
             pairs.push((p.criterion.as_str(), p.text.as_str()));
         }
-    }
-    let mut usage = Value::Null;
-    let mut abstained = Vec::new();
-    if !pairs.is_empty() {
+        if calls > 0 {
+            authorize_next_round(state, tenant, headers, &pairs)?;
+        }
         let (values, meter) = ask(state, tenant, &pairs).await?;
-        usage = meter;
-        let mut accepted = Vec::new();
-        for (w, value) in batch.iter().zip(values) {
+        calls += 1;
+        usage.prompt_tokens = usage.prompt_tokens.saturating_add(meter.prompt_tokens);
+        usage.cached_prompt_tokens = usage
+            .cached_prompt_tokens
+            .saturating_add(meter.cached_prompt_tokens);
+        usage.completion_tokens = usage
+            .completion_tokens
+            .saturating_add(meter.completion_tokens);
+        for (w, value) in round.iter().zip(values) {
             if let Some(b) = value {
                 facts.push((w.slot, b));
                 accepted.push(keys[w.slot][b as usize]);
             } else {
-                abstained.push(slots[w.slot]);
+                abstained.push(w.slot);
             }
         }
-        if abstained.is_empty()
-            && let Some(s) = session
-        {
-            s.history.accept(&accepted).map_err(|_| STORE)?;
-            s.rows += accepted.len();
+        if take == batch.len() {
+            break;
         }
-    } else if batch.is_empty() && !matches!(origin, Origin::IndependentRecords { preview: true }) {
+        // Only independent-record questions authorize more than one round.
+        // Stop once no unseen reading could change even the three-way report.
+        let Origin::IndependentRecords {
+            weights, needed, ..
+        } = origin
+        else {
+            return Err(INVALID);
+        };
+        batch = ThresholdPolicy::new(weights, needed)
+            .and_then(|p| p.after_abstentions(&facts, &abstained))
+            .map_err(|_| INVALID)?;
+    }
+    let goals = policy.answers(&r, &slots, &facts)?;
+    if calls > 0
+        && abstained.is_empty()
+        && let Some(s) = session
+    {
+        // Publish once, only after every round in this request succeeded.
+        s.history.accept(&accepted).map_err(|_| STORE)?;
+        s.rows += accepted.len();
+    } else if calls == 0 && witnesses.is_empty() && !preview {
         state.zdr_meter.record(tenant, true, false, 0, 0, 0, 0);
     }
-    let mut goals = BTreeMap::new();
-    for (name, table) in r.goals.keys().zip(policy.goals()) {
-        let answer = match table.condition(&facts).map_err(|_| INVALID)? {
-            Some(c) => {
-                let grounds: Vec<Vec<_>> = c
-                    .grounds()
-                    .iter()
-                    .map(|g| g.iter().map(|&i| slots[i]).collect())
-                    .collect();
-                json!({"value":c.value(),"grounds":grounds})
-            }
-            None => Value::Null,
-        };
-        goals.insert(name, answer);
-    }
     let evidence: BTreeMap<_, _> = facts.iter().map(|&(i, b)| (slots[i], b)).collect();
-    Ok(
-        json!({"slots":slots,"required":witnesses,"sent":sent,"reused":reused,
-        "abstained":abstained,"evidence":evidence,"goals":goals,"usage":usage}),
-    )
+    let abstained: Vec<_> = abstained.iter().map(|&i| slots[i]).collect();
+    let mut receipt = json!({"slots":slots,"required":witnesses,"sent":sent,"reused":reused,
+        "abstained":abstained,"evidence":evidence,"goals":goals,"usage":(calls>0).then_some(usage)});
+    if matches!(origin, Origin::IndependentRecords { .. }) {
+        receipt["calls"] = json!(calls);
+        receipt["first_batch"] = json!(first);
+    }
+    Ok(receipt)
 }
 
 pub(super) async fn serve(
