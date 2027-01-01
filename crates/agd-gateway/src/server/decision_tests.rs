@@ -48,6 +48,10 @@ mod decision_http {
                 socket.write_all(response.as_bytes()).await.unwrap();
             }
         });
+        (gateway(tmp, addr, "fixture").await, log, task)
+    }
+
+    async fn gateway(tmp: &TempDir, addr: SocketAddr, model: &str) -> GatewayHandle {
         let mut verifier = TokenVerifier::new();
         verifier.add_api_key("key-a", "tenant-a");
         verifier.add_api_key("key-b", "tenant-b");
@@ -57,13 +61,13 @@ mod decision_http {
             uds_dir: tmp.path().join("uds"),
             upstream_openai: crate::openai_proxy::UpstreamOpenAiConfig {
                 endpoint_url: Some(format!("http://{addr}/v1/chat/completions")),
-                default_model: "fixture".into(),
+                default_model: model.into(),
                 allow_loopback: true,
                 ..Default::default()
             },
             ..GatewayConfig::default()
         };
-        (spawn_gateway(config, verifier).await.unwrap(), log, task)
+        spawn_gateway(config, verifier).await.unwrap()
     }
 
     const AUTH: [(&str, &str); 3] = [
@@ -348,5 +352,136 @@ mod decision_http {
         );
         handle.shutdown().await;
         task.abort();
+    }
+
+    /// Replay the optional sibling research archive through the real HTTP boundary.
+    #[tokio::test]
+    #[ignore = "requires AESSENCE_ARCHIVE pointing to the study 265 checkout"]
+    async fn decision_flash_archive() {
+        let root = PathBuf::from(std::env::var("AESSENCE_ARCHIVE").unwrap());
+        let read = |file: &str| {
+            std::fs::read_to_string(root.join(file))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let cases = read("scripts/residual/cases.jsonl");
+        let archive = read("plans/265-results/flash.jsonl");
+        let model = archive[0]["model"].as_str().unwrap();
+        let mut rows: Vec<_> = archive.iter().filter(|r| r["arm"] == "scoped").collect();
+        assert_eq!((cases.len(), rows.len()), (12, 72));
+        // Parallel capture interleaves cases. Preserve the sequence within each file.
+        rows.sort_by_key(|row| cases.iter().position(|c| c[0] == row["case"]).unwrap());
+        let calls: Vec<Value> = rows
+            .iter()
+            .filter(|r| !r["call"].is_null())
+            .map(|r| (*r).clone())
+            .collect();
+        assert_eq!(calls.len(), 38);
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tmp = TempDir::new().unwrap();
+        let handle = gateway(&tmp, upstream.local_addr().unwrap(), model).await;
+        let provider = tokio::spawn(async move {
+            for row in calls {
+                let (mut socket, _) = upstream.accept().await.unwrap();
+                let req = read_http_request(&mut socket).await.unwrap().unwrap();
+                let mut payload: Value = serde_json::from_slice(&req.body).unwrap();
+                // Only the gateway's privacy preferences differ from direct classification.
+                assert_eq!(
+                    payload.as_object_mut().unwrap().remove("provider"),
+                    Some(json!({"data_collection":"deny","zdr":true}))
+                );
+                let bytes = serde_json::to_vec(&payload).unwrap();
+                let call = &row["call"];
+                assert_eq!(call["request_bytes"], bytes.len());
+                assert_eq!(
+                    call["request_digest"],
+                    json!(aessence::digest::blake3_hash(&[&bytes]))
+                );
+                // The original strict decoder rejected null entries. Rebuild the
+                // assistant envelope around saved content and preserve truncations.
+                if call["valid_envelope"] != true {
+                    assert!(
+                        call["finish"] == "length"
+                            || row["text"].as_str().unwrap().contains("null")
+                    );
+                }
+                let response=json!({"model":call["served_model"],
+                    "choices":[{"finish_reason":call["finish"],"message":{"role":"assistant","content":row["text"]}}],
+                    "usage":{"prompt_tokens":call["usage"]["input"],"completion_tokens":call["usage"]["output"]}}).to_string();
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    response.len()
+                );
+                socket.write_all(headers.as_bytes()).await.unwrap();
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let (mut correct, mut open, mut rejected) = (0, 0, 0);
+        for (i, row) in rows.iter().enumerate() {
+            let case = &cases[i / 6];
+            assert_eq!(case[0], row["case"]);
+            let step = i % 6;
+            let mut inputs = json!({});
+            for (j, name) in ["a", "b", "c"].iter().enumerate() {
+                let k = 1 + 4 * j;
+                let rev = if step >= 4 {
+                    2
+                } else {
+                    usize::from((j == 1 && step >= 1) || (j == 0 && step >= 3))
+                };
+                let flip = if step >= 4 { j == 2 } else { rev == 1 };
+                let text = case[k + 1 + usize::from(flip)].as_str().unwrap();
+                let prefix = if step >= 4 { "Latest update: " } else { "" };
+                inputs[name] = json!({"source":name,"revision":rev.to_string(),"criterion":case[k],"text":format!("{prefix}{text}")});
+            }
+            let goals = if step < 2 {
+                json!({"g0":"c ? Bool(false) : (a ? Bool(true) : b)"})
+            } else {
+                json!({"g0":"c ? Bool(false) : a","g1":"c ? Bool(false) : (a ? Bool(false) : b)"})
+            };
+            let request = json!({"model":model,"scope":"study-265","subject":case[0],"inputs":inputs,"goals":goals,"allow_provider":["a","b","c"]});
+            let truncated = row["call"]["finish"] == "length";
+            let receipt = post(
+                handle.local_addr,
+                &request,
+                &AUTH,
+                if truncated { 502 } else { 200 },
+            )
+            .await;
+            if truncated {
+                rejected += 1;
+                continue;
+            }
+            assert_eq!(receipt["sent"].as_array().unwrap().len(), row["fields"]);
+            let answers: Vec<_> = receipt["goals"]
+                .as_object()
+                .unwrap()
+                .values()
+                .map(|g| g["value"].clone())
+                .collect();
+            assert_eq!(answers.len(), row["expected"].as_array().unwrap().len());
+            for (j, answer) in answers.iter().enumerate() {
+                if !answer.is_null() {
+                    assert_eq!(answer, &row["expected"][j]);
+                }
+            }
+            if answers.iter().any(Value::is_null) {
+                open += 1;
+                continue;
+            }
+            assert_eq!(json!(answers), row["expected"]);
+            correct += 1;
+        }
+        tokio::time::timeout(Duration::from_secs(2), provider)
+            .await
+            .unwrap()
+            .unwrap();
+        let meter = handle.state.zdr_meter.summarize("tenant-a");
+        assert_eq!((meter.prompt_tokens, meter.completion_tokens), (4995, 5651));
+        eprintln!("{correct} correct, {open} open, {rejected} rejected");
+        assert_eq!((correct, open, rejected), (69, 2, 1));
+        handle.shutdown().await;
     }
 }

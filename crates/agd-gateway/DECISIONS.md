@@ -135,11 +135,39 @@ classifier.
 
 | Strategy | Provider calls | Records sent | JSON body bytes |
 |---|---:|---:|---:|
-| All records | 5 | 15 | 2,598 |
-| Aessence policy only | 4 | 7 | 1,896 |
-| All records with aeXistence reuse | 3 | 5 | 1,415 |
-| Aessence policy with aeXistence reuse | 2 | 4 | 971 |
+| All records | 5 | 15 | 2,513 |
+| Aessence policy only | 4 | 7 | 1,828 |
+| All records with aeXistence reuse | 3 | 5 | 1,364 |
+| Aessence policy with aeXistence reuse | 2 | 4 | 937 |
 
 These are measured upstream HTTP request bodies on one synthetic trace.
 No live token prices, real model accuracy or conversational savings follow
 from the replay.
+
+## Replaying the Flash archive
+
+For `hf:deepseek-ai/DeepSeek-V4.1-Flash-1214` the gateway accepts the
+provider echo without the initial `hf:`. The full configured name remains
+part of the history key. This exact model uses low reasoning effort and
+up to 512 output tokens to accommodate reasoning. Other models use up
+to 128. The configured output cap applies to both.
+
+The optional study 265 replay needs the sibling checkout containing
+`scripts/residual/cases.jsonl` and `plans/265-results/flash.jsonl`.
+
+```sh
+AESSENCE_ARCHIVE="$(realpath ../aessence)" nice -n 19 ionice -c 3 cargo test -j1 --locked --offline -p agd-gateway --lib decision_flash_archive -- --ignored --nocapture
+```
+
+All 72 requests run through the HTTP gateway. For each of 38 calls
+the test checks the privacy preferences separately, removes them,
+then checks the length and digest of the remaining request against
+the saved Flash request. The meter reproduces 4,995 input and 5,651
+output tokens. The other 34 requests required no provider call.
+
+The original study accepted 66 decisions under strict whole-batch
+classification. Replaying saved message contents inside reconstructed
+assistant envelopes settles 69 correctly, leaves two open and rejects
+one truncated response. The extra three follow from known parts of
+abstaining replies. This offline result assumes otherwise acceptable
+envelopes and leaves the original live score unchanged.
