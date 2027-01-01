@@ -1,4 +1,4 @@
-//! One simultaneous observation batch for a set of bounded Aessence goals.
+//! Bounded Aessence goals, scoped observations and adaptive record batches.
 use super::*;
 use crate::openai_proxy::{UsageDialect, extract_usage_counts_for_dialect, post_upstream_json};
 use aessence::decision::{BooleanPolicy, RequiredSlot, ThresholdDecision, ThresholdPolicy};
@@ -18,10 +18,49 @@ const STORE: Failure = (503, "observation history unavailable");
 
 struct Session {
     opened: Instant,
-    rows: usize,
+    rows: Vec<Digest>,
     history: History,
     hints: ordering::Hints,
 }
+
+impl Session {
+    const CAPACITY: usize = 256;
+
+    fn publish(
+        &mut self,
+        scope: Digest,
+        reused: &[Digest],
+        accepted: &[Digest],
+    ) -> Result<(), Failure> {
+        if self.rows.len() + accepted.len() <= Self::CAPACITY {
+            self.history.accept(accepted).map_err(|_| STORE)?;
+            self.rows.extend_from_slice(accepted);
+            return Ok(());
+        }
+        // Make one maximum batch of room at a time. Preserve evidence
+        // used by this request, including old rows needed for a replay.
+        // Rebuild off to the side so a failed rotation leaves history intact.
+        let mut remove = ThresholdPolicy::MAX_VOTES;
+        let mut rows = Vec::with_capacity(Self::CAPACITY);
+        for &key in &self.rows {
+            if remove > 0 && !reused.contains(&key) {
+                remove -= 1;
+            } else {
+                rows.push(key);
+            }
+        }
+        rows.extend_from_slice(accepted);
+        let mut history = History::new(scope).map_err(|_| STORE)?;
+        history.accept(&rows).map_err(|_| STORE)?;
+        self.rows = rows;
+        self.history = history;
+        // Hints aggregate many records and cannot subtract individual
+        // evictions. Keep the original expiry for all surviving rows.
+        self.hints = ordering::Hints::default();
+        Ok(())
+    }
+}
+
 type Entry = Arc<tokio::sync::Mutex<Option<Session>>>;
 
 #[derive(Default)]
@@ -32,15 +71,20 @@ impl Cache {
         &self,
         tenant: &str,
         scope: Digest,
-        reserve: usize,
+        writable: bool,
     ) -> Result<tokio::sync::OwnedMutexGuard<Option<Session>>, Failure> {
-        let mut locked = self.entry(tenant, scope)?.lock_owned().await;
-        if locked.as_ref().is_none_or(|s| {
-            s.opened.elapsed() >= Duration::from_secs(300) || s.rows + reserve > 256
-        }) {
+        let mut locked = self.entry(tenant, scope, writable)?.lock_owned().await;
+        if locked
+            .as_ref()
+            .is_none_or(|s| s.opened.elapsed() >= Duration::from_secs(300))
+        {
+            if !writable {
+                *locked = None;
+                return Ok(locked);
+            }
             *locked = Some(Session {
                 opened: Instant::now(),
-                rows: 0,
+                rows: Vec::new(),
                 history: History::new(scope).map_err(|_| STORE)?,
                 hints: ordering::Hints::default(),
             });
@@ -49,11 +93,16 @@ impl Cache {
     }
 
     // Only the individual session is serialized over a provider call.
-    fn entry(&self, tenant: &str, scope: Digest) -> Result<Entry, Failure> {
+    fn entry(&self, tenant: &str, scope: Digest, writable: bool) -> Result<Entry, Failure> {
         let owner = *blake3::hash(tenant.as_bytes()).as_bytes();
         let mut map = self.0.lock().map_err(|_| STORE)?;
         if let Some(entry) = map.get(&(owner, scope)) {
             return Ok(entry.clone());
+        }
+        // A preview miss must not displace another session or count
+        // against the tenant's limit. Return a detached empty entry.
+        if !writable {
+            return Ok(Entry::default());
         }
         let full = map.keys().filter(|(t, _)| *t == owner).count() >= 8;
         if full || map.len() >= 64 {
@@ -395,7 +444,12 @@ async fn evaluate(
             .map_err(|_| INVALID)?,
         )
         .as_bytes();
-        Some(state.decisions.acquire(tenant, scope, slots.len()).await?)
+        Some(
+            state
+                .decisions
+                .acquire(tenant, scope, !r.allow_provider.is_empty())
+                .await?,
+        )
     } else {
         None
     };
@@ -406,6 +460,7 @@ async fn evaluate(
     let mut keys = vec![[[0; 32]; 2]; slots.len()];
     let mut facts = Vec::new();
     let mut reused = Vec::new();
+    let mut reused_keys = Vec::new();
     for (i, (name, input)) in r.inputs.iter().enumerate() {
         match input {
             Input::Known(value) => facts.push((i, *value)),
@@ -424,6 +479,7 @@ async fn evaluate(
                     if let Some(value) = s.history.lookup(&keys[i]).map_err(|_| STORE)? {
                         facts.push((i, value));
                         reused.push(name);
+                        reused_keys.push(keys[i][value as usize]);
                     }
                 }
             }
@@ -549,8 +605,7 @@ async fn evaluate(
         && let Some(s) = session
     {
         // Publish once, only after every round in this request succeeded.
-        s.history.accept(&accepted).map_err(|_| STORE)?;
-        s.rows += accepted.len();
+        s.publish(scope, &reused_keys, &accepted)?;
         if let Some(rank) = prior {
             s.hints.learn(rank, &facts[reused_count..]);
         }
@@ -602,24 +657,33 @@ pub(super) async fn serve(
 async fn expiry_capacity_and_held_sessions() {
     let cache = Cache::default();
     let scope = [0; 32];
-    let mut session = cache.acquire("tenant", scope, 1).await.unwrap();
+    let mut session = cache.acquire("tenant", scope, true).await.unwrap();
     let s = session.as_mut().unwrap();
-    s.rows = 1;
+    s.publish(scope, &[], &[[1; 32]]).unwrap();
     s.opened -= Duration::from_secs(300);
     drop(session);
-    let mut session = cache.acquire("tenant", scope, 1).await.unwrap();
-    assert_eq!(session.as_ref().unwrap().rows, 0);
-    session.as_mut().unwrap().rows = 256;
-    drop(session);
-    let session = cache.acquire("tenant", scope, 1).await.unwrap();
-    assert_eq!(session.as_ref().unwrap().rows, 0);
+    let session = cache.acquire("tenant", scope, true).await.unwrap();
+    assert!(session.as_ref().unwrap().rows.is_empty());
     let busy: Vec<_> = (1..8)
-        .map(|i| cache.entry("tenant", [i; 32]).unwrap())
+        .map(|i| cache.entry("tenant", [i; 32], true).unwrap())
         .collect();
-    assert!(cache.entry("tenant", [8; 32]).is_err());
+    assert!(
+        cache
+            .acquire("tenant", [8; 32], false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(cache.entry("tenant", [8; 32], true).is_err());
     drop(busy);
-    assert!(cache.entry("tenant", [8; 32]).is_ok());
-    assert!(cache.entry("tenant", scope).unwrap().try_lock().is_err());
+    assert!(cache.entry("tenant", [8; 32], true).is_ok());
+    assert!(
+        cache
+            .entry("tenant", scope, false)
+            .unwrap()
+            .try_lock()
+            .is_err()
+    );
 }
 
 #[test]

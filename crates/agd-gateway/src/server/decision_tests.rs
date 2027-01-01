@@ -1110,6 +1110,59 @@ mod decision_http {
     }
 
     #[tokio::test]
+    async fn decision_full_history_keeps_hits_until_a_successful_write() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, log, task) = fixture(&tmp).await;
+        let addr = handle.local_addr;
+        let run = [AUTH[0], AUTH[1], AUTH[2], ("X-Agd-Concepts", "only")];
+        let preview = [AUTH[0], AUTH[1], AUTH[2], ("X-Agd-Concepts", "preview")];
+        let rows: Vec<_> = (1..=256).map(|id| format!("Queue Blue {id}")).collect();
+        let texts: Vec<_> = rows.iter().map(String::as_str).collect();
+        for chunk in texts.chunks(32) {
+            let reply = chat_post(addr, &queue_question("any", chunk), &run, 200).await;
+            assert_eq!(reply["choices"][0]["message"]["content"], "No");
+        }
+        assert_eq!(std::mem::take(&mut *log.lock().unwrap()).len(), 8);
+        let first = queue_question("any", &texts[..32]);
+        let p = chat_post(addr, &first, &preview, 200).await;
+        assert_eq!(p["reused"].as_array().unwrap().len(), 32);
+        assert_eq!(p["first_batch"], json!([]));
+        chat_post(addr, &first, &run, 200).await;
+        assert!(log.lock().unwrap().is_empty());
+
+        for (text, status) in [("wrong model", 502), ("unknown", 200)] {
+            chat_post(addr, &queue_question("any", &[text]), &run, status).await;
+            chat_post(addr, &first, &run, 200).await;
+            assert_eq!(std::mem::take(&mut *log.lock().unwrap()).len(), 1);
+        }
+
+        // Protect the oldest 31 observations during rotation. The sole
+        // new record is sent once. A replay uses all 32 locally.
+        let mut edited = texts[..31].to_vec();
+        edited.push("Queue Blue 257");
+        let revised = queue_question("any", &edited);
+        for _ in 0..2 {
+            let reply = chat_post(addr, &revised, &run, 200).await;
+            assert_eq!(reply["choices"][0]["message"]["content"], "No");
+        }
+        let sent = std::mem::take(&mut *log.lock().unwrap());
+        assert_eq!(sent.len(), 1);
+        let payload: Value = serde_json::from_slice(&sent[0]).unwrap();
+        let pairs: Value =
+            serde_json::from_str(payload["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(pairs, json!([["Is this ticket urgent?", "Queue Blue 257"]]));
+        let mut hits = 0;
+        for chunk in texts.chunks(32) {
+            let p = chat_post(addr, &queue_question("any", chunk), &preview, 200).await;
+            hits += p["reused"].as_array().unwrap().len();
+        }
+        assert_eq!(hits, 224);
+        assert!(log.lock().unwrap().is_empty());
+        handle.shutdown().await;
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn decision_adaptive_prices_votes_and_checks_real_replies() {
         let tmp = TempDir::new().unwrap();
         let (handle, log, task) = fixture(&tmp).await;

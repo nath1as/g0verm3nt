@@ -105,11 +105,15 @@ A model can misclassify, follow injected instructions or respond
 differently in another batch. Aessence proves the consequences conditional
 on the observations. It cannot certify their truth.
 
-The in-memory history expires on access after five minutes and resets
-before a request could exceed 256 entries. At most eight scopes per tenant
-and 64 overall are held. Idle scopes can be evicted. Concurrent calls in
-one scope serialize around lookup and settlement. Tenant deletion purges
-the tenant's scopes.
+Each in-memory history expires on access after five minutes and holds up
+to 256 observations. Previews and cache hits can read a full history.
+Only a successful write that would overflow it removes the oldest 32
+observations outside the current request. The gateway retains reused
+observations and resets aggregate ordering hints on rotation. Rotation
+keeps the original expiry. At most eight scopes per tenant and 64 overall
+are held. New writable scopes can evict idle scopes. Preview misses leave
+other scopes alone. Concurrent calls in one scope serialize around lookup
+and settlement. Tenant deletion purges the tenant's scopes.
 
 ## Bounds and replay
 
