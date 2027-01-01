@@ -1,0 +1,15 @@
+[package]
+name = "xeno-watch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Report changes in bounded Xenosynthesis decisions"
+
+[dependencies]
+agd-client = { workspace = true, features = ["hosted"] }
+blake3.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

@@ -43,7 +43,9 @@ mod decision_http {
                 requests.lock().unwrap().push(req.body.to_vec());
                 let response = json!({"model":model,"choices":[{"finish_reason":"stop",
                 "message":{"role":"assistant","content":json!(answers).to_string()}}],
-                "usage":{"prompt_tokens":42,"completion_tokens":4}})
+                "usage":{"prompt_tokens":42,"completion_tokens":4,
+                    "prompt_tokens_details":{"cached_tokens":5},
+                    "completion_tokens_details":{"reasoning_tokens":2}}})
                 .to_string();
                 let headers = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -423,7 +425,9 @@ mod decision_http {
                 }
                 let response=json!({"model":call["served_model"],
                     "choices":[{"finish_reason":call["finish"],"message":{"role":"assistant","content":row["text"]}}],
-                    "usage":{"prompt_tokens":call["usage"]["input"],"completion_tokens":call["usage"]["output"]}}).to_string();
+                    "usage":{"prompt_tokens":call["usage"]["input"],"completion_tokens":call["usage"]["output"],
+                        "prompt_tokens_details":{"cached_tokens":call["usage"]["cached"]},
+                        "completion_tokens_details":{"reasoning_tokens":call["usage"]["reasoning"]}}}).to_string();
                 let headers = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     response.len()
@@ -433,6 +437,7 @@ mod decision_http {
             }
         });
         let (mut correct, mut open, mut rejected) = (0, 0, 0);
+        let mut reasoning = 0;
         for (i, row) in rows.iter().enumerate() {
             let case = &cases[i / 6];
             assert_eq!(case[0], row["case"]);
@@ -468,6 +473,17 @@ mod decision_http {
                 rejected += 1;
                 continue;
             }
+            if row["call"].is_null() {
+                assert!(receipt["usage"].is_null());
+            } else {
+                assert_eq!(receipt["usage"]["totals_reported"], true);
+                assert_eq!(receipt["usage"]["cache_reported"], true);
+                assert_eq!(
+                    receipt["usage"]["reasoning_tokens"],
+                    row["call"]["usage"]["reasoning"]
+                );
+                reasoning += receipt["usage"]["reasoning_tokens"].as_u64().unwrap();
+            }
             assert_eq!(receipt["sent"].as_array().unwrap().len(), row["fields"]);
             let answers: Vec<_> = receipt["goals"]
                 .as_object()
@@ -494,6 +510,7 @@ mod decision_http {
             .unwrap();
         let meter = handle.state.zdr_meter.summarize("tenant-a");
         assert_eq!((meter.prompt_tokens, meter.completion_tokens), (4995, 5651));
+        assert_eq!(reasoning, 4832);
         eprintln!("{correct} correct, {open} open, {rejected} rejected");
         assert_eq!((correct, open, rejected), (69, 2, 1));
         handle.shutdown().await;
@@ -821,6 +838,15 @@ mod decision_http {
                 let bodies = std::mem::take(&mut *log.lock().unwrap());
                 assert_eq!(response["usage"]["prompt_tokens"], 42 * bodies.len());
                 assert_eq!(response["usage"]["completion_tokens"], 4 * bodies.len());
+                assert_eq!(
+                    response["usage"]["completion_tokens_details"]["reasoning_tokens"],
+                    2 * bodies.len()
+                );
+                assert_eq!(
+                    response["usage"]["prompt_tokens_details"]["cached_tokens"],
+                    5 * bodies.len()
+                );
+                assert_eq!(response["usage"]["total_tokens"], 46 * bodies.len());
                 let mut records = Vec::new();
                 for b in &bodies {
                     let body: Value = serde_json::from_slice(b).unwrap();

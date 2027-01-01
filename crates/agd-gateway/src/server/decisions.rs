@@ -208,11 +208,57 @@ fn decode(v: &Value, model: &str, count: usize) -> Result<Vec<Option<bool>>, Fai
     Ok(answers)
 }
 
-#[derive(Default, Serialize)]
+#[derive(Serialize)]
 struct Usage {
     prompt_tokens: u64,
     cached_prompt_tokens: u64,
     completion_tokens: u64,
+    totals_reported: bool,
+    cache_reported: bool,
+    reasoning_tokens: Option<u64>,
+}
+
+impl Usage {
+    fn read(v: &Value) -> Self {
+        let (prompt_tokens, cached_prompt_tokens, completion_tokens) =
+            extract_usage_counts_for_dialect(v, UsageDialect::OpenAi);
+        let usage = &v["usage"];
+        let totals_reported =
+            usage["prompt_tokens"].is_u64() && usage["completion_tokens"].is_u64();
+        let cache_reported = usage["prompt_tokens"].is_u64()
+            && (usage["prompt_tokens_details"]["cached_tokens"].is_u64()
+                || v["timings"]["cache_n"].is_u64())
+            && cached_prompt_tokens <= prompt_tokens;
+        // Reasoning is a subset of completion tokens. Never add it to the bill again.
+        let reasoning_tokens = usage["completion_tokens_details"]["reasoning_tokens"]
+            .as_u64()
+            .filter(|&n| usage["completion_tokens"].is_u64() && n <= completion_tokens);
+        Self {
+            prompt_tokens,
+            cached_prompt_tokens,
+            completion_tokens,
+            totals_reported,
+            cache_reported,
+            reasoning_tokens,
+        }
+    }
+
+    fn merge(&mut self, next: Self) {
+        let prompt = self.prompt_tokens.checked_add(next.prompt_tokens);
+        let cached = self
+            .cached_prompt_tokens
+            .checked_add(next.cached_prompt_tokens);
+        let completion = self.completion_tokens.checked_add(next.completion_tokens);
+        self.totals_reported &= next.totals_reported && prompt.is_some() && completion.is_some();
+        self.cache_reported &= next.cache_reported && cached.is_some() && prompt.is_some();
+        self.prompt_tokens = prompt.unwrap_or(u64::MAX);
+        self.cached_prompt_tokens = cached.unwrap_or(u64::MAX);
+        self.completion_tokens = completion.unwrap_or(u64::MAX);
+        self.reasoning_tokens = self
+            .reasoning_tokens
+            .zip(next.reasoning_tokens)
+            .and_then(|(a, b)| a.checked_add(b));
+    }
 }
 
 fn classifier_payload(state: &GatewayState, pairs: &[(&str, &str)]) -> Result<Value, Failure> {
@@ -254,28 +300,27 @@ async fn ask(
         return Err(UPSTREAM);
     }
     let v: Value = serde_json::from_slice(&body).map_err(|_| UPSTREAM)?;
-    let (prompt, cached, completion) = extract_usage_counts_for_dialect(&v, UsageDialect::OpenAi);
+    let usage = Usage::read(&v);
     // Charge reported work even if the answer later fails validation.
     if state.registry.is_deleted(tenant) {
         return Err((403, "tenant_deleted"));
     }
-    state
-        .zdr_meter
-        .record(tenant, false, false, prompt, cached, completion, 0);
+    state.zdr_meter.record(
+        tenant,
+        false,
+        false,
+        usage.prompt_tokens,
+        usage.cached_prompt_tokens,
+        usage.completion_tokens,
+        0,
+    );
     state.rate_limiter.record_actual_tokens(
         tenant,
-        prompt.saturating_add(completion),
+        usage.prompt_tokens.saturating_add(usage.completion_tokens),
         now_unix_secs(),
     );
     let answers = decode(&v, &cfg.default_model, pairs.len())?;
-    Ok((
-        answers,
-        Usage {
-            prompt_tokens: prompt,
-            cached_prompt_tokens: cached,
-            completion_tokens: completion,
-        },
-    ))
+    Ok((answers, usage))
 }
 
 async fn decide(state: &GatewayState, tenant: &str, req: &HttpRequest) -> Result<Value, Failure> {
@@ -525,7 +570,7 @@ async fn evaluate(
     let mut sent = Vec::new();
     let mut abstained = Vec::new();
     let mut accepted = Vec::new();
-    let mut usage = Usage::default();
+    let mut usage: Option<Usage> = None;
     let mut calls = 0usize;
     let mut first = Vec::new();
     let mut proposal = None;
@@ -579,13 +624,11 @@ async fn evaluate(
         }
         let (values, meter) = ask(state, tenant, &pairs).await?;
         calls += 1;
-        usage.prompt_tokens = usage.prompt_tokens.saturating_add(meter.prompt_tokens);
-        usage.cached_prompt_tokens = usage
-            .cached_prompt_tokens
-            .saturating_add(meter.cached_prompt_tokens);
-        usage.completion_tokens = usage
-            .completion_tokens
-            .saturating_add(meter.completion_tokens);
+        if let Some(total) = &mut usage {
+            total.merge(meter);
+        } else {
+            usage = Some(meter);
+        }
         for (w, value) in round.iter().zip(values) {
             if let Some(b) = value {
                 facts.push((w.slot, b));
@@ -638,7 +681,7 @@ async fn evaluate(
     let evidence: BTreeMap<_, _> = facts.iter().map(|&(i, b)| (slots[i], b)).collect();
     let abstained: Vec<_> = abstained.iter().map(|&i| slots[i]).collect();
     let mut receipt = json!({"slots":slots,"required":witnesses,"sent":sent,"reused":reused,
-        "abstained":abstained,"evidence":evidence,"goals":goals,"usage":(calls>0).then_some(usage)});
+        "abstained":abstained,"evidence":evidence,"goals":goals,"usage":usage});
     if matches!(origin, Origin::IndependentRecords { .. }) {
         receipt["calls"] = json!(calls);
         receipt["first_batch"] = json!(first);
@@ -710,6 +753,28 @@ async fn expiry_capacity_and_held_sessions() {
             .try_lock()
             .is_err()
     );
+}
+
+#[test]
+fn decision_usage_distinguishes_unreported_details_from_zero() {
+    let reply = json!({"usage":{"prompt_tokens":10,"completion_tokens":2,
+        "prompt_tokens_details":{"cached_tokens":0},
+        "completion_tokens_details":{"reasoning_tokens":0}}});
+    let mut total = Usage::read(&reply);
+    assert!(total.totals_reported && total.cache_reported);
+    assert_eq!(total.reasoning_tokens, Some(0));
+    total.merge(Usage::read(
+        &json!({"usage":{"prompt_tokens":5,"completion_tokens":1}}),
+    ));
+    assert!(total.totals_reported && !total.cache_reported);
+    assert_eq!(total.reasoning_tokens, None);
+    total.merge(Usage::read(&json!({})));
+    assert!(!total.totals_reported);
+    assert_eq!((total.prompt_tokens, total.completion_tokens), (15, 3));
+    let impossible = Usage::read(&json!({"usage":{"prompt_tokens":1,"completion_tokens":2,
+        "prompt_tokens_details":{"cached_tokens":3},"completion_tokens_details":{"reasoning_tokens":3}}}));
+    assert!(!impossible.cache_reported);
+    assert_eq!(impossible.reasoning_tokens, None);
 }
 
 #[test]

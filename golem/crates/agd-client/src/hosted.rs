@@ -164,6 +164,30 @@ fn http_client() -> Result<reqwest::Client> {
         .map_err(|e| HostedError::Http(e.without_url().to_string()))
 }
 
+/// One bounded decision check. Forward only a caller-supplied provider allowlist.
+pub async fn post_decision(
+    origin: &str,
+    api_key: &str,
+    session_key: Option<&str>,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    let url = api_url(origin, &["v1", "decisions"])?;
+    let mut post = http_client()?.post(url).bearer_auth(api_key).json(request);
+    if let Some(key) = session_key {
+        post = post
+            .header("X-Agd-Zk-Cache", "true")
+            .header("X-Agd-Session-Key", key);
+    }
+    let reply = send(post).await?;
+    if reply.status != 200 {
+        return Err(HostedError::Unexpected {
+            status: reply.status,
+            error: None,
+        });
+    }
+    parse_ok(&reply)
+}
+
 struct RawResponse {
     status: u16,
     /// The `error` string of a JSON error body, if any.

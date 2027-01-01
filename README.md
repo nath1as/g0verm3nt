@@ -8,6 +8,8 @@
 
 xenosynthesis is the project behind the hosted API and the local Golem terminal interface. The agathodaemon harness runs in Rust and uses [aeXistence](../aeXistence) for storage.
 
+[Xenosynthesis Watch](golem/crates/xeno-watch/README.md) checks recurring decisions from a scheduler such as Hermes. It explains changes and can skip the network while a local fact still settles the question. See [agent products](docs/business/AGENT-PRODUCTS.md) for pilot scope and evaluation.
+
 Instead of disposable, project-bound chat sessions, **`agathodaemon`** runs a single always-on local daemon (`agathodaemond`) backed by `aexistence`'s **Present / History / Future** ontology:
 
 - **Present** = fluid working context composed dynamically from mounted project, topic, external, and subagent/swarm shards (disk + `.git` remain the source of truth for live repo files).

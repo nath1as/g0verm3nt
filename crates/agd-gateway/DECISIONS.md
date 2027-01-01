@@ -80,9 +80,14 @@ goal locally, even with no previous observations.
   question names. `reused` lists observations recovered from the session.
 - A provider `null` marks an abstention. Other answers may settle goals
   in this response. Only complete batches enter history.
-- `usage` is null for local requests. Provider calls use the gateway's
-  reported token counts, where missing counts default to zero. Usage
-  from parseable successful responses is metered even on rejected answers.
+- `usage` is null for local requests. For provider calls, `totals_reported`
+  indicates that every round supplied prompt and completion counts.
+  `cache_reported` indicates valid cache counts across all rounds.
+  Existing counters still default missing counts to zero. Check the flags
+  before using them to estimate costs. `reasoning_tokens` is null unless
+  every round reports a valid count. Reasoning is included in completion
+  tokens. Usage from parseable successful responses is metered even on
+  rejected answers.
 - A mismatched model, wrong answer count, refusal, truncated reply or
   invalid answer yields 502. An unavailable provider or history yields
   503. Invalid policies or inputs yield 400. Bodies over 64 KiB yield 413.
@@ -168,7 +173,10 @@ All 72 requests run through the HTTP gateway. For each of 38 calls
 the test checks the privacy preferences separately, removes them,
 then checks the length and digest of the remaining request against
 the saved Flash request. The meter reproduces 4,995 input and 5,651
-output tokens. The other 34 requests required no provider call.
+output tokens. The archive reports 5,344 reasoning tokens within those
+outputs. The successful HTTP receipts expose 4,832, with the remaining
+512 belonging to the truncated reply. The other 34 requests required no
+provider call. This is a replay of recorded usage, not a current price quote.
 
 The original study accepted 66 decisions under strict whole-batch
 classification. Replaying saved message contents inside reconstructed
@@ -219,7 +227,13 @@ Execution returns a chat completion containing `Yes`, `No` or `Unknown`.
 The last means both outcomes remain possible. Usage reflects provider
 work. The response headers `X-Agd-Concepts-Sent` and
 `X-Agd-Concepts-Reused` count distinct observations. Local answers have
-zero provider tokens.
+zero provider tokens. For provider-backed completions, check
+`usage.totals_reported` and `usage.cache_reported` as above. When complete,
+reasoning counts appear in `usage.completion_tokens_details.reasoning_tokens`.
+
+For periodic checks, [xeno-watch](../../golem/crates/xeno-watch/README.md)
+consumes explicit decision receipts and reports changes with one sufficient
+ground for each answer.
 
 To reuse classifications across requests, also set `X-Agd-Zk-Cache: true`
 and a private random `X-Agd-Session-Key` as above. Use a separate session

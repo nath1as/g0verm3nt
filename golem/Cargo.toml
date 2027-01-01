@@ -6,6 +6,7 @@ members = [
     "crates/agd-effector",
     "crates/agd-permissions",
     "crates/golem",
+    "crates/xeno-watch",
 ]
 
 [workspace.package]

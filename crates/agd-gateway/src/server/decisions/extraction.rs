@@ -382,6 +382,13 @@ async fn execute(
         );
         completion["usage"]["prompt_tokens_details"] =
             json!({"cached_tokens":usage["cached_prompt_tokens"].as_u64().unwrap_or(0)});
+        if let Some(tokens) = usage["reasoning_tokens"].as_u64() {
+            completion["usage"]["completion_tokens_details"] = json!({"reasoning_tokens":tokens});
+        }
+        if receipt_calls > 0 {
+            completion["usage"]["totals_reported"] = usage["totals_reported"].clone();
+            completion["usage"]["cache_reported"] = usage["cache_reported"].clone();
+        }
         completion
     };
     let headers = vec![
