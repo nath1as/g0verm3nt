@@ -27,6 +27,16 @@ Golem can then explain a covered answer without running inference.
 The study tests the adapter separately, including changes to field order
 and wording.
 
+In [learning local reasons](studies/local-reasons/README.md), the
+student chooses six questions and proposes which facts might suffice.
+You can review its proposals without loading a model. The replay shows
+the smallest reasons supported by your replies and leaves disagreements
+open. The neural edit lost accuracy in this trial.
+
+```sh
+target/release/talk --review-teaching studies/local-reasons/crossing-review.json 7
+```
+
 ## Talk to SynthSapience
 
 For the Golem interface, build the release learner in this directory

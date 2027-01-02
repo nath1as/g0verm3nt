@@ -1,0 +1,67 @@
+{
+  "question": "Should the team enter the relay?",
+  "fields": [
+    "Ada is ready",
+    "Ben is ready",
+    "Cal is ready",
+    "The track is blue"
+  ],
+  "local_answers": [
+    [
+      0,
+      false
+    ],
+    [
+      12,
+      false
+    ],
+    [
+      15,
+      true
+    ],
+    [
+      5,
+      true
+    ],
+    [
+      3,
+      true
+    ],
+    [
+      9,
+      false
+    ]
+  ],
+  "reviews": [
+    {
+      "input": 0,
+      "mask": 5,
+      "sufficient": true
+    },
+    {
+      "input": 15,
+      "mask": 6,
+      "sufficient": true
+    },
+    {
+      "input": 12,
+      "mask": 10,
+      "sufficient": false
+    },
+    {
+      "input": 0,
+      "mask": 3,
+      "sufficient": true
+    },
+    {
+      "input": 0,
+      "mask": 6,
+      "sufficient": true
+    },
+    {
+      "input": 15,
+      "mask": 3,
+      "sufficient": true
+    }
+  ]
+}

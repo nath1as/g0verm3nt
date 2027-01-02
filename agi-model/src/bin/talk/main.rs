@@ -47,6 +47,7 @@ const HELP: &str = "talk [--state DIRECTORY] [--scope NAME] [--files DIRECTORY] 
 talk (--distill LESSON.json | --distill-question QUESTION) --state NEW_DIR
 talk --apply-distilled DIR INPUT
 talk --audit-teaching DIR
+talk --review-teaching FILE [INPUT]
 Talk normally. Explicit definitions can be learned locally. Use --no-learn to disable this.
 --offline disables external reading. Otherwise public queries use words from your message.
 /remember TEXT   Save your statement locally     /learn TEXT   Save with sources
@@ -456,7 +457,13 @@ fn run(golem: bool) -> Result<()> {
     if !golem
         && matches!(
             std::env::args().nth(1).as_deref(),
-            Some("--distill" | "--distill-question" | "--apply-distilled" | "--audit-teaching")
+            Some(
+                "--distill"
+                    | "--distill-question"
+                    | "--apply-distilled"
+                    | "--audit-teaching"
+                    | "--review-teaching"
+            )
         )
     {
         return distill::run(std::env::args().skip(1).collect());

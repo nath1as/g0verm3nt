@@ -1,0 +1,35 @@
+{
+  "question": "Can the courier cross the river?",
+  "fields": [
+    "The footbridge is open",
+    "The bridge pass is valid",
+    "The ferry is running",
+    "The ferry ticket is valid"
+  ],
+  "local_answers": [
+    [
+      0,
+      false
+    ],
+    [
+      12,
+      true
+    ],
+    [
+      11,
+      true
+    ],
+    [
+      15,
+      true
+    ],
+    [
+      10,
+      false
+    ],
+    [
+      9,
+      false
+    ]
+  ]
+}

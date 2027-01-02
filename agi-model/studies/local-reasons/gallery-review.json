@@ -1,0 +1,67 @@
+{
+  "question": "Should the gallery display the picture?",
+  "fields": [
+    "The curator approved it",
+    "The frame is gold",
+    "The curator is on duty",
+    "The deputy approved it"
+  ],
+  "local_answers": [
+    [
+      0,
+      false
+    ],
+    [
+      12,
+      false
+    ],
+    [
+      15,
+      true
+    ],
+    [
+      5,
+      true
+    ],
+    [
+      3,
+      false
+    ],
+    [
+      9,
+      true
+    ]
+  ],
+  "reviews": [
+    {
+      "input": 0,
+      "mask": 5,
+      "sufficient": false
+    },
+    {
+      "input": 0,
+      "mask": 9,
+      "sufficient": true
+    },
+    {
+      "input": 15,
+      "mask": 9,
+      "sufficient": true
+    },
+    {
+      "input": 15,
+      "mask": 10,
+      "sufficient": false
+    },
+    {
+      "input": 9,
+      "mask": 12,
+      "sufficient": true
+    },
+    {
+      "input": 0,
+      "mask": 12,
+      "sufficient": true
+    }
+  ]
+}

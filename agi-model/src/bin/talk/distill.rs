@@ -1,5 +1,6 @@
 //! Teacher labels belong to one local experiment. They never enter chat memory.
 mod grounds;
+mod local;
 mod teach;
 use super::{
     adapt,
@@ -293,7 +294,7 @@ fn train(lesson: Lesson, out: &Path) -> Result<()> {
     Ok(())
 }
 
-fn load_student(out: &Path) -> Result<(Lesson, Option<Vec<grounds::Example>>)> {
+fn load_student(out: &Path) -> Result<(Lesson, Option<teach::Evidence>)> {
     let mut data: Value =
         serde_json::from_slice(&fs::read(out.join("student.json")).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -309,15 +310,7 @@ fn load_student(out: &Path) -> Result<(Lesson, Option<Vec<grounds::Example>>)> {
         teacher_context: String::new(),
     };
     lesson.check()?;
-    let rows = data
-        .get("examples")
-        .map(|examples| serde_json::from_value::<Vec<grounds::Example>>(examples.clone()))
-        .transpose()
-        .map_err(|e| e.to_string())?;
-    if let Some(examples) = &rows {
-        grounds::expand(examples)?;
-    }
-    Ok((lesson, rows))
+    Ok((lesson, teach::Evidence::load(&data)?))
 }
 
 fn apply(out: &Path, index: &str) -> Result<()> {
@@ -329,33 +322,12 @@ fn apply(out: &Path, index: &str) -> Result<()> {
     let (lesson, rows) = load_student(out)?;
     let path = out.join("adaptive.gguf");
     let prompt = lesson.prompt(x);
-    if let Some(rows) = rows {
-        if let Some((index, answer)) = grounds::reason(&rows, x) {
-            let source = &rows[index];
-            let conditions = source
-                .requires
-                .iter()
-                .map(|&bit| {
-                    format!(
-                        "{} = {}",
-                        lesson.fields[bit],
-                        if x & (1 << bit) != 0 { "yes" } else { "no" }
-                    )
-                })
-                .collect::<Vec<_>>();
-            let why = if conditions.is_empty() {
-                "all settings".into()
-            } else {
-                conditions.join(", ")
-            };
-            println!(
-                "{prompt} {}\nUnder the supplied rule for row {} ({why}).",
-                if answer { "Yes" } else { "No" },
-                source.input
-            );
+    if let Some(evidence) = rows {
+        if let Some((answer, why)) = evidence.explain(&lesson, x) {
+            println!("{prompt} {}\n{why}", if answer { "Yes" } else { "No" });
             return Ok(());
         }
-        eprintln!("No supplied reason covers this case. Using the model's prediction.");
+        eprintln!("No reason covers this case. Using the model's prediction.");
     }
     let student = Server::start(Mode::Adapted(&path))?;
     let y = adapt::predict_binary(&student, &prompt, 1.0)?;
@@ -375,7 +347,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     match args.as_slice() {
         [cmd, file, flag, out] if cmd == "--distill" && flag == "--state" => {
             let input: Value = serde_json::from_slice(&fs::read(file).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
-            if input.get("examples").is_some() {
+            if input.get("examples").is_some() || input.get("local_answers").is_some() {
                 return teach::run(input, out);
             }
             let lesson: Lesson = serde_json::from_value(input).map_err(|e| e.to_string())?;
@@ -388,8 +360,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
         [cmd, out, x] if cmd == "--apply-distilled" => apply(Path::new(out), x),
         [cmd, out] if cmd == "--audit-teaching" => teach::audit(Path::new(out)),
+        [cmd, file] if cmd == "--review-teaching" => local::review::run(Path::new(file),None),
+        [cmd, file, x] if cmd == "--review-teaching" => local::review::run(Path::new(file),Some(x)),
         _ => Err(
-            "talk (--distill LESSON.json | --distill-question QUESTION) --state NEW_DIR  or  talk --apply-distilled DIR INPUT  or  talk --audit-teaching DIR"
+            "talk (--distill LESSON.json | --distill-question QUESTION) --state NEW_DIR  or  talk --apply-distilled DIR INPUT  or  talk --audit-teaching DIR  or  talk --review-teaching FILE"
                 .into(),
         ),
     }
