@@ -9,6 +9,9 @@ use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+mod stopping;
+pub use stopping::{StopDecision, StopMode, Stopping};
+
 #[cfg(test)]
 mod oracle;
 
@@ -187,6 +190,18 @@ fn compact(steps: Vec<Step>, winner: usize) -> Vec<Step> {
     program
 }
 
+fn disjoint(training: &[Audit], validation: &[Audit]) -> bool {
+    fn receipts(a: &Audit) -> impl Iterator<Item = *const std::sync::OnceLock<()>> + '_ {
+        std::iter::once(Arc::as_ptr(&a.withdrawn))
+            .chain(a.history.iter().map(|e| Arc::as_ptr(&e.withdrawn)))
+    }
+    let used: BTreeSet<_> = training.iter().flat_map(receipts).collect();
+    !validation
+        .iter()
+        .flat_map(receipts)
+        .any(|p| used.contains(&p))
+}
+
 impl<'a> RecursiveInvention<'a> {
     /// Train layers on paid feedback, then choose one root using separate
     /// validation streams. A repeated check or shared prior check is rejected.
@@ -202,16 +217,7 @@ impl<'a> RecursiveInvention<'a> {
         }
         validate(memory, training)?;
         validate(memory, validation)?;
-        fn receipts(a: &Audit) -> impl Iterator<Item = *const std::sync::OnceLock<()>> + '_ {
-            std::iter::once(Arc::as_ptr(&a.withdrawn))
-                .chain(a.history.iter().map(|e| Arc::as_ptr(&e.withdrawn)))
-        }
-        let used: BTreeSet<_> = training.iter().flat_map(receipts).collect();
-        if validation
-            .iter()
-            .flat_map(receipts)
-            .any(|p| used.contains(&p))
-        {
+        if !disjoint(training, validation) {
             return Err("training and validation share an audit");
         }
 
@@ -325,6 +331,19 @@ impl<'a> RecursiveInvention<'a> {
             .map(Some)
     }
 
+    /// Compile an exact decision tree for the final judgment. This needs
+    /// no calibration data and prices every primitive assignment equally.
+    pub fn optimize(&mut self) -> Result<()> {
+        let c = self
+            .compiled
+            .as_mut()
+            .ok_or("more than ten primitive questions")?;
+        if c.plan.is_none() {
+            c.plan = Some(c.uniform_plan()?);
+        }
+        Ok(())
+    }
+
     pub fn predict(
         &self,
         monitor: &Reliability,
@@ -341,7 +360,13 @@ impl<'a> RecursiveInvention<'a> {
             return Ok(None);
         };
         let withhold = if let Some(c) = self.compiled() {
-            c.concept.eval(c.replies(context, monitor))?
+            match &c.plan {
+                Some(plan) => {
+                    plan.run(|i| c.questions[i].ask(context, monitor.recent()))
+                        .0
+                }
+                None => c.concept.eval(c.replies(context, monitor))?,
+            }
         } else {
             let mut values = Vec::with_capacity(self.program.len());
             evaluate(&self.program, context, monitor.recent(), &mut values)?;
@@ -360,7 +385,36 @@ impl<'a> RecursiveInvention<'a> {
 #[derive(Debug)]
 pub struct CompiledJudgment {
     questions: Vec<Question>,
+    plan: Option<stopping::Plan>,
     concept: Concept,
+}
+
+fn step_tables(program: &[Step], questions: &[Question]) -> Result<Vec<Vec<bool>>> {
+    let size = 1usize << questions.len();
+    let mut tables: Vec<Vec<bool>> = (0..program.len())
+        .map(|_| Vec::with_capacity(size))
+        .collect();
+    for code in 0..size {
+        for (k, step) in program.iter().enumerate() {
+            let mut reply = 0;
+            for (i, arg) in step.arguments.iter().enumerate() {
+                let yes = match *arg {
+                    Argument::Learned(j) => tables[j][code],
+                    Argument::Primitive(q) => {
+                        let j = questions
+                            .iter()
+                            .position(|v| *v == q)
+                            .expect("registered question");
+                        code & (1 << j) != 0
+                    }
+                };
+                reply |= u64::from(yes) << i;
+            }
+
+            tables[k].push(step.concept.eval(reply)?);
+        }
+    }
+    Ok(tables)
 }
 
 impl CompiledJudgment {
@@ -377,33 +431,17 @@ impl CompiledJudgment {
             }
         }
         let width = questions.len().max(1);
-        let mut rows = Vec::new();
-        let mut values = Vec::with_capacity(program.len());
-        for code in 0..1u64 << width {
-            values.clear();
-            for step in program {
-                let mut reply = 0;
-                for (i, arg) in step.arguments.iter().enumerate() {
-                    let yes = match *arg {
-                        Argument::Learned(j) => values[j],
-                        Argument::Primitive(q) => {
-                            let j = questions
-                                .iter()
-                                .position(|v| *v == q)
-                                .expect("registered question");
-                            code & (1 << j) != 0
-                        }
-                    };
-                    reply |= u64::from(yes) << i;
-                }
-                values.push(step.concept.eval(reply)?);
-            }
-            rows.push((code, *values.last().expect("selected root")));
-        }
+        let tables = step_tables(program, &questions)?;
+        let last = tables.last().expect("selected root");
+        let rows = (0..1u64 << width).map(|code| (code, last[code as usize % last.len()]));
         let concept = Model::replay(width, width, rows)?
             .concept()
             .ok_or("incomplete recursive table")?;
-        Ok(Some(Self { questions, concept }))
+        Ok(Some(Self {
+            questions,
+            concept,
+            plan: None,
+        }))
     }
 
     /// Primitive arguments in first-use order, least significant bit first.
@@ -413,6 +451,13 @@ impl CompiledJudgment {
     /// True means withhold. A constant uses one ignored bit.
     pub fn concept(&self) -> &Concept {
         &self.concept
+    }
+
+    fn uniform_plan(&self) -> Result<stopping::Plan> {
+        let labels = (0..1u64 << self.questions.len())
+            .map(|code| self.concept.eval(code))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(stopping::Plan::build(&labels, &vec![1; labels.len()]))
     }
 
     fn replies(&self, context: u64, monitor: &Reliability) -> u64 {

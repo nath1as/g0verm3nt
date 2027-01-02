@@ -361,7 +361,9 @@ fn recursive_selection_rejects_shared_or_withdrawn_evidence() {
     // Distinct checks, but the earlier one appears in the later history.
     assert!(fit(a.clone(), b.clone()).is_err());
     assert!(fit(c.clone(), b.clone()).is_err());
-    let rule = fit(b.clone(), d.clone()).unwrap();
+    let mut rule = fit(b.clone(), d.clone()).unwrap();
+    rule.optimize().unwrap();
+    rule.optimize().unwrap();
     assert_eq!(rule.layer_sizes(), &[1]);
     let compiled = rule.compiled().unwrap();
     assert_eq!(compiled.questions().len(), 0);
@@ -384,4 +386,58 @@ fn recursive_selection_rejects_shared_or_withdrawn_evidence() {
     m.forget(&t).unwrap();
     assert!(fit(a, d.clone()).is_err());
     assert!(fit(b, d).is_err());
+}
+
+#[test]
+fn stopping_requires_independent_calibration_and_preserves_observations() {
+    use agi_model::{StopMode, Stopping};
+    let memory = trained_reflection();
+    let check = |m: &mut Reliability| {
+        let mut a = agent(&[(1, false), (2, false)]);
+        let menu = [offer(0)];
+        let p = m.plan(&a, &menu, false).unwrap().unwrap();
+        let t = a.start(&p, &menu).unwrap();
+        a.advance(1).unwrap();
+        (m.resolve(&mut a, &t, true).unwrap(), t)
+    };
+    let mut m = Reliability::new(&memory);
+    let mut v = Reliability::new(&memory);
+    let mut c = Reliability::new(&memory);
+    let training = [check(&mut m).0];
+    let validation = [check(&mut v).0];
+    let fit = |rows: &[_]| Stopping::fit(&memory, &training, &validation, rows, 2, 2);
+    assert!(fit(&[]).is_err());
+    assert!(fit(&training).is_err());
+    assert!(fit(&validation).is_err());
+    assert!(fit(&[check(&mut m).0]).is_err());
+    assert!(fit(&[check(&mut v).0]).is_err());
+    let (a, t) = check(&mut c);
+    assert!(fit(&[a.clone(), a.clone()]).is_err());
+    let rule = fit(&[a]).unwrap();
+    let world = agent(&[(1, false), (2, false)]);
+    let foreign = trained_reflection();
+    for mode in [
+        StopMode::Step(0),
+        StopMode::Uniform,
+        StopMode::Final,
+        StopMode::Selected,
+        StopMode::Adaptive,
+    ] {
+        let d = rule.inspect(mode, &c, world.model(), 0).unwrap().unwrap();
+        assert_eq!((d.withhold, d.mask, d.values), (true, 0, 0));
+        assert_eq!(rule.predict(mode, &c, world.model(), 0).unwrap(), None);
+        assert_eq!(
+            rule.predict(mode, &c, world.model(), 1).unwrap(),
+            Some(false)
+        );
+        assert!(rule
+            .predict(mode, &Reliability::new(&foreign), world.model(), 1)
+            .is_err());
+    }
+    assert!(rule
+        .inspect(StopMode::Step(1), &c, world.model(), 0)
+        .is_err());
+    let later = check(&mut c).0;
+    c.forget(&t).unwrap();
+    assert!(fit(&[later]).is_err());
 }

@@ -4,6 +4,7 @@ mod agent;
 mod invention;
 pub use invention::{
     Argument, CompiledJudgment, Invention, Question, RecursiveInvention, SearchSpace, Step,
+    StopDecision, StopMode, Stopping,
 };
 mod reflection;
 mod reliability;

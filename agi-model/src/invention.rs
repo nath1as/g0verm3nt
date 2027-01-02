@@ -2,7 +2,9 @@
 use crate::{reliability::Event, Audit, Concept, Model, Reflection, Reliability, Result};
 
 mod recursive;
-pub use recursive::{Argument, CompiledJudgment, RecursiveInvention, Step};
+pub use recursive::{
+    Argument, CompiledJudgment, RecursiveInvention, Step, StopDecision, StopMode, Stopping,
+};
 
 #[cfg(test)]
 mod oracle;

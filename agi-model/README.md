@@ -231,6 +231,27 @@ validation candidates.
 nice -n 19 ionice -c 3 cargo run --locked --offline -j1 --example recursion
 ```
 
+## When to stop asking
+
+Call `optimize()` once on a mutable `RecursiveInvention` to short-circuit
+its subsequent predictions. This preserves the final judgment on every
+assignment of up to ten primitive questions. No extra checks are needed.
+
+For a separate calibration population, use
+`Stopping::fit(&memory, &training, &validation, &calibration, depth, width)`.
+Keep all three populations and their histories disjoint. Refit after any
+withdrawal. Both `inspect` and `predict` take a mode, monitor, world and input.
+`StopMode::Final` orders questions using calibration frequencies.
+`Uniform` weights assignments equally. Both preserve the original answer.
+`Step(i)` reports a zero-based intermediate judgment, `Selected` reports the
+best fixed calibration step and `Adaptive` learns when to exit by prefix.
+These last three can change which forecasts get released. `inspect` returns
+the path mask and true bits for an eligible inference. That path suffices
+for this policy and can be longer than a smallest reason.
+
+The [stopping study](studies/stopping.md) found a speedup from exact
+evaluation. Adaptive exits reduced aggregate utility for both programs.
+
 ## Limits
 
 Inputs are bit masks over one to ten host-defined fields. One model
