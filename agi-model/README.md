@@ -4,8 +4,87 @@ This Rust crate runs a small, revisable Boolean model and selects observations
 under a budget. Aessence supplies the language, concept representation and
 recursive rule learner. This crate owns the decision about what to inspect
 when several predictions matter. It is an independent Cargo workspace
-inside xenosynthesis. The local SynthSapience loop adds an aeXistence
-journal. It has no model provider or external action executor.
+inside xenosynthesis. SynthSapience keeps an aeXistence journal. Its
+optional terminal conversation uses a local language model.
+
+## Talk to SynthSapience
+
+From `agi-model` on Linux, run
+
+```sh
+nice -n 19 ionice -c 3 cargo run --release --locked --offline -j1 --bin talk
+```
+
+Start with a sentence in your own words. For example, try “I think a
+question can change while its wording stays the same. Ask me for a case
+that would help you distinguish the two.” The model can ask a follow-up
+and propose a lesson. Review the proposal before you keep it.
+
+| Command | Effect |
+|---|---|
+| `/ask [topic]` | Invite a specific question about an unresolved distinction. |
+| `/think [focus]` | Reconsider the last exchange, including the last reading, and look for another explanation. |
+| `/remember TEXT` | Save your own statement in the current scope. |
+| `/learn` | Accept the pending lesson before the next turn. |
+| `/learn TEXT` | Save your edited version with the current source labels. |
+| `/memory` and `/forget ID` | List lessons or withdraw one and clear the session. |
+| `/find TERMS` and `/read FILE` | Search an allowed folder or read the start of a relative file. |
+| `/web QUERY` | Immediately send the query to DuckDuckGo, with English Wikipedia as fallback. Read up to four search snippets. |
+| `/wiki TITLE` | Immediately request the named English Wikipedia article and read up to 3,500 characters of paragraph text. |
+| `/sources` | Show the latest excerpts and their origins. |
+| `/teach ID` | Run the grounded switch learner below in this same journal. |
+| `/clear`, `/help`, `/quit` | Clear the session, list commands or unload the model and exit. |
+
+### Local runtime and reading permissions
+
+The terminal looks for the local Ollama `qwen3:8b` model files. Ollama
+need not be running. Use `SYNTH_GGUF` to point to a different local chat
+GGUF. Install a recent `llama-server` with Unix socket support and
+`curl`. The launcher prefers `/usr/bin/llama-server`, then searches PATH.
+`SYNTH_SERVER` overrides that choice. It starts lazily on the first chat
+request and communicates over a private Unix socket.
+
+Without `--files`, the model has no local document search. Grant a
+specific folder containing material you want it to consult. For example,
+after building the release binary, run
+
+```sh
+nice -n 19 ionice -c 3 target/release/talk --files studies --scope research
+```
+
+The model can search that folder directly. Use a trusted, stable directory.
+Search skips hidden paths, symlinks, common secret filenames and files over
+512 KiB. It examines up to 2,000 entries and takes up to four 1,200-character
+excerpts. Direct reads take the first 3,500 characters of an allowed text
+file. This filter cannot recognize every secret. A new reading starts a
+fresh conversation context so that an earlier topic does not affect the
+reading. Use `/think` to follow up with the same excerpts.
+
+The model can propose a public search in conversation. The terminal shows
+the query and requires an explicit yes before sending it. Inspect the
+query for private details. Search providers receive the query, not the
+whole chat. The explicit `/web` and `/wiki` commands authorize their own
+requests. No arbitrary result links are opened. After a search, the
+response can use excerpts but cannot request another action in that turn.
+
+### What learning means here
+
+The last three short exchanges are available in memory during the session.
+Only approved lessons and explicit teaching events go into the local
+journal, by default `state/chat` under scope `local`. Change this with
+`--state DIRECTORY --scope NAME`. Use matching settings to reopen a
+previous switch session. Run one process per directory at a time.
+Journal entries are plaintext. Withdrawal removes a lesson from active
+recall and preserves the historical event on disk.
+
+Dialogue retrieves up to six lessons by word overlap and recency. A lesson
+can record the labels of consulted sources. Those labels do not establish
+that every claim follows from them. Use `/sources` to check. The model
+can draw unsupported conclusions or miss relevant information. Saved
+testimony stays separate from direct measurements, formal proofs and the
+weights of the language model. `/teach` trains the four-input learner.
+The conversation can see its most recent verified definitions. A text
+proposal cannot supply a switch observation.
 
 ## Teach SynthSapience 0.1
 

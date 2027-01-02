@@ -19,6 +19,13 @@ type Proposal = [Option<bool>; SIZE];
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Event {
+    Remember {
+        text: String,
+        sources: Vec<String>,
+    },
+    Forget {
+        id: u64,
+    },
     Begin {
         id: u64,
         budget: u8,
@@ -291,8 +298,18 @@ impl Task {
     }
 }
 
+/// Human-approved testimony, kept apart from switch observations and proofs.
+/// Its ID is the journal revision that introduced it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Lesson {
+    pub id: u64,
+    pub text: String,
+    pub sources: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Mind {
+    lessons: Vec<Lesson>,
     revision: u64,
     tasks: Vec<Task>,
     bank: Vec<Definition>,
@@ -308,6 +325,10 @@ pub struct Status {
 }
 
 impl Mind {
+    pub fn lessons(&self) -> &[Lesson] {
+        &self.lessons
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -365,6 +386,27 @@ impl Mind {
     pub fn apply(&mut self, event: Event) -> Result<()> {
         let next = self.revision.checked_add(1).ok_or("revision exhausted")?;
         match event {
+            Event::Remember { text, sources } => {
+                let valid = |s: &str| {
+                    !s.trim().is_empty() && s.len() <= 2048 && !s.chars().any(char::is_control)
+                };
+                if !valid(&text) || sources.len() > 4 || sources.iter().any(|s| !valid(s)) {
+                    return Err("invalid lesson or source");
+                }
+                self.lessons.push(Lesson {
+                    id: next,
+                    text,
+                    sources,
+                });
+            }
+            Event::Forget { id } => {
+                let i = self
+                    .lessons
+                    .iter()
+                    .position(|l| l.id == id)
+                    .ok_or("unknown lesson")?;
+                self.lessons.remove(i);
+            }
             Event::Begin { id, budget } => {
                 if !(1..=16).contains(&budget) {
                     return Err("budget must be 1..16");
