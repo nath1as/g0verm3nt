@@ -1,0 +1,118 @@
+train setup=10080 checks=12972 misses=2048 arity=2 labels=[(0, true), (2, true), (3, false), (4, true), (6, true), (7, false), (8, true), (10, true), (11, false), (12, true), (14, true), (15, false), (18, false), (22, false), (26, false), (30, false), (32, true), (33, false), (34, true), (35, false), (36, true), (37, false), (38, true), (39, false), (40, true), (41, false), (42, true), (43, false), (44, true), (45, false), (46, true), (47, false), (48, false), (50, false), (51, false), (52, false), (54, false), (55, false), (56, false), (58, false), (59, false), (62, false), (63, false)]
+
+Stable
+initial checks=1511 empty=25 different_audits=0
+policy   correct wrong withheld utility
+fixed      17601     0        0   17601
+pooled     17601     0        0   17601
+local      17601     0        0   17601
+retest     17601     0        0   17601
+abstain        0     0    17601       0
+middle checks=1512 empty=24 different_audits=0
+policy   correct wrong withheld utility
+fixed      17501     0        0   17501
+pooled     17501     0        0   17501
+local      17501     0        0   17501
+retest     17501     0        0   17501
+abstain        0     0    17501       0
+return checks=1503 empty=33 different_audits=0
+policy   correct wrong withheld utility
+fixed      17675     0        0   17675
+pooled     17675     0        0   17675
+local      17675     0        0   17675
+retest     17675     0        0   17675
+abstain        0     0    17675       0
+all checks=4526 empty=82 different_audits=0
+policy   correct wrong withheld utility
+fixed      52777     0        0   52777   W/T/L [0, 16, 0]
+pooled     52777     0        0   52777   W/T/L [0, 16, 0]
+local      52777     0        0   52777   W/T/L [0, 16, 0]
+retest     52777     0        0   52777   W/T/L [0, 16, 0]
+abstain        0     0    52777       0   W/T/L [0, 0, 16]
+pooled suspended ticks [0, 0, 0] still suspended at end 0
+  first suspension [-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-]
+  return clear     [-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-]
+local suspended ticks [0, 0, 0] still suspended at end 0
+  first suspension [-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-]
+  return clear     [-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-]
+retest suspended ticks [0, 0, 0] still suspended at end 0
+  first suspension [-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-]
+  return clear     [-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-]
+
+Triple
+initial checks=1511 empty=25 different_audits=0
+policy   correct wrong withheld utility
+fixed      17601     0        0   17601
+pooled     17601     0        0   17601
+local      17601     0        0   17601
+retest     17601     0        0   17601
+abstain        0     0    17601       0
+middle checks=1498 empty=38 different_audits=6
+policy   correct wrong withheld utility
+fixed      14539  2352        0    9835
+pooled     12817  2054     2020    8709
+local      13373  2143     1375    9087
+retest     13419  2159     1313    9101
+abstain        0     0    16891       0
+return checks=1503 empty=33 different_audits=0
+policy   correct wrong withheld utility
+fixed      17675     0        0   17675
+pooled     17643     0       32   17643
+local      17622     0       53   17622
+retest     17630     0       45   17630
+abstain        0     0    17675       0
+all checks=4512 empty=96 different_audits=6
+policy   correct wrong withheld utility
+fixed      49815  2352        0   45111   W/T/L [0, 16, 0]
+pooled     48061  2054     2052   43953   W/T/L [0, 4, 12]
+local      48596  2143     1428   44310   W/T/L [0, 6, 10]
+retest     48650  2159     1358   44332   W/T/L [1, 6, 9]
+abstain        0     0    52167       0   W/T/L [0, 0, 16]
+pooled suspended ticks [0, 182, 1] still suspended at end 0
+  first suspension [17,79,40,12,53,-,14,-,42,25,18,81,14,-,-,27]
+  return clear     [0,0,0,0,0,-,0,-,1,0,0,0,0,-,-,0]
+local suspended ticks [0, 213, 7] still suspended at end 0
+  first suspension [17,95,39,14,53,-,18,-,84,25,44,78,20,-,-,-]
+  return clear     [0,2,0,0,0,-,2,-,3,0,0,0,0,-,-,-]
+retest suspended ticks [0, 199, 4] still suspended at end 0
+  first suspension [17,95,39,14,53,-,18,-,84,25,44,78,20,-,-,-]
+  return clear     [0,2,0,0,0,-,2,-,0,0,0,0,0,-,-,-]
+
+Random
+initial checks=1511 empty=25 different_audits=0
+policy   correct wrong withheld utility
+fixed      17601     0        0   17601
+pooled     17601     0        0   17601
+local      17601     0        0   17601
+retest     17601     0        0   17601
+abstain        0     0    17601       0
+middle checks=1361 empty=175 different_audits=0
+policy   correct wrong withheld utility
+fixed       7181  7233        0   -7285
+pooled       715   683    13016    -651
+local       1245  1288    11881   -1331
+retest      1245  1288    11881   -1331
+abstain        0     0    14414       0
+return checks=1503 empty=33 different_audits=6
+policy   correct wrong withheld utility
+fixed      17675     0        0   17675
+pooled     16000     0     1675   16000
+local      14702     0     2973   14702
+retest     14770     0     2905   14770
+abstain        0     0    17675       0
+all checks=4375 empty=233 different_audits=6
+policy   correct wrong withheld utility
+fixed      42457  7233        0   27991   W/T/L [0, 16, 0]
+pooled     34316   683    14691   32950   W/T/L [16, 0, 0]
+local      33548  1288    14854   30972   W/T/L [16, 0, 0]
+retest     33616  1288    14786   31040   W/T/L [16, 0, 0]
+abstain        0     0    49690       0   W/T/L [0, 0, 16]
+pooled suspended ticks [0, 1410, 137] still suspended at end 0
+  first suspension [3,11,5,7,5,3,6,8,8,8,12,7,9,7,6,16]
+  return clear     [9,5,12,9,7,11,10,8,10,9,6,11,7,6,8,9]
+local suspended ticks [0, 1400, 356] still suspended at end 0
+  first suspension [4,11,6,7,5,3,6,9,8,10,12,7,10,7,6,18]
+  return clear     [17,25,23,21,20,20,17,19,27,36,19,23,17,24,25,23]
+retest suspended ticks [0, 1400, 345] still suspended at end 0
+  first suspension [4,11,6,7,5,3,6,9,8,10,12,7,10,7,6,18]
+  return clear     [17,17,23,21,20,20,17,19,27,36,19,23,17,24,25,20]

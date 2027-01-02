@@ -2,8 +2,12 @@
 //! Hosts supply the grounded observations, stakes and available resources.
 mod agent;
 mod reflection;
+mod reliability;
+mod trust;
 pub use agent::{Agent, Body, Decision, Intention, Policy, Proposal, Ticket, Window};
 pub use reflection::{Assessment, Receipt, Reflection};
+pub use reliability::{Audit, Reason, Reliability, ReliabilityStatus};
+pub use trust::{Trust, TrustDecision};
 
 use aessence_agent::learning::field_basis::Revision;
 pub use aessence_agent::learning::{field_basis::RevisionQuestion, requirements::Concept};

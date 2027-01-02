@@ -46,6 +46,7 @@ pub struct Decision {
 /// Bound to one agent revision and the entire menu used for comparison.
 #[derive(Debug, Clone)]
 pub struct Proposal {
+    pub(crate) monitor: Option<crate::reliability::Dispatch>,
     review: Option<std::sync::Weak<()>>,
     version: Arc<()>,
     menu: Vec<Window>,
@@ -70,7 +71,8 @@ impl Proposal {
 #[derive(Debug, Clone)]
 pub struct Ticket {
     pub(crate) signature: Option<u64>,
-    id: Arc<()>,
+    pub(crate) monitor: Option<crate::reliability::Dispatch>,
+    pub(crate) id: Arc<()>,
     offer: Offer,
     ready: u64,
     prior: Option<bool>,
@@ -238,6 +240,7 @@ impl Agent {
             .checked_add(u64::from(offer.ticks))
             .ok_or("clock overflow")?;
         let ticket = Ticket {
+            monitor: proposal.monitor.clone(),
             signature: proposal
                 .prior
                 .map(|prior| crate::reflection::signature(self.model(), offer.input, prior))

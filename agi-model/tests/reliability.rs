@@ -1,0 +1,276 @@
+use agi_model::{
+    Agent, Body, Goal, Intention, Model, Offer, Reflection, Reliability, Ticket, Window,
+};
+
+fn agent(history: &[(u64, bool)]) -> Agent {
+    Agent::new(
+        2,
+        1,
+        history,
+        Body {
+            capacity: 20,
+            available: 20,
+            reserve: 0,
+            recovery: 0,
+        },
+        &[Intention {
+            goal: Goal { input: 0, stake: 1 },
+            deadline: 100,
+        }],
+    )
+    .unwrap()
+}
+
+fn offer(input: u64) -> Window {
+    Window {
+        offer: Offer {
+            input,
+            cost: 1,
+            ticks: 1,
+        },
+        opens: 0,
+        closes: 99,
+    }
+}
+
+fn trained_reflection() -> Reflection {
+    let mut reflection = Reflection::new();
+    for input in [0, 3, 0, 3] {
+        let mut a = agent(&[(1, false), (2, false)]);
+        let menu = [offer(input)];
+        let proposal = a.plan(agi_model::Policy::First, &menu).unwrap().unwrap();
+        let ticket = a.start(&proposal, &menu).unwrap();
+        a.advance(1).unwrap();
+        let (_, receipt) = reflection.resolve(&mut a, &ticket, false).unwrap();
+        assert!(receipt.is_some());
+    }
+    reflection
+}
+
+fn ready_ticket(monitor: &mut Reliability, answer: bool) -> (Agent, Ticket) {
+    let mut a = agent(&[(1, false), (2, false)]);
+    let menu = [offer(0)];
+    let proposal = monitor.plan(&a, &menu, false).unwrap().unwrap();
+    let ticket = a.start(&proposal, &menu).unwrap();
+    a.advance(1).unwrap();
+    monitor.resolve(&mut a, &ticket, answer).unwrap();
+    (a, ticket)
+}
+
+#[test]
+fn monitor_starts_trusted_and_suspends_at_the_eight_check_threshold() {
+    let reflection = trained_reflection();
+    let mut monitor = Reliability::new(&reflection);
+    assert_eq!(monitor.pooled().checks, 0);
+    assert_eq!(monitor.pooled().errors, 0);
+    assert!(!monitor.pooled().suspended);
+
+    for index in 0..7 {
+        ready_ticket(&mut monitor, index < 2);
+        assert_eq!(monitor.pooled().checks, index + 1);
+        assert!(!monitor.pooled().suspended);
+    }
+    ready_ticket(&mut monitor, false);
+    assert_eq!(monitor.pooled().checks, 8);
+    assert_eq!(monitor.pooled().errors, 2);
+    assert!(monitor.pooled().suspended);
+}
+
+#[test]
+fn rolling_history_ages_out_old_errors_and_trust_recovers() {
+    let reflection = trained_reflection();
+    let mut monitor = Reliability::new(&reflection);
+    for index in 0..8 {
+        ready_ticket(&mut monitor, index < 2);
+    }
+    assert!(monitor.pooled().suspended);
+    for _ in 0..8 {
+        ready_ticket(&mut monitor, false);
+    }
+    assert_eq!(monitor.pooled().checks, 16);
+    assert_eq!(monitor.pooled().errors, 2);
+    assert!(!monitor.pooled().suspended);
+    ready_ticket(&mut monitor, false);
+    assert_eq!(monitor.pooled().checks, 16);
+    assert_eq!(monitor.pooled().errors, 1);
+    assert!(!monitor.pooled().suspended);
+}
+
+#[test]
+fn own_tickets_resolve_once_and_early_foreign_and_ordinary_tickets_do_not_count() {
+    let reflection = trained_reflection();
+    let mut monitor = Reliability::new(&reflection);
+    let menu = [offer(0)];
+
+    let mut own_agent = agent(&[(1, false), (2, false)]);
+    let own_proposal = monitor.plan(&own_agent, &menu, false).unwrap().unwrap();
+    let own = own_agent.start(&own_proposal, &menu).unwrap();
+    assert!(monitor.resolve(&mut own_agent, &own, false).is_err());
+    assert_eq!(monitor.pooled().checks, 0);
+
+    let mut foreign_agent = agent(&[(1, false), (2, false)]);
+    let other = Reliability::new(&reflection);
+    let foreign_proposal = other.plan(&foreign_agent, &menu, false).unwrap().unwrap();
+    let foreign = foreign_agent.start(&foreign_proposal, &menu).unwrap();
+    foreign_agent.advance(1).unwrap();
+    assert!(monitor
+        .resolve(&mut foreign_agent, &foreign, false)
+        .is_err());
+    assert_eq!(monitor.pooled().checks, 0);
+
+    own_agent.advance(1).unwrap();
+    monitor.resolve(&mut own_agent, &own, false).unwrap();
+    assert_eq!(monitor.pooled().checks, 1);
+    assert!(monitor.resolve(&mut own_agent, &own, true).is_err());
+    assert_eq!(monitor.pooled().checks, 1);
+
+    let mut ordinary_agent = agent(&[(1, false), (2, false)]);
+    let ordinary_proposal = ordinary_agent
+        .plan(agi_model::Policy::First, &menu)
+        .unwrap()
+        .unwrap();
+    let ordinary = ordinary_agent.start(&ordinary_proposal, &menu).unwrap();
+    ordinary_agent.advance(1).unwrap();
+    assert!(monitor
+        .resolve(&mut ordinary_agent, &ordinary, false)
+        .is_err());
+    assert_eq!(monitor.pooled().checks, 1);
+}
+
+#[test]
+fn forgetting_removes_a_retained_check_once_and_rejects_expired_or_foreign_tickets() {
+    let reflection = trained_reflection();
+    let mut monitor = Reliability::new(&reflection);
+    let mut a = agent(&[(1, false), (2, false)]);
+    let menu = [offer(0)];
+    let proposal = monitor.plan(&a, &menu, false).unwrap().unwrap();
+    let ticket = a.start(&proposal, &menu).unwrap();
+    a.advance(1).unwrap();
+    monitor.resolve(&mut a, &ticket, false).unwrap();
+    assert_eq!(monitor.pooled().checks, 1);
+    monitor.forget(&ticket).unwrap();
+    assert_eq!(monitor.pooled().checks, 0);
+    assert!(monitor.forget(&ticket).is_err());
+
+    let mut expired = Vec::new();
+    for _ in 0..17 {
+        let (_, ticket) = ready_ticket(&mut monitor, true);
+        expired.push(ticket);
+    }
+    assert!(monitor.forget(&expired[0]).is_err());
+}
+
+#[test]
+fn plan_is_bound_to_the_reflection_snapshot_and_retest_prioritizes_suspension() {
+    let reflection = trained_reflection();
+    let mut monitor = Reliability::new(&reflection);
+    let windows = [offer(0), offer(3)];
+    let mut receiver = agent(&[(1, false), (2, false)]);
+    let stale = monitor.plan(&receiver, &windows, false).unwrap().unwrap();
+    // A monitor feedback changes its retained history and invalidates earlier proposals.
+    ready_ticket(&mut monitor, false);
+    assert!(receiver.start(&stale, &windows).is_err());
+
+    for index in 0..8 {
+        ready_ticket(&mut monitor, index < 3);
+    }
+    assert!(monitor.pooled().suspended);
+    let retest = monitor.plan(&receiver, &windows, true).unwrap().unwrap();
+    assert_eq!(retest.offer().input, 0);
+}
+
+#[test]
+fn predictions_keep_observations_factual_and_withhold_untrusted_or_open_results() {
+    let reflection = trained_reflection();
+    let mut monitor = Reliability::new(&reflection);
+    let model = Model::replay(2, 1, [(1, false), (2, false)]).unwrap();
+    assert_eq!(monitor.predict(&model, 0).unwrap(), Some(false));
+    assert_eq!(monitor.predict(&model, 3).unwrap(), Some(false));
+    assert!(monitor.predict(&model, 5).is_err());
+    assert_eq!(
+        monitor.predict(&Model::new(2, 1).unwrap(), 0).unwrap(),
+        None
+    );
+
+    let observed = Model::replay(2, 1, [(1, false), (2, false), (0, true)]).unwrap();
+    assert_eq!(monitor.predict(&observed, 0).unwrap(), Some(true));
+
+    for index in 0..8 {
+        ready_ticket(&mut monitor, index < 2);
+    }
+    assert!(monitor.pooled().suspended);
+    assert_eq!(monitor.predict(&model, 0).unwrap(), None);
+}
+
+#[test]
+fn trust_fit_checks_provenance_and_replays_active_audits() {
+    use agi_model::Trust;
+    let reflection = trained_reflection();
+    let other = trained_reflection();
+    let menu = [offer(0)];
+    let mut rows = Vec::new();
+    for index in 0..8 {
+        let mut monitor = Reliability::new(&reflection);
+        let mut a = agent(&[(1, false), (2, false)]);
+        let p = monitor.plan(&a, &menu, false).unwrap().unwrap();
+        let t = a.start(&p, &menu).unwrap();
+        a.advance(1).unwrap();
+        let audit = monitor.resolve(&mut a, &t, index < 3).unwrap();
+        assert_eq!(audit.error(), index < 3);
+        assert!(Trust::fit(&other, std::slice::from_ref(&audit)).is_err());
+        assert!(Trust::fit(&reflection, &[audit.clone(), audit.clone()]).is_err());
+        rows.push(audit);
+        if index == 7 {
+            let rule = Trust::fit(&reflection, &rows).unwrap();
+            let m = Reliability::new(&reflection);
+            let world = agent(&[(1, false), (2, false)]);
+            let d = rule.assess(&m, world.model(), 0).unwrap().unwrap();
+            assert_eq!(d.label, Some(true));
+            assert_eq!(rule.predict(&m, world.model(), 0).unwrap(), None);
+            assert_eq!(rule.predict(&m, world.model(), 1).unwrap(), Some(false));
+            assert!(rule
+                .assess(&Reliability::new(&other), world.model(), 0)
+                .is_err());
+            monitor.forget(&t).unwrap();
+            assert!(Trust::fit(&reflection, &rows).is_err());
+            rows.pop();
+            let reduced = Trust::fit(&reflection, &rows).unwrap();
+            assert!(reduced.model().evidence().is_empty());
+            assert_eq!(reduced.predict(&m, world.model(), 0).unwrap(), Some(false));
+        }
+    }
+}
+
+#[test]
+fn late_checks_keep_their_dispatch_context() {
+    let reflection = trained_reflection();
+    let mut monitor = Reliability::new(&reflection);
+    let menu = [offer(0)];
+    let mut a = agent(&[(1, false), (2, false)]);
+    let t = a
+        .start(&monitor.plan(&a, &menu, false).unwrap().unwrap(), &menu)
+        .unwrap();
+    let before = agi_model::Trust::fit(&reflection, &[]).unwrap();
+    let key = before
+        .assess(&monitor, a.model(), 0)
+        .unwrap()
+        .unwrap()
+        .context;
+    for _ in 0..8 {
+        ready_ticket(&mut monitor, true);
+    }
+    assert_ne!(
+        before
+            .assess(&monitor, a.model(), 0)
+            .unwrap()
+            .unwrap()
+            .context,
+        key
+    );
+    a.withdraw(1).unwrap();
+    a.advance(2).unwrap();
+    let audit = monitor.resolve(&mut a, &t, true).unwrap();
+    assert_eq!(audit.context(), key);
+    assert_eq!(audit.update.prior, None);
+    assert!(audit.error());
+}

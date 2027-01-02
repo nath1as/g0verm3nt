@@ -133,6 +133,43 @@ rule and a counterexample to its transfer.
 nice -n 19 ionice -c 3 cargo run --locked --offline -j1 --example reflection
 ```
 
+## When the risk judgment itself fails
+
+`Reliability::new(&memory)` monitors a stream with a frozen reflection
+model. It keeps recent outcomes for the whole stream and separately for
+each minimum sufficient reason for low risk. A reason includes both a mask
+and the values that matched. Direct observations remain available through
+`predict`. An inference needs a low-risk judgment and at least one trusted
+reason. The original model's predictions stay available for inspection.
+
+Use `monitor.plan(&agent, &windows, true)` to prioritize rechecking a
+suspended reason. Pass false for ordinary menu order. Dispatch via
+`agent.start`, then use `monitor.resolve` when the reply arrives. The
+returned `Audit` contains the dispatch context and actual forecast error.
+Multiple agents may have checks outstanding. New feedback invalidates
+unstarted proposals. Histories follow receipt order.
+
+`Trust::fit(&memory, &audits)` learns a reporting policy from completed
+audits of that reflection revision. `rule.assess(&monitor, model, input)`
+separates direct training labels, inferred judgments and the pooled
+fallback. `rule.predict` applies this policy to inferences. Use the same
+reflection instance when starting a monitor on a fresh stream.
+
+Keep the tickets, active training ledger and world provenance in the host.
+`monitor.forget(&ticket)` removes a retained check from every history and
+marks its audit withdrawn. Expired checks stay outside the rolling window.
+When evidence is invalidated, remove affected audits from the ledger and
+rebuild fitted snapshots. The host chooses which streams to pool.
+
+Read the [monitor study](studies/reliability.md) and
+[learned policy comparison](studies/trust.md) before choosing a policy.
+The experiments use different seeds. Run both from this directory.
+
+```sh
+nice -n 19 ionice -c 3 cargo run --locked --offline -j1 --example reliability
+nice -n 19 ionice -c 3 cargo run --locked --offline -j1 --example trust
+```
+
 ## Limits
 
 Inputs are bit masks over one to ten host-defined fields. One model

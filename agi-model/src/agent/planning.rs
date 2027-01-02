@@ -1,6 +1,7 @@
 use super::{Agent, Decision, Frame, Proposal, Window};
 use crate::{Budget, Offer, Reflection, Result};
 use std::cmp::Reverse;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Policy {
@@ -34,24 +35,34 @@ impl Agent {
     /// Check the riskiest immediately available definite inference.
     /// Unknown risk ranks between high and low. Menu order breaks ties.
     pub fn plan_review(&self, memory: &Reflection, windows: &[Window]) -> Result<Option<Proposal>> {
+        self.rank_checks(windows, &memory.version, |input| {
+            Ok(memory.assess(self.model(), input)?.map(|a| match a.risk {
+                Some(true) => 2,
+                None => 1,
+                Some(false) => 0,
+            }))
+        })
+    }
+
+    pub(crate) fn rank_checks(
+        &self,
+        windows: &[Window],
+        version: &Arc<()>,
+        rank: impl Fn(u64) -> Result<Option<u8>>,
+    ) -> Result<Option<Proposal>> {
         self.validate_menu(windows)?;
         let mut best = None;
         for &w in windows {
             if self.frame.earliest(w) != Some(self.now()) {
                 continue;
             }
-            if let Some(a) = memory.assess(self.model(), w.offer.input)? {
-                let rank = match a.risk {
-                    Some(true) => 2,
-                    None => 1,
-                    Some(false) => 0,
-                };
-                if best.is_none_or(|(r, _)| rank > r) {
-                    best = Some((rank, w.offer));
+            if let Some(priority) = rank(w.offer.input)? {
+                if best.is_none_or(|(r, _)| priority > r) {
+                    best = Some((priority, w.offer));
                 }
             }
         }
-        self.propose(best.map(|(_, o)| (self.now(), o)), windows, Some(memory))
+        self.propose(best.map(|(_, o)| (self.now(), o)), windows, Some(version))
     }
 
     fn validate_menu(&self, windows: &[Window]) -> Result<()> {
@@ -74,13 +85,14 @@ impl Agent {
         &self,
         choice: Option<(u64, Offer)>,
         windows: &[Window],
-        memory: Option<&Reflection>,
+        version: Option<&Arc<()>>,
     ) -> Result<Option<Proposal>> {
         let Some((start, offer)) = choice else {
             return Ok(None);
         };
         Ok(Some(Proposal {
-            review: memory.map(|m| std::sync::Arc::downgrade(&m.version)),
+            review: version.map(Arc::downgrade),
+            monitor: None,
             version: self.version.clone(),
             menu: windows.to_vec(),
             offer,

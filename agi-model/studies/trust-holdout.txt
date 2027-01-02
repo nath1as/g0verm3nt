@@ -1,0 +1,120 @@
+train setup=10080 checks=12972 misses=2048 arity=2 labels=[(0, true), (2, true), (3, false), (4, true), (6, true), (7, false), (8, true), (10, true), (11, false), (12, true), (14, true), (15, false), (18, false), (22, false), (26, false), (30, false), (32, true), (33, false), (34, true), (35, false), (36, true), (37, false), (38, true), (39, false), (40, true), (41, false), (42, true), (43, false), (44, true), (45, false), (46, true), (47, false), (48, false), (50, false), (51, false), (52, false), (54, false), (55, false), (56, false), (58, false), (59, false), (62, false), (63, false)]
+train checks=13453 arity=7 labels=[(0, false), (1, false), (3, false), (9, false), (11, false), (16, false), (17, false), (19, false), (23, true), (27, true), (31, true), (32, false), (33, false), (35, false), (41, false), (43, false), (49, false), (51, true), (55, true), (59, true), (63, true), (64, false), (65, false), (67, false), (71, true), (73, false), (75, true), (79, true), (80, false), (81, false), (83, false), (87, false), (95, true), (96, false), (97, false), (128, false), (129, false), (131, true), (144, false), (145, false), (147, false), (151, false), (159, true), (160, false), (161, false), (163, false), (169, true), (179, false), (183, true), (187, true), (191, true), (192, false), (193, false), (195, false), (201, false), (207, true), (209, false), (211, false), (215, false), (223, true)]
+holdout seeds 301..=332 folds=86
+
+Stable
+initial checks=3015 contexts [total, changes, delta vs lookup] labeled/inferred/open [[0, 0, 0], [35300, 0, 0], [0, 0, 0]]
+policy    correct wrong withheld utility
+fixed       35300     0        0   35300
+pooled      35300     0        0   35300
+local       35300     0        0   35300
+abstain         0     0    35300       0
+arity       35300     0        0   35300
+lookup      35300     0        0   35300
+learned     35300     0        0   35300
+middle checks=3026 contexts [total, changes, delta vs lookup] labeled/inferred/open [[0, 0, 0], [35188, 0, 0], [0, 0, 0]]
+policy    correct wrong withheld utility
+fixed       35188     0        0   35188
+pooled      35188     0        0   35188
+local       35188     0        0   35188
+abstain         0     0    35188       0
+arity       35188     0        0   35188
+lookup      35188     0        0   35188
+learned     35188     0        0   35188
+return checks=3020 contexts [total, changes, delta vs lookup] labeled/inferred/open [[0, 0, 0], [35381, 0, 0], [0, 0, 0]]
+policy    correct wrong withheld utility
+fixed       35381     0        0   35381
+pooled      35381     0        0   35381
+local       35381     0        0   35381
+abstain         0     0    35381       0
+arity       35381     0        0   35381
+lookup      35381     0        0   35381
+learned     35381     0        0   35381
+all checks=9061 contexts [total, changes, delta vs lookup] labeled/inferred/open [[0, 0, 0], [105869, 0, 0], [0, 0, 0]]
+policy    correct wrong withheld utility
+fixed      105869     0        0  105869
+pooled     105869     0        0  105869
+local      105869     0        0  105869
+abstain         0     0   105869       0
+arity      105869     0        0  105869
+lookup     105869     0        0  105869
+learned    105869     0        0  105869
+learned W/T/L vs pooled [0, 32, 0] vs lookup [0, 32, 0]
+
+Triple
+initial checks=3015 contexts [total, changes, delta vs lookup] labeled/inferred/open [[0, 0, 0], [35300, 0, 0], [0, 0, 0]]
+policy    correct wrong withheld utility
+fixed       35300     0        0   35300
+pooled      35300     0        0   35300
+local       35300     0        0   35300
+abstain         0     0    35300       0
+arity       35300     0        0   35300
+lookup      35300     0        0   35300
+learned     35300     0        0   35300
+middle checks=2986 contexts [total, changes, delta vs lookup] labeled/inferred/open [[0, 0, 0], [28491, 0, 0], [4634, 0, 0]]
+policy    correct wrong withheld utility
+fixed       28517  4608        0   19301
+pooled      26170  4239     2716   17692
+local       27255  4430     1440   18395
+abstain         0     0    33125       0
+arity       18366  4608    10151    9150
+lookup      26170  4239     2716   17692
+learned     26170  4239     2716   17692
+return checks=3020 contexts [total, changes, delta vs lookup] labeled/inferred/open [[0, 0, 0], [35210, 0, 0], [171, 0, 0]]
+policy    correct wrong withheld utility
+fixed       35381     0        0   35381
+pooled      35210     0      171   35210
+local       35335     0       46   35335
+abstain         0     0    35381       0
+arity       35381     0        0   35381
+lookup      35210     0      171   35210
+learned     35210     0      171   35210
+all checks=9021 contexts [total, changes, delta vs lookup] labeled/inferred/open [[0, 0, 0], [99001, 0, 0], [4805, 0, 0]]
+policy    correct wrong withheld utility
+fixed       99198  4608        0   89982
+pooled      96680  4239     2887   88202
+local       97890  4430     1486   89030
+abstain         0     0   103806       0
+arity       89047  4608    10151   79831
+lookup      96680  4239     2887   88202
+learned     96680  4239     2887   88202
+learned W/T/L vs pooled [0, 32, 0] vs lookup [0, 32, 0]
+
+Random
+initial checks=3015 contexts [total, changes, delta vs lookup] labeled/inferred/open [[0, 0, 0], [35300, 0, 0], [0, 0, 0]]
+policy    correct wrong withheld utility
+fixed       35300     0        0   35300
+pooled      35300     0        0   35300
+local       35300     0        0   35300
+abstain         0     0    35300       0
+arity       35300     0        0   35300
+lookup      35300     0        0   35300
+learned     35300     0        0   35300
+middle checks=2696 contexts [total, changes, delta vs lookup] labeled/inferred/open [[0, 0, 0], [1663, 0, 0], [26627, 0, 0]]
+policy    correct wrong withheld utility
+fixed       13970 14320        0  -14670
+pooled       1292  1410    25588   -1528
+local        2344  2517    23429   -2690
+abstain         0     0    28290       0
+arity        6782  6903    14605   -7024
+lookup       1292  1410    25588   -1528
+learned      1292  1410    25588   -1528
+return checks=3020 contexts [total, changes, delta vs lookup] labeled/inferred/open [[0, 0, 0], [32074, 0, 0], [3307, 0, 0]]
+policy    correct wrong withheld utility
+fixed       35381     0        0   35381
+pooled      32197     0     3184   32197
+local       29935     0     5446   29935
+abstain         0     0    35381       0
+arity       35381     0        0   35381
+lookup      32197     0     3184   32197
+learned     32197     0     3184   32197
+all checks=8731 contexts [total, changes, delta vs lookup] labeled/inferred/open [[0, 0, 0], [69037, 0, 0], [29934, 0, 0]]
+policy    correct wrong withheld utility
+fixed       84651 14320        0   56011
+pooled      68789  1410    28772   65969
+local       67579  2517    28875   62545
+abstain         0     0    98971       0
+arity       77463  6903    14605   63657
+lookup      68789  1410    28772   65969
+learned     68789  1410    28772   65969
+learned W/T/L vs pooled [0, 32, 0] vs lookup [0, 32, 0]
