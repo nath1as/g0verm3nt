@@ -49,6 +49,7 @@ talk --apply-distilled DIR INPUT
 talk --audit-teaching DIR
 talk --review-teaching FILE [INPUT]
 talk --compose-teaching FILE [--state NEW_DIR]
+talk --focus-teaching FILE [--state NEW_DIR]
 talk --apply-composed FILE DIR INPUT
 Talk normally. Explicit definitions can be learned locally. Use --no-learn to disable this.
 --offline disables external reading. Otherwise public queries use words from your message.
@@ -466,6 +467,7 @@ fn run(golem: bool) -> Result<()> {
                     | "--audit-teaching"
                     | "--review-teaching"
                     | "--compose-teaching"
+                    | "--focus-teaching"
                     | "--apply-composed"
             )
         )

@@ -1,0 +1,38 @@
+{
+  "question": "Can the courier cross while the footbridge is closed?",
+  "fields": [
+    "The footbridge is open",
+    "The bridge pass is valid",
+    "The ferry is running",
+    "The ferry ticket is valid"
+  ],
+  "sources": [
+    "../local-reasons/crossing-review.json"
+  ],
+  "answers": [
+    [
+      0,
+      false
+    ],
+    [
+      10,
+      false
+    ],
+    [
+      9,
+      false
+    ],
+    [
+      15,
+      false
+    ],
+    [
+      3,
+      false
+    ],
+    [
+      12,
+      true
+    ]
+  ]
+}

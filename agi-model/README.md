@@ -47,6 +47,16 @@ remains undecidable with the available questions.
 target/release/talk --compose-teaching studies/composition/inspection-checks.json
 ```
 
+[Relevance and importance](studies/attention/README.md) asks what a
+question could settle and what choosing it now would cost another
+goal. The planner accepts goal weights and a question budget. It can
+also remove reviewed concepts from a training prompt when the remaining
+concepts can express every surviving rule.
+
+```sh
+target/release/talk --focus-teaching studies/attention/priority.json
+```
+
 ## Talk to SynthSapience
 
 For the Golem interface, build the release learner in this directory

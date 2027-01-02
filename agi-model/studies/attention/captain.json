@@ -1,0 +1,38 @@
+{
+  "question": "Should Ada captain the relay team?",
+  "fields": [
+    "Ada is ready",
+    "Ben is ready",
+    "Cal is ready",
+    "The track is blue"
+  ],
+  "sources": [
+    "../local-reasons/relay-review.json"
+  ],
+  "answers": [
+    [
+      0,
+      false
+    ],
+    [
+      5,
+      true
+    ],
+    [
+      10,
+      false
+    ],
+    [
+      6,
+      false
+    ],
+    [
+      15,
+      true
+    ],
+    [
+      9,
+      false
+    ]
+  ]
+}

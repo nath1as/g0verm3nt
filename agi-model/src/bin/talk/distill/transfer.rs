@@ -1,9 +1,10 @@
 //! Rebuild features from their reviewed receipts. A parent table describes
 //! an argument to the target, never an observation of the target itself.
+pub(super) mod attention;
 mod paired;
 use super::*;
 use aessence_agent::learning::requirements::{Concept, LawFeature, Laws};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Row = (u64, bool);
 
@@ -14,6 +15,8 @@ struct Spec {
     fields: [String; 4],
     sources: Vec<String>,
     answers: Vec<Row>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    focus: Option<attention::Focus>,
 }
 
 struct Task {
@@ -21,6 +24,7 @@ struct Task {
     features: Vec<(String, u16)>,
     rows: Vec<Row>,
     snapshot: Value,
+    focus: Option<attention::Focus>,
 }
 
 fn read(file: &Path) -> Result<Value> {
@@ -80,10 +84,14 @@ impl Task {
             lesson,
             features,
             rows: spec.answers,
+            focus: spec.focus,
         })
     }
 
     fn study(&self) -> Result<Value> {
+        if self.focus.is_some() {
+            return Err("Use --focus-teaching for a weighted inquiry.".into());
+        }
         let basis = Basis::new(&self.features)?;
         let mut known = 0u16;
         let mut yes = 0u16;
@@ -130,15 +138,28 @@ struct Basis {
 impl Basis {
     fn new(features: &[(String, u16)]) -> Result<Self> {
         let mut concepts = Concept::bits(4)?;
-        let mut columns = vec![0xaaaa_u16, 0xcccc, 0xf0f0, 0xff00];
         for &(_, t) in features {
             let values = (0..16).map(|x| t & (1 << x) != 0).collect();
             concepts.push(LawFeature::from_column(4, values)?.concept);
-            columns.push(t);
         }
-        let mut family = BTreeSet::new();
+        let family = Self::supports(features).into_keys().collect::<Vec<_>>();
+        let schedule = local::Schedule::new(&family);
+        Ok(Self {
+            laws: Laws::new(&concepts, 2)?,
+            schedule,
+            family,
+        })
+    }
+
+    /// Each entry lists the parent sets that can express the same table.
+    /// Raw inputs are always present. Keep interchangeable parents distinct.
+    fn supports(features: &[(String, u16)]) -> BTreeMap<u16, BTreeSet<u8>> {
+        let mut columns = vec![0xaaaa_u16, 0xcccc, 0xf0f0, 0xff00];
+        columns.extend(features.iter().map(|f| f.1));
+        let mut family = BTreeMap::new();
+        let bit = |i: usize| if i < 4 { 0u8 } else { 1 << (i - 4) };
         for (i, &a) in columns.iter().enumerate() {
-            for &b in &columns[..i] {
+            for (j, &b) in columns[..i].iter().enumerate() {
                 let cells = [!a & !b, a & !b, !a & b, a & b];
                 for op in 0..16 {
                     let t = cells
@@ -146,17 +167,14 @@ impl Basis {
                         .enumerate()
                         .filter(|(j, _)| op & (1 << j) != 0)
                         .fold(0, |t, (_, cell)| t | cell);
-                    family.insert(t);
+                    family
+                        .entry(t)
+                        .or_insert_with(BTreeSet::new)
+                        .insert(bit(i) | bit(j));
                 }
             }
         }
-        let family = family.into_iter().collect::<Vec<_>>();
-        let schedule = local::Schedule::new(&family);
-        Ok(Self {
-            laws: Laws::new(&concepts, 2)?,
-            schedule,
-            family,
-        })
+        family
     }
 
     /// Optional extra observations are charged separately. Try to split
@@ -268,11 +286,19 @@ pub(super) fn apply(file: &Path, out: &Path, index: &str) -> Result<()> {
     if saved["snapshot"] != task.snapshot {
         return Err("The lesson or a parent review changed. Refit before applying.".into());
     }
-    let adapter = out.join("featured.gguf");
+    let (features, adapter) = if let Some(mask) = saved.get("focus_mask") {
+        let selected = attention::select(&task)?;
+        if *mask != selected.mask {
+            return Err("Attention selection changed. Refit before applying.".into());
+        }
+        (selected.features(&task), out.join("focused.gguf"))
+    } else {
+        (task.features.clone(), out.join("featured.gguf"))
+    };
     if saved["base"] != identity(&model::weights()?)? || saved["adapter"] != identity(&adapter)? {
         return Err("The model or adapter changed.".into());
     }
-    let prompt = paired::prompt(&task.lesson, &task.features, x);
+    let prompt = paired::prompt(&task.lesson, &features, x);
     let server = Server::start(Mode::Adapted(&adapter))?;
     let predicted = adapt::predict_binary(&server, &prompt, 1.0)?;
     println!(

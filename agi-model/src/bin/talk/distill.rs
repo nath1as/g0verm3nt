@@ -346,6 +346,8 @@ fn new_output(out: &str) -> Result<&Path> {
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     match args.as_slice() {
+        [cmd,file] if cmd=="--focus-teaching" => transfer::attention::run(Path::new(file),None),
+        [cmd,file,flag,out] if cmd=="--focus-teaching" && flag=="--state" => transfer::attention::run(Path::new(file),Some(out)),
         [cmd,file] if cmd=="--compose-teaching" => transfer::run(Path::new(file),None),
         [cmd,file,flag,out] if cmd=="--compose-teaching" && flag=="--state" => transfer::run(Path::new(file),Some(out)),
         [cmd,file,out,x] if cmd=="--apply-composed" => transfer::apply(Path::new(file),Path::new(out),x),
