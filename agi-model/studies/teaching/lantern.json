@@ -1,0 +1,5 @@
+{
+  "question": "Should the lantern light up in this game?",
+  "fields": ["The tile is marked", "The left lever is raised", "The right lever is raised", "A bell is ringing"],
+  "teacher_context": "The lantern lights up precisely when exactly one of the two levers is raised. If both are raised or both lowered, it stays dark. Ignore the tile and the bell."
+}

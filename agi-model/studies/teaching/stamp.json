@@ -1,0 +1,5 @@
+{
+  "question": "Should this card get a gold stamp?",
+  "fields": ["The card has a blue border", "A star is printed on the card", "The back is striped", "A triangle is printed on the card"],
+  "teacher_context": "In this board game a card gets a gold stamp exactly when the border is blue and there is no triangle. The star and stripes are irrelevant."
+}

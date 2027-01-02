@@ -1,0 +1,5 @@
+{
+  "question": "Does the choir sing on this turn?",
+  "fields": ["The drum sounds", "The stage is green", "The flute sounds", "The horn sounds"],
+  "teacher_context": "The choir sings if and only if at least two of drum, flute and horn sound. The stage colour has no effect."
+}
