@@ -150,6 +150,7 @@ fn mentioned(text: &str, name: &str) -> bool {
 }
 
 fn messages(
+    instruction: &str,
     mind: &Mind,
     history: &VecDeque<(String, String)>,
     text: &str,
@@ -177,7 +178,7 @@ fn messages(
         .enumerate()
         .map(|(i, s)| json!({"n":i+1,"source":limit(&s.label,200),"excerpt":s.excerpt}))
         .collect();
-    let mut messages = vec![json!({"role":"system","content":SYSTEM})];
+    let mut messages = vec![json!({"role":"system","content":instruction})];
     for (q, a) in history {
         messages.push(json!({"role":"user","content":limit(q,450)}));
         messages.push(json!({"role":"assistant","content":limit(a,700)}));
@@ -228,19 +229,52 @@ fn read(root: Option<&Path>, action: &str, query: &str) -> Result<Vec<Source>> {
         _ => Err("Invalid action or query. Use plain text with single spaces.".into()),
     }
 }
+// A numbered reference is local to the excerpts shown with this turn.
+fn checked_references(text: &str, count: usize) -> String {
+    let mut result = String::new();
+    let mut rest = text;
+    while let Some((before, tail)) = rest.split_once('[') {
+        result.push_str(before);
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0
+            && tail[digits..].starts_with(']')
+            && !tail[..digits]
+                .parse::<usize>()
+                .is_ok_and(|n| (1..=count).contains(&n))
+        {
+            rest = &tail[digits + 1..];
+            if (rest.is_empty() || rest.starts_with([' ', '.', ',', '?', '!', '\n']))
+                && result.ends_with(' ')
+            {
+                result.pop();
+            }
+        } else {
+            result.push('[');
+            rest = tail;
+        }
+    }
+    result.push_str(rest);
+    result
+}
 impl Conversation {
     fn respond<T: Trace>(
         &mut self,
-        model: &mut adapt::Runtime,
+        model: &mut impl inquiry::Learner,
         log: &mut Journal<T>,
         root: Option<&Path>,
         text: &str,
         explicit: Option<(&str, &str)>,
     ) -> Result<String> {
         let reply = self.inquire(model, log, root, text, explicit)?;
-        let answer = clean(&reply.answer);
-        let mut question = optional(&reply.question);
-        if question.eq_ignore_ascii_case("answer") || question.eq_ignore_ascii_case(&line(text)) {
+        let answer = checked_references(&clean(&reply.answer), self.sources.len());
+        let mut question = optional(&checked_references(&reply.question, self.sources.len()));
+        if question.eq_ignore_ascii_case("answer")
+            || question.eq_ignore_ascii_case(&line(text))
+            || self
+                .history
+                .iter()
+                .any(|(q, _)| question.eq_ignore_ascii_case(&line(q)))
+        {
             question.clear();
         }
         if answer.trim().is_empty() && question.is_empty() {
@@ -511,6 +545,7 @@ mod tests {
         .unwrap();
         let prompt = |sources: &[Source]| {
             messages(
+                SYSTEM,
                 log.mind(),
                 &chat.history,
                 "blue switch",

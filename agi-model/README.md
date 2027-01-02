@@ -34,6 +34,19 @@ learning. This lets it learn and ask a question in the same turn.
 It can miss a definition or misread a statement. Use `--no-learn` to
 disable automatic acquisition for a session.
 
+On ordinary turns the local model first classifies the request. When it
+recognizes a request for its perspective or the limits of its knowledge,
+it can check a stored meaning or revisit a reading. It leaves external
+search and training off for that turn. Ask it what it is unsure about
+and it will try to name a specific gap and a way to investigate it.
+These are suggestions from the model. Acknowledging a previous answer
+does not supply a new definition. The classifier can misread a message.
+Use `--offline` to guarantee that public search stays off.
+
+Numbered citations refer to the excerpts shown with that reply. The
+host checks that the numbers exist. It does not verify that each cited
+excerpt supports the claim.
+
 ### What changes when it learns
 
 * The journal records the term, meaning, quotation and source. If the
