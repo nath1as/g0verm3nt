@@ -21,6 +21,12 @@ nice -n 19 ionice -c 3 golem synth --distill-question "Should I take my camera o
 golem synth --apply-distilled 13 --state ./camera-run
 ```
 
+You can also [teach with sufficient reasons](studies/teaching/README.md).
+Supply six examples and name the fields that suffice for each answer.
+Golem can then explain a covered answer without running inference.
+The study tests the adapter separately, including changes to field order
+and wording.
+
 ## Talk to SynthSapience
 
 For the Golem interface, build the release learner in this directory

@@ -1,4 +1,6 @@
 //! Teacher labels belong to one local experiment. They never enter chat memory.
+mod grounds;
+mod teach;
 use super::{
     adapt,
     model::{self, Mode, Server},
@@ -110,11 +112,16 @@ impl Lesson {
     }
 
     fn prompt(&self, x: u64) -> String {
+        self.render(x, [0, 1, 2, 3], ["No", "Yes"])
+    }
+
+    fn render(&self, x: u64, order: [usize; 4], values: [&str; 2]) -> String {
         let mut s = format!("{}\n", self.question);
-        for (i, key) in self.fields.iter().enumerate() {
+        for i in order {
             s.push_str(&format!(
-                "{key}: {}\n",
-                if x & (1 << i) != 0 { "Yes" } else { "No" }
+                "{}: {}\n",
+                self.fields[i],
+                values[((x >> i) & 1) as usize]
             ));
         }
         s.push_str("Answer:");
@@ -286,12 +293,7 @@ fn train(lesson: Lesson, out: &Path) -> Result<()> {
     Ok(())
 }
 
-fn apply(out: &Path, index: &str) -> Result<()> {
-    let x = index
-        .parse::<u64>()
-        .ok()
-        .filter(|&x| x < 16)
-        .ok_or("expected an input number from 0 to 15")?;
+fn load_student(out: &Path) -> Result<(Lesson, Option<Vec<grounds::Example>>)> {
     let mut data: Value =
         serde_json::from_slice(&fs::read(out.join("student.json")).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -307,7 +309,54 @@ fn apply(out: &Path, index: &str) -> Result<()> {
         teacher_context: String::new(),
     };
     lesson.check()?;
+    let rows = data
+        .get("examples")
+        .map(|examples| serde_json::from_value::<Vec<grounds::Example>>(examples.clone()))
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    if let Some(examples) = &rows {
+        grounds::expand(examples)?;
+    }
+    Ok((lesson, rows))
+}
+
+fn apply(out: &Path, index: &str) -> Result<()> {
+    let x = index
+        .parse::<u64>()
+        .ok()
+        .filter(|&x| x < 16)
+        .ok_or("expected an input number from 0 to 15")?;
+    let (lesson, rows) = load_student(out)?;
+    let path = out.join("adaptive.gguf");
     let prompt = lesson.prompt(x);
+    if let Some(rows) = rows {
+        if let Some((index, answer)) = grounds::reason(&rows, x) {
+            let source = &rows[index];
+            let conditions = source
+                .requires
+                .iter()
+                .map(|&bit| {
+                    format!(
+                        "{} = {}",
+                        lesson.fields[bit],
+                        if x & (1 << bit) != 0 { "yes" } else { "no" }
+                    )
+                })
+                .collect::<Vec<_>>();
+            let why = if conditions.is_empty() {
+                "all settings".into()
+            } else {
+                conditions.join(", ")
+            };
+            println!(
+                "{prompt} {}\nUnder the supplied rule for row {} ({why}).",
+                if answer { "Yes" } else { "No" },
+                source.input
+            );
+            return Ok(());
+        }
+        eprintln!("No supplied reason covers this case. Using the model's prediction.");
+    }
     let student = Server::start(Mode::Adapted(&path))?;
     let y = adapt::predict_binary(&student, &prompt, 1.0)?;
     println!("{prompt} {}", if y { "Yes" } else { "No" });
@@ -325,9 +374,11 @@ fn new_output(out: &str) -> Result<&Path> {
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     match args.as_slice() {
         [cmd, file, flag, out] if cmd == "--distill" && flag == "--state" => {
-            let lesson: Lesson =
-                serde_json::from_slice(&fs::read(file).map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?;
+            let input: Value = serde_json::from_slice(&fs::read(file).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+            if input.get("examples").is_some() {
+                return teach::run(input, out);
+            }
+            let lesson: Lesson = serde_json::from_value(input).map_err(|e| e.to_string())?;
             lesson.check()?;
             train(lesson, new_output(out)?)
         }
@@ -336,8 +387,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             train(Lesson::propose(question, out)?, out)
         }
         [cmd, out, x] if cmd == "--apply-distilled" => apply(Path::new(out), x),
+        [cmd, out] if cmd == "--audit-teaching" => teach::audit(Path::new(out)),
         _ => Err(
-            "talk (--distill LESSON.json | --distill-question QUESTION) --state NEW_DIR  or  talk --apply-distilled DIR INPUT"
+            "talk (--distill LESSON.json | --distill-question QUESTION) --state NEW_DIR  or  talk --apply-distilled DIR INPUT  or  talk --audit-teaching DIR"
                 .into(),
         ),
     }

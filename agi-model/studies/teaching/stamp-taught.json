@@ -1,0 +1,55 @@
+{
+  "question": "Should this card get a gold stamp?",
+  "fields": [
+    "The card has a blue border",
+    "A star is printed on the card",
+    "The back is striped",
+    "A triangle is printed on the card"
+  ],
+  "examples": [
+    {
+      "input": 0,
+      "answer": false,
+      "requires": [
+        0
+      ]
+    },
+    {
+      "input": 11,
+      "answer": false,
+      "requires": [
+        3
+      ]
+    },
+    {
+      "input": 5,
+      "answer": true,
+      "requires": [
+        0,
+        3
+      ]
+    },
+    {
+      "input": 4,
+      "answer": false,
+      "requires": [
+        0
+      ]
+    },
+    {
+      "input": 3,
+      "answer": true,
+      "requires": [
+        0,
+        3
+      ]
+    },
+    {
+      "input": 10,
+      "answer": false,
+      "requires": [
+        3
+      ]
+    }
+  ]
+}

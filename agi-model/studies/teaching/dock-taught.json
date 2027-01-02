@@ -1,0 +1,54 @@
+{
+  "question": "Can this shipment leave the dock?",
+  "fields": [
+    "Seal intact",
+    "Destination domestic",
+    "Dispatch release signed",
+    "Truck painted white"
+  ],
+  "examples": [
+    {
+      "input": 0,
+      "answer": false,
+      "requires": [
+        0
+      ]
+    },
+    {
+      "input": 11,
+      "answer": false,
+      "requires": [
+        2
+      ]
+    },
+    {
+      "input": 5,
+      "answer": true,
+      "requires": [
+        0,
+        2
+      ]
+    },
+    {
+      "input": 4,
+      "answer": false,
+      "requires": [
+        0
+      ]
+    },
+    {
+      "input": 3,
+      "answer": false,
+      "requires": [
+        2
+      ]
+    },
+    {
+      "input": 6,
+      "answer": false,
+      "requires": [
+        0
+      ]
+    }
+  ]
+}

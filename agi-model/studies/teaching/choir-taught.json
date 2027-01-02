@@ -1,0 +1,59 @@
+{
+  "question": "Does the choir sing on this turn?",
+  "fields": [
+    "The drum sounds",
+    "The stage is green",
+    "The flute sounds",
+    "The horn sounds"
+  ],
+  "examples": [
+    {
+      "input": 0,
+      "answer": false,
+      "requires": [
+        0,
+        2
+      ]
+    },
+    {
+      "input": 11,
+      "answer": true,
+      "requires": [
+        0,
+        3
+      ]
+    },
+    {
+      "input": 5,
+      "answer": true,
+      "requires": [
+        0,
+        2
+      ]
+    },
+    {
+      "input": 6,
+      "answer": false,
+      "requires": [
+        0,
+        3
+      ]
+    },
+    {
+      "input": 12,
+      "answer": true,
+      "requires": [
+        2,
+        3
+      ]
+    },
+    {
+      "input": 3,
+      "answer": false,
+      "requires": [
+        2,
+        3
+      ]
+    }
+  ]
+}

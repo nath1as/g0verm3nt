@@ -150,3 +150,148 @@ fn replay_frozen_comparison_without_a_model_or_answer_key_in_the_learner() {
         [("review", 3), ("review", 9), ("review", 12), ("review", 13)]
     );
 }
+
+fn answer_key(name: &str, x: u64) -> bool {
+    match name {
+        "lantern" => (x & 6).count_ones() == 1,
+        "stamp" => x & 9 == 1,
+        "choir" => (x & 13).count_ones() >= 2,
+        "dock" => x & 5 == 5,
+        "review" => x & 10 != 0,
+        _ => panic!("missing study key"),
+    }
+}
+
+#[test]
+fn matched_teaching_replays_the_same_questions_and_grades_independently() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("studies/teaching");
+    let mut scores = [0; 6];
+    let mut scored = 0;
+    let mut mistakes = 0;
+    for line in include_str!("../../../../studies/teaching/runs.ndjson").lines() {
+        let run: Value = serde_json::from_str(line).unwrap();
+        let name = run["name"].as_str().unwrap();
+        let source: Value =
+            serde_json::from_slice(&fs::read(dir.join(format!("{name}-taught.json"))).unwrap())
+                .unwrap();
+        let examples: Vec<grounds::Example> =
+            serde_json::from_value(source["examples"].clone()).unwrap();
+        let original: Vec<(u64, bool)> =
+            serde_json::from_value(run["raw"]["training"].clone()).unwrap();
+        let expanded = grounds::expand(&examples).unwrap();
+        let taught = &run["teaching"];
+        assert_eq!(json!(expanded[..BUDGET]), taught["training"]);
+        assert_eq!(json!(expanded[BUDGET..]), taught["derived"]);
+        assert_eq!(taught["test_inputs"], json!(TEST));
+        assert_eq!(taught["base"], run["raw"]["base"]);
+        assert_eq!(taught["base"], run["fixed"]["base"]);
+        let fresh = matches!(name, "lantern" | "stamp" | "choir");
+        let mut trial = Mind::default().trial(Access::Fresh, BUDGET as u8).unwrap();
+        let mut raw = Mind::default().trial(Access::Fresh, BUDGET as u8).unwrap();
+        for (i, &(x, y)) in expanded.iter().enumerate() {
+            assert!(MENU.contains(&x));
+            assert_eq!(answer_key(name, x), y);
+            assert_eq!(taught["edited"][x as usize], y);
+            if i < BUDGET {
+                assert_eq!(taught["direct"][x as usize], y);
+                assert_eq!(original[i].0, x);
+                assert_eq!(raw.ask_among(&MENU).unwrap().unwrap().input, x);
+                raw.observe(x, original[i].1).unwrap();
+                trial.observe(x, y).unwrap();
+                if fresh && original[i].1 != y {
+                    mistakes += 1;
+                }
+            }
+        }
+        let conditional = trial
+            .assess()
+            .unwrap()
+            .forecasts
+            .map(|f| f.observed.or(f.conditional));
+        assert_eq!(json!(conditional), taught["conditional"]);
+        for x in 0..16 {
+            let why = grounds::reason(&examples, x);
+            assert_eq!(json!(why), taught["reasons"][x as usize]);
+            assert_eq!(why.unwrap().1, answer_key(name, x));
+            assert_eq!(taught["grounded"][x as usize], answer_key(name, x));
+        }
+        if fresh {
+            scored += 1;
+            for x in TEST {
+                for (i, a) in [
+                    &taught["base"],
+                    &run["raw"]["edited"],
+                    &run["fixed"]["edited"],
+                    &taught["direct"],
+                    &taught["edited"],
+                    &taught["grounded"],
+                ]
+                .iter()
+                .enumerate()
+                {
+                    scores[i] +=
+                        usize::from(a[x as usize].as_bool().unwrap() == answer_key(name, x));
+                }
+            }
+        }
+    }
+    assert_eq!(scored, 3);
+    assert_eq!(mistakes, 6);
+    assert_eq!(scores, [9, 10, 12, 13, 16, 18]);
+}
+
+#[test]
+fn reordering_fields_preserves_their_meanings() {
+    let lesson = Lesson {
+        question: "Test?".into(),
+        fields: ["A", "B", "C", "D"].map(str::to_owned),
+        teacher_context: "unseen".into(),
+    };
+    assert_eq!(
+        lesson.render(5, [3, 2, 1, 0], ["No", "Yes"]),
+        "Test?\nD: No\nC: Yes\nB: No\nA: Yes\nAnswer:"
+    );
+    assert_eq!(
+        lesson.render(5, [0, 1, 2, 3], ["False", "True"]),
+        "Test?\nA: True\nB: False\nC: True\nD: False\nAnswer:"
+    );
+}
+
+#[test]
+fn presentation_audit_replays_original_predictions_and_grades_variants() {
+    let runs = include_str!("../../../../studies/teaching/runs.ndjson");
+    let variants = include_str!("../../../../studies/teaching/presentation.ndjson");
+    let mut scores = [[0; 3]; 3];
+    let mut robust = [0; 3];
+    assert_eq!(variants.lines().count(), 3);
+    for (run, audit) in runs.lines().zip(variants.lines()) {
+        let run: Value = serde_json::from_str(run).unwrap();
+        let audit: Value = serde_json::from_str(audit).unwrap();
+        let name = run["name"].as_str().unwrap();
+        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("studies/teaching/{name}-taught.json"));
+        let lesson: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        assert_eq!(audit["question"], lesson["question"]);
+        assert_eq!(audit["inputs"], json!(TEST));
+        for (i, arm) in ["base", "direct", "edited"].into_iter().enumerate() {
+            let mut consistent = [true; TEST.len()];
+            for (j, variant) in ["original", "reversed", "truth_words"]
+                .into_iter()
+                .enumerate()
+            {
+                let answers: [bool; TEST.len()] =
+                    serde_json::from_value(audit[arm][variant].clone()).unwrap();
+                for (pos, (x, y)) in TEST.into_iter().zip(answers).enumerate() {
+                    if j == 0 {
+                        assert_eq!(run["teaching"][arm][x as usize], y);
+                    }
+                    scores[i][j] += usize::from(answer_key(name, x) == y);
+                    consistent[pos] &= answer_key(name, x) == y;
+                }
+            }
+            robust[i] += consistent.into_iter().filter(|v| *v).count();
+        }
+    }
+    assert_eq!(scores, [[9, 13, 9], [13, 12, 12], [16, 13, 14]]);
+    assert_eq!(robust, [7, 6, 10]);
+}

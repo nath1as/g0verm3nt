@@ -1,0 +1,55 @@
+{
+  "question": "Does the submission need another review?",
+  "fields": [
+    "Submitted in the morning",
+    "Author is new",
+    "Contains an illustration",
+    "Flags a major change"
+  ],
+  "examples": [
+    {
+      "input": 0,
+      "answer": false,
+      "requires": [
+        1,
+        3
+      ]
+    },
+    {
+      "input": 11,
+      "answer": true,
+      "requires": [
+        1
+      ]
+    },
+    {
+      "input": 5,
+      "answer": false,
+      "requires": [
+        1,
+        3
+      ]
+    },
+    {
+      "input": 3,
+      "answer": true,
+      "requires": [
+        1
+      ]
+    },
+    {
+      "input": 12,
+      "answer": true,
+      "requires": [
+        3
+      ]
+    },
+    {
+      "input": 9,
+      "answer": true,
+      "requires": [
+        3
+      ]
+    }
+  ]
+}

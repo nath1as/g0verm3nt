@@ -1,0 +1,59 @@
+{
+  "question": "Should the lantern light up in this game?",
+  "fields": [
+    "The tile is marked",
+    "The left lever is raised",
+    "The right lever is raised",
+    "A bell is ringing"
+  ],
+  "examples": [
+    {
+      "input": 0,
+      "answer": false,
+      "requires": [
+        1,
+        2
+      ]
+    },
+    {
+      "input": 11,
+      "answer": true,
+      "requires": [
+        1,
+        2
+      ]
+    },
+    {
+      "input": 5,
+      "answer": true,
+      "requires": [
+        1,
+        2
+      ]
+    },
+    {
+      "input": 6,
+      "answer": false,
+      "requires": [
+        1,
+        2
+      ]
+    },
+    {
+      "input": 3,
+      "answer": true,
+      "requires": [
+        1,
+        2
+      ]
+    },
+    {
+      "input": 9,
+      "answer": false,
+      "requires": [
+        1,
+        2
+      ]
+    }
+  ]
+}
