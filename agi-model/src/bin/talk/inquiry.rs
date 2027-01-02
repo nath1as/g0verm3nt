@@ -115,6 +115,25 @@ fn meaning(model: &mut impl Learner, mind: &Mind, name: &str) -> Result<Reply> {
     Ok(reply)
 }
 
+fn source_kind(action: &str) -> &'static str {
+    match action {
+        "wiki" => "Wikipedia",
+        "web" => "Web",
+        "read" | "files" => "Local file",
+        _ => "Source",
+    }
+}
+
+fn reading(root: Option<&Path>, action: &str, query: &str) -> Result<Vec<Source>> {
+    let kind = source_kind(action);
+    let sources =
+        read(root, action, query).map_err(|e| format!("{kind} reading failed. {}", clean(&e)))?;
+    if sources.is_empty() {
+        return Err(format!("{kind} reading returned no matching sources."));
+    }
+    Ok(sources)
+}
+
 fn result(outcome: Result<String>) -> String {
     outcome.unwrap_or_else(|e| {
         eprintln!("Inquiry remains open. {}", clean(&e));
@@ -146,11 +165,8 @@ impl Conversation {
             Some(("think", _)) => outcomes.push("Reconsider the last exchange.".to_owned()),
             Some((action, q)) => {
                 self.sources.clear();
-                self.sources = read(root, action, q)?;
+                self.sources = reading(root, action, q)?;
                 self.history.clear();
-                if self.sources.is_empty() {
-                    return Err("No matching sources found.".into());
-                }
             }
             None => self.sources.clear(),
         }
@@ -283,6 +299,10 @@ impl Conversation {
                 }
                 action => {
                     read_once = true;
+                    if action == "wiki" {
+                        web::check_title(&query)
+                            .map_err(|e| format!("Wikipedia reading failed. {e}"))?;
+                    }
                     if matches!(action, "web" | "wiki")
                         && !public_phrase(self.public_search, text, &query)
                     {
@@ -291,24 +311,17 @@ impl Conversation {
                             ask("Send this exact query? [y/N] ")?.as_deref(),
                             Some("yes" | "y")
                         ) {
-                            outcomes.push("User declined search.".into());
-                            continue;
+                            return Err(format!(
+                                "{} search declined. No request was sent.",
+                                source_kind(action)
+                            ));
                         }
                     }
-                    match read(root, action, &query) {
-                        Ok(s) if s.is_empty() => outcomes.push("No sources found.".into()),
-                        Ok(s) => {
-                            self.history.clear();
-                            outcomes.clear();
-                            self.sources = s;
-                            examine = !self.no_learn;
-                            outcomes.push("Use only these excerpts for this reading.".into());
-                        }
-                        Err(e) => {
-                            eprintln!("Search failed. {}", clean(&e));
-                            outcomes.push("Search failed.".into());
-                        }
-                    }
+                    self.sources = reading(root, action, &query)?;
+                    self.history.clear();
+                    outcomes.clear();
+                    examine = !self.no_learn;
+                    outcomes.push("Use only these excerpts for this reading.".into());
                 }
             }
         }
@@ -438,6 +451,49 @@ mod tests {
         assert!(!model.prompts[3].contains("web"));
         assert!(chat.history.is_empty());
         assert!(definition(&define("a boat"), "Vela means a boat.", &chat.sources).is_err());
+    }
+
+    #[test]
+    fn empty_local_search_stops_without_another_model_action() {
+        let dir = std::env::temp_dir().join(format!("synth-empty-inquiry-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut log = journal();
+        let mut chat = Conversation::default();
+        let mut model = Script {
+            replies: VecDeque::from([
+                action("skip", ""),
+                action("files", "missing"),
+                action("answer", "hallucinated"),
+            ]),
+            ..Default::default()
+        };
+        let error = chat
+            .inquire(&mut model, &mut log, Some(&dir), "Find missing", None)
+            .unwrap_err();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(error.contains("Local file reading returned no matching sources."));
+        assert_eq!(model.replies.len(), 1);
+    }
+
+    #[test]
+    fn invalid_wikipedia_title_stops_with_specific_error_and_no_followup() {
+        let mut log = journal();
+        let mut chat = Conversation::default();
+        let mut model = Script {
+            replies: VecDeque::from([
+                action("skip", ""),
+                action("wiki", "../bad"),
+                action("answer", "there is no internet"),
+            ]),
+            ..Default::default()
+        };
+        let error = chat
+            .inquire(&mut model, &mut log, None, "Read about this", None)
+            .unwrap_err();
+        assert!(
+            error.contains("Wikipedia reading failed. Supply a single English Wikipedia title.")
+        );
+        assert_eq!(model.replies.len(), 1);
     }
 
     #[test]

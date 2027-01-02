@@ -128,6 +128,7 @@ fn recall<'a>(mind: &'a Mind, text: &str) -> Vec<&'a Lesson> {
 }
 
 const SYSTEM: &str = r#"You are SynthSapience, a local learner. Choose one allowed action. The host will give you the result and another choice. Use empty strings for unused fields.
+Your host can read English Wikipedia introductions, search public snippets with permission, and check local definitions against their sources. If asked to read Wikipedia, choose wiki when available. When excerpts are present, answer from them and cite them. Never claim you lack internet access based on one request.
 ask: When the user mentions an unfamiliar term in their own vocabulary and its meaning is missing, choose ask and copy just that term from the latest request into query. The host asks the user what it means. If the user asks for a reading instead, choose files or web.
 meaning: For a direct definition question about ONE known term, choose meaning with its exact name in query. This returns the checked meaning directly.
 recall: To reason about known terms or compare them, request each needed term once by exact name. Use the already checked predictions in reading_status. Never recall an unknown term.

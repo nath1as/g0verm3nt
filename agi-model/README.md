@@ -77,8 +77,10 @@ and decide whether to send it. `--public-search` lets it send a short
 phrase copied from your current message without confirmation. Use that
 option only with public material. Other queries still need permission.
 Search reads up to four DuckDuckGo snippets with Wikipedia as fallback.
-Article reading takes up to 3,500 characters from English Wikipedia.
-No arbitrary result links are opened.
+Wikipedia reading requests the plain-text introduction and uses up to
+3,500 characters. A redirected title cites the resolved article.
+If a request fails, is declined or finds nothing, the turn ends with
+that outcome. No arbitrary result links are opened.
 
 ### Storage and manual controls
 
