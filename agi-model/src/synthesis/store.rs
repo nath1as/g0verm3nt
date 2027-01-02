@@ -233,4 +233,94 @@ mod tests {
         assert!(journal.submit(bad).is_err());
         assert_eq!(journal.mind().revision(), 0);
     }
+
+    #[test]
+    fn grounded_terms_replay_by_scope_and_retract_ambiguity() {
+        let mut journal = Journal::open(new_present(), "terms-a").unwrap();
+        journal
+            .submit(Event::Define {
+                term: "bank".into(),
+                meaning: "river edge".into(),
+                ground: "A bank can mean a river edge.".into(),
+                source: Some("local note".into()),
+            })
+            .unwrap();
+        journal
+            .submit(Event::Define {
+                term: "BANK".into(),
+                meaning: "financial institution".into(),
+                ground: "A bank can mean a financial institution.".into(),
+                source: None,
+            })
+            .unwrap();
+        assert_eq!(journal.mind().meanings("Bank").len(), 2);
+        assert!(journal.mind().resolve("bank").is_none());
+        let present = journal.into_present();
+        let mut replayed = Journal::open(present, "terms-a").unwrap();
+        assert_eq!(replayed.mind().terms().len(), 2);
+        assert_eq!(
+            Journal::open(replayed.into_present(), "terms-b")
+                .unwrap()
+                .mind()
+                .terms()
+                .len(),
+            0
+        );
+        replayed = Journal::open(new_present(), "terms-c").unwrap();
+        replayed
+            .submit(Event::Define {
+                term: "bank".into(),
+                meaning: "river edge".into(),
+                ground: "A bank can mean a river edge.".into(),
+                source: None,
+            })
+            .unwrap();
+        replayed
+            .submit(Event::Define {
+                term: "bank".into(),
+                meaning: "financial institution".into(),
+                ground: "A bank can mean a financial institution.".into(),
+                source: None,
+            })
+            .unwrap();
+        let id = replayed.mind().terms()[0].id;
+        replayed.submit(Event::Forget { id }).unwrap();
+        assert_eq!(
+            replayed.mind().resolve("BANK").unwrap().meaning,
+            "financial institution"
+        );
+    }
+
+    #[test]
+    fn grounded_terms_reject_unquoted_or_unclean_text_and_stay_out_of_switch_evidence() {
+        let mut journal = Journal::open(new_present(), "terms-validation").unwrap();
+        let invalid = [
+            ("term", "meaning", "no matching quotes", None),
+            ("term", "not here", "term appears here", None),
+            ("term", "meaning", "term meaning\n", None),
+            (" term", "meaning", "term meaning", None),
+            ("<|term", "meaning", "<|term meaning", None),
+        ];
+        for (term, meaning, ground, source) in invalid {
+            assert!(journal
+                .submit(Event::Define {
+                    term: term.into(),
+                    meaning: meaning.into(),
+                    ground: ground.into(),
+                    source: source.map(str::to_owned),
+                })
+                .is_err());
+        }
+        journal
+            .submit(Event::Define {
+                term: "term".into(),
+                meaning: "meaning".into(),
+                ground: "term means meaning".into(),
+                source: None,
+            })
+            .unwrap();
+        assert_eq!(journal.mind().terms().len(), 1);
+        assert!(journal.mind().definitions().is_empty());
+        assert!(journal.mind().evidence(1).is_none());
+    }
 }

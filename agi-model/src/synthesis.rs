@@ -23,6 +23,12 @@ pub enum Event {
         text: String,
         sources: Vec<String>,
     },
+    Define {
+        term: String,
+        meaning: String,
+        ground: String,
+        source: Option<String>,
+    },
     Forget {
         id: u64,
     },
@@ -307,9 +313,21 @@ pub struct Lesson {
     pub sources: Vec<String>,
 }
 
+/// A grounded term entry in the local journal. Multiple active entries may
+/// give a term competing meanings until one is withdrawn.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Term {
+    pub id: u64,
+    pub term: String,
+    pub meaning: String,
+    pub ground: String,
+    pub source: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Mind {
     lessons: Vec<Lesson>,
+    terms: Vec<Term>,
     revision: u64,
     tasks: Vec<Task>,
     bank: Vec<Definition>,
@@ -327,6 +345,23 @@ pub struct Status {
 impl Mind {
     pub fn lessons(&self) -> &[Lesson] {
         &self.lessons
+    }
+
+    pub fn terms(&self) -> &[Term] {
+        &self.terms
+    }
+
+    pub fn meanings(&self, term: &str) -> Vec<&Term> {
+        self.terms
+            .iter()
+            .filter(|entry| entry.term.eq_ignore_ascii_case(term))
+            .collect()
+    }
+
+    pub fn resolve(&self, term: &str) -> Option<&Term> {
+        let mut meanings = self.meanings(term).into_iter();
+        let first = meanings.next()?;
+        meanings.next().is_none().then_some(first)
     }
 
     pub fn revision(&self) -> u64 {
@@ -399,13 +434,56 @@ impl Mind {
                     sources,
                 });
             }
+            Event::Define {
+                term,
+                meaning,
+                ground,
+                source,
+            } => {
+                let clean = |s: &str, max: usize| {
+                    !s.is_empty()
+                        && s.len() <= max
+                        && !s.chars().any(char::is_control)
+                        && s.split_whitespace().collect::<Vec<_>>().join(" ") == s
+                        && !s.contains("<|")
+                        && !s.contains("|>")
+                };
+                let contains_ci = |haystack: &str, needle: &str| {
+                    haystack
+                        .to_ascii_lowercase()
+                        .contains(&needle.to_ascii_lowercase())
+                };
+                if !clean(&term, 96)
+                    || !clean(&meaning, 256)
+                    || !clean(&ground, 2048)
+                    || source.as_ref().is_some_and(|s| !clean(s, 2048))
+                    || !contains_ci(&ground, &term)
+                    || !contains_ci(&ground, &meaning)
+                {
+                    return Err("invalid grounded term");
+                }
+                if self.terms.iter().any(|entry| {
+                    entry.term.eq_ignore_ascii_case(&term)
+                        && entry.meaning.eq_ignore_ascii_case(&meaning)
+                }) {
+                    return Err("duplicate term meaning");
+                }
+                self.terms.push(Term {
+                    id: next,
+                    term,
+                    meaning,
+                    ground,
+                    source,
+                });
+            }
             Event::Forget { id } => {
-                let i = self
-                    .lessons
-                    .iter()
-                    .position(|l| l.id == id)
-                    .ok_or("unknown lesson")?;
-                self.lessons.remove(i);
+                if let Some(i) = self.lessons.iter().position(|l| l.id == id) {
+                    self.lessons.remove(i);
+                } else if let Some(i) = self.terms.iter().position(|t| t.id == id) {
+                    self.terms.remove(i);
+                } else {
+                    return Err("unknown lesson or term");
+                }
             }
             Event::Begin { id, budget } => {
                 if !(1..=16).contains(&budget) {

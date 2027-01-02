@@ -28,6 +28,12 @@ pub fn weights() -> Result<PathBuf, String> {
     Ok(base.join(format!("blobs/sha256-{digest}")))
 }
 
+pub enum Mode<'a> {
+    Chat,
+    Features,
+    Adapted(&'a Path),
+}
+
 pub struct Server {
     child: Child,
     dir: PathBuf,
@@ -41,7 +47,7 @@ impl Drop for Server {
     }
 }
 impl Server {
-    pub fn start() -> Result<Self, String> {
+    pub fn start(mode: Mode<'_>) -> Result<Self, String> {
         let model = weights()?;
         if !model.is_file() {
             return Err(format!("missing GGUF {}", model.display()));
@@ -65,11 +71,26 @@ impl Server {
             .mode(0o700)
             .create(&dir)
             .map_err(|e| e.to_string())?;
-        eprintln!("Loading the local language model…");
+
         let mut cmd = Command::new(server);
         for (k, _) in env::vars_os() {
             if k.as_encoded_bytes().starts_with(b"LLAMA_ARG_") {
                 cmd.env_remove(k);
+            }
+        }
+        match mode {
+            Mode::Chat => {}
+            Mode::Features => {
+                cmd.args([
+                    "--embeddings",
+                    "--pooling",
+                    "none",
+                    "--embd-normalize",
+                    "-1",
+                ]);
+            }
+            Mode::Adapted(path) => {
+                cmd.arg("--lora").arg(path).arg("--lora-init-without-apply");
             }
         }
         let child = cmd
@@ -124,7 +145,7 @@ impl Server {
             "*",
             "-fsS",
             "--max-filesize",
-            "1048576",
+            "16777216",
             "--max-time",
             timeout,
             "--unix-socket",
@@ -135,11 +156,34 @@ impl Server {
     }
 
     pub fn reply(&self, messages: &[Value], schema: Value) -> Result<String, String> {
-        let payload = json!({"model":"local","messages":messages,"temperature":0.2,"max_tokens":700,
+        let payload = json!({"model":"local","messages":messages,"temperature":0.0,"max_tokens":700,
             "chat_template_kwargs":{"enable_thinking":false},
             "response_format":{"type":"json_schema","json_schema":{"name":"dialogue","schema":schema}}});
+        let data = self.post("v1/chat/completions", payload)?;
+        let choice = &data["choices"][0];
+        if choice["finish_reason"] == "length" {
+            return Err("reply exceeded the local token budget, ask for a shorter answer".into());
+        }
+        Ok(choice["message"]["content"]
+            .as_str()
+            .ok_or("missing local model reply")?
+            .to_owned())
+    }
+    pub fn vocab(&self) -> Result<usize, String> {
+        let out = self
+            .curl("v1/models", "5")
+            .output()
+            .map_err(|e| e.to_string())?;
+        let data: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+        data["data"][0]["meta"]["n_vocab"]
+            .as_u64()
+            .filter(|n| (1..=300_000).contains(n))
+            .map(|n| n as usize)
+            .ok_or("invalid vocabulary size".into())
+    }
+    pub fn post(&self, path: &str, payload: Value) -> Result<Value, String> {
         let mut request = self
-            .curl("v1/chat/completions", "120")
+            .curl(path, "120")
             .args([
                 "-H",
                 "Content-Type: application/json",
@@ -164,14 +208,6 @@ impl Server {
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
-        let data: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-        let choice = &data["choices"][0];
-        if choice["finish_reason"] == "length" {
-            return Err("reply exceeded the local token budget, ask for a shorter answer".into());
-        }
-        Ok(choice["message"]["content"]
-            .as_str()
-            .ok_or("missing local model reply")?
-            .to_owned())
+        serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
     }
 }

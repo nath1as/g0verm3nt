@@ -15,34 +15,46 @@ From `agi-model` on Linux, run
 nice -n 19 ionice -c 3 cargo run --release --locked --offline -j1 --bin talk
 ```
 
-Start with a sentence in your own words. For example, try “I think a
-question can change while its wording stays the same. Ask me for a case
-that would help you distinguish the two.” The model can ask a follow-up
-and propose a lesson. Review the proposal before you keep it.
+Talk normally. For example, try “I use the term seravil in my own
+vocabulary. Ask me what it means.” When asked, answer “A brass key
+passed from teacher to student.” End the session with Ctrl-D. Restart
+it and ask “What does seravil mean?” No training command is required.
 
-| Command | Effect |
-|---|---|
-| `/ask [topic]` | Invite a specific question about an unresolved distinction. |
-| `/think [focus]` | Reconsider the last exchange, including the last reading, and look for another explanation. |
-| `/remember TEXT` | Save your own statement in the current scope. |
-| `/learn` | Accept the pending lesson before the next turn. |
-| `/learn TEXT` | Save your edited version with the current source labels. |
-| `/memory` and `/forget ID` | List lessons or withdraw one and clear the session. |
-| `/find TERMS` and `/read FILE` | Search an allowed folder or read the start of a relative file. |
-| `/web QUERY` | Immediately send the query to DuckDuckGo, with English Wikipedia as fallback. Read up to four search snippets. |
-| `/wiki TITLE` | Immediately request the named English Wikipedia article and read up to 3,500 characters of paragraph text. |
-| `/sources` | Show the latest excerpts and their origins. |
-| `/teach ID` | Run the grounded switch learner below in this same journal. |
-| `/clear`, `/help`, `/quit` | Clear the session, list commands or unload the model and exit. |
+The model decides whether to ask a question, consult a known meaning,
+read a source, reconsider an alternative or answer. A separate decision
+asks whether the latest statement or reading gives a definition worth
+learning. This lets it learn and ask a question in the same turn.
+It can miss a definition or misread a statement. Use `--no-learn` to
+disable automatic acquisition for a session.
+
+### What changes when it learns
+
+* The journal records the term, meaning, quotation and source. If the
+  model first asked for a term from your message, the next answer can
+  supply its meaning without repeating the name. The host checks that
+  the quoted words occur together. Interpretation remains fallible.
+* For a unique meaning, Rust fits a low-rank update to the local Qwen3
+  output matrix using hidden states from the definition. A fresh decode
+  gets just a fixed question about the term. The host keeps the learned
+  weights only if the resulting text reproduces the meaning exactly.
+  The original GGUF stays intact. A failed fit leaves the testimony in
+  the journal and the prediction open.
+* The agent can request a direct definition or use checked predictions
+  as inputs to a further judgment. Competing meanings reopen the question.
+  The planner runs separately so a trained phrase cannot bias unrelated
+  generation through its weights. Interpretations can still be wrong.
+  See [the weight experiment](studies/dialogue.md) for what was tested.
 
 ### Local runtime and reading permissions
 
 The terminal looks for the local Ollama `qwen3:8b` model files. Ollama
-need not be running. Use `SYNTH_GGUF` to point to a different local chat
-GGUF. Install a recent `llama-server` with Unix socket support and
-`curl`. The launcher prefers `/usr/bin/llama-server`, then searches PATH.
-`SYNTH_SERVER` overrides that choice. It starts lazily on the first chat
-request and communicates over a private Unix socket.
+need not be running. `SYNTH_GGUF` overrides the model path. Weight
+training targets Qwen3 with a separate output matrix. Other architectures
+may support ordinary chat only. Install a recent `llama-server` with
+Unix socket support and `curl`. The launcher prefers
+`/usr/bin/llama-server`, then searches PATH. `SYNTH_SERVER` overrides
+that choice. Inference uses a private Unix socket. Switching between
+chat, fitting and checking reloads the model to limit GPU memory use.
 
 Without `--files`, the model has no local document search. Grant a
 specific folder containing material you want it to consult. For example,
@@ -52,39 +64,39 @@ after building the release binary, run
 nice -n 19 ionice -c 3 target/release/talk --files studies --scope research
 ```
 
-The model can search that folder directly. Use a trusted, stable directory.
-Search skips hidden paths, symlinks, common secret filenames and files over
-512 KiB. It examines up to 2,000 entries and takes up to four 1,200-character
-excerpts. Direct reads take the first 3,500 characters of an allowed text
-file. This filter cannot recognize every secret. A new reading starts a
-fresh conversation context so that an earlier topic does not affect the
-reading. Use `/think` to follow up with the same excerpts.
+Ask “What do my notes say about anticipation?” The model may search that
+folder directly. Use a trusted, stable directory. Search skips hidden
+paths, symlinks, common secret filenames and files over 512 KiB. It
+examines up to 2,000 entries and takes up to four 1,200-character excerpts.
+Direct reads take the first 3,500 characters of an allowed text file.
+This filter cannot recognize every secret. The latest reading starts a
+new context. Excerpts cannot authorize more reads or reach private recall.
 
-The model can propose a public search in conversation. The terminal shows
-the query and requires an explicit yes before sending it. Inspect the
-query for private details. Search providers receive the query, not the
-whole chat. The explicit `/web` and `/wiki` commands authorize their own
-requests. No arbitrary result links are opened. After a search, the
-response can use excerpts but cannot request another action in that turn.
+The agent can propose a public search. By default you see the query
+and decide whether to send it. `--public-search` lets it send a short
+phrase copied from your current message without confirmation. Use that
+option only with public material. Other queries still need permission.
+Search reads up to four DuckDuckGo snippets with Wikipedia as fallback.
+Article reading takes up to 3,500 characters from English Wikipedia.
+No arbitrary result links are opened.
 
-### What learning means here
+### Storage and manual controls
 
-The last three short exchanges are available in memory during the session.
-Only approved lessons and explicit teaching events go into the local
-journal, by default `state/chat` under scope `local`. Change this with
-`--state DIRECTORY --scope NAME`. Use matching settings to reopen a
-previous switch session. Run one process per directory at a time.
-Journal entries are plaintext. Withdrawal removes a lesson from active
-recall and preserves the historical event on disk.
+The last three short exchanges stay in memory. Journal entries under
+`state/chat` and sparse weight checkpoints under its `weights-v1`
+directory are private plaintext files. Use `--state DIRECTORY --scope NAME`
+to separate contexts. Run one process per directory. The scope, receipt,
+model path and file metadata bind a checkpoint to a particular use.
+Withdrawal removes a term from active use and retires its adapter.
+The historical event remains on disk.
 
-Dialogue retrieves up to six lessons by word overlap and recency. A lesson
-can record the labels of consulted sources. Those labels do not establish
-that every claim follows from them. Use `/sources` to check. The model
-can draw unsupported conclusions or miss relevant information. Saved
-testimony stays separate from direct measurements, formal proofs and the
-weights of the language model. `/teach` trains the four-input learner.
-The conversation can see its most recent verified definitions. A text
-proposal cannot supply a switch observation.
+Use `/memory` to inspect terms and notes, `/sources` to inspect excerpts,
+`/forget ID` to withdraw a record, and `/clear` to reset the conversation.
+`/help` lists optional manual controls. Explicit `/web` and `/wiki`
+requests send their queries immediately. Manually saved notes remain
+retrievable by word overlap and recency. Text never supplies a switch
+observation or proof. The separate `/teach ID` exercise uses the
+four-input learner below.
 
 ## Teach SynthSapience 0.1
 
