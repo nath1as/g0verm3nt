@@ -3,8 +3,72 @@
 This Rust crate runs a small, revisable Boolean model and selects observations
 under a budget. Aessence supplies the language, concept representation and
 recursive rule learner. This crate owns the decision about what to inspect
-when several predictions matter. It has no provider, storage or action
-executor. It is an independent Cargo workspace inside xenosynthesis.
+when several predictions matter. It is an independent Cargo workspace
+inside xenosynthesis. The local SynthSapience loop adds an aeXistence
+journal. It has no model provider or external action executor.
+
+## Teach SynthSapience 0.1
+
+Think of a yes/no rule about four switches. Run this from `agi-model`.
+
+```sh
+nice -n 19 ionice -c 3 cargo run --release --locked --offline -j1 --bin synth -- state/demo switches --teach 1
+```
+
+For the first lesson, answer yes when both rightmost switches are on.
+For the second, run with `--teach 2` and answer yes when both leftmost
+switches are on. For the third, use `--teach 3` and answer yes when
+exactly one earlier rule holds. The model picks the switch settings.
+Only your answers reach the learner. Press `q` and repeat the same command
+to resume. Each complete lesson costs 16 replies. Choose another directory
+or scope to start independently.
+
+The classifier trains locally on CPU. After twelve readings it freezes
+a proposal. After all sixteen the learner records whether that proposal
+matched every reading and looks for a sufficient composition. A failed
+proposal still leaves sixteen valid observations. A verified predicate
+can become an argument to later questions. Older tasks remain queryable,
+with the most recent eight complete definitions active for learning.
+
+### Programmatic use
+
+Without `--teach`, the process reads one JSON command per line and
+returns one object containing `ok` or `error`. Here is a fresh session.
+
+```sh
+target/release/synth state/demo other <<'EOF'
+{"op":"begin","id":1,"budget":16}
+{"op":"answer","revision":1,"input":0,"value":false}
+{"op":"status"}
+{"op":"assess"}
+{"op":"explain","input":7}
+EOF
+```
+
+* `begin` requires a new integer task ID, a budget of 1 through 16 and no
+  unfinished task. Each reply consumes one unit. Copy the current
+  `revision` and `next.input` into `answer`. Stale or off-menu answers
+  are rejected. `next.yes` and `next.no` count binary explanations.
+  When `audit_fields` is set they instead count half votes from raw
+  field supports as the learner tests the remaining assumptions.
+* `assess` separates observations, answers conditional on the active
+  binary grammar and empirical classifier forecasts. `explain` reports
+  sufficient raw grounds when available. `null` means open.
+* `{"op":"proposal","id":1}` shows the classifier's frozen table when
+  available. `{"op":"definitions"}` lists learned questions. Argument
+  zero is the low bit of the operation table index. A missing operation
+  means no unique portable operation was established.
+* `{"op":"evidence","id":1}` returns active readings in acquisition order.
+  `{"op":"withdraw","id":1,"input":0}` removes a reading from active use,
+  without refund, then recomputes affected definitions and proposals.
+  The original events remain in the journal. Withdrawal is logical and
+  cannot erase a disclosure from disk.
+
+Use one private local directory per journal and keep the field order
+and semantics stable within each scope. The journal stores versioned
+events and reconstructs derived state on open. The model has no network
+dependency. The implementation and limits are described in the
+[transfer study](studies/synthesis.md).
 
 ## Two different questions
 

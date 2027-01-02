@@ -1,0 +1,73 @@
+curricula=128 tasks_per_family=1280 teaching_checks_per_bank=4096 frozen_exact_of_256=[170, 157] related_shifted_overlap=88
+
+related first changed question vs fresh [same,1..12] [0, 0, 1050, 116, 80, 34, 0, 0, 0, 0, 0, 0, 0]
+distinct target tables across curricula=556
+related checks=4 per task, paid=5120
+policy        [correct wrong open] utility exact | conditional counts utility exact | classifier counts utility exact | rejected updates supports changed experienced W/T/L
+fresh        [7830, 5202, 2328]  -2574    8 | [2532, 1106, 11722]    320    0 | [7466, 5170, 2724]  -2874    8 |    0   3862  7680    0 [758, 200, 322]
+features     [9694, 4296, 1370]   1102   22 | [2532, 1106, 11722]    320    0 | [9612, 4074, 1674]   1464   26 |    0   3690  7680    0 [476, 252, 552]
+matched      [9726, 3966, 1668]   1794   26 | [1540, 0, 13820]   1540    0 | [9612, 4074, 1674]   1464   26 |    0   3690 19200    0 [418, 250, 612]
+experienced  [9530, 4270, 1560]    990   32 | [1682, 0, 13678]   1682    0 | [9530, 4270, 1560]    990   32 |    0   3832 19200 1246 [0, 1280, 0]
+control      [7816, 5670, 1874]  -3524    0 | [1078, 536, 13746]      6    0 | [7872, 5614, 1874]  -3356    0 |    0   4098 19200 1236 [812, 238, 230]
+related checks=8 per task, paid=10240
+policy        [correct wrong open] utility exact | conditional counts utility exact | classifier counts utility exact | rejected updates supports changed experienced W/T/L
+fresh        [6474, 3676, 90]   -878   12 | [3826, 1598, 4816]    630    0 | [6446, 3704, 90]   -962   24 |  602   6610  7680    0 [1268, 12, 0]
+features     [7190, 2704, 346]   1782   94 | [3826, 1598, 4816]    630    0 | [7282, 2288, 670]   2706  150 |  602   6020  7680    0 [1186, 94, 0]
+matched      [8514, 1330, 396]   5854  392 | [6862, 0, 3378]   6862  118 | [7282, 2288, 670]   2706  150 |    0   6020 19200    0 [888, 392, 0]
+experienced  [10240, 0, 0]  10240 1280 | [10206, 0, 34]  10206 1246 | [7854, 1932, 454]   3990  304 |    0   6476 19200 1280 [0, 1280, 0]
+control      [6416, 3498, 326]   -580   94 | [4070, 1690, 4480]    690   72 | [5838, 3768, 634]  -1698   74 |  558   7710 19200 1276 [1186, 94, 0]
+related checks=12 per task, paid=15360
+policy        [correct wrong open] utility exact | conditional counts utility exact | classifier counts utility exact | rejected updates supports changed experienced W/T/L
+fresh        [3256, 1846, 18]   -436  218 | [452, 228, 4440]     -4    0 | [3252, 1850, 18]   -448  222 | 1110  27362  7680    0 [1062, 218, 0]
+features     [3810, 1074, 236]   1662  402 | [452, 228, 4440]     -4    0 | [3862, 1012, 246]   1838  442 | 1110   7726  7680    0 [878, 402, 0]
+matched      [4764, 284, 72]   4196  986 | [4352, 0, 768]   4352  726 | [3862, 1012, 246]   1838  442 |    0   7726 19200    0 [294, 986, 0]
+experienced  [5120, 0, 0]   5120 1280 | [5120, 0, 0]   5120 1280 | [3790, 978, 352]   1834  462 |    0   7786 19200 1280 [0, 1280, 0]
+control      [3010, 1896, 214]   -782  256 | [758, 250, 4112]    258   88 | [2896, 1962, 262]  -1028  226 | 1028  11368 19200 1276 [1024, 256, 0]
+
+shifted first changed question vs fresh [same,1..12] [0, 0, 1050, 112, 78, 32, 0, 8, 0, 0, 0, 0, 0]
+distinct target tables across curricula=574
+shifted checks=4 per task, paid=5120
+policy        [correct wrong open] utility exact | conditional counts utility exact | classifier counts utility exact | rejected updates supports changed experienced W/T/L
+fresh        [7844, 5230, 2286]  -2616    4 | [2604, 1154, 11602]    296    0 | [7484, 5200, 2676]  -2916    4 |    0   3792  7680    0 [480, 184, 616]
+features     [7714, 6082, 1564]  -4450    2 | [2604, 1154, 11602]    296    0 | [7374, 6044, 1942]  -4714    2 |    0   4140  7680    0 [562, 188, 530]
+matched      [7394, 6080, 1886]  -4766    2 | [1454, 528, 13378]    398    0 | [7374, 6044, 1942]  -4714    2 |    0   4140 19200    0 [582, 190, 508]
+experienced  [7750, 5708, 1902]  -3666    0 | [1130, 582, 13648]    -34    0 | [7798, 5660, 1902]  -3522    0 |    0   4198 19200 1240 [0, 1280, 0]
+control      [9522, 4268, 1570]    986   32 | [1678, 0, 13682]   1678    0 | [9522, 4268, 1570]    986   32 |    0   3836 19200 1240 [206, 262, 812]
+shifted checks=8 per task, paid=10240
+policy        [correct wrong open] utility exact | conditional counts utility exact | classifier counts utility exact | rejected updates supports changed experienced W/T/L
+fresh        [6402, 3738, 100]  -1074    8 | [3802, 1606, 4832]    590    0 | [6386, 3746, 108]  -1106   20 |  604   6594  7680    0 [448, 434, 398]
+features     [6194, 3792, 254]  -1390   30 | [3802, 1606, 4832]    590    0 | [5632, 4040, 568]  -2448   34 |  604   7556  7680    0 [472, 440, 368]
+matched      [6218, 3732, 290]  -1246   30 | [3962, 1462, 4816]   1038    0 | [5632, 4040, 568]  -2448   34 |  498   7556 19200    0 [512, 382, 386]
+experienced  [6394, 3542, 304]   -690   94 | [4048, 1572, 4620]    904   76 | [5760, 3846, 634]  -1932   66 |  576   7718 19200 1280 [0, 1280, 0]
+control      [10240, 0, 0]  10240 1280 | [10208, 0, 32]  10208 1248 | [7894, 1948, 398]   3998  302 |    0   6472 19200 1280 [0, 94, 1186]
+shifted checks=12 per task, paid=15360
+policy        [correct wrong open] utility exact | conditional counts utility exact | classifier counts utility exact | rejected updates supports changed experienced W/T/L
+fresh        [3152, 1950, 18]   -748  176 | [434, 238, 4448]    -42    0 | [3160, 1942, 18]   -724  188 | 1112  26314  7680    0 [468, 376, 436]
+features     [2932, 2012, 176]  -1092  192 | [434, 238, 4448]    -42    0 | [2932, 1984, 204]  -1036  206 | 1112  11844  7680    0 [476, 434, 370]
+matched      [2994, 1966, 160]   -938  212 | [780, 286, 4054]    208   40 | [2932, 1984, 204]  -1036  206 |  986  11844 19200    0 [454, 466, 360]
+experienced  [2974, 1916, 230]   -858  232 | [766, 266, 4088]    234   88 | [2830, 2004, 286]  -1178  198 | 1022  11366 19200 1280 [0, 1280, 0]
+control      [5120, 0, 0]   5120 1280 | [5120, 0, 0]   5120 1280 | [3792, 942, 386]   1908  464 |    0   7794 19200 1280 [0, 232, 1048]
+
+unrelated first changed question vs fresh [same,1..12] [4, 0, 1050, 111, 90, 20, 3, 2, 0, 0, 0, 0, 0]
+distinct target tables across curricula=1264
+unrelated checks=4 per task, paid=5120
+policy        [correct wrong open] utility exact | conditional counts utility exact | classifier counts utility exact | rejected updates supports changed experienced W/T/L
+fresh        [6999, 6942, 1419]  -6885    0 | [1884, 1859, 11617]  -1834    0 | [6911, 6857, 1592]  -6803    0 |    0   3432  7680    0 [515, 184, 581]
+features     [7140, 7120, 1100]  -7100    0 | [1884, 1859, 11617]  -1834    0 | [7000, 6979, 1381]  -6958    0 |    0   3907  7680    0 [502, 237, 541]
+matched      [7035, 7034, 1291]  -7033    0 | [1045, 1041, 13274]  -1037    0 | [7000, 6979, 1381]  -6958    0 |    0   3907 19200    0 [490, 242, 548]
+experienced  [7091, 7199, 1070]  -7307    0 | [881, 868, 13611]   -855    0 | [7058, 7210, 1092]  -7362    0 |    0   3898 19200 1251 [0, 1280, 0]
+control      [7130, 7259, 971]  -7388    0 | [809, 861, 13690]   -913    0 | [7124, 7244, 992]  -7364    0 |    0   3873 19200 1230 [461, 340, 479]
+unrelated checks=8 per task, paid=10240
+policy        [correct wrong open] utility exact | conditional counts utility exact | classifier counts utility exact | rejected updates supports changed experienced W/T/L
+fresh        [5044, 5072, 124]  -5100    3 | [1389, 1435, 7416]  -1481    0 | [5035, 5063, 142]  -5091    4 |  927   6892  7680    0 [464, 375, 441]
+features     [4894, 4883, 463]  -4872    2 | [1389, 1435, 7416]  -1481    0 | [4867, 4794, 579]  -4721    3 |  927   7606  7680    0 [459, 353, 468]
+matched      [4923, 4897, 420]  -4871    1 | [1742, 1765, 6733]  -1788    0 | [4867, 4794, 579]  -4721    3 |  811   7606 19200    0 [465, 356, 459]
+experienced  [4977, 4926, 337]  -4875    2 | [2421, 2410, 5409]  -2399    0 | [4769, 4852, 619]  -4935    2 |  676   7471 19200 1276 [0, 1280, 0]
+control      [4962, 4951, 327]  -4940    1 | [2339, 2300, 5601]  -2261    0 | [4800, 4845, 595]  -4890    2 |  700   7521 19200 1270 [450, 406, 424]
+unrelated checks=12 per task, paid=15360
+policy        [correct wrong open] utility exact | conditional counts utility exact | classifier counts utility exact | rejected updates supports changed experienced W/T/L
+fresh        [2570, 2519, 31]  -2468   86 | [31, 41, 5048]    -51    0 | [2573, 2516, 31]  -2459   86 | 1262  25571  7680    0 [428, 406, 446]
+features     [2423, 2453, 244]  -2483   63 | [31, 41, 5048]    -51    0 | [2422, 2451, 247]  -2480   63 | 1262  13732  7680    0 [428, 428, 424]
+matched      [2427, 2454, 239]  -2481   63 | [62, 78, 4980]    -94    0 | [2422, 2451, 247]  -2480   63 | 1245  13732 19200    0 [423, 436, 421]
+experienced  [2444, 2480, 196]  -2516   58 | [67, 77, 4976]    -87    0 | [2442, 2475, 203]  -2508   60 | 1244  13796 19200 1276 [0, 1280, 0]
+control      [2467, 2444, 209]  -2421   73 | [59, 73, 4988]    -87    0 | [2468, 2438, 214]  -2408   74 | 1247  13993 19200 1270 [426, 402, 452]

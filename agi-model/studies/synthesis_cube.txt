@@ -1,0 +1,5 @@
+tasks=6000 distinct=682 checks=8
+informed_pair_exact=6000 checks=4
+[combined, conditional, classifier]
+exact=[6000, 5872, 1600] wrong_rows=[0, 0, 9072] open_rows=[0, 128, 2240]
+first_combined_miss (left, right, target)=None

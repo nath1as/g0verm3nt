@@ -8,6 +8,7 @@ pub use invention::{
 };
 mod reflection;
 mod reliability;
+pub mod synthesis;
 mod trust;
 pub use agent::{Agent, Body, Decision, Intention, Policy, Proposal, Ticket, Window};
 pub use reflection::{Assessment, Receipt, Reflection};
