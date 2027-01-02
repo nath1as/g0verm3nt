@@ -24,6 +24,17 @@ pub(super) fn with_schedule(
     middle: Middle,
     shifted: impl Fn(usize) -> bool,
 ) -> Vec<(u64, Vec<u64>, usize)> {
+    with_fields(seed, |i| match (shifted(i), middle) {
+        (true, Middle::Triple) => 3,
+        (true, Middle::Random) => WIDTH,
+        _ => 2,
+    })
+}
+
+pub(super) fn with_fields(
+    seed: u64,
+    count: impl Fn(usize) -> usize,
+) -> Vec<(u64, Vec<u64>, usize)> {
     let mut state = seed;
     let mut episodes = Vec::with_capacity(EPISODES);
 
@@ -41,12 +52,8 @@ pub(super) fn with_schedule(
             rows.swap(i, j);
         }
 
-        let phase = shifted(episode);
-        let selected = match (phase, middle) {
-            (true, Middle::Triple) => 3,
-            (true, Middle::Random) => WIDTH,
-            _ => 2,
-        };
+        let selected = count(episode);
+        assert!((1..=WIDTH).contains(&selected));
 
         let mut table = 0u64;
         for x in 0..(1usize << WIDTH) {

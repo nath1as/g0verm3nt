@@ -1,8 +1,54 @@
 //! Learn small questions about the learner's own recent checks.
 use crate::{reliability::Event, Audit, Concept, Model, Reflection, Reliability, Result};
 
+mod recursive;
+pub use recursive::{Argument, CompiledJudgment, RecursiveInvention, Step};
+
 #[cfg(test)]
 mod oracle;
+
+fn validate(memory: &Reflection, audits: &[Audit]) -> Result<()> {
+    crate::trust::validate(memory, audits)?;
+    if audits.is_empty() {
+        return Err("no audits for invention");
+    }
+    if audits
+        .iter()
+        .flat_map(|a| a.history.iter())
+        .any(|e| e.withdrawn.get().is_some())
+    {
+        return Err("withdrawn history in audit");
+    }
+    Ok(())
+}
+
+fn training_data(menu: &[Question], audits: &[Audit]) -> (Vec<Vec<bool>>, Vec<bool>) {
+    let columns: Vec<Vec<bool>> = menu
+        .iter()
+        .map(|q| {
+            audits
+                .iter()
+                .map(|a| q.ask(a.context, a.history.iter()))
+                .collect()
+        })
+        .collect();
+    let errors: Vec<_> = audits.iter().map(Audit::error).collect();
+    (columns, errors)
+}
+
+impl Rule {
+    fn concept(&self) -> Result<Concept> {
+        // Concept requires a positive width. A constant ignores its dummy bit.
+        let width = self.terms.len().max(1);
+        let rows = (0..1u64 << width).map(|row| {
+            let code = if self.terms.is_empty() { 0 } else { row };
+            (row, self.table & (1 << code) != 0)
+        });
+        Model::replay(width, width, rows)?
+            .concept()
+            .ok_or("incomplete learned table")
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SearchSpace {
@@ -73,7 +119,7 @@ impl Question {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Rule {
     terms: Vec<usize>,
     table: u8,
@@ -122,69 +168,91 @@ fn intersection(a: &[u64], b: &[u64], errors: &[u64]) -> Cell {
 
 // The maximizing truth table releases each positive-utility cell. On a
 // zero-utility cell, release gives the smaller table. Visit terms in tie order.
-fn consider(best: &mut Rule, terms: &[usize], cells: &[Cell]) {
-    let mut utility = 0;
-    let mut table = 0;
-    for (code, c) in cells.iter().enumerate() {
-        if c.rows < 8 {
-            return;
-        }
-        if c.release() < 0 {
-            table |= 1 << code;
-        } else {
-            utility += c.release();
-        }
+fn enumerate(
+    columns: &[Vec<u64>],
+    errors: &[u64],
+    total: Cell,
+    first_new: usize,
+    max_terms: usize,
+    mut emit: impl FnMut(&[usize], u8, i64),
+) {
+    if first_new == 0 {
+        emit(&[], u8::from(total.release() < 0), total.release().max(0));
     }
-    if utility > best.utility {
-        *best = Rule {
-            terms: terms.to_vec(),
-            table,
-            utility,
-        };
-    }
-}
-
-fn search(columns: &[Vec<bool>], errors: &[bool], max_terms: usize) -> Rule {
-    let total = Cell {
-        rows: errors.len() as i64,
-        errors: errors.iter().filter(|&&e| e).count() as i64,
-    };
-    let mut best = Rule {
-        terms: vec![],
-        table: u8::from(total.release() < 0),
-        utility: total.release().max(0),
-    };
     if max_terms == 0 || total.rows < 16 {
-        return best;
+        return;
     }
-    let errors = pack(errors);
-    let columns: Vec<_> = columns.iter().map(|c| pack(c)).collect();
-    let singles: Vec<_> = columns
-        .iter()
-        .map(|c| intersection(c, c, &errors))
-        .collect();
-    for (i, &yes) in singles.iter().enumerate() {
-        consider(&mut best, &[i], &[total.minus(yes), yes]);
+    let mut consider = |terms: &[usize], cells: &[Cell]| {
+        let mut utility = 0;
+        let mut table = 0;
+        for (code, c) in cells.iter().enumerate() {
+            if c.rows < 8 {
+                return;
+            }
+            if c.release() < 0 {
+                table |= 1 << code;
+            } else {
+                utility += c.release();
+            }
+        }
+        emit(terms, table, utility);
+    };
+    let singles: Vec<_> = columns.iter().map(|c| intersection(c, c, errors)).collect();
+    if first_new == 0 {
+        for (i, &yes) in singles.iter().enumerate() {
+            consider(&[i], &[total.minus(yes), yes]);
+        }
     }
     if max_terms >= 2 && total.rows >= 32 {
         for (i, &a) in singles.iter().enumerate() {
             if a.rows < 16 || total.rows - a.rows < 16 {
                 continue;
             }
-            for (j, &b) in singles.iter().enumerate().skip(i + 1) {
+            for (j, &b) in singles.iter().enumerate().skip((i + 1).max(first_new)) {
                 if b.rows < 16 || total.rows - b.rows < 16 {
                     continue;
                 }
-                let both = intersection(&columns[i], &columns[j], &errors);
+                let both = intersection(&columns[i], &columns[j], errors);
                 let only_b = b.minus(both);
                 consider(
-                    &mut best,
                     &[i, j],
                     &[total.minus(a).minus(only_b), a.minus(both), only_b, both],
                 );
             }
         }
     }
+}
+
+fn total(errors: &[bool]) -> Cell {
+    Cell {
+        rows: errors.len() as i64,
+        errors: errors.iter().filter(|&&e| e).count() as i64,
+    }
+}
+
+fn search(columns: &[Vec<bool>], errors: &[bool], max_terms: usize) -> Rule {
+    let columns: Vec<_> = columns.iter().map(|c| pack(c)).collect();
+    let mut best = Rule {
+        terms: vec![],
+        table: 0,
+        utility: i64::MIN,
+    };
+    enumerate(
+        &columns,
+        &pack(errors),
+        total(errors),
+        0,
+        max_terms,
+        |terms, table, utility| {
+            if utility > best.utility {
+                best = Rule {
+                    terms: terms.to_vec(),
+                    table,
+                    utility,
+                };
+            }
+        },
+    );
     best
 }
 
@@ -203,40 +271,13 @@ impl<'a> Invention<'a> {
     /// Use the same receipt and revision checks as Trust, and also verify
     /// that no retained history relies on a withdrawn measurement.
     pub fn fit(memory: &'a Reflection, audits: &[Audit], space: SearchSpace) -> Result<Self> {
-        crate::trust::validate(memory, audits)?;
-        if audits.is_empty() {
-            return Err("no audits for invention");
-        }
-        if audits
-            .iter()
-            .flat_map(|a| a.history.iter())
-            .any(|e| e.withdrawn.get().is_some())
-        {
-            return Err("withdrawn history in audit");
-        }
+        validate(memory, audits)?;
         let menu = Question::menu(space);
-        let columns: Vec<Vec<bool>> = menu
-            .iter()
-            .map(|q| {
-                audits
-                    .iter()
-                    .map(|a| q.ask(a.context, a.history.iter()))
-                    .collect()
-            })
-            .collect();
-        let errors: Vec<_> = audits.iter().map(Audit::error).collect();
+        let (columns, errors) = training_data(&menu, audits);
         let max_terms = if space == SearchSpace::Single { 1 } else { 2 };
         let rule = search(&columns, &errors, max_terms);
         let questions: Vec<_> = rule.terms.iter().map(|&i| menu[i]).collect();
-        // Concept requires a positive width. A constant ignores its dummy bit.
-        let width = questions.len().max(1);
-        let rows = (0..1u64 << width).map(|row| {
-            let code = if questions.is_empty() { 0 } else { row };
-            (row, rule.table & (1 << code) != 0)
-        });
-        let concept = Model::replay(width, width, rows)?
-            .concept()
-            .ok_or("incomplete learned table")?;
+        let concept = rule.concept()?;
         let result = Self {
             memory,
             questions,

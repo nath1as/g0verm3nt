@@ -2,7 +2,9 @@
 //! Hosts supply the grounded observations, stakes and available resources.
 mod agent;
 mod invention;
-pub use invention::{Invention, Question, SearchSpace};
+pub use invention::{
+    Argument, CompiledJudgment, Invention, Question, RecursiveInvention, SearchSpace, Step,
+};
 mod reflection;
 mod reliability;
 mod trust;

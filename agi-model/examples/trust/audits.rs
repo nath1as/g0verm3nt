@@ -31,9 +31,16 @@ pub(super) fn check(monitor: &mut Reliability, model: &Model, menu: &[u64], tabl
 }
 
 pub(super) fn collect(memory: &Reflection) -> Vec<Audit> {
+    collect_range(memory, 101..=116)
+}
+
+pub(super) fn collect_range(
+    memory: &Reflection,
+    seeds: std::ops::RangeInclusive<u64>,
+) -> Vec<Audit> {
     let mut rows = Vec::new();
     for middle in CONDITIONS {
-        for seed in 101..=116 {
+        for seed in seeds.clone() {
             let mut monitor = Reliability::new(memory);
             for (table, order, n) in streams::stream(seed, middle) {
                 let model = setup(5, table, &order, n);

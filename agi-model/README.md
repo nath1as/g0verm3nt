@@ -200,6 +200,37 @@ for historical error counts and for the value of composition.
 nice -n 19 ionice -c 3 cargo run --locked --offline -j1 --example invention
 ```
 
+## Reusing an invented concept
+
+`RecursiveInvention::fit(&memory, &training, &validation, 4, 8)` grows
+up to four layers with eight new concepts per layer. Give it separate
+streams of completed audits. It rejects shared receipts, including ones
+retained in a later check's history. Use separate underlying cases too.
+The monitor cannot detect a host replaying the same case as a fresh check.
+
+Every layer can ask questions about earlier judgments. Validation selects
+one result across all layers. Only the steps required to compute that
+result remain in `program()`. An `Argument::Learned(i)` refers to an
+earlier step, whose reply can be used by multiple later questions.
+`trace` returns the replies in order. Only the final reply controls whether
+`predict` withholds an inference. The graph leaves the world model intact.
+
+With at most ten distinct primitive questions, `compiled()` exposes one
+Aessence concept over their replies. `reasons` returns all smallest masks
+sufficient to force the decision, including the values at those positions.
+The masks use the compiled question order. They explain a reporting
+decision under all Boolean assignments, even assignments that overlapping
+time windows might preclude. Larger programs still support prediction
+and tracing. Refit after withdrawing any supporting evidence.
+
+The [recursion study](studies/recursion.md) compares selection across
+layers with a fresh flat fit and a flat search with the same number of
+validation candidates.
+
+```sh
+nice -n 19 ionice -c 3 cargo run --locked --offline -j1 --example recursion
+```
+
 ## Limits
 
 Inputs are bit masks over one to ten host-defined fields. One model

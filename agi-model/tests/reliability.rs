@@ -336,3 +336,52 @@ fn training_snapshots_reject_withdrawn_history_and_repeated_audits() {
     monitor.forget(&prior).unwrap();
     assert_eq!(fit(active).unwrap_err(), "withdrawn history in audit");
 }
+
+#[test]
+fn recursive_selection_rejects_shared_or_withdrawn_evidence() {
+    use agi_model::RecursiveInvention;
+    let memory = trained_reflection();
+    let mut m = Reliability::new(&memory);
+    let mut independent = Reliability::new(&memory);
+    let check = |monitor: &mut Reliability| {
+        let mut a = agent(&[(1, false), (2, false)]);
+        let menu = [offer(0)];
+        let p = monitor.plan(&a, &menu, false).unwrap().unwrap();
+        let t = a.start(&p, &menu).unwrap();
+        a.advance(1).unwrap();
+        let audit = monitor.resolve(&mut a, &t, false).unwrap();
+        (audit, t)
+    };
+    let (a, t) = check(&mut m);
+    let (b, _) = check(&mut m);
+    let (c, _) = check(&mut m);
+    let (d, _) = check(&mut independent);
+    let fit = |x, y| RecursiveInvention::fit(&memory, &[x], &[y], 2, 2);
+    assert!(fit(a.clone(), a.clone()).is_err());
+    // Distinct checks, but the earlier one appears in the later history.
+    assert!(fit(a.clone(), b.clone()).is_err());
+    assert!(fit(c.clone(), b.clone()).is_err());
+    let rule = fit(b.clone(), d.clone()).unwrap();
+    assert_eq!(rule.layer_sizes(), &[1]);
+    let compiled = rule.compiled().unwrap();
+    assert_eq!(compiled.questions().len(), 0);
+    assert_eq!(compiled.reasons(0).unwrap()[0].mask, 0);
+    assert!(compiled.reasons(1).is_err());
+    let world = agent(&[(1, false), (2, false)]);
+    assert_eq!(
+        rule.predict(&independent, world.model(), 0).unwrap(),
+        Some(false)
+    );
+    assert_eq!(rule.trace(&independent, world.model(), 1).unwrap(), None);
+    assert_eq!(
+        rule.predict(&independent, world.model(), 1).unwrap(),
+        Some(false)
+    );
+    let foreign = trained_reflection();
+    assert!(rule
+        .predict(&Reliability::new(&foreign), world.model(), 0)
+        .is_err());
+    m.forget(&t).unwrap();
+    assert!(fit(a, d.clone()).is_err());
+    assert!(fit(b, d).is_err());
+}

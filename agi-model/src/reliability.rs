@@ -211,7 +211,7 @@ impl<'a> Reliability<'a> {
         ))
     }
 
-    pub(crate) fn recent(&self) -> impl Iterator<Item = &Event> {
+    pub(crate) fn recent(&self) -> impl Iterator<Item = &Event> + Clone {
         self.pool.0.iter().rev()
     }
 

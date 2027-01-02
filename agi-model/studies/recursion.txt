@@ -1,0 +1,233 @@
+train setup=10080 checks=12972 misses=2048 arity=2 labels=[(0, true), (2, true), (3, false), (4, true), (6, true), (7, false), (8, true), (10, true), (11, false), (12, true), (14, true), (15, false), (18, false), (22, false), (26, false), (30, false), (32, true), (33, false), (34, true), (35, false), (36, true), (37, false), (38, true), (39, false), (40, true), (41, false), (42, true), (43, false), (44, true), (45, false), (46, true), (47, false), (48, false), (50, false), (51, false), (52, false), (54, false), (55, false), (56, false), (58, false), (59, false), (62, false), (63, false)]
+training=13453 validation=6676
+original fit=11263 args=[Recent { signal: 5, window: 4, minimum: 1 }, Recent { signal: 8, window: 16, minimum: 5 }] table=1000
+refit fit=16924 args=[Recent { signal: 2, window: 16, minimum: 1 }, Recent { signal: 5, window: 8, minimum: 3 }] table=1000
+flat32 accepted=[32] winner=28 fit=11241 validation=5671
+  0 args=[Primitive(Recent { signal: 3, window: 16, minimum: 4 }), Primitive(Recent { signal: 5, window: 8, minimum: 3 })] table=1000
+narrow accepted=[1, 1, 1, 1] winner=3 fit=11297 validation=5673
+  0 args=[Primitive(Recent { signal: 5, window: 4, minimum: 1 }), Primitive(Recent { signal: 8, window: 16, minimum: 5 })] table=1000
+  1 args=[Primitive(Recent { signal: 8, window: 8, minimum: 4 }), Learned(0)] table=1110
+  2 args=[Primitive(Recent { signal: 6, window: 2, minimum: 2 }), Learned(1)] table=0100
+  3 args=[Primitive(Recent { signal: 5, window: 8, minimum: 2 }), Learned(2)] table=1000
+recursive accepted=[8, 8, 8, 8] winner=28 fit=11310 validation=5702
+  0 args=[Primitive(Recent { signal: 2, window: 16, minimum: 1 }), Primitive(Recent { signal: 5, window: 8, minimum: 3 })] table=1000
+  1 args=[Primitive(Recent { signal: 8, window: 8, minimum: 4 }), Learned(0)] table=1110
+  2 args=[Primitive(Recent { signal: 6, window: 4, minimum: 3 }), Learned(1)] table=0100
+  3 args=[Primitive(Recent { signal: 6, window: 2, minimum: 2 }), Learned(2)] table=0100
+
+fields=2 short=false
+step utilities [flat32, narrow, recursive] [[106484], [106484, 106484, 106484, 106484], [106484, 106484, 106484, 106484]]
+normal checks=9061 empty=155
+policy      correct wrong withheld utility  changes delta   paid delta
+fixed        106484     0        0  106484        0    +0   9061    +0
+pooled       106484     0        0  106484        0    +0   9061    +0
+original     106484     0        0  106484        0    +0   9061    +0
+refit        106484     0        0  106484        0    +0   9061    +0
+flat32       106484     0        0  106484        0    +0   9061    +0
+narrow       106484     0        0  106484        0    +0   9061    +0
+recursive    106484     0        0  106484        0    +0   9061    +0
+shift checks=0 empty=0
+policy      correct wrong withheld utility  changes delta   paid delta
+fixed             0     0        0       0        0    +0      0    +0
+pooled            0     0        0       0        0    +0      0    +0
+original          0     0        0       0        0    +0      0    +0
+refit             0     0        0       0        0    +0      0    +0
+flat32            0     0        0       0        0    +0      0    +0
+narrow            0     0        0       0        0    +0      0    +0
+recursive         0     0        0       0        0    +0      0    +0
+all checks=9061 empty=155
+policy      correct wrong withheld utility  changes delta   paid delta
+fixed        106484     0        0  106484        0    +0   9061    +0
+pooled       106484     0        0  106484        0    +0   9061    +0
+original     106484     0        0  106484        0    +0   9061    +0
+refit        106484     0        0  106484        0    +0   9061    +0
+flat32       106484     0        0  106484        0    +0   9061    +0
+narrow       106484     0        0  106484        0    +0   9061    +0
+recursive    106484     0        0  106484        0    +0   9061    +0
+recursive W/T/L vs first six policies [[0, 32, 0], [0, 32, 0], [0, 32, 0], [0, 32, 0], [0, 32, 0], [0, 32, 0]]
+
+fields=3 short=false
+step utilities [flat32, narrow, recursive] [[90866], [91360, 91224, 91250, 91368], [91267, 91126, 91186, 91212]]
+normal checks=6032 empty=112
+policy      correct wrong withheld utility  changes delta   paid delta
+fixed         71125     0        0   71125       45   -45   6032    -4
+pooled        70759     0      366   70759      321  +321   6002   +26
+original      71123     0        2   71123       43   -43   6031    -3
+refit         71123     0        2   71123       43   -43   6031    -3
+flat32        71071     0       54   71071       95    +9   6026    +2
+narrow        71123     0        2   71123       43   -43   6031    -3
+recursive     71080     0       45   71080        0    +0   6028    +0
+shift checks=3004 empty=68
+policy      correct wrong withheld utility  changes delta   paid delta
+fixed         29416  4505        0   20406      409  -274   1960   -22
+pooled        26958  4145     2818   18668     2771 +1464   1796  +142
+original      29055  4409      457   20237      668  -105   1952   -14
+refit         29064  4460      397   20144      160   -12   1940    -2
+flat32        28567  4386      968   19795     1023  +337   1896   +42
+narrow        29105  4430      386   20245      535  -113   1952   -14
+recursive     29052  4460      409   20132        0    +0   1938    +0
+all checks=9036 empty=180
+policy      correct wrong withheld utility  changes delta   paid delta
+fixed        100541  4505        0   91531      454  -319   7992   -26
+pooled        97717  4145     3184   89427     3092 +1785   7798  +168
+original     100178  4409      459   91360      711  -148   7983   -17
+refit        100187  4460      399   91267      203   -55   7971    -5
+flat32        99638  4386     1022   90866     1118  +346   7922   +44
+narrow       100228  4430      388   91368      578  -156   7983   -17
+recursive    100132  4460      454   91212        0    +0   7966    +0
+recursive W/T/L vs first six policies [[0, 26, 6], [21, 11, 0], [4, 24, 4], [1, 27, 4], [10, 18, 4], [2, 27, 3]]
+
+fields=4 short=false
+step utilities [flat32, narrow, recursive] [[70040], [70126, 70055, 70052, 70120], [70105, 69899, 69972, 70069]]
+normal checks=6032 empty=112
+policy      correct wrong withheld utility  changes delta   paid delta
+fixed         71125     0        0   71125      602  -602   6032   -54
+pooled        69360     0     1765   69360     1445 +1163   5886   +92
+original      70472     0      653   70472      485   +51   5976    +2
+refit         70396     0      729   70396      245  +127   5968   +10
+flat32        70240     0      885   70240      597  +283   5957   +21
+narrow        70527     0      598   70527      416    -4   5981    -3
+recursive     70523     0      602   70523        0    +0   5978    +0
+shift checks=2836 empty=236
+policy      correct wrong withheld utility  changes delta   paid delta
+fixed         19841 10431        0   -1021    14736  +567    286  -155
+pooled         6526  3454    20292    -382     9684   -72     53   +78
+original      11068  5707    13497    -346     8187  -108    157   -26
+refit         10809  5550    13913    -291     2391  -163    176   -45
+flat32         9274  4737    16261    -200     7261  -254    137    -6
+narrow        11215  5811    13246    -407     7062   -47    144   -13
+recursive     10206  5330    14736    -454        0    +0    131    +0
+all checks=8868 empty=348
+policy      correct wrong withheld utility  changes delta   paid delta
+fixed         90966 10431        0   70104    15338   -35   6318  -209
+pooled        75886  3454    22057   68978    11129 +1091   5939  +170
+original      81540  5707    14150   70126     8672   -57   6133   -24
+refit         81205  5550    14642   70105     2636   -36   6144   -35
+flat32        79514  4737    17146   70040     7858   +29   6094   +15
+narrow        81742  5811    13844   70120     7478   -51   6125   -16
+recursive     80729  5330    15338   70069        0    +0   6109    +0
+recursive W/T/L vs first six policies [[15, 0, 17], [21, 1, 10], [17, 0, 15], [15, 0, 17], [16, 0, 16], [15, 1, 16]]
+
+fields=5 short=false
+step utilities [flat32, narrow, recursive] [[67229], [67621, 67908, 67803, 67761], [66708, 67577, 67495, 67412]]
+normal checks=6032 empty=112
+policy      correct wrong withheld utility  changes delta   paid delta
+fixed         71125     0        0   71125     1372 -1372   6032  -115
+pooled        68159     0     2966   68159     1844 +1594   5782  +135
+original      70020     0     1105   70020      671  -267   5935   -18
+refit         69478     0     1647   69478      275  +275   5891   +26
+flat32        69526     0     1599   69526      323  +227   5894   +23
+narrow        70147     0      978   70147      512  -394   5946   -29
+recursive     69753     0     1372   69753        0    +0   5917    +0
+shift checks=2689 empty=383
+policy      correct wrong withheld utility  changes delta   paid delta
+fixed         13847 13764        0  -13681    22791 +11340  -1253  +993
+pooled         1768  1713    24130   -1658     2643  -683   -144  -116
+original       2655  2527    22429   -2399     3408   +58   -194   -66
+refit          2964  2867    21780   -2770     2727  +429   -241   -19
+flat32         2469  2383    22759   -2297     3106   -44   -182   -78
+narrow         2624  2505    22482   -2386     2219   +45   -219   -41
+recursive      2433  2387    22791   -2341        0    +0   -260    +0
+all checks=8721 empty=495
+policy      correct wrong withheld utility  changes delta   paid delta
+fixed         84972 13764        0   57444    24163 +9968   4779  +878
+pooled        69927  1713    27096   66501     4487  +911   5638   +19
+original      72675  2527    23534   67621     4079  -209   5741   -84
+refit         72442  2867    23427   66708     3002  +704   5650    +7
+flat32        71995  2383    24358   67229     3429  +183   5712   -55
+narrow        72771  2505    23460   67761     2731  -349   5727   -70
+recursive     72186  2387    24163   67412        0    +0   5657    +0
+recursive W/T/L vs first six policies [[32, 0, 0], [24, 0, 8], [12, 1, 19], [26, 0, 6], [19, 2, 11], [8, 3, 21]]
+
+fields=3 short=true
+step utilities [flat32, narrow, recursive] [[90427], [90968, 90812, 90879, 91008], [91202, 90935, 90967, 90983]]
+normal checks=6047 empty=97
+policy      correct wrong withheld utility  changes delta   paid delta
+fixed         71389     0        0   71389       57   -57   6047    -5
+pooled        70537     0      852   70537      833  +795   5980   +62
+original      71246     0      143   71246      124   +86   6035    +7
+refit         71338     0       51   71338       70    -6   6043    -1
+flat32        71259     0      130   71259      135   +73   6038    +4
+narrow        71315     0       74   71315       55   +17   6041    +1
+recursive     71332     0       57   71332        0    +0   6042    +0
+shift checks=2994 empty=78
+policy      correct wrong withheld utility  changes delta   paid delta
+fixed         29153  4601        0   19951      543  -300   1842   -28
+pooled        27034  4301     2419   18432     1904 +1219   1698  +116
+original      28728  4503      523   19722      618   -71   1822    -8
+refit         28974  4555      225   19864      350  -213   1832   -18
+flat32        28022  4427     1305   19168     1392  +483   1760   +54
+narrow        28707  4507      540   19693      419   -42   1820    -6
+recursive     28691  4520      543   19651        0    +0   1814    +0
+all checks=9041 empty=175
+policy      correct wrong withheld utility  changes delta   paid delta
+fixed        100542  4601        0   91340      600  -357   7889   -33
+pooled        97571  4301     3271   88969     2737 +2014   7678  +178
+original      99974  4503      666   90968      742   +15   7857    -1
+refit        100312  4555      276   91202      420  -219   7875   -19
+flat32        99281  4427     1435   90427     1527  +556   7798   +58
+narrow       100022  4507      614   91008      474   -25   7861    -5
+recursive    100023  4520      600   90983        0    +0   7856    +0
+recursive W/T/L vs first six policies [[0, 22, 10], [20, 12, 0], [8, 20, 4], [0, 22, 10], [12, 15, 5], [4, 23, 5]]
+
+fields=4 short=true
+step utilities [flat32, narrow, recursive] [[68940], [69479, 69358, 69782, 69796], [69215, 68932, 69219, 69488]]
+normal checks=6047 empty=97
+policy      correct wrong withheld utility  changes delta   paid delta
+fixed         71389     0        0   71389     1738 -1738   6047  -135
+pooled        65614     0     5775   65614     4525 +4037   5567  +345
+original      69681     0     1708   69681     1426   -30   5911    +1
+refit         69311     0     2078   69311      530  +340   5879   +33
+flat32        68873     0     2516   68873     1344  +778   5847   +65
+narrow        69940     0     1449   69940     1089  -289   5935   -23
+recursive     69651     0     1738   69651        0    +0   5912    +0
+shift checks=2858 empty=214
+policy      correct wrong withheld utility  changes delta   paid delta
+fixed         19926 10166        0    -406     7866  +243    323   -97
+pooled        10420  5254    14418     -88     7182   -75    140   +86
+original      14050  7126     8916    -202     4636   +39    205   +21
+refit         15862  7979     6251     -96     2229   -67    267   -41
+flat32        12221  6077    11794      67     6064  -230    161   +65
+narrow        13862  7003     9227    -144     3535   -19    190   +36
+recursive     14763  7463     7866    -163        0    +0    226    +0
+all checks=8905 empty=311
+policy      correct wrong withheld utility  changes delta   paid delta
+fixed         91315 10166        0   70983     9604 -1495   6370  -232
+pooled        76034  5254    20193   65526    11707 +3962   5707  +431
+original      83731  7126    10624   69479     6062    +9   6116   +22
+refit         85173  7979     8329   69215     2759  +273   6146    -8
+flat32        81094  6077    14310   68940     7408  +548   6008  +130
+narrow        83802  7003    10676   69796     4624  -308   6125   +13
+recursive     84414  7463     9604   69488        0    +0   6138    +0
+recursive W/T/L vs first six policies [[5, 0, 27], [29, 1, 2], [16, 0, 16], [19, 0, 13], [21, 0, 11], [11, 0, 21]]
+
+fields=5 short=true
+step utilities [flat32, narrow, recursive] [[62062], [62867, 63301, 63703, 63682], [60282, 61939, 62489, 62817]]
+normal checks=6047 empty=97
+policy      correct wrong withheld utility  changes delta   paid delta
+fixed         71389     0        0   71389     3166 -3166   6047  -250
+pooled        62038     0     9351   62038     6459 +6185   5271  +526
+original      68177     0     3212   68177     1340   +46   5783   +14
+refit         67213     0     4176   67213     1164 +1010   5709   +88
+flat32        67378     0     4011   67378     1143  +845   5724   +73
+narrow        68629     0     2760   68629      732  -406   5829   -32
+recursive     68223     0     3166   68223        0    +0   5797    +0
+shift checks=2688 empty=384
+policy      correct wrong withheld utility  changes delta   paid delta
+fixed         14130 14029        0  -13928    17068 +8522  -1131  +648
+pooled         4355  4277    19527   -4199     2469 -1207   -322  -161
+original       5460  5385    17314   -5310     2998   -96   -445   -38
+refit          7071  7001    14087   -6931     4211 +1525   -611  +128
+flat32         5352  5334    17473   -5316     3261   -90   -431   -52
+narrow         5047  4997    18115   -4947     1315  -459   -422   -61
+recursive      5592  5499    17068   -5406        0    +0   -483    +0
+all checks=8735 empty=481
+policy      correct wrong withheld utility  changes delta   paid delta
+fixed         85519 14029        0   57461    20234 +5356   4916  +398
+pooled        66393  4277    28878   57839     8928 +4978   4949  +365
+original      73637  5385    20526   62867     4338   -50   5338   -24
+refit         74284  7001    18263   60282     5375 +2535   5098  +216
+flat32        72730  5334    21484   62062     4404  +755   5293   +21
+narrow        73676  4997    20875   63682     2047  -865   5407   -93
+recursive     73815  5499    20234   62817        0    +0   5314    +0
+recursive W/T/L vs first six policies [[32, 0, 0], [32, 0, 0], [14, 0, 18], [32, 0, 0], [23, 1, 8], [1, 2, 29]]
