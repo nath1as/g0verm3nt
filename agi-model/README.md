@@ -47,6 +47,12 @@ Numbered citations refer to the excerpts shown with that reply. The
 host checks that the numbers exist. It does not verify that each cited
 excerpt supports the claim.
 
+When the only action left is to answer, the model generates just the
+action and answer. If a local generation hits its token limit, the host
+discards the draft and retries that single decision once with a shorter
+response instruction. The retry keeps the same evidence and allowed
+actions. It does not rerun searches or learning steps already completed.
+
 ### What changes when it learns
 
 * The journal records the term, meaning, quotation and source. If the

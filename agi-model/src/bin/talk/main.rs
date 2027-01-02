@@ -29,10 +29,15 @@ struct Source {
 #[serde(deny_unknown_fields)]
 struct Reply {
     action: String,
+    #[serde(default)]
     query: String,
+    #[serde(default)]
     answer: String,
+    #[serde(default)]
     question: String,
+    #[serde(default)]
     lesson: String,
+    #[serde(default)]
     ground: String,
 }
 type Result<T> = std::result::Result<T, String>;
@@ -188,11 +193,43 @@ fn messages(
     messages
 }
 
+fn reply_fields(actions: &[&str]) -> &'static [&'static str] {
+    // The local decoder can keep writing into unused free-text fields
+    // after answering. Only expose fields consumed by this decision.
+    if actions.contains(&"define") {
+        &["query", "lesson", "ground"]
+    } else if actions == ["answer"] {
+        &["answer"]
+    } else {
+        &["query", "answer", "question"]
+    }
+}
+
 fn schema(actions: &[&str]) -> Value {
-    json!({"type":"object","properties":{
-        "action":{"type":"string","enum":actions},
-        "query":{"type":"string"},"lesson":{"type":"string"},"ground":{"type":"string"},"answer":{"type":"string"},"question":{"type":"string"}},
-        "required":["action","query","lesson","ground","answer","question"],"additionalProperties":false})
+    let mut properties = json!({"action":{"type":"string","enum":actions}});
+    for field in reply_fields(actions) {
+        properties[*field] = json!({"type":"string"});
+    }
+    let required = properties.as_object().unwrap().keys().collect::<Vec<_>>();
+    json!({"type":"object", "properties":properties,
+           "required":required, "additionalProperties":false})
+}
+
+fn parse_reply(raw: &str, actions: &[&str]) -> Result<Reply> {
+    let fields = reply_fields(actions);
+    let value: Value =
+        serde_json::from_str(raw).map_err(|e| format!("could not parse local reply ({e})"))?;
+    if !value
+        .as_object()
+        .is_some_and(|obj| obj.len() == fields.len() + 1)
+        || !fields.iter().all(|key| value[*key].is_string())
+        || !value["action"]
+            .as_str()
+            .is_some_and(|a| actions.contains(&a))
+    {
+        return Err("local reply did not match the available actions".into());
+    }
+    serde_json::from_value(value).map_err(|e| format!("could not parse local reply ({e})"))
 }
 fn ask(prompt: &str) -> Result<Option<String>> {
     print!("{prompt}");
