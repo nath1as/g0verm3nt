@@ -1,5 +1,8 @@
 //! A finite Aessence learner with a separate, read-only attention policy.
 //! Hosts supply the grounded observations, stakes and available resources.
+mod agent;
+pub use agent::{Agent, Body, Decision, Intention, Policy, Proposal, Ticket, Window};
+
 use aessence_agent::learning::field_basis::Revision;
 pub use aessence_agent::learning::{field_basis::RevisionQuestion, requirements::Concept};
 use serde::{Deserialize, Serialize};

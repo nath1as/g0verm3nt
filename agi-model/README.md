@@ -63,12 +63,49 @@ working ceiling. `predict_at` checks how far it survives wider assumptions.
 `concept` exports a total forecast as an immutable Aessence concept. The
 host must invalidate dependents after the supporting model changes.
 
+## Carrying a question across turns
+
+An `Agent` keeps a live model, a clock, a resource balance and active
+intentions. Each intention gives one target a stake and an inclusive
+deadline. The host supplies the initial history, recovery per tick,
+protected reserve and the opportunities to measure. An opportunity
+specifies inclusive start times and a positive duration.
+
+1. Call `plan` with the current menu of up to 16 windows. A future
+   start recommends waiting. Advance the clock and plan again.
+2. Call `start` with a due proposal and the same menu. This charges
+   once and returns a ticket with the forecast at dispatch. A change to
+   the agent or menu invalidates the proposal.
+3. Call `advance` as time passes. Recovery continues during a measurement.
+   Call `resolve` with the ticket and the host's reading once ready, or
+   `abandon` to end the wait without a reading or refund. Only one
+   measurement can be pending.
+4. Moving past a deadline freezes the decision. A later reading changes
+   the live model. Withdrawing evidence rebuilds the model and preserves
+   the dispatch forecast and past decisions. The host owns the scope and
+   must abandon outstanding measurements if their source becomes invalid.
+
+`First`, `Inquiry` and `Focus` choose among immediately feasible actions.
+`Deliberate` compares stopping with up to two measurements, using the
+earliest feasible start in each window. It can choose different follow-up
+questions after opposite replies. Each node maximizes the lower branch
+score, counting twice the stake for a direct observation, once for a
+conditional answer and zero for an open one. Ties favor lower worst
+cost, then stopping, earlier completion, earlier start and lower input.
+The host replans after feedback. This bounded search can miss better
+schedules. `AssumeRecovery` varies the planning forecast independently
+of physical resources.
+
+The [turn study](studies/turns.md) measures where this helps and includes
+an independent scheduling bound. Run `cargo run --locked --offline -j1
+--example turns` to replay it.
+
 ## Limits
 
 Inputs are bit masks over one to ten host-defined fields. One model
 represents one stable question. The host must provide a consistent field
 order and scope. No personal data or live measurements are needed to run
-the example. The replay test checks candidate scores and both branches
+the examples. The attention replay test checks candidate scores and both branches
 against independently rebuilding models for all 6,561 partial three-bit
 histories. This tests implementation consistency. Real decision quality,
 goal discovery and long-horizon resource management remain open.

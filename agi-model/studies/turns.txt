@@ -1,0 +1,71 @@
+all episodes=3072
+policy      correct wrong open direct stake energy queries waits   dispatch C/W/O   unseen C/W/O
+first          2144  2144 1856      0  8416  15360   10240     0   2944/2944/4352   768/768/512
+inquiry        2168  1976 2000    192  8792  15488    9856     0   2784/2784/4288   976/976/672
+focus          2108  1404 2632    704  8876  14880    8976     0   3048/3048/2880   852/852/2312
+deliberate     3840  2304    0   1536 15616   8320    3712  5504   320/320/3072   4736/4736/640
+rotated        3680  2400   64   1280 14816   7488    3648  6528   320/320/3008   4736/4736/448
+deliberate stake [win, tie, loss] vs focus [1572, 1280, 220] vs rotated [320, 2688, 64]
+
+neither episodes=768
+policy      correct wrong open direct stake energy queries waits   dispatch C/W/O   unseen C/W/O
+first           536   536  464      0  2104   3840    2560     0   736/736/1088   192/192/128
+inquiry         512   512  512      0  2048   3712    2432     0   688/688/1056   240/240/160
+focus           400   400  736      0  1616   3168    2176     0   736/736/704   176/176/544
+deliberate      768   768    0      0  3072    768     768  1152   0/0/768   1152/1152/0
+rotated         768   768    0      0  3072    768     768  1152   0/0/768   1152/1152/0
+deliberate stake [win, tie, loss] vs focus [344, 352, 72] vs rotated [0, 768, 0]
+
+only 0 episodes=768
+policy      correct wrong open direct stake energy queries waits   dispatch C/W/O   unseen C/W/O
+first           536   536  464      0  2104   3840    2560     0   736/736/1088   192/192/128
+inquiry         512   512  512      0  2048   3712    2432     0   688/688/1056   240/240/160
+focus           428   364  744     64  1692   3392    2224     0   776/776/672   172/172/568
+deliberate      896   640    0    256  3456   1536     768  1408   0/0/768   1280/1280/0
+rotated         896   640    0    256  3456   1664     896  1408   64/64/768   1216/1216/0
+deliberate stake [win, tie, loss] vs focus [412, 256, 100] vs rotated [32, 704, 32]
+
+only 7 episodes=768
+policy      correct wrong open direct stake energy queries waits   dispatch C/W/O   unseen C/W/O
+first           536   536  464      0  2104   3840    2560     0   736/736/1088   192/192/128
+inquiry         572   476  488     96  2348   4032    2496     0   704/704/1088   248/248/176
+focus           624   336  576    288  2736   4080    2272     0   752/752/768   256/256/576
+deliberate     1024   512    0    512  4352   2560    1024  1664   128/128/768   1152/1152/256
+rotated        1024   512    0    512  4352   2560    1024  2048   128/128/768   1152/1152/256
+deliberate stake [win, tie, loss] vs focus [360, 384, 24] vs rotated [0, 768, 0]
+
+both episodes=768
+policy      correct wrong open direct stake energy queries waits   dispatch C/W/O   unseen C/W/O
+first           536   536  464      0  2104   3840    2560     0   736/736/1088   192/192/128
+inquiry         572   476  488     96  2348   4032    2496     0   704/704/1088   248/248/176
+focus           656   304  576    352  2832   4240    2304     0   784/784/736   248/248/624
+deliberate     1152   384    0    768  4736   3456    1152  1280   192/192/768   1152/1152/384
+rotated         992   480   64    512  3936   2496     960  1920   128/128/704   1216/1216/192
+deliberate stake [win, tie, loss] vs focus [456, 288, 24] vs rotated [288, 448, 32]
+
+recovery 0 episodes=1024
+policy      correct wrong open direct stake energy queries waits   dispatch C/W/O   unseen C/W/O
+first           768   768  512      0  3072   3072    2048     0   512/512/1024   768/768/512
+inquiry         768   768  512      0  3072   3072    2048     0   512/512/1024   768/768/512
+focus           576   576  896      0  2368   3072    2048     0   640/640/768   576/576/896
+deliberate     1024  1024    0      0  4096   1024    1024  1536   0/0/1024   1536/1536/0
+rotated        1024  1024    0      0  4096   1024    1024  2432   0/0/1024   1536/1536/0
+deliberate stake [win, tie, loss] vs focus [416, 512, 96] vs rotated [0, 1024, 0]
+
+recovery 1 episodes=1024
+policy      correct wrong open direct stake energy queries waits   dispatch C/W/O   unseen C/W/O
+first           688   688  672      0  2672   6144    4096     0   1216/1216/1664   0/0/0
+inquiry         640   640  768      0  2560   5888    3840     0   1120/1120/1600   96/96/64
+focus           576   512  960     64  2368   5056    3392     0   1152/1152/1088   64/64/640
+deliberate     1344   704    0    640  5568   3200    1280  2176   128/128/1024   1600/1600/256
+rotated        1312   672   64    640  5152   3136    1216  2048   128/128/960   1664/1664/192
+deliberate stake [win, tie, loss] vs focus [656, 316, 52] vs rotated [160, 832, 32]
+
+recovery 2 episodes=1024
+policy      correct wrong open direct stake energy queries waits   dispatch C/W/O   unseen C/W/O
+first           688   688  672      0  2672   6144    4096     0   1216/1216/1664   0/0/0
+inquiry         760   568  720    192  3160   6528    3968     0   1152/1152/1664   112/112/96
+focus           956   316  776    640  4140   6752    3536     0   1256/1256/1024   212/212/776
+deliberate     1472   576    0    896  5952   4096    1408  1792   192/192/1024   1600/1600/384
+rotated        1344   704    0    640  5568   3328    1408  2048   192/192/1024   1536/1536/256
+deliberate stake [win, tie, loss] vs focus [500, 452, 72] vs rotated [160, 832, 32]
