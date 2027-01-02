@@ -1,6 +1,7 @@
 //! Relevance asks whether an observation could ever settle a valued goal.
 //! Importance compares what would be displaced by using a turn on it now.
 mod pivotal;
+mod priority;
 use super::*;
 use std::collections::HashMap;
 
@@ -9,6 +10,8 @@ use std::collections::HashMap;
 pub(super) struct Focus {
     budget: usize,
     weights: [u32; TEST.len()],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review: Option<priority::Review>,
 }
 
 impl Default for Focus {
@@ -16,6 +19,7 @@ impl Default for Focus {
         Self {
             budget: BUDGET,
             weights: [1; TEST.len()],
+            review: None,
         }
     }
 }
@@ -105,8 +109,8 @@ pub(super) fn select(task: &Task) -> Result<Selection> {
     Ok(cheapest(&task.features, &tables))
 }
 
-// Exact totals over the surviving tables. Worst sum is bounded by
-// 16 * 65536 * u32::MAX. No rounded probabilities in a decision.
+// Exact totals over surviving tables and profile masses. Longer
+// horizons check their integer capacity before planning.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
 struct Cost {
     unsettled: u64,
@@ -114,14 +118,25 @@ struct Cost {
 }
 
 struct Planner {
-    weights: [u32; 6],
+    weights: [u64; 6],
+    mass: u64,
+    review: Option<Box<priority::Branches>>,
+    copies: u64,
+    future: Cost,
     memo: HashMap<(u16, u16, usize), Cost>,
 }
 
 impl Planner {
     fn new(weights: [u32; 6]) -> Self {
         Self {
-            weights,
+            weights: weights.map(u64::from),
+            mass: 1,
+            review: None,
+            copies: 1,
+            future: Cost {
+                unsettled: 0,
+                calls: 0,
+            },
             memo: HashMap::new(),
         }
     }
@@ -132,11 +147,11 @@ impl Planner {
             .into_iter()
             .zip(self.weights)
             .filter(|(x, _)| open & (1 << x) != 0)
-            .map(|(_, w)| u64::from(w))
+            .map(|(_, w)| w)
             .sum::<u64>();
         Cost {
-            unsettled: weight * tables.len() as u64,
-            calls: 0,
+            unsettled: (weight * self.copies + self.future.unsettled) * tables.len() as u64,
+            calls: self.future.calls * tables.len() as u64,
         }
     }
 
@@ -145,7 +160,7 @@ impl Planner {
         let (on, off): (Vec<_>, Vec<_>) = tables.iter().copied().partition(|t| t & bit != 0);
         let mut cost = Cost {
             unsettled: 0,
-            calls: tables.len() as u64,
+            calls: tables.len() as u64 * self.mass * self.copies,
         };
         for (answers, branch) in [(yes, &off), (yes | bit, &on)] {
             if !branch.is_empty() {
@@ -162,7 +177,10 @@ impl Planner {
             return v;
         }
         let mut best = self.stop(tables);
-        if left > 0 && best.unsettled > 0 {
+        if left > 0 && (best.unsettled > 0 || best.calls > 0) {
+            if let Some(cost) = self.check(tables, menu, yes, left) {
+                best = best.min(cost);
+            }
             for x in MENU {
                 if menu & (1 << x) != 0 {
                     best = best.min(self.forced(tables, menu, yes, left, x));
@@ -202,16 +220,34 @@ impl Planner {
             }
             options.push(item);
         }
-        json!({"tables":tables.len(),"remaining":left,"stop":stop,"best":best,"options":options,"optimal":ties,"next":ties.first()})
+        let next = if best == stop { None } else { ties.first() };
+        let mut report = json!({"tables":tables.len(),"remaining":left,"stop":stop,"best":best,"options":options,"optimal":ties,"next":next});
+        if self.copies > 1 || self.review.is_some() {
+            report["population"] = json!(tables.len() as u64 * self.mass * self.copies);
+        }
+        if self.review.is_some() {
+            let check = self.check(tables, menu, 0, left);
+            report["check"] = json!(check);
+            report["check_optimal"] = json!(check == Some(best));
+            if check == Some(best) {
+                if ties.is_empty() && best != stop {
+                    report["next"] = json!("review");
+                }
+                report["optimal"] = json!(ties
+                    .into_iter()
+                    .map(Value::from)
+                    .chain([json!("review")])
+                    .collect::<Vec<_>>());
+            }
+        }
+        report
     }
 }
 
 pub(in crate::distill) fn run(file: &Path, out: Option<&str>) -> Result<()> {
     let task = Task::load(file)?;
     let focus = task.focus.unwrap_or_default();
-    if focus.budget > MENU.len() {
-        return Err("Question budget must be between zero and ten.".into());
-    }
+    let (mut planner, left) = focus.planner(task.rows.len())?;
     let (family, menu) = residual(&task)?;
     if family.is_empty() {
         if out.is_some() {
@@ -221,11 +257,14 @@ pub(in crate::distill) fn run(file: &Path, out: Option<&str>) -> Result<()> {
         return Ok(());
     }
     let tables = family.keys().copied().collect::<Vec<_>>();
-    let mut advice = Planner::new(focus.weights).advice(
-        &tables,
-        menu,
-        focus.budget.saturating_sub(task.rows.len()),
-    );
+    if focus.future_tasks() > 0 {
+        let all = Basis::supports(&task.features)
+            .into_keys()
+            .collect::<Vec<_>>();
+        let menu = MENU.iter().fold(0u16, |m, x| m | (1 << x));
+        planner.extend(&all, menu, focus.budget, focus.future_tasks())?;
+    }
+    let mut advice = planner.advice(&tables, menu, left);
     let context = cheapest(&task.features, &family);
     advice["goals"] = json!(TEST.map(|x| {
         let value = tables[0] & (1 << x);
@@ -242,9 +281,14 @@ pub(in crate::distill) fn run(file: &Path, out: Option<&str>) -> Result<()> {
         .collect::<Vec<_>>());
     advice["refuted"] = json!(false);
     advice["focus"] = json!(focus);
+    if let Some(next) = focus.carry() {
+        advice["next_task_focus"] = json!(next);
+    }
     advice["context"] = json!(context);
     if let Some(x) = advice["next"].as_u64() {
         advice["prompt"] = json!(task.lesson.prompt(x));
+    } else if advice["next"] == "review" {
+        advice["prompt"] = json!(focus.question(&task.lesson));
     }
     if let Some(dir) = out {
         if task.rows.is_empty() {
@@ -280,3 +324,6 @@ pub(in crate::distill) fn run(file: &Path, out: Option<&str>) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod oracle;

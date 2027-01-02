@@ -57,6 +57,15 @@ concepts can express every surviving rule.
 target/release/talk --focus-teaching studies/attention/priority.json
 ```
 
+[Questioning priorities](studies/priority-review/README.md) lets the
+planner spend one turn clarifying what matters. The host can declare how
+many independent tasks share an interest. Confirmation changes the
+planner's priorities and leaves the evidence about the task intact.
+
+```sh
+target/release/talk --focus-teaching studies/priority-review/prefix.json
+```
+
 ## Talk to SynthSapience
 
 For the Golem interface, build the release learner in this directory

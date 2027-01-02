@@ -1,0 +1,49 @@
+{
+  "question": "Does this route qualify for a travel credit?",
+  "fields": [
+    "The footbridge is open",
+    "The bridge pass is valid",
+    "The ferry is running",
+    "The ferry ticket is valid"
+  ],
+  "sources": [
+    "../local-reasons/crossing-review.json"
+  ],
+  "answers": [
+    [
+      0,
+      false
+    ],
+    [
+      4,
+      false
+    ]
+  ],
+  "focus": {
+    "budget": 3,
+    "weights": [
+      1,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "review": {
+      "alternative": [
+        0,
+        1,
+        0,
+        0,
+        0,
+        0
+      ],
+      "odds": [
+        1,
+        1
+      ],
+      "future_tasks": 3,
+      "confirmed": "alternative"
+    }
+  }
+}

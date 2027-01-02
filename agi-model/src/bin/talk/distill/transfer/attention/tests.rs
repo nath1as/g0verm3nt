@@ -342,3 +342,5 @@ fn refuted_or_malformed_input_cannot_trigger_selection() {
         assert!(residual(&task).is_err());
     }
 }
+
+mod priority_study;
