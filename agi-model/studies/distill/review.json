@@ -1,0 +1,5 @@
+{
+  "question": "Does the submission need another review?",
+  "fields": ["Submitted in the morning", "Author is new", "Contains an illustration", "Flags a major change"],
+  "teacher_context": "The editorial rule is to require another review if the author is new or the submission flags a major change, including when both conditions are true. Neither the time nor the illustration matters."
+}

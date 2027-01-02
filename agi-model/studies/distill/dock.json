@@ -1,0 +1,5 @@
+{
+  "question": "Can this shipment leave the dock?",
+  "fields": ["Seal intact", "Destination domestic", "Dispatch release signed", "Truck painted white"],
+  "teacher_context": "For this imaginary depot, release a shipment exactly when its seal is intact and a dispatch release is signed. Ignore the destination and truck colour."
+}
