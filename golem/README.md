@@ -58,6 +58,41 @@ Use `gj` and `gk` or the arrow keys to move by rendered line. Enter inspects a n
 and `o` opens its thread’s reply box. Visual mode shows individual tool calls,
 arguments and output previews. Browsing and folding use local daemon data.
 
+### Local SynthSapience
+
+Run `golem synth` to start one local conversation with the Aessence learner.
+Press `i` and type a message, then Enter. Wait for the reply before
+sending the next turn. For a single answer from the shell, use
+`golem synth --prompt 'Can you read Wikipedia about Hegel?'`.
+
+The learner can search public sources automatically using words from the
+current message. Use `--offline` for private conversations. To grant local
+reading, add `--files DIR` with a trusted folder. The workspace alone
+does not grant reading. The model can learn explicit definitions from
+your replies and its readings. Use `--no-learn` to disable acquisition.
+
+Golem starts the learner as a private child. This mode has no hosted
+connection, daemon tools, shell access or provider key requirement.
+Normal Golem sessions are unchanged. Only the learner's scoped records
+and trained adapters persist. The visible conversation ends on exit.
+Use `--state DIR` and `--scope NAME` to select another journal or
+vocabulary. Close standalone `talk` before using its journal here.
+
+From this directory in a full xenosynthesis checkout, build both binaries
+with one job each, then start the UI.
+
+```sh
+nice -n 19 ionice -c 3 cargo build --manifest-path ../agi-model/Cargo.toml --release --locked --offline -j1 --bin talk
+nice -n 19 ionice -c 3 cargo build --locked --offline -j1 -p golem --bin golem
+target/debug/golem synth
+```
+
+With this layout Golem finds the sibling `agi-model/target/release/talk`
+and `agi-model/state/chat` relative to the installed Golem executable.
+For a separate installation set `GOLEM_SYNTH_BIN` to the absolute path
+of the learner and pass `--state DIR`. See the [learner guide](../agi-model/README.md)
+for model setup, reading limits and the standalone memory controls.
+
 ### Local
 
 Run `golem` while `agathodaemond` is running. It uses the default Unix socket

@@ -9,7 +9,14 @@ optional terminal conversation uses a local language model.
 
 ## Talk to SynthSapience
 
-From `agi-model` on Linux, run
+For the Golem interface, build the release learner in this directory
+and Golem in the sibling workspace. See [Golem setup](../golem/README.md#local-synthsapience).
+Run `golem synth`, press `i` and type a message. The two interfaces use
+the same default journal when the standalone program runs here. Close
+one before opening the other. The Golem session carries one conversation
+and shows replies and sources. Golem keeps its own slash commands.
+
+For the standalone terminal with manual memory controls, run
 
 ```sh
 nice -n 19 ionice -c 3 cargo run --release --locked --offline -j1 --bin talk
@@ -72,14 +79,19 @@ Direct reads take the first 3,500 characters of an allowed text file.
 This filter cannot recognize every secret. The latest reading starts a
 new context. Excerpts cannot authorize more reads or reach private recall.
 
-The agent can propose a public search. By default you see the query
-and decide whether to send it. `--public-search` lets it send a short
-phrase copied from your current message without confirmation. Use that
-option only with public material. Other queries still need permission.
+In both interfaces the learner may search without stopping for confirmation.
+Automatic queries use whole words from your current message in their
+original order, up to 160 bytes. If a proposed title adds words from
+memory, only matching words are sent. Messages containing an email sign
+or path separators are excluded. This filter cannot identify all private
+material. Use `--offline` for private conversations. It also disables
+explicit web commands. The old `--public-search` flag is redundant.
+The agent can revisit the previous excerpts locally for a follow-up.
+
 Search reads up to four DuckDuckGo snippets with Wikipedia as fallback.
 Wikipedia reading requests the plain-text introduction and uses up to
 3,500 characters. A redirected title cites the resolved article.
-If a request fails, is declined or finds nothing, the turn ends with
+If a request fails or finds nothing, the turn ends with
 that outcome. No arbitrary result links are opened.
 
 ### Storage and manual controls
@@ -92,7 +104,7 @@ model path and file metadata bind a checkpoint to a particular use.
 Withdrawal removes a term from active use and retires its adapter.
 The historical event remains on disk.
 
-Use `/memory` to inspect terms and notes, `/sources` to inspect excerpts,
+In standalone `talk`, use `/memory` to inspect terms and notes, `/sources` to inspect excerpts,
 `/forget ID` to withdraw a record, and `/clear` to reset the conversation.
 `/help` lists optional manual controls. Explicit `/web` and `/wiki`
 requests send their queries immediately. Manually saved notes remain

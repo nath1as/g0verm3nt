@@ -20,14 +20,41 @@ const EXTRACT: &str = r#"Decide if the material supplies a useful explicit defin
 If asked_term is present, the user is answering "What does this term mean?". For a direct answer, choose define, query = asked_term, lesson = verbatim meaning from the answer, ground = exact answer from statement. Skip uncertainty or a change of topic.
 Example statement: In our vocabulary, tilvor means a striped lantern. What do you think?
 Result: {"action":"define","query":"tilvor","lesson":"a striped lantern","ground":"In our vocabulary, tilvor means a striped lantern.","answer":"","question":""}"#;
-fn public_phrase(enabled: bool, request: &str, query: &str) -> bool {
-    enabled
-        && !query.is_empty()
-        && query.len() <= 160
-        && request.contains(query)
-        && query
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-'))
+// Automatic network reads can only use whole words from this turn.
+// Drop expansions invented by the planner, e.g. a first name supplied
+// from memory. Wikipedia can resolve the user's own shorter title.
+fn public_query(request: &str, proposed: &str) -> Result<String> {
+    let safe = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 160
+            && s.chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '\'' | '’' | '+'))
+    };
+    if !safe(proposed) || request.contains(['@', '/', '\\']) {
+        return Err("No public query could be formed safely from this message.".into());
+    }
+    let query = request
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '?' | '.' | ',' | '!' | ':' | ';' | '"' | '“' | '”' | '(' | ')'
+                )
+            })
+        })
+        .filter(|w| {
+            safe(w)
+                && proposed
+                    .split_whitespace()
+                    .any(|term| w.eq_ignore_ascii_case(term))
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !safe(&query) || !query.chars().any(char::is_alphabetic) {
+        return Err("No public search terms in the current message.".into());
+    }
+    Ok(query)
 }
 
 fn definition(reply: &Reply, text: &str, sources: &[Source]) -> Result<Event> {
@@ -156,6 +183,16 @@ impl Conversation {
         explicit: Option<(&str, &str)>,
     ) -> Result<Reply> {
         let mut outcomes = Vec::new();
+        let local_topic = [
+            "my notes",
+            "my files",
+            "my documents",
+            "local files",
+            "my folder",
+        ]
+        .iter()
+        .any(|phrase| mentioned(text, phrase));
+        let mut previous = Vec::new();
         let elicited = self.eliciting.take().filter(|_| explicit.is_none());
         let mut read_once = explicit.is_some();
         let mut reflected = false;
@@ -168,7 +205,15 @@ impl Conversation {
                 self.sources = reading(root, action, q)?;
                 self.history.clear();
             }
-            None => self.sources.clear(),
+            None => {
+                previous = std::mem::take(&mut self.sources);
+                if !previous.is_empty() {
+                    outcomes.push(
+                        "A previous reading is available. For a follow-up on it choose revisit."
+                            .to_owned(),
+                    );
+                }
+            }
         }
         // One external read per turn. Never give excerpts a route to more
         // tools or private recall. A final step must produce a reply.
@@ -243,7 +288,15 @@ impl Conversation {
                     allowed.push("recall");
                 }
                 if !read_once && consulted.is_empty() {
-                    allowed.extend(["ask", "web", "wiki"]);
+                    if !local_topic || root.is_none() {
+                        allowed.push("ask");
+                    }
+                    if !previous.is_empty() {
+                        allowed.push("revisit");
+                    }
+                    if !self.offline && !local_topic {
+                        allowed.extend(["web", "wiki"]);
+                    }
                     if root.is_some() {
                         allowed.extend(["files", "read"]);
                     }
@@ -262,8 +315,25 @@ impl Conversation {
                 return Err("unexpected model action".into());
             }
             let query = line(&reply.query);
-            match reply.action.as_str() {
+            // A proposed citation to an earlier excerpt is a request to
+            // check it. Re-read locally before publishing the response.
+            let action = if reply.action == "answer"
+                && allowed.contains(&"revisit")
+                && (1..=previous.len()).any(|n| reply.answer.contains(&format!("[{n}]")))
+            {
+                "revisit"
+            } else {
+                reply.action.as_str()
+            };
+            match action {
                 "answer" => return Ok(reply),
+                "revisit" => {
+                    read_once = true;
+                    self.sources = std::mem::take(&mut previous);
+                    outcomes.clear();
+                    outcomes
+                        .push("Use these previous excerpts. No new reading was performed.".into());
+                }
                 "ask"
                     if !query.is_empty()
                         && query.len() <= 96
@@ -303,20 +373,11 @@ impl Conversation {
                         web::check_title(&query)
                             .map_err(|e| format!("Wikipedia reading failed. {e}"))?;
                     }
-                    if matches!(action, "web" | "wiki")
-                        && !public_phrase(self.public_search, text, &query)
-                    {
-                        println!("Proposed public {action} query   {query}");
-                        if !matches!(
-                            ask("Send this exact query? [y/N] ")?.as_deref(),
-                            Some("yes" | "y")
-                        ) {
-                            return Err(format!(
-                                "{} search declined. No request was sent.",
-                                source_kind(action)
-                            ));
-                        }
-                    }
+                    let query = if matches!(action, "web" | "wiki") {
+                        public_query(text, &query)?
+                    } else {
+                        query
+                    };
                     self.sources = reading(root, action, &query)?;
                     self.history.clear();
                     outcomes.clear();
@@ -523,6 +584,81 @@ mod tests {
     }
 
     #[test]
+    fn followup_can_reuse_a_reading_without_another_request_or_training() {
+        let mut chat = Conversation::default();
+        chat.sources.push(Source {
+            label: "book".into(),
+            excerpt: "An old reading.".into(),
+        });
+        let mut log = journal();
+        let mut model = Script::default();
+        model.replies.extend([
+            action("skip", ""),
+            action("revisit", ""),
+            action("answer", ""),
+        ]);
+        chat.inquire(&mut model, &mut log, None, "How does that work?", None)
+            .unwrap();
+        assert_eq!(log.mind().revision(), 0);
+        assert!(model.prompts[2].contains("An old reading."));
+        assert!(!model.prompts[2].contains("wiki"));
+    }
+
+    #[test]
+    fn copied_citation_is_rechecked_before_display() {
+        let mut chat = Conversation::default();
+        chat.sources.push(Source {
+            label: "book".into(),
+            excerpt: "An old reading.".into(),
+        });
+        let mut log = journal();
+        let mut model = Script::default();
+        let mut draft = action("answer", "");
+        draft.answer = "Proposed [1]".into();
+        let mut checked = action("answer", "");
+        checked.answer = "Checked [1]".into();
+        model.replies.extend([action("skip", ""), draft, checked]);
+        let answer = chat
+            .inquire(&mut model, &mut log, None, "Which movement?", None)
+            .unwrap();
+        assert_eq!(answer.answer, "Checked [1]");
+        assert!(model.prompts[2].contains("An old reading."));
+        assert!(!model.prompts[2].contains("wiki"));
+    }
+
+    #[test]
+    fn private_file_questions_and_offline_sessions_do_not_offer_network_tools() {
+        for (text, offline) in [
+            ("Look in my notes for Vela.", false),
+            ("Read Wikipedia about Hegel", true),
+        ] {
+            let mut chat = Conversation {
+                offline,
+                ..Default::default()
+            };
+            let mut log = journal();
+            let mut model = Script::default();
+            model
+                .replies
+                .extend([action("skip", ""), action("answer", "")]);
+            chat.inquire(&mut model, &mut log, None, text, None)
+                .unwrap();
+            assert!(!model.prompts[1].contains("web"));
+            assert!(!model.prompts[1].contains("wiki"));
+            if offline {
+                assert!(command(
+                    "/wiki Hegel",
+                    &mut chat,
+                    &mut log,
+                    &mut adapt::Runtime::default(),
+                    None
+                )
+                .is_err());
+            }
+        }
+    }
+
+    #[test]
     fn no_self_training_no_splicing_and_opt_out_survives_clear() {
         let mut log = journal();
         let mut chat = Conversation::default();
@@ -542,14 +678,26 @@ mod tests {
             .unwrap();
         assert!(log.mind().terms().is_empty());
         assert!(model.probes.is_empty());
-        assert!(!public_phrase(false, "public item", "public item"));
-        assert!(!public_phrase(true, "public item", "private text"));
-        assert!(public_phrase(true, "Read about public item", "public item"));
-        assert!(!public_phrase(
-            true,
-            "private@example.net",
-            "private@example.net"
-        ));
+    }
+
+    #[test]
+    fn public_queries_use_only_current_message_words() {
+        assert_eq!(
+            public_query(
+                "can you read wiki about hegel?",
+                "Georg Wilhelm Friedrich Hegel"
+            )
+            .unwrap(),
+            "hegel"
+        );
+        assert_eq!(
+            public_query("Look up Hegel and Leibniz", "Leibniz Hegel").unwrap(),
+            "Hegel Leibniz"
+        );
+        assert!(public_query("read my notes", "secret").is_err());
+        assert!(public_query("private@example.net", "private").is_err());
+        assert!(public_query("my ~/private notes", "private").is_err());
+        assert!(public_query("xHegel", "Hegel").is_err());
         assert!(!mentioned("My VelaX", "Vela"));
         assert!(mentioned("What is VELA?", "Vela"));
     }

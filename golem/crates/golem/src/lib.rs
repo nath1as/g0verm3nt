@@ -24,6 +24,7 @@ pub mod picker;
 pub mod provider_cli;
 pub mod rowmark;
 pub mod secret_cli;
+pub mod synth;
 pub mod term;
 pub mod theme;
 pub mod transcript;
@@ -1282,7 +1283,7 @@ async fn run_local(args: &TuiArgs, socket: &Path, hint_login: bool) -> Result<()
     if one_shot(args) {
         return write_once(&mut client, &welcome, conn, args).await;
     }
-    drive(client, welcome, args, conn, || async {
+    drive(client, welcome, args, conn, true, || async {
         UnixClient::connect_unix_with_capabilities(socket, info(), offered.clone())
             .await
             .map(|(client, _welcome)| client)
@@ -1452,6 +1453,7 @@ async fn drive<T, C, Fut, E>(
     welcome: Welcome,
     args: &TuiArgs,
     conn: ConnInfo,
+    machine_tools: bool,
     connect: C,
 ) -> Result<()>
 where
@@ -1469,7 +1471,7 @@ where
     let mut last_seen_event_id = None;
     subscribe_view(&mut client, &mut app, &mut last_seen_event_id).await.map_err(map_client_error)?;
     // After the subscription: its snapshot replaces the transcript, and the attach notice must stay.
-    let perms = open_perms(args, &welcome, &mut app);
+    let perms = if machine_tools { open_perms(args, &welcome, &mut app) } else { None };
     let link = attach_effector(&mut client, &welcome, perms.as_ref(), &mut app).await;
     let mut local = Local {
         link,

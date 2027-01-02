@@ -124,6 +124,7 @@ pub async fn run_hosted_with(args: &TuiArgs, creds: Credentials) -> Result<()> {
         welcome,
         args,
         conn_info("hosted".into(), "hosted", Some(args)),
+        true,
         move || {
             let creds = reconnect_creds.clone();
             async move {

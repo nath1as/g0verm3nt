@@ -17,6 +17,8 @@ pub struct Cli {
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum Command {
+    /// Talk to SynthSapience locally, with persistent concept learning.
+    Synth(crate::synth::SynthArgs),
     /// Log this device in to the hosted service (device login in the browser).
     Login(LoginArgs),
     /// Delete the locally stored credentials.
@@ -49,6 +51,7 @@ pub struct LoginArgs {
 pub async fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
         None => run(cli.args).await,
+        Some(Command::Synth(args)) => crate::synth::run(cli.args, args).await,
         Some(Command::Provider(args)) => crate::provider_cli::run(args).await,
         Some(Command::Secret(args)) => crate::secret_cli::run(args),
         Some(cmd) => dispatch_account(cmd).await,
@@ -62,7 +65,9 @@ async fn dispatch_account(cmd: Command) -> Result<()> {
         Command::Login(args) => hosted::login_interactive(&args).await,
         Command::Logout => hosted::logout_default(),
         Command::Whoami => hosted::whoami_default(),
-        Command::Provider(_) | Command::Secret(_) => unreachable!("handled in dispatch"),
+        Command::Synth(_) | Command::Provider(_) | Command::Secret(_) => {
+            unreachable!("handled in dispatch")
+        }
     }
 }
 
