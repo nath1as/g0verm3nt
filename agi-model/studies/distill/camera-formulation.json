@@ -1,0 +1,14 @@
+[
+  {
+    "fields": [
+      "Will the hike provide good photo opportunities?",
+      "Is my camera fully charged and functional?",
+      "Do I have enough space in my backpack for the camera?",
+      "Is the weather likely to be clear and sunny?"
+    ],
+    "review": {
+      "impossible": "none",
+      "reason": "No logical contradiction exists among the four conditions."
+    }
+  }
+]

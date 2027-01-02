@@ -2,6 +2,7 @@
 mod adapt;
 #[path = "../common/mod.rs"]
 mod common;
+mod distill;
 mod fit;
 mod gguf;
 mod inquiry;
@@ -449,6 +450,14 @@ fn main() -> Result<()> {
     result
 }
 fn run(golem: bool) -> Result<()> {
+    if !golem
+        && matches!(
+            std::env::args().nth(1).as_deref(),
+            Some("--distill" | "--distill-question" | "--apply-distilled")
+        )
+    {
+        return distill::run(std::env::args().skip(1).collect());
+    }
     let mut args = std::env::args().skip(if golem { 2 } else { 1 });
     let mut state = PathBuf::from("state/chat");
     let mut scope = String::from("local");

@@ -157,11 +157,27 @@ impl Inquiry {
     }
 
     pub fn ask(&self) -> Result<Option<Question>> {
+        self.select(u16::MAX)
+    }
+
+    /// Limit acquisition without removing held-out inputs from the model.
+    pub fn ask_among(&self, eligible: &[u64]) -> Result<Option<Question>> {
+        let mut mask = 0u16;
+        for &x in eligible {
+            if x >= SIZE as u64 {
+                return Err("question outside the four-field domain");
+            }
+            mask |= 1 << x;
+        }
+        self.select(mask)
+    }
+
+    fn select(&self, eligible: u16) -> Result<Option<Question>> {
         if self.remaining() == 0 {
             return Ok(None);
         }
         let menu: Vec<_> = (0..SIZE as u64)
-            .filter(|&x| self.model.observed(x) == Ok(None))
+            .filter(|&x| eligible & (1 << x) != 0 && self.model.observed(x) == Ok(None))
             .collect();
         if let Some(laws) = &self.laws {
             if let Some(q) = laws.seek_from(&menu)? {

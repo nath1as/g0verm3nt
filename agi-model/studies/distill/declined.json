@@ -1,0 +1,38 @@
+[
+  {
+    "fields": [
+      "Will the hike provide good photo opportunities?",
+      "Is my camera fully charged and functional?",
+      "Do I have enough space in my backpack for the camera?",
+      "Is the weather likely to be clear and sunny?"
+    ],
+    "review": {
+      "independent": false,
+      "reason": "The conditions 'Is my camera fully charged and functional?' and 'Do I have enough space in my backpack for the camera?' are related to the camera's usability and physical presence, which are not independent."
+    }
+  },
+  {
+    "fields": [
+      "Is the hike likely to offer scenic views?",
+      "Will the weather be clear and sunny?",
+      "Is my camera fully charged and functional?",
+      "Do I have enough space in my backpack for the camera?"
+    ],
+    "review": {
+      "independent": false,
+      "reason": "The condition 'Is my camera fully charged and functional?' is directly related to the condition 'Should I take my camera on a day hike?' as the camera's functionality affects the decision to take it."
+    }
+  },
+  {
+    "fields": [
+      "Will the hike provide good photo opportunities?",
+      "Is my camera fully charged and functional?",
+      "Do I have enough space in my backpack for the camera?",
+      "Is the weather likely to be clear and sunny?"
+    ],
+    "review": {
+      "independent": false,
+      "reason": "The conditions 'Is my camera fully charged and functional?' and 'Do I have enough space in my backpack for the camera?' are related to the camera's usability and physical presence, which are not independent."
+    }
+  }
+]

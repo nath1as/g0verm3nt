@@ -93,6 +93,16 @@ For a separate installation set `GOLEM_SYNTH_BIN` to the absolute path
 of the learner and pass `--state DIR`. See the [learner guide](../agi-model/README.md)
 for model setup, reading limits and the standalone memory controls.
 
+#### Distillation experiments
+
+Use `golem synth --distill-question "Should I take my camera on a day hike?" --state ./camera-run`
+to train a local student on a yes/no question. Use a new directory.
+The learner asks a separate local teacher for labels and compares
+adaptive and fixed question selection. To replay a case without
+the teacher, run `golem synth --apply-distilled 13 --state ./camera-run`.
+This mode keeps the weights and records separate from ordinary chat.
+See the [model requirements, lesson format and measured limitations](../agi-model/studies/distill/README.md).
+
 ### Local
 
 Run `golem` while `agathodaemond` is running. It uses the default Unix socket

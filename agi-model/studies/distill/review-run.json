@@ -1,0 +1,611 @@
+{
+  "questions": {
+    "adaptive": [
+      {
+        "answer": false,
+        "input": 0,
+        "prior": {
+          "anticipated": null,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 0,
+          "no": 48,
+          "yes": 48
+        }
+      },
+      {
+        "answer": true,
+        "input": 11,
+        "prior": {
+          "anticipated": true,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 11,
+          "no": 24,
+          "yes": 24
+        }
+      },
+      {
+        "answer": false,
+        "input": 5,
+        "prior": {
+          "anticipated": true,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 5,
+          "no": 14,
+          "yes": 10
+        }
+      },
+      {
+        "answer": false,
+        "input": 3,
+        "prior": {
+          "anticipated": true,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 3,
+          "no": 6,
+          "yes": 8
+        }
+      },
+      {
+        "answer": false,
+        "input": 12,
+        "prior": {
+          "anticipated": false,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 12,
+          "no": 3,
+          "yes": 3
+        }
+      },
+      {
+        "answer": false,
+        "input": 9,
+        "prior": {
+          "anticipated": true,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 9,
+          "no": 1,
+          "yes": 2
+        }
+      }
+    ],
+    "fixed": [
+      {
+        "answer": false,
+        "input": 0,
+        "prior": {
+          "anticipated": null,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 0,
+          "no": 48,
+          "yes": 48
+        }
+      },
+      {
+        "answer": true,
+        "input": 15,
+        "prior": {
+          "anticipated": false,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 11,
+          "no": 24,
+          "yes": 24
+        }
+      },
+      {
+        "answer": false,
+        "input": 3,
+        "prior": {
+          "anticipated": null,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 3,
+          "no": 12,
+          "yes": 12
+        }
+      },
+      {
+        "answer": false,
+        "input": 12,
+        "prior": {
+          "anticipated": false,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 11,
+          "no": 6,
+          "yes": 6
+        }
+      },
+      {
+        "answer": false,
+        "input": 5,
+        "prior": {
+          "anticipated": true,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 11,
+          "no": 2,
+          "yes": 2
+        }
+      },
+      {
+        "answer": true,
+        "input": 10,
+        "prior": {
+          "anticipated": false,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 6,
+          "no": 2,
+          "yes": 1
+        }
+      }
+    ],
+    "lesson": {
+      "fields": [
+        "Submitted in the morning",
+        "Author is new",
+        "Contains an illustration",
+        "Flags a major change"
+      ],
+      "question": "Does the submission need another review?",
+      "teacher_context": "The editorial rule is to require another review if the author is new or the submission flags a major change, including when both conditions are true. Neither the time nor the illustration matters."
+    }
+  },
+  "report": {
+    "adaptive": {
+      "base": {
+        "correct": 4,
+        "open": 0,
+        "wrong": 2
+      },
+      "classifier": {
+        "correct": 3,
+        "open": 0,
+        "wrong": 3
+      },
+      "combined": {
+        "correct": 3,
+        "open": 0,
+        "wrong": 3
+      },
+      "conditional": {
+        "correct": 3,
+        "open": 0,
+        "wrong": 3
+      },
+      "edited": {
+        "correct": 3,
+        "open": 0,
+        "wrong": 3
+      },
+      "training_replay": {
+        "correct": 6,
+        "open": 0,
+        "wrong": 0
+      }
+    },
+    "calls_per_policy": 6,
+    "fixed": {
+      "base": {
+        "correct": 4,
+        "open": 0,
+        "wrong": 2
+      },
+      "classifier": {
+        "correct": 3,
+        "open": 0,
+        "wrong": 3
+      },
+      "combined": {
+        "correct": 3,
+        "open": 0,
+        "wrong": 3
+      },
+      "conditional": {
+        "correct": 3,
+        "open": 0,
+        "wrong": 3
+      },
+      "edited": {
+        "correct": 3,
+        "open": 0,
+        "wrong": 3
+      },
+      "training_replay": {
+        "correct": 6,
+        "open": 0,
+        "wrong": 0
+      }
+    },
+    "question": "Does the submission need another review?",
+    "same_base": true,
+    "teacher_test_calls": 6,
+    "teacher_training_calls": 8,
+    "test": [
+      [
+        1,
+        false
+      ],
+      [
+        2,
+        true
+      ],
+      [
+        7,
+        true
+      ],
+      [
+        8,
+        true
+      ],
+      [
+        13,
+        false
+      ],
+      [
+        14,
+        true
+      ]
+    ]
+  },
+  "adaptive": {
+    "base": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ],
+    "edited": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true
+    ],
+    "test_grounds": [
+      [
+        [
+          0,
+          false
+        ],
+        [
+          11,
+          true
+        ],
+        [
+          3,
+          false
+        ]
+      ],
+      [
+        [
+          0,
+          false
+        ],
+        [
+          11,
+          true
+        ],
+        [
+          3,
+          false
+        ]
+      ],
+      [
+        [
+          11,
+          true
+        ],
+        [
+          5,
+          false
+        ],
+        [
+          3,
+          false
+        ]
+      ],
+      [
+        [
+          0,
+          false
+        ],
+        [
+          11,
+          true
+        ],
+        [
+          9,
+          false
+        ]
+      ],
+      [
+        [
+          11,
+          true
+        ],
+        [
+          5,
+          false
+        ],
+        [
+          9,
+          false
+        ]
+      ],
+      [
+        [
+          11,
+          true
+        ],
+        [
+          3,
+          false
+        ],
+        [
+          9,
+          false
+        ]
+      ]
+    ],
+    "training": [
+      [
+        0,
+        false
+      ],
+      [
+        11,
+        true
+      ],
+      [
+        5,
+        false
+      ],
+      [
+        3,
+        false
+      ],
+      [
+        12,
+        false
+      ],
+      [
+        9,
+        false
+      ]
+    ]
+  },
+  "fixed": {
+    "base": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ],
+    "edited": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true
+    ],
+    "test_grounds": [
+      [
+        [
+          0,
+          false
+        ],
+        [
+          15,
+          true
+        ],
+        [
+          3,
+          false
+        ]
+      ],
+      [
+        [
+          0,
+          false
+        ],
+        [
+          15,
+          true
+        ],
+        [
+          3,
+          false
+        ]
+      ],
+      [
+        [
+          0,
+          false
+        ],
+        [
+          15,
+          true
+        ],
+        [
+          3,
+          false
+        ],
+        [
+          12,
+          false
+        ],
+        [
+          10,
+          true
+        ]
+      ],
+      [
+        [
+          0,
+          false
+        ],
+        [
+          15,
+          true
+        ],
+        [
+          12,
+          false
+        ]
+      ],
+      [
+        [
+          0,
+          false
+        ],
+        [
+          15,
+          true
+        ],
+        [
+          3,
+          false
+        ],
+        [
+          12,
+          false
+        ],
+        [
+          10,
+          true
+        ]
+      ],
+      [
+        [
+          0,
+          false
+        ],
+        [
+          15,
+          true
+        ],
+        [
+          10,
+          true
+        ]
+      ]
+    ],
+    "training": [
+      [
+        0,
+        false
+      ],
+      [
+        15,
+        true
+      ],
+      [
+        3,
+        false
+      ],
+      [
+        12,
+        false
+      ],
+      [
+        5,
+        false
+      ],
+      [
+        10,
+        true
+      ]
+    ]
+  }
+}

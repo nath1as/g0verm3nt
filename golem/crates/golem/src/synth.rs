@@ -19,6 +19,15 @@ use crate::{ConnectFailure, GolemError, Result, TuiArgs};
 
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
 pub struct SynthArgs {
+    /// Train isolated student adapters from a four-condition lesson.
+    #[arg(long, value_name = "LESSON.json", group = "study")]
+    distill: Option<PathBuf>,
+    /// Have the student propose the four conditions for a yes/no question.
+    #[arg(long, value_name = "QUESTION", group = "study")]
+    distill_question: Option<String>,
+    /// Use the saved adaptive student on one of its sixteen settings.
+    #[arg(long, value_name = "ROW", group = "study", value_parser = clap::value_parser!(u8).range(0..16))]
+    apply_distilled: Option<u8>,
     /// Allow reading a specific folder. No files are shared by default.
     #[arg(long, value_name = "DIR")]
     files: Option<PathBuf>,
@@ -40,15 +49,19 @@ pub struct SynthArgs {
 }
 
 impl SynthArgs {
-    fn command(&self) -> Result<Command> {
-        // Resolve relative to the installed binary, never the caller's workspace.
+    fn installation_root() -> Result<Option<PathBuf>> {
         let exe = std::env::current_exe()?;
-        let root = exe
+        Ok(exe
             .ancestors()
             .find(|p| p.ends_with("golem/target"))
             .and_then(|p| p.parent()?.parent())
-            .map(|p| p.join("agi-model"));
-        let program = std::env::var_os("GOLEM_SYNTH_BIN")
+            .map(|p| p.join("agi-model")))
+    }
+
+    fn learner_program() -> Result<PathBuf> {
+        // Resolve relative to the installed binary, never the caller's workspace.
+        let root = Self::installation_root()?;
+        std::env::var_os("GOLEM_SYNTH_BIN")
             .map(PathBuf::from)
             .or_else(|| root.as_ref().map(|p| p.join("target/release/talk")))
             .filter(|p| p.is_absolute() && p.is_file())
@@ -57,7 +70,12 @@ impl SynthArgs {
                     "Build agi-model's release talk binary or set GOLEM_SYNTH_BIN to its absolute path"
                         .into(),
                 )
-            })?;
+            })
+    }
+
+    fn command(&self) -> Result<Command> {
+        let program = Self::learner_program()?;
+        let root = Self::installation_root()?;
         let state = self
             .state
             .clone()
@@ -79,6 +97,36 @@ impl SynthArgs {
         }
         if self.offline {
             cmd.arg("--offline");
+        }
+        Ok(cmd)
+    }
+
+    fn distill_command(&self, program: PathBuf) -> Result<Command> {
+        let state = self.state.as_ref().ok_or_else(|| {
+            GolemError::InvalidArgument("Specify --state DIR for the local student.".into())
+        })?;
+        if self.prompt.is_some() || self.files.is_some() || self.no_learn {
+            return Err(GolemError::InvalidArgument(
+                "--distill cannot be combined with --prompt, --files or --no-learn".into(),
+            ));
+        }
+        if self.scope != "local" {
+            return Err(GolemError::InvalidArgument(
+                "--distill uses its own directory. Remove --scope.".into(),
+            ));
+        }
+        let mut cmd = Command::new(program);
+        if let Some(row) = self.apply_distilled {
+            cmd.arg("--apply-distilled").arg(state).arg(row.to_string());
+        } else {
+            if let Some(question) = &self.distill_question {
+                cmd.arg("--distill-question").arg(question);
+            } else if let Some(lesson) = &self.distill {
+                cmd.arg("--distill").arg(lesson);
+            } else {
+                return Err(GolemError::InvalidArgument("Missing lesson.".into()));
+            }
+            cmd.arg("--state").arg(state);
         }
         Ok(cmd)
     }
@@ -332,6 +380,17 @@ pub async fn run(tui: TuiArgs, args: SynthArgs) -> Result<()> {
             "SynthSapience uses a private local process. Remove --hosted and --socket.".into(),
         ));
     }
+    if args.distill.is_some() || args.distill_question.is_some() || args.apply_distilled.is_some() {
+        let program = SynthArgs::learner_program()?;
+        let status = args.distill_command(program)?.status().await?;
+        return if status.success() {
+            Ok(())
+        } else {
+            Err(GolemError::DaemonReturned(format!(
+                "SynthSapience distillation failed with {status}"
+            )))
+        };
+    }
     let session = Session::start(args.command()?, args.offline).await?;
     let (mut client, welcome) =
         Client::connect(session, ClientInfo::new("golem", env!("CARGO_PKG_VERSION")))
@@ -464,5 +523,93 @@ mod tests {
             crate::cli::dispatch(cli).await,
             Err(GolemError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn distill_forwards_only_lesson_and_explicit_state() {
+        let args = SynthArgs {
+            distill_question: None,
+            apply_distilled: None,
+            distill: Some("lesson.json".into()),
+            files: None,
+            state: Some("out-state".into()),
+            scope: "local".into(),
+            offline: true,
+            no_learn: false,
+            prompt: None,
+        };
+        let cmd = args.distill_command("/opt/talk".into()).unwrap();
+        let forwarded: Vec<_> = cmd.as_std().get_args().collect();
+        assert_eq!(
+            forwarded,
+            ["--distill", "lesson.json", "--state", "out-state"]
+        );
+        assert_eq!(cmd.as_std().get_program(), "/opt/talk");
+        let question = SynthArgs {
+            distill: None,
+            distill_question: Some("Is it on?".into()),
+            ..args.clone()
+        };
+        let cmd = question.distill_command("/opt/talk".into()).unwrap();
+        assert_eq!(
+            cmd.as_std().get_args().collect::<Vec<_>>(),
+            ["--distill-question", "Is it on?", "--state", "out-state"]
+        );
+        let replay = SynthArgs {
+            distill: None,
+            apply_distilled: Some(12),
+            ..args
+        };
+        let cmd = replay.distill_command("/opt/talk".into()).unwrap();
+        assert_eq!(
+            cmd.as_std().get_args().collect::<Vec<_>>(),
+            ["--apply-distilled", "out-state", "12"]
+        );
+    }
+
+    #[test]
+    fn distill_rejects_missing_state_and_incompatible_options() {
+        let base = SynthArgs {
+            distill_question: None,
+            apply_distilled: None,
+            distill: Some("lesson.json".into()),
+            files: None,
+            state: None,
+            scope: "local".into(),
+            offline: false,
+            no_learn: false,
+            prompt: None,
+        };
+        assert!(matches!(
+            base.distill_command("/opt/talk".into()),
+            Err(GolemError::InvalidArgument(_))
+        ));
+        for args in [
+            SynthArgs {
+                state: Some("state".into()),
+                prompt: Some("hello".into()),
+                ..base.clone()
+            },
+            SynthArgs {
+                state: Some("state".into()),
+                files: Some("files".into()),
+                ..base.clone()
+            },
+            SynthArgs {
+                state: Some("state".into()),
+                no_learn: true,
+                ..base.clone()
+            },
+            SynthArgs {
+                state: Some("state".into()),
+                scope: "global".into(),
+                ..base.clone()
+            },
+        ] {
+            assert!(matches!(
+                args.distill_command("/opt/talk".into()),
+                Err(GolemError::InvalidArgument(_))
+            ));
+        }
     }
 }

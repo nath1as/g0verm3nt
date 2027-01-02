@@ -7,12 +7,24 @@ use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
 pub fn weights() -> Result<PathBuf, String> {
-    if let Some(p) = env::var_os("SYNTH_GGUF") {
+    local_weights("SYNTH_GGUF", "qwen3", "8b")
+}
+
+pub fn teacher_weights() -> Result<PathBuf, String> {
+    local_weights("SYNTH_TEACHER_GGUF", "deepseek-coder-v2", "16b")
+}
+
+fn local_weights(variable: &str, name: &str, tag: &str) -> Result<PathBuf, String> {
+    if let Some(p) = env::var_os(variable) {
         return Ok(p.into());
     }
     let base = PathBuf::from(env::var_os("HOME").ok_or("set SYNTH_GGUF")?).join(".ollama/models");
-    let manifest = fs::read(base.join("manifests/registry.ollama.ai/library/qwen3/8b"))
-        .map_err(|_| "Set SYNTH_GGUF to a local chat GGUF or install qwen3:8b locally")?;
+    let manifest = fs::read(
+        base.join("manifests/registry.ollama.ai/library")
+            .join(name)
+            .join(tag),
+    )
+    .map_err(|_| format!("Set {variable} to a local GGUF or install {name}:{tag} locally"))?;
     let m: Value = serde_json::from_slice(&manifest).map_err(|e| e.to_string())?;
     let digest = m["layers"]
         .as_array()
@@ -48,7 +60,14 @@ impl Drop for Server {
 }
 impl Server {
     pub fn start(mode: Mode<'_>) -> Result<Self, String> {
-        let model = weights()?;
+        Self::load(weights()?, mode)
+    }
+
+    pub fn teacher() -> Result<Self, String> {
+        Self::load(teacher_weights()?, Mode::Chat)
+    }
+
+    fn load(model: PathBuf, mode: Mode<'_>) -> Result<Self, String> {
         if !model.is_file() {
             return Err(format!("missing GGUF {}", model.display()));
         }

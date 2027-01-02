@@ -13,6 +13,9 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 
+mod binary;
+pub(crate) use binary::{distill_binary, predict_binary};
+
 #[derive(Default)]
 pub struct Runtime {
     server: Option<Server>,

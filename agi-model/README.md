@@ -7,6 +7,20 @@ when several predictions matter. It is an independent Cargo workspace
 inside xenosynthesis. SynthSapience keeps an aeXistence journal. Its
 optional terminal conversation uses a local language model.
 
+## Learn from a local teacher
+
+Run a [question-driven distillation experiment](studies/distill/README.md)
+with a local DeepSeek Coder V2 16B teacher and a Qwen3 8B student.
+The student proposes four conditions. Aessence chooses six questions
+adaptively. Golem trains an isolated output adapter and compares it
+with fixed questions and the original student on six unseen cases.
+The first comparison found no overall advantage for adaptive selection.
+
+```sh
+nice -n 19 ionice -c 3 golem synth --distill-question "Should I take my camera on a day hike?" --state ./camera-run
+golem synth --apply-distilled 13 --state ./camera-run
+```
+
 ## Talk to SynthSapience
 
 For the Golem interface, build the release learner in this directory

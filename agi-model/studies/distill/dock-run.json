@@ -1,0 +1,585 @@
+{
+  "questions": {
+    "adaptive": [
+      {
+        "answer": false,
+        "input": 0,
+        "prior": {
+          "anticipated": null,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 0,
+          "no": 48,
+          "yes": 48
+        }
+      },
+      {
+        "answer": false,
+        "input": 11,
+        "prior": {
+          "anticipated": true,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 11,
+          "no": 24,
+          "yes": 24
+        }
+      },
+      {
+        "answer": true,
+        "input": 5,
+        "prior": {
+          "anticipated": true,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 5,
+          "no": 14,
+          "yes": 10
+        }
+      },
+      {
+        "answer": false,
+        "input": 4,
+        "prior": {
+          "anticipated": false,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 4,
+          "no": 5,
+          "yes": 5
+        }
+      },
+      {
+        "answer": false,
+        "input": 3,
+        "prior": {
+          "anticipated": false,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 3,
+          "no": 3,
+          "yes": 2
+        }
+      },
+      {
+        "answer": false,
+        "input": 6,
+        "prior": {
+          "anticipated": true,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 6,
+          "no": 2,
+          "yes": 1
+        }
+      }
+    ],
+    "fixed": [
+      {
+        "answer": false,
+        "input": 0,
+        "prior": {
+          "anticipated": null,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 0,
+          "no": 48,
+          "yes": 48
+        }
+      },
+      {
+        "answer": true,
+        "input": 15,
+        "prior": {
+          "anticipated": false,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 11,
+          "no": 24,
+          "yes": 24
+        }
+      },
+      {
+        "answer": false,
+        "input": 3,
+        "prior": {
+          "anticipated": null,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 3,
+          "no": 12,
+          "yes": 12
+        }
+      },
+      {
+        "answer": false,
+        "input": 12,
+        "prior": {
+          "anticipated": false,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 11,
+          "no": 6,
+          "yes": 6
+        }
+      },
+      {
+        "answer": true,
+        "input": 5,
+        "prior": {
+          "anticipated": true,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 11,
+          "no": 2,
+          "yes": 2
+        }
+      },
+      {
+        "answer": false,
+        "input": 10,
+        "prior": {
+          "anticipated": true,
+          "conditional": false,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": 3,
+          "input": 6,
+          "no": 4,
+          "yes": 4
+        }
+      }
+    ],
+    "lesson": {
+      "fields": [
+        "Seal intact",
+        "Destination domestic",
+        "Dispatch release signed",
+        "Truck painted white"
+      ],
+      "question": "Can this shipment leave the dock?",
+      "teacher_context": "For this imaginary depot, release a shipment exactly when its seal is intact and a dispatch release is signed. Ignore the destination and truck colour."
+    }
+  },
+  "report": {
+    "adaptive": {
+      "base": {
+        "correct": 5,
+        "open": 0,
+        "wrong": 1
+      },
+      "classifier": {
+        "correct": 5,
+        "open": 0,
+        "wrong": 1
+      },
+      "combined": {
+        "correct": 5,
+        "open": 0,
+        "wrong": 1
+      },
+      "conditional": {
+        "correct": 4,
+        "open": 2,
+        "wrong": 0
+      },
+      "edited": {
+        "correct": 5,
+        "open": 0,
+        "wrong": 1
+      },
+      "training_replay": {
+        "correct": 6,
+        "open": 0,
+        "wrong": 0
+      }
+    },
+    "calls_per_policy": 6,
+    "fixed": {
+      "base": {
+        "correct": 5,
+        "open": 0,
+        "wrong": 1
+      },
+      "classifier": {
+        "correct": 5,
+        "open": 0,
+        "wrong": 1
+      },
+      "combined": {
+        "correct": 6,
+        "open": 0,
+        "wrong": 0
+      },
+      "conditional": {
+        "correct": 6,
+        "open": 0,
+        "wrong": 0
+      },
+      "edited": {
+        "correct": 6,
+        "open": 0,
+        "wrong": 0
+      },
+      "training_replay": {
+        "correct": 6,
+        "open": 0,
+        "wrong": 0
+      }
+    },
+    "question": "Can this shipment leave the dock?",
+    "same_base": true,
+    "teacher_test_calls": 6,
+    "teacher_training_calls": 9,
+    "test": [
+      [
+        1,
+        false
+      ],
+      [
+        2,
+        false
+      ],
+      [
+        7,
+        true
+      ],
+      [
+        8,
+        false
+      ],
+      [
+        13,
+        true
+      ],
+      [
+        14,
+        false
+      ]
+    ]
+  },
+  "adaptive": {
+    "base": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true
+    ],
+    "edited": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false
+    ],
+    "test_grounds": [
+      null,
+      [
+        [
+          0,
+          false
+        ],
+        [
+          11,
+          false
+        ],
+        [
+          6,
+          false
+        ]
+      ],
+      null,
+      [
+        [
+          0,
+          false
+        ],
+        [
+          11,
+          false
+        ],
+        [
+          5,
+          true
+        ],
+        [
+          3,
+          false
+        ]
+      ],
+      [
+        [
+          5,
+          true
+        ],
+        [
+          4,
+          false
+        ],
+        [
+          3,
+          false
+        ]
+      ],
+      [
+        [
+          0,
+          false
+        ],
+        [
+          5,
+          true
+        ],
+        [
+          3,
+          false
+        ],
+        [
+          6,
+          false
+        ]
+      ]
+    ],
+    "training": [
+      [
+        0,
+        false
+      ],
+      [
+        11,
+        false
+      ],
+      [
+        5,
+        true
+      ],
+      [
+        4,
+        false
+      ],
+      [
+        3,
+        false
+      ],
+      [
+        6,
+        false
+      ]
+    ]
+  },
+  "fixed": {
+    "base": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true
+    ],
+    "edited": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true
+    ],
+    "test_grounds": [
+      [
+        [
+          0,
+          false
+        ],
+        [
+          15,
+          true
+        ],
+        [
+          3,
+          false
+        ]
+      ],
+      [
+        [
+          0,
+          false
+        ],
+        [
+          15,
+          true
+        ],
+        [
+          3,
+          false
+        ]
+      ],
+      [
+        [
+          0,
+          false
+        ],
+        [
+          15,
+          true
+        ],
+        [
+          5,
+          true
+        ]
+      ],
+      [
+        [
+          0,
+          false
+        ],
+        [
+          15,
+          true
+        ],
+        [
+          12,
+          false
+        ]
+      ],
+      [
+        [
+          0,
+          false
+        ],
+        [
+          15,
+          true
+        ],
+        [
+          5,
+          true
+        ]
+      ],
+      [
+        [
+          0,
+          false
+        ],
+        [
+          15,
+          true
+        ],
+        [
+          3,
+          false
+        ],
+        [
+          12,
+          false
+        ],
+        [
+          5,
+          true
+        ]
+      ]
+    ],
+    "training": [
+      [
+        0,
+        false
+      ],
+      [
+        15,
+        true
+      ],
+      [
+        3,
+        false
+      ],
+      [
+        12,
+        false
+      ],
+      [
+        5,
+        true
+      ],
+      [
+        10,
+        false
+      ]
+    ]
+  }
+}

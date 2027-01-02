@@ -1,0 +1,607 @@
+{
+  "questions": {
+    "adaptive": [
+      {
+        "answer": false,
+        "input": 0,
+        "prior": {
+          "anticipated": null,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 0,
+          "no": 48,
+          "yes": 48
+        }
+      },
+      {
+        "answer": true,
+        "input": 11,
+        "prior": {
+          "anticipated": true,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 11,
+          "no": 24,
+          "yes": 24
+        }
+      },
+      {
+        "answer": false,
+        "input": 5,
+        "prior": {
+          "anticipated": true,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 5,
+          "no": 14,
+          "yes": 10
+        }
+      },
+      {
+        "answer": true,
+        "input": 3,
+        "prior": {
+          "anticipated": true,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 3,
+          "no": 6,
+          "yes": 8
+        }
+      },
+      {
+        "answer": false,
+        "input": 6,
+        "prior": {
+          "anticipated": true,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 6,
+          "no": 3,
+          "yes": 5
+        }
+      },
+      {
+        "answer": true,
+        "input": 9,
+        "prior": {
+          "anticipated": false,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 9,
+          "no": 2,
+          "yes": 1
+        }
+      }
+    ],
+    "fixed": [
+      {
+        "answer": false,
+        "input": 0,
+        "prior": {
+          "anticipated": null,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 0,
+          "no": 48,
+          "yes": 48
+        }
+      },
+      {
+        "answer": true,
+        "input": 15,
+        "prior": {
+          "anticipated": false,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 11,
+          "no": 24,
+          "yes": 24
+        }
+      },
+      {
+        "answer": true,
+        "input": 3,
+        "prior": {
+          "anticipated": null,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 3,
+          "no": 12,
+          "yes": 12
+        }
+      },
+      {
+        "answer": false,
+        "input": 12,
+        "prior": {
+          "anticipated": true,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 5,
+          "no": 5,
+          "yes": 7
+        }
+      },
+      {
+        "answer": false,
+        "input": 5,
+        "prior": {
+          "anticipated": null,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 5,
+          "no": 4,
+          "yes": 4
+        }
+      },
+      {
+        "answer": false,
+        "input": 10,
+        "prior": {
+          "anticipated": false,
+          "conditional": null,
+          "observed": null
+        },
+        "recommended": {
+          "audit_fields": null,
+          "input": 6,
+          "no": 1,
+          "yes": 3
+        }
+      }
+    ],
+    "lesson": {
+      "fields": [
+        "Will the hike provide good photo opportunities?",
+        "Is my camera fully charged and functional?",
+        "Do I have enough space in my backpack for the camera?",
+        "Is the weather likely to be clear and sunny?"
+      ],
+      "question": "Should I take my camera on a day hike?",
+      "teacher_context": ""
+    }
+  },
+  "report": {
+    "adaptive": {
+      "base": {
+        "correct": 4,
+        "open": 0,
+        "wrong": 2
+      },
+      "classifier": {
+        "correct": 3,
+        "open": 0,
+        "wrong": 3
+      },
+      "combined": {
+        "correct": 2,
+        "open": 0,
+        "wrong": 4
+      },
+      "conditional": {
+        "correct": 2,
+        "open": 0,
+        "wrong": 4
+      },
+      "edited": {
+        "correct": 2,
+        "open": 0,
+        "wrong": 4
+      },
+      "training_replay": {
+        "correct": 6,
+        "open": 0,
+        "wrong": 0
+      }
+    },
+    "calls_per_policy": 6,
+    "fixed": {
+      "base": {
+        "correct": 4,
+        "open": 0,
+        "wrong": 2
+      },
+      "classifier": {
+        "correct": 4,
+        "open": 0,
+        "wrong": 2
+      },
+      "combined": {
+        "correct": 4,
+        "open": 0,
+        "wrong": 2
+      },
+      "conditional": {
+        "correct": 4,
+        "open": 0,
+        "wrong": 2
+      },
+      "edited": {
+        "correct": 3,
+        "open": 0,
+        "wrong": 3
+      },
+      "training_replay": {
+        "correct": 6,
+        "open": 0,
+        "wrong": 0
+      }
+    },
+    "question": "Should I take my camera on a day hike?",
+    "same_base": true,
+    "teacher_test_calls": 6,
+    "teacher_training_calls": 9,
+    "test": [
+      [
+        1,
+        false
+      ],
+      [
+        2,
+        false
+      ],
+      [
+        7,
+        true
+      ],
+      [
+        8,
+        false
+      ],
+      [
+        13,
+        true
+      ],
+      [
+        14,
+        true
+      ]
+    ]
+  },
+  "adaptive": {
+    "base": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true
+    ],
+    "edited": [
+      false,
+      true,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false
+    ],
+    "test_grounds": [
+      [
+        [
+          3,
+          true
+        ],
+        [
+          6,
+          false
+        ],
+        [
+          9,
+          true
+        ]
+      ],
+      [
+        [
+          0,
+          false
+        ],
+        [
+          6,
+          false
+        ],
+        [
+          9,
+          true
+        ]
+      ],
+      [
+        [
+          5,
+          false
+        ],
+        [
+          6,
+          false
+        ],
+        [
+          9,
+          true
+        ]
+      ],
+      [
+        [
+          0,
+          false
+        ],
+        [
+          5,
+          false
+        ],
+        [
+          3,
+          true
+        ],
+        [
+          6,
+          false
+        ]
+      ],
+      [
+        [
+          0,
+          false
+        ],
+        [
+          5,
+          false
+        ],
+        [
+          3,
+          true
+        ],
+        [
+          6,
+          false
+        ]
+      ],
+      [
+        [
+          0,
+          false
+        ],
+        [
+          5,
+          false
+        ],
+        [
+          3,
+          true
+        ],
+        [
+          6,
+          false
+        ]
+      ]
+    ],
+    "training": [
+      [
+        0,
+        false
+      ],
+      [
+        11,
+        true
+      ],
+      [
+        5,
+        false
+      ],
+      [
+        3,
+        true
+      ],
+      [
+        6,
+        false
+      ],
+      [
+        9,
+        true
+      ]
+    ]
+  },
+  "fixed": {
+    "base": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true
+    ],
+    "edited": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true
+    ],
+    "test_grounds": [
+      [
+        [
+          0,
+          false
+        ],
+        [
+          15,
+          true
+        ],
+        [
+          5,
+          false
+        ]
+      ],
+      [
+        [
+          0,
+          false
+        ],
+        [
+          15,
+          true
+        ],
+        [
+          10,
+          false
+        ]
+      ],
+      [
+        [
+          0,
+          false
+        ],
+        [
+          15,
+          true
+        ],
+        [
+          3,
+          true
+        ]
+      ],
+      [
+        [
+          0,
+          false
+        ],
+        [
+          15,
+          true
+        ],
+        [
+          12,
+          false
+        ]
+      ],
+      [
+        [
+          3,
+          true
+        ],
+        [
+          12,
+          false
+        ],
+        [
+          5,
+          false
+        ]
+      ],
+      [
+        [
+          3,
+          true
+        ],
+        [
+          12,
+          false
+        ],
+        [
+          10,
+          false
+        ]
+      ]
+    ],
+    "training": [
+      [
+        0,
+        false
+      ],
+      [
+        15,
+        true
+      ],
+      [
+        3,
+        true
+      ],
+      [
+        12,
+        false
+      ],
+      [
+        5,
+        false
+      ],
+      [
+        10,
+        false
+      ]
+    ]
+  }
+}
