@@ -100,6 +100,39 @@ The [turn study](studies/turns.md) measures where this helps and includes
 an independent scheduling bound. Run `cargo run --locked --offline -j1
 --example turns` to replay it.
 
+## Learning when to question a forecast
+
+Keep a `Reflection` across episodes of a comparable task. It uses a second
+Aessence model to predict which definite inferences deserve review.
+The [reflection study](studies/reflection.md) reports both the learned
+rule and a counterexample to its transfer.
+
+* `memory.assess(agent.model(), input)` returns a forecast, six bits
+  describing the reasoning behind it, past check and error counts, and
+  an optional risk judgment. Observations and open answers have no
+  inference to check. `Reflection::SIGNALS` names the bits in order.
+* `agent.plan_review(&memory, &windows)` ranks feasible checks by high,
+  unknown and low risk, then menu order. This policy treats checks as
+  equally important. Dispatch through `agent.start`. Changing or dropping
+  the memory before dispatch invalidates the proposal.
+* To learn from any policy, call `memory.resolve(&mut agent, &ticket,
+  answer)` once the reply arrives. The ticket captures the forecast and
+  its reasoning at dispatch. Call ordinary `agent.resolve` to leave the
+  memory frozen. Only the host's reply can update the world.
+* Keep the returned receipt with its supporting history. If the check
+  becomes invalid, `memory.forget(&receipt)` removes its contribution
+  once. A world withdrawal alone preserves the historical check. The
+  host must remove affected checks if their premises were invalid.
+* `memory.reasons(signature)` returns all smallest masks sufficient
+  for the current risk judgment across all 64 possible signatures.
+  Each selected bit takes its value from the signature. An open judgment
+  returns `None`. `memory.model().concept()` exports a snapshot when every
+  signature has an answer. Reassess after revision.
+
+```sh
+nice -n 19 ionice -c 3 cargo run --locked --offline -j1 --example reflection
+```
+
 ## Limits
 
 Inputs are bit masks over one to ten host-defined fields. One model

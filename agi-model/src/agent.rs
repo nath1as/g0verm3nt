@@ -46,6 +46,7 @@ pub struct Decision {
 /// Bound to one agent revision and the entire menu used for comparison.
 #[derive(Debug, Clone)]
 pub struct Proposal {
+    review: Option<std::sync::Weak<()>>,
     version: Arc<()>,
     menu: Vec<Window>,
     offer: Offer,
@@ -68,6 +69,7 @@ impl Proposal {
 /// A receipt for an already charged action. Clones refer to the same action.
 #[derive(Debug, Clone)]
 pub struct Ticket {
+    pub(crate) signature: Option<u64>,
     id: Arc<()>,
     offer: Offer,
     ready: u64,
@@ -214,6 +216,13 @@ impl Agent {
 
     /// The host must supply its live menu again at dispatch.
     pub fn start(&mut self, proposal: &Proposal, windows: &[Window]) -> Result<Ticket> {
+        if proposal
+            .review
+            .as_ref()
+            .is_some_and(|v| v.upgrade().is_none())
+        {
+            return Err("expired self-assessment");
+        }
         if !Arc::ptr_eq(&self.version, &proposal.version) || proposal.menu != windows {
             return Err("stale or foreign proposal");
         }
@@ -229,6 +238,10 @@ impl Agent {
             .checked_add(u64::from(offer.ticks))
             .ok_or("clock overflow")?;
         let ticket = Ticket {
+            signature: proposal
+                .prior
+                .map(|prior| crate::reflection::signature(self.model(), offer.input, prior))
+                .transpose()?,
             id: Arc::new(()),
             offer,
             ready,

@@ -1,5 +1,5 @@
 use super::{Agent, Decision, Frame, Proposal, Window};
-use crate::{Budget, Offer, Result};
+use crate::{Budget, Offer, Reflection, Result};
 use std::cmp::Reverse;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,18 +15,7 @@ pub enum Policy {
 impl Agent {
     /// A future start is advice to wait. Replan after advancing the clock.
     pub fn plan(&self, policy: Policy, windows: &[Window]) -> Result<Option<Proposal>> {
-        if self.pending.is_some() {
-            return Err("measurement pending");
-        }
-        if windows.len() > 16 {
-            return Err("more than 16 windows");
-        }
-        for w in windows {
-            self.model().observed(w.offer.input)?;
-            if w.opens > w.closes || w.offer.ticks == 0 {
-                return Err("invalid measurement window");
-            }
-        }
+        self.validate_menu(windows)?;
         let choice = match policy {
             Policy::Deliberate => self.frame.best(2, windows)?.first,
             Policy::AssumeRecovery(rate) => {
@@ -39,10 +28,59 @@ impl Agent {
                 .immediate(policy, windows)?
                 .map(|offer| (self.now(), offer)),
         };
+        self.propose(choice, windows, None)
+    }
+
+    /// Check the riskiest immediately available definite inference.
+    /// Unknown risk ranks between high and low. Menu order breaks ties.
+    pub fn plan_review(&self, memory: &Reflection, windows: &[Window]) -> Result<Option<Proposal>> {
+        self.validate_menu(windows)?;
+        let mut best = None;
+        for &w in windows {
+            if self.frame.earliest(w) != Some(self.now()) {
+                continue;
+            }
+            if let Some(a) = memory.assess(self.model(), w.offer.input)? {
+                let rank = match a.risk {
+                    Some(true) => 2,
+                    None => 1,
+                    Some(false) => 0,
+                };
+                if best.is_none_or(|(r, _)| rank > r) {
+                    best = Some((rank, w.offer));
+                }
+            }
+        }
+        self.propose(best.map(|(_, o)| (self.now(), o)), windows, Some(memory))
+    }
+
+    fn validate_menu(&self, windows: &[Window]) -> Result<()> {
+        if self.pending.is_some() {
+            return Err("measurement pending");
+        }
+        if windows.len() > 16 {
+            return Err("more than 16 windows");
+        }
+        for w in windows {
+            self.model().observed(w.offer.input)?;
+            if w.opens > w.closes || w.offer.ticks == 0 {
+                return Err("invalid measurement window");
+            }
+        }
+        Ok(())
+    }
+
+    fn propose(
+        &self,
+        choice: Option<(u64, Offer)>,
+        windows: &[Window],
+        memory: Option<&Reflection>,
+    ) -> Result<Option<Proposal>> {
         let Some((start, offer)) = choice else {
             return Ok(None);
         };
         Ok(Some(Proposal {
+            review: memory.map(|m| std::sync::Arc::downgrade(&m.version)),
             version: self.version.clone(),
             menu: windows.to_vec(),
             offer,
