@@ -8,6 +8,7 @@ pub(crate) struct Dispatch {
     scope: Weak<()>,
     withdrawn: Arc<OnceLock<()>>,
     context: u64,
+    history: Arc<[Event]>,
 }
 
 /// A paid observation with its original assessment context.
@@ -16,6 +17,7 @@ pub(crate) struct Dispatch {
 pub struct Audit {
     pub update: Update,
     pub(crate) context: u64,
+    pub(crate) history: Arc<[Event]>,
     pub(crate) error: bool,
     pub(crate) memory: Weak<()>,
     pub(crate) withdrawn: Arc<OnceLock<()>>,
@@ -44,26 +46,45 @@ pub struct ReliabilityStatus {
     pub suspended: bool,
 }
 
+/// Dispatch context in bits 0..8, checked error in bit 8. Retain the receipt
+/// marker so a withdrawn ground can be detected when fitting from snapshots.
+#[derive(Clone, Debug)]
+pub(crate) struct Event {
+    pub(crate) word: u16,
+    pub(crate) withdrawn: Arc<OnceLock<()>>,
+}
+
+impl Event {
+    fn error(&self) -> bool {
+        self.word & 256 != 0
+    }
+}
+
 #[derive(Default, Debug)]
-struct History(VecDeque<(Arc<()>, bool)>);
+struct History(VecDeque<Event>);
 
 impl History {
     fn push(&mut self, ticket: &Ticket, error: bool) {
         if self.0.len() == 16 {
             self.0.pop_front();
         }
-        self.0.push_back((ticket.id.clone(), error));
+        let dispatch = ticket.monitor.as_ref().expect("checked dispatch");
+        self.0.push_back(Event {
+            word: dispatch.context as u16 | (u16::from(error) << 8),
+            withdrawn: dispatch.withdrawn.clone(),
+        });
     }
 
     fn remove(&mut self, ticket: &Ticket) -> bool {
         let n = self.0.len();
-        self.0.retain(|(id, _)| !Arc::ptr_eq(id, &ticket.id));
+        let receipt = &ticket.monitor.as_ref().expect("checked dispatch").withdrawn;
+        self.0.retain(|e| !Arc::ptr_eq(&e.withdrawn, receipt));
         self.0.len() != n
     }
 
     fn status(&self) -> ReliabilityStatus {
         let checks = self.0.len();
-        let errors = self.0.iter().filter(|(_, error)| *error).count();
+        let errors = self.0.iter().filter(|e| e.error()).count();
         ReliabilityStatus {
             checks,
             errors,
@@ -169,7 +190,7 @@ impl<'a> Reliability<'a> {
             .iter()
             .rev()
             .take(4)
-            .filter(|(_, error)| *error)
+            .filter(|e| e.error())
             .count();
         let tests = [
             errors >= 2,
@@ -188,6 +209,10 @@ impl<'a> Reliability<'a> {
                 .enumerate()
                 .fold(0, |key, (bit, yes)| key | (u64::from(yes) << bit)),
         ))
+    }
+
+    pub(crate) fn recent(&self) -> impl Iterator<Item = &Event> {
+        self.pool.0.iter().rev()
     }
 
     /// Audit even a withheld answer. With retest enabled, give a suspended
@@ -212,6 +237,7 @@ impl<'a> Reliability<'a> {
         if let Some(p) = &mut plan {
             p.monitor = Some(Dispatch {
                 scope: Arc::downgrade(&self.scope),
+                history: self.recent().cloned().collect(),
                 withdrawn: Arc::new(OnceLock::new()),
                 context: self
                     .context(agent.model(), p.offer().input)?
@@ -248,6 +274,12 @@ impl<'a> Reliability<'a> {
         self.version = Arc::new(());
         Ok(Audit {
             update,
+            history: ticket
+                .monitor
+                .as_ref()
+                .expect("checked dispatch")
+                .history
+                .clone(),
             context: ticket.monitor.as_ref().expect("checked dispatch").context,
             error,
             memory: Arc::downgrade(&self.memory.version),

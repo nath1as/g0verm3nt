@@ -16,6 +16,14 @@ const WIDTH: usize = 5;
 /// Each tuple contains the packed output table, a shuffled list of raw inputs,
 /// and the number of inputs in the cyclic observation prefix.
 pub fn stream(seed: u64, middle: Middle) -> Vec<(u64, Vec<u64>, usize)> {
+    with_schedule(seed, middle, |i| i / PHASE_LEN == 1)
+}
+
+pub(super) fn with_schedule(
+    seed: u64,
+    middle: Middle,
+    shifted: impl Fn(usize) -> bool,
+) -> Vec<(u64, Vec<u64>, usize)> {
     let mut state = seed;
     let mut episodes = Vec::with_capacity(EPISODES);
 
@@ -33,10 +41,10 @@ pub fn stream(seed: u64, middle: Middle) -> Vec<(u64, Vec<u64>, usize)> {
             rows.swap(i, j);
         }
 
-        let phase = episode / PHASE_LEN;
+        let phase = shifted(episode);
         let selected = match (phase, middle) {
-            (1, Middle::Triple) => 3,
-            (1, Middle::Random) => WIDTH,
+            (true, Middle::Triple) => 3,
+            (true, Middle::Random) => WIDTH,
             _ => 2,
         };
 

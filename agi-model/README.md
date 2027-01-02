@@ -170,6 +170,36 @@ nice -n 19 ionice -c 3 cargo run --locked --offline -j1 --example reliability
 nice -n 19 ionice -c 3 cargo run --locked --offline -j1 --example trust
 ```
 
+## Discovering questions about recent reasoning
+
+`Invention::fit(&memory, &audits, SearchSpace::Pairs)` searches the
+current signals and counts of earlier signals over recent checks. The
+training score rewards a correct release by one point, penalizes a wrong
+release by two and leaves withholding neutral. The learner chooses up
+to two questions and fits their Boolean combination. A single question
+or a constant can win.
+
+* `questions()` gives the chosen arguments in order. `Question::SIGNALS`
+  names the bits. Only completed checks can supply the error bit.
+* `concept()` exports an Aessence concept over the replies. A true
+  answer withholds the forecast. `table()` encodes the same function,
+  with the first question in the low bit of each input code.
+* `predict(&monitor, model, input)` applies the rule without changing
+  the world or buying evidence. Direct observations remain available.
+  The host must keep checking withheld forecasts to keep learning.
+
+At dispatch the monitor snapshots up to 16 completed checks in receipt
+order. Fitting rejects withdrawn audits and snapshots containing a
+withdrawn check. Rebuild dependent snapshots and rules after invalidating
+their premises. Use a fresh monitor when starting another stream.
+
+The [temporal question study](studies/invention.md) includes controls
+for historical error counts and for the value of composition.
+
+```sh
+nice -n 19 ionice -c 3 cargo run --locked --offline -j1 --example invention
+```
+
 ## Limits
 
 Inputs are bit masks over one to ten host-defined fields. One model

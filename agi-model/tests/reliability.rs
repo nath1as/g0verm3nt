@@ -274,3 +274,65 @@ fn late_checks_keep_their_dispatch_context() {
     assert_eq!(audit.update.prior, None);
     assert!(audit.error());
 }
+
+#[test]
+fn learned_question_replays_from_the_live_prefix_only() {
+    use agi_model::{Invention, SearchSpace};
+    let memory = trained_reflection();
+    let mut monitor = Reliability::new(&memory);
+    let mut audits = Vec::new();
+    let menu = [offer(0)];
+    // Two misses then a hit. The world forecast stays false in every episode.
+    for i in 0..96 {
+        let mut a = agent(&[(1, false), (2, false)]);
+        let p = monitor.plan(&a, &menu, false).unwrap().unwrap();
+        let t = a.start(&p, &menu).unwrap();
+        a.advance(1).unwrap();
+        audits.push(monitor.resolve(&mut a, &t, i % 3 != 2).unwrap());
+    }
+    let rule = Invention::fit(&memory, &audits, SearchSpace::Pairs).unwrap();
+    assert_eq!(rule.training_utility(), 32);
+    assert_eq!(rule.questions().len(), 1);
+    for code in 0..2 {
+        assert_eq!(
+            rule.concept().eval(code).unwrap(),
+            rule.table() & (1 << code) != 0
+        );
+    }
+    let mut replay = Reliability::new(&memory);
+    for i in 0..96 {
+        let a = agent(&[(1, false), (2, false)]);
+        assert_eq!(
+            rule.predict(&replay, a.model(), 0).unwrap(),
+            (i % 3 == 2).then_some(false)
+        );
+        assert_eq!(rule.predict(&replay, a.model(), 1).unwrap(), Some(false));
+        ready_ticket(&mut replay, i % 3 != 2);
+    }
+    let other = trained_reflection();
+    let a = agent(&[(1, false), (2, false)]);
+    assert!(rule
+        .predict(&Reliability::new(&other), a.model(), 0)
+        .is_err());
+}
+
+#[test]
+fn training_snapshots_reject_withdrawn_history_and_repeated_audits() {
+    use agi_model::{Invention, SearchSpace};
+    let memory = trained_reflection();
+    let mut monitor = Reliability::new(&memory);
+    let (_, prior) = ready_ticket(&mut monitor, true);
+    let mut a = agent(&[(1, false), (2, false)]);
+    let menu = [offer(3)];
+    let p = monitor.plan(&a, &menu, false).unwrap().unwrap();
+    let t = a.start(&p, &menu).unwrap();
+    a.advance(1).unwrap();
+    let row = monitor.resolve(&mut a, &t, false).unwrap();
+    let fit = |rows: &[agi_model::Audit]| Invention::fit(&memory, rows, SearchSpace::Single);
+    assert!(fit(&[]).is_err());
+    assert!(fit(&[row.clone(), row.clone()]).is_err());
+    let active = std::slice::from_ref(&row);
+    assert!(fit(active).is_ok());
+    monitor.forget(&prior).unwrap();
+    assert_eq!(fit(active).unwrap_err(), "withdrawn history in audit");
+}

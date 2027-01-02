@@ -1,0 +1,171 @@
+train setup=10080 checks=12972 misses=2048 arity=2 labels=[(0, true), (2, true), (3, false), (4, true), (6, true), (7, false), (8, true), (10, true), (11, false), (12, true), (14, true), (15, false), (18, false), (22, false), (26, false), (30, false), (32, true), (33, false), (34, true), (35, false), (36, true), (37, false), (38, true), (39, false), (40, true), (41, false), (42, true), (43, false), (44, true), (45, false), (46, true), (47, false), (48, false), (50, false), (51, false), (52, false), (54, false), (55, false), (56, false), (58, false), (59, false), (62, false), (63, false)]
+training audits=13453
+Current score=11209 questions=[Current(2)] withhold=0010
+Errors score=11236 questions=[Recent { signal: 8, window: 8, minimum: 2 }, Recent { signal: 8, window: 16, minimum: 5 }] withhold=1000
+Single score=11221 questions=[Recent { signal: 8, window: 16, minimum: 5 }] withhold=0010
+Pairs score=11263 questions=[Recent { signal: 5, window: 4, minimum: 1 }, Recent { signal: 8, window: 16, minimum: 5 }] withhold=1000
+
+Stable short=false
+normal checks=9072 empty=144 split_contexts=0/4
+hindsight old=106451 refined=106451 strict=0 pairs_minus_old=+0
+policy    correct wrong withheld utility  pair changes / delta
+fixed      106451     0        0  106451       0      +0
+pooled     106451     0        0  106451       0      +0
+trust      106451     0        0  106451       0      +0
+current    106451     0        0  106451       0      +0
+errors     106451     0        0  106451       0      +0
+single     106451     0        0  106451       0      +0
+pairs      106451     0        0  106451       0      +0
+shift checks=0 empty=0 split_contexts=0/0
+hindsight old=0 refined=0 strict=0 pairs_minus_old=+0
+policy    correct wrong withheld utility  pair changes / delta
+fixed           0     0        0       0       0      +0
+pooled          0     0        0       0       0      +0
+trust           0     0        0       0       0      +0
+current         0     0        0       0       0      +0
+errors          0     0        0       0       0      +0
+single          0     0        0       0       0      +0
+pairs           0     0        0       0       0      +0
+all checks=9072 empty=144 split_contexts=0/4
+hindsight old=106451 refined=106451 strict=0 pairs_minus_old=+0
+policy    correct wrong withheld utility  pair changes / delta
+fixed      106451     0        0  106451       0      +0
+pooled     106451     0        0  106451       0      +0
+trust      106451     0        0  106451       0      +0
+current    106451     0        0  106451       0      +0
+errors     106451     0        0  106451       0      +0
+single     106451     0        0  106451       0      +0
+pairs      106451     0        0  106451       0      +0
+pairs W/T/L vs first six policies [[0, 32, 0], [0, 32, 0], [0, 32, 0], [0, 32, 0], [0, 32, 0], [0, 32, 0]]
+
+Triple short=false
+normal checks=6047 empty=97 split_contexts=0/20
+hindsight old=70946 refined=70946 strict=0 pairs_minus_old=+0
+policy    correct wrong withheld utility  pair changes / delta
+fixed       70946     0        0   70946       0      +0
+pooled      70859     0       87   70859      87     +87
+trust       70930     0       16   70930      16     +16
+current     70946     0        0   70946       0      +0
+errors      70890     0       56   70890      56     +56
+single      70890     0       56   70890      56     +56
+pairs       70946     0        0   70946       0      +0
+shift checks=2999 empty=73 split_contexts=24/82
+hindsight old=19376 refined=19402 strict=4 pairs_minus_old=-369
+policy    correct wrong withheld utility  pair changes / delta
+fixed       28815  4768        0   19279     557    -272
+pooled      26575  4380     2628   17815    2071   +1192
+trust       27919  4670      994   18579    1115    +428
+current     28718  4726      139   19266     492    -259
+errors      28312  4669      602   18974     147     +33
+single      28275  4654      654   18967      97     +40
+pairs       28353  4673      557   19007       0      +0
+all checks=9046 empty=170 split_contexts=24/83
+hindsight old=90299 refined=90328 strict=4 pairs_minus_old=-346
+policy    correct wrong withheld utility  pair changes / delta
+fixed       99761  4768        0   90225     557    -272
+pooled      97434  4380     2715   88674    2158   +1279
+trust       98849  4670     1010   89509    1131    +444
+current     99664  4726      139   90212     492    -259
+errors      99202  4669      658   89864     203     +89
+single      99165  4654      710   89857     153     +96
+pairs       99299  4673      557   89953       0      +0
+pairs W/T/L vs first six policies [[0, 23, 9], [19, 13, 0], [21, 10, 1], [0, 23, 9], [4, 27, 1], [4, 28, 0]]
+
+Random short=false
+normal checks=6047 empty=97 split_contexts=12/37
+hindsight old=70946 refined=70946 strict=0 pairs_minus_old=-1222
+policy    correct wrong withheld utility  pair changes / delta
+fixed       70946     0        0   70946    1222   -1222
+pooled      67708     0     3238   67708    2016   +2016
+trust       69940     0     1006   69940     822    -216
+current     69188     0     1758   69188     760    +536
+errors      69210     0     1736   69210     618    +514
+single      68409     0     2537   68409    1315   +1315
+pairs       69724     0     1222   69724       0      +0
+shift checks=2719 empty=353 split_contexts=42/85
+hindsight old=15 refined=28 strict=6 pairs_minus_old=-1931
+policy    correct wrong withheld utility  pair changes / delta
+fixed       14363 14237        0  -14111   24510  +12195
+pooled       1381  1302    25917   -1223    1407    -693
+trust        2526  2449    23625   -2372    3039    +456
+current      2896  2837    22867   -2778    2123    +862
+errors       2161  2069    24370   -1977     670     +61
+single       1957  1864    24779   -1771     269    -145
+pairs        2088  2002    24510   -1916       0      +0
+all checks=8766 empty=450 split_contexts=45/93
+hindsight old=68911 refined=69446 strict=14 pairs_minus_old=-1103
+policy    correct wrong withheld utility  pair changes / delta
+fixed       85309 14237        0   56835   25732  +10973
+pooled      69089  1302    29155   66485    3423   +1323
+trust       72466  2449    24631   67568    3861    +240
+current     72084  2837    24625   66410    2883   +1398
+errors      71371  2069    26106   67233    1288    +575
+single      70366  1864    27316   66638    1584   +1170
+pairs       71812  2002    25732   67808       0      +0
+pairs W/T/L vs first six policies [[32, 0, 0], [28, 0, 4], [22, 1, 9], [30, 0, 2], [22, 2, 8], [29, 0, 3]]
+
+Triple short=true
+normal checks=6033 empty=111 split_contexts=2/34
+hindsight old=71345 refined=71345 strict=0 pairs_minus_old=-47
+policy    correct wrong withheld utility  pair changes / delta
+fixed       71345     0        0   71345      47     -47
+pooled      70649     0      696   70649     649    +649
+trust       71272     0       73   71272     110     +26
+current     71290     0       55   71290      40      +8
+errors      71314     0       31   71314      16     -16
+single      71266     0       79   71266      32     +32
+pairs       71298     0       47   71298       0      +0
+shift checks=2996 empty=76 split_contexts=26/73
+hindsight old=19649 refined=19662 strict=5 pairs_minus_old=-329
+policy    correct wrong withheld utility  pair changes / delta
+fixed       29160  4793        0   19574     443    -254
+pooled      27096  4472     2385   18152    1942   +1168
+trust       28261  4707      985   18847     946    +473
+current     29048  4781      124   19486     367    -166
+errors      28682  4728      543   19226     164     +94
+single      28634  4728      591   19178     148    +142
+pairs       28780  4730      443   19320       0      +0
+all checks=9029 empty=187 split_contexts=28/77
+hindsight old=90935 refined=90947 strict=4 pairs_minus_old=-317
+policy    correct wrong withheld utility  pair changes / delta
+fixed      100505  4793        0   90919     490    -301
+pooled      97745  4472     3081   88801    2591   +1817
+trust       99533  4707     1058   90119    1056    +499
+current    100338  4781      179   90776     407    -158
+errors      99996  4728      574   90540     180     +78
+single      99900  4728      670   90444     180    +174
+pairs      100078  4730      490   90618       0      +0
+pairs W/T/L vs first six policies [[1, 21, 10], [21, 10, 1], [25, 3, 4], [3, 21, 8], [6, 24, 2], [7, 25, 0]]
+
+Random short=true
+normal checks=6033 empty=111 split_contexts=17/39
+hindsight old=71345 refined=71345 strict=0 pairs_minus_old=-3186
+policy    correct wrong withheld utility  pair changes / delta
+fixed       71345     0        0   71345    3186   -3186
+pooled      61555     0     9790   61555    6604   +6604
+trust       66781     0     4564   66781    2820   +1378
+current     65632     0     5713   65632    3155   +2527
+errors      66169     0     5176   66169    2332   +1990
+single      63529     0     7816   63529    4630   +4630
+pairs       68159     0     3186   68159       0      +0
+shift checks=2709 empty=363 split_contexts=37/77
+hindsight old=3 refined=3 strict=0 pairs_minus_old=-5627
+policy    correct wrong withheld utility  pair changes / delta
+fixed       13855 14055        0  -14255   17322   +8631
+pooled       3965  4122    19823   -4279    2501   -1345
+trust        4791  4907    18212   -5023    3158    -601
+current      6041  6253    15616   -6465    2506    +841
+errors       5089  5283    17538   -5477     670    -147
+single       4969  5176    17765   -5383     443    -241
+pairs        5184  5404    17322   -5624       0      +0
+all checks=8742 empty=474 split_contexts=42/86
+hindsight old=67556 refined=67614 strict=5 pairs_minus_old=-5021
+policy    correct wrong withheld utility  pair changes / delta
+fixed       85200 14055        0   57090   20508   +5445
+pooled      65520  4122    29613   57276    9105   +5259
+trust       71572  4907    22776   61758    5978    +777
+current     71673  6253    21329   59167    5661   +3368
+errors      71258  5283    22714   60692    3002   +1843
+single      68498  5176    25581   58146    5073   +4389
+pairs       73343  5404    20508   62535       0      +0
+pairs W/T/L vs first six policies [[32, 0, 0], [32, 0, 0], [24, 0, 8], [31, 0, 1], [29, 0, 3], [32, 0, 0]]

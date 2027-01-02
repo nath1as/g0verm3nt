@@ -24,19 +24,9 @@ pub struct Trust<'a> {
 impl<'a> Trust<'a> {
     /// Rebuild from active paid audits. The host chooses the population.
     pub fn fit(memory: &'a Reflection, audits: &[Audit]) -> Result<Self> {
-        let version = Arc::downgrade(&memory.version);
-        let mut ids = BTreeSet::new();
+        validate(memory, audits)?;
         let mut counts = [(0usize, 0usize); 256];
         for a in audits {
-            if !version.ptr_eq(&a.memory) {
-                return Err("audit from another reflection revision");
-            }
-            if a.withdrawn.get().is_some() {
-                return Err("withdrawn audit");
-            }
-            if !ids.insert(Arc::as_ptr(&a.withdrawn)) {
-                return Err("repeated audit");
-            }
             let (n, wrong) = &mut counts[a.context as usize];
             *n += 1;
             *wrong += usize::from(a.error);
@@ -93,4 +83,21 @@ impl<'a> Trust<'a> {
             .assess(monitor, world, input)?
             .and_then(|d| (!d.withhold).then_some(d.forecast)))
     }
+}
+
+pub(crate) fn validate(memory: &Reflection, audits: &[Audit]) -> Result<()> {
+    let version = Arc::downgrade(&memory.version);
+    let mut ids = BTreeSet::new();
+    for a in audits {
+        if !version.ptr_eq(&a.memory) {
+            return Err("audit from another reflection revision");
+        }
+        if a.withdrawn.get().is_some() {
+            return Err("withdrawn audit");
+        }
+        if !ids.insert(Arc::as_ptr(&a.withdrawn)) {
+            return Err("repeated audit");
+        }
+    }
+    Ok(())
 }

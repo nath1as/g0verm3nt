@@ -1,6 +1,8 @@
 //! A finite Aessence learner with a separate, read-only attention policy.
 //! Hosts supply the grounded observations, stakes and available resources.
 mod agent;
+mod invention;
+pub use invention::{Invention, Question, SearchSpace};
 mod reflection;
 mod reliability;
 mod trust;

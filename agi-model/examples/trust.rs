@@ -6,59 +6,18 @@ mod streams;
 #[path = "reflection/tasks.rs"]
 mod tasks;
 
-use agi_model::{Audit, Model, Reflection, Reliability, Trust};
-use common::{agent, setup, train, truth, window};
+#[path = "trust/audits.rs"]
+mod audits;
+use agi_model::{Reflection, Reliability, Trust};
+use audits::{candidates, check, collect, CONDITIONS};
+use common::{setup, train, truth};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use streams::Middle;
 
-const CONDITIONS: [Middle; 3] = [Middle::Stable, Middle::Triple, Middle::Random];
 const NAMES: [&str; 7] = [
     "fixed", "pooled", "local", "abstain", "arity", "lookup", "learned",
 ];
-
-fn candidates(memory: &Reflection, model: &Model, remaining: &[u64]) -> Vec<u64> {
-    remaining
-        .iter()
-        .copied()
-        .filter(|&x| {
-            memory
-                .assess(model, x)
-                .unwrap()
-                .is_some_and(|a| a.risk == Some(false))
-        })
-        .take(16)
-        .collect()
-}
-
-fn check(monitor: &mut Reliability, model: &Model, menu: &[u64], table: u64) -> Audit {
-    let mut a = agent(5, model, menu);
-    let windows: Vec<_> = menu.iter().copied().map(window).collect();
-    let p = monitor.plan(&a, &windows, false).unwrap().unwrap();
-    let ticket = a.start(&p, &windows).unwrap();
-    assert_eq!(ticket.offer().input, menu[0]);
-    a.advance(1).unwrap();
-    monitor
-        .resolve(&mut a, &ticket, truth(table, menu[0]))
-        .unwrap()
-}
-
-fn collect(memory: &Reflection) -> Vec<Audit> {
-    let mut rows = Vec::new();
-    for middle in CONDITIONS {
-        for seed in 101..=116 {
-            let mut monitor = Reliability::new(memory);
-            for (table, order, n) in streams::stream(seed, middle) {
-                let model = setup(5, table, &order, n);
-                let menu = candidates(memory, &model, &order[n..]);
-                if !menu.is_empty() {
-                    rows.push(check(&mut monitor, &model, &menu, table));
-                }
-            }
-        }
-    }
-    rows
-}
 
 #[derive(Default)]
 struct Group {
@@ -214,7 +173,7 @@ fn run(holdout: bool) -> String {
     )
     .unwrap();
     let folds = holdout.then(|| {
-        let keys: BTreeSet<_> = audits.iter().map(Audit::context).collect();
+        let keys: BTreeSet<_> = audits.iter().map(agi_model::Audit::context).collect();
         writeln!(out, "holdout seeds 301..=332 folds={}", keys.len()).unwrap();
         keys.into_iter()
             .map(|key| {
