@@ -2,6 +2,7 @@
 mod grounds;
 mod local;
 mod teach;
+mod transfer;
 use super::{
     adapt,
     model::{self, Mode, Server},
@@ -345,6 +346,9 @@ fn new_output(out: &str) -> Result<&Path> {
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     match args.as_slice() {
+        [cmd,file] if cmd=="--compose-teaching" => transfer::run(Path::new(file),None),
+        [cmd,file,flag,out] if cmd=="--compose-teaching" && flag=="--state" => transfer::run(Path::new(file),Some(out)),
+        [cmd,file,out,x] if cmd=="--apply-composed" => transfer::apply(Path::new(file),Path::new(out),x),
         [cmd, file, flag, out] if cmd == "--distill" && flag == "--state" => {
             let input: Value = serde_json::from_slice(&fs::read(file).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
             if input.get("examples").is_some() || input.get("local_answers").is_some() {

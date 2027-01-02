@@ -1,0 +1,55 @@
+{
+  "question": "Can a dispatched courier present both valid credentials?",
+  "fields": [
+    "The footbridge is open",
+    "The bridge pass is valid",
+    "The ferry is running",
+    "The ferry ticket is valid"
+  ],
+  "sources": [
+    "dispatch-review.json",
+    "credentials-review.json"
+  ],
+  "answers": [
+    [
+      10,
+      false
+    ],
+    [
+      9,
+      false
+    ],
+    [
+      0,
+      false
+    ],
+    [
+      5,
+      false
+    ],
+    [
+      6,
+      false
+    ],
+    [
+      11,
+      false
+    ],
+    [
+      15,
+      true
+    ],
+    [
+      12,
+      false
+    ],
+    [
+      4,
+      false
+    ],
+    [
+      3,
+      false
+    ]
+  ]
+}

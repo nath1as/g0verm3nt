@@ -1,0 +1,67 @@
+{
+  "direct_answers": [
+    [
+      0,
+      false
+    ],
+    [
+      5,
+      true
+    ],
+    [
+      10,
+      false
+    ],
+    [
+      6,
+      true
+    ],
+    [
+      11,
+      false
+    ],
+    [
+      15,
+      false
+    ]
+  ],
+  "fields": [
+    "Ada is ready",
+    "Ben is ready",
+    "Cal is ready",
+    "The track is blue"
+  ],
+  "question": "Should we reserve a lane for the team?",
+  "reviews": [
+    {
+      "input": 5,
+      "mask": 12,
+      "sufficient": false
+    },
+    {
+      "input": 5,
+      "mask": 6,
+      "sufficient": false
+    },
+    {
+      "input": 0,
+      "mask": 3,
+      "sufficient": true
+    },
+    {
+      "input": 5,
+      "mask": 9,
+      "sufficient": false
+    },
+    {
+      "input": 0,
+      "mask": 6,
+      "sufficient": true
+    },
+    {
+      "input": 0,
+      "mask": 4,
+      "sufficient": false
+    }
+  ]
+}

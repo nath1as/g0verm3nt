@@ -37,6 +37,16 @@ open. The neural edit lost accuracy in this trial.
 target/release/talk --review-teaching studies/local-reasons/crossing-review.json 7
 ```
 
+[Composing reviewed concepts](studies/composition/README.md) lets a
+settled answer become an argument in another question. The learner
+replays the source reviews and reports which observations support
+each conditional prediction. A third-generation example shows what
+remains undecidable with the available questions.
+
+```sh
+target/release/talk --compose-teaching studies/composition/inspection-checks.json
+```
+
 ## Talk to SynthSapience
 
 For the Golem interface, build the release learner in this directory

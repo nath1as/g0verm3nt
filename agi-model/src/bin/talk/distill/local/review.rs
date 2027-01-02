@@ -7,7 +7,10 @@ use super::*;
 struct Transcript {
     question: String,
     fields: [String; 4],
+    #[serde(default)]
     local_answers: Vec<(u64, bool)>,
+    #[serde(default)]
+    direct_answers: Option<Vec<(u64, bool)>>,
     #[serde(default)]
     reviews: Vec<Review>,
 }
@@ -60,13 +63,31 @@ impl ReviewState {
         if state.next.is_some() {
             return Err("Complete the six initial questions before reviewing reasons.".into());
         }
+        Self::from_direct(rows)
+    }
+
+    // Another acquisition policy can submit its direct teacher replies.
+    // Its hypothesis family and forecasts never restrict these survivors.
+    fn from_direct(rows: &[(u64, bool)]) -> Result<Self> {
+        if !(BUDGET..=MENU.len()).contains(&rows.len())
+            || rows
+                .iter()
+                .enumerate()
+                .any(|(i, (x, _))| !MENU.contains(x) || rows[..i].iter().any(|row| row.0 == *x))
+        {
+            return Err(
+                "Expected six to ten distinct teacher answers from the training menu.".into(),
+            );
+        }
         let tables = (0..=u16::MAX)
             .filter(|t| rows.iter().all(|&(x, y)| (t & (1 << x) != 0) == y))
+            .collect::<Vec<_>>();
+        let local = tables
+            .iter()
+            .copied()
+            .filter(|t| family().binary_search(t).is_ok())
             .collect();
-        Ok(Self {
-            tables,
-            local: state.tables,
-        })
+        Ok(Self { tables, local })
     }
 
     fn update(&self, p: Proposal, accepted: bool) -> Self {
@@ -136,7 +157,8 @@ fn evaluate(transcript: Transcript) -> Result<Reviewed> {
     let Transcript {
         question,
         fields,
-        local_answers: rows,
+        local_answers,
+        direct_answers,
         reviews,
     } = transcript;
     let task = Lesson {
@@ -148,7 +170,17 @@ fn evaluate(transcript: Transcript) -> Result<Reviewed> {
     if reviews.len() > BUDGET {
         return Err("Expected at most six reviews.".into());
     }
-    let mut state = ReviewState::start(&rows)?;
+    let (rows, mut state) = match direct_answers {
+        Some(rows) if local_answers.is_empty() => {
+            let state = ReviewState::from_direct(&rows)?;
+            (rows, state)
+        }
+        Some(_) => return Err("Use just one acquisition record.".into()),
+        None => {
+            let state = ReviewState::start(&local_answers)?;
+            (local_answers, state)
+        }
+    };
     for review in &reviews {
         let p = state
             .ask(&rows)
@@ -234,6 +266,17 @@ pub(in crate::distill) fn run(file: &Path, index: Option<&str>) -> Result<()> {
         println!("{}", reviewed.report());
     }
     Ok(())
+}
+
+/// The ranking prior never authorizes reuse. All unrestricted survivors
+/// must agree, including on rows that were not direct observations.
+pub(in crate::distill) fn complete(source: &Value) -> Result<(Lesson, u16)> {
+    let transcript = serde_json::from_value(source.clone()).map_err(|e| e.to_string())?;
+    let reviewed = evaluate(transcript)?;
+    let [table] = reviewed.state.tables.as_slice() else {
+        return Err("The parent review still has open settings.".into());
+    };
+    Ok((reviewed.task, *table))
 }
 
 #[cfg(test)]

@@ -48,6 +48,8 @@ talk (--distill LESSON.json | --distill-question QUESTION) --state NEW_DIR
 talk --apply-distilled DIR INPUT
 talk --audit-teaching DIR
 talk --review-teaching FILE [INPUT]
+talk --compose-teaching FILE [--state NEW_DIR]
+talk --apply-composed FILE DIR INPUT
 Talk normally. Explicit definitions can be learned locally. Use --no-learn to disable this.
 --offline disables external reading. Otherwise public queries use words from your message.
 /remember TEXT   Save your statement locally     /learn TEXT   Save with sources
@@ -463,6 +465,8 @@ fn run(golem: bool) -> Result<()> {
                     | "--apply-distilled"
                     | "--audit-teaching"
                     | "--review-teaching"
+                    | "--compose-teaching"
+                    | "--apply-composed"
             )
         )
     {

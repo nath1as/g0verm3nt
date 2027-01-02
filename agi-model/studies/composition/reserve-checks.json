@@ -1,0 +1,54 @@
+{
+  "question": "Should we reserve a lane for the team?",
+  "fields": [
+    "Ada is ready",
+    "Ben is ready",
+    "Cal is ready",
+    "The track is blue"
+  ],
+  "sources": [
+    "../local-reasons/relay-review.json"
+  ],
+  "answers": [
+    [
+      0,
+      false
+    ],
+    [
+      5,
+      true
+    ],
+    [
+      10,
+      false
+    ],
+    [
+      6,
+      true
+    ],
+    [
+      11,
+      false
+    ],
+    [
+      15,
+      false
+    ],
+    [
+      3,
+      true
+    ],
+    [
+      4,
+      false
+    ],
+    [
+      9,
+      false
+    ],
+    [
+      12,
+      false
+    ]
+  ]
+}

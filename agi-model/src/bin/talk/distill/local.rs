@@ -68,6 +68,28 @@ fn plan() -> &'static Plan {
     })
 }
 
+/// Reuse exactly the same finite-horizon objective with another family.
+/// A refuted family can no longer guide inquiry, so finish in menu order.
+pub(super) struct Schedule(Plan);
+
+impl Schedule {
+    pub fn new(tables: &[u16]) -> Self {
+        let mut plan = Plan::new();
+        solve(0, 0, tables, &mut plan);
+        Self(plan)
+    }
+
+    pub fn next(&self, known: u16, yes: u16) -> Option<u64> {
+        if known.count_ones() as usize >= BUDGET {
+            return None;
+        }
+        self.0
+            .get(&(known, yes))
+            .and_then(|c| c.next)
+            .or_else(|| MENU.into_iter().find(|x| known & (1 << x) == 0))
+    }
+}
+
 pub(super) struct State {
     pub next: Option<u64>,
     pub tables: Vec<u16>,
